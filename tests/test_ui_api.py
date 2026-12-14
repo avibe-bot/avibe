@@ -1187,6 +1187,224 @@ def test_opencode_options_includes_keyless_custom_provider_models(monkeypatch, t
     assert local["models"] == {"local-model": {"name": "local-model", "vibe_remote": {"user_model": True}}}
 
 
+@pytest.mark.parametrize("shape", ["v1", "v2"])
+def test_opencode_options_allowlists_public_menu_fields_and_strips_credentials(
+    monkeypatch, tmp_path, shape
+):
+    """Contract: /api/opencode/options positive-selects public menu fields and strips V1/V2 config credentials.
+
+    Regression: Forwarding raw OpenCode config/provider/agent payloads exposed options.apiKey,
+    providers.*.settings.apiKey, headers, and MCP env secrets in live and cached menu responses.
+    Gap: Existing opencode_options tests returned minimal stubs without provider options/settings or raw config.
+    """
+    import config.v2_compat as v2_compat
+
+    secrets = (
+        "fixture-provider-key",
+        "fixture-header-tok",
+        "fixture-variant-tok",
+        "fixture-mcp-tok",
+        "fixture-agent-secret",
+    )
+
+    class _FakeManager:
+        async def get_available_agents(self, directory):
+            return [
+                {
+                    "name": "build",
+                    "display_name": "Build",
+                    "mode": "primary",
+                    "hidden": False,
+                    "description": "Default agent",
+                    "options": {"apiKey": "fixture-agent-secret"},
+                    "prompt": "fixture-agent-secret",
+                }
+            ]
+
+        async def get_available_models(self, directory):
+            if shape == "v1":
+                provider_entry = {
+                    "id": "openai",
+                    "name": "OpenAI",
+                    "npm": "@ai-sdk/openai",
+                    "options": {
+                        "apiKey": "fixture-provider-key",
+                        "headers": {"Authorization": "Bearer fixture-header-tok"},
+                    },
+                    "models": {
+                        "gpt-5": {
+                            "id": "gpt-5",
+                            "name": "GPT-5",
+                            "headers": {"x-api-key": "fixture-header-tok"},
+                            "variants": {
+                                "high": {
+                                    "reasoningEffort": "high",
+                                    "headers": {"Authorization": "Bearer fixture-variant-tok"},
+                                }
+                            },
+                            "capabilities": {"reasoning": True, "secret_blob": "fixture-header-tok"},
+                        }
+                    },
+                }
+            else:
+                provider_entry = {
+                    "id": "openai",
+                    "name": "OpenAI",
+                    "settings": {"apiKey": "fixture-provider-key", "baseURL": "http://127.0.0.1:9999/v1"},
+                    "headers": {"Authorization": "Bearer fixture-header-tok"},
+                    "body": {"token": "fixture-header-tok"},
+                    "models": {
+                        "gpt-5": {
+                            "id": "gpt-5",
+                            "name": "GPT-5",
+                            "settings": {"apiKey": "fixture-provider-key"},
+                            "variants": [
+                                {"id": "high", "headers": {"x-api-key": "fixture-variant-tok"}}
+                            ],
+                            "capabilities": {"reasoning": True},
+                        }
+                    },
+                }
+            return {"providers": [provider_entry], "default": {"openai": "gpt-5"}}
+
+        async def get_providers(self):
+            if shape == "v2":
+                return {
+                    "all": [{"id": "openai", "name": "OpenAI", "integrationID": "openai"}],
+                    "connected": ["openai"],
+                    "connections": {"openai": {"connected": True, "auth_type": "api"}},
+                }
+            return {"all": [{"id": "openai", "name": "OpenAI"}], "connected": ["openai"]}
+
+        async def get_default_config(self, directory):
+            if shape == "v1":
+                return {
+                    "model": "openai/gpt-5",
+                    "small_model": "openai/gpt-5-mini",
+                    "default_agent": "build",
+                    "agent": {"build": {"prompt": "fixture-agent-secret"}},
+                    "provider": {
+                        "openai": {
+                            "options": {
+                                "apiKey": "fixture-provider-key",
+                                "headers": {"Authorization": "Bearer fixture-header-tok"},
+                            }
+                        }
+                    },
+                    "mcp": {"srv": {"environment": {"TOKEN": "fixture-mcp-tok"}}},
+                }
+            return {
+                "model": "openai/gpt-5",
+                "small_model": "openai/gpt-5-mini",
+                "default_agent": "build",
+                "providers": {
+                    "openai": {
+                        "settings": {"apiKey": "fixture-provider-key"},
+                        "headers": {"Authorization": "Bearer fixture-header-tok"},
+                    }
+                },
+                "mcp": {"srv": {"headers": {"Authorization": "Bearer fixture-mcp-tok"}}},
+            }
+
+        async def close_http_session(self, *, loop=None):
+            pass
+
+    class _FakeServerManager:
+        @staticmethod
+        async def get_instance(**kwargs):
+            return _FakeManager()
+
+    config_path = tmp_path / ".config" / "opencode" / "opencode.json"
+    config_path.parent.mkdir(parents=True)
+    if shape == "v1":
+        config_doc = {
+            "provider": {
+                "openai": {
+                    "options": {"apiKey": "fixture-provider-key"},
+                    "models": {
+                        "custom-user-model": {
+                            "name": "Custom Label",
+                            "headers": {"x-api-key": "fixture-header-tok"},
+                            "variants": {"ultra": {"headers": {"Authorization": "Bearer fixture-variant-tok"}}},
+                            "vibe_remote": {"user_model": True, "extra_secret": "fixture-header-tok"},
+                        }
+                    },
+                }
+            }
+        }
+    else:
+        config_doc = {
+            "providers": {
+                "openai": {
+                    "settings": {"apiKey": "fixture-provider-key"},
+                    "models": {
+                        "custom-user-model": {
+                            "modelID": "custom-user-model",
+                            "name": "Custom Label",
+                            "headers": {"x-api-key": "fixture-header-tok"},
+                            "variants": [{"id": "ultra", "headers": {"x-api-key": "fixture-variant-tok"}}],
+                            "vibe_remote": {"user_model": True, "extra_secret": "fixture-header-tok"},
+                        }
+                    },
+                }
+            }
+        }
+    config_path.write_text(json.dumps(config_doc))
+
+    monkeypatch.setattr(api, "_OPENCODE_OPTIONS_CACHE", {})
+    monkeypatch.setattr(api.V2Config, "load", staticmethod(lambda: object()))
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(
+        v2_compat,
+        "to_app_config",
+        lambda config: SimpleNamespace(
+            opencode=SimpleNamespace(binary="opencode", port=4096, request_timeout_seconds=10)
+        ),
+    )
+    monkeypatch.setattr(opencode_client_manager, "lease_opencode_server", lease_via(_FakeServerManager.get_instance))
+
+    live = asyncio.run(api.opencode_options_async("/tmp/workspace"))
+    cached = asyncio.run(api.opencode_options_async("/tmp/workspace"))
+
+    assert live["ok"] is True
+    assert cached["ok"] is True and cached.get("cached") is True
+    for payload in (live, cached, api._OPENCODE_OPTIONS_CACHE["/tmp/workspace"]["data"]):
+        serialized = json.dumps(payload)
+        for secret in secrets:
+            assert secret not in serialized
+
+    assert live["data"]["agents"] == [
+        {
+            "name": "build",
+            "display_name": "Build",
+            "mode": "primary",
+            "hidden": False,
+            "description": "Default agent",
+        }
+    ]
+    assert live["data"]["defaults"] == {
+        "model": "openai/gpt-5",
+        "small_model": "openai/gpt-5-mini",
+        "default_agent": "build",
+    }
+    provider = live["data"]["models"]["providers"][0]
+    assert set(provider) == {"id", "name", "models"}
+    assert provider["models"]["gpt-5"] == {
+        "id": "gpt-5",
+        "name": "GPT-5",
+        "variants": {"high": {}},
+        "capabilities": {"reasoning": True},
+    }
+    assert provider["models"]["custom-user-model"]["name"] == "Custom Label"
+    assert provider["models"]["custom-user-model"]["variants"] == {"ultra": {}}
+    assert provider["models"]["custom-user-model"]["vibe_remote"] == {"user_model": True}
+    assert [e["value"] for e in live["data"]["reasoning_options"]["openai/gpt-5"]] == ["__default__", "high"]
+    assert [e["value"] for e in live["data"]["reasoning_options"]["openai/custom-user-model"]] == [
+        "__default__",
+        "ultra",
+    ]
+
+
 def test_opencode_provider_catalog_uses_native_models_for_provider_probes(
     monkeypatch, tmp_path
 ):

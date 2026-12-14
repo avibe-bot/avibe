@@ -306,7 +306,22 @@ def reserve_forked_session(
             opencode_fork_empty_history = False
             opencode_boundary_from_active_run = False
             if effective_trim_latest_running_turn and source_backend == "opencode":
-                fork_point = _opencode_running_fork_point(source_native)
+                source_metadata = _load_metadata(row["metadata_json"])
+                continuity = (
+                    source_metadata.get("opencode_continuity")
+                    if isinstance(source_metadata, dict)
+                    else None
+                )
+                source_opencode_protocol = (
+                    str(continuity.get("protocol") or "").strip().lower() or None
+                    if isinstance(continuity, dict)
+                    and str(continuity.get("native_session_id") or "").strip() == source_native
+                    else None
+                )
+                fork_point = _opencode_running_fork_point(
+                    source_native,
+                    protocol=source_opencode_protocol,
+                )
                 if fork_point is not None:
                     opencode_fork_message_id, opencode_fork_empty_history = fork_point
                     opencode_boundary_from_active_run = bool(
@@ -404,6 +419,7 @@ def reserve_forked_session(
             metadata.pop("fork_opencode_message_id", None)
             metadata.pop("fork_opencode_fork_empty_history", None)
             metadata.pop("fork_opencode_boundary_from_active_run", None)
+            metadata.pop("opencode_continuity", None)
             # A source that is itself a fork carries its own point; the child's is resolved below.
             metadata.pop("fork_source_context_seq", None)
             metadata.pop("fork_handoff_mode", None)
@@ -1355,10 +1371,28 @@ def _source_has_active_agent_run(conn: Any, source_session_id: str) -> bool:
     )
 
 
-def _opencode_running_fork_point(source_native_session_id: str) -> Optional[tuple[Optional[str], bool]]:
-    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+def _opencode_running_fork_point(
+    source_native_session_id: str,
+    *,
+    protocol: Optional[str] = None,
+) -> Optional[tuple[Optional[str], bool]]:
+    from modules.agents.native_sessions.opencode import (
+        OpenCodeNativeSessionProvider,
+        OpenCodeNativeStoreBusyError,
+    )
 
-    point = OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(source_native_session_id)
+    try:
+        point = OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
+            source_native_session_id,
+            protocol=protocol,
+            busy_timeout_ms=0,
+            raise_on_busy=True,
+        )
+    except OpenCodeNativeStoreBusyError as exc:
+        raise SessionForkError(
+            "OpenCode session history is temporarily busy; retry fork in a moment",
+            code="session_fork_native_busy",
+        ) from exc
     if not point.available:
         return None
     return point.message_id, point.empty_history

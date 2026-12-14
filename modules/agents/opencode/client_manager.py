@@ -19,6 +19,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Mapping, O
 
 from config import paths
 from config.atomic_io import write_atomic
+from core.backend_restart import finish_native_operation
 from modules.agents.runtime_generations import (
     RuntimeBinding,
     RuntimeGeneration,
@@ -32,6 +33,18 @@ from vibe.opencode_config import (
 )
 
 from .caller_context import PLUGIN_SOURCE, server_environment
+from .v2_client import (
+    PROTOCOL_V1,
+    PROTOCOL_V2,
+    SUPPORTED_PROTOCOLS,
+    V2_PLUGIN_SOURCE,
+    OpenCodeUnsupportedProtocolError,
+    OpenCodeV2ServerClient,
+    protocol_for_version,
+    read_generation_auth_secret,
+    v2_credential_metadata_digest,
+    v2_generation_ready_dir,
+)
 from vibe.desktop_runtime import desktop_caller_provenance
 
 from .server import (
@@ -43,6 +56,7 @@ from .server import (
     StopOutcome,
     adopt_recorded_generations,
     apply_resource_governance,
+    generation_records_dir,
     own_generation,
     start_generation,
     stop_generation,
@@ -205,6 +219,8 @@ def _binary_version(inputs: OpenCodeLaunchInputs) -> Optional[str]:
 def compute_launch_spec(inputs: OpenCodeLaunchInputs, overlay: Any | None) -> OpenCodeLaunchSpec:
     """The launch spec of one launch: a pure function of its inputs and overlay."""
 
+    binary_version = _binary_version(inputs)
+    protocol = protocol_for_version(binary_version, allow_unknown_as_v1=True)
     overlay_hash: Optional[str] = None
     provider_ids: tuple[str, ...] = ()
     file_content: Optional[bytes] = None
@@ -222,29 +238,33 @@ def compute_launch_spec(inputs: OpenCodeLaunchInputs, overlay: Any | None) -> Op
         if not isinstance(content, (bytes, str)):
             raise RuntimeError("Model Hub OpenCode overlay content is unavailable")
         file_content = content.encode() if isinstance(content, str) else content
-        inline_content = managed_opencode_runtime_config_content(content, opencode_version=_binary_version(inputs))
+        inline_content = managed_opencode_runtime_config_content(content, opencode_version=binary_version)
         overlay_hash = str(overlay.content_hash)
         if hashlib.sha256(file_content).hexdigest() != overlay_hash:
             raise RuntimeError("Model Hub OpenCode overlay content hash changed")
-    digest = _digest(
-        {
-            "schema": _LAUNCH_SPEC_SCHEMA,
-            "binary": inputs.binary_identity,
-            "model_hub_overlay": overlay_hash,
-            "model_hub_overlay_provider_ids": list(provider_ids),
-            # Constants of this Avibe build.
-            "policy": _MANAGED_RUNTIME_POLICY_REVISION,
-            "plugin": hashlib.sha256(PLUGIN_SOURCE.encode()).hexdigest(),
-            "caller_context_path": inputs.caller_context_path,
-            "user_config": inputs.user_config,
-            "credentials": inputs.credentials,
-            "renew_epoch": inputs.renew_epoch,
-        }
-    )
+    plugin_source = V2_PLUGIN_SOURCE if protocol == PROTOCOL_V2 else PLUGIN_SOURCE
+    spec_payload: dict[str, Any] = {
+        "schema": _LAUNCH_SPEC_SCHEMA,
+        "protocol": protocol,
+        "binary": inputs.binary_identity,
+        "model_hub_overlay": overlay_hash,
+        "model_hub_overlay_provider_ids": list(provider_ids),
+        # Constants of this Avibe build.
+        "policy": _MANAGED_RUNTIME_POLICY_REVISION,
+        "plugin": hashlib.sha256(plugin_source.encode()).hexdigest(),
+        "caller_context_path": inputs.caller_context_path,
+        "user_config": inputs.user_config,
+        "credentials": inputs.credentials,
+        "renew_epoch": inputs.renew_epoch,
+    }
+    if protocol == PROTOCOL_V2:
+        spec_payload["v2_credentials"] = v2_credential_metadata_digest()
+    digest = _digest(spec_payload)
     return OpenCodeLaunchSpec(
         digest=digest,
         binary=inputs.executable,
-        binary_version=_binary_version(inputs),
+        binary_version=binary_version,
+        protocol=protocol,
         overlay_hash=overlay_hash,
         overlay_provider_ids=provider_ids,
         overlay_file_content=file_content,
@@ -387,7 +407,7 @@ class OpenCodeRuntime:
                 None,
             )
             for generation in adopted:
-                self._reconcile_run_markers(generation, durable)
+                await self._reconcile_run_markers(generation, durable)
                 wrapper = await self._generations.adopt(
                     _RecordedSpec(generation.spec_digest),
                     generation,
@@ -403,7 +423,7 @@ class OpenCodeRuntime:
                 now = time.time()
                 for lease_id, expires_at in list(generation.leases.items()):
                     if expires_at <= now:
-                        generation.drop_lease(lease_id)
+                        await generation.drop_lease(lease_id)
                         continue
                     binding = await self._generations.bind(wrapper)
                     # Never longer than any lease is granted, whatever the clock did.
@@ -421,7 +441,7 @@ class OpenCodeRuntime:
             return None
 
     @staticmethod
-    def _reconcile_run_markers(
+    async def _reconcile_run_markers(
         generation: OpenCodeGeneration,
         durable: Optional[Mapping[str, Optional[str]]],
     ) -> None:
@@ -429,19 +449,20 @@ class OpenCodeRuntime:
 
         if durable is None or not generation.active_run_sessions:
             return
-        retained = {
-            session_id
-            for session_id in generation.active_run_sessions
-            if session_id in durable and durable[session_id] in (None, generation.generation_id)
-        }
-        if retained == generation.active_run_sessions:
-            return
-        logger.info(
-            "Removed %s orphaned OpenCode run marker(s) without durable polls",
-            len(generation.active_run_sessions - retained),
-        )
-        generation.active_run_sessions = retained
-        generation.write_record_or_defer("its reconciled run markers")
+        async with generation._get_lock():
+            retained = {
+                session_id
+                for session_id in generation.active_run_sessions
+                if session_id in durable and durable[session_id] in (None, generation.generation_id)
+            }
+            if retained == generation.active_run_sessions:
+                return
+            logger.info(
+                "Removed %s orphaned OpenCode run marker(s) without durable polls",
+                len(generation.active_run_sessions - retained),
+            )
+            generation.active_run_sessions = retained
+            await generation._write_record_or_defer_locked("its reconciled run markers")
 
     async def acquire(self, spec: OpenCodeLaunchSpec) -> RuntimeBinding[Any, OpenCodeGeneration]:
         """Bind new work to the generation that serves ``spec``."""
@@ -494,7 +515,7 @@ class OpenCodeRuntime:
         lease_id = f"ocl_{secrets.token_hex(12)}"
         try:
             # Persisted, so a controller restart keeps the process for its caller.
-            generation.set_lease(lease_id, time.time() + ttl)
+            await generation.set_lease(lease_id, time.time() + ttl)
         except BaseException:
             await binding.release()
             raise
@@ -524,14 +545,16 @@ class OpenCodeRuntime:
         binding, timer = held
         if timer is not None:
             timer.cancel()
-        binding.generation.runtime.drop_lease(lease_id)
-        await binding.release()
+        try:
+            await binding.generation.runtime.drop_lease(lease_id)
+        finally:
+            await finish_native_operation(binding.release())
         return True
 
     async def reap(self) -> None:
         await self._stop_start_survivors()
         for generation in self.generations():
-            generation.flush_record()
+            await generation.flush_record_async()
         await self._generations.reap()
 
     def _keep_start_survivor(self, generation: OpenCodeGeneration) -> None:
@@ -651,7 +674,7 @@ class OpenCodeRuntime:
                 # A run marker that no durable poll backs, left by an adoption
                 # that could not read the durable polls, keeps the process only
                 # until a later sweep's retry of that reconciliation succeeds.
-                self._reconcile_run_markers(generation, self._durable_polls())
+                await self._reconcile_run_markers(generation, self._durable_polls())
                 if not generation.is_drained():
                     return False
             # An Activity outlives its turn, so no binding names it any longer.
@@ -740,21 +763,54 @@ async def lease_opencode_server(
             str(body.get("detail") or ""),
         )
     lease_id = str(body["lease_id"])
+    generation_id = body.get("generation_id") if isinstance(body.get("generation_id"), str) else None
+    raw_protocol = body.get("protocol")
+    protocol = raw_protocol if isinstance(raw_protocol, str) and raw_protocol in SUPPORTED_PROTOCOLS else PROTOCOL_V1
+    auth_secret: Optional[str] = None
+    plugin_ready_dir: Optional[Path] = None
+    if protocol == PROTOCOL_V2:
+        records_dir = generation_records_dir()
+        auth_secret = (
+            await asyncio.to_thread(read_generation_auth_secret, records_dir, generation_id)
+            if generation_id
+            else None
+        )
+        if not auth_secret:
+            try:
+                await internal_client.release_opencode_generation_lease(lease_id)
+            except Exception:
+                logger.debug("Could not release unreadable OpenCode V2 lease %s", lease_id, exc_info=True)
+            raise OpenCodeRuntimeUnavailableError(
+                "opencode_auth_unavailable",
+                "OpenCode 2.x generation authentication secret is unavailable",
+            )
+        plugin_ready_dir = v2_generation_ready_dir(records_dir, generation_id)
     request_timeout = body.get("request_timeout_seconds")
-    server = OpenCodeServerClient(
-        str(body["base_url"]),
-        # Bounded, so every request it starts ends before its lease does.
-        request_timeout_seconds=(
-            request_timeout
-            if isinstance(request_timeout, int)
-            and not isinstance(request_timeout, bool)
-            and 0 < request_timeout <= LEASED_REQUEST_TIMEOUT_SECONDS
-            else LEASED_REQUEST_TIMEOUT_SECONDS
-        ),
-        model_hub_provider_ids=tuple(
-            item for item in body.get("model_hub_provider_ids") or () if isinstance(item, str) and item
-        ),
+    bounded_timeout = (
+        request_timeout
+        if isinstance(request_timeout, int)
+        and not isinstance(request_timeout, bool)
+        and 0 < request_timeout <= LEASED_REQUEST_TIMEOUT_SECONDS
+        else LEASED_REQUEST_TIMEOUT_SECONDS
     )
+    provider_ids = tuple(
+        item for item in body.get("model_hub_provider_ids") or () if isinstance(item, str) and item
+    )
+    if protocol == PROTOCOL_V2:
+        server: OpenCodeServerClient = OpenCodeV2ServerClient(
+            str(body["base_url"]),
+            request_timeout_seconds=bounded_timeout,
+            model_hub_provider_ids=provider_ids,
+            auth_secret=auth_secret,
+            generation_id=generation_id,
+            plugin_ready_dir=plugin_ready_dir,
+        )
+    else:
+        server = OpenCodeServerClient(
+            str(body["base_url"]),
+            request_timeout_seconds=bounded_timeout,
+            model_hub_provider_ids=provider_ids,
+        )
     server.lease_expires_at = requested_at + lease_seconds
 
     async def _release_remote() -> None:

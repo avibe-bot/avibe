@@ -4131,6 +4131,11 @@ class AgentAuthService:
             )
             url = authorize.get("url") if isinstance(authorize, dict) else None
             instructions = authorize.get("instructions") if isinstance(authorize, dict) else None
+            attempt_id = (
+                str(authorize.get("attemptID") or "").strip() or None
+                if isinstance(authorize, dict)
+                else None
+            )
             if not isinstance(url, str) or not url.strip():
                 raise RuntimeError("opencode_authorize_missing_url")
             flow.url = url.strip()
@@ -4148,7 +4153,10 @@ class AgentAuthService:
             if flow.awaiting_code:
                 flow.submitted_code = asyncio.get_running_loop().create_future()
             self._arm_flow_waiter(
-                flow, self._wait_for_opencode_oauth_web(flow, provider_id, method_index, prompt_answers),
+                flow,
+                self._wait_for_opencode_oauth_web(
+                    flow, provider_id, method_index, prompt_answers, attempt_id=attempt_id
+                ),
             )
         except BaseException:
             # Until the waiter is armed, nothing else releases this lease.
@@ -4207,6 +4215,8 @@ class AgentAuthService:
         provider_id: str,
         method_index: int,
         prompt_answers: dict[str, Any],
+        *,
+        attempt_id: str | None = None,
     ) -> None:
         async def exchange() -> None:
             code = None
@@ -4224,7 +4234,19 @@ class AgentAuthService:
                 prompt_answers=prompt_answers,
                 timeout=self._remaining_flow_timeout(flow),
                 **({"code": code} if code is not None else {}),
+                **({"attempt_id": attempt_id} if attempt_id else {}),
             )
+
+        async def _cancel_attempt() -> None:
+            lease = flow.opencode_lease
+            if not attempt_id or lease is None:
+                return
+            cancel_fn = getattr(lease.server, "cancel_provider_oauth", None)
+            if callable(cancel_fn):
+                try:
+                    await cancel_fn(provider_id, attempt_id)
+                except Exception:
+                    logger.debug("Could not cancel OpenCode OAuth attempt %s", attempt_id, exc_info=True)
 
         try:
             # One start-time budget, including user input and server lookup.
@@ -4239,10 +4261,12 @@ class AgentAuthService:
             await self._commit_web_login(flow)
             flow.state = "success"
         except asyncio.TimeoutError:
+            await _cancel_attempt()
             flow.awaiting_code = False
             flow.state = "failed"
             flow.error = "timed_out"
         except asyncio.CancelledError:
+            await _cancel_attempt()
             raise
         except Exception as err:  # noqa: BLE001
             logger.error(

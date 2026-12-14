@@ -83,6 +83,8 @@ def managed_opencode_runtime_config_content(
     raw: str | bytes | None,
     disabled_mcp: Dict[str, Any] | None = None,
     opencode_version: str | None = None,
+    *,
+    v2_plugin_dir: str | Path | None = None,
 ) -> str:
     """Apply Avibe-owned OpenCode runtime policy without mutating user config."""
 
@@ -103,24 +105,33 @@ def managed_opencode_runtime_config_content(
             "OpenCode runtime config override must be a JSON object"
         )
 
-    tools = payload.get("tools")
-    managed_tools = dict(tools) if isinstance(tools, dict) else {}
-    managed_tools["skill"] = False
-    payload["tools"] = managed_tools
+    major = (
+        opencode_version.lstrip("v").split(".", 1)[0]
+        if isinstance(opencode_version, str) and opencode_version.strip()
+        else ""
+    )
+    is_v1 = major == "1"
+    is_v2 = major == "2"
 
-    permission = payload.get("permission")
-    if permission is None:
-        managed_permission: dict[str, Any] = {}
-    elif isinstance(permission, str):
-        managed_permission = {"*": permission}
-    elif isinstance(permission, dict):
-        managed_permission = dict(permission)
-    else:
-        raise OpenCodeRuntimeConfigInvalidError(
-            "OpenCode runtime permission override must be a string or object"
-        )
-    managed_permission["skill"] = "deny"
-    payload["permission"] = managed_permission
+    if not is_v2:
+        tools = payload.get("tools")
+        managed_tools = dict(tools) if isinstance(tools, dict) else {}
+        managed_tools["skill"] = False
+        payload["tools"] = managed_tools
+
+        permission = payload.get("permission")
+        if permission is None:
+            managed_permission: dict[str, Any] = {}
+        elif isinstance(permission, str):
+            managed_permission = {"*": permission}
+        elif isinstance(permission, dict):
+            managed_permission = dict(permission)
+        else:
+            raise OpenCodeRuntimeConfigInvalidError(
+                "OpenCode runtime permission override must be a string or object"
+            )
+        managed_permission["skill"] = "deny"
+        payload["permission"] = managed_permission
 
     managed_mcp = payload.get("mcp")
     managed_mcp = dict(managed_mcp) if isinstance(managed_mcp, dict) else {}
@@ -128,9 +139,8 @@ def managed_opencode_runtime_config_content(
     # reintroduced from a stale user or runtime configuration.
     managed_mcp.pop("avibe_computer", None)
     # V2 supports a policy that covers project-native servers whose names are
-    # unknown to Avibe. Unknown versions are treated as V2; V1 keeps the
-    # existing per-name behavior and cannot suppress project-level MCP.
-    is_v1 = isinstance(opencode_version, str) and opencode_version.lstrip("v").split(".", 1)[0] == "1"
+    # unknown to Avibe. Unknown versions keep the V2 integration policy; V1 keeps
+    # the existing per-name behavior and cannot suppress project-level MCP.
     if is_v1:
         for name, entry in (disabled_mcp or {}).items():
             current = managed_mcp.get(name)
@@ -141,13 +151,78 @@ def managed_opencode_runtime_config_content(
     else:
         existing_policies = payload.get("policies")
         policies = list(existing_policies) if isinstance(existing_policies, list) else []
-        for policy in (
-            {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
-            {"action": "mcp.use", "resource": "*", "effect": "deny"},
-        ):
+        required_policies: tuple[dict[str, str], ...] = (
+            (
+                {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
+                {"action": "tool.use", "resource": "question", "effect": "deny"},
+                {"action": "tool.use", "resource": "skill", "effect": "deny"},
+            )
+            if is_v2
+            else ({"action": "integration.use", "resource": "mcp:*", "effect": "deny"},)
+        )
+        for policy in required_policies:
             if policy not in policies:
                 policies.append(policy)
+        if is_v2 and isinstance(payload.get("provider"), dict) and payload.get("enabled_providers"):
+            hub_providers = payload["provider"]
+            v2_providers: dict[str, Any] = {}
+            for pid, pcfg in hub_providers.items():
+                if not isinstance(pid, str) or not isinstance(pcfg, dict):
+                    continue
+                raw_models = pcfg.get("models") if isinstance(pcfg.get("models"), dict) else {}
+                v2_models: dict[str, Any] = {}
+                for mid, mcfg in raw_models.items():
+                    if not isinstance(mid, str) or not isinstance(mcfg, dict):
+                        continue
+                    entry: dict[str, Any] = {
+                        "modelID": str(mcfg.get("id") or mid),
+                        "name": str(mcfg.get("name") or mid),
+                        "settings": {},
+                        "headers": dict(mcfg["headers"]) if isinstance(mcfg.get("headers"), dict) else {},
+                        "body": {},
+                    }
+                    raw_variants = mcfg.get("variants")
+                    if isinstance(raw_variants, dict) and raw_variants:
+                        entry["variants"] = [{"id": str(vid)} for vid in raw_variants]
+                    v2_models[mid] = entry
+                opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
+                prov_settings: dict[str, Any] = {"transport": "http"}
+                if isinstance(opts.get("baseURL"), str) and opts["baseURL"]:
+                    prov_settings["baseURL"] = opts["baseURL"]
+                if isinstance(opts.get("apiKey"), str) and opts["apiKey"]:
+                    prov_settings["apiKey"] = opts["apiKey"]
+                prov_entry: dict[str, Any] = {
+                    "name": str(pcfg.get("name") or pid),
+                    "settings": prov_settings,
+                    "headers": {},
+                    "body": {},
+                    "models": v2_models,
+                }
+                if isinstance(pcfg.get("npm"), str) and pcfg["npm"]:
+                    prov_entry["package"] = pcfg["npm"]
+                v2_providers[pid] = prov_entry
+            if v2_providers:
+                payload["providers"] = v2_providers
+                payload["disabled_providers"] = []
+                # Last-match-wins: deny all non-Hub providers first, then allow Hub providers.
+                hub_policies = [
+                    {"action": "provider.use", "resource": "*", "effect": "deny"},
+                    *(
+                        {"action": "provider.use", "resource": pid, "effect": "allow"}
+                        for pid in sorted(v2_providers)
+                    ),
+                ]
+                for policy in hub_policies:
+                    if policy not in policies:
+                        policies.append(policy)
         payload["policies"] = policies
+    if is_v2 and v2_plugin_dir is not None:
+        plugin_entry = {"package": str(v2_plugin_dir)}
+        existing_plugins = payload.get("plugins")
+        plugins = list(existing_plugins) if isinstance(existing_plugins, list) else []
+        if plugin_entry not in plugins:
+            plugins.append(plugin_entry)
+        payload["plugins"] = plugins
     if managed_mcp:
         payload["mcp"] = managed_mcp
     else:
@@ -687,15 +762,63 @@ def _load_or_create_user_config(
     return {}, get_opencode_config_paths(home)[0]
 
 
-def _get_provider_config(config: Dict[str, Any], provider_id: str) -> Dict[str, Any]:
-    provider_map = config.setdefault("provider", {})
+_PROVIDER_NAMESPACES: tuple[tuple[str, str], ...] = (
+    ("provider", "options"),
+    ("providers", "settings"),
+)
+
+
+def _get_provider_config(
+    config: Dict[str, Any],
+    provider_id: str,
+    *,
+    block_key: str = "provider",
+) -> Dict[str, Any]:
+    provider_map = config.setdefault(block_key, {})
     if not isinstance(provider_map, dict):
-        raise ValueError("OpenCode config field 'provider' is not an object")
+        raise ValueError(f"OpenCode config field '{block_key}' is not an object")
 
     provider_config = provider_map.setdefault(provider_id, {})
     if not isinstance(provider_config, dict):
         raise ValueError(f"OpenCode provider '{provider_id}' config is not an object")
     return provider_config
+
+
+def _existing_provider_targets(
+    config: Dict[str, Any],
+    provider_id: str,
+) -> list[tuple[str, str, Dict[str, Any]]]:
+    """Return every existing ``(block_key, settings_key, provider_config)`` entry for *provider_id*."""
+    targets: list[tuple[str, str, Dict[str, Any]]] = []
+    for block_key, settings_key in _PROVIDER_NAMESPACES:
+        provider_map = config.get(block_key)
+        if not isinstance(provider_map, dict) or provider_id not in provider_map:
+            continue
+        provider_config = provider_map.get(provider_id)
+        if not isinstance(provider_config, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' config is not an object")
+        targets.append((block_key, settings_key, provider_config))
+    return targets
+
+
+def _provider_write_targets(
+    config: Dict[str, Any],
+    provider_id: str,
+) -> list[tuple[str, str, Dict[str, Any]]]:
+    """Resolve the config namespace(s) to update for *provider_id*.
+
+    Existing providers are updated in every namespace where they appear (V1-only,
+    V2-only, or both in mixed configs) so effective readback always reflects the
+    latest write. New providers use ``providers`` only when the config already
+    uses V2 ``providers`` without a legacy ``provider`` block; otherwise V1
+    ``provider`` remains the default for backward compatibility.
+    """
+    existing = _existing_provider_targets(config, provider_id)
+    if existing:
+        return existing
+    if isinstance(config.get("providers"), dict) and not isinstance(config.get("provider"), dict):
+        return [("providers", "settings", _get_provider_config(config, provider_id, block_key="providers"))]
+    return [("provider", "options", _get_provider_config(config, provider_id, block_key="provider"))]
 
 
 def _write_opencode_config(config: Dict[str, Any], target_path: Path) -> Path:
@@ -707,16 +830,15 @@ def _write_opencode_config(config: Dict[str, Any], target_path: Path) -> Path:
 
 
 def _prune_empty_provider_config(config: Dict[str, Any], provider_id: str) -> None:
-    provider_map = config.get("provider")
-    if not isinstance(provider_map, dict):
-        return
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
-        return
-    if not provider_config:
-        provider_map.pop(provider_id, None)
-    if not provider_map:
-        config.pop("provider", None)
+    for block_key, _settings_key in _PROVIDER_NAMESPACES:
+        provider_map = config.get(block_key)
+        if not isinstance(provider_map, dict):
+            continue
+        provider_config = provider_map.get(provider_id)
+        if isinstance(provider_config, dict) and not provider_config:
+            provider_map.pop(provider_id, None)
+        if not provider_map:
+            config.pop(block_key, None)
 
 
 def _normalize_model_id(model_id: str, *, provider_id: str | None = None) -> str:
@@ -746,6 +868,47 @@ def is_reserved_opencode_provider_id(provider_id: str) -> bool:
     return provider_id.strip().lower() in _RESERVED_PROVIDER_IDS
 
 
+def iter_opencode_config_providers(config: Any) -> Dict[str, Dict[str, Any]]:
+    """Return merged provider configs across V1 ``provider`` and V2 ``providers`` keys."""
+    if not isinstance(config, dict):
+        return {}
+    merged: Dict[str, Dict[str, Any]] = {}
+    for key in ("provider", "providers"):
+        block = config.get(key)
+        if not isinstance(block, dict):
+            continue
+        for pid, cfg in block.items():
+            if not isinstance(pid, str) or not isinstance(cfg, dict):
+                continue
+            prev = merged.get(pid)
+            if isinstance(prev, dict):
+                combined = {**prev, **cfg}
+                prev_opts = opencode_provider_settings(prev)
+                cur_opts = opencode_provider_settings(cfg)
+                if prev_opts or cur_opts:
+                    combined["options"] = {**prev_opts, **cur_opts}
+                prev_models = prev.get("models") if isinstance(prev.get("models"), dict) else {}
+                cur_models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+                if prev_models or cur_models:
+                    combined["models"] = {**prev_models, **cur_models}
+                merged[pid] = combined
+            else:
+                merged[pid] = dict(cfg)
+    return merged
+
+
+def opencode_provider_settings(provider_config: Any) -> Dict[str, Any]:
+    """Return merged transport/auth settings from V1 ``options`` and V2 ``settings``."""
+    if not isinstance(provider_config, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key in ("options", "settings"):
+        block = provider_config.get(key)
+        if isinstance(block, dict):
+            out.update(block)
+    return out
+
+
 def get_opencode_custom_provider_adapter(
     provider_id: str,
     provider_config: Dict[str, Any],
@@ -769,7 +932,7 @@ def get_opencode_custom_provider_adapter(
         if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
             return adapter
 
-    npm = provider_config.get("npm")
+    npm = provider_config.get("npm") or provider_config.get("package")
     adapter = next(
         (
             adapter_key
@@ -780,8 +943,8 @@ def get_opencode_custom_provider_adapter(
     )
     if adapter is None:
         return None
-    options = provider_config.get("options")
-    base_url = options.get("baseURL") if isinstance(options, dict) else None
+    options = opencode_provider_settings(provider_config)
+    base_url = options.get("baseURL")
     if not isinstance(base_url, str) or not base_url.strip():
         return None
     return adapter
@@ -875,6 +1038,33 @@ def _normalize_reasoning_variants(
     return variants
 
 
+def normalize_opencode_model_variants(raw_variants: Any) -> Dict[str, Dict[str, Any]]:
+    """Normalize V1 dict and V2 list model variants into ``{variant_id: variant_dict}``."""
+    if isinstance(raw_variants, dict):
+        return {
+            vid.strip(): (dict(info) if isinstance(info, dict) else {})
+            for vid, info in raw_variants.items()
+            if isinstance(vid, str) and vid.strip()
+        }
+    if isinstance(raw_variants, list):
+        out: Dict[str, Dict[str, Any]] = {}
+        for item in raw_variants:
+            if isinstance(item, dict):
+                vid = item.get("id")
+                if isinstance(vid, str) and vid.strip():
+                    out[vid.strip()] = dict(item)
+        return out
+    return {}
+
+
+def normalize_opencode_model_entry(model_info: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy of a model entry with V2 list variants normalized to a dict."""
+    entry = dict(model_info)
+    if "variants" in entry and isinstance(entry["variants"], (dict, list)):
+        entry["variants"] = normalize_opencode_model_variants(entry["variants"])
+    return entry
+
+
 def _is_vibe_user_model(model_id: str, model_info: Dict[str, Any]) -> bool:
     meta = model_info.get(_CUSTOM_PROVIDER_META_KEY)
     if isinstance(meta, dict) and meta.get("user_model") is True:
@@ -882,7 +1072,9 @@ def _is_vibe_user_model(model_id: str, model_info: Dict[str, Any]) -> bool:
     # Backward compatibility for user models written earlier in this PR before
     # the explicit marker existed. Normal built-in overrides usually set only
     # options/variants; Vibe-created rows carried their own id/name.
-    return model_info.get("id") == model_id and model_info.get("name") == model_id
+    return (
+        model_info.get("id") == model_id or model_info.get("modelID") == model_id
+    ) and model_info.get("name") == model_id
 
 
 def read_opencode_provider_user_models(
@@ -903,8 +1095,8 @@ def read_opencode_provider_user_models(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     if probe.config is None:
         return {}
-    provider_map = probe.config.get("provider")
-    if not isinstance(provider_map, dict):
+    provider_map = iter_opencode_config_providers(probe.config)
+    if not provider_map:
         return {}
     provider_config = provider_map.get(provider_id)
     if not isinstance(provider_config, dict):
@@ -917,7 +1109,7 @@ def read_opencode_provider_user_models(
         if not isinstance(model_id, str) or not isinstance(model_info, dict):
             continue
         if _is_vibe_user_model(model_id, model_info):
-            out[model_id] = model_info
+            out[model_id] = normalize_opencode_model_entry(model_info)
     return out
 
 
@@ -930,8 +1122,8 @@ def read_opencode_custom_providers(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     if probe.config is None:
         return {}
-    provider_map = probe.config.get("provider")
-    if not isinstance(provider_map, dict):
+    provider_map = iter_opencode_config_providers(probe.config)
+    if not provider_map:
         return {}
     out: Dict[str, Dict[str, Any]] = {}
     for provider_id, provider_config in provider_map.items():
@@ -968,35 +1160,38 @@ def upsert_opencode_custom_provider(
     base_url = _normalize_base_url(base_url)
 
     config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
-    provider_map = config.get("provider")
-    provider_exists = isinstance(provider_map, dict) and provider_id in provider_map
+    merged_providers = iter_opencode_config_providers(config)
+    provider_exists = provider_id in merged_providers
     if not provider_exists and (
         is_reserved_opencode_provider_id(provider_id)
         or provider_id.startswith("avibe-")
     ):
         raise ValueError("provider_id already exists")
-    provider_config = _get_provider_config(config, provider_id)
     if provider_exists and get_opencode_custom_provider_adapter(
         provider_id,
-        provider_config,
+        merged_providers[provider_id],
     ) is None:
         raise ValueError("provider_id already exists")
 
-    options = provider_config.setdefault("options", {})
-    if not isinstance(options, dict):
-        raise ValueError(f"OpenCode provider '{provider_id}' options are not an object")
+    for block_key, settings_key, provider_config in _provider_write_targets(config, provider_id):
+        options = provider_config.setdefault(settings_key, {})
+        if not isinstance(options, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' {settings_key} are not an object")
 
-    provider_config["name"] = name
-    provider_config["npm"] = _CUSTOM_PROVIDER_ADAPTERS[adapter]
-    options["baseURL"] = base_url
-    provider_config[_CUSTOM_PROVIDER_META_KEY] = {
-        "custom": True,
-        "adapter": adapter,
-        "adapter_label": _CUSTOM_PROVIDER_LABELS[adapter],
-    }
-    models = provider_config.setdefault("models", {})
-    if not isinstance(models, dict):
-        raise ValueError(f"OpenCode provider '{provider_id}' models are not an object")
+        provider_config["name"] = name
+        if block_key == "providers":
+            provider_config["package"] = _CUSTOM_PROVIDER_ADAPTERS[adapter]
+        else:
+            provider_config["npm"] = _CUSTOM_PROVIDER_ADAPTERS[adapter]
+        options["baseURL"] = base_url
+        provider_config[_CUSTOM_PROVIDER_META_KEY] = {
+            "custom": True,
+            "adapter": adapter,
+            "adapter_label": _CUSTOM_PROVIDER_LABELS[adapter],
+        }
+        models = provider_config.setdefault("models", {})
+        if not isinstance(models, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' models are not an object")
     return _write_opencode_config(config, target_path)
 
 
@@ -1013,17 +1208,18 @@ def remove_opencode_custom_provider(
         return None
 
     config = probe.config
-    provider_map = config.get("provider")
-    if not isinstance(provider_map, dict):
+    merged = iter_opencode_config_providers(config).get(provider_id)
+    if not isinstance(merged, dict):
         return probe.path
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
-        return probe.path
-    if get_opencode_custom_provider_adapter(provider_id, provider_config) is None:
+    if get_opencode_custom_provider_adapter(provider_id, merged) is None:
         raise ValueError("Only custom providers can be removed")
-    provider_map.pop(provider_id, None)
-    if not provider_map:
-        config.pop("provider", None)
+    for block_key, _settings_key in _PROVIDER_NAMESPACES:
+        provider_map = config.get(block_key)
+        if not isinstance(provider_map, dict):
+            continue
+        provider_map.pop(provider_id, None)
+        if not provider_map:
+            config.pop(block_key, None)
     return _write_opencode_config(config, probe.path)
 
 
@@ -1039,31 +1235,45 @@ def upsert_opencode_provider_model(
     model_id = _normalize_model_id(model_id, provider_id=provider_id)
     config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
 
-    provider_config = _get_provider_config(config, provider_id)
-    variants = _normalize_reasoning_variants(
-        reasoning_efforts,
-        provider_id=provider_id,
-        provider_config=provider_config,
-    )
-    models = provider_config.setdefault("models", {})
-    if not isinstance(models, dict):
-        raise ValueError(f"OpenCode provider '{provider_id}' models are not an object")
+    merged_config = iter_opencode_config_providers(config).get(provider_id, {})
+    for block_key, _settings_key, provider_config in _provider_write_targets(config, provider_id):
+        variants = _normalize_reasoning_variants(
+            reasoning_efforts,
+            provider_id=provider_id,
+            provider_config=merged_config or provider_config,
+        )
+        models = provider_config.setdefault("models", {})
+        if not isinstance(models, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' models are not an object")
 
-    model_config = models.setdefault(model_id, {})
-    if not isinstance(model_config, dict):
-        raise ValueError(f"OpenCode provider '{provider_id}' model '{model_id}' is not an object")
+        model_config = models.setdefault(model_id, {})
+        if not isinstance(model_config, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' model '{model_id}' is not an object")
 
-    model_config.update(
-        {
-            "id": model_id,
-            "name": model_id,
-            _CUSTOM_PROVIDER_META_KEY: {"user_model": True},
-        }
-    )
-    if variants:
-        model_config["variants"] = variants
-    else:
-        model_config.pop("variants", None)
+        if block_key == "providers":
+            model_config.update(
+                {
+                    "modelID": model_id,
+                    "name": model_id,
+                    _CUSTOM_PROVIDER_META_KEY: {"user_model": True},
+                }
+            )
+            if variants:
+                model_config["variants"] = [{"id": vid} for vid in variants]
+            else:
+                model_config.pop("variants", None)
+        else:
+            model_config.update(
+                {
+                    "id": model_id,
+                    "name": model_id,
+                    _CUSTOM_PROVIDER_META_KEY: {"user_model": True},
+                }
+            )
+            if variants:
+                model_config["variants"] = variants
+            else:
+                model_config.pop("variants", None)
 
     return _write_opencode_config(config, target_path)
 
@@ -1083,18 +1293,21 @@ def remove_opencode_provider_model(
         return None
 
     config = probe.config
-    provider_map = config.get("provider")
-    if not isinstance(provider_map, dict):
+    targets = _existing_provider_targets(config, provider_id)
+    if not targets:
         return probe.path
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
+    changed = False
+    for _block_key, _settings_key, provider_config in targets:
+        models = provider_config.get("models")
+        if not isinstance(models, dict):
+            continue
+        if model_id in models:
+            models.pop(model_id, None)
+            changed = True
+            if not models:
+                provider_config["models"] = {}
+    if not changed:
         return probe.path
-    models = provider_config.get("models")
-    if not isinstance(models, dict):
-        return probe.path
-    models.pop(model_id, None)
-    if not models:
-        provider_config["models"] = {}
 
     _prune_empty_provider_config(config, provider_id)
     return _write_opencode_config(config, probe.path)
@@ -1109,14 +1322,12 @@ def upsert_opencode_provider_api_key(
 ) -> Path:
     active_logger = logger_instance or logger
     config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
-    provider_config = _get_provider_config(config, provider_id)
-
-    options = provider_config.setdefault("options", {})
-    if not isinstance(options, dict):
-        raise ValueError(f"OpenCode provider '{provider_id}' options are not an object")
-
-    options["apiKey"] = api_key
-    _ensure_custom_provider_meta(provider_id, provider_config)
+    for _block_key, settings_key, provider_config in _provider_write_targets(config, provider_id):
+        options = provider_config.setdefault(settings_key, {})
+        if not isinstance(options, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' {settings_key} are not an object")
+        options["apiKey"] = api_key
+        _ensure_custom_provider_meta(provider_id, provider_config)
     return _write_opencode_config(config, target_path)
 
 
@@ -1133,19 +1344,17 @@ def remove_opencode_provider_api_key(
         return None
 
     config = probe.config
-    provider_map = config.get("provider")
-    if not isinstance(provider_map, dict):
+    targets = _existing_provider_targets(config, provider_id)
+    if not targets:
         return probe.path
 
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
-        return probe.path
-
-    options = provider_config.get("options")
-    if isinstance(options, dict):
-        options.pop("apiKey", None)
-        if not options:
-            provider_config.pop("options", None)
+    for _block_key, _settings_key, provider_config in targets:
+        for key_name in ("options", "settings"):
+            options = provider_config.get(key_name)
+            if isinstance(options, dict):
+                options.pop("apiKey", None)
+                if not options:
+                    provider_config.pop(key_name, None)
 
     _prune_empty_provider_config(config, provider_id)
     return _write_opencode_config(config, probe.path)
@@ -1162,21 +1371,18 @@ def upsert_opencode_provider_base_url(
 
     OpenCode's own auth endpoint (``PUT /auth/{provider_id}``) only stores
     the API key; the per-provider ``baseURL`` lives in the user config
-    under ``provider.<id>.options.baseURL`` (the standard Vercel AI SDK
-    field name, capital URL). The Settings UI surfaces a Base URL input,
-    so we mirror the api-key helper to write that field through.
+    under ``provider.<id>.options.baseURL`` (V1) or
+    ``providers.<id>.settings.baseURL`` (V2).
     """
 
     active_logger = logger_instance or logger
     config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
-    provider_config = _get_provider_config(config, provider_id)
-
-    options = provider_config.setdefault("options", {})
-    if not isinstance(options, dict):
-        raise ValueError(f"OpenCode provider '{provider_id}' options are not an object")
-
-    options["baseURL"] = base_url
-    _ensure_custom_provider_meta(provider_id, provider_config)
+    for _block_key, settings_key, provider_config in _provider_write_targets(config, provider_id):
+        options = provider_config.setdefault(settings_key, {})
+        if not isinstance(options, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' {settings_key} are not an object")
+        options["baseURL"] = base_url
+        _ensure_custom_provider_meta(provider_id, provider_config)
     return _write_opencode_config(config, target_path)
 
 
@@ -1188,9 +1394,9 @@ def remove_opencode_provider_base_url(
 ) -> Optional[Path]:
     """Drop a provider's custom ``baseURL`` from ``opencode.json``.
 
-    Mirrors :func:`remove_opencode_provider_api_key`: prunes empty
-    ``options`` / provider / ``provider`` blocks so the file does not
-    accumulate empty scaffolding once every override is cleared.
+    Mirrors :func:`remove_opencode_provider_api_key`: removes across both V1
+    and V2 namespaces and prunes empty ``options`` / ``settings`` / provider
+    blocks so the file does not accumulate empty scaffolding.
     """
 
     active_logger = logger_instance or logger
@@ -1200,19 +1406,17 @@ def remove_opencode_provider_base_url(
         return None
 
     config = probe.config
-    provider_map = config.get("provider")
-    if not isinstance(provider_map, dict):
+    targets = _existing_provider_targets(config, provider_id)
+    if not targets:
         return probe.path
 
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
-        return probe.path
-
-    options = provider_config.get("options")
-    if isinstance(options, dict):
-        options.pop("baseURL", None)
-        if not options:
-            provider_config.pop("options", None)
+    for _block_key, _settings_key, provider_config in targets:
+        for key_name in ("options", "settings"):
+            options = provider_config.get(key_name)
+            if isinstance(options, dict):
+                options.pop("baseURL", None)
+                if not options:
+                    provider_config.pop(key_name, None)
 
     _prune_empty_provider_config(config, provider_id)
     return _write_opencode_config(config, probe.path)
@@ -1312,14 +1516,10 @@ def read_opencode_provider_base_url(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     if probe.config is None:
         return None
-    provider_map = probe.config.get("provider")
-    if not isinstance(provider_map, dict):
-        return None
+    provider_map = iter_opencode_config_providers(probe.config)
     provider_config = provider_map.get(provider_id)
     if not isinstance(provider_config, dict):
         return None
-    options = provider_config.get("options")
-    if not isinstance(options, dict):
-        return None
+    options = opencode_provider_settings(provider_config)
     value = options.get("baseURL")
     return value if isinstance(value, str) and value.strip() else None

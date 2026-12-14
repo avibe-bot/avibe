@@ -206,6 +206,7 @@ def bind_session(
     ttl_hours: int = BINDING_TTL_HOURS,
     extra_env: Mapping[str, str] | None = None,
     binding_token: str | None = None,
+    generation_id: str | None = None,
     replace_existing: bool = True,
     path: str | Path | None = None,
     message: object | None = None,
@@ -273,6 +274,8 @@ def bind_session(
             "expires_at": expires_at.isoformat(),
             "binding_token": token,
         }
+        if generation_id:
+            entry["generation_id"] = str(generation_id)
         if caller is not None:
             entry["caller_context"] = caller.to_metadata()
         sessions[session_id] = entry

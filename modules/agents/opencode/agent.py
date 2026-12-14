@@ -93,6 +93,7 @@ from .client_manager import OpenCodeRuntime
 from .message_processor import OpenCodeMessageProcessorMixin
 from .poll_loop import (
     OpenCodePollLoop,
+    restored_agent_session_id_from_poll_info,
     restored_context_from_poll_info,
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
@@ -104,13 +105,27 @@ from .server import (
     StopOutcome,
     OpenCodePromptRejectedError,
     OpenCodeRuntimeConfigInvalidError,
+    list_session_messages,
     native_part_id_for_attempt,
     other_runtimes_live_records,
 )
 from .session import (
     OpenCodeResumeUnavailableError,
     OpenCodeSessionManager,
+    newest_native_message_id,
+    read_continuity_checkpoint,
     requires_message_order_repair,
+    verify_session_checkpoint_history,
+    write_continuity_checkpoint,
+)
+from .v2_client import (
+    PROTOCOL_V1,
+    PROTOCOL_V2,
+    OpenCodeForkBoundaryUnavailableError,
+    OpenCodeHistoryContinuityError,
+    OpenCodePluginNotReadyError,
+    OpenCodeUnsupportedProtocolError,
+    OpenCodeV2ServerClient,
 )
 from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
 
@@ -243,6 +258,25 @@ class _OpenCodeSteerState:
     @property
     def native_turn_id(self) -> str:
         return f"opencode:{self.native_session_id}:{id(self.task)}"
+
+
+def _steering_read_boundary(
+    state: Optional[_OpenCodeSteerState],
+    *,
+    prefer_turn_baseline: bool = False,
+    fallback_poll: Any = None,
+) -> Optional[set[str]]:
+    """Choose the bounded V2 message-read stop boundary for steering or attempt reconciliation."""
+    if state is not None:
+        primary = state.baseline_message_ids if prefer_turn_baseline else state.awaiting_after_message_ids
+        secondary = state.awaiting_after_message_ids if prefer_turn_baseline else state.baseline_message_ids
+        if primary:
+            return set(primary)
+        if secondary:
+            return set(secondary)
+    if fallback_poll is not None and getattr(fallback_poll, "baseline_message_ids", None):
+        return set(fallback_poll.baseline_message_ids)
+    return None
 
 
 class _SteeringAwareOpenCodeServer:
@@ -464,14 +498,29 @@ class _SteeringAwareOpenCodeServer:
         self._state.terminal_status_failure_messages = [*messages, failure]
         return self._state.terminal_status_failure_messages
 
-    async def list_messages(self, session_id: str, directory: str) -> list[Dict[str, Any]]:
+    @property
+    def protocol(self) -> str:
+        return str(getattr(self._server, "protocol", PROTOCOL_V1))
+
+    async def list_messages(
+        self,
+        session_id: str,
+        directory: str,
+        *,
+        stop_at_ids: Optional[set[str]] = None,
+    ) -> list[Dict[str, Any]]:
         while True:
             wait_for_insert = False
             async with self._state.lock:
                 self.last_list_native_live = None
                 if self._state.terminal_status_failure_messages is not None:
                     return self._state.terminal_status_failure_messages
-                messages = await self._server.list_messages(session_id, directory)
+                messages = await list_session_messages(
+                    self._server,
+                    session_id,
+                    directory,
+                    stop_at_ids=stop_at_ids,
+                )
                 if self._has_pending_question_tool(messages):
                     self._state.closing = True
                     return messages
@@ -723,11 +772,21 @@ class _SteeringAwareOpenCodeServer:
                 session_id = str(kwargs_map.get("session_id") or "")
                 directory = str(kwargs_map.get("directory") or "")
                 if session_id and directory:
+                    stop_at_ids = _steering_read_boundary(self._state)
                     try:
-                        current = await self._server.list_messages(session_id, directory)
+                        current = await list_session_messages(
+                            self._server,
+                            session_id,
+                            directory,
+                            stop_at_ids=stop_at_ids,
+                        )
                     except Exception:
                         current = []
-                    snapshot_ids = self._message_ids(current)
+                    snapshot_ids = (
+                        set(self._state.baseline_message_ids)
+                        | set(self._state.awaiting_after_message_ids or ())
+                        | self._message_ids(current)
+                    )
             if snapshot_ids is not None:
                 self._state.awaiting_after_message_ids = set(snapshot_ids)
                 self._state.awaiting_user_text = prompt_text or None
@@ -992,6 +1051,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         working_directory: str,
         extra_env: dict[str, str],
         initially_bound: bool,
+        generation_id: str | None = None,
         message: Any = None,
         fallback_platform: str | None = None,
     ) -> None:
@@ -1036,6 +1096,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         working_dir=working_directory,
                         extra_env=extra_env,
                         binding_token=binding_token,
+                        generation_id=generation_id,
                         replace_existing=False,
                         **_binding_path_kwargs(binding_path),
                         message=message,
@@ -1230,6 +1291,85 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return f" {i18n_t('error.agentMemoryLimit', language)}"
         return ""
 
+    def _localized_opencode_error_text(self, error: BaseException) -> Optional[str]:
+        language = str(
+            getattr(getattr(self.controller, "config", None), "language", "en")
+            or "en"
+        )
+        if isinstance(error, OpenCodeUnsupportedProtocolError):
+            return i18n_t("error.opencodeUnsupportedProtocol", language, version=error.version)
+        if isinstance(error, OpenCodePluginNotReadyError):
+            return i18n_t("error.opencodePluginNotReady", language)
+        if isinstance(error, OpenCodeHistoryContinuityError):
+            if error.reason == "downgrade":
+                return i18n_t("error.opencodeHistoryDowngrade", language)
+            if error.reason in ("migration_incomplete", "migration_failed"):
+                return i18n_t("error.opencodeHistoryMigrationIncomplete", language)
+            return i18n_t("error.opencodeHistoryContinuityError", language)
+        if isinstance(error, OpenCodeForkBoundaryUnavailableError):
+            return i18n_t("error.opencodeForkBoundaryUnavailable", language)
+        return None
+
+    async def _record_continuity_checkpoint(
+        self,
+        agent_session_id: Optional[str],
+        native_session_id: str,
+        server: Any,
+        last_completed_message_id: Optional[str],
+    ) -> None:
+        if not agent_session_id or not native_session_id or not last_completed_message_id:
+            return
+        try:
+            await asyncio.to_thread(
+                write_continuity_checkpoint,
+                self.sessions,
+                agent_session_id,
+                native_session_id,
+                protocol=str(getattr(server, "protocol", PROTOCOL_V1)),
+                last_completed_message_id=str(last_completed_message_id),
+                backend=self.name,
+            )
+        except Exception:
+            logger.debug("Failed to persist OpenCode continuity checkpoint for %s", native_session_id, exc_info=True)
+
+    async def _capture_stopped_turn_continuity_evidence(
+        self,
+        *,
+        agent_session_id: Optional[str],
+        native_session_id: str,
+        directory: str,
+        server: Any,
+        baseline_message_ids: set[str],
+    ) -> None:
+        """Best-effort V2 continuity capture before retiring a cancelled/stopped turn."""
+        if (
+            not agent_session_id
+            or not native_session_id
+            or server is None
+            or getattr(server, "protocol", PROTOCOL_V1) != PROTOCOL_V2
+        ):
+            return
+        try:
+            messages = await asyncio.wait_for(
+                list_session_messages(
+                    server,
+                    native_session_id,
+                    directory,
+                    stop_at_ids=baseline_message_ids or None,
+                ),
+                timeout=2.0,
+            )
+        except Exception:
+            logger.debug(
+                "Could not capture V2 continuity evidence on stop for %s",
+                native_session_id,
+                exc_info=True,
+            )
+            return
+        native_id = newest_native_message_id(messages, baseline_message_ids)
+        if native_id:
+            await self._record_continuity_checkpoint(agent_session_id, native_session_id, server, native_id)
+
     def _server_start_error_display_text(
         self,
         error: BaseException,
@@ -1240,7 +1380,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             getattr(getattr(self.controller, "config", None), "language", "en")
             or "en"
         )
-        if isinstance(error, OpenCodeRuntimeConfigInvalidError):
+        localized = self._localized_opencode_error_text(error)
+        if localized is not None:
+            message = localized
+        elif isinstance(error, OpenCodeRuntimeConfigInvalidError):
             message = i18n_t("error.opencodeRuntimeConfigInvalid", language)
         elif isinstance(error, OpenCodeDirectoryBootstrapTimeoutError):
             message = i18n_t("error.opencodeDirectoryBootstrapTimeout", language)
@@ -1651,7 +1794,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # mislabeled as expiry. Route auth errors through the reset-OAuth flow
             # (which settles the dot itself); otherwise emit the error result here.
             logger.error(f"OpenCode session acquisition failed: {e}", exc_info=True)
-            message = f"OpenCode error: {type(e).__name__}: {e}".strip()
+            localized = self._localized_opencode_error_text(e)
+            message = f"❌ {localized}" if localized is not None else f"OpenCode error: {type(e).__name__}: {e}".strip()
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -1775,14 +1919,30 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     logger.debug("Failed to resolve OpenCode model variant support: %s", err)
 
             baseline_message_ids: set[str] = set()
-            baseline_messages = None
-            try:
-                baseline_messages = await server.list_messages(
-                    session_id=session_id,
-                    directory=request.working_path,
-                )
-            except Exception as err:
-                logger.debug(f"Failed to snapshot OpenCode messages before prompt: {err}")
+            target_agent_session_id = _target_agent_session_id(request)
+            is_v2_server = getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+            baseline_messages = await verify_session_checkpoint_history(
+                self.sessions,
+                target_agent_session_id,
+                session_id,
+                server,
+                request.working_path,
+                backend=self.name,
+            )
+            if baseline_messages is None:
+                try:
+                    baseline_messages = await list_session_messages(
+                        server,
+                        session_id,
+                        request.working_path,
+                        tail_only=is_v2_server,
+                    )
+                except Exception as err:
+                    if is_v2_server:
+                        raise RuntimeError(
+                            f"Could not establish OpenCode V2 message baseline before submitting prompt: {err}"
+                        ) from err
+                    logger.debug(f"Failed to snapshot OpenCode messages before prompt: {err}")
 
             if baseline_messages is not None:
                 if requires_message_order_repair(baseline_messages):
@@ -1798,9 +1958,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         request.working_path,
                         request.session_key,
                     )
-                    baseline_messages = await server.list_messages(
-                        session_id=session_id,
-                        directory=request.working_path,
+                    baseline_messages = await list_session_messages(
+                        server,
+                        session_id,
+                        request.working_path,
+                        tail_only=is_v2_server,
                     )
                 for message in baseline_messages:
                     message_id = message.get("info", {}).get("id")
@@ -1840,6 +2002,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     working_dir=request.working_path,
                     extra_env=binding_extra_env,
                     binding_token=binding_token,
+                    generation_id=getattr(server, "generation_id", None),
                     **_binding_path_kwargs(caller_context_binding_path),
                     # The creation origin travels with the identity: an OpenCode shell
                     # command running ``vibe task add`` sources this binding, and it is
@@ -1864,6 +2027,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     working_directory=request.working_path,
                     extra_env=binding_extra_env,
                     initially_bound=bool(binding_bound),
+                    generation_id=getattr(server, "generation_id", None),
                     message=request.context,
                     fallback_platform=platform,
                 )
@@ -2074,6 +2238,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         except asyncio.CancelledError:
             logger.info(f"OpenCode request cancelled for {request.base_session_id}")
+            if (
+                session_id
+                and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+                and native_start_phase != "before_write"
+            ):
+                await self._capture_stopped_turn_continuity_evidence(
+                    agent_session_id=(
+                        self._session_manager.get_agent_session_id(request.base_session_id)
+                        or _target_agent_session_id(request)
+                    ),
+                    native_session_id=session_id,
+                    directory=request.working_path,
+                    server=server,
+                    baseline_message_ids=baseline_message_ids,
+                )
             # A /stop is silent by design, so the ⏹️ replacing the 👀 is the only
             # thing that tells the user this turn ended on their command. Every
             # other cancellation (shutdown, clear_sessions, supersede) leaves the
@@ -2157,11 +2336,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             logger.error(f"OpenCode request failed: {error_text}", exc_info=True)
             await self.record_model_hub_native_failure(request.context, error_text)
-            try:
-                abort_server = poll_server or server
-                await abort_server.abort_session(session_id, request.working_path)
-            except Exception as abort_err:
-                logger.warning(f"Failed to abort OpenCode session after error: {abort_err}")
+            if native_start_phase != "before_write" and not isinstance(e, OpenCodeHistoryContinuityError):
+                try:
+                    abort_server = poll_server or server
+                    await abort_server.abort_session(session_id, request.working_path)
+                except Exception as abort_err:
+                    logger.warning(f"Failed to abort OpenCode session after error: {abort_err}")
 
             await self._remove_ack_reaction(request)
             if session_id and native_start_phase != "may_have_written":
@@ -2175,7 +2355,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
 
             refusal = launch_refusal_copy(self.controller, e)
-            if refusal is not None:
+            localized = self._localized_opencode_error_text(e)
+            if localized is not None:
+                display_text = f"❌ {localized}"
+            elif refusal is not None:
                 display_text = f"❌ {refusal}"
             else:
                 display_text = (
@@ -2333,8 +2516,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         reason="no_active_native_run",
                         backend=self.name,
                     )
+                stop_at_ids = _steering_read_boundary(state)
                 try:
-                    messages = await server.list_messages(native_session_id, directory)
+                    messages = await list_session_messages(
+                        server,
+                        native_session_id,
+                        directory,
+                        stop_at_ids=stop_at_ids,
+                    )
                     status = await server.get_session_status(native_session_id, directory)
                 except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError) as exc:
                     return steer_result(
@@ -2357,7 +2546,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         reason="native_session_idle",
                         backend=self.name,
                     )
-                before_insert = _SteeringAwareOpenCodeServer._message_ids(messages)
+                before_insert = (
+                    set(state.baseline_message_ids)
+                    | set(state.awaiting_after_message_ids or ())
+                    | _SteeringAwareOpenCodeServer._message_ids(messages)
+                )
                 prompt_text = self.render_input(message_with_files(request.text, request.files), request.input_metadata)
                 try:
                     prompt_kwargs = {
@@ -2370,6 +2563,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         "system": state.system,
                         "tools": {"question": False, "skill": False},
                     }
+                    if isinstance(server, OpenCodeV2ServerClient):
+                        prompt_kwargs["is_steer"] = True
                     if request.attempt_id:
                         prompt_kwargs["attempt_id"] = request.attempt_id
                     await server.prompt_async(
@@ -2517,10 +2712,42 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 backend=self.name,
             )
         native_part_id = native_part_id_for_attempt(request.attempt_id)
+        find_pending = getattr(server, "find_pending_attempt", None)
+        if callable(find_pending):
+            try:
+                pending_id = await find_pending(native_session_id, directory, request.attempt_id)
+            except Exception:
+                pending_id = None
+            if pending_id:
+                return steer_result(
+                    SteerOutcome.ACCEPTED,
+                    reason="native_attempt_inbox_found",
+                    backend=self.name,
+                    native_message_id=str(pending_id),
+                    native_part_id=native_part_id,
+                )
+        state = self._steering_states.get(base_session_id)
+        active_state = state if (state is not None and state.native_session_id == native_session_id) else None
+        fallback_poll = None
+        if active_state is None or (not active_state.baseline_message_ids and not active_state.awaiting_after_message_ids):
+            get_polls = getattr(self.sessions, "get_all_active_polls", None)
+            if callable(get_polls):
+                try:
+                    fallback_poll = (get_polls() or {}).get(native_session_id)
+                except Exception:
+                    fallback_poll = None
+        boundary_ids = _steering_read_boundary(
+            active_state,
+            prefer_turn_baseline=True,
+            fallback_poll=fallback_poll,
+        )
         try:
-            messages = await server.list_messages(
+            messages = await list_session_messages(
+                server,
                 native_session_id,
                 directory,
+                stop_at_ids=boundary_ids,
+                tail_only=boundary_ids is None,
             )
         except Exception as exc:  # noqa: BLE001 - absence is not negative proof
             return steer_result(
@@ -2580,6 +2807,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 opencode_session_id = req_info[0]
             # Read before the task settles: its cleanup unbinds the generation.
             generation = self._bound_generation(request.base_session_id)
+            active_poll_before_stop = None
+            stop_baseline_ids: set[str] = set()
+            stop_agent_session_id: Optional[str] = None
+            stop_directory = req_info[1] if req_info and len(req_info) >= 2 else request.working_path
+            if opencode_session_id and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+                get_polls = getattr(self.sessions, "get_all_active_polls", None)
+                active_poll_before_stop = (get_polls() or {}).get(opencode_session_id) if callable(get_polls) else None
+                if active_poll_before_stop is not None:
+                    stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
+                    stop_agent_session_id = (
+                        self._session_manager.get_agent_session_id(request.base_session_id)
+                        or restored_agent_session_id_from_poll_info(active_poll_before_stop)
+                        or _target_agent_session_id(request)
+                    )
             # Claimed BEFORE the abort: the request coroutine is what owns the 👀,
             # and its cancellation handler is the only place that trades it for the
             # ⏹️ receipt. The helper waits for any already-started steering write,
@@ -2616,6 +2857,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # Only reached with the intent still set if something above raised
                 # past the handlers; a claimed intent is already gone.
                 self._user_stopped_sessions.discard(request.base_session_id)
+
+            if opencode_session_id and generation is not None and active_poll_before_stop is not None:
+                await self._capture_stopped_turn_continuity_evidence(
+                    agent_session_id=stop_agent_session_id,
+                    native_session_id=opencode_session_id,
+                    directory=stop_directory,
+                    server=generation,
+                    baseline_message_ids=stop_baseline_ids,
+                )
 
             if (
                 opencode_session_id
@@ -2825,24 +3075,50 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             server: OpenCodeGeneration | None = None
             try:
                 try:
-                    binding = await self._bind_restored_poll(poll_info)
+                    binding = await self._acquire_restored_poll_binding(poll_info)
                     server = binding.generation.runtime
-                    messages = await server.list_messages(
-                        session_id=poll_info.opencode_session_id,
-                        directory=poll_info.working_path,
-                    )
+                    messages = await self._verify_restored_poll_messages(poll_info, server)
                 except RuntimeUnitStopping:
                     # OpenCode was disabled while restoring: the poll stays durable
                     # for the next controller that has OpenCode enabled.
                     continue
-                except _RestoredPollUnrecorded:
-                    # Still naming its old process, the poll waits for a later restore.
+                except OpenCodeHistoryContinuityError as err:
+                    # Proven stale/downgraded history must never rewrite durable
+                    # ownership, mark running, or retire the poll.
+                    logger.error(
+                        "Refusing to restore OpenCode session %s due to history continuity mismatch: %s",
+                        session_id,
+                        err,
+                    )
+                    await self._release_binding(binding)
                     self._polls_awaiting_restore.add(session_id)
                     continue
                 except Exception as err:
+                    if (
+                        server is not None
+                        and server.generation_id != _poll_generation_id(poll_info)
+                        and await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None
+                    ):
+                        logger.warning(
+                            "Deferring replacement OpenCode generation %s for %s until continuity can be verified: %s",
+                            server.generation_id,
+                            session_id,
+                            err,
+                        )
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
                     logger.warning(f"Failed to verify OpenCode session {session_id} for restoration: {err}")
                     messages = []
                     verification_unknown = True
+
+                if binding is not None:
+                    try:
+                        await self._record_restored_poll_generation(poll_info, binding)
+                    except _RestoredPollUnrecorded:
+                        # Still naming its old process, the poll waits for a later restore.
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
 
                 baseline_message_ids = set(poll_info.baseline_message_ids)
                 start_attempt_part_id = (
@@ -2860,6 +3136,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
                     for message in messages
                 )
+                if start_attempt_id and not start_attempt_found and not verification_unknown and server is not None:
+                    find_pending = getattr(server, "find_pending_attempt", None)
+                    if callable(find_pending):
+                        try:
+                            start_attempt_found = bool(
+                                await find_pending(
+                                    poll_info.opencode_session_id,
+                                    poll_info.working_path,
+                                    start_attempt_id,
+                                )
+                            )
+                        except Exception:
+                            verification_unknown = True
                 has_in_progress = False
                 last_assistant_finish = None
                 last_completed_assistant_index = -1
@@ -3170,6 +3459,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._session_generations[poll_info.base_session_id] = server
                     await server.mark_run_active(poll_info.opencode_session_id)
                     break
+                except (OpenCodeHistoryContinuityError, _RestoredPollUnrecorded):
+                    raise
                 except Exception:
                     if attempt + 1 >= registration_attempts:
                         raise
@@ -3266,9 +3557,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._restored_poll_servers.get(current_task) or server,
                 )
             )
-        except _RestoredPollUnrecorded:
+        except (OpenCodeHistoryContinuityError, _RestoredPollUnrecorded) as err:
             if restoration_registered:
                 raise
+            if isinstance(err, OpenCodeHistoryContinuityError):
+                logger.error(
+                    "Refusing to rebind OpenCode session %s due to history continuity mismatch: %s",
+                    poll_info.opencode_session_id,
+                    err,
+                )
             # Unregistered and still naming its old process, the poll stays
             # durable with its Turn live, and a later restore retries it.
             self._polls_awaiting_restore.add(poll_info.opencode_session_id)
@@ -3325,6 +3622,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         steer_state.closing = True
                     if self._steering_states.get(poll_info.base_session_id) is steer_state:
                         self._steering_states.pop(poll_info.base_session_id, None)
+                if interrupted and server is not None:
+                    await self._capture_stopped_turn_continuity_evidence(
+                        agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
+                        native_session_id=poll_info.opencode_session_id,
+                        directory=poll_info.working_path,
+                        server=server,
+                        baseline_message_ids=set(poll_info.baseline_message_ids or ()),
+                    )
                 if (terminal_poll_cleanup or interrupted) and server is not None:
                     await self._retire_active_poll(
                         server,
@@ -3362,8 +3667,46 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
 
-    async def _bind_restored_poll(self, poll_info) -> RuntimeBinding:
-        """Bind a restored poll to the generation whose process runs its native turn."""
+    def _restored_poll_continuity_checkpoint(self, poll_info) -> dict[str, Any] | None:
+        return read_continuity_checkpoint(
+            self.sessions,
+            restored_agent_session_id_from_poll_info(poll_info),
+            poll_info.opencode_session_id,
+            backend=self.name,
+        )
+
+    async def _verify_restored_poll_messages(
+        self,
+        poll_info,
+        server: OpenCodeGeneration,
+    ) -> list[dict[str, Any]]:
+        wait_mig = getattr(server, "wait_for_migration", None)
+        if callable(wait_mig):
+            await wait_mig()
+        # Keep the pre-turn read boundary separate from latest continuity evidence:
+        # stopping at a moved-forward checkpoint would omit the turn's user message
+        # (carrying delivery_start_attempt_id) while restoring an idle completed turn.
+        baseline_stop_ids = set(poll_info.baseline_message_ids) or None
+        messages = await list_session_messages(
+            server,
+            poll_info.opencode_session_id,
+            poll_info.working_path,
+            stop_at_ids=baseline_stop_ids,
+        )
+        await verify_session_checkpoint_history(
+            self.sessions,
+            restored_agent_session_id_from_poll_info(poll_info),
+            poll_info.opencode_session_id,
+            server,
+            poll_info.working_path,
+            already_read_messages=messages,
+            already_read_is_bounded=bool(baseline_stop_ids),
+            backend=self.name,
+        )
+        return messages
+
+    async def _acquire_restored_poll_binding(self, poll_info) -> RuntimeBinding:
+        """Bind or acquire the generation for a restored poll without mutating durable ownership."""
 
         await self._ensure_adopted()
         generation_id = _poll_generation_id(poll_info)
@@ -3380,12 +3723,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 None,
             )
         if generation is not None:
-            binding = await self._runtime.bind(generation)
-        else:
-            # No live process owns this run any more. Its messages are in the
-            # shared database, so the current generation reads and settles it.
-            _config, _overlay, spec, _settings = await self._prepare_launch()
-            binding = await self._runtime.acquire(spec)
+            return await self._runtime.bind(generation)
+        # No live process owns this run any more. Its messages are in the
+        # shared database, so the current generation reads and settles it.
+        _config, _overlay, spec, _settings = await self._prepare_launch()
+        return await self._runtime.acquire(spec)
+
+    async def _record_restored_poll_generation(self, poll_info, binding: RuntimeBinding) -> None:
+        """Persist replacement generation ownership after evidence verification succeeds."""
+
+        generation_id = _poll_generation_id(poll_info)
         bound_id = binding.generation.runtime.generation_id
         if bound_id != generation_id:
             # The poll names the process that now runs its native turn, so a
@@ -3407,6 +3754,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     exc_info=True,
                 )
                 raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
+
+    async def _bind_restored_poll(self, poll_info) -> RuntimeBinding:
+        """Bind a restored poll to a live generation, verifying continuity before rewriting ownership."""
+
+        binding = await self._acquire_restored_poll_binding(poll_info)
+        if await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None:
+            try:
+                await self._verify_restored_poll_messages(poll_info, binding.generation.runtime)
+            except OpenCodeHistoryContinuityError:
+                await self._release_binding(binding)
+                raise
+            except Exception as exc:
+                await self._release_binding(binding)
+                raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
+        await self._record_restored_poll_generation(poll_info, binding)
         return binding
 
     def _prepare_message_with_files(self, request: AgentRequest) -> str:

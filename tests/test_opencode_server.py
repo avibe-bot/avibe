@@ -161,7 +161,6 @@ class OpenCodeServerTests(unittest.IsolatedAsyncioTestCase):
                 "tools": {"bash": True, "skill": False},
                 "policies": [
                     {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
-                    {"action": "mcp.use", "resource": "*", "effect": "deny"},
                 ],
             },
         )
