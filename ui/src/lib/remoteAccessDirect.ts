@@ -10,6 +10,18 @@ export type DeviceUsing =
   | { kind: 'relay'; rttMs: number | null }
   | { kind: 'lan' | 'punched' | 'direct'; family: 'ipv4' | 'ipv6'; rttMs: number | null };
 
+/** A live direct or relay path reported by the App itself. */
+export type DeviceDirectPath = Exclude<DeviceUsing, { kind: 'tunnel' }>;
+
+function snapshotDirectPath(snapshot: NativeDirectPathSnapshot): DeviceDirectPath | null {
+  if (snapshot.path === 'relay') return { kind: 'relay', rttMs: snapshot.rttMs };
+  if (snapshot.path === 'ipv4' || snapshot.path === 'ipv6') {
+    const kind = snapshot.scope === 'local' ? 'lan' : snapshot.scope === 'global' ? 'punched' : 'direct';
+    return { kind, family: snapshot.path, rttMs: snapshot.rttMs };
+  }
+  return null;
+}
+
 /**
  * In the App: what this page is using. Whether it is on the direct ingress
  * comes from the instance, for its live stream and its latest request
@@ -30,12 +42,22 @@ export function deviceUsing(
   if (pageVia === 'other') {
     return { kind: 'tunnel', relayUp: snapshot.preferred === 'direct' && snapshot.path === 'relay' };
   }
-  if (snapshot.path === 'relay') return { kind: 'relay', rttMs: snapshot.rttMs };
-  if (snapshot.path === 'ipv4' || snapshot.path === 'ipv6') {
-    const kind = snapshot.scope === 'local' ? 'lan' : snapshot.scope === 'global' ? 'punched' : 'direct';
-    return { kind, family: snapshot.path, rttMs: snapshot.rttMs };
-  }
-  return null;
+  return snapshotDirectPath(snapshot);
+}
+
+/**
+ * When this page's own requests/stream are still going over the Cloudflare tunnel
+ * (`pageVia === 'other'`) even though the App itself already has a live direct or
+ * relay path (`preferred === 'direct'`), returns that App path so the Devices card
+ * can say so plainly. Null otherwise.
+ */
+export function appDirectWhileOnTunnel(
+  snapshot: NativeDirectPathSnapshot | null,
+  pageVia: LiveStreamVia,
+  appReportsPath: boolean,
+): DeviceDirectPath | null {
+  if (!appReportsPath || !snapshot || pageVia !== 'other' || snapshot.preferred !== 'direct') return null;
+  return snapshotDirectPath(snapshot);
 }
 
 const usingNameKeys = {
@@ -46,7 +68,7 @@ const usingNameKeys = {
 } as const satisfies Record<string, TranslationKey>;
 
 /**
- * The device line: 「本设备正在使用：」 and the path in use by name, then its
+ * The device line: 「本设备：」 and the path in use by name, then its
  * address family and its round trip when the App measured one.
  */
 export function deviceUsingText(t: TFunction, using: DeviceUsing): string {

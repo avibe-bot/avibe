@@ -101,8 +101,9 @@ export function computeDevicesTimeDisplayKey(
   activity: readonly DeviceActivity[],
   unlinkedHealth: readonly UnlinkedHealth[],
   now: number,
+  hasMeasuredAt = false,
 ): string {
-  let hasDated = activity.length > 0 || unlinkedHealth.some((item) => Boolean(item.lastSeenAt));
+  let hasDated = hasMeasuredAt || activity.length > 0 || unlinkedHealth.some((item) => Boolean(item.lastSeenAt));
   const agoBuckets: string[] = [];
   for (let i = 0; i < devices.length; i += 1) {
     const d = devices[i];

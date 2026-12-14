@@ -4247,7 +4247,7 @@
     "diagnosticVersion": "{{version}}",
     "direct": {
       "label": "Direct",
-      "using": "This device is using: {{path}}",
+      "using": "This device: {{path}}",
       "usingTunnel": "Cloudflare tunnel",
       "usingTunnelRelayUp": "Cloudflare tunnel (relay available, but slower)",
       "usingRelay": "Relay",
@@ -9399,7 +9399,8 @@
       "tunnelUnknown": "The connection's state cannot be read right now",
       "optimizing": "Connected; optimizing the route",
       "connecting": "Connecting…",
-      "connected": "Connected"
+      "connected": "Connected",
+      "appDirectPageTunnel": "The App is already on {{path}}; this page is still using the Cloudflare tunnel. Reopen the App to return to direct."
     },
     "claim": {
       "account": "Account",

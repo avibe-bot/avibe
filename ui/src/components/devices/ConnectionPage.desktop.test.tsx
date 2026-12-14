@@ -88,7 +88,7 @@ describe('ConnectionPage · in an Avibe Desktop window of another computer\'s in
 
     expect(await screen.findByText('这台设备')).toBeTruthy();
     // The desktop core measures no round trip: the path and its family, nothing else.
-    await waitFor(() => expect(screen.getByText('本设备正在使用：局域网直连 · IPv4')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('本设备：局域网直连 · IPv4')).toBeTruthy());
     // The choice is the window's own, read through its bridge. The shell is at `directPreference`
     // 2 and the instance has direct on: 「仅直连和中继」 is offered, and the hint says that the
     // desktop app sets it back itself.
@@ -127,7 +127,7 @@ describe('ConnectionPage · in an Avibe Desktop window of another computer\'s in
     install(said('relay'));
     // The stream came in by the direct ingress, as a relayed one does.
     await mount('direct');
-    await waitFor(() => expect(screen.getByText('本设备正在使用：中继')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('本设备：中继')).toBeTruthy());
     const direct = screen.getByRole('switch', { name: '直连' }).closest('div')!.parentElement!;
     expect(direct.textContent).not.toContain('使用中');
     // This instance reports no relay row, so nothing carries the mark.
@@ -139,21 +139,21 @@ describe('ConnectionPage · in an Avibe Desktop window of another computer\'s in
     // the connection they had.
     install(said('ipv4', 'local'));
     await mount('direct', 'other');
-    await waitFor(() => expect(screen.getByText('本设备正在使用：Cloudflare 隧道')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('本设备：Cloudflare 隧道')).toBeTruthy());
     expect(document.body.textContent).not.toContain('使用中');
     cleanup();
     // On a relay-only network the same: the relay carries the stream, the tunnel the requests.
     install(said('relay'));
     await mount('direct', 'other');
-    await waitFor(() => expect(screen.getByText(/^本设备正在使用：Cloudflare 隧道/)).toBeTruthy());
-    expect(document.body.textContent).not.toContain('本设备正在使用：中继');
+    await waitFor(() => expect(screen.getByText(/^本设备：Cloudflare 隧道/)).toBeTruthy());
+    expect(document.body.textContent).not.toContain('本设备：中继');
   });
 
   it('says the tunnel where the window has no route of its own', async () => {
     install(said(null));
     await mount('other');
     expect(await screen.findByText('这台设备')).toBeTruthy();
-    await waitFor(() => expect(screen.getByText('本设备正在使用：Cloudflare 隧道')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('本设备：Cloudflare 隧道')).toBeTruthy());
   });
 
   it('is as in a browser where the shell gives the page no bridge', async () => {
@@ -162,6 +162,6 @@ describe('ConnectionPage · in an Avibe Desktop window of another computer\'s in
     expect(native.nativeDirectAvailable()).toBe(false);
     expect(await screen.findByText(/浏览器只走 Cloudflare 隧道/)).toBeTruthy();
     expect(screen.queryByText('这台设备')).toBeNull();
-    expect(document.body.textContent).not.toContain('本设备正在使用');
+    expect(document.body.textContent).not.toContain('本设备：');
   });
 });

@@ -2,7 +2,7 @@
 // `DevicesPageView`. Every change goes to the instance and the page then reads again; nothing
 // is shown as done before the instance said so. Routes: `/settings/remote-access` (the page) and
 // `/settings/remote-access/activity` (the full list).
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 
@@ -11,10 +11,15 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { hasDesktopClient } from '@/desktop/bridge';
 import { useDesktopClaimRequest } from '@/desktop/useDesktopClaimRequest';
 import { useToast } from '@/context/ToastContext';
+import { pageVia as readPageVia, subscribePageVia } from '@/lib/liveStreamVia';
+import { nativeDirectAvailable, nativeDirectPathReported } from '@/lib/native';
+import { measureNativeDirect, nativeDirectMeasureAvailable, type DirectMeasurement } from '@/lib/nativeDirectMeasure';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { openLinkInNewContext } from '@/lib/pwaNavigation';
+import { appDirectWhileOnTunnel, deviceUsing } from '@/lib/remoteAccessDirect';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { copyTextToClipboard } from '@/lib/utils';
+import { useNativeDirectPath } from '../remoteAccess/useNativeDirectPath';
 import { DevicesApiError, LostAnswer, devicesApi as api } from './api';
 import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
@@ -23,7 +28,7 @@ import { deviceName } from './format';
 import { AVIBE_DOWNLOAD_URL, CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_ACTIVITY_PATH, DEVICES_PATH, NAME_WITH_ORIGINAL_ACCOUNT, instanceUrl } from './paths';
 import { functionOffNeedsConfirm, turnOffNeedsConfirm } from './rules';
 import type {
-  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach,
+  AddKind, ClaimProblem, Device, DeviceActivity, DevicesConfirm, FunctionKind, Reach, ThisDeviceMeasure, ThisDeviceRoute,
 } from './types';
 import { useClaimFlow, type ClaimEnd } from './useClaimFlow';
 import { useNow } from './useNow';
@@ -298,9 +303,69 @@ export function DevicesPage() {
     }
   }, [loadingOlder, nextCursor]);
 
+  const pageVia = useSyncExternalStore(subscribePageVia, readPageVia, () => null);
+  const nativePath = useNativeDirectPath(pageVia);
+  const hasNativeDirect = nativeDirectAvailable();
+  const hasNativePathReported = nativeDirectPathReported();
+  const canMeasure = nativeDirectMeasureAvailable();
+  const nativePreferred = nativePath?.preferred ?? null;
+  const nativePathKind = nativePath?.path ?? null;
+  const nativeScope = nativePath?.scope ?? null;
+  const nativeRttMs = nativePath?.rttMs ?? null;
+
   // Once remote access was turned off from afar, the list on the page is the last one read: the
   // connections it names are the ones that were just closed, so no path is said for them.
   const closed = problem === 'offFromAfar' || problem === 'closedFromAfar';
+  const thisDeviceRoute = useMemo<ThisDeviceRoute | undefined>(() => {
+    if (!hasNativeDirect || closed) return undefined;
+    const snap = nativePreferred === null
+      ? null
+      : { preferred: nativePreferred, path: nativePathKind, scope: nativeScope, rttMs: nativeRttMs, lastConnection: null };
+    const using = deviceUsing(snap, pageVia, hasNativePathReported);
+    if (!using) return undefined;
+    const appDirect = appDirectWhileOnTunnel(snap, pageVia, hasNativePathReported);
+    return appDirect ? { using, appDirect } : { using };
+  }, [closed, hasNativeDirect, hasNativePathReported, nativePathKind, nativePreferred, nativeRttMs, nativeScope, pageVia]);
+
+  // In-place speed test (shipped `direct.measure`): runs automatically ONCE when the Devices page
+  // opens in the App, never polled; manual ↻ runs again; at most one measurement in flight; ignores
+  // results after unmount.
+  const [measurement, setMeasurement] = useState<{ running?: boolean; result?: DirectMeasurement; error?: 'busy' | 'failed' }>({});
+  const measureAliveRef = useRef(true);
+  const measuringRef = useRef(false);
+  const autoMeasuredRef = useRef(false);
+  useEffect(() => {
+    measureAliveRef.current = true;
+    return () => {
+      measureAliveRef.current = false;
+    };
+  }, []);
+  const handleMeasureRoute = useCallback(() => {
+    if (!nativeDirectMeasureAvailable() || measuringRef.current) return;
+    measuringRef.current = true;
+    setMeasurement((current) => ({ result: current.result, running: true }));
+    void measureNativeDirect()
+      .catch(() => 'failed' as const)
+      .then((answer) => {
+        measuringRef.current = false;
+        if (!measureAliveRef.current) return;
+        setMeasurement((current) => (typeof answer === 'string' ? { result: current.result, error: answer } : { result: answer }));
+      });
+  }, []);
+  useEffect(() => {
+    if (!thisDeviceRoute || !canMeasure || autoMeasuredRef.current) return;
+    autoMeasuredRef.current = true;
+    handleMeasureRoute();
+  }, [canMeasure, handleMeasureRoute, thisDeviceRoute]);
+  const thisDeviceMeasure = useMemo<ThisDeviceMeasure | undefined>(() => {
+    if (!thisDeviceRoute) return undefined;
+    return {
+      available: canMeasure,
+      running: measurement.running,
+      result: measurement.result,
+      error: measurement.error,
+    };
+  }, [canMeasure, measurement.error, measurement.result, measurement.running, thisDeviceRoute]);
   const devices = useMemo<Device[]>(
     () => enrichDevicesWithActivity(snapshot.devices, activity, closed),
     [activity, closed, snapshot.devices],
@@ -677,14 +742,16 @@ export function DevicesPage() {
   const handleBack = useCallback(() => go(DEVICES_PATH), [go]);
 
   const timeDisplayKey = useMemo(
-    () => computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now),
-    [activity, devices, now, snapshot.unlinkedHealth],
+    () => computeDevicesTimeDisplayKey(devices, activity, snapshot.unlinkedHealth, now, Boolean(measurement.result)),
+    [activity, devices, measurement.result, now, snapshot.unlinkedHealth],
   );
 
   return (
     <MemoDevicesPageView
       timeDisplayKey={timeDisplayKey}
       reach={reach}
+      thisDeviceRoute={thisDeviceRoute}
+      thisDeviceMeasure={thisDeviceMeasure}
       devices={devices}
       list={listRead === 'known' ? undefined : listRead}
       activity={activity}
@@ -692,6 +759,7 @@ export function DevicesPage() {
       operate={operate}
       optimize={operate ? stableOptimize : undefined}
       onOptimizeRoute={optimizeRoute}
+      onMeasureRoute={handleMeasureRoute}
       viewerAccount={selfAccount}
       bulk={snapshot.bulk}
       unlinkedHealth={snapshot.unlinkedHealth}

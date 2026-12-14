@@ -690,6 +690,7 @@
     "devices.reach.optimizing",
     "devices.reach.connecting",
     "devices.reach.connected",
+    "devices.reach.appDirectPageTunnel",
     "devices.claim.suffix",
     "devices.claim.cancelOther",
     "devices.list.mine",

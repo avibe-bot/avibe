@@ -5,10 +5,11 @@
 // Whatever an older or newer instance answers that this page does not know is carried as
 // `unknown`, and said as unknown: never as success.
 import type { RemoteAccessSettings, TunnelNetworkInterface } from '@/context/ApiContext';
-import type { DeviceUsing } from '@/lib/remoteAccessDirect';
+import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
+import type { DeviceDirectPath, DeviceUsing } from '@/lib/remoteAccessDirect';
 
 /** The paths a device reaches this Avibe on, by their shipped names (`remoteAccess.direct.using*`). */
-export type PathKind = 'tunnel' | 'lan' | 'punched' | 'relay';
+export type PathKind = 'tunnel' | 'lan' | 'punched' | 'direct' | 'relay';
 export type IpFamily = 'ipv4' | 'ipv6';
 
 /** `other`: a kind this page does not know yet. It is still a device that can open this Avibe. */
@@ -400,4 +401,21 @@ export type UnbindConfirmState = {
   busy?: boolean;
 };
 
-export type { DeviceUsing };
+/** This device's own live route on the Devices page (`ui/design: settings/devices-route/*`). */
+export type ThisDeviceRoute = {
+  /** What this page itself is using right now. */
+  using: DeviceUsing;
+  /** When `using.kind === 'tunnel'` while the App itself is already on a direct or relay path. */
+  appDirect?: DeviceDirectPath | null;
+};
+
+/** In-place speed test state for this device on the Devices page (`direct.measure`). */
+export type ThisDeviceMeasure = {
+  /** The shell supports `direct.measure` (`directMeasure` 1). */
+  available: boolean;
+  running?: boolean;
+  result?: DirectMeasurement;
+  error?: 'busy' | 'failed';
+};
+
+export type { DeviceDirectPath, DeviceUsing };
