@@ -1,0 +1,150 @@
+package bot.avibe.android
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
+
+internal class InstanceWebView(
+    context: Context,
+    private val origin: WebOrigin,
+    private val policy: NavigationPolicy,
+    enableBridge: Boolean,
+    private val openExternal: (String) -> Boolean,
+    private val showUnsupportedSignIn: () -> Unit,
+    private val showLoadFailure: () -> Unit,
+) {
+    val view = WebView(context)
+    private var committedOrigin: WebOrigin? = null
+    private var destroyed = false
+    private var rendererGone = false
+    private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin }, openExternal)
+    val bridgeInstalled: Boolean
+
+    init {
+        configure()
+        bridgeInstalled = enableBridge && bridge.install()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled") // The selected Avibe Web UI is a JavaScript app.
+    private fun configure() {
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            javaScriptCanOpenWindowsAutomatically = false
+            // Treat ordinary user-initiated target=_blank links as top-level navigation.
+            setSupportMultipleWindows(false)
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                if (!request.isForMainFrame) return !isFrameUrl(request.url)
+                return when (policy.destination(url)) {
+                    Destination.INSTANCE, Destination.AUTHENTICATION -> false
+                    Destination.EXTERNAL -> {
+                        if (request.hasGesture() && committedOrigin != null) openExternal(url)
+                        true
+                    }
+                    Destination.UNSUPPORTED_SIGN_IN -> {
+                        showUnsupportedSignIn()
+                        true
+                    }
+                    Destination.BLOCKED -> true
+                }
+            }
+
+            // WebView does not call shouldOverrideUrlLoading for POST. Enforce
+            // the main-frame allowlist on initial network requests as well.
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val url = request.url.toString()
+                val foreignFixtureRequest = BuildConfig.LOCAL_FIXTURE && request.url.host != "127.0.0.1"
+                val disallowedMainFrame = request.isForMainFrame && !policy.isEmbedded(url)
+                if (!foreignFixtureRequest && !disallowedMainFrame) return null
+                return WebResourceResponse(
+                    "text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(byteArrayOf()),
+                )
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                committedOrigin = null
+                bridge.clearDocument()
+                if (!policy.isEmbedded(url)) fail()
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                if (policy.isEmbedded(url)) {
+                    committedOrigin = WebOrigin.fromUrl(url)
+                } else {
+                    fail()
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) fail()
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                rendererGone = true
+                showLoadFailure()
+                return true
+            }
+        }
+    }
+
+    fun load() = view.loadUrl("${origin.url}/")
+
+    fun goBack(): Boolean {
+        val history = view.copyBackForwardList()
+        val index = history.currentIndex
+        val previous = if (index > 0) history.getItemAtIndex(index - 1)?.url else null
+        if (committedOrigin != origin || !policy.allowsBack(view.url, previous)) return false
+        view.goBack()
+        return true
+    }
+
+    fun foreground() {
+        if (committedOrigin == origin) bridge.emit("app.foreground")
+        view.onResume()
+    }
+
+    fun background() {
+        if (committedOrigin == origin) bridge.emit("app.background")
+        view.onPause()
+    }
+
+    fun close() {
+        destroyed = true
+        if (!rendererGone) {
+            view.stopLoading()
+            bridge.close()
+        }
+        view.destroy()
+    }
+
+    private fun fail() {
+        if (destroyed) return
+        committedOrigin = null
+        view.stopLoading()
+        view.post { if (!destroyed) showLoadFailure() }
+    }
+
+    private fun isFrameUrl(url: Uri): Boolean = url.scheme in setOf("https", "http", "about", "blob", "data")
+
+}

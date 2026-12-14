@@ -1,0 +1,90 @@
+(() => {
+  'use strict';
+  if (window.top !== window || location.origin !== __AVIBE_ORIGIN__) return;
+  const port = window.avibeNativePort;
+  if (!port || typeof port.postMessage !== 'function') return;
+
+  const metadata = __AVIBE_METADATA__;
+  const pending = new Map();
+  const listeners = new Map();
+  let nextId = 0;
+
+  port.onmessage = ({ data }) => {
+    let reply;
+    try {
+      reply = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (reply === null || typeof reply !== 'object') return;
+    if (typeof reply.event === 'string') {
+      const handlers = listeners.get(reply.event);
+      if (handlers) {
+        for (const handler of [...handlers]) {
+          if (handlers.has(handler)) {
+            try {
+              handler(reply.payload);
+            } catch (error) {
+              console.error(error);
+            }
+          }
+        }
+      }
+      return;
+    }
+    const request = pending.get(reply.id);
+    if (!request) return;
+    pending.delete(reply.id);
+    window.clearTimeout(request.timeout);
+    if (reply.ok === true) request.resolve(reply.result);
+    else request.reject(reply.error);
+  };
+
+  function call(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = String(++nextId);
+      let data;
+      try {
+        data = JSON.stringify({ id, method, params });
+      } catch {
+        reject({ code: 'invalid_request', message: 'Unable to encode native request.' });
+        return;
+      }
+      const timeout = window.setTimeout(() => {
+        pending.delete(id);
+        reject({ code: 'unavailable', message: 'The native app did not answer.' });
+      }, 10000);
+      pending.set(id, { resolve, reject, timeout });
+      try {
+        port.postMessage(data);
+      } catch {
+        pending.delete(id);
+        window.clearTimeout(timeout);
+        reject({ code: 'unavailable', message: 'The native app is unavailable.' });
+      }
+    });
+  }
+
+  function on(event, handler) {
+    let handlers = listeners.get(event);
+    if (!handlers) {
+      handlers = new Set();
+      listeners.set(event, handlers);
+    }
+    handlers.add(handler);
+    return () => {
+      handlers.delete(handler);
+      if (handlers.size === 0 && listeners.get(event) === handlers) listeners.delete(event);
+    };
+  }
+
+  Object.freeze(metadata.capabilities);
+  Object.defineProperty(window, 'avibeNative', {
+    value: Object.freeze({ ...metadata, call, on }),
+  });
+  // Each document gets its own reply proxy. Re-register after a history restore.
+  function register() {
+    port.postMessage(JSON.stringify({ subscribe: true }));
+  }
+  window.addEventListener('pageshow', register);
+})();
