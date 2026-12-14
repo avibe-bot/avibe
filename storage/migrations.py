@@ -232,6 +232,7 @@ HEAD_TABLES = (
         "payload_blobs",
         "session_prompt_overrides",
         "device_channel_link_kinds",
+        "browser_handover_requests",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {

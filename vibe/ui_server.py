@@ -232,6 +232,12 @@ class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            from vibe.ui_browser_channel_routes import refuse_upgrade
+
+            if refuse_upgrade(scope):
+                await send({"type": "websocket.close", "code": 1008})
+                return
         if device_channel_release.SHIPS_V1:
             from vibe.ui_device_channel_routes import guard_workbench_document
             send = guard_workbench_document(scope, send)
@@ -250,6 +256,9 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
+    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+        from vibe.ui_browser_channel_routes import register_browser_channel_routes
+        register_browser_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 register_assistant_routes(app)
@@ -2670,7 +2679,11 @@ def enforce_remote_access_cookie():
     channel_route = False
     if device_channel_release.SHIPS_V1:
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
-        channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
+        from vibe.ui_browser_channel_routes import TICKET_ROUTE
+        route = (request.method, request.path)
+        channel_route = route in CHANNEL_NATIVE_ROUTES or (
+            device_channel_release.SHIPS_BROWSER_CONNECTION and route == TICKET_ROUTE
+        )
     if channel_route or is_device_route(request.method, request.path):
         if channel_route:
             canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')

@@ -200,6 +200,11 @@ def create_app(
         manager = SessionTurnManager(controller)
         controller.session_turns = manager
     manager.bind_context(_build_session_context)
+    from core import device_channel_release
+    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+        from core.browser_channel_ipc import register_browser_channel_ipc
+
+        register_browser_channel_ipc(app, manager, _bounded_json_object)
 
     from core.computer_script_sessions import (
         ComputerScriptSessionError,

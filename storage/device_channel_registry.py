@@ -285,10 +285,10 @@ def known_device(conn, credential, now, *, expected_kind=None):
         raise MobileError('instance_eligibility_unavailable', 503)
     if row['link_state'] != 'usable':
         raise MobileError('link_revoked', 403)
+    device_kind = _link_kind(conn, row)
+    if device_kind != (expected_kind or 'iphone_app'):
+        raise MobileError('device_kind_mismatch', 403)
     if expected_kind is not None:
-        device_kind = _link_kind(conn, row)
-        if device_kind != expected_kind:
-            raise MobileError('device_kind_mismatch', 403)
         row = {**row, 'device_kind': device_kind}
     return row
 
@@ -372,7 +372,7 @@ def _consume(conn, code):
 
 
 def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False,
-                    device_kind='iphone_app'):
+                    device_kind='iphone_app', digest_only=False):
     try:
         code = known_code(conn, code_value, now, kind=_admission_kind(device_kind))
     except MobileError as error:
@@ -386,8 +386,15 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False,
         if mismatched is not None:
             raise MobileError('device_kind_mismatch', 403) from None
         raise
-    candidate_digest = digest(candidate)
+    if digest_only:
+        if not isinstance(candidate, str) or not TOKEN.fullmatch(candidate):
+            raise MobileError('invalid_payload')
+        candidate_digest = base64.urlsafe_b64decode(candidate + '=').hex()
+    else:
+        candidate_digest = digest(candidate)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(candidate_digest)).decode().rstrip('=')
+    if digest_only and candidate != challenge:
+        raise MobileError('invalid_payload')
     if not isinstance(code['challenge'], str) or not TOKEN.fullmatch(code['challenge']):
         raise MobileError('registry_unavailable', 503)
     if not secrets.compare_digest(challenge, code['challenge']):
@@ -419,9 +426,9 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False,
     return code, candidate_digest
 
 
-def redeem(conn, owner, code_value, candidate, prior, now, *, device_kind='iphone_app'):
+def redeem(conn, owner, code_value, candidate, prior, now, *, device_kind='iphone_app', digest_only=False):
     code, candidate_digest = precheck_redeem(
-        conn, code_value, candidate, prior, now, device_kind=device_kind,
+        conn, code_value, candidate, prior, now, device_kind=device_kind, digest_only=digest_only,
     )
     return _install_link(conn, owner, code, candidate_digest, now, device_kind=device_kind)
 
