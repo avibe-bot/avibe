@@ -516,6 +516,7 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
     commands = []
     events = []
     install_name = {"value": "@rpath/libopus.0.dylib"}  # What the verifier rejects without normalization.
+    signed = {"value": False}
     tree = tmp_path / "opus-1.5.2"
     tree.mkdir()
     (tree / "COPYING").write_text("Opus licence and patent notices")
@@ -529,11 +530,15 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
             (prefix / "lib" / "libopus.0.dylib").write_bytes(b"\xcf\xfa\xed\xfe codec")
         elif command[0] == "install_name_tool":
             install_name["value"] = command[2]
+        elif command[:2] == ["codesign", "--force"]:
+            assert install_name["value"] == builder._VOICE_CODEC_INSTALL_NAME
+            signed["value"] = True
 
     verified = []
 
     def fake_verified(library, **expected):
         assert install_name["value"] == builder._VOICE_CODEC_INSTALL_NAME
+        assert signed["value"] is True
         events.append(["verify", str(library)])
         verified.append((library, expected))
 
@@ -556,10 +561,10 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
     assert "-install_name,@rpath/libopus.dylib" in env["LDFLAGS"]
     library = payload / "python" / "lib" / "avibe-voice-codec" / "libopus.dylib"
     assert library.read_bytes().endswith(b"codec")
-    # The copied library is normalized, then verified, then signed before it enters the bundle.
+    # The copied library is normalized, then signed, then verified before it enters the bundle.
     normalizer = ["install_name_tool", "-id", "@rpath/libopus.dylib", str(library)]
     signature = ["codesign", "--force", "--sign", "-", str(library)]
-    assert events[-3:] == [normalizer, ["verify", str(library)], signature]
+    assert events[-3:] == [normalizer, signature, ["verify", str(library)]]
     assert verified == [(library, {"arch": "arm64", "minimum": "11.0", "version": "1.5.2"})]
     assert (payload / "licenses" / "opus-COPYING").read_text() == "Opus licence and patent notices"
 

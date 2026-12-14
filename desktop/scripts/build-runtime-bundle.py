@@ -516,10 +516,10 @@ def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], c
     # libtool appends its own prefix-qualified install name after LDFLAGS. Normalize the copied
     # library before the verifier reads it and before any signature is applied.
     run(["install_name_tool", "-id", _VOICE_CODEC_INSTALL_NAME, str(library)])
-    _voice_codec_verified(library, arch=arch, minimum=minimum, version=source["version"])
-    # Like every other Runtime Mach-O it carries a signature before the tree is signed: ad-hoc here,
-    # replaced by the release (or acceptance) identity when the Runtime is signed.
+    # Normalize first, then establish the ad-hoc signature the load probe needs. Nothing mutates the
+    # Mach-O after this point; the release (or acceptance) signer replaces this signature later.
     run(["codesign", "--force", "--sign", "-", str(library)])
+    _voice_codec_verified(library, arch=arch, minimum=minimum, version=source["version"])
     licenses = payload / "licenses"
     licenses.mkdir(exist_ok=True)
     shutil.copy2(copying, licenses / "opus-COPYING")
