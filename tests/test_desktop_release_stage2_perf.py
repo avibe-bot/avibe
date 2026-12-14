@@ -6,7 +6,10 @@ from email.message import Message
 import http.client
 import io
 import json
+import os
+import re
 import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.request
@@ -16,6 +19,7 @@ import pytest
 
 from scripts import desktop_release as release
 from tests.test_desktop_release import SOURCE, TAG, assemble_assets, workflow
+from tests.test_release_verification import _evaluate_release_ai_if
 
 
 def _checkout_step(job: dict) -> dict:
@@ -440,3 +444,238 @@ def test_desktop_release_module_remains_self_contained_for_three_script_fixtures
 
     loaded = run_path(str(scripts / "desktop_release.py"))
     assert callable(loaded["stage"]) and callable(loaded["check_remote"])
+
+
+def _transitive_needs(jobs: dict, job_name: str) -> set[str]:
+    seen: set[str] = set()
+    stack = list(jobs[job_name].get("needs", [])) if isinstance(jobs[job_name].get("needs"), list) else [jobs[job_name]["needs"]]
+    while stack:
+        dep = stack.pop()
+        if dep in seen:
+            continue
+        seen.add(dep)
+        raw = jobs[dep].get("needs", [])
+        stack.extend(raw if isinstance(raw, list) else [raw])
+    return seen
+
+
+def test_windows_signing_chain_has_zero_dependency_on_macos_build():
+    """Windows signing and bundling jobs depend only on desktop-packages-windows, never desktop-packages-macos."""
+    jobs = workflow("desktop-release.yml")["jobs"]
+    assert "desktop-packages" not in jobs
+    assert jobs["desktop-packages-macos"]["needs"] == ["release-backstop", "resolve-desktop-release"]
+    assert jobs["desktop-packages-windows"]["needs"] == ["release-backstop", "resolve-desktop-release"]
+    assert jobs["desktop-packages-macos"]["with"]["inner_signing"] is False
+    assert (
+        jobs["desktop-packages-windows"]["with"]["inner_signing"]
+        == "${{ needs.resolve-desktop-release.outputs.inner_signing == 'true' }}"
+    )
+
+    windows_downstream = (
+        "sign-inner",
+        "bundle-windows",
+        "sign-outer",
+        "finalize-inner-windows",
+        "certum-windows-sign",
+        "windows-updater-finalize",
+    )
+    for job_name in windows_downstream:
+        deps = _transitive_needs(jobs, job_name)
+        assert "desktop-packages-macos" not in deps, f"{job_name} transitively depends on desktop-packages-macos"
+        assert "desktop-packages-windows" in deps, f"{job_name} must depend on desktop-packages-windows"
+        assert "desktop-packages-macos" not in json.dumps(jobs[job_name]), job_name
+
+    stage_deps = set(jobs["stage-desktop"]["needs"])
+    assert {"desktop-packages-macos", "desktop-packages-windows"} <= stage_deps
+
+
+@pytest.mark.parametrize("inner_signing", [True, False])
+@pytest.mark.parametrize(
+    ("macos_result", "windows_result", "expected"),
+    [
+        ("success", "success", True),
+        ("failure", "success", False),
+        ("cancelled", "success", False),
+        ("skipped", "success", False),
+        ("success", "failure", False),
+        ("success", "cancelled", False),
+        ("success", "skipped", False),
+    ],
+)
+def test_stage_desktop_fails_closed_if_either_platform_build_is_not_success(
+    inner_signing: bool,
+    macos_result: str,
+    windows_result: str,
+    expected: bool,
+):
+    """stage-desktop requires both desktop-packages-macos and desktop-packages-windows to succeed."""
+    condition = workflow("desktop-release.yml")["jobs"]["stage-desktop"]["if"]
+    tag = "v3.2.15" if inner_signing else "v3.2.10"
+    assert (
+        _evaluate_release_ai_if(
+            condition,
+            tag=tag,
+            inner_signing=inner_signing,
+            updater_enabled=True,
+            desktop_macos_result=macos_result,
+            desktop_windows_result=windows_result,
+            finalize_result="success" if inner_signing else "skipped",
+            certum_result="skipped" if inner_signing else "success",
+            updater_result="skipped" if inner_signing else "success",
+            ancestors_succeeded=False,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_targets", "expected_macos", "expected_windows"),
+    [
+        (
+            '["aarch64-apple-darwin","x86_64-pc-windows-msvc"]',
+            '["aarch64-apple-darwin"]',
+            '["x86_64-pc-windows-msvc"]',
+        ),
+        (
+            '["aarch64-apple-darwin","x86_64-apple-darwin","x86_64-pc-windows-msvc"]',
+            '["aarch64-apple-darwin","x86_64-apple-darwin"]',
+            '["x86_64-pc-windows-msvc"]',
+        ),
+    ],
+)
+def test_resolve_target_partition_step_splits_rc_and_stable_targets(
+    tmp_path: Path,
+    raw_targets: str,
+    expected_macos: str,
+    expected_windows: str,
+):
+    """Running the real resolve-desktop-release partition step splits RC and stable target sets cleanly."""
+    resolver = workflow("desktop-release.yml")["jobs"]["resolve-desktop-release"]
+    partition = next(step for step in resolver["steps"] if step.get("id") == "partition")
+    assert partition["if"] == "steps.resolve.outputs.enabled == 'true'"
+    assert partition["env"] == {"RESOLVED_TARGETS": "${{ steps.resolve.outputs.targets }}"}
+    assert resolver["outputs"]["targets"] == "${{ steps.resolve.outputs.targets }}"
+    assert resolver["outputs"]["macos_targets"] == "${{ steps.partition.outputs.macos_targets }}"
+    assert resolver["outputs"]["windows_targets"] == "${{ steps.partition.outputs.windows_targets }}"
+
+    output = tmp_path / "github_output"
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", partition["run"]],
+        env={**os.environ, "RESOLVED_TARGETS": raw_targets, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert parsed == {
+        "macos_targets": expected_macos,
+        "windows_targets": expected_windows,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_targets",
+    [
+        '["aarch64-apple-darwin","x86_64-unknown-linux-gnu","x86_64-pc-windows-msvc"]',
+        '["aarch64-apple-darwin","x86_64-apple-darwin"]',
+        '["x86_64-pc-windows-msvc"]',
+        '["aarch64-apple-darwin","aarch64-apple-darwin","x86_64-pc-windows-msvc"]',
+        '["-apple-darwin","x86_64-pc-windows-msvc"]',
+        "[]",
+        "",
+        "not-json",
+    ],
+)
+def test_resolve_target_partition_step_fails_closed_on_invalid_or_incomplete_targets(
+    tmp_path: Path,
+    bad_targets: str,
+):
+    """Unknown targets, missing platform partitions, duplicates, or malformed JSON fail closed."""
+    resolver = workflow("desktop-release.yml")["jobs"]["resolve-desktop-release"]
+    partition = next(step for step in resolver["steps"] if step.get("id") == "partition")
+    output = tmp_path / "github_output"
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", partition["run"]],
+        env={**os.environ, "RESOLVED_TARGETS": bad_targets, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert not output.exists()
+
+
+def _render_concurrency_group(template: str, *, release_tag: str | None, targets: str | None, github_ref: str) -> str:
+    """Evaluate the GitHub Actions expression subset used by desktop-package.yml concurrency.group."""
+
+    class _Namespace(dict):
+        def __getattr__(self, item: str):
+            val = self.get(item)
+            # In GitHub Actions, null coerces equal to '' and is falsy.
+            return "" if val is None else val
+
+    env = {
+        "inputs": _Namespace(release_tag=release_tag, targets=targets),
+        "github": _Namespace(ref=github_ref),
+        "format": lambda fmt, *args: fmt.format(*args),
+    }
+
+    def _eval_expr(match: re.Match[str]) -> str:
+        expr = match.group(1).strip().replace("&&", " and ").replace("||", " or ")
+        value = eval(expr, {"__builtins__": {}}, env)
+        return "" if value is None else str(value)
+
+    return re.sub(r"\$\{\{(.*?)\}\}", _eval_expr, template)
+
+
+def test_desktop_package_concurrency_group_separates_disjoint_targets_and_preserves_warmup():
+    """Parallel macOS and Windows workflow_call runs get distinct concurrency groups; warmup keeps legacy group."""
+    concurrency = workflow("desktop-package.yml")["concurrency"]
+    group_template = concurrency["group"]
+
+    rc_macos = _render_concurrency_group(
+        group_template,
+        release_tag="gh-v3.2.15rc11",
+        targets='["aarch64-apple-darwin"]',
+        github_ref="refs/heads/master",
+    )
+    rc_windows = _render_concurrency_group(
+        group_template,
+        release_tag="gh-v3.2.15rc11",
+        targets='["x86_64-pc-windows-msvc"]',
+        github_ref="refs/heads/master",
+    )
+    assert rc_macos != rc_windows
+    assert "gh-v3.2.15rc11" in rc_macos and "gh-v3.2.15rc11" in rc_windows
+
+    stable_macos = _render_concurrency_group(
+        group_template,
+        release_tag="v3.2.15",
+        targets='["aarch64-apple-darwin","x86_64-apple-darwin"]',
+        github_ref="refs/heads/master",
+    )
+    stable_windows = _render_concurrency_group(
+        group_template,
+        release_tag="v3.2.15",
+        targets='["x86_64-pc-windows-msvc"]',
+        github_ref="refs/heads/master",
+    )
+    assert stable_macos != stable_windows
+
+    # Master push/schedule/warmup (empty or unset inputs.targets) preserves exact legacy group.
+    for targets_val in ("", None):
+        assert (
+            _render_concurrency_group(
+                group_template,
+                release_tag="",
+                targets=targets_val,
+                github_ref="refs/heads/master",
+            )
+            == "desktop-package-refs/heads/master"
+        )
+
+    assert concurrency["cancel-in-progress"] == (
+        "${{ (github.event_name == 'push' || github.event_name == 'schedule' || "
+        "inputs.warmup == true) && github.ref == 'refs/heads/master' && !inputs.release_tag }}"
+    )

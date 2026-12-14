@@ -86,6 +86,8 @@ jobs:
       # The channel's signed set, decided by the release tooling alone: an RC
       # leaves out the Intel Mac, a stable release builds every target.
       targets: ${{ steps.resolve.outputs.targets }}
+      macos_targets: ${{ steps.partition.outputs.macos_targets }}
+      windows_targets: ${{ steps.partition.outputs.windows_targets }}
       inner_signing: ${{ needs.release-backstop.outputs.inner_signing }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -126,7 +128,60 @@ jobs:
           SUPPORTED: ${{ steps.resolve.outputs.inner_signing }}
         run: test "$SUPPORTED" = true
 
-  desktop-packages:
+      - name: Partition resolved targets by platform
+        id: partition
+        if: steps.resolve.outputs.enabled == 'true'
+        env:
+          RESOLVED_TARGETS: ${{ steps.resolve.outputs.targets }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          raw = os.environ.get("RESOLVED_TARGETS", "")
+          try:
+              targets = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              raise SystemExit(f"Invalid resolved targets JSON: {raw!r}") from exc
+
+          if not isinstance(targets, list) or not targets:
+              raise SystemExit(f"Resolved targets must be a non-empty JSON list: {targets!r}")
+
+          macos = []
+          windows = []
+          for target in targets:
+              if not isinstance(target, str):
+                  raise SystemExit(f"Resolved target must be a string: {target!r}")
+              if target == "x86_64-pc-windows-msvc":
+                  windows.append(target)
+              elif re.fullmatch(r"[a-z0-9_]+-apple-darwin", target):
+                  macos.append(target)
+              else:
+                  raise SystemExit(f"Unsupported desktop release target: {target!r}")
+
+          if not macos or not windows:
+              raise SystemExit(
+                  f"Both macOS and Windows targets are required; got macos={macos!r}, windows={windows!r}"
+              )
+          if (
+              len(set(targets)) != len(targets)
+              or set(macos) & set(windows)
+              or set(macos) | set(windows) != set(targets)
+              or len(macos) + len(windows) != len(targets)
+          ):
+              raise SystemExit(
+                  f"Partitioned targets do not match resolved targets: {targets!r}"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"macos_targets={json.dumps(macos, separators=(',', ':'))}\n")
+              handle.write(f"windows_targets={json.dumps(windows, separators=(',', ':'))}\n")
+          PY
+
+  desktop-packages-macos:
     needs: [release-backstop, resolve-desktop-release]
     if: needs.release-backstop.result == 'success' && needs.resolve-desktop-release.outputs.enabled == 'true'
     uses: ./.github/workflows/desktop-package.yml
@@ -134,8 +189,8 @@ jobs:
       source_sha: ${{ needs.resolve-desktop-release.outputs.source_sha }}
       version: ${{ needs.resolve-desktop-release.outputs.version }}
       release_tag: ${{ needs.resolve-desktop-release.outputs.tag }}
-      targets: ${{ needs.resolve-desktop-release.outputs.targets }}
-      inner_signing: ${{ needs.resolve-desktop-release.outputs.inner_signing == 'true' }}
+      targets: ${{ needs.resolve-desktop-release.outputs.macos_targets }}
+      inner_signing: false
       updater_enabled: ${{ needs.resolve-desktop-release.outputs.updater_enabled == 'true' }}
     # A called job's Environment secrets resolve empty unless the caller inherits
     # (actions/runner#4453). The callee reads the updater pair and, on macOS, the
@@ -143,8 +198,23 @@ jobs:
     # notarized, and fails without the complete set.
     secrets: inherit
 
+  desktop-packages-windows:
+    needs: [release-backstop, resolve-desktop-release]
+    if: needs.release-backstop.result == 'success' && needs.resolve-desktop-release.outputs.enabled == 'true'
+    uses: ./.github/workflows/desktop-package.yml
+    with:
+      source_sha: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+      version: ${{ needs.resolve-desktop-release.outputs.version }}
+      release_tag: ${{ needs.resolve-desktop-release.outputs.tag }}
+      targets: ${{ needs.resolve-desktop-release.outputs.windows_targets }}
+      inner_signing: ${{ needs.resolve-desktop-release.outputs.inner_signing == 'true' }}
+      updater_enabled: ${{ needs.resolve-desktop-release.outputs.updater_enabled == 'true' }}
+    # A called job's Environment secrets resolve empty unless the caller inherits
+    # (actions/runner#4453).
+    secrets: inherit
+
   sign-inner:
-    needs: [release-backstop, resolve-desktop-release, desktop-packages]
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-windows]
     if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
     runs-on: windows-latest
     environment: windows-signing
@@ -169,14 +239,14 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          artifact-ids: ${{ needs.desktop-packages.outputs.inner_input_id || 'missing-id' }}
+          artifact-ids: ${{ needs.desktop-packages-windows.outputs.inner_input_id || 'missing-id' }}
           skip-decompress: true
           path: inner-archive/
 
       - name: Admit the raw producer archive before extracting either PE
         shell: pwsh
         env:
-          ARCHIVE_SHA256: ${{ needs.desktop-packages.outputs.inner_input_archive_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.desktop-packages-windows.outputs.inner_input_archive_sha256 }}
         run: |
           $files = @(Get-ChildItem -Force -LiteralPath inner-archive)
           if ($files.Count -ne 1) { throw 'Expected one producer archive' }
@@ -196,8 +266,8 @@ jobs:
           CERTUM_EMAIL: ${{ secrets.CERTUM_USERNAME }}
           CERTUM_OTP: ${{ secrets.CERTUM_TOTP_SEED }}
           SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          SHELL_SHA256: ${{ needs.desktop-packages.outputs.shell_sha256 }}
-          DRIVER_SHA256: ${{ needs.desktop-packages.outputs.driver_sha256 }}
+          SHELL_SHA256: ${{ needs.desktop-packages-windows.outputs.shell_sha256 }}
+          DRIVER_SHA256: ${{ needs.desktop-packages-windows.outputs.driver_sha256 }}
         run: |
           python scripts/certum_signing.py sign-inner `
             --directory inner-input --source-sha "$env:SOURCE_SHA" --target x86_64-pc-windows-msvc `
@@ -224,7 +294,7 @@ jobs:
           retention-days: 3
 
   bundle-windows:
-    needs: [resolve-desktop-release, desktop-packages, sign-inner]
+    needs: [resolve-desktop-release, desktop-packages-windows, sign-inner]
     runs-on: windows-latest
     permissions:
       contents: read
@@ -236,8 +306,8 @@ jobs:
       installer_sha256: ${{ steps.readback.outputs.installer_sha256 }}
     env:
       SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-      BUNDLE_RECEIPT_SHA256: ${{ needs.desktop-packages.outputs.bundle_receipt_sha256 }}
-      PREPARED_SHA256: ${{ needs.desktop-packages.outputs.driver_sha256 }}
+      BUNDLE_RECEIPT_SHA256: ${{ needs.desktop-packages-windows.outputs.bundle_receipt_sha256 }}
+      PREPARED_SHA256: ${{ needs.desktop-packages-windows.outputs.driver_sha256 }}
       SHELL_SHA256: ${{ needs.sign-inner.outputs.shell_sha256 }}
       DRIVER_SHA256: ${{ needs.sign-inner.outputs.driver_sha256 }}
     steps:
@@ -262,7 +332,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          artifact-ids: ${{ needs.desktop-packages.outputs.bundle_input_id || 'missing-id' }}
+          artifact-ids: ${{ needs.desktop-packages-windows.outputs.bundle_input_id || 'missing-id' }}
           path: bundle-input/
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
@@ -412,7 +482,7 @@ jobs:
           retention-days: 3
 
   finalize-inner-windows:
-    needs: [resolve-desktop-release, desktop-packages, sign-inner, bundle-windows, sign-outer]
+    needs: [resolve-desktop-release, desktop-packages-windows, sign-inner, bundle-windows, sign-outer]
     outputs:
       package_id: ${{ steps.final.outputs.artifact-id }}
     env:
@@ -450,12 +520,12 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          artifact-ids: ${{ needs.desktop-packages.outputs.bundle_input_id || 'missing-id' }}
+          artifact-ids: ${{ needs.desktop-packages-windows.outputs.bundle_input_id || 'missing-id' }}
           path: bundle-input/
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          artifact-ids: ${{ needs.desktop-packages.outputs.inner_input_id || 'missing-id' }}
+          artifact-ids: ${{ needs.desktop-packages-windows.outputs.inner_input_id || 'missing-id' }}
           path: prepared/
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
@@ -531,9 +601,9 @@ jobs:
           retention-days: 14
 
   certum-windows-sign:
-    needs: [release-backstop, resolve-desktop-release, desktop-packages]
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-windows]
     if: >-
-      ${{ needs.release-backstop.result == 'success' && !cancelled() && needs.desktop-packages.result == 'success' &&
+      ${{ needs.release-backstop.result == 'success' && !cancelled() && needs.desktop-packages-windows.result == 'success' &&
           needs.resolve-desktop-release.outputs.enabled == 'true' &&
           needs.resolve-desktop-release.outputs.inner_signing == 'false' &&
           (startsWith(inputs.tag, 'gh-v') ||
@@ -728,11 +798,12 @@ jobs:
           retention-days: 14
 
   stage-desktop:
-    needs: [release-backstop, resolve-desktop-release, desktop-packages, certum-windows-sign, windows-updater-finalize, finalize-inner-windows]
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos, desktop-packages-windows, certum-windows-sign, windows-updater-finalize, finalize-inner-windows]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() &&
           needs.resolve-desktop-release.outputs.enabled == 'true' &&
-          needs.desktop-packages.result == 'success' &&
+          needs.desktop-packages-macos.result == 'success' &&
+          needs.desktop-packages-windows.result == 'success' &&
           ((needs.resolve-desktop-release.outputs.inner_signing == 'true' &&
             needs.finalize-inner-windows.result == 'success') ||
            (needs.resolve-desktop-release.outputs.inner_signing == 'false' &&
