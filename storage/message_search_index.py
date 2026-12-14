@@ -51,6 +51,7 @@ class _PruneState:
     doc_id: int
     done: bool
     pruned: int
+    clean_backfill: bool = False
 
 
 @dataclass(frozen=True)
@@ -223,7 +224,12 @@ def _read_prune_state(conn: Connection) -> _PruneState | None:
     # entries of that type are pruned; adding new searchable types needs no rescan.
     if set(stored_types) - frozenset(_SEARCHABLE_TYPES):
         return _PruneState(doc_id=0, done=False, pruned=safe_pruned)
-    return _PruneState(doc_id=doc_id, done=done, pruned=safe_pruned)
+    return _PruneState(
+        doc_id=doc_id,
+        done=done,
+        pruned=safe_pruned,
+        clean_backfill=payload.get("clean_backfill") is True,
+    )
 
 
 def _write_prune_state(
@@ -232,16 +238,20 @@ def _write_prune_state(
     doc_id: int,
     done: bool,
     pruned: int,
+    clean_backfill: bool = False,
 ) -> None:
     if not _has_table(conn, "state_meta"):
         return
+    data: dict[str, object] = {
+        "doc_id": int(doc_id),
+        "done": bool(done),
+        "searchable_types": sorted(_SEARCHABLE_TYPES),
+        "pruned": int(pruned),
+    }
+    if clean_backfill:
+        data["clean_backfill"] = True
     payload = json.dumps(
-        {
-            "doc_id": int(doc_id),
-            "done": bool(done),
-            "searchable_types": sorted(_SEARCHABLE_TYPES),
-            "pruned": int(pruned),
-        },
+        data,
         separators=(",", ":"),
         sort_keys=True,
     )
@@ -416,7 +426,18 @@ def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
             searchable_types = tuple(_SEARCHABLE_TYPES)
             searchable_placeholders = ", ".join("?" for _ in searchable_types)
             if state.ready != 1:
+                backfill_started_clean = False
                 if state.cursor is None:
+                    # Only a backfill starting from scratch on an empty documents
+                    # table is guaranteed to contain no pre-#5430 legacy or orphan rows.
+                    backfill_started_clean = (
+                        conn.exec_driver_sql(
+                            "SELECT 1 FROM message_search_documents LIMIT 1"
+                        ).first()
+                        is None
+                    )
+                    if not backfill_started_clean:
+                        _clear_prune_state(conn)
                     rows = conn.exec_driver_sql(
                         f"SELECT id, CASE WHEN type IN ({searchable_placeholders}) "
                         f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages ORDER BY id LIMIT ?",
@@ -436,10 +457,25 @@ def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
                     (rows[-1][0] if rows else state.cursor, int(ready_now)),
                 )
                 if ready_now:
-                    max_doc_id = conn.exec_driver_sql(
-                        "SELECT COALESCE(MAX(id), 0) FROM message_search_documents"
-                    ).scalar_one()
-                    _write_prune_state(conn, doc_id=max_doc_id, done=True, pruned=0)
+                    prune_state = _read_prune_state(conn)
+                    is_clean_backfill = backfill_started_clean or (
+                        prune_state is not None and prune_state.clean_backfill
+                    )
+                    if is_clean_backfill:
+                        max_doc_id = conn.exec_driver_sql(
+                            "SELECT COALESCE(MAX(id), 0) FROM message_search_documents"
+                        ).scalar_one()
+                        _write_prune_state(conn, doc_id=max_doc_id, done=True, pruned=0)
+                    else:
+                        _clear_prune_state(conn)
+                elif backfill_started_clean:
+                    _write_prune_state(
+                        conn,
+                        doc_id=0,
+                        done=False,
+                        pruned=0,
+                        clean_backfill=True,
+                    )
             else:
                 rows = conn.exec_driver_sql(
                     f"""

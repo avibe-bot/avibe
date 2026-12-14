@@ -594,3 +594,122 @@ def test_sqlite_busy_during_prune_yields_pending_and_restores_timeout(engine) ->
     assert search_index.run_pass(engine) == "idle"
     meta = _read_prune_meta(engine)
     assert meta is not None and meta["done"] is True and meta["pruned"] == 20
+
+
+def test_resumed_pre_5430_backfill_still_prunes_pre_cursor_non_searchable_entries(engine) -> None:
+    """Resuming a pre-#5430 partial backfill must not skip pruning pre-cursor legacy docs."""
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "ses_resume", "Resume")
+        conn.exec_driver_sql(search_index._FTS_DDL)
+        # Pre-cursor rows indexed by an older binary (both searchable and non-searchable).
+        for idx in range(6):
+            msg_type = "user" if idx % 2 == 0 else "assistant"
+            msg_id = f"m_{idx:04d}"
+            content = f"resumeneedle pre {idx}"
+            _insert_msg(
+                conn, scope, "ses_resume", "user" if msg_type == "user" else "agent",
+                content, f"2026-11-01T00:00:{idx:02d}Z", msg_type=msg_type, msg_id=msg_id,
+            )
+            conn.exec_driver_sql("INSERT INTO message_search_documents (message_id) VALUES (?)", (msg_id,))
+            doc_id = conn.exec_driver_sql(
+                "SELECT id FROM message_search_documents WHERE message_id = ?", (msg_id,)
+            ).scalar_one()
+            conn.exec_driver_sql(
+                "INSERT INTO message_search_fts (rowid, content_text) VALUES (?, ?)",
+                (doc_id, content),
+            )
+        # Post-cursor rows not yet visited by the older backfill.
+        for idx in range(6, 12):
+            msg_type = "user" if idx % 2 == 0 else "assistant"
+            msg_id = f"m_{idx:04d}"
+            content = f"resumeneedle post {idx}"
+            _insert_msg(
+                conn, scope, "ses_resume", "user" if msg_type == "user" else "agent",
+                content, f"2026-11-01T00:00:{idx:02d}Z", msg_type=msg_type, msg_id=msg_id,
+            )
+        # Partial pre-#5430 backfill state: ready=0, cursor at last pre-cursor row, no state_meta.
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO message_search_state (id, cursor, ready) VALUES (1, 'm_0005', 0)"
+        )
+        conn.exec_driver_sql("DELETE FROM message_search_dirty")
+        conn.exec_driver_sql(
+            "DELETE FROM state_meta WHERE key = ?",
+            (search_index.NON_SEARCHABLE_PRUNE_META_KEY,),
+        )
+
+    # First batch finishes the resumed backfill (ready=0 -> 1) and must NOT mark prune done=True.
+    assert search_index.run_batch(engine) == "pending"
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT ready FROM message_search_state WHERE id = 1").scalar_one() == 1
+    assert _read_prune_meta(engine) is None
+
+    # Next pass prunes the 3 pre-cursor assistant rows while keeping all 6 searchable user rows.
+    assert search_index.run_pass(engine) == "idle"
+    with engine.connect() as conn:
+        remaining = {r[0] for r in conn.exec_driver_sql("SELECT message_id FROM message_search_documents").all()}
+        assert remaining == {"m_0000", "m_0002", "m_0004", "m_0006", "m_0008", "m_0010"}
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_fts").scalar_one() == 6
+    meta = _read_prune_meta(engine)
+    assert meta is not None and meta["done"] is True and meta["pruned"] == 3
+
+
+def test_multibatch_fresh_backfill_marks_done_while_dirty_rebuild_prunes_orphans(engine) -> None:
+    """Multi-batch fresh backfill skips post-ready prune; rebuild over existing docs does not."""
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "ses_multi", "Multi")
+        # 40 rows > BATCH_SIZE (16) -> 3 backfill batches.
+        for idx in range(40):
+            msg_type = "user" if idx % 2 == 0 else "assistant"
+            _insert_msg(
+                conn, scope, "ses_multi", "user" if msg_type == "user" else "agent",
+                f"multineedle {idx}", f"2026-11-01T00:00:{idx:02d}Z",
+                msg_type=msg_type, msg_id=f"mb_{idx:04d}",
+            )
+
+    # Batch 1 records clean_backfill=True while ready=0.
+    assert search_index.run_batch(engine) == "pending"
+    meta_mid = _read_prune_meta(engine)
+    assert meta_mid is not None and meta_mid["done"] is False and meta_mid.get("clean_backfill") is True
+
+    # Remaining batches complete backfill and flip done=True cleanly without running a prune scan.
+    assert search_index.run_batch(engine) == "pending"
+    assert search_index.run_batch(engine) == "pending"
+    meta_done = _read_prune_meta(engine)
+    assert meta_done is not None and meta_done["done"] is True and meta_done["pruned"] == 0
+    assert "clean_backfill" not in meta_done
+
+    sql_after_fresh: list[str] = []
+
+    def track(conn, cursor, statement, parameters, context, executemany):
+        sql_after_fresh.append(statement)
+
+    event.listen(engine, "before_cursor_execute", track)
+    try:
+        assert search_index.run_batch(engine) == "idle"
+    finally:
+        event.remove(engine, "before_cursor_execute", track)
+    assert "BEGIN IMMEDIATE" not in sql_after_fresh
+
+    # Simulate a rebuild over existing documents that still include an orphan row.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DELETE FROM message_search_state WHERE id = 1")
+        conn.exec_driver_sql("INSERT INTO message_search_documents (message_id) VALUES ('stale_orphan')")
+        orphan_doc_id = conn.exec_driver_sql(
+            "SELECT id FROM message_search_documents WHERE message_id = 'stale_orphan'"
+        ).scalar_one()
+        conn.exec_driver_sql(
+            "INSERT INTO message_search_fts (rowid, content_text) VALUES (?, ?)",
+            (orphan_doc_id, "multineedle orphan"),
+        )
+
+    assert search_index.run_pass(engine) == "idle"
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT count(*) FROM message_search_documents WHERE message_id = 'stale_orphan'"
+        ).scalar_one() == 0
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_documents").scalar_one() == 20
+    meta_rebuilt = _read_prune_meta(engine)
+    assert meta_rebuilt is not None and meta_rebuilt["done"] is True and meta_rebuilt["pruned"] == 1
+
