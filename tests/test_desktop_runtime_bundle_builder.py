@@ -575,7 +575,7 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
 
 
 def test_the_codec_build_inherits_nothing_from_the_host(monkeypatch, tmp_path):
-    """A host's CFLAGS, CC, SDK or library path cannot change what is built into the Runtime."""
+    """Keep only allowlisted base env vars (including SDKROOT) and pinned flags; drop host compiler and library vars."""
     monkeypatch.setattr(builder.os, "environ", {
         "PATH": "/usr/bin:/bin", "HOME": "/Users/builder", "TMPDIR": "/tmp", "LANG": "en_US.UTF-8",
         "CFLAGS": "-DSECRET", "LDFLAGS": "-L/evil", "CC": "/evil/clang", "SDKROOT": "/evil/sdk",
