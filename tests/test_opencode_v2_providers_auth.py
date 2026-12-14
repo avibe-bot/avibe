@@ -779,10 +779,20 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
         encoding="utf-8",
     )
 
-    state = {"warmed": False, "connected": [], "creds": [{"id": "c_oa", "integrationID": "openai"}]}
+    state = {
+        "warmed": False,
+        "connected": [],
+        "providers": [{"id": "openai-alias", "name": "OpenAI Alias"}],
+        "creds": [{"id": "c_oa", "integrationID": "openai"}],
+    }
 
     async def handle_provider(_req):
-        return web.json_response({"data": [{"id": "openai-alias", "name": "OpenAI Alias"}]})
+        return web.json_response({"data": list(state["providers"])})
+
+    async def handle_delete_credential(req):
+        cid = req.match_info["cid"]
+        state["creds"] = [c for c in state["creds"] if c["id"] != cid]
+        return web.Response(status=204)
 
     async def handle_config(_req):
         # Mirror real OpenCode 2.0.32 stripping integrationID from /api/config.
@@ -836,6 +846,7 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
                 ("GET", "/api/integration", handle_integration),
                 ("POST", "/api/integration/{iid}/connect/key", handle_connect_key),
                 ("GET", "/api/credential", handle_credential),
+                ("DELETE", "/api/credential/{cid}", handle_delete_credential),
             ]
         }
     )
@@ -846,11 +857,25 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
         assert state["warmed"] is True
         assert state["connected"] == ["anthropic"]
 
-        # Valid declared alias resolves to openai and blocks shared-credential removal.
+        # Sole alias in Direct mode (canonical "openai" not loaded in /api/provider, even with
+        # active /api/integration connections): resolves to openai and CAN delete its own credential.
+        iid, siblings = await client._resolve_integration_id("openai-alias")
+        assert iid == "openai" and siblings == ["openai-alias"]
+        assert await client.remove_provider_auth("openai-alias") is True
+        assert state["creds"] == []
+
+        # Shared alias in Direct mode (both "openai" and "openai-alias" loaded in /api/provider):
+        # resolves to openai and blocks shared-credential removal.
+        state["providers"] = [
+            {"id": "openai", "name": "OpenAI", "integrationID": "openai"},
+            {"id": "openai-alias", "name": "OpenAI Alias"},
+        ]
+        state["creds"] = [{"id": "c_oa", "integrationID": "openai"}]
         iid, siblings = await client._resolve_integration_id("openai-alias")
         assert iid == "openai" and set(siblings) == {"openai", "openai-alias"}
         with pytest.raises(OpenCodeSharedIntegrationError):
             await client.remove_provider_auth("openai-alias")
+        assert state["creds"] == [{"id": "c_oa", "integrationID": "openai"}]
 
         # Arbitrary overrides are rejected (built-in canonical hijack, unknown target, unloaded entry).
         assert (await client._resolve_integration_id("openai"))[0] == "openai"
@@ -866,7 +891,13 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
     [
         ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", None, True),
         ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", "huggingface", True),
+        ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", "hugging-face", True),
+        ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", "Hugging Face", True),
         ("Hugging Face  Hugging Face                stored\nOpenAI        OpenAI                      stored\n", "openai", True),
+        ("OpenCode Go   OpenCode Go                 stored\n", "opencode-go", True),
+        ("OpenCode Go   OpenCode Go                 stored\n", "opencode", False),
+        ("Anthropic     OpenAI                      stored\n", "openai", False),
+        ("Anthropic     OpenAI                      stored\n", "anthropic", True),
         ("Hugging Face  Hugging Face                stored\n", "anthropic", False),
         ("No credentials stored\n", None, False),
         ("OpenAI  OpenAI  not stored\n", "openai", False),
@@ -987,7 +1018,14 @@ async def test_f7_1_v2_policies_readiness_and_settings_permission_status(
     cfg_path.write_text(json.dumps(config_doc), encoding="utf-8")
 
     cli_payload = {"found": True, "status": "ok", "version": cli_version, "path": "opencode"}
-    monkeypatch.setattr(api, "detect_cli", lambda *_a, **_kw: cli_payload)
+    detect_cli_sync_calls = 0
+
+    def _fake_detect_cli(*_a, **_kw):
+        nonlocal detect_cli_sync_calls
+        detect_cli_sync_calls += 1
+        return cli_payload
+
+    monkeypatch.setattr(api, "detect_cli", _fake_detect_cli)
     monkeypatch.setattr(api, "detect_cli_async", AsyncMock(return_value=cli_payload))
     monkeypatch.setattr(
         internal_client,
@@ -995,11 +1033,64 @@ async def test_f7_1_v2_policies_readiness_and_settings_permission_status(
         AsyncMock(return_value={"status_code": 200, "body": {"ok": True, "state": "applied"}}),
     )
 
+    conn = await api.get_backend_connection("opencode")
+    assert detect_cli_sync_calls == 0
+    assert conn["permission_required"] is (not expected_allowed)
+    assert conn["ready"] is expected_allowed
+    assert conn["entry_eligible"] is expected_allowed
+
     status = api.opencode_permission_status()
     assert status["ok"] is True
     assert status["permission_allowed"] is expected_allowed
 
-    conn = await api.get_backend_connection("opencode")
-    assert conn["permission_required"] is (not expected_allowed)
-    assert conn["ready"] is expected_allowed
-    assert conn["entry_eligible"] is expected_allowed
+
+@pytest.mark.parametrize(
+    ("cli_version", "initial_doc", "expect_ok", "expect_allowed_after"),
+    [
+        ("2.0.32", {"policies": []}, True, True),
+        (
+            "2.0.32",
+            {"policies": [{"action": "integration.use", "resource": "mcp:*", "effect": "deny"}]},
+            True,
+            True,
+        ),
+        (
+            "2.0.32",
+            {"policies": [{"action": "tool.use", "resource": "bash", "effect": "ask"}]},
+            False,
+            False,
+        ),
+        ("2.0.32", {"policies": "bad"}, False, False),
+        ("1.19.6", {"policies": []}, True, True),
+    ],
+)
+def test_f7_1_setup_opencode_permission_round_trips_v2_policies_and_guards_restrictions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cli_version: str,
+    initial_doc: dict,
+    expect_ok: bool,
+    expect_allowed_after: bool,
+) -> None:
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(initial_doc), encoding="utf-8")
+    cli_payload = {"found": True, "status": "ok", "version": cli_version, "path": "opencode"}
+    monkeypatch.setattr(api, "detect_cli", lambda *_a, **_kw: cli_payload)
+
+    res = api.setup_opencode_permission()
+    assert res["ok"] is expect_ok
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not expect_ok:
+        assert saved == initial_doc
+    elif cli_version.startswith("2."):
+        assert {"action": "tool.use", "resource": "*", "effect": "allow"} in saved["policies"]
+        for existing in initial_doc["policies"]:
+            assert existing in saved["policies"]
+    else:
+        assert saved["permission"] == "allow"
+
+    status = api.opencode_permission_status()
+    assert status["ok"] is True
+    assert status["permission_allowed"] is expect_allowed_after

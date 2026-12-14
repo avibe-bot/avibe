@@ -1316,8 +1316,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         for m in methods
                     ):
                         canonical_builtin_ids.add(iid)
-                    has_connections = isinstance(item.get("connections"), list) and bool(item.get("connections"))
-                    if runtime_ids or has_connections:
+                    if runtime_ids:
                         _register(iid, iid)
         except Exception:
             logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
