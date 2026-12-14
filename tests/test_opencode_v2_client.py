@@ -1206,8 +1206,280 @@ def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_setting
     )
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls, h=fake_home: h))
 
     assert asyncio.run(_read_opencode_config_api_key_provider_ids()) == {"my-custom-v2"}
     assert asyncio.run(_read_opencode_config_api_key("my-custom-v2")) == "sk-v2-only-fixture-key"
     assert read_opencode_provider_base_url("my-custom-v2", home=fake_home) == "http://127.0.0.1:8080/v1"
     assert set(read_opencode_custom_providers(home=fake_home)) == {"my-custom-v2"}
+
+
+def test_synthetic_reconciliation_failure_never_overwrites_continuity_checkpoint(monkeypatch):
+    """Contract: Continuity checkpoints persist only real native OpenCode message IDs and retain earlier valid evidence on synthetic reconciliation failures.
+    Regression: Failed terminal turns persisted fabricated `avibe-status-reconciliation:<sid>` IDs, permanently breaking subsequent continuation/fork verification.
+    Gap: Existing failed-turn tests only used real native message IDs.
+    """
+    from config.v2_sessions import ActivePollInfo
+    from modules.agents.base import AgentRequest
+    from modules.agents.opencode.poll_loop import OpenCodePollLoop
+    from modules.agents.opencode.session import (
+        read_continuity_checkpoint,
+        write_continuity_checkpoint,
+    )
+    from modules.im import MessageContext
+
+    store: dict[tuple[str, str, str, str], dict] = {}
+    sessions = SimpleNamespace(
+        get_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key: store.get(
+            (sid, backend, native_session_id, key)
+        ),
+        set_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key, value: store.__setitem__(
+            (sid, backend, native_session_id, key), value
+        ),
+    )
+
+    write_continuity_checkpoint(
+        sessions,
+        "ses_wb",
+        "oc_1",
+        protocol=PROTOCOL_V2,
+        last_completed_message_id="msg_v2_valid_prev",
+    )
+    # Direct write of synthetic ID is rejected, retaining earlier valid checkpoint
+    write_continuity_checkpoint(
+        sessions,
+        "ses_wb",
+        "oc_1",
+        protocol=PROTOCOL_V2,
+        last_completed_message_id="avibe-status-reconciliation:oc_1",
+    )
+    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_valid_prev"
+
+    async def _fake_emit_failure(*_args, **_kwargs):
+        return None
+
+    async def _fake_emit_output(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_backend_failure", _fake_emit_failure)
+    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_output", _fake_emit_output)
+
+    class _FakeAgent:
+        def __init__(self):
+            from core.processing_indicator import ProcessingIndicatorService
+
+            self.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
+            self.controller.processing_indicator = ProcessingIndicatorService(self.controller)
+            self._session_manager = SimpleNamespace(get_agent_session_id=lambda _base: "ses_wb")
+            self.sessions = sessions
+
+        def _record_continuity_checkpoint(self, agent_session_id, native_session_id, server, message_id):
+            write_continuity_checkpoint(
+                self.sessions,
+                agent_session_id,
+                native_session_id,
+                protocol=getattr(server, "protocol", PROTOCOL_V1),
+                last_completed_message_id=message_id,
+            )
+
+        async def _record_model_hub_failure(self, *_args, **_kwargs):
+            return None
+
+        async def _remove_ack_reaction(self, *_args, **_kwargs):
+            return None
+
+    class _SynthServer:
+        protocol = PROTOCOL_V2
+
+        def __init__(self, msgs):
+            self.msgs = msgs
+
+        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
+            return list(self.msgs)
+
+    synth_error = {
+        "info": {
+            "id": "avibe-status-reconciliation:oc_1",
+            "role": "assistant",
+            "time": {"created": 2000, "completed": 2000},
+            "error": {"name": "Error", "data": {"message": "status lost"}},
+        },
+        "parts": [],
+    }
+    loop = OpenCodePollLoop(_FakeAgent())
+    req = AgentRequest(
+        context=MessageContext(user_id="u1", channel_id="c1", platform="avibe", platform_specific={"agent_session_id": "ses_wb"}),
+        message="hi",
+        user_message="hi",
+        working_path="/tmp/work",
+        base_session_id="ses_wb",
+        composite_session_id="ses_wb:/tmp/work",
+        session_key="avibe::ses_wb",
+    )
+
+    # Case 1 (live): only baseline + synthetic error -> retains earlier valid checkpoint
+    asyncio.run(
+        loop.run_prompt_poll(
+            request=req,
+            server=_SynthServer([{"info": {"id": "msg_v2_valid_prev", "role": "assistant"}, "parts": []}, synth_error]),
+            session_id="oc_1",
+            baseline_message_ids={"msg_v2_valid_prev"},
+            model_dict=None,
+            reasoning_effort=None,
+        )
+    )
+    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_valid_prev"
+
+    # Case 2 (restored): post-baseline native user message + synthetic error -> persists real native message ID, not synthetic
+    poll = ActivePollInfo(
+        opencode_session_id="oc_1",
+        base_session_id="ses_wb",
+        channel_id="c1",
+        thread_id="t1",
+        settings_key="k1",
+        working_path="/tmp/work",
+        platform="avibe",
+        baseline_message_ids=["msg_v2_valid_prev"],
+        processing_indicator={
+            "platform": "avibe",
+            "opencode_native_steering": {"target_session_id": "ses_wb", "logical_turn_id": "turn_1"},
+        },
+    )
+    asyncio.run(
+        loop.run_restored_poll_loop(
+            poll,
+            _SynthServer([
+                {"info": {"id": "msg_v2_valid_prev", "role": "assistant"}, "parts": []},
+                {"info": {"id": "msg_v2_real_turn", "role": "user"}, "parts": [{"type": "text", "text": "run"}]},
+                synth_error,
+            ]),
+        )
+    )
+    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_real_turn"
+
+
+def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespaces(tmp_path, monkeypatch):
+    """Contract: Upsert/delete helpers update and delete across V1, V2-only, and mixed V1+V2 namespaces with consistent effective readback and no stale secret resurrection.
+    Regression: Write helpers mutated only legacy `provider.*.options` while readers preferred `providers.*.settings`, leaving old keys/baseURLs intact.
+    Gap: Existing opencode_config tests only exercised V1 `provider.*.options`.
+    """
+    from vibe.api import _read_opencode_config_api_key, _read_opencode_config_api_key_provider_ids
+    from vibe.opencode_config import (
+        read_opencode_custom_providers,
+        read_opencode_provider_base_url,
+        read_opencode_provider_user_models,
+        remove_opencode_custom_provider,
+        remove_opencode_provider_api_key,
+        remove_opencode_provider_base_url,
+        remove_opencode_provider_model,
+        upsert_opencode_custom_provider,
+        upsert_opencode_provider_api_key,
+        upsert_opencode_provider_base_url,
+        upsert_opencode_provider_model,
+    )
+
+    for variant, initial_doc in (
+        (
+            "v2_only",
+            {
+                "providers": {
+                    "custom-gw": {
+                        "name": "Old V2",
+                        "package": "@ai-sdk/openai-compatible",
+                        "headers": {"X-Keep": "1"},
+                        "settings": {"baseURL": "http://127.0.0.1:7001/v1", "apiKey": "sk-old-v2"},
+                        "models": {"m-old": {"modelID": "m-old", "name": "m-old"}},
+                    }
+                }
+            },
+        ),
+        (
+            "mixed",
+            {
+                "provider": {
+                    "custom-gw": {
+                        "name": "Old V1",
+                        "npm": "@ai-sdk/openai-compatible",
+                        "options": {"baseURL": "http://127.0.0.1:7000/v1", "apiKey": "sk-old-v1"},
+                        "models": {"m-old": {"id": "m-old", "name": "m-old"}},
+                    }
+                },
+                "providers": {
+                    "custom-gw": {
+                        "name": "Old V2",
+                        "package": "@ai-sdk/openai-compatible",
+                        "headers": {"X-Keep": "1"},
+                        "settings": {"baseURL": "http://127.0.0.1:7001/v1", "apiKey": "sk-old-v2"},
+                        "models": {"m-old": {"modelID": "m-old", "name": "m-old"}},
+                    }
+                },
+            },
+        ),
+    ):
+        home = tmp_path / variant
+        cfg_path = home / ".config" / "opencode" / "opencode.json"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_path.write_text(json.dumps(initial_doc, indent=2), encoding="utf-8")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls, h=home: h))
+
+        # Replace API key, baseURL, model, and custom provider metadata -> effective readback matches
+        upsert_opencode_provider_api_key("custom-gw", "sk-new-key", home=home)
+        upsert_opencode_provider_base_url("custom-gw", "http://127.0.0.1:9000/v1", home=home)
+        upsert_opencode_provider_model("custom-gw", "m-new", home=home)
+        upsert_opencode_custom_provider(
+            "custom-gw", "Updated GW", "openai-compatible", "http://127.0.0.1:9001/v1", home=home
+        )
+
+        assert asyncio.run(_read_opencode_config_api_key("custom-gw")) == "sk-new-key"
+        assert read_opencode_provider_base_url("custom-gw", home=home) == "http://127.0.0.1:9001/v1"
+        assert "m-new" in read_opencode_provider_user_models("custom-gw", home=home)
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved["providers"]["custom-gw"]["headers"] == {"X-Keep": "1"}
+
+        # Delete key, baseURL, and model -> zero stale resurrection in either namespace
+        remove_opencode_provider_api_key("custom-gw", home=home)
+        remove_opencode_provider_base_url("custom-gw", home=home)
+        remove_opencode_provider_model("custom-gw", "m-new", home=home)
+        remove_opencode_provider_model("custom-gw", "m-old", home=home)
+
+        assert asyncio.run(_read_opencode_config_api_key("custom-gw")) is None
+        assert "custom-gw" not in asyncio.run(_read_opencode_config_api_key_provider_ids())
+        assert read_opencode_provider_base_url("custom-gw", home=home) is None
+        assert read_opencode_provider_user_models("custom-gw", home=home) == {}
+
+        # Remove custom provider removes it from all namespaces
+        remove_opencode_custom_provider("custom-gw", home=home)
+        assert "custom-gw" not in read_opencode_custom_providers(home=home)
+
+
+def test_normalize_v2_error_populates_data_message_with_redaction():
+    """Contract: _normalize_v2_error populates data.message for string and top-level-message errors while preserving structured data and redacting secrets.
+    Regression: _opencode_error_text and AgentAuthService read error.data.message, dropping V2 explanations when only error.message was set.
+    Gap: Existing V2 normalization tests only checked errors that already carried data.message.
+    """
+    from modules.agents.opencode.poll_loop import _opencode_error_text
+    from modules.agents.opencode.v2_client import _normalize_v2_error
+
+    err_top = _normalize_v2_error(
+        {"name": "APIError", "message": "401 Unauthorized: Authorization: Bearer sk-secret-12345"}
+    )
+    assert err_top is not None
+    assert "401 Unauthorized" in err_top["data"]["message"]
+    assert "sk-secret-12345" not in err_top["data"]["message"]
+    assert "401 Unauthorized" in _opencode_error_text(err_top)
+
+    err_str = _normalize_v2_error("rate limit exceeded at https://api.example.com/v1?key=secret")
+    assert err_str is not None
+    assert "rate limit exceeded" in err_str["data"]["message"]
+    assert "key=secret" not in err_str["data"]["message"]
+    assert "rate limit exceeded" in _opencode_error_text(err_str)
+
+    err_structured = _normalize_v2_error(
+        {"name": "APIError", "message": "top msg", "data": {"statusCode": 429, "isRetryable": True}}
+    )
+    assert err_structured is not None
+    assert err_structured["data"]["statusCode"] == 429
+    assert err_structured["data"]["isRetryable"] is True
+    assert err_structured["data"]["message"] == "top msg"

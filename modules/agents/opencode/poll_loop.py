@@ -22,6 +22,7 @@ from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
 from .server import OpenCodeGeneration, list_session_messages
+from .session import is_native_opencode_message_id
 
 logger = logging.getLogger(__name__)
 
@@ -422,17 +423,43 @@ class OpenCodePollLoop:
                 return text
         return None
 
+    @staticmethod
+    def _select_native_checkpoint_id(
+        messages: list[dict[str, Any]],
+        baseline_message_ids: set[str],
+        candidate_id: object,
+    ) -> Optional[str]:
+        """Choose real native message evidence for continuity; never persist synthetic IDs."""
+        if is_native_opencode_message_id(candidate_id):
+            return str(candidate_id).strip()
+        for message in reversed(messages):
+            if not isinstance(message, dict):
+                continue
+            msg_id = str((message.get("info") or {}).get("id") or "").strip()
+            if msg_id and msg_id not in baseline_message_ids and is_native_opencode_message_id(msg_id):
+                return msg_id
+        return None
+
     def _record_poll_continuity_checkpoint(
         self,
         agent_session_id: Optional[str],
         native_session_id: str,
         server: OpenCodeGeneration,
         message_id: object,
+        *,
+        messages: list[dict[str, Any]] | None = None,
+        baseline_message_ids: set[str] | None = None,
     ) -> None:
         record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
-        clean_message_id = str(message_id or "").strip()
-        if callable(record_checkpoint) and clean_message_id:
-            record_checkpoint(agent_session_id or None, native_session_id, server, clean_message_id)
+        if not callable(record_checkpoint):
+            return
+        native_id = self._select_native_checkpoint_id(
+            messages or [],
+            baseline_message_ids or set(),
+            message_id,
+        )
+        if native_id:
+            record_checkpoint(agent_session_id or None, native_session_id, server, native_id)
 
     def _poll_agent_session_id(self, request: AgentRequest) -> Optional[str]:
         session_mgr = getattr(self._agent, "_session_manager", None)
@@ -659,6 +686,8 @@ class OpenCodePollLoop:
                             session_id,
                             server,
                             message_id,
+                            messages=messages,
+                            baseline_message_ids=baseline_message_ids,
                         )
                         message = self._t("error.opencodeQuestionToolDisabled")
                         logger.warning("Aborting OpenCode session %s after disabled question tool call", session_id)
@@ -732,6 +761,8 @@ class OpenCodePollLoop:
                             session_id,
                             server,
                             last_id,
+                            messages=messages,
+                            baseline_message_ids=baseline_message_ids,
                         )
                         diagnostic = _opencode_error_text(msg_error)
                         hub_recovery_ended = _is_model_hub_recovery_exhausted(request.context, msg_error)
@@ -779,6 +810,8 @@ class OpenCodePollLoop:
                             session_id,
                             server,
                             last_id,
+                            messages=messages,
+                            baseline_message_ids=baseline_message_ids,
                         )
                         if not final_text and not msg_error:
                             logger.warning(
@@ -913,6 +946,8 @@ class OpenCodePollLoop:
                                 session_id,
                                 server,
                                 message_id,
+                                messages=messages,
+                                baseline_message_ids=baseline_message_ids,
                             )
                             message = self._t("error.opencodeQuestionToolDisabledRestored")
                             logger.warning(
@@ -1007,6 +1042,8 @@ class OpenCodePollLoop:
                                     session_id,
                                     server,
                                     last_info.get("id"),
+                                    messages=messages,
+                                    baseline_message_ids=baseline_message_ids,
                                 )
                                 error_text = _opencode_error_text(msg_error)
                                 hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
@@ -1042,6 +1079,8 @@ class OpenCodePollLoop:
                                     session_id,
                                     server,
                                     last_info.get("id"),
+                                    messages=messages,
+                                    baseline_message_ids=baseline_message_ids,
                                 )
                                 if not final_text and not msg_error:
                                     logger.warning(

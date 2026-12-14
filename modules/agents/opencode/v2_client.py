@@ -539,17 +539,23 @@ def _normalize_v2_error(raw_error: Any) -> Optional[Dict[str, Any]]:
     if not raw_error:
         return None
     if isinstance(raw_error, str):
-        return {"name": "Error", "message": raw_error}
+        safe_msg = OpenCodeServerClient._redact_diagnostic_text(raw_error)
+        return {"name": "Error", "message": safe_msg, "data": {"message": safe_msg}}
     if not isinstance(raw_error, dict):
-        return {"name": "Error", "message": str(raw_error)}
-    data = raw_error.get("data") if isinstance(raw_error.get("data"), dict) else {}
+        safe_msg = OpenCodeServerClient._redact_diagnostic_text(str(raw_error))
+        return {"name": "Error", "message": safe_msg, "data": {"message": safe_msg}}
+    raw_data = raw_error.get("data") if isinstance(raw_error.get("data"), dict) else {}
+    data: Dict[str, Any] = dict(raw_data)
     msg = data.get("message") or raw_error.get("message") or raw_error.get("error") or ""
+    safe_msg = OpenCodeServerClient._redact_diagnostic_text(str(msg)) if msg else ""
+    if safe_msg:
+        data["message"] = safe_msg
     result: Dict[str, Any] = {
         "name": str(raw_error.get("name") or raw_error.get("type") or "Error"),
-        "message": str(msg),
+        "message": safe_msg,
     }
     if data:
-        result["data"] = dict(data)
+        result["data"] = data
     return result
 
 
@@ -1015,10 +1021,12 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 if outcome in ("failed", "interrupted"):
                     last_info = normalized[-1]["info"] if normalized else {}
                     if not (last_info.get("role") == "assistant" and last_info.get("error")):
-                        err = _normalize_v2_error(row.get("error")) or {
-                            "name": "MessageAbortedError" if outcome == "interrupted" else "Error",
-                            "message": f"OpenCode turn {outcome}",
-                        }
+                        err = _normalize_v2_error(row.get("error")) or _normalize_v2_error(
+                            {
+                                "name": "MessageAbortedError" if outcome == "interrupted" else "Error",
+                                "message": f"OpenCode turn {outcome}",
+                            }
+                        )
                         created = time_info.get("created") or int(time.time() * 1000)
                         normalized.append(
                             {

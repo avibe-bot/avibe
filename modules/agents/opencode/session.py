@@ -630,6 +630,12 @@ def read_continuity_checkpoint(
     return marker
 
 
+def is_native_opencode_message_id(message_id: object) -> bool:
+    """Whether *message_id* is a real native OpenCode message ID rather than an Avibe-fabricated marker."""
+    value = str(message_id or "").strip()
+    return bool(value) and not value.startswith("avibe-")
+
+
 def write_continuity_checkpoint(
     sessions: Any,
     agent_session_id: Optional[str],
@@ -639,7 +645,7 @@ def write_continuity_checkpoint(
     last_completed_message_id: str,
     backend: str = "opencode",
 ) -> None:
-    if not agent_session_id or not native_session_id or not last_completed_message_id:
+    if not agent_session_id or not native_session_id or not is_native_opencode_message_id(last_completed_message_id):
         return
     setter = getattr(sessions, "set_agent_session_runtime_marker", None)
     if not callable(setter):
