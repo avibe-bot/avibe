@@ -13,7 +13,7 @@ import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { WorkbenchProjectsContext } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames } from '../../lib/bots';
+import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { composeReady } from './composeReady';
@@ -4422,7 +4422,13 @@ export const ChatPage: React.FC = () => {
   };
   const activeRestoreReturnToast =
     restoreReturnToast && restoreReturnToast.sessionId === session.id ? restoreReturnToast.message : null;
-  const restorePointsTitle = conversationBotName ?? (session.title || t('chat.untitled'));
+  const restorePointsTitle = resolveSessionDisplayTitle({
+    sessionId: session.id,
+    title: session.title,
+    botForSession: (id) => (botConversation ? botForSession(id) : undefined),
+    botDisplayName,
+    fallback: t('chat.untitled'),
+  });
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
   // change: Send now still acts on the real queue head.

@@ -6,10 +6,13 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import i18n from '@/i18n';
 import { ApiProvider } from '@/context/ApiContext';
+import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { ToastProvider } from '@/context/ToastProvider';
+import { botDisplayName, type Bot } from '@/lib/bots';
 import { ContextRewritePage } from './ContextRewritePage';
 import { ContextRewriteSaveDialog } from './ContextRewriteSaveDialog';
 import { ContextRewriteSessionPickerPage } from './ContextRewriteSessionPickerPage';
+import { sessionDisplayTitle } from './sourceFilterSelection';
 import type { ContextRewriteBlock } from './contextRewriteApi';
 import { formatContextTokens } from './contextRewriteFormat';
 import {
@@ -1320,5 +1323,184 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     await screen.findByText(/保存改写前需要先开启「存档点」/);
     expect(screen.getByText(/保存前请先在「设置 › 实验性」开启「存档点」/)).toBeTruthy();
     expect(screen.queryByText(/保存功能尚未开放/)).toBeNull();
+  });
+
+  it('resolves Bot conversation display name, titled session, and untitled fallback in editor, picker, and scope helper', async () => {
+    const mainBot: Bot = {
+      handle: 'main',
+      display_name: '奶酪包',
+      role: 'Main Bot',
+      avatar: { kind: 'mascot' },
+      agent_name: 'main',
+      session_id: 'ses_main',
+      builtin: true,
+      hide_details: true,
+    };
+    const productBot: Bot = {
+      handle: 'product',
+      display_name: '产品伙伴',
+      role: 'Product Bot',
+      avatar: { kind: 'emoji', emoji: '🧭', hue: 42 },
+      agent_name: 'product',
+      session_id: 'ses_product',
+      builtin: false,
+      hide_details: true,
+    };
+    const bySession = new Map<string, Bot>([
+      [mainBot.session_id, mainBot],
+      [productBot.session_id, productBot],
+    ]);
+    const botsValue: BotsState = {
+      enabled: true,
+      canManage: true,
+      bots: [mainBot, productBot],
+      loaded: true,
+      listed: true,
+      mainBot,
+      limit: null,
+      atLimit: false,
+      statusBySession: {},
+      botForSession: (sid) => (sid ? bySession.get(sid) : undefined),
+      botForAgent: () => undefined,
+      botForHandle: () => undefined,
+      displayName: (bot) => botDisplayName(bot, '歪比'),
+      afterWrite: async () => undefined,
+      holdOrder: () => () => undefined,
+      setHideDetails: async () => false,
+      openProfile: () => undefined,
+      profileRequest: null,
+      closeProfile: () => undefined,
+    };
+
+    const mockSessionEditor = (sid: string, title: string) => {
+      apiFetch.mockImplementation(async (path: string) => {
+        if (path === `/api/sessions/${sid}`) return jsonResponse({ id: sid, title });
+        if (path === `/api/sessions/${sid}/context-rewrite/list`) {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: false,
+            blocks: [SAMPLE_BLOCKS[3]],
+            count: 1,
+            next_offset: null,
+          });
+        }
+        if (path === `/api/sessions/${sid}/context-rewrite/detail`) {
+          return jsonResponse({
+            ok: true,
+            base_head: 'head_1',
+            version_id: 'v1',
+            restore_points_enabled: true,
+            save_enabled: false,
+            id: 'blk_u1',
+            kind: 'user',
+            parts: [{ type: 'text', role: 'user', editable: true, text: 'Hello' }],
+          });
+        }
+        return jsonResponse({ ok: false, code: 'not_found' }, 404);
+      });
+    };
+
+    const renderWithBots = (path: string, element: React.ReactElement) =>
+      render(
+        <I18nextProvider i18n={i18n.cloneInstance({ lng: 'zh' })}>
+          <ToastProvider>
+            <ApiProvider>
+              <BotsContext.Provider value={botsValue}>
+                <MemoryRouter initialEntries={[path]}>
+                  <Routes>
+                    <Route path="/settings/experimental/source-filter/context/:sessionId" element={element} />
+                    <Route path="/settings/experimental/source-filter/context" element={element} />
+                  </Routes>
+                </MemoryRouter>
+              </BotsContext.Provider>
+            </ApiProvider>
+          </ToastProvider>
+        </I18nextProvider>,
+      );
+
+    // 1. Main Bot permanent conversation (empty session title) -> Bot display name, never "#s_main".
+    mockSessionEditor('ses_main', '');
+    renderWithBots('/settings/experimental/source-filter/context/ses_main', <ContextRewritePage />);
+    const botHeading = await screen.findByRole('heading', { level: 1 });
+    expect(botHeading.textContent).toBe('奶酪包');
+    expect(botHeading.textContent).not.toContain('#s_main');
+    cleanup();
+
+    // 2. Titled ordinary session -> session title.
+    mockSessionEditor('ses_titled_01', '竞品调研');
+    renderWithBots('/settings/experimental/source-filter/context/ses_titled_01', <ContextRewritePage />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('竞品调研');
+    });
+    cleanup();
+
+    // 3. Untitled ordinary session -> "#<last6>" fallback.
+    mockSessionEditor('ses_untitled_42', '');
+    renderWithBots('/settings/experimental/source-filter/context/ses_untitled_42', <ContextRewritePage />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('#led_42');
+    });
+    cleanup();
+
+    // 4. Context rewrite session picker shows Bot display name for ses_main with empty title.
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/settings/experimental/context-rewrite') return jsonResponse({ enabled: true });
+      if (path.startsWith('/api/settings/experimental/source-filter/sessions')) {
+        return jsonResponse({
+          ok: true,
+          sessions: [
+            {
+              id: 'ses_main',
+              title: '',
+              backend: 'vibey',
+              agent_name: 'main',
+              kind: 'bot',
+              scope_id: 'avibe::bot::main',
+              scope_label: null,
+              platform: 'avibe',
+              last_active_at: '2026-12-14T04:00:00Z',
+              visibility: 'foreground',
+              status: 'active',
+              agent_status: 'idle',
+              selectable: true,
+              inactive_reason: null,
+            },
+          ],
+          next_page: null,
+        });
+      }
+      return jsonResponse({ ok: false, code: 'not_found' }, 404);
+    });
+    renderWithBots('/settings/experimental/source-filter/context', <ContextRewriteSessionPickerPage />);
+    const pickerRow = await screen.findByText('奶酪包');
+    expect(pickerRow).toBeTruthy();
+    expect(screen.queryByText('#s_main')).toBeNull();
+
+    // 5. Simple-mode scope helper resolves Bot display name when title is empty.
+    const zhT = i18n.cloneInstance({ lng: 'zh' }).t;
+    expect(
+      sessionDisplayTitle(
+        {
+          id: 'ses_product',
+          title: '',
+          backend: 'vibey',
+          agent_name: 'product',
+          kind: 'bot',
+          scope_id: 'avibe::bot::product',
+          scope_label: null,
+          platform: 'avibe',
+          last_active_at: null,
+          visibility: 'foreground',
+          status: 'active',
+          selectable: true,
+          inactive_reason: null,
+        },
+        zhT,
+        botsValue,
+      ),
+    ).toBe('产品伙伴');
   });
 });

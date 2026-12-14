@@ -134,6 +134,26 @@ export function botDisplayName(bot: Pick<Bot, 'display_name' | 'builtin' | 'hand
   return bot.display_name.trim() || (bot.builtin ? mainDefault : bot.handle);
 }
 
+/** Resolve the user-facing title for any Session, matching the chat header:
+ *  a Bot's permanent conversation shows its Bot display name, an ordinary
+ *  Session shows its trimmed title, and `fallback` applies only when neither
+ *  is present. */
+export function resolveSessionDisplayTitle(opts: {
+  sessionId: string | null | undefined;
+  title?: string | null;
+  botForSession: (sessionId: string | null | undefined) => Bot | undefined;
+  botDisplayName: (bot: Bot) => string;
+  fallback: string;
+}): string {
+  const bot = opts.botForSession(opts.sessionId);
+  if (bot) {
+    const name = opts.botDisplayName(bot).trim();
+    if (name) return name;
+  }
+  const trimmed = opts.title?.trim();
+  return trimmed || opts.fallback;
+}
+
 /** What a Bot's conversation shows besides the conversation itself (owner decision
  *  2026-11-02). With "Hide details" on, the default, it reads like talking to a
  *  person: no execution process (Activity chips and cards, the running card

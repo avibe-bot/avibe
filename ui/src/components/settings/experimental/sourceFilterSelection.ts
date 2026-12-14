@@ -3,6 +3,7 @@
 import type { TFunction } from 'i18next';
 
 import { getBackendUiMeta } from '@/lib/agentBackends';
+import { resolveSessionDisplayTitle, type Bot } from '@/lib/bots';
 import type { SourceFilterSessionEntry } from './sourceFilterApi';
 
 export type SelectionCounts = {
@@ -84,9 +85,23 @@ export function buildPickerSections(
   };
 }
 
-export function sessionDisplayTitle(entry: SourceFilterSessionEntry, t: TFunction): string {
-  const trimmed = entry.title?.trim();
-  return trimmed || t('workbench.untitledSession');
+export type SessionBotTitleLookup = {
+  botForSession: (sessionId: string | null | undefined) => Bot | undefined;
+  displayName: (bot: Bot) => string;
+};
+
+export function sessionDisplayTitle(
+  entry: SourceFilterSessionEntry,
+  t: TFunction,
+  bots?: SessionBotTitleLookup,
+): string {
+  return resolveSessionDisplayTitle({
+    sessionId: entry.id,
+    title: entry.title,
+    botForSession: bots?.botForSession ?? (() => undefined),
+    botDisplayName: bots?.displayName ?? ((bot) => bot.display_name || bot.handle),
+    fallback: t('workbench.untitledSession'),
+  });
 }
 
 export function sessionBackendDisplayName(entry: SourceFilterSessionEntry): string {
