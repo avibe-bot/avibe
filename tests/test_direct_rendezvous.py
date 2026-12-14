@@ -109,6 +109,58 @@ def test_public_trial_requires_owner_even_with_direct_addresses_and_fences_old_o
     assert owner_offer()["status"] == "unavailable"
 
 
+@pytest.mark.parametrize("flap", ["relay", "addresses"])
+def test_generation_ignores_unoffered_observations_between_lease_renewals(flap):
+    clock = _Clock()
+    rv = DirectRendezvous(clock)
+    lan, ipv6 = "192.168.1.20:51234", "[2606:4700::1]:51234"
+    relay = "https://aps1-1.relay.n0.iroh.link./"
+    endpoint = DirectEndpoint(INSTANCE_ENDPOINT, (lan, ipv6), relay, "public-trial-v1")
+    owner = dict(
+        instance_id="inst_123", hostname="alex.avibe.bot", subject="owner",
+        client_endpoint_id=CLIENT_ENDPOINT, is_owner=True,
+    )
+    rv.publish(endpoint)
+    first = rv.offer(**owner)
+
+    # The sidecar reports the connected URL (or null) and IP snapshots, not probe timings.
+    clock.now += 20
+    if flap == "relay":
+        rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, (lan, ipv6), None, "public-trial-v1"))
+        assert not rv.relay_connected()
+    else:
+        rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, (lan,), relay, "public-trial-v1"))
+    assert _offer(rv, client="d" * 64)["reason"] == "owner_required"
+    clock.now += 26
+    rv.publish(endpoint)
+    clock.now = NOW + 240
+    renewed = rv.offer(**owner)
+    assert renewed["endpoint"] == first["endpoint"]
+    assert renewed["expires_at"] == first["expires_at"] + 240
+    assert renewed["generation"] == first["generation"]
+
+
+@pytest.mark.parametrize(
+    "intermediate",
+    [
+        None,
+        DirectEndpoint("b" * 64, ("10.0.0.5:1",)),
+        DirectEndpoint(INSTANCE_ENDPOINT, ("10.0.0.5:1",), relay_policy="public-trial-v1"),
+    ],
+    ids=["withdrawal", "rekey", "policy"],
+)
+def test_withdrawal_rekey_and_policy_switch_fence_admissions_even_between_offers(intermediate):
+    rv = DirectRendezvous(_Clock())
+    endpoint = DirectEndpoint(INSTANCE_ENDPOINT, ("10.0.0.5:1",))
+    rv.publish(endpoint)
+    first = _offer(rv)
+    assert rv.is_admitted(CLIENT_ENDPOINT)
+    rv.publish(intermediate)
+    assert not rv.is_admitted(CLIENT_ENDPOINT)
+    rv.publish(endpoint)
+    assert _offer(rv)["generation"] != first["generation"]
+
+
 def test_offer_and_renewal_logs_only_offer_counts_and_safe_reason(caplog):
     caplog.set_level("INFO", logger="vibe.direct_rendezvous")
     rv = DirectRendezvous()
@@ -229,23 +281,28 @@ def test_admission_listener_reports_early_drops_and_no_listener_is_optional():
     assert _offer(no_listener)["status"] == "ready"
     assert no_listener.is_admitted(CLIENT_ENDPOINT)
 
+
+def test_generation_changes_exactly_when_the_endpoint_or_its_addresses_change():
     rendezvous = DirectRendezvous(_Clock())
-    addresses = ("192.168.1.20:51234", "[240e:b86:551:7700::1]:51234", "10.0.0.5:51234")
+    lan, other_lan = "192.168.1.20:51234", "10.0.0.5:51234"
+    addresses = (lan, "[240e:b86:551:7700::1]:51234", other_lan)
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, addresses))
     first = _offer(rendezvous)["generation"]
 
     # The same set in another order, with a withheld address and a repeat.
     rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, (*reversed(addresses), "127.0.0.1:1", addresses[0])))
     unchanged = _offer(rendezvous)["generation"]
-    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.7.7:51234",)))
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, (lan, "[240e:b86:551:7700::2]:51234", other_lan)))
     moved = _offer(rendezvous)["generation"]
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, addresses))
+    restored = _offer(rendezvous)["generation"]
     still_admitted = rendezvous.is_admitted(CLIENT_ENDPOINT)
-    rendezvous.publish(DirectEndpoint("b" * 64, ("192.168.7.7:51234",)))
+    rendezvous.publish(DirectEndpoint("b" * 64, addresses))
     admitted_after_new_key = rendezvous.is_admitted(CLIENT_ENDPOINT)
     rekeyed = _offer(rendezvous)["generation"]
 
     assert unchanged == first
-    assert len({first, moved, rekeyed}) == 3
+    assert len({first, moved, restored, rekeyed}) == 4
     assert still_admitted
     assert not admitted_after_new_key
     # Another process never repeats this one's generations.

@@ -76,7 +76,7 @@ Always `200` with `Cache-Control: no-store` once the request is valid.
 | Field | Meaning |
 | --- | --- |
 | `instance_id`, `hostname` | The instance that answered and the one hostname the direct path serves. |
-| `generation` | Opaque. Changes when the instance endpoint key or its address set changes, and never repeats across service restarts. |
+| `generation` | Opaque. Compare consecutive ready answers across all clients: advance on a change to protocol version, ALPN, instance endpoint key, canonical offered addresses (including kinds), relay URL or policy. Ignore observations never offered, refusals and lease timestamps. Withdrawal, rekeying and policy changes invalidate the old generation even between offers. Never reuse a retired generation, including across service restarts. |
 | `issued_at`, `expires_at` | Unix seconds. The answer is valid for 300 seconds. |
 | `alpn` | The application protocol the client must offer when it dials. |
 | `endpoint.id` | The instance's endpoint ID. The client dials this identity and no other. |
@@ -146,7 +146,7 @@ No endpoint private key, TLS private key, tunnel token, instance secret, session
 | --- | --- |
 | Only LAN and global IPv6 socket addresses become candidates | `test_only_lan_and_global_ipv6_socket_addresses_are_candidates` |
 | The ready answer's exact shape; the client is admitted | `test_offer_describes_the_endpoint_and_admits_the_client`, `test_signed_in_viewer_gets_the_endpoint_and_is_admitted` |
-| `generation` changes exactly when the endpoint or its addresses change; a new endpoint key ends admissions | `test_generation_changes_exactly_when_the_endpoint_or_its_addresses_change` |
+| `generation` follows offered dial changes, not intermediate observations; replacing the endpoint or policy ends admissions | `test_generation_changes_exactly_when_the_endpoint_or_its_addresses_change`, `test_generation_ignores_unoffered_observations_between_lease_renewals`, `test_withdrawal_rekey_and_policy_switch_fence_admissions_even_between_offers` |
 | Unavailable answers and their reasons | `test_without_a_dialable_endpoint_the_client_is_told_to_stay_on_the_tunnel`, `test_before_a_transport_exists_the_answer_is_unavailable`, `test_session_on_a_custom_hostname_stays_on_the_tunnel` |
 | Admission expires and is bounded | `test_admission_expires_and_is_bounded_per_subject` |
 | Anonymous and local callers learn nothing; CSRF is required; malformed requests are refused | `test_anonymous_and_local_callers_learn_nothing`, `test_request_without_the_csrf_token_is_refused`, `test_malformed_request_is_refused` |
