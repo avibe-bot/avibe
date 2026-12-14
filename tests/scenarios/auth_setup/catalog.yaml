@@ -1627,6 +1627,18 @@ scenarios:
       publishes no Health grant and cannot read or sync. Native link and consent
       presentation are covered by the App tests; instance consent and retry by
       test_device_health_consent.py.
+  - id: AUTH-SETUP-942
+    name: An instance redeems a browser admission and accepts a cookie-free live connection
+    status: covered
+    kind: authorization
+    layer: scenario
+    backend: browser-extension
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_browser_instance_admission_to_live_connection
+    reason: >-
+      The scenario begins with a browser-specific code issued by the instance
+      registry. It crosses native redemption, HTTPS ticket issuance, and WSS
+      admission to the controller. The account-service assertion that obtains
+      an admission code belongs to a separate boundary.
   - id: AUTH-SETUP-914
     name: The initiating owner browser completes a personal installation claim without disclosing the pairing key
     status: covered
@@ -1849,15 +1861,3 @@ scenarios:
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401
       - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup
 next_priority: []
-  - id: AUTH-SETUP-942
-    name: An instance redeems a browser admission and accepts a cookie-free live connection
-    status: covered
-    kind: authorization
-    layer: scenario
-    backend: browser-extension
-    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_browser_instance_admission_to_live_connection
-    reason: >-
-      The scenario begins with a browser-specific code issued by the instance
-      registry. It crosses native redemption, HTTPS ticket issuance, and WSS
-      admission to the controller. The account-service assertion that obtains
-      an admission code belongs to a separate boundary.
