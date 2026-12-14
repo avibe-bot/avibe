@@ -18,6 +18,9 @@
     <string name="browser_mode_details">The instance is running in browser mode. Native features require a compatible System WebView. Check for WebView updates in your device settings or app store.</string>
     <string name="unknown_version">version unknown</string>
     <string name="cannot_open_instance">Couldn’t load the instance. Check your connection and try again.</string>
+    <string name="document_picker_unavailable">No app can save this file.</string>
+    <string name="document_saved">File saved.</string>
+    <string name="download_unavailable">Couldn’t save this file.</string>
     <string name="try_again">Try again</string>
     <string name="fixture_instance">Local test instance</string>
     <string name="fixture_browser_mode">Local test instance (browser mode)</string>

@@ -1,5 +1,8 @@
 package bot.avibe.android
 
+import android.os.Build
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ScriptHandler
@@ -15,14 +18,21 @@ internal class NativeBridge(
     private val policy: NavigationPolicy,
     private val canOpenExternal: () -> Boolean,
     private val openExternal: (String) -> Boolean,
+    private val isForegroundInstance: () -> Boolean,
+    private val voice: VoiceCapture,
 ) {
+    private val capabilities = JSONObject().put("app", 1).put("haptics", 1).apply {
+        if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
+    }
     private val metadata = JSONObject()
         .put("contract", 1)
         .put("platform", "android")
         .put("shellVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-        .put("capabilities", JSONObject().put("app", 1))
+        .put("capabilities", capabilities)
     private var script: ScriptHandler? = null
     private var replyToDocument: JavaScriptReplyProxy? = null
+    private var document = 0L
+    private var lastHaptic = -100L
 
     fun install(): Boolean {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
@@ -47,11 +57,12 @@ internal class NativeBridge(
     }
 
     fun clearDocument() {
+        document++
         replyToDocument = null
     }
 
-    fun emit(event: String) {
-        replyToDocument?.postMessage(JSONObject().put("event", event).put("payload", JSONObject.NULL).toString())
+    fun emit(event: String, payload: Any = JSONObject.NULL) {
+        replyToDocument?.postMessage(JSONObject().put("event", event).put("payload", payload).toString())
     }
 
     fun close() {
@@ -88,12 +99,27 @@ internal class NativeBridge(
         }
         val method = request.opt("method") as? String
         val params = request.optJSONObject("params")
-        val response = if (id == null || method.isNullOrEmpty() || params == null) {
-            error("invalid_request", "Expected a method and a parameters object.")
-        } else {
-            answer(method, params)
+        if (id == null || method.isNullOrEmpty() || params == null) {
+            reply.postMessage(error("invalid_request", "Expected a method and a parameters object.").put("id", id).toString())
+            return
         }
-        reply.postMessage(response.put("id", id).toString())
+        val sourceDocument = document
+        val send: (JSONObject) -> Unit = { response ->
+            if (script != null && sourceDocument == document) reply.postMessage(response.put("id", id).toString())
+        }
+        if (method == "voice.captureStart") {
+            val take = takeId(params)
+            when {
+                !capabilities.has("voiceCapture") -> send(unsupported())
+                !isForegroundInstance() -> send(inactive())
+                take == null -> send(error("invalid_argument", "Expected a take identifier."))
+                else -> voice.start(take) { result, reason ->
+                    send(if (result == null) error("failed", reason ?: "gone") else success(result))
+                }
+            }
+        } else {
+            send(answer(method, params))
+        }
     }
 
     private fun answer(method: String, params: JSONObject): JSONObject = when (method) {
@@ -108,15 +134,59 @@ internal class NativeBridge(
                 else -> success(JSONObject().put("opened", openExternal(url)))
             }
         }
-        else -> error("unsupported", "This native method is unavailable.")
+        "haptics.impact", "haptics.notify", "haptics.selection" -> haptic(method, params)
+        "voice.permission", "voice.capturePrepare", "voice.captureStop" -> when {
+            !capabilities.has("voice") -> unsupported()
+            !isForegroundInstance() -> inactive()
+            method == "voice.captureStop" -> {
+                val take = takeId(params)
+                if (take == null) error("invalid_argument", "Expected a take identifier.")
+                else { voice.stop(take); success() }
+            }
+            params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
+            method == "voice.permission" -> success(JSONObject().put("state", voice.permission()))
+            else -> success()
+        }
+        else -> unsupported()
     }
 
-    private fun success(result: JSONObject): JSONObject = JSONObject().put("ok", true).put("result", result)
+    private fun haptic(method: String, params: JSONObject): JSONObject {
+        if (!isForegroundInstance()) return inactive()
+        val feedback = when (method) {
+            "haptics.selection" -> HapticFeedbackConstants.CLOCK_TICK.takeIf { params.length() == 0 }
+            "haptics.impact" -> when (params.opt("style").takeIf { params.length() == 1 }) {
+                "light", "soft" -> HapticFeedbackConstants.CLOCK_TICK
+                "medium" -> HapticFeedbackConstants.VIRTUAL_KEY
+                "heavy", "rigid" -> HapticFeedbackConstants.LONG_PRESS
+                else -> null
+            }
+            else -> when (params.opt("type").takeIf { params.length() == 1 }) {
+                "success" -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
+                "warning" -> HapticFeedbackConstants.LONG_PRESS
+                "error" -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
+                else -> null
+            }
+        } ?: return error("invalid_argument", "Invalid haptic parameters.")
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastHaptic >= 70) {
+            lastHaptic = now
+            webView.performHapticFeedback(feedback)
+        }
+        return success()
+    }
+
+    private fun takeId(params: JSONObject): String? = (params.opt("take") as? String)
+        ?.takeIf { params.length() == 1 && TAKE_ID.matches(it) }
+
+    private fun unsupported() = error("unsupported", "This native method is unavailable.")
+    private fun inactive() = error("forbidden", "The selected instance is not visible.")
+    private fun success(result: Any = JSONObject.NULL): JSONObject = JSONObject().put("ok", true).put("result", result)
 
     private fun error(code: String, message: String): JSONObject = JSONObject().put("ok", false)
         .put("error", JSONObject().put("code", code).put("message", message))
 
     private companion object {
         const val PORT = "avibeNativePort"
+        val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
     }
 }

@@ -1,7 +1,7 @@
 package bot.avibe.android
 
 import android.annotation.SuppressLint
-import android.content.Context
+import android.app.Activity
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -17,26 +17,37 @@ import java.io.ByteArrayInputStream
 import org.json.JSONObject
 
 internal class InstanceWebView(
-    context: Context,
+    activity: Activity,
     private val origin: WebOrigin,
     private val policy: NavigationPolicy,
     enableBridge: Boolean,
     private val openExternal: (String) -> Boolean,
     private val showUnsupportedSignIn: () -> Unit,
     private val showLoadFailure: () -> Unit,
+    private val isActivityForeground: () -> Boolean,
+    requestRecordingPermission: ((Boolean) -> Unit) -> Unit,
+    private val documents: DocumentActions,
 ) {
-    val view = WebView(context)
+    val view = WebView(activity)
     private var committedOrigin: WebOrigin? = null
     private var visitedAuthentication = false
     private var destroyed = false
     private var rendererGone = false
     private var pendingBack: Any? = null
-    private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin }, openExternal)
+    private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
+    private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
+        openExternal, ::isForegroundInstance, voice)
     val bridgeInstalled: Boolean
 
     init {
         configure()
         bridgeInstalled = enableBridge && bridge.install()
+    }
+
+    private fun isForegroundInstance() = !destroyed && !rendererGone && committedOrigin == origin && isActivityForeground()
+
+    private fun emitVoice(event: String, payload: JSONObject) {
+        bridge.emit(event, payload)
     }
 
     @SuppressLint("SetJavaScriptEnabled") // The selected Avibe Web UI is a JavaScript app.
@@ -54,6 +65,15 @@ internal class InstanceWebView(
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
         view.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+
+            override fun onShowFileChooser(view: WebView, callback: android.webkit.ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                if (isForegroundInstance()) documents.choose(this@InstanceWebView, callback, params)
+                else callback.onReceiveValue(null)
+                return true
+            }
+        }
+        view.setDownloadListener { url, agent, disposition, type, _ ->
+            if (isForegroundInstance()) documents.download(this, origin, url, agent, disposition, type)
         }
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -93,6 +113,8 @@ internal class InstanceWebView(
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
                 pendingBack = null
+                voice.invalidate()
+                documents.cancel(this@InstanceWebView)
                 bridge.clearDocument()
                 if (policy.destination(url) == Destination.AUTHENTICATION) visitedAuthentication = true
                 if (!policy.isEmbedded(url)) fail()
@@ -118,6 +140,8 @@ internal class InstanceWebView(
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 rendererGone = true
+                voice.invalidate()
+                documents.cancel(this@InstanceWebView)
                 showLoadFailure()
                 return true
             }
@@ -180,12 +204,15 @@ internal class InstanceWebView(
 
     fun background() {
         if (committedOrigin == origin) bridge.emit("app.background")
+        voice.stopRecordingForBackground()
         view.onPause()
         CookieManager.getInstance().flush()
     }
 
     fun close() {
         destroyed = true
+        voice.invalidate()
+        documents.cancel(this)
         if (!rendererGone) {
             view.stopLoading()
             bridge.close()

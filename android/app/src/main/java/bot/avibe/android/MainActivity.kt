@@ -1,10 +1,12 @@
 package bot.avibe.android
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,6 +31,9 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private var runtime: InstanceWebView? = null
     private var activeOrigin: WebOrigin? = null
+    private var isForeground = false
+    private var permissionResult: ((Boolean) -> Unit)? = null
+    private val documents = DocumentActions(this)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,15 +71,42 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
         runtime?.foreground()
     }
 
     override fun onPause() {
+        isForeground = false
         runtime?.background()
         super.onPause()
     }
 
+    private fun requestRecordingPermission(result: (Boolean) -> Unit) {
+        if (permissionResult != null || !isForeground) {
+            result(false)
+            return
+        }
+        permissionResult = result
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORDING_PERMISSION)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == RECORDING_PERMISSION) {
+            val result = permissionResult
+            permissionResult = null
+            root.post { result?.invoke(grantResults.singleOrNull() == PackageManager.PERMISSION_GRANTED) }
+        }
+    }
+
+    @Deprecated("Uses the platform document picker result.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        documents.onResult(requestCode, resultCode, data)
+    }
+
     override fun onDestroy() {
+        permissionResult = null
         closeRuntime()
         super.onDestroy()
     }
@@ -130,6 +162,9 @@ class MainActivity : Activity() {
             openExternal = ::openExternal,
             showUnsupportedSignIn = { toast(R.string.sign_in_with_email) },
             showLoadFailure = { if (activeOrigin == origin) showFailure(R.string.cannot_open_instance) },
+            isActivityForeground = { isForeground },
+            requestRecordingPermission = ::requestRecordingPermission,
+            documents = documents,
         )
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -275,6 +310,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val STATE_INSTANCE = "instance_origins"
+        const val RECORDING_PERMISSION = 41
         val fixtureInstance = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48651"))
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))
         val fixtureExternal = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48653"))

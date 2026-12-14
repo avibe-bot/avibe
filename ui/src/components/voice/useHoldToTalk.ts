@@ -10,6 +10,7 @@ import { isDesktopShell } from '../../lib/desktopShell';
 import {
   hasNativeVoiceCapture,
   hasNativeVoiceHold,
+  isAndroidNativeShell,
   nativeHapticImpact,
   nativeHapticNotify,
   nativeVoiceCaptureKeepAwake,
@@ -924,7 +925,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const startupAsk = isDesktopShell() ? Symbol('capture-start') : null;
     if (startupAsk) permissionAsk.current = startupAsk;
     const keep = latest.current.keep?.();
-    const pageMic = !adopt && !(granted && hasNativeVoiceCapture());
+    const nativeCapture = hasNativeVoiceCapture() && (granted || isAndroidNativeShell());
+    const pageMic = !adopt && !nativeCapture;
     // The microphone the press opened is this take's from here: it records from now on.
     const opened = pageMic ? press.current?.mic ?? null : null;
     const holdStart = pageMic ? press.current?.holdStart ?? null : null;
@@ -942,8 +944,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ...(!adopt && press.current?.miss ? { holdMiss: press.current.miss } : {}),
       ...(holdStart ? { holdStart } : {}),
       ...(pageMic && latest.current.holdSurface ? { holdSurface: latest.current.holdSurface } : {}),
-      // The App records once the microphone is allowed; its first answer is still WebKit's.
-      ...(adopt ? { nativeCapture: { adopt } } : granted && hasNativeVoiceCapture() ? { nativeCapture: true } : {}),
+      ...(adopt ? { nativeCapture: { adopt } } : nativeCapture ? { nativeCapture: true } : {}),
       before: prefixText,
       after: '',
       context: latest.current.context?.(),
@@ -1130,6 +1131,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     const permission = await permissionState();
     if (press.current !== current || current.taken) return;
+    // Android asks from captureStart so only the selected main frame can start a take.
+    if (hasNativeVoiceCapture() && isAndroidNativeShell()) {
+      startTake(permission === 'granted', current.startedAt);
+      return;
+    }
     if (permission === 'denied') {
       end('denied');
       return;
@@ -1741,6 +1747,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (voiceRuntime.isVoiceCaptureActive()) return;
     const permission = await permissionState();
     if (!mounted.current || phaseRef.current !== 'idle') return;
+    if (hasNativeVoiceCapture() && isAndroidNativeShell()) {
+      startTake(permission === 'granted', Date.now(), undefined, { locked: true });
+      return;
+    }
     if (permission === 'denied') {
       end('denied');
       return;
