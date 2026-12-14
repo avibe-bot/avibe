@@ -8056,6 +8056,76 @@ async def _telegram_get_me(bot_token: str, proxy_url: str | None = None) -> dict
     return result.get("result") or {}
 
 
+def _pick_typed(mapping: Any, spec: dict[str, type]) -> dict[str, Any]:
+    if not isinstance(mapping, dict):
+        return {}
+    return {k: mapping[k] for k, typ in spec.items() if isinstance(mapping.get(k), typ)}
+
+
+def _public_opencode_model_entry(model_info: Any) -> dict[str, Any]:
+    out = _pick_typed(model_info, {"id": str, "modelID": str, "model_id": str, "name": str, "release_date": str})
+    if not isinstance(model_info, dict):
+        return out
+    raw_variants = model_info.get("variants")
+    if isinstance(raw_variants, (dict, list)):
+        from vibe.opencode_config import normalize_opencode_model_variants
+
+        out["variants"] = {vid: {} for vid in normalize_opencode_model_variants(raw_variants)}
+    raw_caps = model_info.get("capabilities")
+    if isinstance(raw_caps, dict) and isinstance(raw_caps.get("reasoning"), bool):
+        out["capabilities"] = {"reasoning": raw_caps["reasoning"]}
+    meta = _pick_typed(model_info.get("vibe_remote"), {"model_hub_projected": bool, "user_model": bool})
+    if meta:
+        out["vibe_remote"] = meta
+    return out
+
+
+def _public_opencode_models(models: Any) -> dict[str, Any]:
+    """Positive-select public provider/model fields so native options/settings/credentials never leak."""
+    if not isinstance(models, dict):
+        return {"providers": []}
+    providers: list[dict[str, Any]] = []
+    for provider in models.get("providers") or []:
+        if not isinstance(provider, dict):
+            continue
+        row = _pick_typed(provider, {"id": str, "provider_id": str, "name": str})
+        raw_models = provider.get("models")
+        if isinstance(raw_models, dict):
+            row["models"] = {
+                mid: _public_opencode_model_entry(info)
+                for mid, info in raw_models.items()
+                if isinstance(mid, str)
+            }
+        elif isinstance(raw_models, list):
+            row["models"] = [
+                item if isinstance(item, str) else _public_opencode_model_entry(item)
+                for item in raw_models
+                if isinstance(item, (str, dict))
+            ]
+        elif "models" in provider:
+            row["models"] = {}
+        providers.append(row)
+    out: dict[str, Any] = {"providers": providers}
+    raw_default = models.get("default")
+    if isinstance(raw_default, dict):
+        out["default"] = {k: v for k, v in raw_default.items() if isinstance(k, str) and isinstance(v, str)}
+    return out
+
+
+def _public_opencode_agents(agents: Any) -> list[dict[str, Any]]:
+    spec = {"name": str, "display_name": str, "mode": str, "hidden": bool, "description": str, "native": bool}
+    if not isinstance(agents, list):
+        return []
+    return [row for entry in agents if (row := _pick_typed(entry, spec))]
+
+
+def _public_opencode_defaults(defaults: Any) -> dict[str, str]:
+    return _pick_typed(
+        defaults,
+        {"model": str, "small_model": str, "default_agent": str, "agent": str, "default_provider": str},
+    )
+
+
 async def _opencode_menu_data(data: dict, apply_removals: bool) -> dict:
     return await asyncio.to_thread(opencode_direct_menu, data) if apply_removals else data
 
@@ -8238,11 +8308,12 @@ async def opencode_options_async(
                 allowed_provider_ids=allowed_provider_ids,
             )
         defaults = await asyncio.wait_for(server.get_default_config(expanded_cwd), timeout=timeout_seconds)
+        models = _public_opencode_models(models)
         reasoning_options = _build_reasoning_options(models, build_reasoning_effort_options)
         data = {
-            "agents": agents,
+            "agents": _public_opencode_agents(agents),
             "models": models,
-            "defaults": defaults,
+            "defaults": _public_opencode_defaults(defaults),
             "reasoning_options": reasoning_options,
             "source": "opencode server (live) + user config overlay",
             "live": True,
