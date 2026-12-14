@@ -608,21 +608,42 @@ class ShowGitRepository:
             commit_count = int(count_result.stdout.strip())
         except ValueError:
             commit_count = 0
-        if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
+        within_size = self._gitdir_size_at_most(MAX_GITDIR_BYTES)
+        if commit_count <= MAX_COMMITS and within_size:
             return
 
         if self._has_remote():
             self._collect_history(prune=False)
-        else:
-            self._trim_local_history()
+            return
+        if not within_size:
+            # Loose versions of the same file may shrink to tiny deltas. Never
+            # discard a restore point just because automatic packing is disabled.
+            loose = self._run_checked(["count-objects", "-v"]).stdout
+            if "count: 0" not in loose.splitlines():
+                self._collect_history(prune=False)
+                if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
+                    return
+        self._trim_local_history()
 
     def _has_remote(self) -> bool:
         # The bundled Git disables `remote`. Read all remote subsections, including
         # repository includes and worktree config (global/system config is scrubbed).
-        remotes = self._run(["config", "--name-only", "--get-regexp", r"^remote\..+\."], check=False)
-        if remotes.returncode not in (0, 1):
+        # A direct URL upstream need not have a named remote. Treat even
+        # ambiguous tracking settings as a reason to keep the original chain.
+        pattern = r"^(remote\..+\.|remote\.pushdefault$|branch\..+\.(pushremote|remote)$)"
+        remotes = self._run(["config", "--name-only", "--get-regexp", pattern], check=False)
+        if remotes.returncode == 0:
+            return True
+        if remotes.returncode != 1:
             raise ShowGitError(remotes.stderr.strip() or "failed to check Show Page checkpoint remotes")
-        return remotes.returncode == 0
+        for directory in (self.gitdir / "remotes", self.gitdir / "branches"):
+            try:
+                if any(directory.iterdir()):
+                    return True
+            except FileNotFoundError:
+                pass
+        tracking = self._run_checked(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"])
+        return bool(tracking.stdout)
 
     def _collect_history(self, *, prune: bool) -> None:
         self._run_checked(

@@ -409,6 +409,41 @@ def test_dangling_managed_pointer_reinitializes_and_adopts(resolved_git, tmp_pat
     assert _platform_git(repo, "log", "-1", "--format=%s").stdout.strip() == "adopt existing workspace"
 
 
+def test_pack_shared_versions_before_dropping_any_history(resolved_git, monkeypatch):
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    payload = os.urandom(64 * 1024)
+    for index in range(8):
+        (workspace / "asset.bin").write_bytes(payload + bytes([index]))
+        repo.checkpoint(POST_TURN)
+    head = _platform_git(repo, "rev-parse", "HEAD").stdout
+    # Loose versions total >512 KiB; delta packing fits all of them.
+    monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 256 * 1024)
+    assert not repo.checkpoint(PRE_TURN)
+    assert _commit_count(repo) == 8
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout == head
+    assert int(_platform_git(repo, "rev-list", "--disk-usage", "--objects", "HEAD").stdout) < 256 * 1024
+
+
+@pytest.mark.parametrize("source", ["branch.main.remote", "branch.main.pushRemote", "remote.pushDefault", "tracking", "remotes", "branches"])
+def test_remote_without_named_section_still_protects_history(resolved_git, monkeypatch, source):
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    repo.checkpoint(PRE_TURN)
+    if source == "tracking":
+        _platform_git(repo, "update-ref", "refs/remotes/backup/main", "HEAD")
+    elif source in ("remotes", "branches"):
+        (repo.gitdir / source).mkdir(exist_ok=True)
+        (repo.gitdir / source / "backup").write_text("URL: ../backup.git\n" if source == "remotes" else "../backup.git#main\n")
+    else:
+        _platform_git(repo, "config", source, "../backup.git")
+    monkeypatch.setattr(show_git, "MIN_CHECKPOINTS", 1)
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
+    (workspace / "page.txt").write_text("second")
+    assert repo.checkpoint(POST_TURN)
+    assert _commit_count(repo) == 2
+
+
 @pytest.mark.parametrize(("limit", "keep"), [("count", 6), ("size", 6), ("floor", 5)])
 def test_trim_keeps_newest_restore_points_and_metadata(resolved_git, monkeypatch, limit, keep):
     workspace = _workspace()
