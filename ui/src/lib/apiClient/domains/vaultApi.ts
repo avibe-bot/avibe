@@ -2,7 +2,15 @@ import { apiFetch } from '../../apiFetch';
 import type { BlindBox } from '../../vaultCrypto';
 import type { PolicyDowngradeContext } from '../../vaultPolicyWire';
 import type { StandardRevealContext } from '../../vaultStandardRevealWire';
-import type { StandardUpgradeContext, StandardUpgradeSealedItem } from '../../vaultStandardUpgradeWire';
+import type {
+  StandardUpgradeContext,
+  StandardUpgradeKeyContext,
+  StandardUpgradeKeyMode,
+  StandardUpgradeKeySignature,
+  StandardUpgradeKeyVerifyContext,
+  StandardUpgradeSealedEnvelope,
+  StandardUpgradeSealedItem,
+} from '../../vaultStandardUpgradeWire';
 import { ApiError, type ApiTransport } from '../transport';
 import type {
   AvaultAuthorizationStatus,
@@ -219,7 +227,9 @@ export function createVaultApi(transport: ApiTransport) {
       payload: { recipient_public_key: string },
     ): Promise<{
       ok: boolean;
-      context?: StandardUpgradeContext;
+      upgrade_kind?: 'static' | 'keypair';
+      mode?: StandardUpgradeKeyMode;
+      context?: StandardUpgradeContext | StandardUpgradeKeyContext;
       wrap_meta?: string;
       code?: string;
       message?: string;
@@ -232,18 +242,21 @@ export function createVaultApi(transport: ApiTransport) {
     reboxVaultStandardUpgrade: (
       name: string,
       payload: {
-        context: StandardUpgradeContext;
+        context: StandardUpgradeContext | StandardUpgradeKeyContext;
         recipient_public_key: string;
         authorization: VaultWebAuthnAuthz;
       },
     ): Promise<{
       ok: boolean;
+      upgrade_kind?: 'static' | 'keypair';
+      mode?: StandardUpgradeKeyMode;
       request_id?: string;
       secret?: string;
       default_field?: string;
       wrap_meta?: string;
       commit_token?: string;
       items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
+      blind_box?: BlindBox;
       code?: string;
       message?: string;
     }> =>
@@ -252,13 +265,52 @@ export function createVaultApi(transport: ApiTransport) {
         payload,
         { handleError: false },
       ),
-    commitVaultStandardUpgrade: (
+    stageVaultStandardUpgrade: (
       name: string,
       payload: {
         commit_token: string;
         recipient_public_key_sha256: string;
-        envelopes: StandardUpgradeSealedItem[];
+        envelope: StandardUpgradeSealedEnvelope;
       },
+    ): Promise<{
+      ok: boolean;
+      verify_context?: StandardUpgradeKeyVerifyContext;
+      staged_envelope?: StandardUpgradeSealedEnvelope;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/stage`,
+        payload,
+        { handleError: false },
+      ),
+    cancelVaultStandardUpgrade: (
+      name: string,
+      payload: { verify_challenge_id?: string } = {},
+    ): Promise<{
+      ok: boolean;
+      cancelled?: number;
+      code?: string;
+      message?: string;
+    }> =>
+      postJson(
+        `/api/vault/secrets/${encodeURIComponent(name)}/upgrade-protection/cancel`,
+        payload,
+        { handleError: false },
+      ),
+    commitVaultStandardUpgrade: (
+      name: string,
+      payload:
+        | {
+            commit_token: string;
+            recipient_public_key_sha256: string;
+            envelopes: StandardUpgradeSealedItem[];
+          }
+        | {
+            verify_challenge_id: string;
+            actual_envelope_sha256: string;
+            signatures: Record<string, StandardUpgradeKeySignature>;
+          },
     ): Promise<{
       ok: boolean;
       secret?: VaultSecret;

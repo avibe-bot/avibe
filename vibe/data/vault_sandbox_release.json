@@ -3,11 +3,11 @@
   "algorithm": "sha256",
   "sandboxOrigin": "https://sandbox.avibe.bot",
   "sandboxVersion": "0.1.0",
-  "buildHash": "c11be0d2b7995f4b20586949d325fa017a0ae23b655165b0d914acb63436180d",
+  "buildHash": "7f90ab8f63c9d9bb4ccccac6b98d9a925588deb7db00768e500d9631c3961370",
   "resources": {
-    "/v/c11be0d2b7995f4b20586949d325fa017a0ae23b655165b0d914acb63436180d/assets/avibe-vault-sandbox.BwE50cBM.css": "sha256-/1r/J1w7Sn4cZrgeioFXnht2xB5tkWXD1YybdVjoK90=",
-    "/v/c11be0d2b7995f4b20586949d325fa017a0ae23b655165b0d914acb63436180d/assets/main.DBvz63FR.js": "sha256-XXKkCUnkBUDIHe1hjprD7bJJLjTK/tPezZWApCtnBpk=",
-    "/v/c11be0d2b7995f4b20586949d325fa017a0ae23b655165b0d914acb63436180d/index.html": "sha256-jhi6hYDt3Jn6skZr2iS7sPyKTVXQ3P2WpCiQm+EeRWU="
+    "/v/7f90ab8f63c9d9bb4ccccac6b98d9a925588deb7db00768e500d9631c3961370/assets/avibe-vault-sandbox.pUoZY7y5.css": "sha256-DSCae5tAMdpuJjb2aD/YSuVO4kLnaiUEkqS2iwAMUbU=",
+    "/v/7f90ab8f63c9d9bb4ccccac6b98d9a925588deb7db00768e500d9631c3961370/assets/main.CmD-b5va.js": "sha256-gaZO9mLEf6fuCb/m3VCk0SzXpcywd/xh6XNvfoNeMz4=",
+    "/v/7f90ab8f63c9d9bb4ccccac6b98d9a925588deb7db00768e500d9631c3961370/index.html": "sha256-3PwlN4zEyR+W8PMXQNkZSroTnRhCqPCuYgIFLUIvFTY="
   },
-  "manifestHash": "sha256-hXUAQDTqMQa4Ijmr1VCWwk4Uou+TQI9KDzt8QWWCWts="
+  "manifestHash": "sha256-xrMPw3d6ycqoD4IN3M0bTDrb5NzyD3CY7qABNq0D+1s="
 }

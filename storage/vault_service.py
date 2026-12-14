@@ -45,6 +45,7 @@ from storage import (
     vault_policy,
     vault_protected_hd,
     vault_setup,
+    vault_signatures,
     vault_solana,
     vault_standard_reveal,
     vault_standard_upgrade,
@@ -61,6 +62,7 @@ from storage.models import (
     vault_operation_challenges,
     vault_requests,
     vault_secrets,
+    vault_standard_upgrade_staged,
     vault_temporary_lifetimes,
     message_deliveries,
     session_turns,
@@ -4769,6 +4771,130 @@ def _require_standard_upgrade_root_and_factors(
     return wrap_meta, matching_factors
 
 
+def _purge_expired_standard_upgrade_staged(conn: Connection, *, now_iso: str | None = None) -> int:
+    cutoff = now_iso or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    res = conn.execute(
+        vault_standard_upgrade_staged.delete().where(vault_standard_upgrade_staged.c.expires_at <= cutoff)
+    )
+    return int(res.rowcount or 0)
+
+
+def _require_standard_upgrade_key_target(
+    conn: Connection,
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate that a secret is an eligible Standard signing key (local or hd-seed) and return its public identity."""
+    protection = str(row.get("protection") or "")
+    if protection == "protected":
+        raise StandardUpgradeError("already_protected", "This secret is already Protected", status=409)
+    if protection != "standard":
+        raise StandardUpgradeError("tier_unsupported", "Only Standard secrets can be moved to Protected", status=400)
+    if str(row.get("kind") or "") != "keypair":
+        raise StandardUpgradeError("kind_unsupported", "Only signing keys can use key upgrade", status=400)
+    if _is_temporary(row):
+        raise StandardUpgradeError("temporary_unsupported", "Temporary keys cannot be moved to Protected", status=400)
+    temp_side = conn.execute(
+        select(vault_temporary_lifetimes.c.secret_id).where(vault_temporary_lifetimes.c.secret_id == row["id"])
+    ).scalar_one_or_none()
+    if temp_side is not None:
+        raise StandardUpgradeError("temporary_unsupported", "Temporary keys cannot be moved to Protected", status=400)
+
+    signer_kind = row.get("signer_kind")
+    public_meta = _public_meta(row.get("public_meta"))
+    if signer_kind in (None, "local"):
+        spk = public_meta.get("signing_public_key")
+        if not isinstance(spk, dict):
+            raise StandardUpgradeError("key_invalid", "Signing key is missing public key metadata", status=400)
+        curve = spk.get("curve")
+        raw_pk = spk.get("public_key")
+        if curve == "secp256k1":
+            try:
+                pk_hex = vault_hd._public_key(raw_pk, "evm")
+                addrs = derive_addresses(pk_hex)
+            except ValueError as exc:
+                raise StandardUpgradeError("key_invalid", "Signing key public key is invalid", status=400) from exc
+            return {
+                "mode": "keypair-secp256k1",
+                "expected_public_key": pk_hex,
+                "expected_public_summary": pk_hex,
+                "target": {
+                    "secretId": str(row["id"]),
+                    "name": str(row["name"]),
+                    "mode": "keypair-secp256k1",
+                    "expectedPublicKey": pk_hex,
+                    "addresses": {
+                        "eth": addrs["eth"],
+                        "btc_legacy": addrs["btc_legacy"],
+                        "btc_segwit": addrs["btc_segwit"],
+                        "btc_taproot": addrs["btc_taproot"],
+                    },
+                },
+            }
+        if curve == vault_solana.CURVE:
+            try:
+                pk_hex = vault_hd._public_key(raw_pk, "solana")
+                sol_addr = vault_solana.address(pk_hex)
+            except (ValueError, vault_solana.SolanaSigningError) as exc:
+                raise StandardUpgradeError("key_invalid", "Signing key public key is invalid", status=400) from exc
+            return {
+                "mode": "keypair-ed25519",
+                "expected_public_key": pk_hex,
+                "expected_public_summary": pk_hex,
+                "target": {
+                    "secretId": str(row["id"]),
+                    "name": str(row["name"]),
+                    "mode": "keypair-ed25519",
+                    "expectedPublicKey": pk_hex,
+                    "addresses": {"solana": sol_addr},
+                },
+            }
+        raise StandardUpgradeError("key_invalid", "Signing key curve is unsupported", status=400)
+
+    if signer_kind == vault_hd.SIGNER_KIND:
+        try:
+            accounts = vault_hd.stored_accounts(public_meta)
+        except ValueError as exc:
+            raise StandardUpgradeError("wallet_invalid", "Wallet public account table is invalid", status=400) from exc
+        enabled_count = sum(1 for item in accounts if item["enabled"])
+        if not 1 <= enabled_count <= vault_hd.ACCOUNT_LIMIT:
+            raise StandardUpgradeError("wallet_invalid", "Wallet has no enabled accounts", status=400)
+        acct0 = accounts[0]
+        expected_account0 = {
+            "evm": acct0["evm"],
+            "bitcoin": acct0["bitcoin"],
+            "solana": acct0["solana"],
+        }
+        eth_addr = derive_addresses(acct0["evm"])["eth"]
+        btc_taproot = derive_addresses(acct0["bitcoin"])["btc_taproot"]
+        sol_addr = vault_solana.address(acct0["solana"])
+        return {
+            "mode": "hd-seed",
+            "expected_account0": expected_account0,
+            "expected_public_summary": {**expected_account0, "enabledAccountCount": enabled_count},
+            "enabled_account_count": enabled_count,
+            "has_bitcoin_profile": public_meta.get("bitcoin_profile") == vault_hd.BITCOIN_PROFILE,
+            "accounts": accounts,
+            "target": {
+                "secretId": str(row["id"]),
+                "name": str(row["name"]),
+                "mode": "hd-seed",
+                "enabledAccountCount": enabled_count,
+                "expectedAccount0": expected_account0,
+                "account0Addresses": {
+                    "eth": eth_addr,
+                    "btc_taproot": btc_taproot,
+                    "solana": sol_addr,
+                },
+            },
+        }
+
+    raise StandardUpgradeError(
+        "signer_unsupported",
+        "External or MPC keys cannot be moved to Protected because the private key is not on this machine",
+        status=400,
+    )
+
+
 def create_standard_upgrade_challenge(
     conn: Connection,
     name: str,
@@ -4789,6 +4915,53 @@ def create_standard_upgrade_challenge(
 
     _reserve_signing_policy_target(conn, name)
     row = _require_row(conn, name)
+    if str(row.get("kind") or "") == "keypair":
+        conn.execute(text("PRAGMA secure_delete = ON"))
+        _purge_expired_standard_upgrade_staged(conn)
+        key_info = _require_standard_upgrade_key_target(conn, row)
+        wrap_meta, factors = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+
+        now = datetime.now(timezone.utc)
+        context = {
+            "v": 1,
+            "purpose": vault_standard_upgrade.KEY_PURPOSE,
+            "challengeId": _id("vop"),
+            "nonce": vault_webauthn.b64encode(secrets.token_bytes(32)),
+            "expiresAt": (now + timedelta(seconds=vault_standard_upgrade.TTL_SECONDS))
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
+            "rpId": rp_id,
+            "origin": origin,
+            "target": key_info["target"],
+            "recipientPublicKeySha256": pubkey_sha256,
+            "factors": factors,
+        }
+        try:
+            digest = vault_webauthn.challenge_hash(vault_standard_upgrade.key_challenge_bytes(context))
+        except vault_standard_upgrade.StandardUpgradeContextError as exc:
+            raise StandardUpgradeError("context_unsupported", str(exc)) from exc
+        conn.execute(
+            vault_operation_challenges.insert().values(
+                id=context["challengeId"],
+                operation=vault_standard_upgrade.KEY_OPERATION,
+                secret_name=str(row["name"]),
+                secret_id=row["id"],
+                secret_updated_at=row["updated_at"],
+                challenge_hash=digest,
+                rp_id=rp_id,
+                origin=origin,
+                expires_at=context["expiresAt"],
+                created_at=now.isoformat(),
+            )
+        )
+        return {
+            "ok": True,
+            "upgrade_kind": "keypair",
+            "mode": key_info["mode"],
+            "context": context,
+            "wrap_meta": wrap_meta,
+        }
+
     sorted_fields, _ = _require_standard_upgrade_entries(conn, row)
     wrap_meta, factors = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
 
@@ -4832,6 +5005,169 @@ def create_standard_upgrade_challenge(
     return {"ok": True, "context": context, "wrap_meta": wrap_meta}
 
 
+def _verify_standard_upgrade_key_authorization(
+    conn: Connection,
+    name: str,
+    payload: dict[str, Any],
+    *,
+    rp_id: str,
+    origin: str,
+    owner_ctx: Any,
+    owner_session_binding: str | None = None,
+) -> dict[str, Any]:
+    try:
+        context = vault_standard_upgrade.validate_key_context(payload["context"])
+        recipient_pubkey_b64, _, pubkey_sha256 = vault_standard_upgrade.validate_recipient_public_key(
+            payload["recipient_public_key"]
+        )
+        digest = vault_webauthn.challenge_hash(vault_standard_upgrade.key_challenge_bytes(context))
+    except vault_standard_upgrade.StandardUpgradeContextError as exc:
+        raise InvalidRequestError(str(exc)) from exc
+
+    if pubkey_sha256 != context["recipientPublicKeySha256"]:
+        raise StandardUpgradeError(
+            "authz_invalid", "Recipient public key does not match the authorized request", status=403
+        )
+
+    authorization = payload.get("authorization")
+    if (
+        not isinstance(authorization, dict)
+        or set(authorization) != {"kind", "challenge_id", "factor_id", "assertion"}
+        or authorization.get("kind") != "webauthn"
+        or authorization.get("challenge_id") != context["challengeId"]
+        or not isinstance(authorization.get("factor_id"), str)
+    ):
+        raise StandardUpgradeError("authz_invalid", "Invalid standard upgrade authorization", status=403)
+
+    session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
+    _reserve_signing_policy_target(conn, name)
+    with conn.begin_nested():
+        row = _require_row(conn, name)
+        key_info = _require_standard_upgrade_key_target(conn, row)
+        if context["target"] != key_info["target"]:
+            raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
+        wrap_meta, _ = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+
+        try:
+            challenge = _challenge_row(conn, context["challengeId"], operation=vault_standard_upgrade.KEY_OPERATION)
+        except InvalidProtectedAuthzError as exc:
+            raise StandardUpgradeError("authz_invalid", str(exc), status=403) from exc
+        if challenge["consumed_at"] is not None:
+            raise StandardUpgradeError("authz_used", "This conversion authorization was already used")
+        expires_at = _parse_iso_datetime(challenge["expires_at"])
+        if expires_at is None or expires_at <= datetime.now(timezone.utc):
+            raise StandardUpgradeError("authz_expired", "This conversion authorization expired")
+        if (
+            challenge["rp_id"] != rp_id
+            or context["rpId"] != rp_id
+            or challenge["origin"] != origin
+            or context["origin"] != origin
+            or challenge["expires_at"] != context["expiresAt"]
+            or challenge["challenge_hash"] != digest
+        ):
+            raise StandardUpgradeError(
+                "authz_invalid", "Conversion context does not match the issued authorization", status=403
+            )
+        if (
+            challenge["secret_name"] != row["name"]
+            or challenge["secret_id"] != row["id"]
+            or challenge["secret_updated_at"] != row["updated_at"]
+        ):
+            raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
+
+        descriptor = next((f for f in context["factors"] if f["factorId"] == authorization["factor_id"]), None)
+        factor = conn.execute(
+            select(vault_auth_factors).where(vault_auth_factors.c.id == authorization["factor_id"])
+        ).mappings().first()
+        assertion = authorization.get("assertion")
+        try:
+            if (
+                descriptor is None
+                or factor is None
+                or factor["kind"] != "webauthn"
+                or factor["disabled_at"] is not None
+                or factor["rp_id"] != rp_id
+                or not isinstance(assertion, dict)
+                or assertion.get("type") != "public-key"
+                or vault_policy.credential_bytes(descriptor["credentialId"])
+                != vault_policy.credential_bytes(factor["credential_id"])
+                or vault_webauthn.b64decode(str(assertion.get("rawId") or ""))
+                != vault_policy.credential_bytes(descriptor["credentialId"])
+            ):
+                raise InvalidProtectedAuthzError("Authorization factor is not in the frozen eligible set")
+            _verify_webauthn_operation_authz(
+                conn,
+                authorization,
+                operation=vault_standard_upgrade.KEY_OPERATION,
+                required_rp_id=rp_id,
+                required_origin=origin,
+            )
+        except (
+            vault_policy.PolicyContextError,
+            vault_webauthn.WebAuthnVerificationError,
+            InvalidProtectedAuthzError,
+            ProtectedAuthRequiredError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            raise StandardUpgradeError(
+                "authz_invalid", "Passkey authorization could not be verified", status=403
+            ) from exc
+        if expires_at <= datetime.now(timezone.utc):
+            raise StandardUpgradeError("authz_expired", "This conversion authorization expired during verification")
+
+        commit_now = datetime.now(timezone.utc)
+        commit_id = _id("vuc")
+        commit_token = f"{commit_id}.{secrets.token_urlsafe(32)}"
+        commit_expires_at = (
+            (commit_now + timedelta(seconds=vault_standard_upgrade.COMMIT_TTL_SECONDS))
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+        commit_hash = vault_standard_upgrade.key_commit_binding_hash(
+            commit_token=commit_token,
+            secret_id=str(row["id"]),
+            secret_updated_at=str(row["updated_at"]),
+            secret_use_count=int(row["use_count"] or 0),
+            secret_last_used_at=row.get("last_used_at"),
+            mode=key_info["mode"],
+            expected_public_summary=key_info["expected_public_summary"],
+            recipient_pubkey_sha256=pubkey_sha256,
+            owner_session_binding=session_binding,
+            rp_id=rp_id,
+            origin=origin,
+        )
+        conn.execute(
+            vault_operation_challenges.insert().values(
+                id=commit_id,
+                operation=vault_standard_upgrade.KEY_COMMIT_OPERATION,
+                secret_name=str(row["name"]),
+                secret_id=row["id"],
+                secret_updated_at=row["updated_at"],
+                challenge_hash=commit_hash,
+                rp_id=rp_id,
+                origin=origin,
+                expires_at=commit_expires_at,
+                factor_id=authorization["factor_id"],
+                created_at=commit_now.isoformat(),
+            )
+        )
+        return {
+            "upgrade_kind": "keypair",
+            "mode": key_info["mode"],
+            "request_id": context["challengeId"],
+            "factor_id": authorization["factor_id"],
+            "secret": str(row["name"]),
+            "recipient_public_key": recipient_pubkey_b64,
+            "recipient_public_key_sha256": pubkey_sha256,
+            "wrap_meta": wrap_meta,
+            "commit_token": commit_token,
+            "envelope": _row_sealed(row),
+            "expected_public_key": key_info.get("expected_public_key"),
+            "expected_account0": key_info.get("expected_account0"),
+        }
+
+
 def verify_standard_upgrade_authorization(
     conn: Connection,
     name: str,
@@ -4845,13 +5181,23 @@ def verify_standard_upgrade_authorization(
     """Atomically verify and consume the Passkey assertion and issue a single-use bound commit token.
 
     Does NOT decrypt, invoke ``avault``, or mutate the secret row. Re-checks Owner role,
-    tier, kind, non-temporary status, and exact field list before returning all field envelopes
-    (including TOTP) for ``avault rebox`` and a single-use ``commit_token`` bound to this
-    Owner session, recipient public key digest, secret id, and ``updated_at``.
+    tier, kind, non-temporary status, and exact field list (or key identity) before returning
+    envelopes for ``avault rebox`` / ``avault rebox-key`` and a single-use bound ``commit_token``.
     """
     owner_ctx = require_instance_owner_access(user_context=user_context)
     if not isinstance(payload, dict) or set(payload) != {"context", "authorization", "recipient_public_key"}:
         raise InvalidRequestError("standard upgrade rebox requires context, authorization, and recipient_public_key")
+    raw_ctx = payload.get("context")
+    if isinstance(raw_ctx, dict) and raw_ctx.get("purpose") == vault_standard_upgrade.KEY_PURPOSE:
+        return _verify_standard_upgrade_key_authorization(
+            conn,
+            name,
+            payload,
+            rp_id=rp_id,
+            origin=origin,
+            owner_ctx=owner_ctx,
+            owner_session_binding=owner_session_binding,
+        )
     try:
         context = vault_standard_upgrade.validate_context(payload["context"])
         recipient_pubkey_b64, _, pubkey_sha256 = vault_standard_upgrade.validate_recipient_public_key(
@@ -5335,6 +5681,761 @@ def commit_standard_upgrade(
                 "commit_id": commit_id,
             },
             request_id=commit_id,
+        )
+        return {
+            "ok": True,
+            "secret": _meta_payload(reloaded),
+            "verified_standard_row_removed": True,
+            "grants_expired": expired_grants,
+            "requests_expired": expired_requests,
+            "release_scopes": release_scopes,
+        }
+
+
+def _validate_protected_upgrade_key_envelope(
+    *,
+    current_root_wrap_meta: str,
+    record_name: str,
+    key_info: dict[str, Any],
+    raw_envelope: Any,
+    old_ciphertext_bytes: bytes,
+    derived_hd_accounts: list[dict[str, Any]] | None = None,
+) -> tuple[Sealed, Any]:
+    """Validate one Protected replacement envelope for a signing key or HD wallet.
+
+    Reconstructs canonical ``wrap_meta`` from the authenticated durable Passkey root plus exact
+    validated ``record_meta``, ``dek_nonce``, and ``wrapped_dek``. Returns ``(sealed, expected_public)``
+    where ``expected_public`` is the compressed/ed25519 public key hex (local) or the verified 20x5
+    HD public table (hd-seed).
+    """
+    if not isinstance(raw_envelope, dict) or set(raw_envelope) != {"ciphertext", "nonce", "wrap_meta"}:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope must contain ciphertext, nonce, and wrap_meta", status=400)
+    ciphertext = raw_envelope.get("ciphertext")
+    nonce = raw_envelope.get("nonce")
+    wrap_meta = raw_envelope.get("wrap_meta")
+    if not all(isinstance(v, str) and v for v in (ciphertext, nonce, wrap_meta)):
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope fields must be non-empty strings", status=400)
+    ct_bytes = _decode_canonical_b64(ciphertext, min_len=16)
+    _decode_canonical_b64(nonce, exact_len=12)
+    if ct_bytes == old_ciphertext_bytes:
+        raise StandardUpgradeError("envelope_invalid", "Replacement envelope matches previous Standard ciphertext", status=400)
+    try:
+        parsed_wrap = _parse_json_no_duplicate_keys(wrap_meta)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta is not valid JSON", status=400) from exc
+    if not isinstance(parsed_wrap, dict):
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta must be a JSON object", status=400)
+    if parsed_wrap.get("scheme") != "machine-aesgcm-v1":
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta scheme is missing or unsupported", status=400)
+    dek_nonce = parsed_wrap.get("dek_nonce")
+    wrapped_dek = parsed_wrap.get("wrapped_dek")
+    _decode_canonical_b64(dek_nonce, exact_len=12)
+    _decode_canonical_b64(wrapped_dek, exact_len=48)
+    try:
+        if not vault_protected_hd.same_root(current_root_wrap_meta, wrap_meta):
+            raise StandardUpgradeError("root_mismatch", "Protected envelope does not match the active Vault root", status=409)
+        current_root_base = vault_protected_hd.root_meta(current_root_wrap_meta)
+    except StandardUpgradeError:
+        raise
+    except ValueError as exc:
+        raise StandardUpgradeError("envelope_invalid", "Protected envelope wrap_meta is not a valid Passkey root envelope", status=400) from exc
+
+    mode = key_info["mode"]
+    raw_rm = parsed_wrap.get("record_meta")
+    if mode == "keypair-secp256k1":
+        expected_pk = str(key_info["expected_public_key"])
+        if (
+            not isinstance(raw_rm, dict)
+            or set(raw_rm) != {"kind", "public_key"}
+            or raw_rm.get("kind") != "keypair"
+            or raw_rm.get("public_key") != expected_pk
+        ):
+            raise StandardUpgradeError("envelope_invalid", "Protected secp256k1 envelope record_meta mismatch", status=400)
+        canonical_rm: dict[str, Any] = {"kind": "keypair", "public_key": expected_pk}
+        expected_public: Any = expected_pk
+    elif mode == "keypair-ed25519":
+        expected_pk = str(key_info["expected_public_key"])
+        if (
+            not isinstance(raw_rm, dict)
+            or set(raw_rm) != {"kind", "public_key", "curve"}
+            or raw_rm.get("kind") != "keypair"
+            or raw_rm.get("curve") != "ed25519"
+            or raw_rm.get("public_key") != expected_pk
+        ):
+            raise StandardUpgradeError("envelope_invalid", "Protected ed25519 envelope record_meta mismatch", status=400)
+        canonical_rm = {"kind": "keypair", "public_key": expected_pk, "curve": "ed25519"}
+        expected_public = expected_pk
+    elif mode == "hd-seed":
+        if len(ct_bytes) != 112:
+            raise StandardUpgradeError("envelope_invalid", "Converted Protected HD envelope ciphertext must be exactly 112 bytes", status=400)
+        candidate_sealed = Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=wrap_meta)
+        try:
+            env_table = vault_protected_hd.envelope_table(record_name, candidate_sealed)
+        except ValueError as exc:
+            raise StandardUpgradeError("envelope_invalid", f"Protected HD envelope is invalid: {exc}", status=400) from exc
+        stored_accounts = key_info["accounts"]
+        has_profile = bool(key_info["has_bitcoin_profile"])
+        if not has_profile:
+            if not isinstance(derived_hd_accounts, list) or len(derived_hd_accounts) != vault_hd.ACCOUNT_LIMIT:
+                raise StandardUpgradeError(
+                    "envelope_invalid",
+                    "Legacy 3-key HD wallet requires avault-derived 5-key table cross-check before staging",
+                    status=400,
+                )
+            try:
+                derived_table = vault_protected_hd.public_table(derived_hd_accounts)
+            except ValueError as exc:
+                raise StandardUpgradeError("envelope_invalid", "avault-derived HD table is invalid", status=400) from exc
+            if env_table != derived_table:
+                raise StandardUpgradeError("envelope_invalid", "Protected HD accounts disagree with avault-derived public keys", status=400)
+        for idx, (env_row, old_row) in enumerate(zip(env_table, stored_accounts, strict=True)):
+            for field in ("evm", "bitcoin", "solana"):
+                if env_row[field] != old_row[field]:
+                    raise StandardUpgradeError("envelope_invalid", f"Protected HD account {idx} disagrees with stored {field} public key", status=400)
+            if has_profile:
+                for field in ("bitcoin_p2pkh", "bitcoin_p2wpkh"):
+                    if env_row[field] != old_row[field]:
+                        raise StandardUpgradeError("envelope_invalid", f"Protected HD account {idx} disagrees with stored {field} public key", status=400)
+        canonical_rm = {
+            "kind": vault_hd.SIGNER_KIND,
+            "profile": vault_hd.BITCOIN_PROFILE,
+            "accounts": env_table,
+        }
+        expected_public = env_table
+    else:
+        raise StandardUpgradeError("kind_unsupported", "Unsupported key upgrade mode", status=400)
+
+    canonical_wrap_meta = json.dumps(
+        {
+            **current_root_base,
+            "scheme": "machine-aesgcm-v1",
+            "record_meta": canonical_rm,
+            "dek_nonce": dek_nonce,
+            "wrapped_dek": wrapped_dek,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=canonical_wrap_meta), expected_public
+
+
+def stage_standard_upgrade_key(
+    conn: Connection,
+    name: str,
+    payload: dict[str, Any],
+    *,
+    rp_id: str,
+    origin: str,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+    derived_hd_accounts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Phase 1 -> Phase 2 staging for signing-key / HD-wallet conversion (Design Note v2 A2).
+
+    Consumes the single-use Phase 1 ``commit_token``, validates the candidate Protected envelope,
+    reconstructs canonical ``wrap_meta`` ONCE, persists the verbatim staged bytes to
+    ``vault_standard_upgrade_staged`` (5-minute TTL), mints a fresh ``proof_nonce`` AFTER
+    persistence, and returns ``verify_context`` + ``staged_envelope`` for Sandbox Instance 2.
+    ``vault_secrets`` is NOT touched by a single byte.
+    """
+    owner_ctx = require_instance_owner_access(user_context=user_context)
+    if not isinstance(payload, dict) or set(payload) != {"commit_token", "recipient_public_key_sha256", "envelope"}:
+        raise InvalidRequestError("standard upgrade stage requires commit_token, recipient_public_key_sha256, and envelope")
+    try:
+        commit_id, _ = vault_standard_upgrade.parse_commit_token(payload.get("commit_token"))
+        pubkey_sha256 = vault_standard_upgrade.validate_recipient_public_key_sha256(
+            payload.get("recipient_public_key_sha256")
+        )
+    except vault_standard_upgrade.StandardUpgradeContextError as exc:
+        raise InvalidRequestError(str(exc)) from exc
+
+    session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
+    conn.execute(text("PRAGMA secure_delete = ON"))
+    _reserve_signing_policy_target(conn, name)
+    with conn.begin_nested():
+        _purge_expired_standard_upgrade_staged(conn)
+        row = _require_row(conn, name)
+        key_info = _require_standard_upgrade_key_target(conn, row)
+        current_root_wrap_meta, _ = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+
+        try:
+            commit_row = _challenge_row(conn, commit_id, operation=vault_standard_upgrade.KEY_COMMIT_OPERATION)
+        except InvalidProtectedAuthzError as exc:
+            raise StandardUpgradeError("commit_invalid", str(exc), status=403) from exc
+        if commit_row["consumed_at"] is not None:
+            raise StandardUpgradeError("commit_used", "This conversion commit token was already used")
+        expires_at = _parse_iso_datetime(commit_row["expires_at"])
+        if expires_at is None or expires_at <= datetime.now(timezone.utc):
+            raise StandardUpgradeError("commit_expired", "This conversion commit token expired")
+        if (
+            commit_row["rp_id"] != rp_id
+            or commit_row["origin"] != origin
+            or commit_row["secret_name"] != row["name"]
+            or commit_row["secret_id"] != row["id"]
+            or commit_row["secret_updated_at"] != row["updated_at"]
+        ):
+            raise StandardUpgradeError("state_changed", "Signing key changed before conversion staged")
+
+        expected_commit_hash = vault_standard_upgrade.key_commit_binding_hash(
+            commit_token=str(payload["commit_token"]),
+            secret_id=str(row["id"]),
+            secret_updated_at=str(row["updated_at"]),
+            secret_use_count=int(row["use_count"] or 0),
+            secret_last_used_at=row.get("last_used_at"),
+            mode=key_info["mode"],
+            expected_public_summary=key_info["expected_public_summary"],
+            recipient_pubkey_sha256=pubkey_sha256,
+            owner_session_binding=session_binding,
+            rp_id=rp_id,
+            origin=origin,
+        )
+        if not hmac.compare_digest(str(commit_row["challenge_hash"]), expected_commit_hash):
+            raise StandardUpgradeError(
+                "commit_invalid", "Conversion commit token does not match this session, key state, or key binding", status=403
+            )
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        consumed = conn.execute(
+            vault_operation_challenges.update()
+            .where(
+                vault_operation_challenges.c.id == commit_id,
+                vault_operation_challenges.c.operation == vault_standard_upgrade.KEY_COMMIT_OPERATION,
+                vault_operation_challenges.c.consumed_at.is_(None),
+            )
+            .values(consumed_at=now)
+        )
+        if int(consumed.rowcount or 0) != 1:
+            raise StandardUpgradeError("commit_used", "This conversion commit token was already used")
+
+        raw_old_ct = str(row.get("ciphertext") or "")
+        try:
+            old_ct_bytes = base64.b64decode(raw_old_ct, validate=True)
+        except (ValueError, binascii.Error):
+            old_ct_bytes = raw_old_ct.encode("utf-8")
+
+        staged_sealed, expected_public = _validate_protected_upgrade_key_envelope(
+            current_root_wrap_meta=current_root_wrap_meta,
+            record_name=str(row["name"]),
+            key_info=key_info,
+            raw_envelope=payload.get("envelope"),
+            old_ciphertext_bytes=old_ct_bytes,
+            derived_hd_accounts=derived_hd_accounts,
+        )
+        staged_sha = vault_standard_upgrade.compute_staged_envelope_sha256(
+            ciphertext=staged_sealed.ciphertext,
+            nonce=staged_sealed.nonce,
+            wrap_meta=staged_sealed.wrap_meta,
+        )
+        enabled_count = key_info.get("enabled_account_count")
+        slots = vault_standard_upgrade.expected_verify_slots(key_info["mode"], enabled_count)
+        verify_challenge_id = _id("vfy")
+        proof_nonce = secrets.token_hex(32)
+        stage_expires_at = (
+            (now_dt + timedelta(seconds=vault_standard_upgrade.STAGE_TTL_SECONDS))
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+
+        # Remove any previous uncompleted staged attempt for this secret before inserting the new one.
+        conn.execute(
+            vault_standard_upgrade_staged.delete().where(
+                vault_standard_upgrade_staged.c.secret_id == row["id"]
+            )
+        )
+        conn.execute(
+            vault_standard_upgrade_staged.insert().values(
+                verify_challenge_id=verify_challenge_id,
+                commit_id=commit_id,
+                secret_id=row["id"],
+                secret_name=str(row["name"]),
+                mode=key_info["mode"],
+                secret_updated_at=str(row["updated_at"]),
+                secret_use_count=int(row["use_count"] or 0),
+                secret_last_used_at=row.get("last_used_at"),
+                ciphertext=staged_sealed.ciphertext,
+                nonce=staged_sealed.nonce,
+                wrap_meta=staged_sealed.wrap_meta,
+                staged_envelope_sha256=staged_sha,
+                proof_nonce=proof_nonce,
+                slots_json=json.dumps(slots, separators=(",", ":")),
+                expected_public_json=json.dumps(expected_public, separators=(",", ":")),
+                enabled_account_count=enabled_count,
+                owner_session_binding=session_binding,
+                rp_id=rp_id,
+                origin=origin,
+                factor_id=commit_row["factor_id"],
+                expires_at=stage_expires_at,
+                created_at=now,
+            )
+        )
+
+        verify_context: dict[str, Any] = {
+            "v": 1,
+            "purpose": vault_standard_upgrade.KEY_VERIFY_PURPOSE,
+            "verifyChallengeId": verify_challenge_id,
+            "secretId": str(row["id"]),
+            "name": str(row["name"]),
+            "mode": key_info["mode"],
+            "proofNonce": proof_nonce,
+            "stagedEnvelopeSha256": staged_sha,
+            "expiresAt": stage_expires_at,
+            "rpId": rp_id,
+            "origin": origin,
+            "slots": slots,
+        }
+        if key_info["mode"] == "hd-seed":
+            verify_context["expectedAccounts"] = expected_public
+            verify_context["enabledAccountCount"] = enabled_count
+        else:
+            verify_context["expectedPublicKey"] = expected_public
+
+        return {
+            "ok": True,
+            "verify_context": verify_context,
+            "staged_envelope": {
+                "ciphertext": staged_sealed.ciphertext,
+                "nonce": staged_sealed.nonce,
+                "wrap_meta": staged_sealed.wrap_meta,
+            },
+        }
+
+
+def cancel_standard_upgrade_key(
+    conn: Connection,
+    name: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+) -> dict[str, Any]:
+    """Immediately delete pending staged ciphertext when the owner closes Step 2 without finishing."""
+    owner_ctx = require_instance_owner_access(user_context=user_context)
+    body = payload if isinstance(payload, dict) else {}
+    if set(body) - {"verify_challenge_id"}:
+        raise InvalidRequestError("standard upgrade cancel accepts only optional verify_challenge_id")
+    verify_id = body.get("verify_challenge_id")
+    if verify_id is not None:
+        try:
+            verify_id = vault_standard_upgrade.parse_verify_challenge_id(verify_id)
+        except vault_standard_upgrade.StandardUpgradeContextError as exc:
+            raise InvalidRequestError(str(exc)) from exc
+    session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
+    conn.execute(text("PRAGMA secure_delete = ON"))
+    with conn.begin_nested():
+        _purge_expired_standard_upgrade_staged(conn)
+        stmt = vault_standard_upgrade_staged.delete().where(
+            vault_standard_upgrade_staged.c.secret_name == name,
+            vault_standard_upgrade_staged.c.owner_session_binding == session_binding,
+        )
+        if verify_id is not None:
+            stmt = stmt.where(vault_standard_upgrade_staged.c.verify_challenge_id == verify_id)
+        res = conn.execute(stmt)
+    return {"ok": True, "cancelled": int(res.rowcount or 0)}
+
+
+def _verify_key_upgrade_proof_slot(
+    *,
+    slot: str,
+    msg: bytes,
+    signature: Any,
+    mode: str,
+    old_local_pk_hex: str | None,
+    old_hd_accounts: list[dict[str, Any]] | None,
+    verified_hd_table: list[dict[str, Any]] | None,
+) -> None:
+    """Verify one B1/B2 proof signature against pre-conversion OLD public keys (Guardrail #3)."""
+    if not isinstance(signature, dict) or set(signature) - {"signature", "recovery_id"}:
+        raise ValueError(f"invalid signature shape for slot {slot}")
+    raw_sig = signature.get("signature")
+    if not isinstance(raw_sig, str) or not raw_sig or len(raw_sig) % 2:
+        raise ValueError(f"invalid signature hex for slot {slot}")
+    digest = hashlib.sha256(msg).digest()
+    if mode == "keypair-secp256k1":
+        assert old_local_pk_hex is not None
+        pk_bytes = bytes.fromhex(old_local_pk_hex)
+        if slot == "local:secp256k1:ecdsa":
+            vault_signatures.verify_ecdsa(
+                public_key_bytes=pk_bytes,
+                digest_bytes=digest,
+                scheme="ecdsa-secp256k1-recoverable",
+                signature=signature,
+            )
+            return
+        if slot == "local:secp256k1:taproot":
+            if signature.get("recovery_id") is not None:
+                raise ValueError("Taproot Schnorr signature must not include recovery_id")
+            vault_signatures.verify_taproot(
+                public_key_bytes=pk_bytes,
+                digest_bytes=digest,
+                signature=signature,
+            )
+            return
+        raise ValueError(f"unexpected secp256k1 slot {slot}")
+
+    if mode == "keypair-ed25519":
+        assert old_local_pk_hex is not None
+        if slot != "local:ed25519":
+            raise ValueError(f"unexpected ed25519 slot {slot}")
+        if signature.get("recovery_id") is not None:
+            raise ValueError("Ed25519 signature must not include recovery_id")
+        vault_solana.verify_signature(old_local_pk_hex, msg.hex(), raw_sig)
+        return
+
+    assert old_hd_accounts is not None and verified_hd_table is not None
+    parts = slot.split(":")
+    if len(parts) not in (3, 4) or parts[0] != "hd":
+        raise ValueError(f"unexpected hd slot {slot}")
+    acct_idx = int(parts[1])
+    if not 0 <= acct_idx < vault_hd.ACCOUNT_LIMIT:
+        raise ValueError(f"hd account out of range in slot {slot}")
+    old_row = old_hd_accounts[acct_idx]
+    v1_row = verified_hd_table[acct_idx]
+    if len(parts) == 3 and parts[2] == "evm":
+        vault_signatures.verify_ecdsa(
+            public_key_bytes=bytes.fromhex(old_row["evm"]),
+            digest_bytes=digest,
+            scheme="ecdsa-secp256k1-recoverable",
+            signature=signature,
+        )
+        return
+    if len(parts) == 3 and parts[2] == "solana":
+        if signature.get("recovery_id") is not None:
+            raise ValueError("Ed25519 signature must not include recovery_id")
+        vault_solana.verify_signature(old_row["solana"], msg.hex(), raw_sig)
+        return
+    if len(parts) == 4 and parts[2] == "btc":
+        addr_type = parts[3]
+        if addr_type == "p2tr":
+            if signature.get("recovery_id") is not None:
+                raise ValueError("Taproot Schnorr signature must not include recovery_id")
+            vault_signatures.verify_taproot(
+                public_key_bytes=bytes.fromhex(old_row["bitcoin"]),
+                digest_bytes=digest,
+                signature=signature,
+            )
+            return
+        if addr_type in ("p2pkh", "p2wpkh"):
+            key_field = "bitcoin_p2pkh" if addr_type == "p2pkh" else "bitcoin_p2wpkh"
+            pk_hex = old_row.get(key_field) or v1_row[key_field]
+            if pk_hex != v1_row[key_field]:
+                raise ValueError(f"HD {key_field} disagrees with stored row")
+            vault_signatures.verify_ecdsa(
+                public_key_bytes=bytes.fromhex(pk_hex),
+                digest_bytes=digest,
+                scheme=vault_bitcoin.ECDSA_SCHEME,
+                signature=signature,
+            )
+            return
+    raise ValueError(f"unsupported hd proof slot {slot}")
+
+
+def commit_standard_upgrade_key(
+    conn: Connection,
+    name: str,
+    payload: dict[str, Any],
+    *,
+    rp_id: str,
+    origin: str,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+    cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
+) -> dict[str, Any]:
+    """Phase 2 atomic commit for signing-key / HD-wallet conversion (Design Note v2 A2 + Guardrails #3/#4).
+
+    Inside ONE atomic write transaction:
+    - Loads the persisted staged envelope from ``vault_standard_upgrade_staged`` (never trusts caller envelope).
+    - Reads the LIVE Standard ``vault_secrets`` row in the same transaction (zero TOCTOU gap) and checks
+      all 3 CAS fields (``updated_at``, ``use_count``, ``last_used_at``) + ``protection='standard'``.
+    - Verifies EVERY B1/B2 proof signature against the pre-conversion OLD public keys read directly from
+      the live Standard row (deriving BIP-341 Taproot output keys server-side from OLD internal pubkeys).
+    - Consumes/deletes the staged row, conditionally writes the EXACT VERBATIM staged bytes into
+      ``vault_secrets``, tightens ``always_ask=True`` (local & all 20 HD accounts), expires all active
+      grants, pending ``access``/``sign`` requests, and open ``signing_policy`` challenges, and verifies
+      zero Standard copy remains before committing.
+    """
+    owner_ctx = require_instance_owner_access(user_context=user_context)
+    if not isinstance(payload, dict) or set(payload) != {"verify_challenge_id", "actual_envelope_sha256", "signatures"}:
+        raise InvalidRequestError(
+            "standard upgrade key commit requires verify_challenge_id, actual_envelope_sha256, and signatures"
+        )
+    try:
+        verify_id = vault_standard_upgrade.parse_verify_challenge_id(payload.get("verify_challenge_id"))
+        actual_sha = vault_standard_upgrade.validate_recipient_public_key_sha256(
+            payload.get("actual_envelope_sha256")
+        )
+    except vault_standard_upgrade.StandardUpgradeContextError as exc:
+        raise InvalidRequestError(str(exc)) from exc
+    raw_signatures = payload.get("signatures")
+    if not isinstance(raw_signatures, dict) or not raw_signatures:
+        raise InvalidRequestError("signatures must be a non-empty object")
+
+    session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
+    conn.execute(text("PRAGMA secure_delete = ON"))
+    _reserve_signing_policy_target(conn, name)
+    with conn.begin_nested():
+        staged_row = conn.execute(
+            select(vault_standard_upgrade_staged).where(
+                vault_standard_upgrade_staged.c.verify_challenge_id == verify_id
+            )
+        ).mappings().first()
+        if staged_row is None:
+            raise StandardUpgradeError("commit_invalid", "Staged verification challenge was not found or already used", status=403)
+        staged = dict(staged_row)
+        expires_at = _parse_iso_datetime(staged["expires_at"])
+        if expires_at is None or expires_at <= datetime.now(timezone.utc):
+            conn.execute(
+                vault_standard_upgrade_staged.delete().where(
+                    vault_standard_upgrade_staged.c.verify_challenge_id == verify_id
+                )
+            )
+            raise StandardUpgradeError("commit_expired", "Staged verification challenge expired")
+        if (
+            staged["secret_name"] != name
+            or staged["rp_id"] != rp_id
+            or staged["origin"] != origin
+            or not hmac.compare_digest(str(staged["owner_session_binding"]), session_binding)
+        ):
+            raise StandardUpgradeError(
+                "commit_invalid", "Verification challenge does not match this session or target", status=403
+            )
+
+        recomputed_staged_sha = vault_standard_upgrade.compute_staged_envelope_sha256(
+            ciphertext=str(staged["ciphertext"]),
+            nonce=str(staged["nonce"]),
+            wrap_meta=str(staged["wrap_meta"]),
+        )
+        if not hmac.compare_digest(recomputed_staged_sha, str(staged["staged_envelope_sha256"])) or not hmac.compare_digest(
+            actual_sha, recomputed_staged_sha
+        ):
+            raise StandardUpgradeError("verification_failed", "Staged envelope digest mismatch", status=400)
+
+        # Guardrail #4: Read live Standard row & OLD public keys inside the SAME write transaction.
+        row = _require_row(conn, name)
+        key_info = _require_standard_upgrade_key_target(conn, row)
+        if (
+            row["id"] != staged["secret_id"]
+            or key_info["mode"] != staged["mode"]
+            or str(row["updated_at"]) != str(staged["secret_updated_at"])
+            or int(row["use_count"] or 0) != int(staged["secret_use_count"])
+            or row.get("last_used_at") != staged.get("secret_last_used_at")
+        ):
+            raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion completed")
+
+        # Confirm active durable Vault root still matches the staged envelope root.
+        current_root_wrap_meta, _ = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        try:
+            if not vault_protected_hd.same_root(current_root_wrap_meta, str(staged["wrap_meta"])):
+                raise StandardUpgradeError("root_mismatch", "Staged envelope root no longer matches the active Vault root", status=409)
+        except StandardUpgradeError:
+            raise
+        except ValueError as exc:
+            raise StandardUpgradeError("envelope_invalid", "Staged envelope root metadata is invalid", status=400) from exc
+
+        slots = json.loads(str(staged["slots_json"]))
+        expected_public = json.loads(str(staged["expected_public_json"]))
+        if set(raw_signatures) != set(slots):
+            raise StandardUpgradeError("verification_failed", "Proof signatures do not match required verification slots", status=400)
+
+        mode = str(staged["mode"])
+        old_local_pk_hex: str | None = None
+        old_hd_accounts: list[dict[str, Any]] | None = None
+        verified_hd_table: list[dict[str, Any]] | None = None
+        if mode in ("keypair-secp256k1", "keypair-ed25519"):
+            old_local_pk_hex = str(key_info["expected_public_key"])
+            if expected_public != old_local_pk_hex:
+                raise StandardUpgradeError("state_changed", "Stored signing public key changed before commit")
+        else:
+            old_hd_accounts = key_info["accounts"]
+            verified_hd_table = expected_public
+            if not isinstance(verified_hd_table, list) or len(verified_hd_table) != vault_hd.ACCOUNT_LIMIT:
+                raise StandardUpgradeError("verification_failed", "Staged HD public table is invalid", status=400)
+            for idx, (old_row, v1_row) in enumerate(zip(old_hd_accounts, verified_hd_table, strict=True)):
+                for field in ("evm", "bitcoin", "solana"):
+                    if old_row[field] != v1_row[field]:
+                        raise StandardUpgradeError("state_changed", f"Stored HD account {idx} changed before commit")
+
+        # Verify EVERY B1/B2 proof signature against the OLD public keys BEFORE destroying Standard copy!
+        for slot in slots:
+            try:
+                msg = vault_standard_upgrade.build_key_upgrade_proof_message(
+                    verify_challenge_id=verify_id,
+                    secret_id=str(row["id"]),
+                    name=str(row["name"]),
+                    proof_nonce_hex=str(staged["proof_nonce"]),
+                    actual_envelope_sha256_hex=recomputed_staged_sha,
+                    slot=slot,
+                )
+                _verify_key_upgrade_proof_slot(
+                    slot=slot,
+                    msg=msg,
+                    signature=raw_signatures[slot],
+                    mode=mode,
+                    old_local_pk_hex=old_local_pk_hex,
+                    old_hd_accounts=old_hd_accounts,
+                    verified_hd_table=verified_hd_table,
+                )
+            except (ValueError, vault_solana.SolanaSigningError, vault_standard_upgrade.StandardUpgradeContextError) as exc:
+                raise StandardUpgradeError(
+                    "verification_failed", f"Independent key proof failed for slot {slot}: {exc}", status=400
+                ) from exc
+
+        # Consume staged row (single-use).
+        deleted_staged = conn.execute(
+            vault_standard_upgrade_staged.delete().where(
+                vault_standard_upgrade_staged.c.verify_challenge_id == verify_id
+            )
+        )
+        if int(deleted_staged.rowcount or 0) != 1:
+            raise StandardUpgradeError("commit_used", "Staged verification challenge was already used")
+
+        raw_old_ct = str(row.get("ciphertext") or "")
+        try:
+            old_ct_bytes = base64.b64decode(raw_old_ct, validate=True)
+        except (ValueError, binascii.Error):
+            old_ct_bytes = raw_old_ct.encode("utf-8")
+
+        # Tighten policy: Protected signing keys always require explicit approval.
+        # Local keypairs store always_ask in policy; HD wallets store it per account in public_meta.
+        updated_policy = dict(_secret_policy(row))
+        if mode != "hd-seed":
+            updated_policy["always_ask"] = True
+        else:
+            updated_policy.pop("always_ask", None)
+        updated_public_meta = dict(_public_meta(row.get("public_meta")))
+        if mode == "hd-seed":
+            assert old_hd_accounts is not None and verified_hd_table is not None
+            updated_public_meta["bitcoin_profile"] = vault_hd.BITCOIN_PROFILE
+            updated_public_meta["hd_accounts"] = [
+                {
+                    "account": idx,
+                    "evm": v1_row["evm"],
+                    "bitcoin": v1_row["bitcoin"],
+                    "solana": v1_row["solana"],
+                    "bitcoin_p2pkh": v1_row["bitcoin_p2pkh"],
+                    "bitcoin_p2wpkh": v1_row["bitcoin_p2wpkh"],
+                    "enabled": bool(old_row["enabled"]),
+                    "name": old_row.get("name"),
+                    "always_ask": True,
+                    "last_signer": old_row.get("last_signer"),
+                }
+                for idx, (old_row, v1_row) in enumerate(zip(old_hd_accounts, verified_hd_table, strict=True))
+            ]
+
+        now = _now()
+        last_used_cond = (
+            vault_secrets.c.last_used_at.is_(None)
+            if row.get("last_used_at") is None
+            else vault_secrets.c.last_used_at == row.get("last_used_at")
+        )
+        # Write the EXACT VERBATIM staged (ciphertext, nonce, wrap_meta) with 3-field CAS!
+        updated = conn.execute(
+            vault_secrets.update()
+            .where(
+                vault_secrets.c.id == row["id"],
+                vault_secrets.c.protection == "standard",
+                vault_secrets.c.updated_at == row["updated_at"],
+                vault_secrets.c.use_count == row["use_count"],
+                last_used_cond,
+            )
+            .values(
+                protection="protected",
+                ciphertext=str(staged["ciphertext"]),
+                nonce=str(staged["nonce"]),
+                wrap_meta=str(staged["wrap_meta"]),
+                policy=json.dumps(updated_policy),
+                public_meta=json.dumps(updated_public_meta),
+                updated_at=now,
+            )
+        )
+        if int(updated.rowcount or 0) != 1:
+            raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion committed")
+
+        active_grant_rows = active_grant_rows_for_secret(conn, str(row["name"]))
+        release_scopes = agent_release_scopes_after_rows(conn, active_grant_rows, cache=cache)
+        expired_grants = _expire_grant_rows(
+            conn,
+            active_grant_rows,
+            cache=cache,
+            reason="grant-expired-protection-upgraded",
+        )
+        expired_requests = _expire_pending_requests_for_secret(
+            conn,
+            str(row["name"]),
+            reason="request-expired-protection-upgraded",
+        )
+        # Invalidate any unconsumed signing_policy downgrade challenges for this key.
+        conn.execute(
+            vault_operation_challenges.update()
+            .where(
+                vault_operation_challenges.c.operation == vault_policy.OPERATION,
+                vault_operation_challenges.c.secret_name == str(row["name"]),
+                vault_operation_challenges.c.consumed_at.is_(None),
+            )
+            .values(consumed_at=now)
+        )
+
+        # Pre-commit verification: confirm 0 Standard copies, exact verbatim staged bytes stored,
+        # live Protected reader accepts the row, 0 active grants, and 0 pending requests.
+        matching_rows = [
+            dict(r)
+            for r in conn.execute(
+                select(vault_secrets).where(
+                    or_(
+                        vault_secrets.c.id == row["id"],
+                        func.lower(vault_secrets.c.name) == str(row["name"]).lower(),
+                    )
+                )
+            ).mappings()
+        ]
+        if len(matching_rows) != 1 or matching_rows[0]["protection"] != "protected":
+            raise StandardUpgradeError("verification_failed", "Pre-commit verification failed: Standard copy still present", status=500)
+        reloaded = matching_rows[0]
+        reloaded_ct_bytes = _decode_canonical_b64(reloaded["ciphertext"], min_len=16)
+        if (
+            reloaded["ciphertext"] != str(staged["ciphertext"])
+            or reloaded["nonce"] != str(staged["nonce"])
+            or reloaded["wrap_meta"] != str(staged["wrap_meta"])
+            or reloaded_ct_bytes == old_ct_bytes
+        ):
+            raise StandardUpgradeError("verification_failed", "Pre-commit verification failed: stored envelope mismatch", status=500)
+        if mode == "hd-seed":
+            try:
+                vault_protected_hd.stored_accounts(str(reloaded["name"]), _row_sealed(reloaded), _public_meta(reloaded.get("public_meta")))
+            except ValueError as exc:
+                raise StandardUpgradeError("verification_failed", f"Pre-commit Protected HD check failed: {exc}", status=500) from exc
+        if active_grant_rows_for_secret(conn, str(row["name"])):
+            raise StandardUpgradeError("verification_failed", "Pre-commit verification failed: active grant still present", status=500)
+        remaining_pending = [
+            dict(r)
+            for r in conn.execute(
+                select(vault_requests).where(
+                    vault_requests.c.status == "pending",
+                    vault_requests.c.request_type.in_(("access", "sign")),
+                )
+            ).mappings()
+            if r.get("secret_name") == row["name"] or _request_covers_any_member(dict(r), {str(row["name"])})
+        ]
+        if remaining_pending:
+            raise StandardUpgradeError("verification_failed", "Pre-commit verification failed: pending request still present", status=500)
+
+        audit(
+            conn,
+            "protection-upgraded",
+            secret_name=str(row["name"]),
+            delivery={
+                "from": "standard",
+                "to": "protected",
+                "mode": mode,
+                "verify_challenge_id": verify_id,
+                "proof_slots": slots,
+                "verified_standard_row_removed": True,
+                "grants_expired": expired_grants,
+                "requests_expired": expired_requests,
+                "factor_id": staged.get("factor_id"),
+                "commit_id": staged["commit_id"],
+            },
+            request_id=verify_id,
         )
         return {
             "ok": True,

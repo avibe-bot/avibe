@@ -520,7 +520,10 @@
     "standard_upgrade": {
       "already_protected": "This secret is already Protected.",
       "tier_unsupported": "Only Standard secrets can be moved to Protected.",
-      "kind_unsupported": "Signing keys cannot be moved to Protected.",
+      "kind_unsupported": "This secret type cannot be moved to Protected.",
+      "signer_unsupported": "External or MPC keys cannot be moved to Protected because the private key is not on this machine.",
+      "key_invalid": "This signing key is missing valid public key metadata and cannot be moved to Protected.",
+      "wallet_invalid": "This wallet failed its public account check and cannot be moved to Protected.",
       "temporary_unsupported": "Temporary secrets cannot be moved to Protected.",
       "too_many_fields": "This secret has more than 128 fields and cannot be moved to Protected.",
       "context_unsupported": "This secret cannot be moved to Protected in the current authorization context.",

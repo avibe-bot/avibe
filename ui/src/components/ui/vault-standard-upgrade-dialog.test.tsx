@@ -108,4 +108,48 @@ describe('VaultStandardUpgradeDialog and Desktop ?upgrade handoff', () => {
     expect(stripped.get('from')).toBeNull();
     expect(stripped.get('session')).toBeNull();
   });
+
+  it('renders the exact locked two-sentence wallet disclosure on Step 1 and Step 2 verification prompt on Step 2', () => {
+    const onConfirm = vi.fn();
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <VaultStandardUpgradeDialog
+        open
+        secretName="MAIN_WALLET"
+        secretKind="keypair"
+        isWallet
+        accountCount={3}
+        fieldCount={1}
+        step={1}
+        onConfirm={onConfirm}
+        onClose={onClose}
+      />,
+    );
+    expect(screen.getByText('钱包（3 个账户） · 标准档 → 保护档')).toBeTruthy();
+    expect(screen.getByText(zh.vaults.standardUpgrade.walletIrreversibleNote)).toBeTruthy();
+    expect(screen.getByText(zh.vaults.standardUpgrade.walletBackupNote)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.standardUpgrade.irreversibleNote)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '改为保护档' }));
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <VaultStandardUpgradeDialog
+        open
+        secretName="MAIN_WALLET"
+        secretKind="keypair"
+        isWallet
+        accountCount={3}
+        fieldCount={1}
+        step={2}
+        onConfirm={onConfirm}
+        onClose={onClose}
+      />,
+    );
+    expect(screen.getByText(zh.vaults.standardUpgrade.step2Prompt)).toBeTruthy();
+    expect(screen.getByText(zh.vaults.standardUpgrade.step2StillStandard)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.standardUpgrade.step2Confirm }));
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

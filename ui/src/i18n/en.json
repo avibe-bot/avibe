@@ -4852,7 +4852,7 @@
         },
         "vault": {
           "title": "Vault",
-          "why": "Agents use keys without ever seeing them."
+          "why": "Agents use your keys; the values stay out of their context."
         },
         "skills": {
           "title": "Skills & MCP",
@@ -7640,9 +7640,20 @@
       "title": "Move to Protected",
       "subtitleOne": "Standard → Protected",
       "subtitleMany": "{{count}} fields · Standard → Protected",
+      "subtitleKey": "Signing key · Standard → Protected",
+      "subtitleWalletOne": "Wallet · Standard → Protected",
+      "subtitleWalletMany": "Wallet ({{count}} accounts) · Standard → Protected",
+      "step1Badge": "Step 1 of 2 · Seal Protected copy",
+      "step2Badge": "Step 2 of 2 · Verify key",
       "includesTotp": "Includes 2FA seed",
       "irreversibleNote": "Once moved to Protected, only your Passkey can open it and this cannot be undone; if you lose your Passkey, it cannot be recovered.",
       "backupNote": "Agents could read it while it was Standard, and copies in older backups are not protected by your Passkey. To be sure, rotate the value too.",
+      "walletIrreversibleNote": "Once moved to Protected, only your Passkey can sign with it and this cannot be undone. This wallet has no exportable recovery phrase or private key — if you lose your Passkey, the assets inside cannot be recovered.",
+      "walletBackupNote": "Your addresses stay the same. While it was Standard, programs and Agents on this computer could reach its private key, and copies in existing backups can still sign. For full isolation, move funds to a newly created Protected wallet.",
+      "step2Prompt": "Confirm once more: test-sign with the new Protected key before removing the Standard copy.",
+      "step2StillStandard": "Until this finishes, it stays Standard and usable. Closing this window changes nothing and deletes the pending ciphertext immediately.",
+      "step2Confirm": "Verify & move to Protected",
+      "step2Working": "Verifying new key…",
       "setupHint": "This will set up a Passkey on this device first, then move the secret to Protected.",
       "confirm": "Move to Protected",
       "working": "Moving to Protected…",
@@ -7650,11 +7661,13 @@
       "close": "Close",
       "done": "{{name}} moved to Protected",
       "cleanupIncomplete": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; rotate the value too for a clean break.",
+      "cleanupIncompleteKey": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; for full isolation, move funds to a newly created Protected wallet.",
       "retryCleanup": "Retry cleanup",
       "retryingCleanup": "Cleaning up…",
       "cleanupDone": "Finished cleaning up the old Standard copy for {{name}}.",
       "cleanupFailed": "Cleanup did not finish. {{name}} is already Protected; try again or restart Avibe.",
-      "refusedSigning": "Signing keys cannot be moved to Protected. Create a new Protected signing key instead.",
+      "refusedExternal": "External or MPC private keys are not held on this machine, so they cannot be moved to Protected.",
+      "refusedBlocked": "This wallet failed its address check and cannot be moved to Protected.",
       "refusedTemporary": "Temporary secrets delete on expiry and cannot be moved to Protected.",
       "errors": {
         "popupBlocked": "Allow popups for this site so Passkey verification can open.",
@@ -7820,7 +7833,7 @@
       "protectedHelp": "The agent can't use it on its own: you unlock it with your Passkey in your browser each time (end-to-end encrypted), so it stays safe even if this computer is stolen. Good for crypto wallets and other important secrets.",
       "standardHelp": "The agent can use it on its own. Good for API keys, environment variables, and most secrets.",
       "alwaysAskSign": "Ask me before every signature",
-      "alwaysAskSignHelp": "Standard keys can sign on their own. With this on, every signature needs your approval in the browser. It guards against mistakes, not against someone who already controls this computer; keep only amounts you can afford to lose in a Standard key.",
+      "alwaysAskSignHelp": "Standard keys can sign on their own. With this on, every signature needs your approval in the browser. It guards against mistakes, not against programs on this computer — including a tricked Agent; keep funded wallets in Protected.",
       "alwaysAskSignLocked": "On. It can’t be turned off here for now.",
       "alwaysAskSignOneWay": "Once saved, this can’t be turned off here for now.",
       "save": "Save",
@@ -8027,7 +8040,7 @@
       "previewInvalidPeriod": "Period must be between 1 and 300 seconds.",
       "copyPreviewAria": "Copy current {{digits}}-digit code",
       "copyFailed": "Couldn't copy. Try again.",
-      "custodyNoticeStandard": "In Standard tier, the 2FA seed stays encrypted inside the local credential helper. Agents receive only a short-lived code, never the seed.",
+      "custodyNoticeStandard": "In Standard tier, the 2FA seed stays encrypted in the local credential helper, and normal Agent calls receive only short-lived codes. It does not stop programs on this computer that can run commands; use Protected for important accounts.",
       "custodyNoticeProtected": "In Protected tier, the 2FA seed stays wrapped by your Passkey and is decrypted only inside sandbox.avibe.bot. Agents require your Passkey approval to get a short-lived code.",
       "tierUnsupportedNotice": "2FA fields aren't available for this protection tier on this machine. Switch protection tier or remove the 2FA field to save.",
       "requireSeedHint": "Enter an otpauth://totp URI or Base32 secret to save this field as a 2FA code.",
@@ -8166,7 +8179,7 @@
       "generateInfo": "Best for a new wallet your Agents use. avault on this computer keeps the seed encrypted; Avibe won’t show the words again after saving.",
       "importHint": "Each word is checked as you paste, and account #0’s addresses show so you can compare before creating.",
       "importInfo": "Bring one over from MetaMask, Phantom and others: 12 or 24 English words, with an optional passphrase. The phrase stays on this computer and never reaches a chat or a model.",
-      "protectedUnsupported": "Protected seed phrase wallets are still to come; choose Standard for now.",
+      "protectedUnsupported": "This sandbox version does not support Protected seed phrase wallets; choose Standard.",
       "generateCta": "Generate the words",
       "importCta": "Import wallet",
       "createCta": "Create wallet",
@@ -8320,7 +8333,7 @@
         "windowWhy": "The recovery words appear only in a separate secure window that Avibe can't read or cover, which keeps them safer."
       },
       "nameTakenAfterSave": "Another key already uses this name, so the wallet isn’t saved yet. Change the name and save again; your recovery words stay the same.",
-      "standardTierLine": "You're using Standard: the words are entered on this page and stored encrypted on the computer that runs Avibe."
+      "standardTierLine": "You're using Standard: the words are entered on this page and stored encrypted on the computer that runs Avibe. Programs and Agents on this computer can reach it; choose Protected for wallets holding funds."
     },
     "generate": {
       "password": "Random password",

@@ -20,6 +20,13 @@ import {
   type StandardUpgradeBlindBoxItem,
   type StandardUpgradeCompleteResult,
   type StandardUpgradeContext,
+  type StandardUpgradeKeyCompleteResult,
+  type StandardUpgradeKeyContext,
+  type StandardUpgradeKeyMode,
+  type StandardUpgradeKeySignature,
+  type StandardUpgradeKeyVerifyContext,
+  type StandardUpgradeKeyVerifyResult,
+  type StandardUpgradeSealedEnvelope,
   type StandardUpgradeSealedItem,
   type StandardUpgradeSessionBegin,
 } from './vaultStandardUpgradeWire';
@@ -28,16 +35,30 @@ export {
   factorForStandardUpgradeAssertion,
   parseStandardUpgradeAuthorizeResult,
   parseStandardUpgradeCompleteResult,
+  parseStandardUpgradeKeyCompleteResult,
+  parseStandardUpgradeKeyVerifyResult,
   parseStandardUpgradeSessionBegin,
   STANDARD_UPGRADE_AUTHORIZE_OP,
   STANDARD_UPGRADE_BEGIN_OP,
   STANDARD_UPGRADE_CANCEL_OP,
   STANDARD_UPGRADE_COMPLETE_OP,
+  STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_BEGIN_OP,
+  STANDARD_UPGRADE_KEY_CANCEL_OP,
+  STANDARD_UPGRADE_KEY_COMPLETE_OP,
+  STANDARD_UPGRADE_KEY_OPS,
+  STANDARD_UPGRADE_KEY_VERIFY_OP,
   STANDARD_UPGRADE_OPS,
   type StandardUpgradeAuthorizeResult,
   type StandardUpgradeBlindBoxItem,
   type StandardUpgradeCompleteResult,
   type StandardUpgradeContext,
+  type StandardUpgradeKeyCompleteResult,
+  type StandardUpgradeKeyContext,
+  type StandardUpgradeKeyMode,
+  type StandardUpgradeKeySignature,
+  type StandardUpgradeKeyVerifyContext,
+  type StandardUpgradeKeyVerifyResult,
   type StandardUpgradeSealedEnvelope,
   type StandardUpgradeSealedItem,
   type StandardUpgradeSessionBegin,
@@ -79,6 +100,8 @@ const SERVER_REASONS: Record<string, StandardUpgradeFailure> = {
   vault_standard_upgrade_authz_used: 'failed',
   vault_standard_upgrade_commit_used: 'failed',
   vault_standard_upgrade_state_changed: 'changed',
+  vault_standard_upgrade_verification_failed: 'self_verify_failed',
+  vault_standard_upgrade_root_mismatch: 'self_verify_failed',
   vault_secret_access_denied: 'owner_only',
   avault_upgrade_required: 'rebox_unavailable',
   avault_authorization_required: 'keychain_auth_required',
@@ -96,6 +119,7 @@ const SANDBOX_REASONS: Record<string, StandardUpgradeFailure> = {
   standard_upgrade_context_clock_skew: 'clock_skew',
   sandbox_not_visible: 'not_visible',
   upgrade_self_verify_failed: 'self_verify_failed',
+  upgrade_root_mismatch: 'self_verify_failed',
 };
 
 const errorCode = (error: unknown): string | undefined =>
@@ -133,7 +157,9 @@ type StandardUpgradeApi = {
     payload: { recipient_public_key: string },
   ) => Promise<{
     ok: boolean;
-    context?: StandardUpgradeContext;
+    upgrade_kind?: 'static' | 'keypair';
+    mode?: StandardUpgradeKeyMode;
+    context?: StandardUpgradeContext | StandardUpgradeKeyContext;
     wrap_meta?: string;
     code?: string;
     message?: string;
@@ -141,7 +167,7 @@ type StandardUpgradeApi = {
   reboxVaultStandardUpgrade: (
     name: string,
     payload: {
-      context: StandardUpgradeContext;
+      context: StandardUpgradeContext | StandardUpgradeKeyContext;
       recipient_public_key: string;
       authorization: {
         kind: 'webauthn';
@@ -152,22 +178,54 @@ type StandardUpgradeApi = {
     },
   ) => Promise<{
     ok: boolean;
+    upgrade_kind?: 'static' | 'keypair';
+    mode?: StandardUpgradeKeyMode;
     request_id?: string;
     secret?: string;
     default_field?: string;
     wrap_meta?: string;
     commit_token?: string;
     items?: Array<{ field: string; name: string; blind_box: BlindBox }>;
+    blind_box?: BlindBox;
+    code?: string;
+    message?: string;
+  }>;
+  stageVaultStandardUpgrade?: (
+    name: string,
+    payload: {
+      commit_token: string;
+      recipient_public_key_sha256: string;
+      envelope: StandardUpgradeSealedEnvelope;
+    },
+  ) => Promise<{
+    ok: boolean;
+    verify_context?: StandardUpgradeKeyVerifyContext;
+    staged_envelope?: StandardUpgradeSealedEnvelope;
+    code?: string;
+    message?: string;
+  }>;
+  cancelVaultStandardUpgrade?: (
+    name: string,
+    payload?: { verify_challenge_id?: string },
+  ) => Promise<{
+    ok: boolean;
+    cancelled?: number;
     code?: string;
     message?: string;
   }>;
   commitVaultStandardUpgrade: (
     name: string,
-    payload: {
-      commit_token: string;
-      recipient_public_key_sha256: string;
-      envelopes: StandardUpgradeSealedItem[];
-    },
+    payload:
+      | {
+          commit_token: string;
+          recipient_public_key_sha256: string;
+          envelopes: StandardUpgradeSealedItem[];
+        }
+      | {
+          verify_challenge_id: string;
+          actual_envelope_sha256: string;
+          signatures: Record<string, StandardUpgradeKeySignature>;
+        },
   ) => Promise<{
     ok: boolean;
     secret?: VaultSecret;
@@ -356,4 +414,262 @@ export async function upgradeStandardSecret(
       void sandbox.cancelStandardUpgrade(session.upgradeSessionId).catch(() => {});
     }
   }
+}
+
+export type StagedStandardKeyUpgrade = {
+  secretName: string;
+  verifyContext: StandardUpgradeKeyVerifyContext;
+  stagedEnvelope: StandardUpgradeSealedEnvelope;
+};
+
+export type StandardKeyUpgradeStageOutcome =
+  | { ok: true; staged: StagedStandardKeyUpgrade }
+  | { ok: false; reason: StandardUpgradeFailure; message?: string };
+
+type StandardKeyUpgradeSandbox = {
+  beginStandardUpgradeKey: () => Promise<StandardUpgradeSessionBegin>;
+  authorizeStandardUpgradeKey: (
+    payload: { upgradeSessionId: string; context: StandardUpgradeKeyContext; wrapMeta: string },
+    authorizationWindow?: string,
+  ) => Promise<StandardUpgradeAuthorizeResult>;
+  completeStandardUpgradeKey: (payload: {
+    upgradeSessionId: string;
+    requestId: string;
+    wrapMeta: string;
+    blindBox: BlindBox;
+    expectedName: string;
+    expectedMode: StandardUpgradeKeyMode;
+  }) => Promise<StandardUpgradeKeyCompleteResult>;
+  cancelStandardUpgradeKey: (upgradeSessionId?: string) => Promise<void>;
+  verifyStandardUpgradeKey: (
+    payload: { context: StandardUpgradeKeyVerifyContext; stagedEnvelope: StandardUpgradeSealedEnvelope },
+    authorizationWindow?: string,
+  ) => Promise<StandardUpgradeKeyVerifyResult>;
+};
+
+/**
+ * Phase 1 of Standard -> Protected signing-key / HD-wallet conversion:
+ * opens avault rebox-key blind box inside Sandbox Instance #1, seals under VMK,
+ * persists the verbatim candidate envelope via /upgrade-protection/stage (without
+ * touching vault_secrets), and IMMEDIATELY destroys Sandbox Instance #1 via
+ * resetSandbox() so Phase 2 runs in a completely fresh instance with zero shared state.
+ */
+export async function stageStandardKeyUpgrade(
+  api: StandardUpgradeApi,
+  getSandbox: () => Promise<StandardKeyUpgradeSandbox>,
+  resetSandbox: () => void,
+  secretName: string,
+  authorizationWindow: string | undefined,
+): Promise<StandardKeyUpgradeStageOutcome> {
+  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+  if (!api.stageVaultStandardUpgrade) return { ok: false, reason: 'failed' };
+
+  let sandbox: StandardKeyUpgradeSandbox;
+  let session: StandardUpgradeSessionBegin;
+  try {
+    sandbox = await getSandbox();
+    session = await sandbox.beginStandardUpgradeKey();
+  } catch (error) {
+    return { ok: false, reason: standardUpgradeFailureFromSandbox(error) };
+  }
+
+  let completedInSandbox = false;
+  let shouldResetSandbox = false;
+  try {
+    const challenge = await api
+      .createVaultStandardUpgradeChallenge(secretName, {
+        recipient_public_key: session.recipientPublicKey,
+      })
+      .catch((error) => ({
+        ok: false as const,
+        code: errorCode(error),
+        message: errorText(error),
+        context: undefined,
+        wrap_meta: undefined,
+      }));
+    if (!challenge.ok || !challenge.context || typeof challenge.wrap_meta !== 'string' || !challenge.wrap_meta) {
+      return serverFailureOutcome(challenge.code, challenge.message);
+    }
+
+    const context = challenge.context;
+    const wrapMeta = challenge.wrap_meta;
+    if (
+      context.v !== 1 ||
+      context.purpose !== 'vault-standard-upgrade-key' ||
+      typeof context.challengeId !== 'string' ||
+      context.challengeId.length === 0 ||
+      !context.target ||
+      context.target.name !== secretName ||
+      context.recipientPublicKeySha256 !== session.recipientPublicKeySha256
+    ) {
+      return { ok: false, reason: 'failed' };
+    }
+
+    let authResult: StandardUpgradeAuthorizeResult;
+    try {
+      authResult = await sandbox.authorizeStandardUpgradeKey(
+        {
+          upgradeSessionId: session.upgradeSessionId,
+          context,
+          wrapMeta,
+        },
+        authorizationWindow,
+      );
+    } catch (error) {
+      return { ok: false, reason: standardUpgradeFailureFromSandbox(error) };
+    }
+
+    const factorId = factorForStandardUpgradeAssertion(context, authResult.assertion.rawId);
+    if (!factorId) return { ok: false, reason: 'failed' };
+
+    const reboxed = await api
+      .reboxVaultStandardUpgrade(secretName, {
+        context,
+        recipient_public_key: session.recipientPublicKey,
+        authorization: {
+          kind: 'webauthn',
+          challenge_id: authResult.challengeId,
+          factor_id: factorId,
+          assertion: authResult.assertion,
+        },
+      })
+      .catch((error) => ({
+        ok: false as const,
+        code: errorCode(error),
+        message: errorText(error),
+        request_id: undefined,
+        secret: undefined,
+        mode: undefined,
+        wrap_meta: undefined,
+        commit_token: undefined,
+        blind_box: undefined,
+      }));
+    if (
+      !reboxed.ok ||
+      reboxed.request_id !== context.challengeId ||
+      reboxed.secret !== context.target.name ||
+      reboxed.mode !== context.target.mode ||
+      typeof reboxed.commit_token !== 'string' ||
+      !reboxed.commit_token ||
+      !reboxed.blind_box
+    ) {
+      return serverFailureOutcome(reboxed.code, reboxed.message);
+    }
+
+    let sealed: StandardUpgradeKeyCompleteResult;
+    try {
+      sealed = await sandbox.completeStandardUpgradeKey({
+        upgradeSessionId: session.upgradeSessionId,
+        requestId: context.challengeId,
+        wrapMeta: reboxed.wrap_meta || wrapMeta,
+        blindBox: reboxed.blind_box,
+        expectedName: context.target.name,
+        expectedMode: context.target.mode,
+      });
+      completedInSandbox = true;
+    } catch (error) {
+      return { ok: false, reason: standardUpgradeFailureFromSandbox(error) };
+    }
+
+    const staged = await api
+      .stageVaultStandardUpgrade(secretName, {
+        commit_token: reboxed.commit_token,
+        recipient_public_key_sha256: session.recipientPublicKeySha256,
+        envelope: sealed.envelope,
+      })
+      .catch((error) => ({
+        ok: false as const,
+        code: errorCode(error),
+        message: errorText(error),
+        verify_context: undefined,
+        staged_envelope: undefined,
+      }));
+    if (!staged.ok || !staged.verify_context || !staged.staged_envelope) {
+      return serverFailureOutcome(staged.code, staged.message);
+    }
+
+    // A2 hard isolation: destroy Sandbox Instance #1 completely before Phase 2 starts.
+    shouldResetSandbox = true;
+    return {
+      ok: true,
+      staged: {
+        secretName,
+        verifyContext: staged.verify_context,
+        stagedEnvelope: staged.staged_envelope,
+      },
+    };
+  } finally {
+    if (!completedInSandbox) {
+      void sandbox.cancelStandardUpgradeKey(session.upgradeSessionId).catch(() => {});
+    }
+    if (shouldResetSandbox) {
+      resetSandbox();
+    }
+  }
+}
+
+/**
+ * Phase 2 of Standard -> Protected signing-key / HD-wallet conversion:
+ * mounts a brand-new Sandbox Instance #2 (never saw blind-box plaintext or Phase 1 VMK),
+ * verifies the server-persisted verbatim stagedEnvelope via fresh Passkey #2, submits
+ * B1/B2 proof signatures to /upgrade-protection/commit, and destroys Instance #2 on exit.
+ */
+export async function verifyAndCommitStandardKeyUpgrade(
+  api: StandardUpgradeApi,
+  getSandbox: () => Promise<StandardKeyUpgradeSandbox>,
+  resetSandbox: () => void,
+  staged: StagedStandardKeyUpgrade,
+  authorizationWindow: string | undefined,
+): Promise<StandardUpgradeOutcome> {
+  if (!authorizationWindow) return { ok: false, reason: 'popup_blocked' };
+
+  let verifyResult: StandardUpgradeKeyVerifyResult;
+  try {
+    const freshSandbox = await getSandbox();
+    verifyResult = await freshSandbox.verifyStandardUpgradeKey(
+      {
+        context: staged.verifyContext,
+        stagedEnvelope: staged.stagedEnvelope,
+      },
+      authorizationWindow,
+    );
+  } catch (error) {
+    return { ok: false, reason: standardUpgradeFailureFromSandbox(error) };
+  } finally {
+    // Dispose Sandbox Instance #2 unconditionally so no instance lingers after proof.
+    resetSandbox();
+  }
+
+  const committed = await api
+    .commitVaultStandardUpgrade(staged.secretName, {
+      verify_challenge_id: verifyResult.verifyChallengeId,
+      actual_envelope_sha256: verifyResult.actualEnvelopeSha256,
+      signatures: verifyResult.signatures,
+    })
+    .catch((error) => ({
+      ok: false as const,
+      code: errorCode(error),
+      message: errorText(error),
+      secret: undefined,
+      verified_standard_removed: undefined,
+    }));
+  if (!committed.ok || !committed.secret) {
+    return serverFailureOutcome(committed.code, committed.message);
+  }
+  return {
+    ok: true,
+    secret: committed.secret,
+    verifiedStandardRemoved: Boolean(committed.verified_standard_removed),
+  };
+}
+
+export async function cancelStandardKeyUpgrade(
+  api: StandardUpgradeApi,
+  secretName: string,
+  verifyChallengeId?: string,
+): Promise<void> {
+  if (!api.cancelVaultStandardUpgrade) return;
+  await api
+    .cancelVaultStandardUpgrade(secretName, verifyChallengeId ? { verify_challenge_id: verifyChallengeId } : {})
+    .catch(() => {});
 }

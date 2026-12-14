@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  cancelStandardKeyUpgrade,
+  stageStandardKeyUpgrade,
   upgradeStandardSecret,
+  verifyAndCommitStandardKeyUpgrade,
   type StandardUpgradeContext,
   type StandardUpgradeSealedItem,
   type StandardUpgradeSessionBegin,
@@ -188,5 +191,117 @@ describe('upgradeStandardSecret orchestrator', () => {
     const setupRes = await upgradeStandardSecret(api, async () => setupSandbox, 'ACME_PROD', 'win_2');
     expect(setupRes).toEqual({ ok: false, reason: 'setup_required', message: 'Set up Passkey first' });
     expect(setupSandbox.cancelStandardUpgrade).toHaveBeenCalledWith('up_setup_1234');
+  });
+
+  it('runs two-phase signing-key conversion with mandatory sandbox instance reset between Step 1 and Step 2', async () => {
+    const resetSandbox = vi.fn();
+    const sandbox1 = {
+      beginStandardUpgradeKey: vi.fn().mockResolvedValue({
+        upgradeSessionId: 'up_key_1234',
+        recipientPublicKey: PUBKEY,
+        recipientPublicKeySha256: PUBKEY_SHA,
+      }),
+      authorizeStandardUpgradeKey: vi.fn().mockResolvedValue({
+        challengeId: 'vop_key_1',
+        assertion: {
+          id: 'Y3JlZF9h',
+          rawId: 'Y3JlZF9h',
+          type: 'public-key' as const,
+          response: { clientDataJSON: 'AA==', authenticatorData: 'AA==', signature: 'AA==', userHandle: null },
+        },
+      }),
+      completeStandardUpgradeKey: vi.fn().mockResolvedValue({
+        name: 'SOL_WALLET',
+        mode: 'keypair-ed25519' as const,
+        envelope: { ciphertext: 'Q1Q=', nonce: 'Tk9OQ0U=', wrap_meta: '{"v":1}' },
+      }),
+      cancelStandardUpgradeKey: vi.fn().mockResolvedValue(undefined),
+      verifyStandardUpgradeKey: vi.fn(),
+    };
+    const sandbox2 = {
+      ...sandbox1,
+      verifyStandardUpgradeKey: vi.fn().mockResolvedValue({
+        verifyChallengeId: 'vfy_key_1',
+        actualEnvelopeSha256: 'a'.repeat(64),
+        signatures: { 'local:ed25519': { signature: 'b'.repeat(128) } },
+      }),
+    };
+    let getCalls = 0;
+    const getSandbox = vi.fn(async () => (getCalls++ === 0 ? sandbox1 : sandbox2));
+    const api = {
+      createVaultStandardUpgradeChallenge: vi.fn().mockResolvedValue({
+        ok: true,
+        upgrade_kind: 'keypair' as const,
+        mode: 'keypair-ed25519' as const,
+        wrap_meta: '{"v":1}',
+        context: {
+          v: 1 as const,
+          purpose: 'vault-standard-upgrade-key' as const,
+          challengeId: 'vop_key_1',
+          nonce: 'AA==',
+          expiresAt: '2026-12-15T12:00:00.000Z',
+          rpId: 'sandbox.avibe.bot',
+          origin: 'https://sandbox.avibe.bot',
+          target: {
+            secretId: 'vlt_sol',
+            name: 'SOL_WALLET',
+            mode: 'keypair-ed25519' as const,
+            expectedPublicKey: 'c'.repeat(64),
+            addresses: { solana: '11111111111111111111111111111111' },
+          },
+          recipientPublicKeySha256: PUBKEY_SHA,
+          factors: [{ factorId: 'vaf_1', credentialId: 'Y3JlZF9h' }],
+        },
+      }),
+      reboxVaultStandardUpgrade: vi.fn().mockResolvedValue({
+        ok: true,
+        upgrade_kind: 'keypair' as const,
+        mode: 'keypair-ed25519' as const,
+        request_id: 'vop_key_1',
+        secret: 'SOL_WALLET',
+        wrap_meta: '{"v":1}',
+        commit_token: 'vuc_12345678.secret',
+        blind_box: { scheme: 'hpke-x25519-hkdfsha256-aes256gcm-v1', enc: 'AA==', ct: 'BB==' },
+      }),
+      stageVaultStandardUpgrade: vi.fn().mockResolvedValue({
+        ok: true,
+        verify_context: {
+          v: 1 as const,
+          purpose: 'vault-standard-upgrade-key-verify' as const,
+          verifyChallengeId: 'vfy_key_1',
+          secretId: 'vlt_sol',
+          name: 'SOL_WALLET',
+          mode: 'keypair-ed25519' as const,
+          proofNonce: 'd'.repeat(64),
+          stagedEnvelopeSha256: 'a'.repeat(64),
+          expiresAt: '2026-12-15T12:05:00.000Z',
+          rpId: 'sandbox.avibe.bot',
+          origin: 'https://sandbox.avibe.bot',
+          slots: ['local:ed25519'],
+          expectedPublicKey: 'c'.repeat(64),
+        },
+        staged_envelope: { ciphertext: 'Q1Q=', nonce: 'Tk9OQ0U=', wrap_meta: '{"v":1}' },
+      }),
+      cancelVaultStandardUpgrade: vi.fn().mockResolvedValue({ ok: true, cancelled: 1 }),
+      commitVaultStandardUpgrade: vi.fn().mockResolvedValue({
+        ok: true,
+        verified_standard_removed: true,
+        secret: { id: 'vlt_sol', name: 'SOL_WALLET', kind: 'keypair', protection: 'protected' } as never,
+      }),
+    };
+
+    const staged = await stageStandardKeyUpgrade(api, getSandbox, resetSandbox, 'SOL_WALLET', 'win_step1');
+    expect(staged.ok).toBe(true);
+    expect(resetSandbox).toHaveBeenCalledTimes(1);
+    if (!staged.ok) throw new Error('expected staged');
+
+    const committed = await verifyAndCommitStandardKeyUpgrade(api, getSandbox, resetSandbox, staged.staged, 'win_step2');
+    expect(committed.ok).toBe(true);
+    expect(getSandbox).toHaveBeenCalledTimes(2);
+    expect(sandbox2.verifyStandardUpgradeKey).toHaveBeenCalledTimes(1);
+    expect(resetSandbox).toHaveBeenCalledTimes(2);
+
+    await cancelStandardKeyUpgrade(api, 'SOL_WALLET', 'vfy_key_1');
+    expect(api.cancelVaultStandardUpgrade).toHaveBeenCalledWith('SOL_WALLET', { verify_challenge_id: 'vfy_key_1' });
   });
 });

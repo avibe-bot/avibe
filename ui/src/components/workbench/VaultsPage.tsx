@@ -56,7 +56,11 @@ import {
   type StandardRevealFailure,
 } from '../../lib/vaultStandardReveal';
 import {
+  cancelStandardKeyUpgrade,
+  stageStandardKeyUpgrade,
   upgradeStandardSecret,
+  verifyAndCommitStandardKeyUpgrade,
+  type StagedStandardKeyUpgrade,
   type StandardUpgradeFailure,
 } from '../../lib/vaultStandardUpgrade';
 import {
@@ -73,7 +77,12 @@ import { isTemporaryVaultSecret } from '../../lib/vaultTemporary';
 import { usePreparedRequest } from '../../lib/usePreparedRequest';
 import { vaultEntryIssue } from '../../lib/vaultEntry';
 import { VaultEntryNotice } from '../ui/vault-entry-notice';
-import { getVaultSandboxClient, openVaultAuthorizationWindow, type VaultAuthorizationWindow } from '../../lib/vaultSandboxClient';
+import {
+  getVaultSandboxClient,
+  openVaultAuthorizationWindow,
+  resetVaultSandboxClient,
+  type VaultAuthorizationWindow,
+} from '../../lib/vaultSandboxClient';
 import { useVaultRequestRefresh } from '../../lib/useVaultRequestRefresh';
 import {
   useInstanceAuthorization,
@@ -166,13 +175,21 @@ const SecretRow: React.FC<{
   const nonTotpFields = isKeypair || isTemporary ? [] : fields.filter((field) => !isVaultTotpField(s, field));
   const canRevealStandard = canManage && !isProtected && !isKeypair && !isTemporary && nonTotpFields.length > 0;
   const showUpgradeEntry = isInstanceOwner && !isProtected;
+  const isExternalOrMpcSigner =
+    isKeypair &&
+    s.signer_kind != null &&
+    s.signer_kind !== 'local' &&
+    s.signer_kind !== 'hd-seed';
+  const hasCorruptHdAccounts = isWallet && (!Array.isArray(s.accounts) || s.accounts.length === 0);
   const upgradeRefusedReason = !showUpgradeEntry
     ? null
     : isTemporary
       ? t('vaults.standardUpgrade.refusedTemporary')
-      : isKeypair
-        ? t('vaults.standardUpgrade.refusedSigning')
-        : null;
+      : isExternalOrMpcSigner
+        ? t('vaults.standardUpgrade.refusedExternal')
+        : walletBlocked || hasCorruptHdAccounts
+          ? t('vaults.standardUpgrade.refusedBlocked')
+          : null;
   const canUpgradeStandard = showUpgradeEntry && upgradeRefusedReason === null;
   const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
   const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
@@ -1012,13 +1029,16 @@ export const VaultsPage: React.FC = () => {
     } else if (
       isInstanceOwner &&
       secret.protection !== 'protected' &&
-      secret.kind !== 'keypair' &&
-      !isTemporaryVaultSecret(secret)
+      !isTemporaryVaultSecret(secret) &&
+      (secret.kind !== 'keypair' ||
+        ((secret.signer_kind == null || secret.signer_kind === 'local' || secret.signer_kind === 'hd-seed') &&
+          !(isHdWallet(secret) && (isHdWalletBlocked(secret.name) || !Array.isArray(secret.accounts) || secret.accounts.length === 0))))
     ) {
       setStandardUpgrade({
         secret,
         busy: false,
         needsSetup: false,
+        staged: null,
         error: null,
         desktopHandoff: desktopHandoff?.step.kind === 'upgrade',
       });
@@ -1153,12 +1173,15 @@ export const VaultsPage: React.FC = () => {
     secret: VaultSecret;
     busy: boolean;
     needsSetup: boolean;
+    staged?: StagedStandardKeyUpgrade | null;
     cleanupIncomplete?: boolean;
     error: string | null;
     desktopHandoff?: boolean;
   } | null>(null);
   const revealSandboxReady = useVaultSandboxWarm(
-    menuRevealKey !== null || menuStandardRevealName !== null || standardUpgrade !== null,
+    menuRevealKey !== null ||
+      menuStandardRevealName !== null ||
+      (standardUpgrade !== null && !standardUpgrade.staged),
   );
   // Show and Copy wait for both, so their click never waits on either.
   const revealPreparing = !revealSandboxReady || revealContext.pending;
@@ -1183,11 +1206,24 @@ export const VaultsPage: React.FC = () => {
         secret,
         busy: false,
         needsSetup: false,
+        staged: null,
         error: null,
       });
     },
     [],
   );
+  const closeStandardUpgrade = useCallback(() => {
+    const active = standardUpgrade;
+    if (!active || active.busy) return;
+    if (active.staged) {
+      void cancelStandardKeyUpgrade(
+        api,
+        active.staged.secretName,
+        active.staged.verifyContext.verifyChallengeId,
+      );
+    }
+    setStandardUpgrade(null);
+  }, [api, standardUpgrade]);
   if (!isInstanceOwner && standardUpgrade !== null) {
     setStandardUpgrade(null);
   }
@@ -1231,12 +1267,65 @@ export const VaultsPage: React.FC = () => {
     setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
     try {
       authorizationWindow = openVaultAuthorizationWindow();
-      const outcome = await upgradeStandardSecret(
-        api,
-        getVaultSandboxClient,
-        active.secret.name,
-        authorizationWindow?.id,
-      );
+      const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
+        popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
+        browser_fallback: t('vaults.reveal.browserFallback'),
+        rebox_unavailable: t('vaults.standardUpgrade.errors.reboxUnavailable'),
+        sandbox_unavailable: t('vaults.standardUpgrade.errors.sandboxUnavailable'),
+        expired: t('vaults.standardUpgrade.errors.expired'),
+        changed: t('vaults.standardUpgrade.errors.changed'),
+        self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
+      };
+      if (active.secret.kind === 'keypair' && !active.staged) {
+        const stageOutcome = await stageStandardKeyUpgrade(
+          api,
+          getVaultSandboxClient,
+          resetVaultSandboxClient,
+          active.secret.name,
+          authorizationWindow?.id,
+        );
+        if (stageOutcome.ok) {
+          setStandardUpgrade((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  busy: false,
+                  needsSetup: false,
+                  staged: stageOutcome.staged,
+                  error: null,
+                }
+              : prev,
+          );
+          return;
+        }
+        if (stageOutcome.reason === 'cancelled') {
+          setStandardUpgrade((prev) => (prev ? { ...prev, busy: false } : prev));
+          return;
+        }
+        if (stageOutcome.reason === 'setup_required') {
+          setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, needsSetup: true, error: null } : prev));
+          return;
+        }
+        const errorText =
+          messageByReason[stageOutcome.reason] ?? stageOutcome.message ?? t('vaults.standardUpgrade.errors.failed');
+        setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
+        return;
+      }
+
+      const outcome = active.staged
+        ? await verifyAndCommitStandardKeyUpgrade(
+            api,
+            getVaultSandboxClient,
+            resetVaultSandboxClient,
+            active.staged,
+            authorizationWindow?.id,
+          )
+        : await upgradeStandardSecret(
+            api,
+            getVaultSandboxClient,
+            active.secret.name,
+            authorizationWindow?.id,
+          );
       if (outcome.ok) {
         setPinnedSecretName(outcome.secret.name);
         refresh();
@@ -1248,6 +1337,7 @@ export const VaultsPage: React.FC = () => {
                   secret: outcome.secret,
                   busy: false,
                   needsSetup: false,
+                  staged: null,
                   cleanupIncomplete: true,
                   error: null,
                 }
@@ -1268,18 +1358,16 @@ export const VaultsPage: React.FC = () => {
         setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, needsSetup: true, error: null } : prev));
         return;
       }
-      const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
-        popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
-        browser_fallback: t('vaults.reveal.browserFallback'),
-        rebox_unavailable: t('vaults.standardUpgrade.errors.reboxUnavailable'),
-        sandbox_unavailable: t('vaults.standardUpgrade.errors.sandboxUnavailable'),
-        expired: t('vaults.standardUpgrade.errors.expired'),
-        changed: t('vaults.standardUpgrade.errors.changed'),
-        self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
-      };
       const errorText =
         messageByReason[outcome.reason] ?? outcome.message ?? t('vaults.standardUpgrade.errors.failed');
-      setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
+      // If Phase 2 expired or state changed, drop stale staged state so Step 1 can cleanly restart.
+      const dropStaged = outcome.reason === 'expired' || outcome.reason === 'changed';
+      if (dropStaged && active.staged) {
+        void cancelStandardKeyUpgrade(api, active.staged.secretName, active.staged.verifyContext.verifyChallengeId);
+      }
+      setStandardUpgrade((prev) =>
+        prev ? { ...prev, busy: false, staged: dropStaged ? null : prev.staged, error: errorText } : prev,
+      );
     } catch (err: unknown) {
       const errorText = isVaultPasskeyFallback(err)
         ? t('vaults.reveal.browserFallback')
@@ -1707,16 +1795,20 @@ export const VaultsPage: React.FC = () => {
           open
           secretName={standardUpgrade.secret.name}
           description={standardUpgrade.secret.description}
+          secretKind={standardUpgrade.secret.kind === 'keypair' ? 'keypair' : 'static'}
+          isWallet={isHdWallet(standardUpgrade.secret)}
+          accountCount={Array.isArray(standardUpgrade.secret.accounts) ? standardUpgrade.secret.accounts.length : 1}
           fieldCount={vaultFieldNames(standardUpgrade.secret).length}
-          hasTotp={vaultTotpFields(standardUpgrade.secret).length > 0}
+          hasTotp={standardUpgrade.secret.kind !== 'keypair' && vaultTotpFields(standardUpgrade.secret).length > 0}
           tags={standardUpgrade.secret.tags ?? []}
+          step={standardUpgrade.staged ? 2 : 1}
           needsSetup={standardUpgrade.needsSetup}
           cleanupIncomplete={Boolean(standardUpgrade.cleanupIncomplete)}
           busy={standardUpgrade.busy}
           error={standardUpgrade.error}
           onConfirm={() => { void confirmUpgradeStandard(); }}
           onRetryCleanup={() => { void retryStandardUpgradeCleanup(); }}
-          onClose={() => { if (!standardUpgrade.busy) setStandardUpgrade(null); }}
+          onClose={closeStandardUpgrade}
         />
       ) : null}
       {canManageVaultSecrets && standardRevealSetup ? (

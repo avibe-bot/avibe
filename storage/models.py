@@ -2023,6 +2023,37 @@ vault_operation_challenges = Table(
     Index("ix_vault_operation_challenges_consumed", "consumed_at", "expires_at"),
 )
 
+# Short-lived (5-min) staged Protected replacement envelope held between Phase 1 (seal)
+# and Phase 2 (independent sandbox proof & atomic commit) for signing-key / HD-wallet
+# Standard->Protected conversion. `vault_secrets` stays untouched until Phase 2 verifies.
+vault_standard_upgrade_staged = Table(
+    "vault_standard_upgrade_staged",
+    metadata,
+    Column("verify_challenge_id", String, primary_key=True),
+    Column("commit_id", String, nullable=False, unique=True),
+    Column("secret_id", String, nullable=False),
+    Column("secret_name", String, nullable=False),
+    Column("mode", String, nullable=False),
+    Column("secret_updated_at", String, nullable=False),
+    Column("secret_use_count", Integer, nullable=False),
+    Column("secret_last_used_at", String, nullable=True),
+    Column("ciphertext", Text, nullable=False),
+    Column("nonce", Text, nullable=False),
+    Column("wrap_meta", Text, nullable=False),
+    Column("staged_envelope_sha256", String, nullable=False),
+    Column("proof_nonce", String, nullable=False),
+    Column("slots_json", Text, nullable=False),
+    Column("expected_public_json", Text, nullable=False),
+    Column("enabled_account_count", Integer, nullable=True),
+    Column("owner_session_binding", String, nullable=False),
+    Column("rp_id", String, nullable=False),
+    Column("origin", Text, nullable=False),
+    Column("factor_id", String, nullable=True),
+    Column("expires_at", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    Index("ix_vault_standard_upgrade_staged_secret", "secret_name", "expires_at"),
+)
+
 # Reader-first storage for immutable audit ACL snapshots. Writers still inline
 # snapshots until the coordinated compatibility-epoch activation.
 vault_audit_access_snapshots = Table(

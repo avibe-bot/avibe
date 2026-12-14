@@ -4320,6 +4320,39 @@ def complete_vault_standard_reveal(
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
 
+    if verified.get("upgrade_kind") == "keypair":
+        try:
+            reboxed_key = avault_rebox_key(
+                request_id=verified["request_id"],
+                recipient_public_key=verified["recipient_public_key"],
+                mode=str(verified["mode"]),
+                name=str(verified["secret"]),
+                envelope=_envelope_payload(verified["envelope"]),
+                expected_public_key=verified.get("expected_public_key"),
+                expected_account0=verified.get("expected_account0"),
+            )
+        except AvaultAuthorizationRequiredError as exc:
+            raise VaultApiError(str(exc), code="avault_authorization_required", status=409) from exc
+        except AvaultError as exc:
+            if getattr(exc, "minimum_version", None) or "requires avault >=" in str(exc):
+                raise VaultApiError(
+                    str(exc),
+                    code="avault_upgrade_required",
+                    status=409,
+                    minimum_version=getattr(exc, "minimum_version", None),
+                ) from exc
+            raise VaultApiError(str(exc), code="avault_rebox_failed", status=503) from exc
+        return {
+            "ok": True,
+            "upgrade_kind": "keypair",
+            "mode": str(verified["mode"]),
+            "request_id": verified["request_id"],
+            "secret": verified["secret"],
+            "wrap_meta": verified["wrap_meta"],
+            "commit_token": verified["commit_token"],
+            "blind_box": reboxed_key["blind_box"],
+        }
+
     entries = verified["entries"]
     try:
         reboxed = avault_rebox(
@@ -4438,6 +4471,39 @@ def rebox_vault_standard_upgrade(
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
 
+    if verified.get("upgrade_kind") == "keypair":
+        try:
+            reboxed_key = avault_rebox_key(
+                request_id=verified["request_id"],
+                recipient_public_key=verified["recipient_public_key"],
+                mode=str(verified["mode"]),
+                name=str(verified["secret"]),
+                envelope=_envelope_payload(verified["envelope"]),
+                expected_public_key=verified.get("expected_public_key"),
+                expected_account0=verified.get("expected_account0"),
+            )
+        except AvaultAuthorizationRequiredError as exc:
+            raise VaultApiError(str(exc), code="avault_authorization_required", status=409) from exc
+        except AvaultError as exc:
+            if getattr(exc, "minimum_version", None) or "requires avault >=" in str(exc):
+                raise VaultApiError(
+                    str(exc),
+                    code="avault_upgrade_required",
+                    status=409,
+                    minimum_version=getattr(exc, "minimum_version", None),
+                ) from exc
+            raise VaultApiError(str(exc), code="avault_rebox_failed", status=503) from exc
+        return {
+            "ok": True,
+            "upgrade_kind": "keypair",
+            "mode": str(verified["mode"]),
+            "request_id": verified["request_id"],
+            "secret": verified["secret"],
+            "wrap_meta": verified["wrap_meta"],
+            "commit_token": verified["commit_token"],
+            "blind_box": reboxed_key["blind_box"],
+        }
+
     entries = verified["entries"]
     try:
         reboxed = avault_rebox(
@@ -4515,6 +4581,101 @@ def _truncate_vault_wal(
     return False
 
 
+def stage_vault_standard_upgrade(
+    name: str,
+    payload: dict,
+    *,
+    origin: str | None = None,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+) -> dict:
+    """Phase 1 -> Phase 2 staging for signing-key / HD-wallet conversion (never mutates vault_secrets)."""
+    from storage import vault_hd, vault_service
+
+    context = _vault_webauthn_context(origin)
+    _reject_plaintext_value_fields(payload)
+    engine = _vault_engine()
+
+    derived_hd_accounts: list[dict] | None = None
+    try:
+        with engine.connect() as conn:
+            vault_service.require_instance_owner_access(user_context=user_context)
+            row = vault_service._require_row(conn, name)
+            if (
+                str(row.get("protection") or "") == "standard"
+                and str(row.get("kind") or "") == "keypair"
+                and row.get("signer_kind") == vault_hd.SIGNER_KIND
+            ):
+                pmeta = vault_service._public_meta(row.get("public_meta"))
+                if pmeta.get("bitcoin_profile") != vault_hd.BITCOIN_PROFILE:
+                    std_envelope = vault_service._row_sealed(row)
+                    derived_hd_accounts = avault_hd_seed_derive_public(str(row["name"]), std_envelope)
+    except AvaultAuthorizationRequiredError as exc:
+        raise VaultApiError(str(exc), code="avault_authorization_required", status=409) from exc
+    except AvaultError as exc:
+        if getattr(exc, "minimum_version", None) or "requires avault >=" in str(exc):
+            raise VaultApiError(
+                str(exc),
+                code="avault_upgrade_required",
+                status=409,
+                minimum_version=getattr(exc, "minimum_version", None),
+            ) from exc
+        raise VaultApiError(str(exc), code="avault_hd_derive_failed", status=503) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+    try:
+        with engine.begin() as conn:
+            return vault_service.stage_standard_upgrade_key(
+                conn,
+                name,
+                payload,
+                rp_id=context.rp_id,
+                origin=context.origin,
+                user_context=user_context,
+                owner_session_binding=owner_session_binding,
+                derived_hd_accounts=derived_hd_accounts,
+            )
+    except vault_service.StandardUpgradeError as exc:
+        raise _vault_standard_upgrade_api_error(exc) from exc
+    except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.SecretNotFoundError as exc:
+        raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+
+def cancel_vault_standard_upgrade(
+    name: str,
+    payload: dict | None = None,
+    *,
+    user_context: Any = None,
+    owner_session_binding: str | None = None,
+) -> dict:
+    """Immediately delete pending staged Protected ciphertext for a signing-key conversion."""
+    from storage import vault_service
+
+    engine = _vault_engine()
+    try:
+        with engine.begin() as conn:
+            return vault_service.cancel_standard_upgrade_key(
+                conn,
+                name,
+                payload,
+                user_context=user_context,
+                owner_session_binding=owner_session_binding,
+            )
+    except vault_service.StandardUpgradeError as exc:
+        raise _vault_standard_upgrade_api_error(exc) from exc
+    except vault_service.InvalidRequestError as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400) from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+
+
 def commit_vault_standard_upgrade(
     name: str,
     payload: dict,
@@ -4529,17 +4690,29 @@ def commit_vault_standard_upgrade(
     context = _vault_webauthn_context(origin)
     _reject_plaintext_value_fields(payload)
     engine = _vault_engine()
+    is_key_commit = isinstance(payload, dict) and "verify_challenge_id" in payload
     try:
         with engine.begin() as conn:
-            result = vault_service.commit_standard_upgrade(
-                conn,
-                name,
-                payload,
-                rp_id=context.rp_id,
-                origin=context.origin,
-                user_context=user_context,
-                owner_session_binding=owner_session_binding,
-            )
+            if is_key_commit:
+                result = vault_service.commit_standard_upgrade_key(
+                    conn,
+                    name,
+                    payload,
+                    rp_id=context.rp_id,
+                    origin=context.origin,
+                    user_context=user_context,
+                    owner_session_binding=owner_session_binding,
+                )
+            else:
+                result = vault_service.commit_standard_upgrade(
+                    conn,
+                    name,
+                    payload,
+                    rp_id=context.rp_id,
+                    origin=context.origin,
+                    user_context=user_context,
+                    owner_session_binding=owner_session_binding,
+                )
     except vault_service.StandardUpgradeError as exc:
         raise _vault_standard_upgrade_api_error(exc) from exc
     except (vault_service.InvalidRequestError, vault_service.FieldNotFoundError) as exc:
@@ -11317,16 +11490,19 @@ AVAULT_REBOX_MIN_VERSION = "0.1.17"
 # cancels the entire group (SIGINT -> SIGTERM -> SIGKILL) when the client
 # socket closes. Older resident binaries leave interrupted children running.
 AVAULT_RUN_CANCEL_MIN_VERSION = "0.1.18"
-AVAULT_VERSION = "0.1.18"
+# Standard-to-Protected signing-key & HD wallet conversion (`avault rebox-key`)
+# requires avault >= 0.1.19.
+AVAULT_KEY_UPGRADE_MIN_VERSION = "0.1.19"
+AVAULT_VERSION = "0.1.19"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("8905f3ab38f9db0f6c3f3419b9eddd22b1e3a48ab9575c0a12dea79f8ba69095", 3462846),
-    "linux-x64": ("c1cd25d0d8544257b88621964fea599f2efb0093c96244cde9b92da11c22a78d", 3803155),
-    "macos-arm64": ("c0f9c887ed1b0c07c0a45439082fff5e4506694eba5e568ae32a2437f368f90a", 1695115),
-    "macos-x64": ("c5be89043bedb4ae7fa7dea9baef2f31d88f0bf9804019b64d1f084350d46122", 1843920),
-    "windows-arm64": ("56ffb72235cb5feb2217a880ed0ef32114130a18626977d534cdb11501eb0a7d", 1456770),
-    "windows-x64": ("8a3f3f4299862d022e1a57f895930600fec02df5c3cc198159002f4e4d022f64", 1554123),
+    "linux-arm64": ("0d319948869650df41f9f72ac3f4d4268a689ef79fb01f32422c6ba46405c165", 3472029),
+    "linux-x64": ("1e40a4d7df6c3e4f93f9eda3bfc6064e839b9f815d65f0d8557a2ccf9efeea99", 3817481),
+    "macos-arm64": ("46197de035661f0086bcd7658ef8b6ab1b49f89cee21e52144f47cd852025c69", 1704693),
+    "macos-x64": ("61a38e13592501031c87a32f3036cee99119a61e35296faf41192b1adcde36db", 1855909),
+    "windows-arm64": ("c0b77941cb668cda369157be03541bc3e59fcf14acd04aaf77dd160354bd6b17", 1466149),
+    "windows-x64": ("7eba604db81b448949f70c2687f9fe002fef82d7fa0491fdf9fae94078f50ed7", 1566141),
 }
 
 
@@ -12287,6 +12463,15 @@ def _require_avault_rebox_surface(feature: str) -> None:
     )
 
 
+def _require_avault_key_upgrade_surface(feature: str) -> None:
+    """Fail closed before handoff when the installed avault lacks ``rebox-key`` support."""
+    _require_avault_min_version(
+        feature,
+        AVAULT_KEY_UPGRADE_MIN_VERSION,
+        managed_available=_version_at_least(AVAULT_VERSION, AVAULT_KEY_UPGRADE_MIN_VERSION),
+    )
+
+
 def _require_avault_agent_run_surface(feature: str, *, floor: str | None = None) -> None:
     """Fail closed before handoff when installed avault lacks ``deliver.run`` cancellation."""
     minimum = AVAULT_RUN_CANCEL_MIN_VERSION
@@ -12871,6 +13056,10 @@ def avault_hd_seed_derive_public(name: str, key_envelope) -> list[dict]:
     _require_avault_hd_seed_surface(bitcoin_types=True)
     body = {"name": name, "key_envelope": _envelope_payload(key_envelope), "profile": vault_hd.BITCOIN_PROFILE}
     proc = _run_avault(["keypair", "derive-public"], stdin=json.dumps(body).encode("utf-8"))
+    if proc.returncode == 77:
+        raise AvaultAuthorizationRequiredError(
+            _avault_detail(proc) or "Vault helper needs macOS Keychain authorization"
+        )
     if proc.returncode != 0:
         raise AvaultError(_avault_detail(proc) or "avault HD public derivation failed")
     try:
@@ -13557,6 +13746,70 @@ def avault_rebox(
             }
         )
     return validated
+
+
+def avault_rebox_key(
+    *,
+    request_id: str,
+    recipient_public_key: str,
+    mode: str,
+    name: str,
+    envelope: dict[str, Any],
+    expected_public_key: str | None = None,
+    expected_account0: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Re-box one Standard signing key or HD seed envelope inside one-shot avault to the sandbox X25519 key."""
+    _require_avault_key_upgrade_surface("Standard-to-Protected signing key conversion")
+    req: dict[str, Any] = {
+        "request_id": request_id,
+        "recipient_public_key": recipient_public_key,
+        "mode": mode,
+        "name": name,
+        "envelope": envelope,
+    }
+    if mode == "hd-seed":
+        req["expected_account0"] = expected_account0
+    else:
+        req["expected_public_key"] = expected_public_key
+    proc = _run_avault(["rebox-key"], stdin=json.dumps(req).encode("utf-8"), timeout=_AVAULT_TIMEOUT_SECONDS)
+    if proc.returncode == 77:
+        raise AvaultAuthorizationRequiredError(
+            _avault_detail(proc) or "Vault helper needs macOS Keychain authorization"
+        )
+    if proc.returncode != 0:
+        detail = _avault_detail(proc) or "avault rebox-key failed"
+        if "unrecognized subcommand 'rebox-key'" in detail.lower() or "unknown subcommand" in detail.lower():
+            raise AvaultError(
+                "installed avault binary does not support signing-key conversion yet; update avault to continue",
+                minimum_version=AVAULT_KEY_UPGRADE_MIN_VERSION,
+            )
+        raise AvaultError(detail)
+    try:
+        parsed = json.loads(proc.stdout)
+    except (ValueError, TypeError) as exc:
+        raise AvaultError("avault rebox-key returned malformed output") from exc
+    if not isinstance(parsed, dict) or parsed.get("name") != name or parsed.get("mode") != mode:
+        raise AvaultError("avault rebox-key returned mismatched key identity")
+    box = parsed.get("blind_box")
+    if (
+        not isinstance(box, dict)
+        or not isinstance(box.get("scheme"), str)
+        or not box["scheme"]
+        or not isinstance(box.get("enc"), str)
+        or not box["enc"]
+        or not isinstance(box.get("ct"), str)
+        or not box["ct"]
+    ):
+        raise AvaultError("avault rebox-key returned an invalid blind box")
+    return {
+        "name": str(parsed["name"]),
+        "mode": str(parsed["mode"]),
+        "blind_box": {
+            "scheme": box["scheme"],
+            "enc": box["enc"],
+            "ct": box["ct"],
+        },
+    }
 
 
 def avault_agent_totp(
