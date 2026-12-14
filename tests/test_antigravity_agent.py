@@ -1038,10 +1038,13 @@ async def test_native_steer_chain_accepts_without_settling_superseded_prompt(tmp
     from core.agent_input import AgentInputMetadata
     from modules.im.base import FileAttachment
 
-    async with make_agent_harness(tmp_path, record_rpc=True) as h:
+    caps = make_acp_capabilities()
+    caps["promptCapabilities"]["audio"] = True
+    async with make_agent_harness(tmp_path, record_rpc=True, server_config={"agentCapabilities": caps}) as h:
         h.controller.config.include_user_info = True
         req, target, task, session, observed = await _start_steer_chain(h)
         request = _chain_steer(h, target, input_metadata=AgentInputMetadata(user_name="Owner", user_id="owner"), files=(
+            FileAttachment(name="voice.wav", mimetype="audio/wav", content=b"voice"),
             FileAttachment(name="pic.png", mimetype="image/png", content=b"image-bytes"),
         ))
         receipt = await h.agent.steer_active_turn(request, target)
@@ -1054,6 +1057,7 @@ async def test_native_steer_chain_accepts_without_settling_superseded_prompt(tmp
         assert prompts[-1]["params"]["sessionId"] == session.native_session_id
         blocks = prompts[-1]["params"]["prompt"]
         assert "Owner" in blocks[0]["text"] and "also include BANANA" in blocks[0]["text"]
+        assert blocks[-2] == {"type": "audio", "data": "dm9pY2U=", "mimeType": "audio/wav"}
         assert blocks[-1] == {"type": "image", "data": "aW1hZ2UtYnl0ZXM=", "mimeType": "image/png"}
         if steer_count == 2:
             again = await h.agent.steer_active_turn(_chain_steer(h, target, attempt_id="attempt-C"), target)

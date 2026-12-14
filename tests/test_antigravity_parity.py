@@ -28,6 +28,9 @@ from core.services import sessions as sessions_service
 from core.services.session_fork import (
     FORK_HANDOFF_MODE_NATIVE,
     FORK_HANDOFF_MODE_SUMMARY,
+    SessionForkError,
+    fork_metadata_from_request,
+    fork_metadata_from_session_metadata,
     can_use_native_tip_fork,
     pending_summary_fork_handoff_for_session,
     reserve_forked_session,
@@ -85,6 +88,34 @@ async def test_attachments_image_blocks_when_supported_and_path_fallback_when_no
             assert len(image_blocks) == 1 and image_blocks[0]["mimeType"] == "image/png" and base64.b64decode(image_blocks[0]["data"]) == png_bytes and f"- Image: {img_path}" not in text_blocks[0]["text"]
         else:
             assert image_blocks == [] and f"- Image: {img_path}" in text_blocks[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_agy_media_blocks_follow_prompt_capabilities_and_size_limit(tmp_path: Path) -> None:
+    caps = make_acp_capabilities()
+    caps["promptCapabilities"]["audio"] = True
+    pdf = tmp_path / "my doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    large = tmp_path / "large.mp4"
+    with large.open("wb") as stream:
+        stream.truncate(21 * 1024 * 1024)
+    files = [
+        FileAttachment("voice.wav", "audio/wav", content=b"wav"),
+        FileAttachment(pdf.name, "application/pdf", local_path=str(pdf)),
+        FileAttachment("video.mp4", "video/mp4", content=b"clip"),
+        FileAttachment(large.name, "video/mp4", local_path=str(large)),
+    ]
+    async with make_agent_harness(tmp_path, record_rpc=True, server_config={"agentCapabilities": caps}) as h:
+        await h.agent.handle_message(make_request(message="inspect", workdir=h.workdir, files=files))
+        text, audio, doc, clip = h.rpcs("session/prompt")[0]["params"]["prompt"]
+        assert str(large) in text["text"] and str(pdf) not in text["text"]
+        assert audio == {"type": "audio", "data": "d2F2", "mimeType": "audio/wav"}
+        for block, mime, data in [(doc, "application/pdf", b"%PDF-1.4"), (clip, "video/mp4", b"clip")]:
+            assert block["type"] == "resource"
+            assert block["resource"]["mimeType"] == mime
+            assert base64.b64decode(block["resource"]["blob"]) == data
+            assert block["resource"]["uri"].startswith("attachment:///")
+        assert doc["resource"]["uri"].endswith("my%20doc.pdf")
 
 
 @pytest.mark.asyncio
@@ -250,6 +281,57 @@ async def test_summary_fork_handoff_survives_failed_turn_and_eviction_until_acce
         await h.agent.handle_message(make_request(message="turn 3 after restart", workdir=workdir, base_session_id=fork_result.session_id, platform="avibe", model="model-alpha", platform_specific={"agent_session_target": t2_target}))
         t3_prompt = h.rpcs("session/prompt")[1]["params"]["prompt"][0]["text"]
         assert len(h.rpcs("session/resume")) == 2 and "[Avibe handoff]" not in t3_prompt and "turn 3 after restart" in t3_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, reject", [("1.5.27", False), ("1.5.28", False), ("1.5.30", True)])
+async def test_agy_fork_after_completed_message_uses_step_or_bounded_summary(tmp_path, version, reject):
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    db_path, scope, source = seed_fork_source_session(
+        workdir, native_id="proj_earlier", worker_name="agy-earlier", native_session_id="sess-1", messages=[],
+    )
+    cfg = {"agentInfo": {"name": "Antigravity ACP Server", "version": version}, "replyMessageId": "step-3", "rejectForkPoint": reject}
+    async with make_agent_harness(tmp_path, workdir=workdir, record_rpc=True, server_config=cfg) as h:
+        await h.agent.handle_message(make_request(message="original", workdir=workdir))
+        _, text, options = h.controller.events("result")[0]
+        engine = create_sqlite_engine(db_path)
+        try:
+            with engine.begin() as conn:
+                def append(author, kind, body, metadata=None):
+                    return messages_service.append(
+                        conn, scope_id=scope, session_id=source, platform="avibe", author=author,
+                        message_type=kind, text=body, metadata=metadata,
+                    )["id"]
+
+                user = append("user", "user", "original")
+                result = append("agent", "result", text, options["output"].metadata)
+                append("user", "user", "later secret")
+                append("agent", "result", "later answer")
+        finally:
+            engine.dispose()
+        for invalid in (user, "unknown"):
+            with pytest.raises(SessionForkError):
+                reserve_forked_session(source_session_id=source, after_message_id=invalid, db_path=db_path)
+        child = reserve_forked_session(source_session_id=source, after_message_id=result, db_path=db_path)
+        spec = fork_metadata_from_request({"session_fork": child.fork.to_metadata()})
+        assert spec == fork_metadata_from_session_metadata(read_session_row(child.session_id, db_path)["metadata"])
+        assert spec["source_message_id"] == result
+        await h.agent.handle_message(make_request(
+            message="branch", workdir=workdir, base_session_id=child.session_id,
+            platform_specific={"agent_session_target": _fork_target(child)},
+        ))
+        forks = h.rpcs("session/fork")
+        prompt = h.rpcs("session/prompt")[-1]["params"]["prompt"][0]["text"]
+        if version == "1.5.27":
+            assert not forks
+        else:
+            assert len(forks) == 1
+            assert forks[0]["params"]["_meta"] == {"jetbrains": {"air": {"fork": {"messageId": "step-3"}}}}
+        if forks and not reject:
+            assert "[Avibe handoff]" not in prompt
+        else:
+            assert "[Avibe handoff]" in prompt and "original" in prompt and "later secret" not in prompt and "later answer" not in prompt
 
 
 @pytest.mark.asyncio

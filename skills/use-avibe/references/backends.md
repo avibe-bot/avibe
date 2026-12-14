@@ -144,7 +144,9 @@ Avibe runs Google's official `agy` CLI (`agy acp`) unchanged. Constraints that d
 - sign-in methods (Web Settings › Backends › Antigravity, or `/setup agy` in chat): personal Google account, Gemini Enterprise, Gemini API key (optional base URL), and Gemini Enterprise Agent Platform (Application Default Credentials plus a Google Cloud project and location)
 - a personal Google sign-in covers work the user directs; Google says it does not cover unattended runs such as Tasks, Watches, or work passed between Agents. For automation, use the API key or Agent Platform method
 - the model list comes from the live `agy` model menu for the signed-in account and can include third-party models; reasoning effort is applied only where the chosen model offers it
-- forking a Session starts a new native session from a summary of the source conversation
+- agy 1.5.27+ can receive audio, video and PDF inline when it advertises media support. Avibe keeps a 20 MiB combined budget for these attachments per prompt and references larger local files by path
+- for a particular reply, use `vibe agent run --fork-session <id> --fork-after-message <message-id> --message <text>` with an Avibe agent result ID from that Session's transcript. agy 1.5.28+ can use the native step recorded with the reply. Avibe falls back to a bounded summary when an earlier point cannot be forked natively
+- ordinary forks use a recorded turn or the native tip when it still matches the reservation, otherwise a bounded summary
 - native MCP servers and skills configured under `~/.gemini/` also load
 
 Use Antigravity-native config for MCP servers, skills, and agents:

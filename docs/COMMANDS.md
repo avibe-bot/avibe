@@ -417,6 +417,8 @@ Repair backend login or provider auth through the IM flow.
 
 ##### Antigravity
 
+- personal sign-in uses `agy login --no-browser` on agy 1.5.28 or newer.
+  Older or unrecognized versions and Enterprise use the ACP sign-in flow.
 - uses the sign-in method saved in Web Settings › Backends › Antigravity; chat sign-in covers the Google account
   and Gemini Enterprise methods
 - for a personal Google account, first sends a notice: Google allows this sign-in for work the user directs, and

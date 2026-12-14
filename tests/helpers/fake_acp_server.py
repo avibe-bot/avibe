@@ -293,6 +293,8 @@ class FakeAcpServer:
             return self._send_result(req_id, result)
 
         if method == "session/fork":
+            if self._config.get("rejectForkPoint"):
+                return self._send_error(req_id, -32602, "Unknown fork point")
             caps = self._agent_capabilities.get("sessionCapabilities")
             if not isinstance(caps, dict) or "fork" not in caps:
                 return self._send_error(req_id, -32601, "Method not found: session/fork")
@@ -360,7 +362,13 @@ class FakeAcpServer:
         self._send_error(req_id, -32601, f"Method not found: {method}")
 
     def _finish_reply(self, req_id: int | str, session: dict[str, Any], prompt: str, reply: str, extra: dict[str, Any] | None = None) -> None:
-        self._send_text(session["sessionId"], reply)
+        if message_id := self._config.get("replyMessageId"):
+            self._send_update(session["sessionId"], {
+                "sessionUpdate": "agent_message_chunk", "messageId": message_id,
+                "content": {"type": "text", "text": reply},
+            })
+        else:
+            self._send_text(session["sessionId"], reply)
         session["history"].append({"prompt": prompt, "reply": reply})
         self._save_state()
         self._send_result(req_id, {"stopReason": "end_turn", **(extra or {})})

@@ -81,6 +81,7 @@ from modules.agents.antigravity.auth import (  # noqa: E402
     ANTIGRAVITY_AUTH_MODES as ANTIGRAVITY_AUTH_MODES,
     ANTIGRAVITY_CODE_PROMPT_RE as ANTIGRAVITY_CODE_PROMPT_RE,
     ANTIGRAVITY_OAUTH_METHODS as ANTIGRAVITY_OAUTH_METHODS,
+    agy_version_at_least,
     antigravity_acp_command as antigravity_acp_command,
     authenticate_antigravity_client as authenticate_antigravity_client,
     build_antigravity_auth_env as build_antigravity_auth_env,
@@ -1742,23 +1743,34 @@ class AgentAuthService:
         owner_flow: AgentAuthFlow | WebAuthFlow,
         on_irreversible_start: Callable[[], Callable[[], None] | None] | None = None,
     ) -> asyncio.subprocess.Process:
-        """Show agy's login link while suppressing its PATH-resolved opener."""
+        """Prefer native personal paste-code login, retaining the legacy enterprise flow."""
+        from vibe.cli_health import probe_cli
+
         binary = await _native_auth_thread(self._get_cli_binary, "antigravity")
+        env = await _native_auth_thread(
+            build_antigravity_auth_env,
+            self._resolve_backend_config("antigravity"),
+            auth_mode=auth_method,
+            cli_path=binary,
+        )
+        native_login = False
+        if auth_method == "oauth-personal":
+            health = await probe_cli("antigravity", binary, env=env)
+            native_login = agy_version_at_least(health.version, "1.5.28")
+        if native_login:
+            # The standalone login subcommand does not accept ACP's --disable-telemetry.
+            cmd = [binary, "login", "--no-browser"]
+        else:
+            cmd = antigravity_acp_command(binary, login=True)
 
-        def prepare_env() -> dict[str, str]:
-            env = build_antigravity_auth_env(
-                self._resolve_backend_config("antigravity"),
-                auth_mode=auth_method,
-                cli_path=binary,
-            )
-            shim_dir = create_antigravity_login_opener_shims()
-            owner_flow.antigravity_opener_shim_dir = shim_dir
-            if shim_dir is not None:
-                env["PATH"] = shim_dir + os.pathsep + env.get("PATH", os.defpath)
-            return env
+            def isolate_opener() -> None:
+                # Keep ownership even if the caller cancels during directory creation.
+                shim_dir = create_antigravity_login_opener_shims()
+                owner_flow.antigravity_opener_shim_dir = shim_dir
+                if shim_dir is not None:
+                    env["PATH"] = shim_dir + os.pathsep + env.get("PATH", os.defpath)
 
-        env = await _native_auth_thread(prepare_env)
-        cmd = antigravity_acp_command(binary, login=True)
+            await _native_auth_thread(isolate_opener)
         restore = on_irreversible_start() if on_irreversible_start is not None else None
         try:
             process = await asyncio.create_subprocess_exec(

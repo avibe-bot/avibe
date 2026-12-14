@@ -1025,6 +1025,14 @@ Session keeps the source backend. `--agent`, `--model`, and
 stays the same; a cross-backend fork is rejected. Do not combine
 `--fork-session` with `--session-id`.
 
+For Antigravity, add `--fork-after-message <message-id>` to branch after a
+specific reply. Use the Avibe `message_id` of an agent `result` in that
+Session from the `transcript` view of `vibe data query`. The child includes
+that reply and excludes later turns. With agy 1.5.28 or newer, replies that
+recorded a native step can fork directly at that step. When an earlier point
+cannot be forked natively, Avibe sends a bounded transcript summary up to the
+selected reply. The source Session stays unchanged.
+
 `--model`, `--reasoning-effort`, and `--speed` set the model, effort, and speed
 of any new Session the run creates (a blank new Session or a fork), and the
 Session keeps them for its later turns. A new Session runs at the standard tier
