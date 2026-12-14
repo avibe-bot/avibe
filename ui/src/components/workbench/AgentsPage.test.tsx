@@ -58,7 +58,7 @@ vi.mock('./CapabilityTabs', () => ({ CapabilityTabs: () => null }));
 type FakeModelCatalog = {
   models: string[];
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
-  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
   hubUnread?: true;
   catalogRefreshPending?: boolean;
 };
@@ -1782,6 +1782,129 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     expect(updateVibeAgent).not.toHaveBeenCalled();
     expect(screen.getByText('chat.picker.effortOptions.xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
+  });
+
+  it('highlights the single aliased effort without refusal and preserves raw saved xhigh across unrelated edits', async () => {
+    modelCatalog = {
+      models: ['gemini-4-carbon'],
+      reasoningOptions: {
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+      },
+      effortMenus: { 'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } } },
+    };
+    const initial = { ...brief('agent-a', 'initial note'), model: 'gemini-4-carbon', reasoning_effort: 'xhigh' };
+    const updated = { ...initial, description: 'edited note' };
+    const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(initial, 'initial prompt'));
+    const updateVibeAgent = vi.fn().mockResolvedValue({ ok: true, agent: fullAgent(updated, 'initial prompt') });
+    const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent, undefined, undefined, updateVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('initial note')).toBeTruthy());
+    // Both detail segmented control and list row summary display canonical `high`; no duplicate or refusal.
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
+    expect(screen.queryByText('gemini-4-carbon · xhigh')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
+    expect(screen.queryByText('chat.picker.effortRefused')).toBeNull();
+
+    // Editing an unrelated field sends only that field, leaving raw saved `xhigh` intact.
+    const desc = screen.getByDisplayValue('initial note');
+    fireEvent.change(desc, { target: { value: 'edited note' } });
+    fireEvent.blur(desc);
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledWith('agent-a', { description: 'edited note' }));
+    expect(updateVibeAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps true refusal treatment when both an alias and its target are omitted', async () => {
+    modelCatalog = {
+      models: ['gemini-4-carbon'],
+      reasoningOptions: {
+        'gemini-4-carbon': [{ value: 'low', label: 'low' }, { value: 'medium', label: 'medium' }],
+      },
+      effortMenus: {
+        'gemini-4-carbon': { omitted: ['high', 'xhigh'], not_on: {}, aliases: { xhigh: 'high' } },
+      },
+    };
+    const initial = { ...brief('agent-a', 'refused note'), model: 'gemini-4-carbon', reasoning_effort: 'xhigh' };
+    const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(initial, 'initial prompt'));
+    const api = makeApi(vi.fn().mockResolvedValue(listResult(initial)), getVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('refused note')).toBeTruthy());
+    expect(screen.getByText('gemini-4-carbon · xhigh')).toBeTruthy();
+    expect(screen.getByText('chat.picker.effortOptions.xhigh', { exact: true }).getAttribute('title')).toBe('chat.picker.effortRefused');
+    expect(screen.getByText('chat.picker.effortRefused')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.medium', exact: true }).className).not.toContain('bg-mint-soft');
+  });
+
+  it('preserves raw saved xhigh across GPT -> Carbon -> GPT model switches and falls back only on incompatible models', async () => {
+    modelCatalog = {
+      models: ['gpt-6-astra', 'gemini-4-carbon', 'gemini-basic'],
+      reasoningOptions: {
+        'gpt-6-astra': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+        'gemini-basic': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+        ],
+      },
+      effortMenus: {
+        'gpt-6-astra': { omitted: [], not_on: {} },
+        'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+        'gemini-basic': { omitted: [], not_on: {} },
+      },
+    };
+    let stored = { ...brief('agent-a', 'round-trip note'), model: 'gpt-6-astra', reasoning_effort: 'xhigh' as string | null };
+    const listVibeAgents = vi.fn().mockImplementation(async () => listResult(stored));
+    const getVibeAgent = vi.fn().mockImplementation(async () => fullAgent(stored, 'initial prompt'));
+    const updateVibeAgent = vi.fn().mockImplementation(async (_name: string, patch: Partial<typeof stored>) => {
+      stored = { ...stored, ...patch };
+      return { ok: true, agent: fullAgent(stored, 'initial prompt') };
+    });
+    const api = makeApi(listVibeAgents, getVibeAgent, undefined, undefined, updateVibeAgent);
+    renderPage(api, { canManageAgents: true });
+
+    await waitFor(() => expect(shown('round-trip note')).toBeTruthy());
+    expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.getByText('gpt-6-astra · xhigh')).toBeTruthy();
+
+    const pickModel = (value: string) => {
+      fireEvent.click(screen.getByRole('combobox'));
+      fireEvent.click(screen.getByRole('option', { name: value }));
+    };
+
+    // GPT -> Carbon: persists only `{ model: 'gemini-4-carbon' }`, preserving raw `xhigh`, while displaying canonical `high`.
+    pickModel('gemini-4-carbon');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(1, 'agent-a', { model: 'gemini-4-carbon' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.high', exact: true }).className).toContain('bg-mint-soft'));
+    expect(screen.getByText('gemini-4-carbon · high')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true })).toBeNull();
+
+    // Carbon -> GPT: raw `xhigh` survived and returns active on GPT.
+    pickModel('gpt-6-astra');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'agent-a', { model: 'gpt-6-astra' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'chat.picker.effortOptions.xhigh', exact: true }).className).toContain('bg-mint-soft'));
+    expect(screen.getByText('gpt-6-astra · xhigh')).toBeTruthy();
+
+    // GPT -> incompatible model without alias: falls back via compatibleEffort and persists the fallback.
+    pickModel('gemini-basic');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenNthCalledWith(3, 'agent-a', {
+      model: 'gemini-basic',
+      reasoning_effort: 'medium',
+    }));
   });
 
   it('reads the effort menu again as the effort field is used, since any turn can change it', async () => {

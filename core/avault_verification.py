@@ -546,6 +546,62 @@ def resolve_verified_avault_uncached(
     return None
 
 
+def managed_avault_path_is_unverified(
+    managed_path: Path | str,
+    *,
+    target: str | None = None,
+) -> bool:
+    """Return True if Avibe's managed ``avault`` path exists on disk but fails digest verification.
+
+    Strictly passive: performs only lstat/realpath/open+hash checks and never
+    executes the candidate or mutates disk state.
+    """
+    resolved_target = target or avault_platform_target()[0]
+    if not resolved_target:
+        return False
+    try:
+        expanded = Path(managed_path).expanduser()
+        lst = os.lstat(os.fspath(expanded))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not (stat.S_ISREG(lst.st_mode) or stat.S_ISLNK(lst.st_mode)):
+        return False
+    return _verify_single_path_uncached(os.fspath(expanded), target=resolved_target) is None
+
+
+def has_unverified_avault_candidate(
+    configured_path: str | None = None,
+    *,
+    path_env: str | None = None,
+    target: str | None = None,
+) -> bool:
+    """Return True if any passive ``avault`` executable candidate exists on disk but fails verification.
+
+    Used on refusal paths so an offline user whose installed helper is not in
+    this release's digest table receives an accurate message instead of
+    "avault is not installed".
+    """
+    resolved_target = target or avault_platform_target()[0]
+    if not resolved_target:
+        return False
+    for candidate in iter_passive_avault_candidates(
+        configured_path,
+        path_env=path_env,
+        target=resolved_target,
+    ):
+        try:
+            abs_source = os.path.abspath(os.fspath(Path(candidate).expanduser()))
+            resolved_path = os.path.realpath(abs_source)
+            st = os.lstat(resolved_path)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if not stat.S_ISREG(st.st_mode) or not _candidate_is_executable(resolved_path, resolved_target):
+            continue
+        if _verify_single_path_uncached(abs_source, target=resolved_target) is None:
+            return True
+    return False
+
+
 def _clear_macos_quarantine(path: Path) -> None:
     if sys.platform != "darwin":
         return

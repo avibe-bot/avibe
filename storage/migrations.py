@@ -227,7 +227,7 @@ HEAD_TABLES = (
     (PRE_CUT_HEAD_TABLES - {"system_schedule_operations", "system_schedule_attempts"})
     | SEALED_SCHEDULE_TABLES
     | RESTORE_POINT_TABLES
-    | {"vault_temporary_lifetimes", "payload_blobs"}
+    | {"vault_temporary_lifetimes", "payload_blobs", "session_prompt_overrides"}
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
     "run_definitions",
@@ -662,6 +662,14 @@ def _run_migrations_locked(
     if decision.compatible_open or (decision.compatibility_epoch is not None and decision.backup_revisions is None):
         return decision
     backup_revisions = decision.backup_revisions
+    if backup_revisions is not None and target_db.resolve() == paths.get_sqlite_state_path().resolve():
+        from vibe import runtime
+
+        # Even no-copy additive upgrades can block all writers. Probe under
+        # migration.lock: a service arriving later must take this same lock
+        # for its startup repair before it can serve. Never wait for its lock.
+        if not runtime.registry_upgrade_allowed(target_db):
+            raise ServiceUpdatePending()
     backup_attempt: str | None = None
     if backup_revisions is not None and not (decision.skip_snapshot or decision.backup_omitted):
         _current_revisions, target_revisions = backup_revisions
@@ -696,7 +704,11 @@ def _run_migrations_locked(
         cfg.attributes['empty_move_binding'] = binding
     _configure_fresh_empty_database(target_db, binding=binding)
     try:
+        from vibe.runtime import publish_database_step
+
+        cfg.attributes['publish_database_step'] = publish_database_step
         _run_alembic_upgrade(cfg, decision.effective_revision)
+        publish_database_step('validation')
         sealed = cfg.attributes.pop('empty_move_record', None)
         if sealed is not None:
             finish_empty(binding, sealed)
@@ -1399,9 +1411,8 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
         if background_only:
             # The sealed schedule tables belong to the device boundary. Ordinary
             # post-cut initialization neither creates nor repairs them.
-            # The optional restore-point namespace is in every fresh install,
-            # but an unavailable point store never prevents ordinary startup.
-            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES
+            # Optional context stores ship on fresh installs but are not startup dependencies.
+            expected = expected - SEALED_SCHEDULE_TABLES - RESTORE_POINT_TABLES - {"session_prompt_overrides"}
     if not expected.issubset(tables):
         return False
     required = HEAD_REQUIRED_COLUMNS | HEAD_ONLY_REQUIRED_COLUMNS

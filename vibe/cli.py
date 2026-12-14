@@ -966,6 +966,8 @@ def cmd_computer(args) -> int:
         command_path = ("observe", args.computer_observe_command)
     elif args.computer_command == "clipboard":
         command_path = ("clipboard", args.computer_clipboard_command)
+    elif args.computer_command == "cursor":
+        command_path = ("cursor", args.computer_cursor_command)
     else:
         command_path = (args.computer_command,)
 
@@ -1164,6 +1166,35 @@ def _add_vault_approval_wait_args(parser, *, default_seconds: int = DEFAULT_VAUL
         "--no-approval-wait",
         action="store_true",
         help="Return approval_required immediately instead of waiting for browser approval.",
+    )
+
+
+def _add_vault_grant_id_arg(parser) -> None:
+    parser.add_argument(
+        "--grant-id",
+        default=None,
+        metavar="ID",
+        help="Bind delivery strictly to this active grant ID; fail closed with no new approval request if unavailable or mismatched.",
+    )
+
+
+def _normalize_vault_grant_id(raw_grant_id, *, help_command: str) -> str | None:
+    if raw_grant_id is None:
+        return None
+    if not isinstance(raw_grant_id, str):
+        raise TaskCliError("--grant-id must be a non-empty grant ID", code="invalid_grant_id", help_command=help_command)
+    grant_id = raw_grant_id.strip()
+    if not grant_id or len(grant_id) > 128 or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in grant_id):
+        raise TaskCliError("--grant-id must be a valid non-empty grant ID", code="invalid_grant_id", help_command=help_command)
+    return grant_id
+
+
+def _grant_unavailable_error(grant_id: str, *, purpose: str, help_command: str) -> TaskCliError:
+    return TaskCliError(
+        f"grant '{grant_id}' is not active or does not cover this {purpose} request",
+        code="grant_unavailable",
+        details={"grant_id": grant_id},
+        help_command=help_command,
     )
 
 
@@ -2435,6 +2466,9 @@ def _ensure_config():
     return settings_service.load_config(default_factory=_default_config)
 
 
+_DEFAULT_ENSURE_CONFIG = _ensure_config
+
+
 def _write_status(state, detail=None):
     payload = {
         "state": state,
@@ -3121,6 +3155,19 @@ def _ensure_cli_sqlite_state() -> None:
 
 
 def _guard_cli_default_state_migration() -> None:
+    if "storage.migrations" not in sys.modules:
+        if os.environ.get("AVIBE_ALLOW_DEV_STATE_MIGRATION", "").strip().lower() in _TRUTHY_ENV_VALUES:
+            return
+        source_root = Path(__file__).resolve().parents[1]
+        if not ((source_root / "pyproject.toml").exists() and (source_root / "storage" / "migrations.py").exists()):
+            return
+        home = Path.home().expanduser().resolve()
+        target = paths.get_sqlite_state_path().expanduser().resolve()
+        if target not in {
+            (home / paths.AVIBE_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
+            (home / paths.LEGACY_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
+        }:
+            return
     from storage.migrations import guard_source_checkout_default_state_bootstrap
 
     guard_source_checkout_default_state_bootstrap()
@@ -6901,6 +6948,7 @@ def _expire_agent_grant_after_missing(
     requester: dict | None = None,
     delivery: dict | None = None,
     purpose: str = "run",
+    create_replacement: bool = True,
 ) -> dict | None:
     from storage import vault_service
 
@@ -6908,36 +6956,38 @@ def _expire_agent_grant_after_missing(
     try:
         with engine.begin() as conn:
             vault_service.expire_grant(conn, grant_id, reason="grant-expired-agent-cache-missing")
-            delivery_payload = dict(delivery or {})
-            source_selector = delivery_payload.get("source_selector")
-            if isinstance(source_selector, dict):
-                try:
-                    first_request = vault_service.create_access_request(
-                        conn,
-                        source_selector=source_selector,
-                        requester=requester or {"source": "cli", "pid": os.getpid()},
-                        delivery=delivery_payload,
-                        purpose=purpose,
-                    )
-                except vault_service.NotGrantableError:
-                    pass
-            if first_request is None:
-                for name in names:
-                    resolved = vault_service.resolve_secret_access(
-                        conn,
-                        name,
-                        requester=requester or {"source": "cli", "pid": os.getpid()},
-                        delivery=delivery or {},
-                        purpose=purpose,
-                    )
-                    if first_request is None and isinstance(resolved.get("request"), dict):
-                        first_request = resolved["request"]
-                        break
+            if create_replacement:
+                delivery_payload = dict(delivery or {})
+                source_selector = delivery_payload.get("source_selector")
+                if isinstance(source_selector, dict):
+                    try:
+                        first_request = vault_service.create_access_request(
+                            conn,
+                            source_selector=source_selector,
+                            requester=requester or {"source": "cli", "pid": os.getpid()},
+                            delivery=delivery_payload,
+                            purpose=purpose,
+                        )
+                    except vault_service.NotGrantableError:
+                        pass
+                if first_request is None:
+                    for name in names:
+                        resolved = vault_service.resolve_secret_access(
+                            conn,
+                            name,
+                            requester=requester or {"source": "cli", "pid": os.getpid()},
+                            delivery=delivery or {},
+                            purpose=purpose,
+                        )
+                        if first_request is None and isinstance(resolved.get("request"), dict):
+                            first_request = resolved["request"]
+                            break
     except Exception:
         pass
     else:
         _publish_cli_vaults_updated(scope="grant", grant={"id": grant_id, "status": "expired"})
-        _publish_cli_vaults_updated(scope="request", request=first_request)
+        if first_request is not None:
+            _publish_cli_vaults_updated(scope="request", request=first_request)
     return first_request
 
 
@@ -7692,9 +7742,11 @@ def _resolve_vault_run_delivery(
     temporary_pins: dict[str, DeliveryIdentity] | None = None,
     committed_one_shot_grants: list[dict] | None = None,
     signal_guard: "_VaultRunSignalGuard | None" = None,
+    grant_id: str | None = None,
 ):
     from storage import vault_service
 
+    help_command = "vibe vault run --help"
     requester, delivery, session_id = _vault_cli_delivery_context(args, mode="run", command=shlex.join(command_argv))
     if source_selector:
         delivery["source_selector"] = source_selector
@@ -7715,11 +7767,12 @@ def _resolve_vault_run_delivery(
         if str(metas[name].get("protection") or "standard") == "protected"
     ]
     if protected_names:
-        _validate_protected_agent_env_names(mapping.keys(), help_command="vibe vault run --help")
+        _validate_protected_agent_env_names(mapping.keys(), help_command=help_command)
     standard_approval_error: TaskCliError | None = None
     approval_request_to_publish: dict | None = None
     if metas and not protected_names:
         committed_standard_one_shot: list[dict] | None = None
+        bound_standard_grant_matched = False
         with (signal_guard.critical() if signal_guard is not None else contextlib.nullcontext()):
             with _vault_delivery_transaction(engine, captures) as conn:
                 standard_names = list(dict.fromkeys(_record_secret_name(record) for record in mapping.values()))
@@ -7729,9 +7782,15 @@ def _resolve_vault_run_delivery(
                     approval_names or standard_names,
                     session_id=session_id,
                     purpose="run",
+                    grant_id=grant_id,
                     reserve_one_shot=True,
                 )
-                if isinstance(common_grant, dict) and common_grant.get("one_shot") is True:
+                if grant_id is not None:
+                    if common_grant is None:
+                        raise _grant_unavailable_error(grant_id, purpose="run", help_command=help_command)
+                    bound_standard_grant_matched = True
+                    committed_standard_one_shot = [common_grant] if common_grant.get("one_shot") is True else []
+                elif isinstance(common_grant, dict) and common_grant.get("one_shot") is True:
                     committed_standard_one_shot = [common_grant]
                 elif approval_names and _source_selector_tags(source_selector):
                     req = vault_service.create_access_request(
@@ -7748,10 +7807,11 @@ def _resolve_vault_run_delivery(
                         code="approval_required",
                         details={"request_id": req.get("id"), "secret_names": approval_names},
                     )
-            if committed_standard_one_shot is not None:
+            if bound_standard_grant_matched or committed_standard_one_shot is not None:
+                resolved_standard_one_shot = committed_standard_one_shot or []
                 if committed_one_shot_grants is not None:
-                    committed_one_shot_grants.extend(committed_standard_one_shot)
-                return None, committed_standard_one_shot, [
+                    committed_one_shot_grants.extend(resolved_standard_one_shot)
+                return None, resolved_standard_one_shot, [
                     {
                         "name": record,
                         "env": env_name,
@@ -7779,69 +7839,90 @@ def _resolve_vault_run_delivery(
                     if name not in protected_names and str(metas[name].get("protection") or "standard") == "standard"
                 ]
                 selector_standard_approval_names = _always_ask_names(metas, selector_standard_names)
-                common_standard_grant = None
-                if selector_standard_approval_names:
-                    common_standard_grant = vault_service.find_active_grant_for_secrets(
+                if grant_id is not None:
+                    required_grant_names = list(dict.fromkeys([*protected_names, *selector_standard_approval_names]))
+                    grant = vault_service.find_active_grant_for_secrets(
                         conn,
-                        selector_standard_approval_names,
+                        required_grant_names,
+                        session_id=session_id,
+                        purpose="run",
+                        grant_id=grant_id,
+                        reserve_one_shot=True,
+                    )
+                    if grant is None:
+                        raise _grant_unavailable_error(grant_id, purpose="run", help_command=help_command)
+                    if grant.get("one_shot") is True:
+                        one_shot_grants.append(grant)
+                    for standard_name in selector_standard_approval_names:
+                        resolved_by_name[standard_name] = {
+                            "status": "standard",
+                            "secret": metas[standard_name],
+                            "grant": None,
+                        }
+                else:
+                    common_standard_grant = None
+                    if selector_standard_approval_names:
+                        common_standard_grant = vault_service.find_active_grant_for_secrets(
+                            conn,
+                            selector_standard_approval_names,
+                            session_id=session_id,
+                            purpose="run",
+                            reserve_one_shot=True,
+                        )
+                        if isinstance(common_standard_grant, dict) and common_standard_grant.get("one_shot") is True:
+                            one_shot_grants.append(common_standard_grant)
+                            for standard_name in selector_standard_approval_names:
+                                resolved_by_name[standard_name] = {
+                                    "status": "standard",
+                                    "secret": metas[standard_name],
+                                    "grant": common_standard_grant,
+                                }
+                    grant = vault_service.find_active_grant_for_secrets(
+                        conn,
+                        protected_names,
                         session_id=session_id,
                         purpose="run",
                         reserve_one_shot=True,
                     )
-                    if isinstance(common_standard_grant, dict) and common_standard_grant.get("one_shot") is True:
-                        one_shot_grants.append(common_standard_grant)
-                        for standard_name in selector_standard_approval_names:
-                            resolved_by_name[standard_name] = {
-                                "status": "standard",
-                                "secret": metas[standard_name],
-                                "grant": common_standard_grant,
-                            }
-                grant = vault_service.find_active_grant_for_secrets(
-                    conn,
-                    protected_names,
-                    session_id=session_id,
-                    purpose="run",
-                    reserve_one_shot=True,
-                )
-                if grant is None:
-                    always_ask_names = _always_ask_names(metas, protected_names) if needs_selector_set else []
-                    unresolved_standard_names = [name for name in selector_standard_approval_names if name not in resolved_by_name]
-                    standard_always_ask_names = (
-                        _always_ask_names(metas, unresolved_standard_names) if needs_selector_set else []
-                    )
-                    if always_ask_names or standard_always_ask_names:
-                        approval_error = TaskCliError(
-                            "always_ask secrets cannot be approved as one protected selector-set grant",
-                            code="always_ask_selector_set",
-                            details={
-                                "protected_secret_names": protected_names,
-                                "always_ask_secret_names": always_ask_names,
-                                "standard_always_ask_secret_names": standard_always_ask_names,
-                            },
-                            hint="Run always_ask secrets individually so each per-use approval can be consumed once.",
+                    if grant is None:
+                        always_ask_names = _always_ask_names(metas, protected_names) if needs_selector_set else []
+                        unresolved_standard_names = [name for name in selector_standard_approval_names if name not in resolved_by_name]
+                        standard_always_ask_names = (
+                            _always_ask_names(metas, unresolved_standard_names) if needs_selector_set else []
                         )
-                    else:
-                        request_delivery = dict(delivery)
-                        if needs_selector_set or _source_selector_env_from(source_selector):
-                            request_delivery["protected_secret_names"] = protected_names
-                        req = vault_service.create_access_request(
-                            conn,
-                            None if needs_selector_set else protected_names[0],
-                            source_selector=source_selector
-                            if (needs_selector_set or _source_selector_env_from(source_selector))
-                            else None,
-                            requester=requester,
-                            delivery=request_delivery,
-                            purpose="run",
-                        )
-                        approval_request_to_publish = req
-                        approval_error = TaskCliError(
-                            "protected secrets need approval before vault run delivery",
-                            code="approval_required",
-                            details={"request_id": req.get("id"), "protected_secret_names": protected_names},
-                        )
-                elif grant.get("one_shot") is True:
-                    one_shot_grants.append(grant)
+                        if always_ask_names or standard_always_ask_names:
+                            approval_error = TaskCliError(
+                                "always_ask secrets cannot be approved as one protected selector-set grant",
+                                code="always_ask_selector_set",
+                                details={
+                                    "protected_secret_names": protected_names,
+                                    "always_ask_secret_names": always_ask_names,
+                                    "standard_always_ask_secret_names": standard_always_ask_names,
+                                },
+                                hint="Run always_ask secrets individually so each per-use approval can be consumed once.",
+                            )
+                        else:
+                            request_delivery = dict(delivery)
+                            if needs_selector_set or _source_selector_env_from(source_selector):
+                                request_delivery["protected_secret_names"] = protected_names
+                            req = vault_service.create_access_request(
+                                conn,
+                                None if needs_selector_set else protected_names[0],
+                                source_selector=source_selector
+                                if (needs_selector_set or _source_selector_env_from(source_selector))
+                                else None,
+                                requester=requester,
+                                delivery=request_delivery,
+                                purpose="run",
+                            )
+                            approval_request_to_publish = req
+                            approval_error = TaskCliError(
+                                "protected secrets need approval before vault run delivery",
+                                code="approval_required",
+                                details={"request_id": req.get("id"), "protected_secret_names": protected_names},
+                            )
+                    elif grant.get("one_shot") is True:
+                        one_shot_grants.append(grant)
             for env_name, record in mapping.items():
                 vault_name = _record_secret_name(record)
                 if approval_error is not None:
@@ -7865,9 +7946,14 @@ def _resolve_vault_run_delivery(
                         purpose="run",
                         requester=requester,
                         delivery=delivery,
+                        create_request=(grant_id is None),
+                        grant_id=grant_id,
+                        require_grant_for_standard=(grant_id is not None and not protected_names),
                         reserve_one_shot=True,
                     )
                     resolved_by_name[vault_name] = resolved
+                if resolved["status"] == "grant_unavailable":
+                    raise _grant_unavailable_error(grant_id or "", purpose="run", help_command=help_command)
                 if resolved["status"] == "approval_required":
                     req = resolved.get("request") or {}
                     if isinstance(req, dict):
@@ -7922,6 +8008,8 @@ def _resolve_single_vault_delivery(
     delivery: dict,
     purpose: str = "run",
     provision_request_id: str | None = None,
+    grant_id: str | None = None,
+    help_command: str | None = None,
 ) -> tuple[dict | None, dict | None, CapturedDelivery]:
     from storage import vault_service
     from storage.agent_session_rows import reserve_write_lock
@@ -7936,11 +8024,19 @@ def _resolve_single_vault_delivery(
             purpose=purpose,
             requester=requester,
             delivery=delivery,
+            create_request=(grant_id is None),
+            grant_id=grant_id,
             reserve_one_shot=True,
         )
         captured = (
             vault_service.capture_deliveries(conn, [name], delivery_mode=purpose)[0]
             if resolved["status"] in {"standard", "agent_delivery_ready"} else None
+        )
+    if resolved["status"] == "grant_unavailable":
+        raise _grant_unavailable_error(
+            grant_id or "",
+            purpose=purpose,
+            help_command=help_command or f"vibe vault {purpose} --help",
         )
     if resolved["status"] == "approval_required":
         req = resolved.get("request") or {}
@@ -7968,9 +8064,11 @@ def _resolve_vault_inject_delivery(
     fmt: str,
     args=None,
     source_selector: dict | None = None,
+    grant_id: str | None = None,
 ):
     from storage import vault_service
 
+    help_command = "vibe vault inject --help"
     requester, delivery, session_id = _vault_cli_delivery_context(
         args,
         mode="inject",
@@ -7995,6 +8093,7 @@ def _resolve_vault_inject_delivery(
                 secret_names,
                 session_id=session_id,
                 purpose="inject",
+                grant_id=grant_id,
                 reserve_one_shot=True,
             )
             if common_grant is not None:
@@ -8008,6 +8107,8 @@ def _resolve_vault_inject_delivery(
                     }
                     for env_name, record in mapping.items()
                 ], audit_identities
+            if grant_id is not None:
+                raise _grant_unavailable_error(grant_id, purpose="inject", help_command=help_command)
             if (
                 _needs_protected_selector_set(secret_names, source_selector)
                 and not _always_ask_names(metas, secret_names)
@@ -8048,8 +8149,13 @@ def _resolve_vault_inject_delivery(
                 approval_names or secret_names,
                 session_id=session_id,
                 purpose="inject",
+                grant_id=grant_id,
                 reserve_one_shot=True,
             )
+            if grant_id is not None:
+                if common_grant is None:
+                    raise _grant_unavailable_error(grant_id, purpose="inject", help_command=help_command)
+                return None, ([common_grant] if common_grant.get("one_shot") is True else []), standard_secrets, audit_identities
             if isinstance(common_grant, dict) and common_grant.get("one_shot") is True:
                 return None, [common_grant], standard_secrets, audit_identities
             if approval_names and _source_selector_tags(source_selector):
@@ -8232,6 +8338,7 @@ def cmd_vault_run(args):
     engine = None
     one_shot_grants: list[dict] = []
     handoff_started = False
+    requested_grant_id: str | None = None
 
     def _take_one_shot_grants() -> list[dict]:
         """Retire local reservation ownership exactly once inside a critical section."""
@@ -8244,6 +8351,7 @@ def cmd_vault_run(args):
     with _VaultRunSignalGuard() as signal_guard:
         try:
             try:
+                requested_grant_id = _normalize_vault_grant_id(getattr(args, "grant_id", None), help_command=help_command)
                 engine = _open_vault_engine()
                 mapping, source_selector = _resolve_vault_run_selectors(engine, args)
                 command_argv = list(getattr(args, "command_argv", None) or [])
@@ -8283,6 +8391,7 @@ def cmd_vault_run(args):
                             temporary_pins=temporary_pins,
                             committed_one_shot_grants=one_shot_grants,
                             signal_guard=signal_guard,
+                            grant_id=requested_grant_id,
                         )
                         if not one_shot_grants and resolved_one_shot:
                             one_shot_grants.extend(resolved_one_shot)
@@ -8393,7 +8502,11 @@ def cmd_vault_run(args):
             except api.AvaultError as exc:
                 with signal_guard.critical(raise_on_exit=False):
                     grants_to_finalize = _take_one_shot_grants()
-                    if grant is not None and _agent_missing_grant(exc):
+                    if (
+                        grant is not None
+                        and _agent_missing_grant(exc)
+                        and (requested_grant_id is None or isinstance(exc, api.AvaultPreHandoffError))
+                    ):
                         _release_one_shot_reservations(
                             engine,
                             [one_shot_grant for one_shot_grant in grants_to_finalize if one_shot_grant.get("id") != grant.get("id")],
@@ -8410,6 +8523,20 @@ def cmd_vault_run(args):
                             delivery["source_selector"] = source_selector
                         if protected_names:
                             delivery["protected_secret_names"] = protected_names
+                        if requested_grant_id is not None:
+                            _expire_agent_grant_after_missing(
+                                engine,
+                                grant["id"],
+                                protected_names or sorted(set(mapping.values())),
+                                requester=requester,
+                                delivery=delivery,
+                                purpose="run",
+                                create_replacement=False,
+                            )
+                            _print_task_error(
+                                _grant_unavailable_error(requested_grant_id, purpose="run", help_command=help_command)
+                            )
+                            return 1
                         replacement = _expire_agent_grant_after_missing(
                             engine,
                             grant["id"],
@@ -9423,6 +9550,9 @@ def cmd_vault_fetch(args):
     try:
         # Materialize process-local descriptors before IPC, but carry failures
         # until the service has applied the existing invocation admission.
+        grant_id = _normalize_vault_grant_id(getattr(args, "grant_id", None), help_command=help_command)
+        if grant_id is not None:
+            arguments["grant_id"] = grant_id
         _parse_headers(arguments["header"])
         body = _read_request_body(args)
         _vault_fetch_method(arguments["method"])
@@ -9529,7 +9659,9 @@ def cmd_vault_inject(args):
     keys: list[str] = []
     secrets: list[dict] = []
     handoff_started = False
+    requested_grant_id: str | None = None
     try:
+        requested_grant_id = _normalize_vault_grant_id(getattr(args, "grant_id", None), help_command=help_command)
         keys = [k.strip() for k in (getattr(args, "keys", None) or "").split(",") if k.strip()]
         keys = list(dict.fromkeys(keys))  # dedupe, preserve order: A,A is one entry + one audit
         env_specs = list(getattr(args, "env", None) or [])
@@ -9573,6 +9705,7 @@ def cmd_vault_inject(args):
             fmt=fmt,
             args=args,
             source_selector=source_selector,
+            grant_id=requested_grant_id,
         )
         # avault writes the 0600 file atomically; if the path is unwritable it raises and no
         # delivery is recorded.
@@ -9639,8 +9772,61 @@ def cmd_vault_inject(args):
         _print_task_error(TaskCliError(str(exc), code=exc.code, help_command=help_command))
         return 1
     except api.AvaultError as exc:
+        if isinstance(exc, api.AvaultPreHandoffError) and engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
+            # Proven pre-handoff cache miss: expire directly from reserved without releasing back to active.
+            _release_one_shot_reservations(
+                engine,
+                [g for g in one_shot_grants if g.get("id") != grant.get("id")],
+            )
+            requester, delivery, _session_id = _vault_cli_delivery_context(
+                args,
+                mode="inject",
+                path=resolved_out,
+                format=fmt,
+                command=vault_service.format_inject_command(resolved_out, fmt),
+            )
+            delivery["source_selector"] = source_selector
+            delivery["protected_secret_names"] = list(
+                dict.fromkeys(_record_secret_name(item["name"]) for item in secrets)
+            )
+            if requested_grant_id is not None:
+                _expire_agent_grant_after_missing(
+                    engine,
+                    grant["id"],
+                    [str(item["name"]) for item in secrets] or keys,
+                    requester=requester,
+                    delivery=delivery,
+                    purpose="inject",
+                    create_replacement=False,
+                )
+                _print_task_error(
+                    _grant_unavailable_error(requested_grant_id, purpose="inject", help_command=help_command)
+                )
+                return 1
+            replacement = _expire_agent_grant_after_missing(
+                engine,
+                grant["id"],
+                [str(item["name"]) for item in secrets] or keys,
+                requester=requester,
+                delivery=delivery,
+                purpose="inject",
+            )
+            details = (
+                {"request_id": replacement.get("id")}
+                if isinstance(replacement, dict) and replacement.get("id")
+                else None
+            )
+            _print_task_error(
+                TaskCliError(
+                    "protected grant expired; approve the request again",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
+            return 1
         _finish_one_shot_after_avault_error(engine, one_shot_grants, exc, reason="vault-inject-one-shot")
-        if engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
+        if requested_grant_id is None and engine is not None and isinstance(grant, dict) and _agent_missing_grant(exc):
             requester, delivery, _session_id = _vault_cli_delivery_context(
                 args,
                 mode="inject",
@@ -9727,12 +9913,14 @@ def cmd_vault_totp(args):
     engine = None
     one_shot_grants: list[dict] = []
     handoff_started = False
+    requested_grant_id: str | None = None
     grant: dict | None = None
     tier = "standard"
     record_name = ""
     requester: dict | None = None
     delivery: dict | None = None
     try:
+        requested_grant_id = _normalize_vault_grant_id(getattr(args, "grant_id", None), help_command=help_command)
         ref = str(getattr(args, "ref", None) or "").strip()
         if not ref:
             raise TaskCliError("secret reference NAME or NAME.field is required", code="missing_ref", help_command=help_command)
@@ -9772,6 +9960,8 @@ def cmd_vault_totp(args):
                     requester=requester,
                     delivery=delivery,
                     purpose="totp",
+                    grant_id=requested_grant_id,
+                    help_command=help_command,
                 )
                 break
             except TaskCliError as exc:
@@ -9856,9 +10046,26 @@ def cmd_vault_totp(args):
         _print_task_error(TaskCliError(str(exc), code="invalid_totp_target", help_command=help_command))
         return 1
     except api.AvaultError as exc:
-        if engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
+        if isinstance(exc, api.AvaultPreHandoffError) and engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
             if one_shot_grants:
-                _release_one_shot_reservations(engine, one_shot_grants)
+                _release_one_shot_reservations(
+                    engine,
+                    [g for g in one_shot_grants if g.get("id") != grant.get("id")],
+                )
+            if requested_grant_id is not None:
+                _expire_agent_grant_after_missing(
+                    engine,
+                    grant["id"],
+                    [record_name],
+                    requester=requester,
+                    delivery=delivery,
+                    purpose="totp",
+                    create_replacement=False,
+                )
+                _print_task_error(
+                    _grant_unavailable_error(requested_grant_id, purpose="totp", help_command=help_command)
+                )
+                return 1
             req = _expire_agent_grant_after_missing(
                 engine,
                 grant["id"],
@@ -9882,6 +10089,25 @@ def cmd_vault_totp(args):
                 _release_one_shot_reservations(engine, one_shot_grants)
             else:
                 _consume_after_possible_use(one_shot_grants, reason="vault-totp-failed", engine=engine)
+        if requested_grant_id is None and engine is not None and tier == "protected" and grant is not None and _agent_missing_grant(exc):
+            req = _expire_agent_grant_after_missing(
+                engine,
+                grant["id"],
+                [record_name],
+                requester=requester,
+                delivery=delivery,
+                purpose="totp",
+            )
+            details = {"request_id": req.get("id")} if isinstance(req, dict) and req.get("id") else None
+            _print_task_error(
+                TaskCliError(
+                    f"protected TOTP grant for '{record_name}' is no longer cached in avault; fresh approval required",
+                    code="approval_required",
+                    details=details,
+                    help_command=help_command,
+                )
+            )
+            return 1
         _print_task_error(TaskCliError(str(exc), code="avault_error", help_command=help_command))
         return 1
     except TaskCliError as exc:
@@ -12835,6 +13061,141 @@ def cmd_start(
     return 0
 
 
+def _desktop_endpoint_bind_host(config: Any) -> str:
+    """Resolve the UI bind host for ``vibe desktop endpoint`` without pulling in ``vibe.runtime``.
+
+    Matches ``vibe.runtime.effective_ui_bind_host(config)`` exactly; falls back
+    to ``vibe.runtime`` whenever it is already imported or when Avibe Cloud is
+    enabled on ``localhost`` and needs DNS family resolution.
+    """
+    runtime_mod = sys.modules.get("vibe.runtime")
+    if runtime_mod is not None:
+        return runtime_mod.effective_ui_bind_host(config)
+    setup_host = getattr(getattr(config, "ui", None), "setup_host", None) or "127.0.0.1"
+    cloud = getattr(getattr(config, "remote_access", None), "vibe_cloud", None)
+    if cloud is not None and cloud.enabled:
+        normalized = setup_host.strip()
+        if normalized.startswith("[") and normalized.endswith("]"):
+            normalized = normalized[1:-1]
+        if normalized.lower() == "localhost":
+            from vibe import runtime
+
+            return runtime.effective_ui_bind_host(config)
+        import ipaddress
+
+        try:
+            address = ipaddress.ip_address(normalized)
+        except ValueError:
+            address = None
+        if address is not None and address.is_loopback:
+            return address.compressed
+        if normalized in {"::", "::0"} or ":" in normalized:
+            return "::"
+        return "0.0.0.0"
+    return setup_host
+
+
+def _fast_desktop_endpoint_origin_fields() -> tuple[str, int] | None:
+    """Read ``(bind_host, setup_port)`` directly from an existing valid ``config.json``.
+
+    Avoids importing ``config.v2_config``, ``storage.migrations`` (Alembic /
+    SQLAlchemy), and ``vibe.runtime`` on the hot ``vibe desktop endpoint --json``
+    path. Returns ``None`` whenever the file is missing, malformed, or needs
+    DNS-backed ``localhost`` family resolution under Avibe Cloud so the caller
+    falls back to the full ``cmd_desktop_endpoint()`` path (including config
+    seeding and recovery).
+    """
+    config_path = paths.get_config_path()
+    try:
+        with config_path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+                return None
+            raw = handle.read(2 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+    if len(raw) > 2 * 1024 * 1024:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    ui = payload.get("ui")
+    if ui is None:
+        ui = {}
+    elif not isinstance(ui, dict):
+        return None
+
+    setup_host = ui.get("setup_host", "127.0.0.1")
+    if not isinstance(setup_host, str):
+        return None
+    setup_host = setup_host or "127.0.0.1"
+
+    setup_port = ui.get("setup_port", 5123)
+    if isinstance(setup_port, bool) or not isinstance(setup_port, int) or not 1 <= setup_port <= 65535:
+        return None
+
+    remote_access = payload.get("remote_access")
+    if remote_access is None:
+        remote_access = {}
+    elif not isinstance(remote_access, dict):
+        return None
+    vibe_cloud = remote_access.get("vibe_cloud")
+    if vibe_cloud is None:
+        vibe_cloud = {}
+    elif not isinstance(vibe_cloud, dict):
+        return None
+    cloud_enabled = vibe_cloud.get("enabled", False)
+    if not isinstance(cloud_enabled, bool):
+        return None
+
+    normalized = setup_host.strip()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+        if not normalized:
+            return None
+    if cloud_enabled:
+        if normalized.lower() == "localhost":
+            return None
+        import ipaddress
+
+        try:
+            address = ipaddress.ip_address(normalized)
+        except ValueError:
+            address = None
+        if address is not None and address.is_loopback:
+            bind_host = address.compressed
+        elif normalized in {"::", "::0"} or ":" in normalized:
+            bind_host = "::"
+        else:
+            bind_host = "0.0.0.0"
+    else:
+        bind_host = setup_host
+    return bind_host, setup_port
+
+
+def _cmd_desktop_endpoint_fast() -> int:
+    """Fast entrypoint for exact ``vibe desktop endpoint --json`` CLI invocations."""
+    if sys.modules.get("vibe.runtime") is not None or _ensure_config is not _DEFAULT_ENSURE_CONFIG:
+        return cmd_desktop_endpoint()
+    _guard_cli_default_state_migration()
+    fast_fields = _fast_desktop_endpoint_origin_fields()
+    if fast_fields is None:
+        return cmd_desktop_endpoint()
+    from vibe.desktop_runtime import desktop_endpoint_payload
+
+    bind_host, setup_port = fast_fields
+    replaced = _own_desktop_runtime_outside_session()
+    if replaced is not None:
+        print(f"This app's Runtime {replaced}; its start replaces it.", file=sys.stderr)
+    payload = desktop_endpoint_payload(bind_host, setup_port, replace_runtime=replaced is not None)
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
 def cmd_desktop_endpoint() -> int:
     """Print the desktop shell's loopback endpoint descriptor.
 
@@ -12842,13 +13203,11 @@ def cmd_desktop_endpoint() -> int:
     anything. The descriptor therefore also tells the shell when that Runtime
     is one its start would replace, so it starts instead of adopting.
     """
-    from vibe import runtime
-
     from vibe.desktop_runtime import desktop_endpoint_payload
 
     _guard_cli_default_state_migration()
     config = _ensure_config()
-    bind_host = runtime.effective_ui_bind_host(config)
+    bind_host = _desktop_endpoint_bind_host(config)
     replaced = _own_desktop_runtime_outside_session()
     if replaced is not None:
         # The shell keeps this command's stderr in its bootstrap log.
@@ -15372,7 +15731,7 @@ def build_parser():
     )
     computer_subparsers = computer_parser.add_subparsers(
         dest="computer_command",
-        metavar="{run,js,js-reset,observe,zoom,activate,click,type,key,hotkey,scroll,drag,set-value,clipboard,launch,force-quit}",
+        metavar="{run,js,js-reset,observe,zoom,activate,click,type,key,hotkey,scroll,drag,set-value,clipboard,launch,force-quit,cursor}",
     )
     computer_subparsers.required = True
 
@@ -15448,13 +15807,13 @@ def build_parser():
 
     computer_observe_parser = computer_subparsers.add_parser(
         "observe",
-        help="Observe apps, windows, or one exact window",
+        help="Observe apps, windows, or this Session's capture policy",
         error_help_command="vibe computer observe --help",
         error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
     )
     computer_observe_subparsers = computer_observe_parser.add_subparsers(
         dest="computer_observe_command",
-        metavar="{apps,windows,window}",
+        metavar="{apps,windows,window,session}",
     )
     computer_observe_subparsers.required = True
     for name, help_text in (
@@ -15469,6 +15828,10 @@ def build_parser():
         (
             "window",
             "Observe one exact window and optionally save a screenshot",
+        ),
+        (
+            "session",
+            "Read this Session's Computer Use state",
         ),
     ):
         leaf = computer_observe_subparsers.add_parser(
@@ -15525,6 +15888,29 @@ def build_parser():
             name,
             help=help_text,
             error_help_command=f"vibe computer clipboard {name} --help",
+            error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
+        )
+        _add_computer_options(leaf)
+
+    computer_cursor_parser = computer_subparsers.add_parser(
+        "cursor",
+        help="Restyle this Session's agent cursor",
+        description="Select the overlay cursor theme for this Avibe Session. It delivers no input and cannot address another Session. Visibility belongs to the user.",
+        error_help_command="vibe computer cursor --help",
+        error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
+    )
+    computer_cursor_subparsers = computer_cursor_parser.add_subparsers(
+        dest="computer_cursor_command",
+        metavar="{theme}",
+    )
+    computer_cursor_subparsers.required = True
+    for name, help_text in (
+        ("theme", "Select an installed theme for this Session's cursor"),
+    ):
+        leaf = computer_cursor_subparsers.add_parser(
+            name,
+            help=help_text,
+            error_help_command=f"vibe computer cursor {name} --help",
             error_hint="Check the command syntax and run `vibe computer --help` for the Computer Use contract.",
         )
         _add_computer_options(leaf)
@@ -16541,6 +16927,7 @@ def build_parser():
     vault_run_parser.add_argument("--provision-request-id", action="append", metavar="ID",
                                   help="Require the selected temporary record from this fulfilled request (repeatable)")
     vault_run_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
+    _add_vault_grant_id_arg(vault_run_parser)
     _add_vault_approval_wait_args(vault_run_parser)
     vault_run_parser.add_argument("command_argv", nargs=argparse.REMAINDER, help="-- followed by the command to run")
     _add_json_noop(vault_run_parser)
@@ -16568,6 +16955,7 @@ def build_parser():
     vault_fetch_parser.add_argument("--provision-request-id", metavar="ID",
                                     help="Require the selected temporary record from this fulfilled request")
     vault_fetch_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
+    _add_vault_grant_id_arg(vault_fetch_parser)
     _add_vault_approval_wait_args(vault_fetch_parser)
     _add_json_noop(vault_fetch_parser)
 
@@ -16726,6 +17114,7 @@ def build_parser():
     vault_inject_parser.add_argument("--out", required=True, metavar="FILE", help="Output file (written 0600)")
     vault_inject_parser.add_argument("--format", default="dotenv", choices=["dotenv", "json", "yaml", "toml"], help="Output format (default dotenv)")
     vault_inject_parser.add_argument("--reason", metavar="TEXT", help="Why this secret is needed — one plain sentence shown on the approval card")
+    _add_vault_grant_id_arg(vault_inject_parser)
     _add_json_noop(vault_inject_parser)
 
     vault_totp_parser = vault_subparsers.add_parser(
@@ -16742,6 +17131,7 @@ def build_parser():
     vault_totp_parser.add_argument("--min-ttl", type=int, default=None, metavar="SECS", help="Wait for the next code if fewer than SECS remain (0-60)")
     vault_totp_parser.add_argument("--reason", default=None, metavar="TEXT", help="Why this 2FA code is needed — one plain sentence shown on the approval card")
     vault_totp_parser.add_argument("--session-id", default=None, help="Bind approval request/grant to this session id")
+    _add_vault_grant_id_arg(vault_totp_parser)
     vault_totp_parser.add_argument("--approval-wait", type=float, default=None, metavar="SECS", help="Seconds to wait for approval if required")
     vault_totp_parser.add_argument("--no-approval-wait", action="store_true", help="Return approval_required immediately instead of waiting")
     _add_json_noop(vault_totp_parser)
@@ -17835,6 +18225,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("computer", "observe", "apps"): "member",
     ("computer", "observe", "windows"): "member",
     ("computer", "observe", "window"): "member",
+    ("computer", "observe", "session"): "member",
+    ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",
     ("computer", "js-reset"): "member",
@@ -18165,6 +18557,16 @@ def main():
 
         sys.exit(dispatch_health_cli(argv))
     cache_running_vibe_path()
+    if argv == ["desktop", "endpoint", "--json"]:
+        from vibe.authorization import invocation_authority
+
+        with invocation_authority(_cli_invocation_authority()):
+            try:
+                _require_command_path_admission(("desktop", "endpoint"))
+            except TaskCliError as exc:
+                _print_task_error(exc)
+                sys.exit(1)
+            sys.exit(_cmd_desktop_endpoint_fast())
     # `vibe device`: the phone-device words (list, alarm, reminder, health, request) parse below; bare and --help
     # print their help; `vibe device voicebox ...` is the optional voice hardware (#4221), dispatched from raw argv.
     voice_device = False

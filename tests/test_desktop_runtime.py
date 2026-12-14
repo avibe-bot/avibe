@@ -1785,6 +1785,36 @@ def test_ready_reports_a_live_owner_updating_its_database(monkeypatch):
     }
 
 
+def test_migration_progress_is_private_but_phase_is_public(monkeypatch, tmp_path):
+    _save_remote_access_config(monkeypatch, tmp_path)
+    client = app.test_client()
+    remote = dict(base_url='https://alex.avibe.bot', environ_base={'REMOTE_ADDR': '203.0.113.10'})
+    local = dict(base_url='http://127.0.0.1:5123')
+    ordinary = b'{"status":"ok"}'
+    assert client.get('/health', **remote).content == ordinary
+    runtime.acquire_service_instance_lock()
+    try:
+        with runtime.service_database_preparation():
+            runtime.publish_database_step('20261213_0115')
+            now = runtime.time.monotonic_ns()
+            monkeypatch.setattr(runtime.time, 'monotonic_ns', lambda: now + 131_000_000_000)
+            public = client.get('/health', **remote)
+            assert public.status_code == 200 and public.headers['Cache-Control'] == 'no-store'
+            assert public.get_json() == {'status': 'ok', 'phase': 'database_migrating'}
+            assert 'X-Avibe-Migration-Step' not in public.headers
+            assert client.get('/ready', **remote).status_code == 401
+            assert client.get('/status', **remote).status_code == 401
+            ready = client.get('/ready', **local)
+            assert ready.status_code == 503 and ready.get_json()['code'] == 'database_migrating'
+            assert ready.headers['X-Avibe-Migration-Step'] == '20261213_0115'
+            assert ready.headers['X-Avibe-Migration-Elapsed-Seconds'] == '131'
+            status = client.get('/status', **local).get_json()
+            assert status['step'] == '20261213_0115' and status['elapsed_seconds'] == 131
+        assert client.get('/health', **remote).content == ordinary
+    finally:
+        runtime.release_service_instance_lock()
+
+
 def test_ready_reports_owner_race_after_controller_probe(monkeypatch):
     response = _ready_response(monkeypatch, [1234, 5678], controller_ready=True)
     assert response.status_code == 503
@@ -2175,3 +2205,123 @@ def test_bind_ui_socket_uses_ipv6_family(monkeypatch):
 
     _bind_ui_socket("::1", 5123)
     assert created_families == [socket.AF_INET6]
+
+
+@pytest.mark.parametrize(
+    ("ui_config", "expected_origin"),
+    [
+        ({"setup_host": "100.97.103.112", "setup_port": 6123}, "http://127.0.0.1:6123"),
+        ({"setup_host": "[::1]", "setup_port": 6124}, "http://[::1]:6124"),
+    ],
+)
+def test_desktop_endpoint_cli_fast_dispatch_skips_heavy_imports(tmp_path, ui_config, expected_origin):
+    import subprocess
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.json").write_text(json.dumps({"ui": ui_config}), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["AVIBE_HOME"] = str(tmp_path)
+    env.pop("AVIBE_DESKTOP_RUNTIME_ID", None)
+    probe_script = (
+        "import json, sys; "
+        "sys.argv = ['vibe', 'desktop', 'endpoint', '--json']; "
+        "import vibe.cli as cli; "
+        "code = 0\n"
+        "try:\n"
+        "    cli.main()\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code\n"
+        "loaded = {m: (m in sys.modules) for m in "
+        "('alembic', 'sqlalchemy', 'storage.migrations', 'config.v2_config', 'vibe.runtime')}; "
+        "sys.stderr.write(json.dumps({'code': code, 'loaded': loaded}) + '\\n')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout == f'{{"schema_version":1,"origin":"{expected_origin}"}}\n'
+    report = json.loads(proc.stderr.strip().splitlines()[-1])
+    assert report["code"] == 0
+    assert report["loaded"] == {
+        "alembic": False,
+        "sqlalchemy": False,
+        "storage.migrations": False,
+        "config.v2_config": False,
+        "vibe.runtime": False,
+    }
+
+
+def test_desktop_endpoint_cli_fast_dispatch_falls_back_for_missing_config_and_missing_json(tmp_path):
+    import subprocess
+
+    env = dict(os.environ)
+    env["AVIBE_HOME"] = str(tmp_path)
+    env.pop("AVIBE_DESKTOP_RUNTIME_ID", None)
+
+    seeded = subprocess.run(
+        [sys.executable, "-B", "-m", "vibe", "desktop", "endpoint", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert seeded.returncode == 0
+    assert seeded.stdout == '{"schema_version":1,"origin":"http://127.0.0.1:5123"}\n'
+    assert (tmp_path / "config" / "config.json").is_file()
+
+    missing_flag = subprocess.run(
+        [sys.executable, "-B", "-m", "vibe", "desktop", "endpoint"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_flag.returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("setup_host", "cloud_enabled", "expect_fallback"),
+    [
+        ("127.0.0.1", False, False),
+        ("0.0.0.0", False, False),
+        ("*", False, False),
+        ("100.97.103.112", False, False),
+        ("100.97.103.112", True, False),
+        ("::1", False, False),
+        ("[::1]", True, False),
+        ("::", True, False),
+        ("fd7a:115c::1", True, False),
+        ("localhost", False, False),
+        ("localhost", True, True),
+    ],
+)
+def test_fast_desktop_endpoint_origin_fields_matches_effective_ui_bind_host(
+    monkeypatch, tmp_path, setup_host, cloud_enabled, expect_fallback
+):
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True)
+    payload = {
+        "ui": {"setup_host": setup_host, "setup_port": 6123},
+        "remote_access": {"vibe_cloud": {"enabled": cloud_enabled}},
+    }
+    (config_dir / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+
+    fields = cli._fast_desktop_endpoint_origin_fields()
+    if expect_fallback:
+        assert fields is None
+        return
+
+    assert fields is not None
+    bind_host, port = fields
+    fake_config = SimpleNamespace(
+        ui=SimpleNamespace(setup_host=setup_host, setup_port=6123),
+        remote_access=SimpleNamespace(vibe_cloud=SimpleNamespace(enabled=cloud_enabled)),
+    )
+    expected_bind_host = runtime.effective_ui_bind_host(fake_config)
+    assert desktop_origin(bind_host, port) == desktop_origin(expected_bind_host, 6123)

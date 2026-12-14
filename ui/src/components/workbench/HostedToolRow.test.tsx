@@ -196,7 +196,7 @@ describe('hosted tool cards', () => {
     fireEvent.click(within(image).getByRole('button'));
     within(image).getByText('Ran directly on relay-gpt · gpt-image-2');
     const figure = image.querySelector('[data-hosted-image="call_ig1"]') as HTMLElement;
-    expect((figure.querySelector('img') as HTMLImageElement).getAttribute('src')).toBe('/api/media/tok_3f2a?w=1536&h=1024');
+    expect((figure.querySelector('img') as HTMLImageElement).getAttribute('src')).toBe('/api/media/tok_3f2a/thumb?w=800');
     within(figure).getByRole('link', { name: '3f2a.png' });
     within(figure).getByText('1.9 MB');
     // The image as made: model and size, then where it ran.

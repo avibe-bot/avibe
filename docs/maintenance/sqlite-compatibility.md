@@ -8,6 +8,20 @@ unverified or pre-protocol predecessor keep conservative upgrade snapshots.
 
 ## Change contract
 
+**2026-12-14 (supersedes the December 10 pre-restart CLI rule).** Even additive
+indexes can monopolize SQLite's writer. While a service holds the home, a new
+launcher must use its API or return `service_update_pending` before upgrading
+an existing registry. Offline openers still migrate. Test the query path against
+a held predecessor, then both index builds under the new service's preparation:
+`/status` reports `starting`, `database_migrating`, `step` and `elapsed_seconds`;
+`/ready` carries the same progress in `X-Avibe-Migration-Step` and
+`X-Avibe-Migration-Elapsed-Seconds` headers to preserve Desktop's exact 503 JSON
+and migration budget. Public `/health` adds only `phase: database_migrating`
+during preparation; it never carries progress or identity. Reverting the launcher
+before preparation needs no schema
+rollback; interruption during CREATE INDEX leaves the last committed revision
+(0113 during 0114, 0114 during 0115), readable by the same-epoch predecessor.
+
 - Revision `20261108_0076` establishes integer `state_meta.compatibility_epoch = 1`.
   Its schema is otherwise unchanged. Entering the bridge from a non-empty
   pre-protocol database always gets a fresh snapshot (clone verification is

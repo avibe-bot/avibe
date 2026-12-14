@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from contextlib import contextmanager
+import itertools
 import json
 import logging
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Optional, Dict, Any
+import weakref
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional
 from config import paths
 from config.atomic_io import read_snapshot
 from config.platform_registry import get_platform_descriptor
@@ -208,6 +211,25 @@ def _refresh_status_bubble_config(controller: Any) -> None:
 # Idle eviction and the runtime generation sweep run on this cadence.
 _IDLE_SWEEP_INTERVAL_SECONDS = 60
 
+
+@contextmanager
+def _sqlite_engine_scope() -> Iterator[Any]:
+    """Reuse the process-local pooled SQLite engine outside migration locks."""
+    from storage.db import (
+        create_sqlite_engine,
+        get_cached_sqlite_engine,
+        is_migration_lock_held_by_current_thread,
+    )
+
+    owns_engine = is_migration_lock_held_by_current_thread()
+    engine = create_sqlite_engine() if owns_engine else get_cached_sqlite_engine()
+    try:
+        yield engine
+    finally:
+        if owns_engine:
+            engine.dispose()
+
+
 class Controller:
     """Main controller that coordinates all bot operations"""
 
@@ -234,6 +256,14 @@ class Controller:
         self.primary_platform = getattr(getattr(config, "platforms", None), "primary", config.platform)
         self._reconcile_lock: Optional[asyncio.Lock] = None
         self._removed_im_clients: Dict[str, BaseIMClient] = {}
+        self._agent_status_seq_lock = threading.Lock()
+        self._agent_status_seq_counter = itertools.count(1)
+        self._agent_status_seq: Dict[str, int] = {}
+        self._agent_status_inflight: Dict[str, int] = {}
+        self._agent_status_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._pending_session_binds: Dict[str, asyncio.Task[None]] = {}
 
         # Session tracking (must be initialized before handlers)
         self.claude_sessions: Dict[str, Any] = {}
@@ -1145,6 +1175,13 @@ class Controller:
         finally:
             loop = self._loop
             if loop is not None:
+                def _stop_loop_if_unowned() -> None:
+                    # Once cleanup_sync owns the loop to run shutdown phases via
+                    # run_until_complete(), an exiting IM thread must not call
+                    # loop.stop() and abort in-flight cleanup tasks.
+                    if not getattr(self, "_cleanup_owns_loop", False):
+                        loop.stop()
+
                 try:
                     # Scheduled whether or not the loop has started yet. The
                     # `is_running()` guard that used to stand here dropped the
@@ -1155,7 +1192,7 @@ class Controller:
                     # discarded. `run_forever()` then ran forever with no IM
                     # runtime and nothing left to ask it to stop. A callback
                     # queued before the loop starts runs as soon as it does.
-                    loop.call_soon_threadsafe(loop.stop)
+                    loop.call_soon_threadsafe(_stop_loop_if_unowned)
                 except RuntimeError:
                     # A closed loop has already stopped; nothing left to ask.
                     logger.debug("IM runtime could not signal the event loop to stop", exc_info=True)
@@ -1811,6 +1848,92 @@ class Controller:
         sid = spec.get("agent_session_id")
         return sid if isinstance(sid, str) and sid else None
 
+    def _run_off_loop(self, operation: Callable[[], Any]):
+        supervisor = getattr(self, "runtime_work_supervisor", None)
+        if isinstance(supervisor, RuntimeWorkSupervisor):
+            return supervisor.run_sync(operation)
+        return asyncio.to_thread(operation)
+
+    def _agent_status_state(
+        self,
+    ) -> tuple[
+        threading.Lock,
+        itertools.count,
+        Dict[str, int],
+        Dict[str, int],
+        weakref.WeakValueDictionary[str, asyncio.Lock],
+    ]:
+        seq_lock = getattr(self, "_agent_status_seq_lock", None)
+        if seq_lock is None:
+            seq_lock = threading.Lock()
+            self._agent_status_seq_lock = seq_lock
+        counter = getattr(self, "_agent_status_seq_counter", None)
+        if counter is None:
+            counter = itertools.count(1)
+            self._agent_status_seq_counter = counter
+        seq_map = getattr(self, "_agent_status_seq", None)
+        if seq_map is None:
+            seq_map = {}
+            self._agent_status_seq = seq_map
+        inflight = getattr(self, "_agent_status_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._agent_status_inflight = inflight
+        locks = getattr(self, "_agent_status_locks", None)
+        if locks is None:
+            locks = weakref.WeakValueDictionary()
+            self._agent_status_locks = locks
+        return seq_lock, counter, seq_map, inflight, locks
+
+    def _begin_agent_status_write(self, session_id: str) -> int:
+        seq_lock, counter, seq_map, inflight, _locks = self._agent_status_state()
+        with seq_lock:
+            seq = next(counter)
+            seq_map[session_id] = seq
+            inflight[session_id] = inflight.get(session_id, 0) + 1
+            return seq
+
+    def _finish_agent_status_write(self, session_id: str, seq: int) -> None:
+        seq_lock, _counter, seq_map, inflight, _locks = self._agent_status_state()
+        with seq_lock:
+            remaining = inflight.get(session_id, 0) - 1
+            if remaining <= 0:
+                inflight.pop(session_id, None)
+                seq_map.pop(session_id, None)
+            else:
+                inflight[session_id] = remaining
+
+    def _current_agent_status_seq(self, session_id: str) -> int:
+        seq_lock, _counter, seq_map, _inflight, _locks = self._agent_status_state()
+        with seq_lock:
+            return seq_map.get(session_id, 0)
+
+    def _write_agent_status(
+        self,
+        session_id: str,
+        status: str,
+        *,
+        expected_seq: int | None = None,
+    ) -> None:
+        if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
+            return
+        from core.services import sessions as workbench_sessions_service
+        from storage.agent_session_rows import reserve_write_lock
+
+        changed = False
+        with _sqlite_engine_scope() as engine:
+            with engine.begin() as conn:
+                reserve_write_lock(conn)
+                if expected_seq is not None and self._current_agent_status_seq(session_id) != expected_seq:
+                    return
+                changed = workbench_sessions_service.set_agent_status(conn, session_id, status)
+        if changed and (
+            expected_seq is None or self._current_agent_status_seq(session_id) == expected_seq
+        ):
+            from core.inbox_events import bus
+
+            bus.publish("session.status", {"session_id": session_id, "agent_status": status})
+
     def set_agent_status(self, session_id: Optional[str], status: str) -> None:
         """Persist a session's agent_status and broadcast ``session.status``.
 
@@ -1822,25 +1945,120 @@ class Controller:
 
         if not session_id:
             return
+        seq = self._begin_agent_status_write(session_id)
         try:
-            from core.services import sessions as workbench_sessions_service
-            from storage.db import create_sqlite_engine
-
-            engine = create_sqlite_engine()
-            try:
-                with engine.begin() as conn:
-                    changed = workbench_sessions_service.set_agent_status(conn, session_id, status)
-            finally:
-                # Dispose the per-turn engine promptly: this fires on every
-                # workbench turn start/end, so leaking it would pin SQLite
-                # connections/FDs until GC under active Chat use (Codex P3).
-                engine.dispose()
-            if changed:
-                from core.inbox_events import bus
-
-                bus.publish("session.status", {"session_id": session_id, "agent_status": status})
+            self._write_agent_status(session_id, status, expected_seq=seq)
         except Exception:
             logger.debug("set_agent_status failed for session=%s", session_id, exc_info=True)
+        finally:
+            self._finish_agent_status_write(session_id, seq)
+
+    async def set_agent_status_async(self, session_id: Optional[str], status: str) -> None:
+        """Persist a session's agent_status off the controller event loop.
+
+        Serialized per ``session_id`` with a monotonic sequence guard verified
+        inside SQLite's write lock so an older ``running`` write can never
+        overtake or overwrite a newer ``idle`` or ``failed`` write across sync
+        and async callers.
+        """
+
+        if not session_id:
+            return
+        seq = self._begin_agent_status_write(session_id)
+        _seq_lock, _counter, _seq_map, _inflight, locks = self._agent_status_state()
+        lock = locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[session_id] = lock
+        try:
+            async with lock:
+                if self._current_agent_status_seq(session_id) != seq:
+                    return
+                try:
+                    await self._run_off_loop(
+                        lambda: self._write_agent_status(session_id, status, expected_seq=seq)
+                    )
+                except Exception:
+                    logger.debug("set_agent_status_async failed for session=%s", session_id, exc_info=True)
+        finally:
+            self._finish_agent_status_write(session_id, seq)
+
+    def schedule_session_bind(
+        self,
+        session_id: Optional[str],
+        operation: Callable[[], Any],
+    ) -> asyncio.Task[None] | None:
+        """Run a reserved-session native bind off-loop in strict per-session FIFO order.
+
+        Returns the scheduled task when an event loop is running, or ``None``
+        when no loop is active so synchronous callers fall back inline.
+        """
+
+        if not session_id:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        pending = getattr(self, "_pending_session_binds", None)
+        if pending is None:
+            pending = {}
+            self._pending_session_binds = pending
+        previous = pending.get(session_id)
+
+        async def _run_bind() -> None:
+            if previous is not None and not previous.done():
+                try:
+                    await asyncio.shield(previous)
+                except asyncio.CancelledError:
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling() > 0:
+                        raise
+                except Exception:
+                    pass
+            try:
+                await self._run_off_loop(operation)
+            except Exception:
+                logger.debug("bind_agent_session_by_id failed; keeping reserved id", exc_info=True)
+
+        task = loop.create_task(_run_bind(), name=f"session-bind:{session_id}")
+        pending[session_id] = task
+
+        def _cleanup(finished: asyncio.Task[None]) -> None:
+            if pending.get(session_id) is finished:
+                pending.pop(session_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    async def flush_session_bind(self, session_id: Optional[str]) -> None:
+        """Wait for any scheduled off-loop bind for ``session_id`` to finish."""
+
+        if not session_id:
+            return
+        pending = getattr(self, "_pending_session_binds", None)
+        if not pending:
+            return
+        while True:
+            task = pending.get(session_id)
+            if task is None or task.done():
+                return
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                return
+
+    async def drain_pending_session_binds(self) -> None:
+        """Wait for all scheduled off-loop reserved-session binds before shutdown."""
+
+        pending = getattr(self, "_pending_session_binds", None)
+        if not pending:
+            return
+        while True:
+            tasks = [task for task in pending.values() if not task.done()]
+            if not tasks:
+                return
+            await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
     def get_settings_manager_for_context(self, context: Optional[MessageContext] = None) -> SettingsManager:
         if context is None:
@@ -1858,7 +2076,6 @@ class Controller:
 
         from core.services import sessions as workbench_sessions_service
         from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, is_reserved_bot_session
-        from storage.db import create_sqlite_engine
 
         if (
             not isinstance(raw_session_id, str)
@@ -1871,12 +2088,9 @@ class Controller:
         if is_bot_session_id(raw_session_id):
 
             def owned_by_bot() -> bool:
-                engine = create_sqlite_engine()
-                try:
+                with _sqlite_engine_scope() as engine:
                     with engine.connect() as conn:
                         return is_reserved_bot_session(conn, raw_session_id)
-                finally:
-                    engine.dispose()
 
             if await asyncio.to_thread(owned_by_bot):
                 raise workbench_sessions_service.ReservedSessionError(raw_session_id)
@@ -1905,15 +2119,12 @@ class Controller:
                 )
 
         def read_session() -> dict[str, Any]:
-            engine = create_sqlite_engine()
-            try:
+            with _sqlite_engine_scope() as engine:
                 with engine.connect() as conn:
                     return workbench_sessions_service.get_session(
                         conn,
                         raw_session_id,
                     )
-            finally:
-                engine.dispose()
 
         existing = await asyncio.to_thread(read_session)
         if existing.get("status") == "archived":
@@ -1929,15 +2140,12 @@ class Controller:
             return existing
 
         def archive_session() -> dict[str, Any]:
-            engine = create_sqlite_engine()
-            try:
+            with _sqlite_engine_scope() as engine:
                 with engine.begin() as conn:
                     return workbench_sessions_service.archive_session(
                         conn,
                         raw_session_id,
                     )
-            finally:
-                engine.dispose()
 
         async def archive_operation() -> dict[str, Any]:
             return await run_blocking(archive_session)
@@ -2309,9 +2517,14 @@ class Controller:
         if callable(drain_activity):
             await drain_activity()
 
+        pre_stops = []
         if refresh := getattr(self, "native_inventory_refresh", None):
-            await refresh.stop()
-        await self._stop_model_hub_snapshot_reconciliation()
+            pre_stops.append(refresh.stop())
+        pre_stops.append(self._stop_model_hub_snapshot_reconciliation())
+        if len(pre_stops) == 1:
+            await pre_stops[0]
+        else:
+            await asyncio.gather(*pre_stops)
 
         service_stops: list[tuple[str, asyncio.Task[None]]] = []
         for service_name in (
@@ -2351,6 +2564,10 @@ class Controller:
                 await drain_close_after()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+        try:
+            await self.drain_pending_session_binds()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
         stop_supervisor = getattr(supervisor, "stop", None)
         if callable(stop_supervisor):
             try:
@@ -2877,39 +3094,146 @@ class Controller:
         """Best-effort synchronous cleanup without cross-loop awaits"""
         if (cancel := getattr(self, "_bot_session_cancel", None)) is not None:
             cancel.set()  # Never join optional Bot maintenance, even when its reader is stalled.
+        self._cleanup_owns_loop = True
+        # Snapshot whether the loop was already running externally before any
+        # run_until_complete() call transiently sets loop.is_running() to True.
+        initial_loop = getattr(self, "_loop", None)
+        loop_was_running = bool(initial_loop and not initial_loop.is_closed() and initial_loop.is_running())
         cleanup_started_at = time.monotonic()
         logger.info("Shutdown phase=controller_cleanup_sync start")
 
-        def _stop_loop_coroutine(coro, label: str, *, timeout: float | None = 5) -> bool:
+        def _run_loop_coroutines(
+            factories: list[tuple[str, Callable[[], Any], float | None]],
+        ) -> dict[str, bool]:
+            results: dict[str, bool] = {}
+            if not factories:
+                return results
+            loop = getattr(self, "_loop", None)
+            if not loop or loop.is_closed():
+                for label, _factory, _timeout in factories:
+                    results[label] = False
+                return results
+            running = loop.is_running()
+
+            async def _guarded(label: str, factory: Callable[[], Any], timeout: float | None) -> tuple[str, bool]:
+                try:
+                    coro = factory()
+                    if running and timeout is not None:
+                        await asyncio.wait_for(coro, timeout=timeout)
+                    else:
+                        await coro
+                    return label, True
+                except (Exception, asyncio.CancelledError) as e:
+                    logger.debug(f"{label} cleanup skipped: {e}")
+                    return label, False
+
+            async def _gather_all() -> list[tuple[str, bool]]:
+                return list(
+                    await asyncio.gather(
+                        *(_guarded(label, factory, timeout) for label, factory, timeout in factories)
+                    )
+                )
+
             try:
-                loop = self._loop
-                if not loop or loop.is_closed():
-                    coro.close()
-                    return False
-                if loop.is_running():
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
-                    future.result(timeout=timeout)
+                if running:
+                    timeouts = [timeout for _label, _factory, timeout in factories]
+                    outer_timeout = (
+                        max(timeouts) + 1.0 if all(timeout is not None for timeout in timeouts) else None
+                    )
+                    future = asyncio.run_coroutine_threadsafe(_gather_all(), loop)
+                    try:
+                        pairs = future.result(timeout=outer_timeout)
+                    except Exception:
+                        future.cancel()
+                        raise
                 else:
-                    loop.run_until_complete(coro)
-                return True
-            except Exception as e:
-                logger.debug(f"{label} cleanup skipped: {e}")
-                return False
+                    pairs = loop.run_until_complete(_gather_all())
+                for label, ok in pairs:
+                    results[label] = ok
+            except (Exception, asyncio.CancelledError) as e:
+                for label, _factory, _timeout in factories:
+                    if label not in results:
+                        logger.debug(f"{label} cleanup skipped: {e}")
+                        results[label] = False
+            return results
+
+        bg_threads: list[threading.Thread] = []
+
+        def _start_bg(name: str, target: Callable[[], None]) -> None:
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            bg_threads.append(thread)
 
         mcp_runtime = getattr(self, "mcp_runtime", None)
         if mcp_runtime is not None:
             mcp_runtime.stop()
 
-        # Stop update checker
+        def _stop_im_client_and_thread() -> None:
+            # Attempt to call stop if it's a plain function; skip if coroutine to avoid cross-loop awaits
+            try:
+                stop_attr = getattr(self.im_client, "stop", None)
+                if callable(stop_attr):
+                    import inspect
+
+                    if not inspect.iscoroutinefunction(stop_attr):
+                        stop_attr()
+            except Exception as e:
+                logger.warning("Failed to stop IM client: %s", e)
+
+            # Best-effort async shutdown for IM clients
+            try:
+                shutdown_attr = getattr(self.im_client, "shutdown", None)
+                if callable(shutdown_attr):
+                    import inspect
+
+                    if inspect.iscoroutinefunction(shutdown_attr):
+                        loop = getattr(self, "_loop", None)
+                        if loop_was_running and loop and not loop.is_closed() and loop.is_running():
+                            try:
+                                future = asyncio.run_coroutine_threadsafe(shutdown_attr(), loop)
+                                future.result(timeout=5)
+                            except Exception:
+                                pass
+                    else:
+                        shutdown_attr()
+            except Exception as e:
+                logger.warning("Failed to shutdown IM client: %s", e)
+
+            im_thread = getattr(self, "_im_thread", None)
+            if im_thread and im_thread.is_alive():
+                im_thread.join(timeout=5)
+            self._im_thread = None
+
+        post_drain_started = False
+
+        def _start_post_drain_sync_teardowns() -> None:
+            nonlocal post_drain_started
+            if post_drain_started:
+                return
+            post_drain_started = True
+            show_git_checkpoint_service = getattr(self, "show_git_checkpoint_service", None)
+            if show_git_checkpoint_service is not None:
+                def _stop_show_git() -> None:
+                    try:
+                        show_git_checkpoint_service.stop()
+                    except Exception as e:
+                        logger.debug(f"Show Git checkpoint cleanup skipped: {e}")
+
+                _start_bg("cleanup-show-git", _stop_show_git)
+            if getattr(self, "im_client", None) is not None or getattr(self, "_im_thread", None) is not None:
+                _start_bg("cleanup-im-client", _stop_im_client_and_thread)
+
+        # When _shutdown_on_loop already drained runtime work (the normal
+        # controller.run() shutdown path), IM disconnect and Show Git drain can
+        # overlap immediately with the remaining loop cleanups.
+        runtime_work_task = getattr(self, "_runtime_work_shutdown_task", None)
+        if runtime_work_task is not None and runtime_work_task.done():
+            _start_post_drain_sync_teardowns()
+
+        # Stop update checker (sync signal; wait_stopped runs concurrently in phase 1)
+        update_task = None
         try:
             update_task = self.update_checker.stop()
-            if update_task and not update_task.done():
-                loop = self._loop
-                if loop and not loop.is_running() and not loop.is_closed():
-                    try:
-                        loop.run_until_complete(self.update_checker.wait_stopped(update_task))
-                    except Exception:
-                        pass
         except Exception as e:
             logger.debug(f"Update checker cleanup skipped: {e}")
 
@@ -2999,11 +3323,38 @@ class Controller:
             if server is not None:
                 await server.close()
 
-        # Without this the task is never settled, so the done callback that
-        # records "stopped" never runs and internal-server.json keeps saying
-        # "ready" after the service exits.
-        _stop_loop_coroutine(_cancel_internal_server_task(), "Internal dispatch server")
-        _stop_loop_coroutine(_close_computer_use_server(), "Computer Use server")
+        # Phase 1: independent background tasks, internal server, computer use,
+        # runtime work stack drain, and watchers run concurrently on the loop.
+        phase1_coroutines: list[tuple[str, Callable[[], Any], float | None]] = [
+            # Without this the task is never settled, so the done callback that
+            # records "stopped" never runs and internal-server.json keeps saying
+            # "ready" after the service exits.
+            ("Internal dispatch server", _cancel_internal_server_task, 5),
+            ("Computer Use server", _close_computer_use_server, 5),
+            ("Idle cleanup task", _cancel_cleanup_task, 5),
+            ("Vibey model supply seed", _cancel_vibey_model_supply_task, 5),
+            ("MCP Hub discovery", _cancel_mcp_discovery_task, 5),
+            ("Web UI watchdog task", _cancel_web_ui_watchdog_task, 5),
+            # Retention cancellation is cooperative at a delete-batch boundary;
+            # wait for that bounded join instead of abandoning the worker after
+            # the generic five-second cleanup timeout.
+            ("Agent trace retention task", _cancel_trace_retention_task, None),
+            ("Runtime work stack", self._join_runtime_work_stack_shutdown, 5),
+        ]
+        if update_task and not update_task.done() and self._loop and not self._loop.is_running():
+            phase1_coroutines.append(
+                ("Update checker", lambda: self.update_checker.wait_stopped(update_task), 5)
+            )
+        live_activity_service = getattr(self, "live_activity_service", None)
+        if live_activity_service is not None:
+            phase1_coroutines.append(("Live Activity publisher", live_activity_service.close, None))
+        # Vibey's recovery retries end with the service; the next start recovers again.
+        vibey_recovery = getattr(self, "vibey_recovery", None)
+        if vibey_recovery is not None:
+            phase1_coroutines.append(("Vibey recovery", vibey_recovery.stop, 5))
+
+        _run_loop_coroutines(phase1_coroutines)
+
         try:
             from core import internal_server as _internal_server
 
@@ -3011,71 +3362,70 @@ class Controller:
         except Exception as e:
             logger.debug(f"Internal dispatch server status write skipped: {e}")
 
-        live_activity_service = getattr(self, "live_activity_service", None)
-        if live_activity_service is not None:
-            _stop_loop_coroutine(live_activity_service.close(), "Live Activity publisher", timeout=None)
-        _stop_loop_coroutine(_cancel_cleanup_task(), "Idle cleanup task")
-        _stop_loop_coroutine(_cancel_vibey_model_supply_task(), "Vibey model supply seed")
-        _stop_loop_coroutine(_cancel_mcp_discovery_task(), "MCP Hub discovery")
-        _stop_loop_coroutine(_cancel_web_ui_watchdog_task(), "Web UI watchdog task")
-        # Retention cancellation is cooperative at a delete-batch boundary;
-        # wait for that bounded join instead of abandoning the worker after
-        # the generic five-second cleanup timeout.
-        _stop_loop_coroutine(
-            _cancel_trace_retention_task(),
-            "Agent trace retention task",
-            timeout=None,
-        )
-        _stop_loop_coroutine(
-            self._join_runtime_work_stack_shutdown(),
-            "Runtime work stack",
-        )
-        _stop_loop_coroutine(self.runtime_command_watcher.stop(), "Runtime command watcher")
+        # Now that runtime work has definitely joined, start IM / Show Git
+        # teardown if they were not already started above.
+        _start_post_drain_sync_teardowns()
+
+        # Phase 2: stop runtime command watcher and close Model Hub turn gateway
+        # once runtime work has settled.
         # Reconciliation, capture cancellation, accepted destructive work, and
         # runtime close share one deadline so no stage can block service exit or
         # starve the stages behind it.
+        phase2_coroutines: list[tuple[str, Callable[[], Any], float | None]] = [
+            ("Runtime command watcher", self.runtime_command_watcher.stop, 5),
+        ]
         model_hub_turn_gateway = getattr(self, "model_hub_turn_gateway", None)
         if model_hub_turn_gateway is not None:
-            _stop_loop_coroutine(model_hub_turn_gateway.close(), "Model Hub turn gateway")
+            phase2_coroutines.append(("Model Hub turn gateway", model_hub_turn_gateway.close, 5))
+        _run_loop_coroutines(phase2_coroutines)
+
         # Turns settled up to here queued their mode stamps on the stamp writer.
         # Wait at most 2 s, then abandon what is left; the writer is a daemon
         # thread, so even a stamp blocked on a locked database cannot hold exit.
-        from modules.agents.model_hub import drain_turn_mode_stamps
+        def _drain_mode_stamps() -> None:
+            try:
+                from modules.agents.model_hub import drain_turn_mode_stamps
 
-        drain_turn_mode_stamps(timeout=2.0)
-        show_git_checkpoint_service = getattr(self, "show_git_checkpoint_service", None)
-        if show_git_checkpoint_service is not None:
-            show_git_checkpoint_service.stop()
+                drain_turn_mode_stamps(timeout=2.0)
+            except Exception as e:
+                logger.debug(f"Turn mode stamp drain skipped: {e}")
 
-        # Vibey's recovery retries end with the service; the next start recovers again.
-        vibey_recovery = getattr(self, "vibey_recovery", None)
-        if vibey_recovery is not None:
-            _stop_loop_coroutine(vibey_recovery.stop(), "Vibey recovery")
+        _start_bg("cleanup-turn-mode-stamps", _drain_mode_stamps)
 
+        # Phase 3: shut down backend runtimes concurrently.
+        from core import configured_backend_runtime as configured
+
+        phase3_coroutines: list[tuple[str, Callable[[], Any], float | None]] = []
         try:
             codex_agent = self.agent_service.agents.get("codex")
             if codex_agent and hasattr(codex_agent, "shutdown_runtime"):
-                _stop_loop_coroutine(codex_agent.shutdown_runtime(), "Codex runtime")
+                phase3_coroutines.append(("Codex runtime", codex_agent.shutdown_runtime, 5))
         except Exception as e:
             logger.debug(f"Codex runtime cleanup skipped: {e}")
         try:
             antigravity_agent = self.agent_service.agents.get("antigravity")
             if antigravity_agent and hasattr(antigravity_agent, "shutdown_runtime"):
-                _stop_loop_coroutine(antigravity_agent.shutdown_runtime(), "Antigravity runtime")
+                phase3_coroutines.append(("Antigravity runtime", antigravity_agent.shutdown_runtime, 5))
         except Exception as e:
             logger.debug(f"Antigravity runtime cleanup skipped: {e}")
-        from core import configured_backend_runtime as configured
-
-        if not _stop_loop_coroutine(
-            configured.shutdown_all(self), "Configured ACP runtimes", timeout=configured.CONTROLLER_SHUTDOWN_SECONDS
-        ):
+        phase3_coroutines.append(
+            (
+                "Configured ACP runtimes",
+                lambda: configured.shutdown_all(self),
+                configured.CONTROLLER_SHUTDOWN_SECONDS,
+            )
+        )
+        phase3_results = _run_loop_coroutines(phase3_coroutines)
+        if not phase3_results.get("Configured ACP runtimes", False):
             logger.error("Configured ACP shutdown unconfirmed; service lock is not safe to release")
             self._shutdown_tainted = True
+
+        # Phase 4: retry any pending disabled-backend teardowns.
         try:
             # A disabled backend whose stop failed has no other owner: its
             # agent is out of routing and the idle sweep that retries it is
             # already cancelled, so shutdown makes the last attempt.
-            _stop_loop_coroutine(self.agent_service.retry_pending(), "Pending backend teardowns")
+            _run_loop_coroutines([("Pending backend teardowns", self.agent_service.retry_pending, 5)])
         except Exception as e:
             logger.debug(f"Pending backend teardowns skipped: {e}")
 
@@ -3092,40 +3442,6 @@ class Controller:
         # Do not attempt to await SessionHandler cleanup here to avoid cross-loop issues.
         # Active connections will be closed by process exit; mappings are persisted separately.
 
-        # Attempt to call stop if it's a plain function; skip if coroutine to avoid cross-loop awaits
-        try:
-            stop_attr = getattr(self.im_client, "stop", None)
-            if callable(stop_attr):
-                import inspect
-
-                if not inspect.iscoroutinefunction(stop_attr):
-                    stop_attr()
-        except Exception as e:
-            logger.warning("Failed to stop IM client: %s", e)
-
-        # Best-effort async shutdown for IM clients
-        try:
-            shutdown_attr = getattr(self.im_client, "shutdown", None)
-            if callable(shutdown_attr):
-                import inspect
-
-                if inspect.iscoroutinefunction(shutdown_attr):
-                    loop = self._loop
-                    if loop and loop.is_running():
-                        try:
-                            future = asyncio.run_coroutine_threadsafe(shutdown_attr(), loop)
-                            future.result(timeout=5)
-                        except Exception:
-                            pass
-                else:
-                    shutdown_attr()
-        except Exception as e:
-            logger.warning("Failed to shutdown IM client: %s", e)
-
-        if self._im_thread and self._im_thread.is_alive():
-            self._im_thread.join(timeout=5)
-        self._im_thread = None
-
         # An explicit Avibe stop/restart must not leave any OpenCode generation
         # of this controller behind; another desktop Runtime's are not ours.
         # Active turns have already reached shutdown cleanup.
@@ -3135,6 +3451,12 @@ class Controller:
             stop_owned_generations_sync()
         except Exception as e:
             logger.warning("OpenCode server cleanup failed: %s", e)
+
+        # Wait for all concurrent background teardowns (IM disconnect, MCP,
+        # Show Git drain, mode stamp drain) before reporting cleanup complete
+        # and allowing the caller to mark the service lock safe to release.
+        for thread in bg_threads:
+            thread.join()
 
         loop_writers.log_summary(final=True)
         logger.info(

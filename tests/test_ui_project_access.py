@@ -406,7 +406,9 @@ def test_active_org_member_can_use_every_project_runtime_surface(
     assert set(inbox["unread_by_session"]) == {ids["session_a"], ids["session_b"]}
     media_response = _get(client, f"/api/media/{ids['media_a']}")
     assert media_response.status_code == 200
-    assert media_response.headers["Cache-Control"] == "private, no-store"
+    assert media_response.headers["Cache-Control"] == "private, no-cache"
+    assert media_response.headers["Vary"] == "Cookie"
+    assert media_response.headers.get("ETag")
     assert _get(client, f"/api/media/{ids['media_b']}").status_code == 200
     show_pages = _get(client, "/api/show-pages").get_json()
     assert {page["session_id"] for page in show_pages["pages"]} == {

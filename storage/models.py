@@ -971,6 +971,7 @@ messages = Table(
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),
     Index("ix_messages_platform_session_created_id", "platform", "session_id", "created_at", "id"),
     Index("ix_messages_unread_session", "platform", "type", "author", "read_at", "session_id"),
+    Index("ix_messages_unread_scope", "platform", "type", "author", "read_at", "scope_id", "session_id"),
     Index(
         "ix_messages_mark_read",
         "session_id",
@@ -1162,6 +1163,13 @@ session_turns = Table(
         "state",
         "session_id",
         "id",
+    ),
+    Index(
+        "ix_session_turns_vibey_interrupted",
+        "terminal_outcome",
+        "backend",
+        "state",
+        "session_id",
     ),
     Index(
         "uq_session_turns_live_session",

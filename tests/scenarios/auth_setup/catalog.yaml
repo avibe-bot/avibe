@@ -1831,4 +1831,21 @@ scenarios:
     supporting_tests:
       - tests/test_system_secrets_migration.py::test_platform_fault_isolation_health_and_cross_process_authorization_recovery
       - ui/src/components/settings/SettingsPlatformsPage.test.tsx::AUTH-SETUP-940 completes approval polling and clears the paused Slack notice once health recovers
+  - id: AUTH-SETUP-941
+    name: Cold load during database migration stays out of /setup and recovers automatically once ready
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_database_migrating_readiness_and_auth_setup_recovery_closed_loop
+    reason: >-
+      Exercises the real /ready, /status, /health, /api/session, and /api/config
+      routes through migration -> ready recovery (plus an unconfigured instance
+      still reporting needs_setup=true), paired with AuthGuard Vitest contracts
+      confirming a 503 database_migrating or /health phase=database_migrating
+      never routes to /setup and automatically enters the shell when migration ends.
+    supporting_tests:
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 never routes a 503 database_migrating response to /setup and enters the shell once migration finishes
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 keeps a generic 503/network failure out of /setup when GET /health reports phase=database_migrating and rechecks when phase clears even if /ready is 401
+      - ui/src/App.remoteAuth.test.tsx::AUTH-SETUP-941 still routes a truly unconfigured instance (setup_state.needs_setup=true) to /setup
 next_priority: []

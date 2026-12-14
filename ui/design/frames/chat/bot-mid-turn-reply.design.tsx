@@ -31,6 +31,16 @@ const desktopConversation = consolePage(
 
 const sourceFilterOff: SourceFilterStatus = {
   enabled: false,
+  mode: 'simple',
+  simple: {
+    tools: ['web_search', 'web_fetch'],
+    model: '',
+    effort: null,
+    prompt: '',
+    on_failure: 'block',
+  },
+  simple_ready: false,
+  x_search_supported: true,
   dir: '/Users/demo/.avibe/hooks/source_filter',
   hooks: {
     before_search: { found: false, last_failure: null },

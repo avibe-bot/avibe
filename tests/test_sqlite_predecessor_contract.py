@@ -545,7 +545,7 @@ def test_requires_actual_refusal_and_only_permitted_side_effects(tmp_path, monke
         lock.write_bytes(b'75')
     initial_stamp = lock.stat().st_blocks * 512 if lock.exists() else 0
     payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed',
-               'error': 'Avibe has not finished updating. Restart Avibe, then try again.'}
+               'error': 'The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.'}
 
     def command(args, **kwargs):
         assert args[3:] == ['task', 'list', '--global']
@@ -609,7 +609,7 @@ def test_installed_ordinary_launcher_does_not_cache_imports_or_allow_protected_w
     (home / 'state').mkdir(parents=True)
     (home / 'state/vibe.sqlite').write_bytes(b'original')
     payload = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending', 'execution': 'not_executed',
-               'error': 'Avibe has not finished updating. Restart Avibe, then try again.'}
+               'error': 'The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.'}
     entrypoint = binary / 'vibe'
     entrypoint.write_text(
         f'#!{sys.executable}\n'
@@ -975,7 +975,7 @@ def test_classified_successor_command(tmp_path, monkeypatch, successor, shape, d
             db.with_name('vibe.sqlite-wal').touch()
         reason = {'schema_version': 1, 'ok': False, 'kind': 'error', 'code': 'service_update_pending',
                   'execution': 'not_executed', 'error': 'wrong' if effect == 'wrong sentence' else
-                  'Avibe has not finished updating. Restart Avibe, then try again.'}
+                  'The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.'}
         return SimpleNamespace(returncode=exit_code, stdout=b'' if exit_code else b'{}',
                                stderr=json.dumps(reason).encode() if exit_code else b'')
 

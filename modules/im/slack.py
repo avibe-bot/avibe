@@ -3524,7 +3524,7 @@ class SlackBot(BaseIMClient):
                     "text": {"type": "plain_text", "text": route_option_label(self._t, option, effort=effort)[:75]},
                     "value": option.value,
                 }
-                for option in [menu.default_option(field), *options]
+                for option in [menu.default_option(field, model=draft.model), *options]
             ]
             block = {
                 "type": "input",

@@ -28,6 +28,7 @@ import clsx from 'clsx';
 
 import { Markdown } from '../ui/markdown';
 import { HostedToolRow } from './HostedToolRow';
+import { ToolRewriteLink } from './ToolRewriteLink';
 import { Dialog, DialogContent } from '../ui/dialog';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { copyTextToClipboard } from '../../lib/utils';
@@ -326,6 +327,12 @@ const ActivityToolRow: React.FC<{ row: ActivityRow }> = ({ row }) => {
           aria-hidden="true"
         />
       </button>
+      <ToolRewriteLink
+        tool={parsed.name}
+        callRef={row.id}
+        at={row.ended_at ?? row.started_at ?? row.created_at}
+        skip={row.status === 'pending' || row.status === 'running'}
+      />
       {open && <ToolDetail parsed={parsed} />}
     </div>
   );
@@ -364,7 +371,9 @@ const ActivityAssistantRow: React.FC<{ row: ActivityRow }> = ({ row }) => {
 const ActivityRowItem = memo(function ActivityRowItem({ row }: { row: ActivityRow }) {
   if (row.kind !== 'tool_call') return <ActivityAssistantRow row={row} />;
   // A hosted call's text is its IM line; the card renders it from the record instead.
-  return row.hosted ? <HostedToolRow card={row.hosted} /> : <ActivityToolRow row={row} />;
+  return row.hosted
+    ? <HostedToolRow card={row.hosted} createdAt={row.ended_at ?? row.started_at ?? row.created_at} />
+    : <ActivityToolRow row={row} />;
 });
 
 // ``variant`` picks the all-filtered placeholder: the compact LIVE card shows a single

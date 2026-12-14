@@ -108,6 +108,7 @@ def compact_runtime(
     else:
         floor = checkpoint.payload["first_kept_seq"]
         pins = set(checkpoint.payload["kept_inputs"])
+        pins.update(checkpoint.payload.get("kept_responses", ()))
         # Match last_anchor's predicate, including failed/zero-usage responses.
         anchor = next((unit.lead for unit in reversed(view.units) if is_anchor_response(unit.lead)), None)
         if preserve_anchor and anchor is not None and anchor.context_seq < checkpoint.context_seq:
@@ -121,6 +122,7 @@ def compact_runtime(
             else:
                 floor = min(floor, before.payload["first_kept_seq"])
                 pins.update(before.payload["kept_inputs"])
+                pins.update(before.payload.get("kept_responses", ()))
 
         selected = {
             row.context_seq for row in ordered

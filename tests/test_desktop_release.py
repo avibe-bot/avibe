@@ -317,6 +317,10 @@ def test_manual_prepare_retains_optional_signing_and_native_version(tmp_path):
                 "resources": {
                     "../cua-driver/policy-macos.yaml": "computer-use/policy.yaml",
                     "../cua-driver/tools-v0.31.0.json": "computer-use/tools-v0.31.0.json",
+                    "../cua-driver/legacy/policy.yaml": "computer-use/legacy/policy.yaml",
+                    "../cua-driver/legacy/tools-v0.31.0.json": "computer-use/legacy/tools-v0.31.0.json",
+                    "../cua-driver/menu/policy.yaml": "computer-use/menu/policy.yaml",
+                    "../cua-driver/menu/tools-v0.31.0.json": "computer-use/menu/tools-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
                     "binaries/cua-driver-aarch64-apple-darwin.provenance.json":
@@ -331,6 +335,8 @@ def test_manual_prepare_retains_optional_signing_and_native_version(tmp_path):
                     "binaries/cua-driver-x86_64-pc-windows-msvc.exe": "computer-use/cua-driver.exe",
                     "../cua-driver/policy.yaml": "computer-use/policy.yaml",
                     "../cua-driver/tools-windows-v0.31.0.json": "computer-use/tools-windows-v0.31.0.json",
+                    "../cua-driver/legacy/policy.yaml": "computer-use/legacy/policy.yaml",
+                    "../cua-driver/legacy/tools-windows-v0.31.0.json": "computer-use/legacy/tools-windows-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
                     "binaries/cua-driver-x86_64-pc-windows-msvc.exe.provenance.json":

@@ -427,7 +427,7 @@ def _enrich_from_db(rows: list[dict[str, Any]]) -> None:
     try:
         from sqlalchemy import select
 
-        from storage.db import create_sqlite_engine
+        from storage.db import get_cached_sqlite_engine
         from storage.models import agent_sessions, scopes
     except Exception:  # noqa: BLE001
         return
@@ -435,11 +435,11 @@ def _enrich_from_db(rows: list[dict[str, Any]]) -> None:
     meta_by_anchor: dict[str, list[dict[str, Any]]] = {}
     try:
         # Runs controller-side (this aggregator is only reached from the
-        # controller's internal server), so ``create_sqlite_engine()`` resolves
+        # controller's internal server), so ``get_cached_sqlite_engine()`` resolves
         # the same DB the controller writes. Outer-join ``scopes`` so platform /
         # scope_type / display_name come from the canonical columns rather than
         # only string-splitting ``scope_id``.
-        engine = create_sqlite_engine()
+        engine = get_cached_sqlite_engine()
         with engine.connect() as conn:
             result = conn.execute(
                 select(

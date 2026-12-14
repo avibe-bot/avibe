@@ -7,9 +7,10 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
 from core.agent_input import AgentInputMetadata
@@ -435,27 +436,44 @@ class BaseAgent(ABC):
         bind_by_id = getattr(sessions, "bind_agent_session_by_id", None)
         bound: Optional[str] = None
         if callable(bind_by_id):
-            try:
-                resolved_target = payload.get("agent_run_target")
-                resolved_workdir = (
-                    resolved_target.get("workdir")
-                    if isinstance(resolved_target, dict)
-                    else None
-                )
-                # Positional (session_id, native_session_id) — the SessionsFacade
-                # binds by a positional ``agent_session_id``, NOT a keyword, so a
-                # ``session_id=`` call would TypeError and silently skip recording
-                # the native id (Codex P2). Mirrors the OpenCode call.
-                bound = bind_by_id(
-                    reserved_id,
-                    native_session_id,
-                    workdir=resolved_workdir or working_path,
-                    vibe_agent_id=vibe_agent_id,
-                    vibe_agent_name=vibe_agent_name,
-                    vibe_agent_backend=vibe_agent_backend,
-                )
-            except Exception:
-                logger.debug("bind_agent_session_by_id failed; keeping reserved id", exc_info=True)
+            resolved_target = payload.get("agent_run_target")
+            resolved_workdir = (
+                resolved_target.get("workdir")
+                if isinstance(resolved_target, dict)
+                else None
+            )
+            # Positional (session_id, native_session_id) — the SessionsFacade
+            # binds by a positional ``agent_session_id``, NOT a keyword, so a
+            # ``session_id=`` call would TypeError and silently skip recording
+            # the native id (Codex P2). Mirrors the OpenCode call.
+            bind_call = partial(
+                bind_by_id,
+                reserved_id,
+                native_session_id,
+                workdir=resolved_workdir or working_path,
+                vibe_agent_id=vibe_agent_id,
+                vibe_agent_name=vibe_agent_name,
+                vibe_agent_backend=vibe_agent_backend,
+            )
+            controller = getattr(self, "controller", None)
+            # Codex's `_start_thread()` / `_persist_prompt_strategy()` synchronously
+            # calls `set_agent_session_runtime_marker(..., native_session_id=thread_id)`
+            # right after `bind_agent_session_id()` without an intervening await and
+            # refuses to start the turn if the durable bind is not yet committed.
+            allow_async_bind = getattr(self, "name", None) != "codex"
+            schedule = (
+                getattr(controller, "schedule_session_bind", None)
+                if allow_async_bind
+                and controller is not None
+                and hasattr(type(controller), "schedule_session_bind")
+                else None
+            )
+            scheduled = schedule(reserved_id, bind_call) if callable(schedule) else None
+            if scheduled is None:
+                try:
+                    bound = bind_call()
+                except Exception:
+                    logger.debug("bind_agent_session_by_id failed; keeping reserved id", exc_info=True)
         # Pin ``agent_session_id`` to the reserved row even if the by-id bind
         # couldn't record the native id — the publish target is what matters for
         # the open Chat page.
@@ -483,28 +501,68 @@ class BaseAgent(ABC):
         if not working_path:
             return
 
+        db_path: Optional[Path] = None
+        try:
+            from config import paths as config_paths
+            from core.session_titles import preload_backfill_imports
+
+            preload_backfill_imports(self.name)
+            db_path = config_paths.get_sqlite_state_path()
+        except Exception:
+            logger.debug(
+                "session-title: failed to prepare off-loop backfill for agent=%s",
+                self.name,
+                exc_info=True,
+            )
+
+        tasks = getattr(self, "_title_backfill_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._title_backfill_tasks = tasks
+
+        def _spawn(delay: float | None = None) -> None:
+            task = asyncio.create_task(
+                _run(delay),
+                name=f"session-title-backfill:{agent_session_id}",
+            )
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
         async def _run(delay: float | None = None) -> None:
             if delay:
                 await asyncio.sleep(delay)
-            if self.name in NATIVE_CLI_BACKENDS:
-                updated = await asyncio.to_thread(
-                    self._backfill_session_title_once,
-                    agent_session_id=agent_session_id,
-                    native_session_id=str(native_session_id),
-                    working_path=working_path,
-                    fallback_first_user_message=request.user_message,
+            backfill_call = partial(
+                self._backfill_session_title_once,
+                agent_session_id=agent_session_id,
+                native_session_id=str(native_session_id),
+                working_path=working_path,
+                fallback_first_user_message=request.user_message,
+                db_path=db_path,
+            )
+            controller = getattr(self, "controller", None)
+            supervisor = getattr(controller, "runtime_work_supervisor", None)
+            run_sync = (
+                getattr(supervisor, "run_sync", None)
+                if supervisor is not None and hasattr(type(supervisor), "run_sync")
+                else None
+            )
+            try:
+                if callable(run_sync):
+                    updated = await run_sync(backfill_call)
+                else:
+                    updated = await asyncio.to_thread(backfill_call)
+            except Exception:
+                logger.debug(
+                    "session-title: off-loop backfill skipped for agent=%s session=%s",
+                    self.name,
+                    agent_session_id,
+                    exc_info=True,
                 )
-            else:
-                updated = self._backfill_session_title_once(
-                    agent_session_id=agent_session_id,
-                    native_session_id=str(native_session_id),
-                    working_path=working_path,
-                    fallback_first_user_message=request.user_message,
-                )
+                return
             if updated is None and delay is None and retry_delay_seconds:
-                asyncio.create_task(_run(retry_delay_seconds))
+                _spawn(retry_delay_seconds)
 
-        asyncio.create_task(_run())
+        _spawn()
 
     @staticmethod
     def _session_id_from_context(context: Any) -> Optional[str]:
@@ -519,6 +577,7 @@ class BaseAgent(ABC):
         native_session_id: str,
         working_path: str,
         fallback_first_user_message: str = "",
+        db_path: Optional[Path] = None,
     ) -> Optional[dict[str, Any]]:
         try:
             from core.session_titles import backfill_agent_session_title
@@ -529,6 +588,7 @@ class BaseAgent(ABC):
                 native_session_id=native_session_id,
                 working_path=working_path,
                 fallback_first_user_message=fallback_first_user_message,
+                db_path=db_path,
             )
         except Exception:
             logger.debug(

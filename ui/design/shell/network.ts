@@ -5,8 +5,10 @@
 // that is `UNANSWERED` is never answered, as a request the server is still working
 // on), else with an empty object. A WebSocket receives the messages its socket fixture lists (by path
 // prefix) and otherwise stays connecting. An image the page points at an API path
-// (agent media, `/api/media/<token>`) is drawn from the URL its fixture names, else as
-// a blank pixel; an iframe a frame's page opens is drawn from the URL its fixture names
+// (agent media, `/api/media/<token>` or its `/thumb` derivative) is drawn from the URL
+// its fixture names (falling back from `/api/media/<token>/thumb` to `/api/media/<token>`
+// unless the thumbnail path is overridden), else as a blank pixel; an iframe a frame's page
+// opens is drawn from the URL its fixture names
 // (by path), else left blank. Paths a frame touched without a fixture are recorded, so
 // the screenshot tool can report what a frame depends on.
 
@@ -56,12 +58,34 @@ function urlOf(input: RequestInfo | URL): URL {
 }
 
 const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const MEDIA_THUMB_PATH_RE = /^(\/api\/media\/([^/?#]+))\/thumb$/;
+
+function mediaThumbFallbackPath(pathname: string): string | undefined {
+  const match = MEDIA_THUMB_PATH_RE.exec(pathname);
+  if (!match) return undefined;
+  let decodedToken: string;
+  try {
+    decodedToken = decodeURIComponent(match[2]);
+  } catch {
+    return undefined;
+  }
+  if (!decodedToken || decodedToken === '.' || decodedToken === '..' || decodedToken.includes('/') || decodedToken.includes('\\')) {
+    return undefined;
+  }
+  return match[1];
+}
 
 /** Where an image the page points at the API is drawn from: the URL its fixture names (a design asset). */
 function imageSource(value: string): string {
   const url = urlOf(value);
   if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/')) return value;
-  const key = [`${url.pathname}${url.search}`, url.pathname].find((candidate) => candidate in responses);
+  const fallback = mediaThumbFallbackPath(url.pathname);
+  const candidates = [
+    ...(url.search ? [`${url.pathname}${url.search}`] : []),
+    url.pathname,
+    ...(fallback ? [fallback] : []),
+  ];
+  const key = candidates.find((candidate) => Object.hasOwn(responses, candidate));
   if (key === undefined) touched.add(url.pathname);
   const body = key === undefined ? undefined : responses[key];
   return typeof body === 'string' ? body : BLANK_IMAGE;

@@ -266,12 +266,14 @@ def summarize(rows: Sequence[Mapping[str, Any]], events: Sequence[Mapping[str, A
 
 def report(*, since: datetime, until: datetime, session_id: str | None, model: str | None, user_context,
            db_path: Path, creation_window: bool = False, lookback_hours: int = DEFAULT_LOOKBACK_HOURS) -> dict[str, Any]:
-    from storage.read_only_query import run_read_only_query
+    from storage.read_only_query import _query
+
+    # Returning a conversation cannot erase billable work. Only this fixed
+    # aggregate report, never user SQL or a role, uses physical observations.
+    def query(sql: str):
+        return _query(sql, conversation=False, page_request=None, db_path=db_path, user_context=user_context).rows
 
     if creation_window:
-        def query(sql: str):
-            return run_read_only_query(sql, page_request=None, db_path=db_path, user_context=user_context).rows
-
         rows = query(cache_window_sql(since, until, session_id=session_id, model=model, lookback_hours=lookback_hours))
         events = query(freshness_sql(since, until, session_id))
         if model and not session_id:
@@ -288,8 +290,7 @@ def report(*, since: datetime, until: datetime, session_id: str | None, model: s
         filters.append("session_id = " + literal(session_id))
     if model:
         filters.append("model = " + literal(model))
-    rows = run_read_only_query("SELECT * FROM cache_requests WHERE " + " AND ".join(filters),
-                               page_request=None, db_path=db_path, user_context=user_context).rows
+    rows = query("SELECT * FROM cache_requests WHERE " + " AND ".join(filters))
     event_filters = ["event_type IN ('prompt.pending', 'prompt.applied')",
                      "created_at >= " + literal(since.astimezone(timezone.utc).isoformat()),
                      "created_at < " + literal(until.astimezone(timezone.utc).isoformat())]
@@ -298,6 +299,5 @@ def report(*, since: datetime, until: datetime, session_id: str | None, model: s
     elif model:
         sessions = sorted({row["session_id"] for row in rows})
         event_filters.append("session_id IN (" + ",".join(literal(session) for session in sessions) + ")" if sessions else "0")
-    events = run_read_only_query("SELECT session_id, event_type, created_at, content_json FROM agent_events WHERE " + " AND ".join(event_filters),
-                                 page_request=None, db_path=db_path, user_context=user_context).rows
+    events = query("SELECT session_id, event_type, created_at, content_json FROM agent_events WHERE " + " AND ".join(event_filters))
     return {"since": since.isoformat(), "until": until.isoformat(), **summarize(rows, events, cached_prices(db_path.parent))}

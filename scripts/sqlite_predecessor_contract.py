@@ -60,6 +60,9 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261209_0108',  # Five performance indexes; no required schema.
     '20261213_0111',  # Optional restore-point tables; no ordinary opener depends on them.
     '20261213_0112',  # Independent optional root index; no return writer in the predecessor.
+    '20261213_0113',  # Optional Session overrides; ordinary Turns also work without this table.
+    '20261213_0114',  # Covering index on session_turns for interrupted Vibey recovery; no required schema.
+    '20261213_0115',  # Covering index on messages for unread_counts() scope aggregation; no required schema.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({'20261209_0109', '20261209_0110'})  # New tables in metadata require service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
@@ -902,7 +905,7 @@ def _ordinary_command(python: Path, home: Path, *, required: bool, block_size: i
             reason.get('schema_version'), reason.get('ok'), reason.get('kind'), reason.get('code'),
             reason.get('execution'), reason.get('error')
         ) != (1, False, 'error', 'service_update_pending', 'not_executed',
-              'Avibe has not finished updating. Restart Avibe, then try again.'):
+              'The Avibe service is still running the previous version, so this command did not run. It will work once the service has restarted. If you are an Agent, do not restart Avibe yourself: wait and try again, or tell the user.'):
             raise RuntimeError(f'Candidate ordinary command did not refuse with service_update_pending: '
                                f'exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}')
     elif result.returncode != 0:

@@ -134,6 +134,18 @@ def save(conn: Connection, sid: str, version: Version, *, kind: str, label: str 
     return insert_point(conn, sid, version, kind=kind, label=label)
 
 
+def stage(conn: Connection, version: Version) -> int:
+    """Store and charge once. Caller must root the version and enforce the budget via insert_point."""
+    if len(version.body) + LABEL_BYTES > MAX_BYTES:
+        raise PointError("limit")
+    conn.exec_driver_sql("INSERT OR IGNORE INTO restore_point_budget VALUES (1,0,'','')")
+    inserted = conn.exec_driver_sql(
+        "INSERT INTO context_versions(id,body,tokens) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
+        (version.id, version.body, version.tokens),
+    ).rowcount
+    return _charge(conn, inserted * len(version.body))
+
+
 def insert_point(conn: Connection, sid: str, version: Version, *, kind: str, label: str | None,
                  label_params: dict | None = None) -> str:
     """Insert inside a transaction that already checked the head, before any switch."""
@@ -142,9 +154,6 @@ def insert_point(conn: Connection, sid: str, version: Version, *, kind: str, lab
         raise PointError("limit")
     if kind not in ("manual", *_AUTO):
         raise PointError("invalid_payload")
-    if len(version.body) + LABEL_BYTES > MAX_BYTES:
-        raise PointError("limit")
-    conn.exec_driver_sql("INSERT OR IGNORE INTO restore_point_budget VALUES (1,0,'','')")
     existing = points(conn, sid)
     if len(existing) >= MAX_POINTS:
         oldest = next((p for p in reversed(existing) if p["kind"] in _AUTO), None)
@@ -152,16 +161,13 @@ def insert_point(conn: Connection, sid: str, version: Version, *, kind: str, lab
             raise PointError("limit")
         remove(conn, sid, oldest["id"])
 
-    inserted = conn.exec_driver_sql(
-        "INSERT INTO context_versions(id,body,tokens) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
-        (version.id, version.body, version.tokens),
-    ).rowcount
+    stage(conn, version)
     pid = uuid.uuid4().hex
     conn.exec_driver_sql(
         "INSERT INTO restore_points(id,session_id,version_id,kind,label,created_at) VALUES (?,?,?,?,?,?)",
         (pid, sid, version.id, kind, label, datetime.now(timezone.utc).isoformat()),
     )
-    used = _charge(conn, LABEL_BYTES + inserted * len(version.body))
+    used = _charge(conn, LABEL_BYTES)
     # Two indexed seeks per eviction; never sort the instance's history. If this
     # would monopolize the writer, refuse without committing any eviction.
     for _ in range(_BATCH):

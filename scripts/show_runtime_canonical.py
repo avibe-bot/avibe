@@ -38,6 +38,26 @@ def gh_json(arguments: list[str]) -> Any:
     return json.loads(result.stdout)
 
 
+def resolve_pin(path: Path, output: Path) -> None:
+    pin = json.loads(path.read_text(encoding="utf-8"))
+    ref = pin.get("commit")
+    lock_sha = pin.get("lock_sha256")
+    if not isinstance(ref, str) or not SHA_RE.fullmatch(ref):
+        raise ValueError("Show Runtime pin must contain a full commit SHA")
+    if not isinstance(lock_sha, str) or not SHA256_RE.fullmatch(lock_sha):
+        raise ValueError("Show Runtime pin must contain the package-lock.json SHA-256")
+
+    # Verify the lock before either canonical reuse or a fresh native build.
+    lock = subprocess.check_output([
+        "gh", "api", f"repos/avibe-bot/vibe-show-runtime/contents/package-lock.json?ref={ref}",
+        "-H", "Accept: application/vnd.github.raw+json",
+    ])
+    if hashlib.sha256(lock).hexdigest() != lock_sha:
+        raise ValueError(f"Show Runtime package-lock.json digest mismatch at {ref}")
+    with output.open("a", encoding="utf-8") as stream:
+        stream.write(f"ref={ref}\nlock_sha={lock_sha}\n")
+
+
 def trusted_producer(repository: str, workflow: str, run: dict[str, Any]) -> bool:
     # Artifact digests authenticate transport, not the code that produced them.
     # Fork/PR workflows can use the same path and self-write identity JSON.
@@ -220,6 +240,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    pin_parser = subparsers.add_parser("resolve-pin")
+    pin_parser.add_argument("--output", required=True)
+
     find_parser = subparsers.add_parser("find")
     find_parser.add_argument("--repository", required=True)
     find_parser.add_argument("--workflow", action="append", dest="workflows", required=True)
@@ -247,6 +270,9 @@ def main() -> int:
         command_parser.add_argument("--npm-version", required=True)
 
     args = parser.parse_args()
+    if args.command == "resolve-pin":
+        resolve_pin(Path(__file__).with_name("show_runtime_source_pin.json"), Path(args.output))
+        return 0
     if args.command == "find":
         result = find_run(args.repository, args.workflows, args.runtime_ref, args.platforms)
         output = Path(args.output)

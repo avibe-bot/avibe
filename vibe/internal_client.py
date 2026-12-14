@@ -1016,13 +1016,21 @@ def notify_vault_request_created_sync(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
+async def context_rewrite(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+    return await _context_request("/internal/context-rewrite", data, socket_path)
+
+
 async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+    return await _context_request("/internal/restore-points", data, socket_path)
+
+
+async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path]) -> dict[str, Any]:
     endpoint = await _resolve_endpoint_async(socket_path)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
         timeout=httpx.Timeout(30.0, connect=1.0),
     ) as client:
-        response = await client.post("/internal/restore-points", json=data)
+        response = await client.post(path, json=data)
         _validate_response(response, endpoint)
         response.raise_for_status()
         return response.json()
@@ -1436,6 +1444,12 @@ async def desktop_capabilities(
                 "computer_use_schema": schema,
                 "controller_id": controller_id,
             }
+            # Absence (including an older Controller) or an unknown profile
+            # preserves the legacy pair; never pass through filesystem selectors.
+            from core.computer_use import COMPUTER_USE_TOOL_PROFILE
+
+            if payload.get("computer_use_tool_profile") == COMPUTER_USE_TOOL_PROFILE:
+                result["computer_use_tool_profile"] = COMPUTER_USE_TOOL_PROFILE
             if "computer_use_windows_schema" in payload:
                 windows_schema = payload["computer_use_windows_schema"]
                 if isinstance(windows_schema, bool) or not isinstance(windows_schema, int) or windows_schema < 0:

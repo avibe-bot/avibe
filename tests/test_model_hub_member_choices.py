@@ -61,6 +61,10 @@ async def test_offer_save_reorder_and_probe_remain_exact(fixture, default, monke
     await svc.refresh_source(src.id)
     after = svc.agent_model_candidates("vibey")
     assert [r["id"] for r in after["in_list"]] == [chosen] and after["providers"] == []
+    # A complete refresh can return the same family strongest first.
+    assert [r["family_level"] for r in evidence(src)["latest"]["models"]] == ["xhigh", "high", "medium", "low"]
+    assert after["in_list"][0]["family_efforts"] == ["low", "medium", "high", "xhigh"]
+    assert _hub_route_menu(svc.get_agent_sources("vibey"))[0]["reasoning_efforts"] == ["low", "medium", "high", "xhigh"]
     assert svc.store.load().to_payload()["agents"] == saved["agents"]
     assert "family_id" not in json.dumps(saved)
     svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
@@ -68,6 +72,16 @@ async def test_offer_save_reorder_and_probe_remain_exact(fixture, default, monke
     assert [(s, m) for s, m, _ in svc.adapter.invocations] == [(src.id, chosen)]
     (request,) = svc.adapter.requests
     assert not {"reasoning_effort", "reasoning"}.intersection(request)
+
+
+def test_family_order_preserves_unknown_levels_and_exact_members(fixture):
+    svc, src = fixture
+    levels = ["xhigh", "z-tier", "high", "low", "a-tier", "medium"]
+    rows = [DiscoveredModel(f"opaque-{level}", family_id="fixture-family", family_level=level) for level in levels]
+    record_listing(src, ModelInventory(rows, family_status="complete"))
+    for row in svc.backend_catalog_models("vibey"):
+        assert row["family_efforts"] == ["low", "medium", "high", "xhigh", "z-tier", "a-tier"]
+    assert [row["family_level"] for row in evidence(src)["latest"]["models"]] == levels
 
 
 def test_read_only_diagnostic_and_absent_projection(fixture, monkeypatch, capsys):

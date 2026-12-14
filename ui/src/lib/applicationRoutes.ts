@@ -79,6 +79,8 @@ export const APPLICATION_ROUTE_PATHS = [
   '/settings/access',
   '/settings/experimental',
   '/settings/experimental/source-filter',
+  '/settings/experimental/source-filter/log',
+  '/settings/experimental/source-filter/context',
   '/settings/experimental/voicebox',
   '/remote-access',
   '/doctor',
@@ -91,6 +93,8 @@ export const APPLICATION_DYNAMIC_ROUTE_PATHS = [
   '/apps/show/:sessionId',
   '/chat/:sessionId',
   '/mobile/health/:requestId',
+  '/settings/experimental/source-filter/log/:entryId',
+  '/settings/experimental/source-filter/context/:sessionId',
 ] as const;
 
 const APPLICATION_ROUTES = new Set<string>(APPLICATION_ROUTE_PATHS);

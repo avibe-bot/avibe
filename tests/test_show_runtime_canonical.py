@@ -40,6 +40,38 @@ def run_command(directory: Path, command: str, **overrides: str) -> subprocess.C
     return subprocess.run(arguments, cwd=ROOT, capture_output=True, text=True)
 
 
+def test_resolve_pin_verifies_exact_commit_lock_before_emitting_outputs(tmp_path, monkeypatch):
+    pin = tmp_path / "pin.json"
+    output = tmp_path / "outputs"
+    commit = "c" * 40
+    lock = b'{"lockfileVersion": 3}\n'
+    sha = hashlib.sha256(lock).hexdigest()
+    calls = []
+
+    def fetch(arguments):
+        calls.append(arguments)
+        return lock
+
+    monkeypatch.setattr(canonical.subprocess, "check_output", fetch)
+    for invalid in ("main", "release/next", "c" * 39, int("1" * 40), None):
+        pin.write_text(json.dumps({"commit": invalid, "lock_sha256": sha}))
+        with pytest.raises(ValueError, match="commit SHA"):
+            canonical.resolve_pin(pin, output)
+    assert not calls and not output.exists()
+
+    pin.write_text(json.dumps({"commit": commit, "lock_sha256": "a" * 64}))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        canonical.resolve_pin(pin, output)
+    assert not output.exists()
+
+    pin.write_text(json.dumps({"commit": commit, "lock_sha256": sha}))
+    canonical.resolve_pin(pin, output)
+    assert len(calls) == 2
+    for command in calls:
+        assert f"repos/avibe-bot/vibe-show-runtime/contents/package-lock.json?ref={commit}" in command
+    assert output.read_text().splitlines() == [f"ref={commit}", f"lock_sha={sha}"]
+
+
 def test_record_and_verify_prove_the_complete_show_runtime_identity(tmp_path: Path):
     (tmp_path / "vibe-show-runtime-node-linux-x64.tgz").write_bytes(b"archive")
     (tmp_path / "show-router-linux-x64.tsx").write_text("router", encoding="utf-8")

@@ -20,6 +20,9 @@ from config.atomic_io import write_atomic
 from core.agent_core.ai.provider import HostedToolRoute, ModelEndpoint
 from core.agent_core.messages import TextBlock
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
+from core.prompt_registry import RenderedPromptBlock, join_prompt_blocks, prompt_module
+from modules.agents.vibey import instructions
+from modules.agents.vibey.prompt import coding_prompt, preamble, system_prompt
 
 logger = logging.getLogger(__name__)
 DEADLINE_S = 30 * 60
@@ -275,16 +278,15 @@ def _strings(value: Any) -> dict[str, str]:
 
 
 def candidate_prefix(
-    system: str, tools: Sequence[Tool], endpoint: ModelEndpoint, blocks: Sequence[Any],
-    files: Sequence[Any], *, builtin_agent: bool, rg: bool, catalog: Mapping[str, Any] | None = None,
+    tools: Sequence[Tool], endpoint: ModelEndpoint, blocks: Sequence[RenderedPromptBlock],
+    files: Sequence[instructions.InstructionFile], *, builtin_agent: bool, rg: bool,
+    catalog: Mapping[str, Any] | None = None,
 ) -> Prefix:
-    from core.prompt_registry import prompt_module
-    from modules.agents.vibey import instructions
-    from modules.agents.vibey.prompt import coding_prompt, preamble, system_prompt
-
+    """Compose the system and diagnostic components from the same sources."""
     rendered: dict[str, str] = {}
-    instructions.project_context(files, components=rendered)
+    context = instructions.project_context(files, components=rendered)
     names = [tool.spec.name for tool in tools]
+    system = system_prompt(names, join_prompt_blocks(blocks), builtin_agent=builtin_agent, rg=rg, project_context=context)
     hosted_names = {*endpoint.hosted_tools, "image_generate"}
     specs = tuple(tool.spec for tool in tools)
     hosted = hosted_declarations(endpoint)

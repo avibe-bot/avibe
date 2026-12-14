@@ -47,7 +47,7 @@ vi.mock('../../context/ApiContext', async (importOriginal) => ({
 type FakeModelCatalog = {
   models: string[];
   reasoningOptions?: Record<string, { value: string; label: string }[]>;
-  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]> }>;
+  effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
 };
 let modelCatalog: FakeModelCatalog = { models: [] };
 let modelCatalogReads = 0;
@@ -328,6 +328,101 @@ describe('NewAgentDialog', () => {
     await waitFor(() => expect(createVibeAgent).toHaveBeenCalledWith(expect.objectContaining({
       model: 'sonnet', reasoning_effort: 'medium',
     })));
+  });
+
+  it('maps a newly aliased effort to its offered representative at Create instead of flagging refusal', async () => {
+    modelCatalog = {
+      models: [],
+      reasoningOptions: {
+        'gemini-4-carbon': [
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+      },
+      effortMenus: { 'gemini-4-carbon': { omitted: [], not_on: {} } },
+    };
+    const { createVibeAgent } = renderDialog();
+    apiRef.current!.readModelHubAgentCatalogForModelPicker = vi.fn().mockResolvedValue({
+      backend: 'claude',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gemini-4-carbon',
+        routeable: true,
+        reasoning_efforts: ['medium', 'high', 'xhigh'],
+        effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      }],
+    });
+
+    fireEvent.change(screen.getByPlaceholderText('agents.create.namePlaceholder'), { target: { value: 'carbon-agent' } });
+    chooseModel('gemini-4-carbon');
+    fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
+    submit();
+
+    await waitFor(() => expect(createVibeAgent).toHaveBeenCalledWith(expect.objectContaining({
+      model: 'gemini-4-carbon',
+      reasoning_effort: 'high',
+    })));
+    expect(screen.queryByText(/agents\.create\.effortRefused/)).toBeNull();
+  });
+
+  it('preserves raw draft xhigh across GPT -> Carbon -> GPT switches and reports effortRefused on true non-match at Create', async () => {
+    modelCatalog = {
+      models: ['gpt-6-astra', 'gemini-4-carbon'],
+      reasoningOptions: {
+        'gpt-6-astra': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+          { value: 'xhigh', label: 'xhigh' },
+        ],
+        'gemini-4-carbon': [
+          { value: 'low', label: 'low' },
+          { value: 'medium', label: 'medium' },
+          { value: 'high', label: 'high' },
+        ],
+      },
+      effortMenus: {
+        'gpt-6-astra': { omitted: [], not_on: {} },
+        'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      },
+    };
+    const { createVibeAgent } = renderDialog();
+    apiRef.current!.readModelHubAgentCatalogForModelPicker = vi.fn().mockResolvedValueOnce({
+      backend: 'claude',
+      mode: 'hub',
+      catalog_models: [{
+        id: 'gpt-6-astra',
+        routeable: true,
+        reasoning_efforts: ['low', 'medium'],
+        effort_menu: { omitted: [], not_on: {} },
+      }],
+    });
+
+    const pickListedModel = (value: string) => {
+      fireEvent.click(screen.getByRole('combobox'));
+      fireEvent.click(screen.getByRole('option', { name: value }));
+    };
+
+    fireEvent.change(screen.getByPlaceholderText('agents.create.namePlaceholder'), { target: { value: 'gpt-agent' } });
+    pickListedModel('gpt-6-astra');
+    fireEvent.click(screen.getByRole('button', { name: 'xhigh', exact: true }));
+    expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
+
+    // Switching to Carbon highlights canonical `high` while preserving raw draft `xhigh`.
+    pickListedModel('gemini-4-carbon');
+    expect(screen.getByRole('button', { name: 'high', exact: true }).className).toContain('bg-mint-soft');
+    expect(screen.queryByRole('button', { name: 'xhigh', exact: true })).toBeNull();
+
+    // Switching back to GPT restores `xhigh` active.
+    pickListedModel('gpt-6-astra');
+    expect(screen.getByRole('button', { name: 'xhigh', exact: true }).className).toContain('bg-mint-soft');
+
+    // True non-match at Create (effort dropped from fresh catalog without alias or omitted entry) uses agents.create.effortRefused.
+    submit();
+    await waitFor(() => expect(screen.getByText('agents.create.effortRefused:{"effort":"xhigh"}')).toBeTruthy());
+    expect(screen.queryByText(/agents\.detail\.effortUnavailable/)).toBeNull();
+    expect(createVibeAgent).not.toHaveBeenCalled();
   });
 
   it('creates nothing when Model Hub cannot answer at Create, and says to try again', async () => {

@@ -610,6 +610,9 @@ final class AppModel: ObservableObject {
             // And, once two answers a day apart agree, what such an
             // address left in the account's WebKit store.
             await self?.departedInstanceData.reconcile(live: liveOrigins, accountID: accountID)
+        },
+        onSelectionKeepingOperationEnded: { [weak self] in
+            self?.directPathController?.recomputePreference()
         }
     )
 

@@ -23,6 +23,17 @@ _T = TypeVar("_T")
 #: Pauses between the attempts of ``retry_sqlite_write``: three attempts in all.
 SQLITE_WRITE_RETRY_DELAYS = (0.05, 0.1)
 _SQLITE_BUSY = 5
+#: QueuePool sizing for file-backed SQLite engines. Active multi-Agent runtimes
+#: exceed SQLAlchemy's default pool_size=5 from concurrent worker threads, which
+#: otherwise opens, runs startup pragmas on, and closes overflow connections on
+#: every checkin. QueuePool opens connections lazily on concurrent demand.
+SQLITE_POOL_SIZE = 16
+SQLITE_MAX_OVERFLOW = 16
+#: Per-connection SQLite page cache budget (negative = KiB, so -16384 = 16 MiB).
+#: Doubles SQLite's 2000-page (~8 MiB) default to keep hot B-tree index pages
+#: resident on multi-GB databases while staying bounded across QueuePool(16, 16)
+#: and working on both read-only and writable connections with zero write I/O.
+SQLITE_CACHE_SIZE_PRAGMA = -16384
 
 
 @contextmanager
@@ -138,6 +149,8 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         url,
         future=True,
         hide_parameters=True,
+        pool_size=SQLITE_POOL_SIZE,
+        max_overflow=SQLITE_MAX_OVERFLOW,
         connect_args={"factory": loop_writers.CensusConnection},
     )
 
@@ -159,13 +172,16 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         if read_only:
             cursor.execute("PRAGMA query_only = ON")
         else:
-            with loop_writers.track_autocommit_write(dbapi_connection):
-                page_count_row = cursor.execute("PRAGMA page_count").fetchone()
-                if page_count_row is not None and int(page_count_row[0] or 0) == 0:
-                    cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
-                cursor.execute("PRAGMA journal_mode = WAL")
+            mode_row = cursor.execute("PRAGMA journal_mode").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                with loop_writers.track_autocommit_write(dbapi_connection):
+                    page_count_row = cursor.execute("PRAGMA page_count").fetchone()
+                    if page_count_row is not None and int(page_count_row[0] or 0) == 0:
+                        cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                    cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA busy_timeout = 5000")
+        cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
 
     loop_writers.watch_engine(engine)
@@ -219,6 +235,30 @@ _cached_bindings: dict[tuple[Path, bool, bool, bool], RegistryBinding] = {}
 # Same process-lifetime contract as importer.ensure_sqlite_state. A replacement
 # inode is rechecked; concurrently breaking upgrades require all writers stopped.
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
+
+
+def is_migration_lock_held_by_current_thread(db_path: Path | None = None) -> bool:
+    """Whether the calling thread holds the SQLite migration lock for ``db_path``.
+
+    Bootstrap and repair flows (such as ``storage.importer.repair_sqlite_state``)
+    must leave no cached engine, idle pooled connection, or ``RegistryBinding``
+    behind when they finish; services opened on the migrating thread therefore
+    use a private engine disposed on close.
+    """
+    from storage import lock as migration_lock
+
+    target = db_path or paths.get_sqlite_state_path()
+    key = migration_lock._state_key(migration_lock.migration_lock_path_for(target))
+    with migration_lock._registry_lock:
+        state = migration_lock._states.get(key)
+    if state is None:
+        return False
+    if not state.gate.acquire(blocking=False):
+        return False
+    try:
+        return state.depth > 0
+    finally:
+        state.gate.release()
 
 
 def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False, binding_read: bool = False) -> Engine:

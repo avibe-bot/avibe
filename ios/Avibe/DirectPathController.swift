@@ -2587,6 +2587,17 @@ final class DirectPathController {
         onStatusChanged()
     }
 
+    /// Recomputes `preferred` from the controller's current transport and
+    /// authorization state after a selection-keeping account operation returns
+    /// to `.ready`. Publishes only on change and does nothing while a
+    /// foreground return is still settling.
+    func recomputePreference() {
+        guard !isResuming else {
+            return
+        }
+        updatePreference()
+    }
+
     private func updatePreference() {
         let next: DirectPathStatus.Preference
         if let target, directAuthorized(for: target.authority) {

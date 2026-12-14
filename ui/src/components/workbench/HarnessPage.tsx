@@ -32,6 +32,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 
 import { useApi } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
+import { displayEffortForMenu } from '../../lib/effortOptions';
+import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { DEFAULT_TAB, harnessEmptyStateKey, harnessTabFromParam, TAB_ORDER, type TabKey } from './harnessTabs';
 import type {
   HarnessDefinitionCounts,
@@ -2221,6 +2223,8 @@ const DetailAgent: React.FC<{
   record?: HarnessAgentRecord;
 }> = ({ agentName, agent, record }) => {
   const { t } = useTranslation();
+  const rawBackend = agent?.backend ?? record?.agent_backend ?? null;
+  const effortMenus = useKnownEffortMenus(rawBackend);
   if (!agentName && !record?.agent_display_name && !isHarnessAgentRemoved(record)) {
     return <span className="text-[12px] text-muted">{t('harness.detail.agentInherit')}</span>;
   }
@@ -2235,15 +2239,15 @@ const DetailAgent: React.FC<{
       : record?.agent_backend
         ? harnessBackendLabel(record.agent_backend, undefined, t('common.removedAssistant'), record)
         : null;
-  const rawBackend = agent?.backend ?? record?.agent_backend ?? null;
   const distinctBackendLabel =
     backendLabel && !(isConfiguredAssistantId(rawBackend) && backendLabel === displayName)
       ? backendLabel
       : null;
+  const displayedEffort = displayEffortForMenu(agent?.reasoning_effort, agent?.model, effortMenus);
   const meta = [
     distinctBackendLabel,
     agent?.model,
-    agent?.reasoning_effort ? t('harness.detail.effort', { value: agent.reasoning_effort }) : null,
+    displayedEffort ? t('harness.detail.effort', { value: displayedEffort }) : null,
   ]
     .filter(Boolean)
     .join(' · ');

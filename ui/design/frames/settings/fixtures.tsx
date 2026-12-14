@@ -29,6 +29,8 @@ export function settingsFixtures(api: Record<string, unknown> = {}, extra: Workb
       '/api/version': { current: '3.2.4', latest: '3.2.4', has_update: false, error: null },
       '/api/session': { remote: false },
       '/api/settings/experimental/bot-replies': { enabled: false },
+      '/api/settings/experimental/restore-points': { enabled: false },
+      '/api/settings/experimental/context-rewrite': { enabled: false },
       ...api,
     },
   };

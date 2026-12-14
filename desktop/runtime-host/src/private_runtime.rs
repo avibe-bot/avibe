@@ -6,11 +6,13 @@
 //! versioned user-data directory. The application bundle is never mutated, and an update
 //! can install a successor without replacing files used by a running daemon.
 
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 
 use crate::hashing::{lower_hex, update_from_reader};
 use serde::{Deserialize, Serialize};
@@ -165,6 +167,8 @@ impl PrivateRuntimeBundle {
     }
 
     pub fn prepare(&self) -> Result<InstalledPrivateRuntime, PrivateRuntimeError> {
+        let lock = install_root_lock(&self.install_root);
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let manifest = self.read_manifest()?;
         validate_manifest(&manifest)?;
 
@@ -316,6 +320,13 @@ impl PrivateRuntimeBundle {
             .ok_or_else(outside_root)?;
         let digest_prefix = active_slot.strip_suffix(REPAIR_SLOT_SUFFIX).unwrap_or(active_slot);
 
+        let lock = install_root_lock(&self.install_root);
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+
         // The trees root is reached through the install root, and a link there
         // would point the deletions below at whatever it names.
         if !real_directory(&self.install_root)? {
@@ -336,6 +347,8 @@ impl PrivateRuntimeBundle {
     /// Removes every app-private Runtime install while leaving Avibe user state
     /// untouched. The caller must first complete a graceful `vibe stop`.
     pub fn remove_all(&self) -> Result<(), PrivateRuntimeError> {
+        let lock = install_root_lock(&self.install_root);
+        let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !real_directory(&self.install_root)? {
             return Ok(());
         }
@@ -487,6 +500,59 @@ fn own_directory(path: &Path) -> Result<(), PrivateRuntimeError> {
     Ok(())
 }
 
+fn install_root_lock(install_root: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let key = normalize_lock_key(install_root);
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, entry| entry.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+fn normalize_lock_key(path: &Path) -> PathBuf {
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut current = path;
+    // Never follow a symlink at the target leaf itself (which `real_directory`
+    // rejects); canonicalize the nearest existing ancestor so paths like
+    // `/var/...` and `/private/var/...` share one lock before creation, during
+    // use, and after deletion.
+    if let Some(name) = current.file_name() {
+        if fs::symlink_metadata(current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            tail.push(name.to_os_string());
+            if let Some(parent) = current.parent() {
+                current = parent;
+            }
+        }
+    }
+    loop {
+        if let Ok(canonical) = fs::canonicalize(current) {
+            let mut resolved = canonical;
+            for segment in tail.into_iter().rev() {
+                resolved.push(segment);
+            }
+            return resolved;
+        }
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        if parent.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        current = parent;
+    }
+}
+
 /// Removes every entry of `root` except the two slots of the served id and
 /// `keep`.
 fn prune_trees(
@@ -500,8 +566,17 @@ fn prune_trees(
     }
     let active_version = root.join(active_version);
     let served_slots = install_slots(&active_version, digest_prefix);
-    for entry in fs::read_dir(root).map_err(PrivateRuntimeError::Install)? {
-        let path = entry.map_err(PrivateRuntimeError::Install)?.path();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(PrivateRuntimeError::Install(error)),
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(PrivateRuntimeError::Install(error)),
+        };
         if keep == Some(path.as_path()) {
             continue;
         }
@@ -509,8 +584,17 @@ fn prune_trees(
             if !real_directory(&path)? {
                 continue;
             }
-            for candidate in fs::read_dir(&path).map_err(PrivateRuntimeError::Install)? {
-                let candidate = candidate.map_err(PrivateRuntimeError::Install)?.path();
+            let candidates = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(PrivateRuntimeError::Install(error)),
+            };
+            for candidate in candidates {
+                let candidate = match candidate {
+                    Ok(entry) => entry.path(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(PrivateRuntimeError::Install(error)),
+                };
                 if !served_slots.contains(&candidate) {
                     remove_install_path(&candidate)?;
                 }
@@ -523,11 +607,20 @@ fn prune_trees(
 }
 
 fn remove_install_path(path: &Path) -> Result<(), PrivateRuntimeError> {
-    let metadata = fs::symlink_metadata(path).map_err(PrivateRuntimeError::Install)?;
-    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path).map_err(PrivateRuntimeError::Install)
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(PrivateRuntimeError::Install(error)),
+    };
+    let result = if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path)
     } else {
-        fs::remove_file(path).map_err(PrivateRuntimeError::Install)
+        fs::remove_file(path)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(PrivateRuntimeError::Install(error)),
     }
 }
 
@@ -1767,6 +1860,126 @@ pub(crate) mod tests {
         let bundle = PrivateRuntimeBundle::new(root.join("bundle"), root.join("installs"));
 
         assert!(matches!(bundle.prepare(), Err(PrivateRuntimeError::ManifestInvalid)));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn install_root_lock_serializes_prepare_and_remove_all_and_skips_busy_prune() {
+        let root = scratch("lock-serialization");
+        write_bundle(&root, None);
+        let install_root = root.join("installs");
+        let bundle_a = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
+        let bundle_b = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
+        let active = bundle_a.prepare().expect("initial install");
+        let trees_root = active.root.parent().and_then(Path::parent).expect("trees root");
+        let stale = trees_root.join("2.9.0").join("old-digest");
+        fs::create_dir_all(&stale).expect("stale install");
+
+        // While the install_root lock is held, prune_superseded skips without blocking.
+        let lock = install_root_lock(&install_root);
+        let guard = lock.lock().expect("hold install root lock");
+        bundle_b
+            .prune_superseded(&active.root)
+            .expect("busy prune returns Ok without blocking");
+        assert!(stale.exists(), "busy prune must not touch trees while locked");
+
+        // A separate PrivateRuntimeBundle's prepare() waits for the lock to release.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let prepare_bundle = bundle_b.clone();
+        let prepare_thread = std::thread::spawn(move || {
+            let result = prepare_bundle.prepare();
+            let _ = done_tx.send(result);
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "prepare() must wait while install_root lock is held"
+        );
+        drop(guard);
+        let prepared = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("prepare() completes after lock release")
+            .expect("prepare() succeeds");
+        assert_eq!(prepared.root, active.root);
+        prepare_thread.join().expect("prepare thread joins");
+
+        // remove_all() also waits for the lock before deleting install_root.
+        let guard = lock.lock().expect("re-hold install root lock");
+        let (remove_tx, remove_rx) = std::sync::mpsc::sync_channel(1);
+        let remove_bundle = bundle_b.clone();
+        let remove_thread = std::thread::spawn(move || {
+            let result = remove_bundle.remove_all();
+            let _ = remove_tx.send(result);
+        });
+        assert!(
+            remove_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "remove_all() must wait while install_root lock is held"
+        );
+        drop(guard);
+        remove_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("remove_all() completes after lock release")
+            .expect("remove_all() succeeds");
+        remove_thread.join().expect("remove thread joins");
+        assert!(!install_root.exists());
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn install_root_lock_key_matches_before_creation_and_after_deletion() {
+        let root = scratch("lock-key-stability");
+        write_bundle(&root, None);
+        let install_root = root.join("installs");
+        let bundle = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
+
+        let before = install_root_lock(&install_root);
+        let _active = bundle.prepare().expect("install");
+        let during = install_root_lock(&install_root);
+        assert!(Arc::ptr_eq(&before, &during));
+
+        bundle.remove_all().expect("remove");
+        let after = install_root_lock(&install_root);
+        assert!(Arc::ptr_eq(&before, &after));
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn remove_install_path_and_concurrent_prunes_tolerate_missing_entries() {
+        let root = scratch("concurrent-prune");
+        write_bundle(&root, None);
+        let install_root = root.join("installs");
+        let bundle = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
+        let active = bundle.prepare().expect("install");
+        let trees_root = active.root.parent().and_then(Path::parent).expect("trees root");
+        let mut stale_dirs = Vec::new();
+        for idx in 0..4 {
+            let stale = trees_root.join(format!("2.9.{idx}")).join("old-digest");
+            fs::create_dir_all(&stale).expect("stale dir");
+            fs::write(stale.join("file"), b"old").expect("stale file");
+            stale_dirs.push(stale);
+        }
+
+        // Removing an already-absent path is a clean no-op.
+        remove_install_path(&trees_root.join("already-gone")).expect("missing path returns Ok");
+
+        let b1 = bundle.clone();
+        let b2 = bundle.clone();
+        let a1 = active.root.clone();
+        let a2 = active.root.clone();
+        let t1 = std::thread::spawn(move || b1.prune_superseded(&a1));
+        let t2 = std::thread::spawn(move || b2.prune_superseded(&a2));
+        t1.join().expect("thread 1").expect("prune 1 succeeds");
+        t2.join().expect("thread 2").expect("prune 2 succeeds");
+
+        // One more serialized prune guarantees no stale trees remain even if one
+        // concurrent caller hit try_lock() and returned early.
+        bundle.prune_superseded(&active.root).expect("final prune succeeds");
+        for stale in &stale_dirs {
+            assert!(!stale.exists(), "stale tree {stale:?} should be pruned");
+        }
+        assert!(active.root.is_dir());
+
         fs::remove_dir_all(root).ok();
     }
 }

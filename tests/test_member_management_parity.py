@@ -111,11 +111,18 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/mcp/{name}"),
     ("GET", "/api/settings/experimental/bot-replies"),
     ("PUT", "/api/settings/experimental/bot-replies"),
+    ("GET", "/api/settings/experimental/context-rewrite"),
+    ("PUT", "/api/settings/experimental/context-rewrite"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/detail"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
+    ("POST", "/api/sessions/{session_id}/context-rewrite/save"),
     ("GET", "/api/settings/experimental/restore-points"),
     ("PUT", "/api/settings/experimental/restore-points"),
     ("GET", "/api/sessions/{session_id}/restore-points"),
     ("POST", "/api/sessions/{session_id}/restore-points"),
     ("POST", "/api/sessions/{session_id}/restore-points/preview-return"),
+    ("POST", "/api/sessions/{session_id}/restore-points/return"),
     ("PATCH", "/api/sessions/{session_id}/restore-points/{point_id}"),
     ("DELETE", "/api/sessions/{session_id}/restore-points/{point_id}"),
     # The source filter runs the Owner's local hook scripts on every search and fetch: Owner-only.
@@ -338,7 +345,13 @@ def test_complete_registered_api_management_inventory():
     # + 2 single-definition Harness GET routes (Member namespace, matching GET /api/harness/tasks, /watches, and /runs/{run_id}).
     # + 5 Owner-only source filter rewrite log methods.
     # + 2 Owner-only restore-point settings methods and 5 Session point methods.
-    assert len(endpoints) == 454
+    # + 2 Owner-only context editor settings methods and 3 detached Session reads.
+    # + 2 Viewer media derivative reads (GET /api/media/{token}/thumb and /preview; handler enforces per-token media ACL).
+    assert len(endpoints) == 463
+    assert ("GET", "/api/media/{token}/thumb") in endpoints
+    assert http_authorization_policy("GET", "/api/media/tok/thumb").minimum_role == "viewer"
+    assert ("GET", "/api/media/{token}/preview") in endpoints
+    assert http_authorization_policy("GET", "/api/media/tok/preview").minimum_role == "viewer"
     assert ("GET", "/api/harness/tasks/{task_id}") in endpoints
     assert http_authorization_policy("GET", "/api/harness/tasks/task-1").minimum_role == "member"
     assert ("GET", "/api/harness/watches/{watch_id}") in endpoints
@@ -472,6 +485,8 @@ def test_complete_registered_api_management_inventory():
         "PUT /api/web-push/live-activities/example": "viewer",
         "DELETE /api/web-push/live-activities/example": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
+        "GET /api/media/example/thumb": "viewer",
+        "GET /api/media/example/preview": "viewer",
         "POST /api/sessions/example/reset": "editor",
     })
     def concrete_path(raw):

@@ -164,6 +164,7 @@ struct LauncherState {
     /// Whether each launch asked `vibe start` to hand over a predecessor.
     handover_requests: Mutex<Vec<bool>>,
     prunes: AtomicUsize,
+    prune_notify: Notify,
     verbs: Mutex<Vec<Verb>>,
     stop_outcome: Mutex<CliOutcome>,
     remove_backends_outcome: Mutex<CliOutcome>,
@@ -185,6 +186,7 @@ impl FakeLauncher {
             launches: AtomicUsize::new(0),
             handover_requests: Mutex::new(Vec::new()),
             prunes: AtomicUsize::new(0),
+            prune_notify: Notify::new(),
             verbs: Mutex::new(Vec::new()),
             stop_outcome: Mutex::new(CliOutcome::Completed),
             remove_backends_outcome: Mutex::new(CliOutcome::Completed),
@@ -236,6 +238,12 @@ impl FakeLauncher {
 
     fn prunes(&self) -> usize {
         self.0.prunes.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_prunes(&self, expected: usize) {
+        while self.prunes() < expected {
+            self.0.prune_notify.notified().await;
+        }
     }
 
     fn verbs(&self) -> Vec<Verb> {
@@ -348,6 +356,7 @@ impl ResolvedRuntimeLauncher for FakeLauncher {
 
     fn prune_superseded(&self) {
         self.0.prunes.fetch_add(1, Ordering::SeqCst);
+        self.0.prune_notify.notify_one();
     }
 }
 
@@ -376,6 +385,7 @@ impl StatusSink for Recorder {
 /// for two seconds, which under virtual time is five probes.
 fn fast_settings() -> RuntimeHostSettings {
     RuntimeHostSettings {
+        poll_interval: Duration::from_millis(500),
         ready_timeout: Duration::from_secs(2),
         ..RuntimeHostSettings::default()
     }
@@ -560,6 +570,7 @@ async fn this_apps_running_runtime_is_adopted_as_its_own_and_superseded_installs
     assert_eq!(status.notice.code, BootstrapNoticeCode::Adopted);
     assert_eq!(launcher.calls(), 0);
     assert!(launcher.verbs().is_empty());
+    launcher.wait_for_prunes(1).await;
     assert_eq!(launcher.prunes(), 1);
     assert!(
         host.has_owned_runtime(),
@@ -703,6 +714,7 @@ async fn launch_and_retry_ask_this_apps_start_to_hand_over_a_desktop_predecessor
                 "`vibe start` replaces the predecessor"
             );
             assert!(launcher.verbs().is_empty(), "the host itself never stops a predecessor");
+            launcher.wait_for_prunes(1).await;
             assert_eq!(launcher.prunes(), 1);
             assert!(host.has_owned_runtime());
         }

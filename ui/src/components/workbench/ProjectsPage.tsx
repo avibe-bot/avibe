@@ -436,6 +436,14 @@ const MobileSessionRow: React.FC<{
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
           {session.title || `#${session.id.slice(-6)}`}
         </span>
+        {session.context_edited === true && (
+          <span
+            data-session-context-edited=""
+            className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-gold-ink"
+          >
+            {t('chat.contextEditedShortBadge')}
+          </span>
+        )}
         <SessionPinIndicator pinned={session.pinned} label={t('workbench.sessionPinned')} />
         {/* Read: the count shrinks away as the time fades in (M7). */}
         <Presence show={unread > 0} value={unread}>

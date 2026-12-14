@@ -177,20 +177,20 @@ jobs:
       ref: ${{ steps.ref.outputs.ref }}
       lock_sha: ${{ steps.ref.outputs.lock_sha }}
     steps:
+      - name: Checkout Show Runtime pin from the verified release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.release-backstop.outputs.source_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/show_runtime_canonical.py
+            scripts/show_runtime_source_pin.json
+          sparse-checkout-cone-mode: false
       - name: Resolve Show Runtime ref
         id: ref
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          REF=$(gh api repos/avibe-bot/vibe-show-runtime/commits/main --jq '.sha')
-          if [ -z "$REF" ]; then
-            echo "Failed to resolve avibe-bot/vibe-show-runtime main" >&2
-            exit 1
-          fi
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
-          LOCK_SHA=$(gh api "repos/avibe-bot/vibe-show-runtime/contents/package-lock.json?ref=$REF" --jq '.content' | base64 --decode | python -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-          echo "lock_sha=$LOCK_SHA" >> "$GITHUB_OUTPUT"
+        run: python3 -I scripts/show_runtime_canonical.py resolve-pin --output "$GITHUB_OUTPUT"
 
   resolve-show-runtime-canonical:
     needs: [release-backstop, resolve-show-runtime-ref]

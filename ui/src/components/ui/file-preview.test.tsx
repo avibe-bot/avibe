@@ -23,17 +23,46 @@ afterEach(() => {
 });
 
 describe('FilePreview media', () => {
-  it.each([
-    ['voice.wav', 'audio'],
-    ['clip.mp4', 'video'],
-  ])('plays %s with a native <%s> pointed at the content URL', (name, tag) => {
-    const { container } = render(<FilePreview source={{ name, url: '/api/media/tok' }} />);
-    const el = container.querySelector<HTMLMediaElement>(tag);
+  it('plays audio directly from the content URL', () => {
+    const { container } = render(<FilePreview source={{ name: 'voice.wav', url: '/api/media/tok' }} />);
+    const el = container.querySelector<HTMLAudioElement>('audio');
     expect(el?.getAttribute('src')).toBe('/api/media/tok');
     expect(el?.hasAttribute('controls')).toBe(true);
   });
 
-  it('falls back to the failure message when the browser cannot load the media', () => {
+  it('plays chat-media video via /preview first and falls back once to original before failing', () => {
+    const { container } = render(<FilePreview source={{ name: 'clip.mp4', url: '/api/media/tok' }} />);
+    const video = container.querySelector<HTMLVideoElement>('video');
+    expect(video?.getAttribute('src')).toBe('/api/media/tok/preview');
+    expect(video?.hasAttribute('controls')).toBe(true);
+
+    // First error on /preview falls back to original /api/media/tok without failing.
+    act(() => {
+      video?.dispatchEvent(new Event('error'));
+    });
+    const fallbackVideo = container.querySelector<HTMLVideoElement>('video');
+    expect(fallbackVideo?.getAttribute('src')).toBe('/api/media/tok');
+
+    // Second error on original shows preview.failed.
+    act(() => {
+      fallbackVideo?.dispatchEvent(new Event('error'));
+    });
+    expect(container.querySelector('video')).toBeNull();
+    expect(container.textContent).toContain('preview.failed');
+  });
+
+  it('plays non-media video URLs directly without rewriting to /preview', () => {
+    const { container } = render(<FilePreview source={{ name: 'clip.mp4', url: '/api/files/content?path=clip.mp4' }} />);
+    const video = container.querySelector<HTMLVideoElement>('video');
+    expect(video?.getAttribute('src')).toBe('/api/files/content?path=clip.mp4');
+    act(() => {
+      video?.dispatchEvent(new Event('error'));
+    });
+    expect(container.querySelector('video')).toBeNull();
+    expect(container.textContent).toContain('preview.failed');
+  });
+
+  it('falls back to the failure message when the browser cannot load audio', () => {
     const { container } = render(<FilePreview source={{ name: 'voice.wav', url: '/api/media/tok' }} />);
     act(() => {
       container.querySelector('audio')?.dispatchEvent(new Event('error'));

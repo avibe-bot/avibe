@@ -12,6 +12,7 @@ const api = vi.hoisted(() => ({ getConfig: vi.fn(), mutateConfig: vi.fn() }));
 const statusContext = vi.hoisted(() => ({
   status: { state: 'running', service_pid: 4321 },
   health: true,
+  readiness: undefined as ServiceReadiness | undefined,
   refreshStatus: vi.fn(),
   control: vi.fn(),
 }));
@@ -28,6 +29,11 @@ vi.mock('./SettingsPageShell', () => ({
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
+import {
+  MIGRATING_SERVICE_READINESS,
+  UNREACHABLE_SERVICE_READINESS,
+  type ServiceReadiness,
+} from '@/lib/useServiceReadiness';
 import { SettingsServicePage } from './SettingsServicePage';
 
 const renderPage = (lng: 'en' | 'zh' = 'en') => {
@@ -50,6 +56,7 @@ const renderPage = (lng: 'en' | 'zh' = 'en') => {
 afterEach(() => {
   cleanup();
   statusContext.status = { state: 'running', service_pid: 4321 };
+  statusContext.readiness = undefined;
   authorization.capabilities = { is_instance_owner: true };
   vi.clearAllMocks();
   vi.restoreAllMocks();
@@ -236,5 +243,65 @@ describe('startup disk-space refusal in Settings > Service', () => {
     expect((await screen.findByRole('alert')).textContent).toBe(
       '磁盘空间不够，Avibe 没有启动，数据没有改动。请在 /Volumes/Data/Avibe/state 所在的磁盘上腾出至少 2.2 GB，然后点「启动」。',
     );
+  });
+});
+
+describe('database migrating state in Settings > Service', () => {
+  it('shows Starting, the exact shared sentence in en and zh, no Start button, and disabled Restart', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'starting' } as typeof statusContext.status;
+    statusContext.readiness = MIGRATING_SERVICE_READINESS;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.starting)).toBeTruthy();
+    expect(screen.queryByText(en.common.stopped)).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(en.common.databaseMigrating);
+    expect(screen.queryByRole('button', { name: en.common.start })).toBeNull();
+    expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+
+    renderPage('zh');
+    expect(await screen.findByText(zh.common.starting)).toBeTruthy();
+    expect(screen.queryByText(zh.common.stopped)).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(zh.common.databaseMigrating);
+    expect(screen.queryByRole('button', { name: zh.common.start })).toBeNull();
+    expect((screen.getByRole('button', { name: zh.common.restart }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows Starting without the database-migrating sentence for an ordinary non-migrating start', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'starting' } as typeof statusContext.status;
+    statusContext.readiness = undefined;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.starting)).toBeTruthy();
+    expect(screen.queryByText(en.common.databaseMigrating)).toBeNull();
+    expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('shows Stopped and keeps Start visible when cached status is restarting but readiness is unreachable', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'restarting' } as typeof statusContext.status;
+    statusContext.readiness = UNREACHABLE_SERVICE_READINESS;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.stopped)).toBeTruthy();
+    expect(screen.queryByText(en.common.starting)).toBeNull();
+    expect(screen.queryByText(en.common.databaseMigrating)).toBeNull();
+    expect(screen.getByRole('button', { name: en.common.start })).toBeTruthy();
+  });
+
+  it('overrides a stale cached running status when readiness reports database_migrating', async () => {
+    api.getConfig.mockResolvedValue({ ui: {} });
+    statusContext.status = { state: 'running', service_pid: 4321 };
+    statusContext.readiness = MIGRATING_SERVICE_READINESS;
+
+    renderPage('en');
+    expect(await screen.findByText(en.common.starting)).toBeTruthy();
+    expect(screen.queryByText(en.common.running)).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe(en.common.databaseMigrating);
+    expect(screen.queryByRole('button', { name: en.common.stop })).toBeNull();
+    expect(screen.queryByRole('button', { name: en.common.start })).toBeNull();
+    expect((screen.getByRole('button', { name: en.common.restart }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

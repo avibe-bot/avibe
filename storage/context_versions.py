@@ -13,9 +13,9 @@ from core.agent_core.harness.context import messages_tokens
 from core.agent_core.harness.projection import context_view, open_tool_calls
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import AssistantMessage, ImageBlock, message_from_dict, message_to_dict
-from storage import agent_transcript, media_service, message_deliveries, messages_service
+from storage import agent_transcript, context_visibility, media_service, message_deliveries, messages_service
 from storage.agent_runtime_transcript import read_runtime
-from storage.context_boundary import SETTING_KEY, display_rows
+from storage.context_boundary import SETTING_KEY, display_rows, latest
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import messages
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
@@ -37,6 +37,12 @@ class Version(Head):
     id: str
     body: bytes = field(repr=False)
     tokens: int
+    # A published manual point can still represent this present even though
+    # saving it today also certifies the unsequenced trace set.
+    legacy_id: str | None = None
+
+    def matches(self, version_id: str) -> bool:
+        return version_id == self.id or (self.legacy_id is not None and version_id == self.legacy_id)
 
 
 _PENDING_INPUT = text(
@@ -149,9 +155,66 @@ def capture(conn: Connection, session_id: str) -> Version:
     extra = [encode(row, row.message) for row in inputs if row.row_id not in visible]
     if extra:
         document["memo_inputs"] = extra
+    # A fork inherits context, not its parent's display.
+    boundary = latest(conn, [(session_id, None)])
+    previous = {}
+    if boundary:
+        previous, _ = boundary.read(conn)
+        if "rewrite" in previous:
+            document["rewrite"] = previous["rewrite"]
+    tokens = messages_tokens(view.messages)
+    save_activity(conn, session_id, document)
+    version = pack(head, document, tokens)
+    # Never let a less precise legacy label suppress saving a newer branch.
+    # The published writer could only save the original, unedited branch.
+    if 'activity' in document or 'rewrite' in document or 'activity_events' in previous:
+        return version
+    document.pop('activity_events')
+    legacy_id = pack(head, document, tokens).id
+    if boundary and legacy_id != boundary.version_id:
+        return version
+    return replace(version, legacy_id=legacy_id)
+
+
+def save_activity(conn: Connection, sid: str, document: dict) -> None:
+    """Keep only hidden Activity IDs not already proven by the destination.
+
+    A checkpoint on the original branch proves the condensed prefix even
+    in published versions. After a switch the same range can contain holes;
+    intersect with the *source* branch before the edit or return is published.
+    This is part of the off-loop capture, never the writer transaction.
+    """
+    from storage.agent_activity_service import snapshot_trace_ids
+
+    document.pop('activity', None)
+    document.pop('activity_events', None)
+    with context_visibility.scope(conn, sid) as mask:
+        # An empty list is proof too: a late trace may name a saved owner
+        # even if there wasn't a single trace when the point was taken.
+        document['activity_events'] = snapshot_trace_ids(conn, sid, mask)
+        before = context_visibility.folded_before(document)
+        if mask and before > mask.first_return(sid):
+            before = 0
+        query = select(messages.c.id).where(
+            messages.c.session_id == sid, messages.c.type.in_(context_visibility.ACTIVITY_ONLY),
+            *context_visibility.visible_activity(mask, messages),
+        )
+        if not mask and 'rewrite' not in document:
+            # Every sequenced row is still in units (or the checkpoint prefix).
+            query = query.where(messages.c.context_seq.is_(None))
+        elif before:
+            query = query.where(messages.c.context_seq.is_(None) | (messages.c.context_seq >= before))
+        hidden = set(conn.scalars(query))
+    for unit in (*document['units'], document.get('memo_inputs', ())):
+        hidden.difference_update(row['row_id'] for row in unit)
+    hidden.difference_update(document.get('rewrite', {}).get('removed', ()))
+    if hidden:
+        document['activity'] = sorted(hidden)
+
+
+def pack(head: Head, document: dict, tokens: int) -> Version:
     body = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-    return Version(head.head, head.carry, head.display_head, hashlib.sha256(body).hexdigest(), body,
-                   messages_tokens(view.messages))
+    return Version(head.head, head.carry, head.display_head, hashlib.sha256(body).hexdigest(), body, tokens)
 
 
 def decode(version_id: str, body: bytes) -> tuple[dict, tuple[ContextEntry, ...]]:
@@ -161,6 +224,8 @@ def decode(version_id: str, body: bytes) -> tuple[dict, tuple[ContextEntry, ...]
     document = json.loads(body)
     if document["format"] != 1:
         raise PointError("unavailable")
+    # Ignore the retired optional field only after verifying the original bytes.
+    document.pop("overrides", None)
     entries = [ContextEntry(**document[key]) for key in ("compaction", "state") if document[key]]
     for unit in (*document["units"], document.get("memo_inputs", [])):
         for record in unit:

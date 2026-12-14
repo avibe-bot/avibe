@@ -152,9 +152,11 @@ def _row_to_payload(
     metadata.pop(assistant_history.SESSION_NAME, None)
     metadata.pop(SESSION_PROJECT_BASE_METADATA_KEY, None)
     speed = session_speed(metadata)
+    edited = metadata.get("context_edited") is True
     if not include_local_details:
         metadata = {}
     return {
+        **({"context_edited": True} if edited else {}),
         "id": row["id"],
         "scope_id": row.get("scope_id"),
         # Platform is the first ``scope_id`` segment (``make_scope_id`` always

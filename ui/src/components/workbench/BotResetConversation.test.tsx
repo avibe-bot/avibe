@@ -570,6 +570,25 @@ describe('ResetConversationDialog and POST /api/sessions/{id}/reset', () => {
       reason: 'unsupported',
     });
 
+    // 409 session_reset_point_busy -> point_busy (localized, retryable — NOT unsupported)
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 'session_reset_point_busy' }), { status: 409 }),
+    );
+    const res409PointBusy = await requestResetConversation('ses_main');
+    expect(res409PointBusy).toMatchObject({
+      ok: false,
+      status: 409,
+      code: 'session_reset_point_busy',
+      reason: 'point_busy',
+    });
+    expect(resetConversationErrorKey('point_busy')).toBe('bots.conversation.resetError.pointBusy');
+    expect(en.bots.conversation.resetError.pointBusy).toBe(
+      'A restore point is being saved or restored. Try again in a moment.',
+    );
+    expect(zh.bots.conversation.resetError.pointBusy).toBe(
+      '正在保存或回到存档点，请稍后再试。',
+    );
+
     // Generic 409 (unknown code) -> failed
     fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ code: 'turn_stop_conflict' }), { status: 409 }),

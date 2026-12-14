@@ -23,6 +23,8 @@ import { useToast } from '../../context/ToastContext';
 import { Button } from '../ui/button';
 import { formatRelativeTime } from '../../lib/relativeTime';
 import { backendDisplayLabel, isConfiguredAssistantId } from '../../lib/agentBackends';
+import { displayEffortForMenu } from '../../lib/effortOptions';
+import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
 import {
   type AgentGraphEdge,
   type AgentGraphNode,
@@ -90,6 +92,8 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
   }, [node.session_id]);
 
   const lineage = deriveLineage(node.session_id, edges, triggersById);
+  const effortMenus = useKnownEffortMenus(node.agent_backend);
+  const displayedEffort = displayEffortForMenu(node.reasoning_effort, node.model, effortMenus);
   const meta = statusMeta(node.status);
   const background = isBackground(node);
   const timeLabel = node.live
@@ -248,7 +252,7 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
             );
           })()}
           {node.model && <span className="font-mono">{node.model}</span>}
-          {node.reasoning_effort && <span className="font-mono">· {node.reasoning_effort}</span>}
+          {displayedEffort && <span className="font-mono">· {displayedEffort}</span>}
         </div>
       </div>
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 
-COMPUTER_CLI_TOOLS: dict[tuple[str, ...], str] = {
+COMPUTER_SHARED_TOOLS: dict[tuple[str, ...], str] = {
     ("observe", "apps"): "list_apps",
     ("observe", "windows"): "list_windows",
     ("observe", "window"): "get_window_state",
@@ -27,6 +27,34 @@ COMPUTER_CLI_TOOLS: dict[tuple[str, ...], str] = {
     ("launch",): "launch_app",
     ("force-quit",): "kill_app",
 }
+
+# CLI-only operations have an explicit public argument surface. The controller
+# supplies session identity; metadata and legacy cursor aliases are not settings.
+_SESSION_COMMANDS = {
+    ("observe", "session"): ("get_session_state", ()),
+    ("cursor", "theme"): ("set_agent_cursor_theme", ("theme_id", "reduced_motion")),
+}
+COMPUTER_CLI_TOOLS = {
+    **COMPUTER_SHARED_TOOLS,
+    **{path: name for path, (name, _) in _SESSION_COMMANDS.items()},
+}
+_SESSION_CLI_FIELDS = dict(_SESSION_COMMANDS.values())
+
+
+def session_cli_arguments_allowed(tool: str, arguments: Mapping[str, Any]) -> bool:
+    """Whether every caller-supplied field is a public setting of this tool.
+
+    Both callers run this before admission, when no session identity exists,
+    and the server runs it again on the bound request, where the Controller
+    has already attached the trusted ``session``. That key is identity, not a
+    setting, so it is never counted against the public field list.
+    """
+
+    fields = _SESSION_CLI_FIELDS.get(tool)
+    if fields is None:
+        return True
+    return all(key in fields for key in arguments if key != "session")
+
 
 OBSERVATION_TOOLS = frozenset(
     {

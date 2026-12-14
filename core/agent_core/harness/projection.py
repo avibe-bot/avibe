@@ -234,6 +234,8 @@ _PAYLOAD_SHAPES: dict[str, Check] = {
             "kept_inputs": _list(lambda value: _integer(value) and value > 0),
         },
         {
+            # A private edited base may put synthetic assistant text before the checkpoint.
+            "kept_responses": _list(lambda value: _integer(value) and value > 0),
             "carry_projection": _string,
             "previous_compaction_id": _nullable(_string),
             "summarizer": _nullable(
@@ -408,6 +410,15 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
         kept = list(compaction.payload["kept_inputs"])
         if any(seq not in inputs for seq in kept) or kept != sorted(set(kept)):
             raise ProjectionError(f"compaction row {compaction.row_id} keeps inputs it cannot place: {kept}")
+        if "kept_responses" in compaction.payload:
+            responses = {row.context_seq: row for row in rows if row.kind == "response" and
+                         row.context_seq < first_kept and not row.message.tool_calls}
+            for seq in compaction.payload["kept_responses"]:
+                if seq not in responses or seq in inputs:
+                    raise ProjectionError("invalid edited prefix")
+                inputs[seq] = responses[seq]
+                kept.append(seq)
+            kept.sort()
         units[:0] = [Unit(seq, ((inputs[seq], inputs[seq].message),)) for seq in kept]
     checkpoint = None
     if compaction is not None and not is_conversation_reset(compaction):

@@ -27,6 +27,7 @@ from core.mobile_storage_boundary import MobileStorageBoundary, is_mobile_privat
 logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
+FILE_STREAM_CHUNK_BYTES = 64 * 1024
 MAX_LIST_ENTRIES = 5000
 DELETE_UNDO_TTL_SECONDS = 3600
 DELETE_UNDO_MAX_ENTRIES = 32
@@ -139,6 +140,111 @@ class FileContent:
     size: int = 0
     # Inclusive (start, end) when ``data`` is a byte-range slice of the ``size``-byte file.
     byte_range: tuple[int, int] | None = None
+    etag: str = ""
+
+
+class FileContentStream:
+    """Validated, range-bounded streaming reader backed by an open file descriptor."""
+
+    def __init__(
+        self,
+        *,
+        fd: int,
+        path: Path,
+        mime: str,
+        disposition: str,
+        size: int,
+        byte_range: tuple[int, int] | None,
+        etag: str,
+    ) -> None:
+        self.path = path
+        self.mime = mime
+        self.disposition = disposition
+        self.size = size
+        self.byte_range = byte_range
+        self.etag = etag
+        self.content_length = (byte_range[1] - byte_range[0] + 1) if byte_range is not None else size
+        self._fd: int | None = fd
+        self._remaining = self.content_length
+        self._lock = threading.Lock()
+        self._active_reads = 0
+        self._close_requested = False
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._fd is None
+
+    def read_chunk(self, chunk_size: int = FILE_STREAM_CHUNK_BYTES) -> bytes:
+        if chunk_size <= 0:
+            return b""
+        with self._lock:
+            if self._fd is None or self._remaining <= 0 or self._close_requested:
+                return b""
+            fd = self._fd
+            to_read = min(chunk_size, self._remaining)
+            self._active_reads += 1
+        data = b""
+        try:
+            data = os.read(fd, to_read)
+        finally:
+            fd_to_close: int | None = None
+            with self._lock:
+                self._active_reads -= 1
+                if data:
+                    self._remaining -= len(data)
+                if self._close_requested and self._active_reads == 0 and self._fd is not None:
+                    fd_to_close = self._fd
+                    self._fd = None
+            if fd_to_close is not None:
+                os.close(fd_to_close)
+        return data
+
+    def close(self) -> None:
+        fd_to_close: int | None = None
+        with self._lock:
+            self._close_requested = True
+            if self._active_reads == 0 and self._fd is not None:
+                fd_to_close = self._fd
+                self._fd = None
+        if fd_to_close is not None:
+            os.close(fd_to_close)
+
+    def __enter__(self) -> FileContentStream:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _strong_file_etag(
+    stat_result: os.stat_result,
+    *,
+    mime: str,
+    disposition: str,
+    filename: str,
+) -> str:
+    hasher = hashlib.sha256()
+    for part in (
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_mtime_ns,
+        stat_result.st_size,
+        disposition,
+        mime,
+        filename,
+    ):
+        raw = str(part).encode("utf-8", errors="surrogateescape")
+        hasher.update(f"{len(raw)}:".encode("ascii"))
+        hasher.update(raw)
+        hasher.update(b"\x00")
+    return f'"{hasher.hexdigest()[:24]}"'
 
 
 @dataclass(frozen=True)
@@ -699,7 +805,13 @@ def metadata(raw_path: str) -> dict[str, Any]:
     }
 
 
-def file_content(raw_path: str, *, download: bool = False, range_header: str | None = None) -> FileContent:
+def open_file_content_stream(
+    raw_path: str,
+    *,
+    download: bool = False,
+    range_header: str | None = None,
+    if_range_header: str | None = None,
+) -> FileContentStream:
     _require_non_database_entry(_expanded_absolute_path(raw_path))
     path = _require_regular_file(raw_path)
     _require_non_database_entry(path)  # Non-strict canonicalization can select a file the original spelling did not name.
@@ -710,9 +822,7 @@ def file_content(raw_path: str, *, download: bool = False, range_header: str | N
     mime = _guess_mime(path)
     disposition = "attachment" if download or not is_inline_safe_type(mime, INLINE_SAFE_CONTENT_TYPES) else "inline"
     try:
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(path, flags)
         try:
             stat_result = os.fstat(fd)
@@ -722,30 +832,69 @@ def file_content(raw_path: str, *, download: bool = False, range_header: str | N
             if stat_result.st_size > MAX_FILE_BYTES:
                 raise FileBrowserError("too_large", "File is too large", 413)
             size = stat_result.st_size
+            etag = _strong_file_etag(stat_result, mime=mime, disposition=disposition, filename=path.name)
+            effective_range = range_header
+            if effective_range and if_range_header:
+                candidate_if_range = if_range_header.strip()
+                if candidate_if_range.startswith("W/") or candidate_if_range != etag:
+                    effective_range = None
             # A media seek reads only the requested span from the already-validated fd.
-            byte_range = parse_byte_range(range_header, size)
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                if byte_range is None:
-                    data = handle.read(MAX_FILE_BYTES + 1)
-                else:
-                    handle.seek(byte_range[0])
-                    data = handle.read(byte_range[1] - byte_range[0] + 1)
-        finally:
+            byte_range = parse_byte_range(effective_range, size)
+            if byte_range is not None:
+                os.lseek(fd, byte_range[0], os.SEEK_SET)
+            return FileContentStream(
+                fd=fd,
+                path=path,
+                mime=mime,
+                disposition=disposition,
+                size=size,
+                byte_range=byte_range,
+                etag=etag,
+            )
+        except BaseException:
             os.close(fd)
+            raise
+    except FileBrowserError:
+        raise
     except FileNotFoundError as exc:
         raise NotFoundError() from exc
     except PermissionError as exc:
         raise FileBrowserError("permission_denied", "Permission denied", 403) from exc
     except OSError as exc:
         raise FileBrowserError("fs_error", str(exc), 400) from exc
-    if len(data) > MAX_FILE_BYTES:
-        raise FileBrowserError("too_large", "File is too large", 413)
-    if byte_range is not None:
-        # The file may have shrunk after fstat; report the span actually read.
-        byte_range = (byte_range[0], byte_range[0] + len(data) - 1) if data else None
-        if byte_range is None:
-            raise RangeNotSatisfiableError(size)
-    return FileContent(path=path, mime=mime, disposition=disposition, data=data, size=size, byte_range=byte_range)
+
+
+def file_content(raw_path: str, *, download: bool = False, range_header: str | None = None) -> FileContent:
+    with open_file_content_stream(raw_path, download=download, range_header=range_header) as stream:
+        chunks: list[bytes] = []
+        try:
+            while True:
+                chunk = stream.read_chunk(FILE_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except FileNotFoundError as exc:
+            raise NotFoundError() from exc
+        except PermissionError as exc:
+            raise FileBrowserError("permission_denied", "Permission denied", 403) from exc
+        except OSError as exc:
+            raise FileBrowserError("fs_error", str(exc), 400) from exc
+        data = b"".join(chunks)
+        byte_range = stream.byte_range
+        if byte_range is not None:
+            # The file may have shrunk after fstat; report the span actually read.
+            byte_range = (byte_range[0], byte_range[0] + len(data) - 1) if data else None
+            if byte_range is None:
+                raise RangeNotSatisfiableError(stream.size)
+        return FileContent(
+            path=stream.path,
+            mime=stream.mime,
+            disposition=stream.disposition,
+            data=data,
+            size=stream.size,
+            byte_range=byte_range,
+            etag=stream.etag,
+        )
 
 
 def _audit_mutation(op: str, path: Path, **extra: Any) -> None:

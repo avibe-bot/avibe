@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -117,6 +118,7 @@ from vibe.ui_workspace_routes import (
 )
 from vibe.ui_agents_bots_routes import register_agents_bots_routes
 from vibe.ui_asr_routes import register_asr_routes
+from vibe.ui_media_preview_routes import register_media_preview_routes
 from vibe.ui_backend_routes import register_backend_routes
 from vibe.ui_web_push_routes import (
     _default_storage_online_job,
@@ -259,6 +261,7 @@ register_backend_routes(app)
 register_agents_bots_routes(app)
 register_web_push_routes(app)
 register_asr_routes(app)
+register_media_preview_routes(app)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -2990,7 +2993,7 @@ def enforce_instance_role_capabilities():
             {
                 "ok": False,
                 "error": "instance_access_forbidden",
-                **({"code": "not_owner"} if _restore_point_path(request.path) else {}),
+                **({"code": "not_owner"} if _context_owner_path(request.path) else {}),
                 "required_role": minimum_role,
             }
         ), 403
@@ -3994,7 +3997,7 @@ class _SetupNetworkMiddleware:
             and scope["method"] == "GET"
             and await asyncio.to_thread(_websocket_is_setup_host_request, conn, config)
         ):
-            response = FastAPIResponse('{"status":"ok"}', media_type="application/json")
+            response = JSONResponse(await asyncio.to_thread(_health_payload), headers={"Cache-Control": "no-store"})
         elif state is BindingState.BOUND and _is_retired_setup_document(conn, config, name):
             response = _retired_setup_notice(conn)
         else:
@@ -4350,9 +4353,25 @@ async def api_health():
     return jsonify({"ok": True, "system_credentials": identity["system_credentials"]})
 
 
+def _health_payload() -> dict[str, str]:
+    """Public liveness: only the phase, never the progress or runtime identity."""
+    from vibe import runtime
+
+    try:
+        record = runtime.read_service_instance_lock_record()
+        if record and record.get('phase') == runtime.SERVICE_PHASE_MIGRATING:
+            pid = runtime.resolve_service_owner_pid(include_starting=False)
+            if pid and runtime.service_instance_migrating(pid):
+                return {"status": "ok", "phase": "database_migrating"}
+    except Exception:
+        logger.debug('Could not probe database phase for liveness', exc_info=True)
+    return {"status": "ok"}
+
+
 @app.route("/health")
 async def health():
-    result = jsonify({"status": "ok"})
+    result = jsonify(await asyncio.to_thread(_health_payload))
+    result.headers["Cache-Control"] = "no-store"
     if _DEVICE_LISTENER is not None and _is_direct_loopback_connection():
         from vibe.device_listener_readiness import CHALLENGE, acknowledgement
         result.headers.update(await acknowledgement(_DEVICE_LISTENER, request.headers.get(CHALLENGE)))
@@ -4426,7 +4445,14 @@ async def ready():
         logger.debug("Failed to read the service phase for readiness", exc_info=True)
         migrating = False
     if migrating:
-        return unavailable("database_migrating")
+        # Desktop recognizes only the exact four-field JSON body, including
+        # shells installed before progress was introduced.
+        result, status_code = unavailable("database_migrating")
+        progress = await asyncio.to_thread(runtime.database_progress, owner_before)
+        if progress:
+            result.headers['X-Avibe-Migration-Step'] = progress['step']
+            result.headers['X-Avibe-Migration-Elapsed-Seconds'] = str(progress['elapsed_seconds'])
+        return result, status_code
 
     controller_identity = await internal_client.health_identity()
     owner_after = await resolve_owner(include_starting=False)
@@ -5618,8 +5644,62 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
-def _restore_point_path(path: str) -> bool:
-    return path == _POINT_SETTING or (path.startswith("/api/sessions/") and "/restore-points" in path)
+_EDIT_SETTING = "/api/settings/experimental/context-rewrite"
+_EDITOR = "/api/sessions/{session_id}/context-rewrite"
+
+
+def _context_owner_path(path: str) -> bool:
+    return path in {_POINT_SETTING, _EDIT_SETTING} or (
+        path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
+    )
+
+
+@app.get(_EDIT_SETTING, include_in_schema=False)
+@app.put(_EDIT_SETTING, include_in_schema=False)
+@app.post(_EDITOR + "/list", include_in_schema=False)
+@app.post(_EDITOR + "/detail", include_in_schema=False)
+@app.post(_EDITOR + "/preview-edit", include_in_schema=False)
+@app.post(_EDITOR + "/save", include_in_schema=False)
+async def context_rewrite_api(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.handlers.request_preview import preview_caller
+        from storage import context_rewrite
+        from vibe import internal_client
+
+        def refuse(code):
+            status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
+            return jsonify({"ok": False, "code": code}), status
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.is_instance_owner:
+            return refuse("not_owner")
+        try:
+            if request.path == _EDIT_SETTING and request.method == "PUT":
+                body = request.json
+                if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                    return refuse("invalid_payload")
+                await _session_db(lambda: _projects_engine().begin(), context_rewrite.set_enabled, body["enabled"])
+                return jsonify(body)
+            enabled = await _session_db(lambda: _projects_engine().connect(), context_rewrite.enabled)
+            if request.path == _EDIT_SETTING:
+                return jsonify({"enabled": enabled})
+            if not enabled:
+                return refuse("feature_off")
+            payload = request.json
+            if not isinstance(payload, dict):
+                return refuse("invalid_payload")
+            result = await internal_client.context_rewrite({
+                "caller": preview_caller(authority), "session_id": starlette_request.path_params["session_id"],
+                "action": request.path.rsplit("/", 1)[-1], "payload": payload, "language": _request_ui_language(),
+            })
+            if not result["ok"]:
+                return refuse(result["code"])
+            return jsonify(result), 200, {"Cache-Control": "private, no-store"}
+        except Exception as error:
+            logger.warning("Context editor unavailable: %s", type(error).__name__)
+            return refuse("unavailable")
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_POINT_SETTING, include_in_schema=False)
@@ -5627,6 +5707,7 @@ def _restore_point_path(path: str) -> bool:
 @app.get(_POINTS, include_in_schema=False)
 @app.post(_POINTS, include_in_schema=False)
 @app.post(_POINTS + "/preview-return", include_in_schema=False)
+@app.post(_POINTS + "/return", include_in_schema=False)
 @app.patch(_POINTS + "/{point_id}", include_in_schema=False)
 @app.delete(_POINTS + "/{point_id}", include_in_schema=False)
 async def restore_points_api(starlette_request: FastAPIRequest):
@@ -5658,6 +5739,12 @@ async def restore_points_api(starlette_request: FastAPIRequest):
             action = {"GET": "list", "PATCH": "rename", "DELETE": "delete", "POST": "create"}[request.method]
             if request.method == "POST" and request.path.endswith("/preview-return"):
                 action = "preview-return"
+            elif request.method == "POST" and request.path.endswith("/return"):
+                from core.handlers.restore_points import RESTORE_POINT_RETURN_ENABLED
+
+                if not RESTORE_POINT_RETURN_ENABLED:
+                    return refuse("feature_off")
+                action = "return"
             payload = request.json if request.method in {"POST", "PATCH"} else {}
             if payload is None and action == "create" and not request.has_body:
                 payload = {}
@@ -11826,6 +11913,26 @@ def _read_session_bootstrap(session_id, authorization_context):
             if can_access_draft
             else None
         )
+        restore_points_payload = None
+        context_rewrite_payload = None
+        if authorization_context and authorization_context.is_instance_owner:
+            try:
+                from storage import restore_points as restore_points_store
+
+                restore_points_payload = {
+                    "enabled": bool(restore_points_store.enabled(conn)),
+                    "return_available": False,
+                }
+            except Exception:
+                restore_points_payload = {"enabled": False, "return_available": False}
+            try:
+                from storage import context_rewrite as context_rewrite_store
+
+                context_rewrite_payload = {
+                    "enabled": bool(context_rewrite_store.enabled(conn)),
+                }
+            except Exception:
+                context_rewrite_payload = {"enabled": False}
 
     agents_payload = {"agents": [], "default_agent_name": None}
     if can_chat and not shared_bot:
@@ -11860,6 +11967,8 @@ def _read_session_bootstrap(session_id, authorization_context):
         "draft": _session_draft_payload(draft) if can_access_draft else {"text": ""},
         "unread_count": unread_summary["unread_count"],
         "first_unread_message_id": unread_summary["first_unread_message_id"],
+        **({"restore_points": restore_points_payload} if restore_points_payload is not None else {}),
+        **({"context_rewrite": context_rewrite_payload} if context_rewrite_payload is not None else {}),
     }
 
 
@@ -13031,6 +13140,41 @@ def _request_can_read_media_row(conn, token: str, row: dict[str, Any]) -> bool:
     )
 
 
+def _registered_media_etag(
+    file_stat: os.stat_result,
+    *,
+    canonical_path: str,
+    mime_type: str,
+    disposition: str,
+    filename: str,
+) -> str:
+    hasher = hashlib.sha256()
+    for part in (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_mtime_ns,
+        file_stat.st_size,
+        canonical_path,
+        mime_type,
+        disposition,
+        filename,
+    ):
+        raw = str(part).encode("utf-8", errors="surrogateescape")
+        hasher.update(f"{len(raw)}:".encode("ascii"))
+        hasher.update(raw)
+        hasher.update(b"\x00")
+    return f'"{hasher.hexdigest()[:24]}"'
+
+
+def _joined_request_header(headers: Any, name: str) -> str | None:
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = [value for value in getlist(name) if value]
+        return ", ".join(values) if values else None
+    value = headers.get(name)
+    return value if value else None
+
+
 def _registered_media_response(
     token: str,
     *,
@@ -13099,13 +13243,12 @@ def _registered_media_response(
         require_non_database_file(candidate)
     except OSError:
         return jsonify({"error": "not_found"}), 404
-    response = send_file(candidate, mimetype=mime_type)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    # Authorization is checked on every request and can change independently of
-    # the opaque token. Browser-profile account switching must not reuse bytes
-    # cached under a previous remote identity.
-    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        file_stat = candidate.stat()
+    except OSError:
+        return jsonify({"error": "not_found"}), 404
+    if not stat.S_ISREG(file_stat.st_mode):
+        return jsonify({"error": "not_found"}), 404
     filename = row.get("file_name") or candidate.name
     # Force download for non-allowlisted (active) types even without ?download=1,
     # so previewing an agent-produced HTML/SVG can't run script on this origin.
@@ -13113,6 +13256,43 @@ def _registered_media_response(
     # rendered as exactly the type it was judged by — even when an upload's declared type is wrong.
     force_download = request.args.get("download") == "1" or not is_inline_safe_type(mime_type, _INLINE_SAFE_MEDIA_TYPES)
     disposition = "attachment" if force_download else "inline"
+    etag = _registered_media_etag(
+        file_stat,
+        canonical_path=str(candidate),
+        mime_type=mime_type,
+        disposition=disposition,
+        filename=filename,
+    )
+    if (
+        request.method in {"GET", "HEAD"}
+        and not (request.headers.get("range") or "").strip()
+        and ui_static_compression.if_none_match_matches(
+            _joined_request_header(request.headers, "if-none-match"),
+            etag,
+        )
+    ):
+        return Response(
+            content=b"",
+            status_code=304,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "private, no-cache",
+                "ETag": etag,
+                "Vary": "Cookie",
+                "Accept-Ranges": "bytes",
+            },
+        )
+    response = send_file(candidate, mimetype=mime_type)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    # Authorization is checked on every request and can change independently of
+    # the opaque token. ``private, no-cache`` prevents shared caching and forces
+    # revalidation on every request so revoked tokens or switched remote
+    # identities cannot reuse bytes without passing the live auth checks above.
+    response.headers["Cache-Control"] = "private, no-cache"
+    response.headers["ETag"] = etag
+    response.headers["Vary"] = "Cookie"
     response.headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{quote(filename)}"
     return response
 
@@ -14094,13 +14274,12 @@ def sessions_mark_read(session_id: str):
 
     payload = request.json or {}
     until_message_id = payload.get("until_message_id")
+    authorization_context = getattr(g, "authorization_context", None)
+    user_key = _web_push_user_key()
 
     engine = _projects_engine()
     try:
         with engine.begin() as conn:
-            authorization_context = getattr(g, "authorization_context", None)
-            user_key = _web_push_user_key()
-            preferences = get_notification_preferences(user_key)
             session = workbench_sessions_service.get_session(
                 conn,
                 session_id,
@@ -14120,32 +14299,41 @@ def sessions_mark_read(session_id: str):
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
             )
-            unread_counts = messages_service.unread_counts(
-                conn,
-                platform="avibe",
-                scope_ids=accessible_scope_ids,
-                hidden_session_ids=hidden_session_ids,
-            )
-            unread_by_session = messages_service.unread_counts_by_session(
-                conn,
-                platform="avibe",
-                scope_ids=accessible_scope_ids,
-                include_visible_bots=authorization_context.can_read_instance,
-                hidden_session_ids=hidden_session_ids,
-            )
-            bots = current_bot_session_ids(conn)
-            unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
-            previous = dict(unread_by_session)
-            previous[session_id] = before_target.get(session_id, 0)
-            previous_badge_total = notification_badge_total(
-                split_unread_counts(previous, bot_session_ids=bots), preferences,
-            )
-            current_badge_total = notification_badge_total(
-                unread_by_category,
-                preferences,
-            )
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
+
+    # Commit mark_session_read above before reading aggregate unread counts so
+    # SQLite's write lock is released immediately instead of being held across
+    # post-update unread_counts / unread_counts_by_session queries.
+    with engine.connect() as conn:
+        # Keep unread_counts, unread_by_session, and bot classification on one
+        # consistent SQLite read snapshot without acquiring a write lock.
+        conn.exec_driver_sql("BEGIN")
+        unread_counts = messages_service.unread_counts(
+            conn,
+            platform="avibe",
+            scope_ids=accessible_scope_ids,
+            hidden_session_ids=hidden_session_ids,
+        )
+        unread_by_session = messages_service.unread_counts_by_session(
+            conn,
+            platform="avibe",
+            scope_ids=accessible_scope_ids,
+            include_visible_bots=authorization_context.can_read_instance,
+            hidden_session_ids=hidden_session_ids,
+        )
+        bots = current_bot_session_ids(conn)
+    preferences = get_notification_preferences(user_key)
+    unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
+    previous = dict(unread_by_session)
+    previous[session_id] = before_target.get(session_id, 0)
+    previous_badge_total = notification_badge_total(
+        split_unread_counts(previous, bot_session_ids=bots), preferences,
+    )
+    current_badge_total = notification_badge_total(
+        unread_by_category,
+        preferences,
+    )
     if updated:
         broker.publish(
             "inbox.unread.changed",

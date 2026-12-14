@@ -9,6 +9,7 @@ import { ShowPageDragContext, type ShowPageDragValue } from '@/context/showPageD
 import { AskTurnOffStateOverride, type AskTurnOffState } from '@/lib/useAskTurnOff';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { StatusContext, type RuntimeStatus } from '@/context/StatusContext';
+import { deriveReadinessFromStatus, ServiceReadinessContext } from '@/lib/useServiceReadiness';
 import { ThemeContext } from '@/context/ThemeContext';
 import { useTranslation } from 'react-i18next';
 import { ToastProvider } from '@/context/ToastProvider';
@@ -100,9 +101,11 @@ function pendingDeviceRequestsValue(fixtures: WorkbenchFixtures): PendingDeviceR
 
 function statusValue(fixtures: WorkbenchFixtures) {
   const status: RuntimeStatus = fixtures.status ?? {};
+  const readiness = fixtures.readiness ?? deriveReadinessFromStatus(status);
   return {
     status,
     health: true,
+    readiness,
     refreshStatus: () => Promise.resolve(status),
     control: () => Promise.resolve(null),
     controlPending: fixtures.statusControlPending ?? null,
@@ -208,7 +211,9 @@ export function DesignShell({
                         <BotRosterProvider>
                           <BotsProvider>
                             <StatusContext.Provider value={status}>
-                              <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
+                              <ServiceReadinessContext.Provider value={status.readiness}>
+                                <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
+                              </ServiceReadinessContext.Provider>
                             </StatusContext.Provider>
                           </BotsProvider>
                         </BotRosterProvider>

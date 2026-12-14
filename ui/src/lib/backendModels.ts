@@ -13,6 +13,7 @@ import { ApiError, useApi, type ApiContextType } from '../context/ApiContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useRouteSurfaceActive } from './routeSurfaceActivity';
 import { getBackendUiMeta } from './agentBackends';
+import { effortAliasTarget } from './effortOptions';
 
 export interface BackendModels {
   /** Selectable model identifiers for the backend. */
@@ -127,17 +128,23 @@ export const hubCatalogModels = (agent: PickerAgentCatalog | null, backend: stri
       modelDisplayIds[id] = (familyCounts.get(familyId) ?? 0) > 1 ? id : familyId;
     }
     // Model Hub states what routing would do with each effort now (`effort_menu`):
-    // one every hop refuses would only fail, so it is not offered.
+    // one every hop refuses would only fail, and a duplicate wire spelling is
+    // represented by its declared alias target, so neither is offered twice.
     const effortMenu = 'effort_menu' in row ? row.effort_menu : undefined;
     const omitted = new Set(effortMenu?.omitted ?? []);
     const declaredEfforts = familyEfforts.length > 0 ? familyEfforts : (row.reasoning_efforts ?? []);
+    const declaredSet = new Set(declaredEfforts);
     // Every routeable model gets a key, including an empty one: the catalog is
     // authoritative here, so "this model does not reason" must be sayable and
     // must not read as "nobody answered" and fall back to the generic ladder.
     reasoningOptions[id] = row.supports_reasoning === false
       ? []
       : declaredEfforts
-        .filter((effort) => !omitted.has(effort))
+        .filter((effort) => {
+          if (omitted.has(effort)) return false;
+          const target = effortAliasTarget(effort, effortMenu?.aliases);
+          return !(target && declaredSet.has(target));
+        })
         .map((effort) => ({ value: effort, label: effort }));
     if (effortMenu) effortMenus[id] = effortMenu;
     if ('fast_mode' in row && row.fast_mode === true) {
@@ -266,15 +273,39 @@ export async function fetchBackendFastModels(api: ApiContextType, backend: strin
  *  contradicted, or asked for and not confirmed by the last fast response. */
 export type FastModels = { offered: string[]; unconfirmed: string[] };
 
-export async function fetchBackendModelLabels(
+export type PickerSummary = {
+  labels?: Record<string, string>;
+  effortMenus?: Record<string, EffortMenu>;
+};
+
+/**
+ * Display labels and Hub effort menus for a backend, read once from what is
+ * already on disk: Model Hub's persisted catalog, or Claude/Codex/Antigravity's
+ * cached catalog snapshot when `includeNativeLabels` is true. OpenCode's live
+ * list is never read here — it may start OpenCode, and it carries no labels or
+ * Hub effort menus anyway.
+ */
+export async function fetchBackendPickerSummary(
   api: ApiContextType,
   backend: string,
-): Promise<Record<string, string>> {
+  includeNativeLabels = true,
+): Promise<PickerSummary> {
   const agent = await api.readModelHubAgentCatalogForModelPicker(backend);
   const catalog = hubCatalogModels(agent, backend) ?? directTrialCatalogModels(agent, backend);
-  if (catalog) return catalog.modelLabels ?? {};
-  if (backend !== 'claude' && backend !== 'codex' && backend !== 'antigravity') return {};
-  return (await nativeBackendModels(api, backend)).modelLabels ?? {};
+  if (catalog) {
+    return {
+      labels: catalog.modelLabels ?? {},
+      effortMenus: catalog.effortMenus ?? {},
+    };
+  }
+  const effortMenus = agent === null ? undefined : Object.create(null) as Record<string, EffortMenu>;
+  if (!includeNativeLabels || (backend !== 'claude' && backend !== 'codex' && backend !== 'antigravity')) {
+    return { ...(includeNativeLabels ? { labels: {} } : {}), effortMenus };
+  }
+  return {
+    labels: (await nativeBackendModels(api, backend)).modelLabels ?? {},
+    effortMenus,
+  };
 }
 
 async function nativeBackendModels(api: ApiContextType, backend: string): Promise<BackendModels> {

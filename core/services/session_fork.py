@@ -222,7 +222,7 @@ def reserve_forked_session(
 
     from core.vibe_agents import VibeAgentStore
     from storage.agent_session_rows import create_agent_session_row, is_bot_session, reserve_write_lock, utc_now_iso
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
     from storage.models import agent_sessions
     from storage.session_reclaim import reconcile_explicit_overrides
@@ -231,7 +231,7 @@ def reserve_forked_session(
     path = db_path or paths.get_sqlite_state_path()
     if db_path is None:
         ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-    engine = create_sqlite_engine(path)
+    engine = get_cached_sqlite_engine(path)
     agent_store = VibeAgentStore(path)
     try:
         with engine.begin() as conn:
@@ -516,7 +516,6 @@ def reserve_forked_session(
         )
     finally:
         agent_store.close()
-        engine.dispose()
 
 
 def fork_metadata_from_request(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -764,11 +763,11 @@ def fork_source_state(fork: dict[str, Any] | None) -> ForkSourceState:
     if not source_session_id or not source_message_id:
         return ForkSourceState()
 
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 
     ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-    engine = create_sqlite_engine(paths.get_sqlite_state_path())
+    engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
     try:
         with engine.connect() as conn:
             state = _fork_source_state_on_conn(conn, source_session_id, source_message_id)
@@ -783,8 +782,6 @@ def fork_source_state(fork: dict[str, Any] | None) -> ForkSourceState:
             exc,
         )
         return ForkSourceState()
-    finally:
-        engine.dispose()
 
 
 def can_use_native_tip_fork(
@@ -822,10 +819,10 @@ def can_use_native_tip_fork(
     from sqlalchemy import select
     from sqlalchemy.exc import OperationalError
 
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.models import agent_runs, agent_sessions, messages, session_turns
 
-    engine = create_sqlite_engine(path, read_only=True)
+    engine = get_cached_sqlite_engine(path, read_only=True)
     try:
         with engine.connect() as conn:
             source_exists = (
@@ -913,8 +910,6 @@ def can_use_native_tip_fork(
             exc,
         )
         return False
-    finally:
-        engine.dispose()
 
 
 def fork_source_has_agent_output_after_anchor(fork: dict[str, Any] | None) -> bool:
@@ -956,20 +951,17 @@ def build_fork_summary_handoff_text(
     effective_budget = HANDOFF_BUDGET_CHARS if budget is None else budget
     path = db_path or paths.get_sqlite_state_path()
     if source_session_id and path.is_file():
-        from storage.db import create_sqlite_engine
+        from storage.db import get_cached_sqlite_engine
 
-        engine = create_sqlite_engine(path, read_only=True)
-        try:
-            with engine.connect() as conn:
-                return build_fork_summary_handoff(
-                    conn,
-                    source_session_id,
-                    backend=backend,
-                    source_message_id=effective_source_message_id,
-                    budget=effective_budget,
-                )
-        finally:
-            engine.dispose()
+        engine = get_cached_sqlite_engine(path, read_only=True)
+        with engine.connect() as conn:
+            return build_fork_summary_handoff(
+                conn,
+                source_session_id,
+                backend=backend,
+                source_message_id=effective_source_message_id,
+                budget=effective_budget,
+            )
 
     return render_fork_summary_handoff(
         source_session_id,
@@ -1002,10 +994,10 @@ def record_fork_handoff_mode(
     from sqlalchemy.exc import OperationalError
 
     from storage.agent_session_rows import reserve_write_lock
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
 
-    engine = create_sqlite_engine(path)
+    engine = get_cached_sqlite_engine(path)
     try:
         with engine.begin() as conn:
             reserve_write_lock(conn)
@@ -1041,8 +1033,6 @@ def record_fork_handoff_mode(
         if "no such table" in str(exc).lower():
             return False
         raise
-    finally:
-        engine.dispose()
 
 
 def clear_pending_fork_handoff(
@@ -1064,10 +1054,10 @@ def clear_pending_fork_handoff(
     from sqlalchemy.exc import OperationalError
 
     from storage.agent_session_rows import reserve_write_lock
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
 
-    engine = create_sqlite_engine(path)
+    engine = get_cached_sqlite_engine(path)
     try:
         with engine.begin() as conn:
             reserve_write_lock(conn)
@@ -1092,8 +1082,6 @@ def clear_pending_fork_handoff(
         if "no such table" in str(exc).lower():
             return False
         raise
-    finally:
-        engine.dispose()
 
 
 def pending_summary_fork_handoff_for_session(
@@ -1114,10 +1102,10 @@ def pending_summary_fork_handoff_for_session(
     from sqlalchemy import select
     from sqlalchemy.exc import OperationalError
 
-    from storage.db import create_sqlite_engine
+    from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
 
-    engine = create_sqlite_engine(path, read_only=True)
+    engine = get_cached_sqlite_engine(path, read_only=True)
     try:
         with engine.connect() as conn:
             row = conn.execute(
@@ -1138,8 +1126,6 @@ def pending_summary_fork_handoff_for_session(
         if "no such table" in str(exc).lower():
             return None
         raise
-    finally:
-        engine.dispose()
 
 
 def _load_metadata(value: Any) -> dict[str, Any]:

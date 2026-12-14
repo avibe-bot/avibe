@@ -267,12 +267,36 @@ def test_unicode_title_search_filters_before_paging_and_escapes_wildcards(catalo
         assert {row["id"] for row in included["sessions"]} == {"sesUnicodeA", "sesUnicodeB", "sesUnicodeBackground"}
 
 
+def test_list_source_filter_sessions_projects_runtime_status_and_context_edited(catalog):
+    engine, insert = catalog
+    insert("sesIdlePlain", title="Plain Idle")
+    insert("sesBusyEdited", title="Busy Edited")
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "sesBusyEdited")
+            .values(agent_status="running", metadata_json='{"context_edited": true, "secret_note": "hidden"}')
+        )
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "sesIdlePlain")
+            .values(metadata_json='{"context_edited": 1}')
+        )
+    with engine.connect() as conn:
+        rows = {row["id"]: row for row in list_source_filter_sessions(conn, authorization_context=OWNER)["sessions"]}
+    assert rows["sesBusyEdited"]["agent_status"] == "running"
+    assert rows["sesBusyEdited"]["context_edited"] is True
+    assert "metadata_json" not in rows["sesBusyEdited"]
+    assert rows["sesIdlePlain"]["agent_status"] == "idle"
+    assert "context_edited" not in rows["sesIdlePlain"]
+
+
 @pytest.mark.asyncio
 async def test_partial_saves_empty_scope_lifecycle_and_no_config_collateral(tmp_path, catalog):
     engine, _ = catalog
     service, store, adapter = _service(tmp_path)
     original = copy.deepcopy(store.load().to_payload())
-    state = await service.set_source_filter({"enabled": True})
+    state = await service.set_source_filter({"enabled": True, "mode": "scripts"})
     assert state["enabled"] and state["scope"] == "selected" and state["eligible_count"] == 0
     assert not service.freeze_turn_hosted_tools(store.load(), session_id="sesUnselected").source_filter
     state = await service.set_source_filter({"session_ids": ["sesSelected", "sesSelected", "ses_main"]})
@@ -332,7 +356,11 @@ async def test_overlapping_partial_updates_do_not_clobber_other_fields(tmp_path,
     release.set()
     await asyncio.gather(select, toggle)
     assert store.load().hosted_tools["web_search"].effective_source_filter.to_payload() == {
-        "enabled": True, "scope": "selected", "session_ids": ["sesSelected"],
+        "enabled": True,
+        "scope": "selected",
+        "session_ids": ["sesSelected"],
+        "mode": "simple",
+        "simple": {"tools": ["web_search", "web_fetch"], "model": "", "effort": None, "prompt": "", "on_failure": "block"},
     }
 
 
@@ -353,7 +381,7 @@ async def test_only_selected_turn_runs_real_search_hooks(tmp_path, catalog, monk
         'json.dump({"action":"replace","output":r["output"]},sys.stdout)\n',
     )
     service = search_owner(tmp_path)
-    await service.set_source_filter({"enabled": True, "session_ids": ["sesSelected"]})
+    await service.set_source_filter({"enabled": True, "mode": "scripts", "session_ids": ["sesSelected"]})
     calls = answers(monkeypatch, service, wire(), wire())
     for session_id, expected_query, expected_title in (
         ("sesSelected", "query selected", "changed"), ("sesUnselected", "query", "Title"),
@@ -369,7 +397,7 @@ async def test_only_selected_turn_runs_real_search_hooks(tmp_path, catalog, monk
 async def test_real_router_freezes_identity_once_for_web_and_local_hooks(tmp_path, catalog):
     source = _source("src_primary01", "Primary", vendor="openai", protocol="openai_responses", model_id="gpt-6-astra")
     service = _vibey_service(tmp_path, [source])
-    await service.set_source_filter({"enabled": True, "session_ids": ["sesSelected"]})
+    await service.set_source_filter({"enabled": True, "mode": "scripts", "session_ids": ["sesSelected"]})
     gateway = ModelHubTurnGateway(service)
     router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
     try:

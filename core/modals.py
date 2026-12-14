@@ -21,6 +21,7 @@ DEFAULT_OPTION_VALUE = "__default__"
 # The value of the option showing a stored choice the platform cannot carry as an option value of its own (too
 # long, or a reserved value). Saving it keeps the stored choice (``SettingsHandler.handle_routing_update``).
 STORED_OPTION_VALUE = "__stored__"
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class BackendRouteMenu:
     variants: list[RouteOption] = field(default_factory=list)
     models: list[RouteOption] = field(default_factory=list)
     efforts: dict[str, list[RouteOption]] = field(default_factory=dict)
+    effort_aliases: dict[str, dict[str, str]] = field(default_factory=dict)
     option_limit: Optional[int] = None
     value_limit: Optional[int] = None
     stored: RouteDraft = field(default_factory=RouteDraft)
@@ -89,21 +91,35 @@ class BackendRouteMenu:
     def model_options(self, current: Optional[str]) -> list[RouteOption]:
         return self._bounded(self.models, current, self.stored.model)
 
-    def effort_options(self, model: Optional[str], current: Optional[str]) -> list[RouteOption]:
+    def _effort_catalog(self, model: Optional[str]) -> tuple[list[RouteOption], Optional[dict[str, str]]]:
         model = self.stored.model if model == STORED_OPTION_VALUE else model
         # A route without its own model runs the Agent's.
-        listed = self.efforts.get(model or self.inherited.model or "")
-        return self._bounded(
-            self.efforts.get("", []) if listed is None else listed, current, self.stored.reasoning_effort
-        )
+        model_key = model or self.inherited.model or ""
+        listed = self.efforts.get(model_key)
+        if listed is None:
+            return self.efforts.get("", []), self.effort_aliases.get("")
+        return listed, self.effort_aliases.get(model_key)
 
-    def default_option(self, field: str) -> RouteOption:
+    def effort_options(self, model: Optional[str], current: Optional[str]) -> list[RouteOption]:
+        options, aliases = self._effort_catalog(model)
+        return self._bounded(options, current, self.stored.reasoning_effort, aliases=aliases)
+
+    def default_option(self, field: str, model: object = _UNSET) -> RouteOption:
         """A select's Default option, named after what it inherits from the Agent where that is known."""
         inherited = getattr(self.inherited, field, None) if field in ("model", "reasoning_effort") else None
         if not inherited:
             return RouteOption(DEFAULT_OPTION_VALUE, "")
-        label = next((option.label for option in self.models if option.value == inherited), inherited)
-        return RouteOption(DEFAULT_OPTION_VALUE, label if field == "model" else inherited)
+        if field == "model":
+            label = next((option.label for option in self.models if option.value == inherited), inherited)
+            return RouteOption(DEFAULT_OPTION_VALUE, label)
+        effective_model = self.stored.model if model is _UNSET else model
+        options, aliases = self._effort_catalog(effective_model if isinstance(effective_model, str) else None)
+        target = aliases.get(inherited) if aliases else None
+        if target:
+            target_option = next((option for option in options if option.value == target), None)
+            if target_option is not None:
+                return RouteOption(DEFAULT_OPTION_VALUE, target_option.label)
+        return RouteOption(DEFAULT_OPTION_VALUE, inherited)
 
     def fits(self, value: object) -> bool:
         """Whether a select on this platform can carry ``value`` as an option of its own."""
@@ -124,22 +140,52 @@ class BackendRouteMenu:
             return DEFAULT_OPTION_VALUE
         return current if self.fits(current) or current == STORED_OPTION_VALUE else STORED_OPTION_VALUE
 
-    def _bounded(self, options: list[RouteOption], current: Optional[str], stored: Optional[str]) -> list[RouteOption]:
+    def _bounded(
+        self,
+        options: list[RouteOption],
+        current: Optional[str],
+        stored: Optional[str],
+        *,
+        aliases: Optional[dict[str, str]] = None,
+    ) -> list[RouteOption]:
         """``options`` within one select's cap, keeping ``current`` shown, listed or not.
 
         Saving a form unchanged then never drops a stored choice: one the list omits (a catalog that changed, an
         effort Model Hub now refuses), one past the cap, or one the platform cannot carry stays selectable.
+        When ``current`` is a valid alias of a listed representative, that representative carries ``shown`` so the
+        select keeps one choice per wire value while preserving the saved spelling on no-op.
         """
         room = None if self.option_limit is None else max(self.option_limit - 1, 0)
         kept = [option for option in options if self.fits(option.value)]
         shown = self.shown_value(current)
-        if shown != DEFAULT_OPTION_VALUE and all(option.value != shown for option in kept[:room]):
+        if shown != DEFAULT_OPTION_VALUE:
             named = stored if current == STORED_OPTION_VALUE else current
-            label = next((option.label for option in options if option.value == named), str(named or current))
-            kept = [option for option in kept if option.value != shown]
-            if room is not None:
-                kept = kept[: max(room - 1, 0)]
-            kept.append(RouteOption(shown, label))
+            target = aliases.get(named) if aliases and isinstance(named, str) else None
+            if target and all(option.value != shown for option in kept):
+                target_option = next((option for option in options if option.value == target), None)
+                if target_option is not None:
+                    replacement = RouteOption(shown, target_option.label)
+                    replaced = False
+                    for index, option in enumerate(kept):
+                        if option.value == target:
+                            kept[index] = replacement
+                            replaced = True
+                            break
+                    if not replaced:
+                        if room is not None:
+                            kept = kept[: max(room - 1, 0)]
+                        kept.append(replacement)
+                    elif room is not None and all(option.value != shown for option in kept[:room]):
+                        kept = [option for option in kept if option.value != shown]
+                        kept = kept[: max(room - 1, 0)]
+                        kept.append(replacement)
+                    return kept if room is None else kept[:room]
+            if all(option.value != shown for option in kept[:room]):
+                label = next((option.label for option in options if option.value == named), str(named or current))
+                kept = [option for option in kept if option.value != shown]
+                if room is not None:
+                    kept = kept[: max(room - 1, 0)]
+                kept.append(RouteOption(shown, label))
         return kept if room is None else kept[:room]
 
 
@@ -217,10 +263,14 @@ class RoutingModalSelection:
     draft: Optional[RouteDraft] = None
 
 
-def _effort_text(translate: Callable[[str], str], effort: str, fallback: str) -> str:
+def _translated_effort(translate: Callable[[str], str], effort: str) -> Optional[str]:
     key = f"reasoning.{effort}"
     translated = translate(key)
-    return translated if translated != key else fallback
+    return translated if translated and translated != key else None
+
+
+def _effort_text(translate: Callable[[str], str], effort: str, fallback: str) -> str:
+    return _translated_effort(translate, effort) or fallback
 
 
 def route_option_label(translate: Callable[[str], str], option: RouteOption, *, effort: bool = False) -> str:
@@ -235,5 +285,9 @@ def route_option_label(translate: Callable[[str], str], option: RouteOption, *, 
         inherited = _effort_text(translate, option.label, option.label) if effort else option.label
         return f"{default} · {inherited}"
     if effort:
+        if option.value == STORED_OPTION_VALUE or option.label != option.value:
+            translated = _translated_effort(translate, option.label)
+            if translated is not None:
+                return translated
         return _effort_text(translate, option.value, option.label)
     return option.label

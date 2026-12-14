@@ -467,6 +467,35 @@ MENU_CASES = [
         {"omitted": ["minimal"], "not_on": {}},
     ),
     (
+        "one-refusal-covers-every-spelling-of-high",
+        [("src_menuhop07", "google", "models/gemini-4-neon")],
+        [("src_menuhop07", "high")],
+        ["high", "xhigh", "max"],
+        {"omitted": ["high", "xhigh", "max"], "not_on": {}, "aliases": {"xhigh": "high", "max": "high"}},
+    ),
+    (
+        "high-still-available-on-the-fallback",
+        [("src_menuhop08", "google", "gemini-4-carbon"), ("src_menuhop09", "google", "gemini-4-hydrogen")],
+        [("src_menuhop08", "high")],
+        ["minimal", "low", "xhigh", "high"],
+        {"omitted": [], "not_on": {"high": ["src_menuhop08"], "xhigh": ["src_menuhop08"]},
+         "aliases": {"minimal": "low", "xhigh": "high"}},
+    ),
+    (
+        "one-choice-per-budget",
+        [("src_menuhop10", "google", "models/gemini-2.5-flash")],
+        [("src_menuhop10", "low")],
+        ["none", "minimal", "low", "medium", "high", "xhigh"],
+        {"omitted": ["minimal", "low"], "not_on": {}, "aliases": {"minimal": "low", "xhigh": "high"}},
+    ),
+    (
+        "no-undeclared-canonical-choice",
+        [("src_menuhop11", "google", "gemini-3-flash-preview")],
+        [],
+        ["none", "minimal", "xhigh", "max"],
+        {"omitted": [], "not_on": {}, "aliases": {"none": "minimal", "max": "xhigh"}},
+    ),
+    (
         "nothing-refused",
         [("src_menuhop04", "openai_responses", "gpt-6-sol")],
         [],
@@ -484,8 +513,8 @@ def test_the_picker_menu_states_which_efforts_routing_refuses_in_menu_values(tmp
     from core.handlers.model_hub.capability_evidence import EvidenceRecord, identity_digest
     from tests.test_model_hub_vibey_consumer import _vibey_service
 
-    sources = [_source(source_id, source_id, vendor=protocol.split("_")[0], protocol=protocol, model_id=model)
-               for source_id, protocol, model in hops]
+    sources = [_source(source_id, source_id, vendor="gemini" if protocol == "google" else protocol.split("_")[0],
+                       protocol=protocol, model_id=model) for source_id, protocol, model in hops]
     service = _vibey_service(tmp_path, sources)
     service.store.config.agents["vibey"].models = [ModelHubBackendModelConfig(id="menu-alias", reasoning_efforts=efforts)]
     live = service.store.load().sources

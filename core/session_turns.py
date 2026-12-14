@@ -659,6 +659,16 @@ class TurnSubmissionResult:
 
 
 @dataclass
+class _PendingNativeStart:
+    """One off-loop native-start DB commit with strict happens-before barriers."""
+
+    session_id: str
+    turn_id: str
+    runtime_turn_id: str
+    task: asyncio.Task[None]
+
+
+@dataclass
 class _PendingDurableTerminal:
     """One delivered outcome, retained while its non-waiting commit finishes."""
 
@@ -676,6 +686,12 @@ class _PendingDurableTerminal:
     # Accepted receipts must survive a bounded join that returns before B lands.
     # Key by the exact attempt, never merely the Delivery that may be reused.
     accepted_steers: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    expected_start_attempt_id: str | None = None
+    replay_unknown_start: bool = False
+    abandon_unaccepted_start: bool = False
+    retire_unwritten_delivery_ids: set[str] | None = None
+    retire_unwritten_attempt_outcome: str = "invalid_input"
+    is_delivered_outcome: bool = True
 
 
 @dataclass(frozen=True)
@@ -736,6 +752,13 @@ class SessionTurnManager:
         self._engine: Engine | None = None
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
+        self._pending_native_starts: dict[str, _PendingNativeStart] = {}
+        self._delivery_admission_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+        self._turn_launch_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._point_writers: dict[str, asyncio.Event] = {}
         self._resetting_conversations: set[str] = set()
         self._conversation_reset_receipts: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -795,6 +818,89 @@ class SessionTurnManager:
     def is_in_flight(self, session_id: Optional[str]) -> bool:
         """True when ``session_id`` has an active (RUNNING) turn."""
         return bool(session_id) and session_id in self.in_flight
+
+    def _session_delivery_lock(self, session_id: str) -> asyncio.Lock:
+        locks = getattr(self, "_delivery_admission_locks", None)
+        if locks is None:
+            locks = weakref.WeakValueDictionary()
+            self._delivery_admission_locks = locks
+        lock = locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[session_id] = lock
+        return lock
+
+    def _session_launch_lock(self, session_id: str) -> asyncio.Lock:
+        locks = getattr(self, "_turn_launch_locks", None)
+        if locks is None:
+            locks = weakref.WeakValueDictionary()
+            self._turn_launch_locks = locks
+        lock = locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[session_id] = lock
+        return lock
+
+    async def _set_agent_status_async(self, session_id: Optional[str], status: str) -> None:
+        if not session_id or self.controller is None:
+            return
+        set_async = getattr(self.controller, "set_agent_status_async", None)
+        if inspect.iscoroutinefunction(set_async):
+            await set_async(session_id, status)
+        else:
+            self.controller.set_agent_status(session_id, status)
+
+    async def _flush_controller_session_bind(self, session_id: Optional[str]) -> None:
+        if not session_id or self.controller is None:
+            return
+        flush = getattr(self.controller, "flush_session_bind", None)
+        if inspect.iscoroutinefunction(flush):
+            await flush(session_id)
+
+    async def _join_pending_native_start(self, turn_id: str | None) -> None:
+        pending_map = getattr(self, "_pending_native_starts", None)
+        if not pending_map or not turn_id:
+            return
+        entry = pending_map.get(str(turn_id))
+        if entry is None or entry.task.done():
+            return
+        try:
+            await asyncio.shield(entry.task)
+        except Exception:
+            pass
+
+    async def _join_session_native_start(self, session_id: str | None) -> None:
+        pending_map = getattr(self, "_pending_native_starts", None)
+        if not pending_map or not session_id:
+            return
+        while True:
+            entry = next(
+                (
+                    item
+                    for item in pending_map.values()
+                    if item.session_id == session_id and not item.task.done()
+                ),
+                None,
+            )
+            if entry is None:
+                return
+            try:
+                await asyncio.shield(entry.task)
+            except Exception:
+                pass
+
+    async def _join_all_pending_native_starts(self) -> None:
+        pending_map = getattr(self, "_pending_native_starts", None)
+        if not pending_map:
+            return
+        while True:
+            entries = [item for item in pending_map.values() if not item.task.done()]
+            if not entries:
+                return
+            await asyncio.gather(
+                *(asyncio.shield(item.task) for item in entries),
+                return_exceptions=True,
+            )
 
     def _session_lifecycle_state(
         self,
@@ -885,6 +991,8 @@ class SessionTurnManager:
     ) -> Any:
         """Run a destructive transition without waiting for capture."""
 
+        await self._join_session_native_start(raw_session_id)
+        await self._flush_controller_session_bind(raw_session_id)
         state = self._session_lifecycle_state(raw_session_id)
         await state.operation_lock.acquire()
         admission = None
@@ -1936,6 +2044,185 @@ class SessionTurnManager:
                 workdir=workdir,
                 admitted=bool(admitted),
                 identity=identity,
+            )
+
+    async def _resolve_off_loop_start_owner(
+        self,
+        session_id: str,
+        backend: str,
+    ) -> tuple[_RuntimeStartOwner, RuntimeActivationRegistry | None, bool]:
+        """Build a start owner for an off-loop commit without holding the activation boundary.
+
+        In-memory adapter lookups stay on the controller loop thread, while the
+        SQLite binding read runs off-loop. Also returns whether an active Turn
+        currently exists for ``session_id`` so callers know whether an active
+        disposable runtime generation requires a loop-side ``hold_if_current``
+        boundary (#2655 / HFR-137).
+        """
+        def _read_binding() -> tuple[dict[str, Any] | None, bool]:
+            with self._sqlite_engine().connect() as conn:
+                row = (
+                    conn.execute(
+                        select(
+                            agent_sessions.c.agent_backend,
+                            agent_sessions.c.session_anchor,
+                            agent_sessions.c.workdir,
+                        ).where(agent_sessions.c.id == session_id)
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                has_active_turn = delivery_store.active_turn(conn, session_id) is not None
+            return (dict(row) if row is not None else None), has_active_turn
+
+        binding, has_active_turn = await self._run_off_loop(_read_binding)
+        durable_backend = str((binding or {}).get("agent_backend") or "").strip()
+        requested_backend = str(backend or "").strip()
+        session_anchor = str((binding or {}).get("session_anchor") or "").strip()
+        workdir = (binding or {}).get("workdir")
+        if session_id in self._resetting_conversations:
+            return (
+                _RuntimeStartOwner(session_id, durable_backend, session_anchor, workdir, admitted=False),
+                None,
+                has_active_turn,
+            )
+        if binding is None or not durable_backend or not session_anchor:
+            logger.warning(
+                "Refusing runtime start with incomplete durable Session binding: session=%s",
+                session_id,
+            )
+            return (
+                _RuntimeStartOwner(
+                    session_id=session_id,
+                    backend=durable_backend or requested_backend,
+                    session_anchor=session_anchor,
+                    workdir=workdir,
+                    admitted=False,
+                ),
+                None,
+                has_active_turn,
+            )
+        if requested_backend and durable_backend != requested_backend:
+            logger.warning(
+                "Refusing runtime start against stale Session backend: "
+                "session=%s requested=%s durable=%s",
+                session_id,
+                requested_backend,
+                durable_backend,
+            )
+            return (
+                _RuntimeStartOwner(
+                    session_id=session_id,
+                    backend=durable_backend,
+                    session_anchor=session_anchor,
+                    workdir=workdir,
+                    admitted=False,
+                ),
+                None,
+                has_active_turn,
+            )
+        service = getattr(self.controller, "agent_service", None)
+        registry = getattr(service, "activation_registry", None) or getattr(
+            self.controller,
+            "runtime_activation",
+            None,
+        )
+        if not isinstance(registry, RuntimeActivationRegistry):
+            registry = None
+        resolve = getattr(
+            service,
+            "runtime_activation_identity_for_session_binding",
+            None,
+        )
+        resolution = RuntimeActivationResolution(authoritative=False)
+        if callable(resolve):
+            resolved = resolve(
+                durable_backend,
+                session_anchor=session_anchor,
+                workdir=workdir,
+            )
+            if isinstance(resolved, RuntimeActivationResolution):
+                resolution = resolved
+        if registry is not None and not resolution.authoritative:
+            logger.warning(
+                "Refusing runtime start after inconclusive activation lookup: "
+                "session=%s backend=%s",
+                session_id,
+                durable_backend,
+            )
+            return (
+                _RuntimeStartOwner(
+                    session_id=session_id,
+                    backend=durable_backend,
+                    session_anchor=session_anchor,
+                    workdir=workdir,
+                    admitted=False,
+                ),
+                None,
+                has_active_turn,
+            )
+        identity = resolution.identity
+        if registry is None or identity is None:
+            return (
+                _RuntimeStartOwner(
+                    session_id=session_id,
+                    backend=durable_backend,
+                    session_anchor=session_anchor,
+                    workdir=workdir,
+                    admitted=True,
+                ),
+                None,
+                has_active_turn,
+            )
+        admitted = registry.is_current(identity)
+        return (
+            _RuntimeStartOwner(
+                session_id=session_id,
+                backend=durable_backend,
+                session_anchor=session_anchor,
+                workdir=workdir,
+                admitted=bool(admitted),
+                identity=identity,
+            ),
+            registry if admitted else None,
+            has_active_turn,
+        )
+
+    def _compensate_retired_start_claim(self, turn_id: str) -> None:
+        """Undo a starting Turn whose observed runtime generation retired during commit."""
+        try:
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                turn = delivery_store.get_turn(conn, turn_id)
+                if turn is None or turn["state"] != "starting":
+                    return
+                initial_batch = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                if not initial_batch or any(row["state"] != "claimed" for row in initial_batch):
+                    return
+                for initial in initial_batch:
+                    requeued = self._record_definitive_delivery_attempt(
+                        conn,
+                        str(initial["id"]),
+                        expected_version=int(initial["version"]),
+                        expected_states=("claimed",),
+                        outcome="not_written",
+                        next_state="queued",
+                        next_priority="p3",
+                        receipt={"kind": "runtime_generation_retired_before_claim"},
+                    )
+                    if requeued is None:
+                        raise RuntimeError("retired start compensation lost Delivery CAS")
+                self._write_terminal_snapshot(
+                    conn,
+                    turn_id,
+                    outcome="not_written",
+                    settled_by="runtime_generation_retired",
+                    evidence_kind="runtime_generation_retired_before_claim",
+                )
+        except Exception:
+            logger.exception(
+                "Failed to compensate starting Turn=%s after runtime generation retirement",
+                turn_id,
             )
 
     @contextmanager
@@ -3120,6 +3407,50 @@ class SessionTurnManager:
                 turn = bound
         return turn, identity
 
+    async def _observe_active_delivery_turn_async(
+        self,
+        session_id: str,
+    ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+        def _read_active() -> dict[str, Any] | None:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.active_turn(conn, session_id)
+
+        turn = await self._run_off_loop(_read_active)
+        if turn is None:
+            return turn, None
+        identity = self._active_identity(
+            str(turn["backend"]),
+            session_id,
+            str(turn["id"]),
+        )
+        persisted_native_id = str(turn.get("native_turn_id") or "").strip()
+        if identity is None and turn["state"] == "active" and persisted_native_id:
+            identity = (str(turn["id"]), persisted_native_id)
+        if identity is not None and turn["state"] != "active":
+            observed_turn_id = str(turn["id"])
+            observed_native_id = identity[1]
+
+            def _bind_observed_native() -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+                with self._sqlite_engine().begin() as conn:
+                    reserve_write_lock(conn)
+                    latest = delivery_store.get_turn(conn, observed_turn_id)
+                    if latest is None or latest["state"] not in delivery_store.TURN_OWNER_STATES:
+                        return latest, None
+                    bound = delivery_store.bind_native_start(
+                        conn,
+                        observed_turn_id,
+                        expected_version=int(latest["version"]),
+                        runtime_key=latest.get("runtime_key"),
+                        runtime_turn_id=latest.get("runtime_turn_id"),
+                        native_turn_id=observed_native_id,
+                    )
+                    if bound is None:
+                        return latest, None
+                    return bound, identity
+
+            return await self._run_off_loop(_bind_observed_native)
+        return turn, identity
+
     async def deliver(
         self,
         request: DeliveryRequest,
@@ -3132,6 +3463,7 @@ class SessionTurnManager:
             raise ValueError("Session delivery requires a Session id")
         if request.priority not in {"p0", "p1", "p3"}:
             raise ValueError(f"unsupported delivery priority: {request.priority}")
+        await self._join_session_native_start(request.session_id)
         await self._join_session_terminal(request.session_id)
         content_present = (
             request.has_content
@@ -3175,138 +3507,288 @@ class SessionTurnManager:
         backend: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        from core.runtime_work import answer_caught_cancellation, land_step, rearm_caught_cancellation
+
+        backend_draining = backend in self._draining_backends
+        early_result: DeliveryResult | None = None
         turn_id: str | None = None
         delivery_turn_id: str | None = None
         start_context: MessageContext | None = None
         retry_denial: str | None = None
         delivery: dict[str, Any]
-        backend_draining = backend in self._draining_backends
-        with self._runtime_start_owner(request.session_id, backend) as start_owner, self._sqlite_engine().begin() as conn:
-            reserve_write_lock(conn)
-            status = conn.execute(
-                select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
-            ).scalar_one_or_none()
-            if status != "active":
-                existing = (
-                    delivery_store.get_delivery(conn, request.delivery_id)
-                    if request.delivery_id
-                    else None
-                )
-                if existing is not None and existing["state"] in {"reserved", "queued"}:
-                    self._retire_delivery_not_written(
-                        conn,
-                        request.session_id,
-                        str(existing["id"]),
-                        reason="session_archived",
-                    )
-                    return DeliveryResult(str(existing["id"]), None, "retired")
-                raise ValueError("Session is archived")
-            delivery = self._insert_delivery(
-                conn,
-                request,
-                priority="p3",
-                state="queued",
-            )
-            if (
-                delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(delivery))
-                and backend != "vibey"
-                and delivery["state"] in {"queued", "reserved"}
-            ):
-                self._retire_delivery_not_written(
-                    conn,
-                    request.session_id,
-                    str(delivery["id"]),
-                    reason="backend_changed",
-                )
-                delivery = delivery_store.get_delivery(conn, str(delivery["id"])) or delivery
-                return DeliveryResult(
-                    str(delivery["id"]),
-                    str(delivery.get("message_id") or "") or None,
-                    "retired",
-                    reason="backend_changed",
-                )
-            if delivery["state"] not in {"queued", "reserved"}:
-                return DeliveryResult(
-                    str(delivery["id"]),
-                    str(delivery.get("message_id") or "") or None,
-                    str(delivery["state"]),
-                    str(delivery.get("turn_id") or delivery.get("current_target_turn_id") or "")
-                    or None,
-                )
-            from core.backend_failure_retry import admission_denial
+        cancelled = False
 
-            if reason := admission_denial(conn, delivery):
-                self._retire_delivery_not_written(
-                    conn, request.session_id, str(delivery["id"]), reason=reason
+        async with self._session_delivery_lock(request.session_id):
+            start_owner, activation_registry, has_active_turn = (
+                await self._resolve_off_loop_start_owner(
+                    request.session_id,
+                    backend,
                 )
-                retry_denial = reason
-                delivery = delivery_store.get_delivery(conn, str(delivery["id"])) or delivery
-                # Removing this reservation may unblock a newer P3 input.
-                # Keep driving the existing FIFO, never leave that input idle
-                # behind the fence that this rejection just removed.
-            if delivery["state"] == "reserved" or (
-                delivery_store.failure_retry_binding(delivery, unclaimed_only=True)
-                and delivery_store.failure_retry_state(delivery) == "reserved"
-            ):
-                queued = delivery_store.cas_delivery(
-                    conn,
-                    str(delivery["id"]),
-                    expected_version=int(delivery["version"]),
-                    expected_states=(str(delivery["state"]),),
-                    values={"state": "queued"},
-                    history_event={"kind": "queue", "reason": "p3_admission"},
-                )
-                if queued is None:
-                    raise RuntimeError("P3 queue claim lost after writer reservation")
-                delivery = queued
-            active = delivery_store.active_turn(conn, request.session_id)
-            while (active is None and not backend_draining and not request.admission_only
-                   and request.session_id not in self._resetting_conversations):
-                queued_payloads = delivery_store.claimable_fifo_prefix(
-                    conn, request.session_id
-                )
-                segment_payloads = _collect_delivery_segment(queued_payloads)
-                segment = [
-                    delivery_store.get_delivery(conn, str(row["id"]))
-                    for row in segment_payloads
-                ]
-                if not segment or any(row is None for row in segment):
-                    break
-                delivery_rows = [row for row in segment if row is not None]
-                turn_id = delivery_store.new_turn_id()
-                claimed_batch = self._claim_start_batch(
-                    conn,
-                    owner=start_owner,
-                    turn_id=turn_id,
-                    session_id=request.session_id,
-                    backend=backend,
-                    deliveries=delivery_rows,
-                    dispatch_text=_segment_dispatch_text(segment_payloads),
-                )
-                if claimed_batch is None:
-                    turn_id = None
-                    # The claim path retired rows no Agent Run can execute; this
-                    # admission still deserves its turn, so re-derive and retry.
-                    if not self._start_claim_retired_rows(conn, delivery_rows):
-                        break
-                    delivery = (
-                        delivery_store.get_delivery(conn, str(delivery["id"])) or delivery
+            )
+            backend_draining = backend in self._draining_backends
+            resetting = request.session_id in self._resetting_conversations
+            needs_loop_activation_hold = bool(
+                not has_active_turn
+                and not backend_draining
+                and not request.admission_only
+                and not resetting
+                and activation_registry is not None
+                and start_owner.identity is not None
+                and start_owner.admitted
+            )
+
+            def _admit_p3_tx(owner_override: _RuntimeStartOwner | None = None) -> tuple[
+                DeliveryResult | None,
+                dict[str, Any] | None,
+                str | None,
+                str | None,
+                bool,
+                str | None,
+            ]:
+                owner = owner_override or start_owner
+                if (
+                    owner_override is None
+                    and activation_registry is not None
+                    and owner.identity is not None
+                    and not activation_registry.is_current(owner.identity)
+                ):
+                    owner = replace(owner, admitted=False)
+                tx_turn_id: str | None = None
+                tx_delivery_turn_id: str | None = None
+                use_caller_context = False
+                tx_retry_denial: str | None = None
+                with self._sqlite_engine().begin() as conn:
+                    reserve_write_lock(conn)
+                    status = conn.execute(
+                        select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
+                    ).scalar_one_or_none()
+                    if status != "active":
+                        existing = (
+                            delivery_store.get_delivery(conn, request.delivery_id)
+                            if request.delivery_id
+                            else None
+                        )
+                        if existing is not None and existing["state"] in {"reserved", "queued"}:
+                            self._retire_delivery_not_written(
+                                conn,
+                                request.session_id,
+                                str(existing["id"]),
+                                reason="session_archived",
+                            )
+                            return DeliveryResult(str(existing["id"]), None, "retired"), None, None, None, False, None
+                        raise ValueError("Session is archived")
+                    tx_delivery = self._insert_delivery(
+                        conn,
+                        request,
+                        priority="p3",
+                        state="queued",
                     )
-                    if delivery["state"] != "queued" and not retry_denial:
+                    if (
+                        delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(tx_delivery))
+                        and backend != "vibey"
+                        and tx_delivery["state"] in {"queued", "reserved"}
+                    ):
+                        self._retire_delivery_not_written(
+                            conn,
+                            request.session_id,
+                            str(tx_delivery["id"]),
+                            reason="backend_changed",
+                        )
+                        tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                        return (
+                            DeliveryResult(
+                                str(tx_delivery["id"]),
+                                str(tx_delivery.get("message_id") or "") or None,
+                                "retired",
+                                reason="backend_changed",
+                            ),
+                            None,
+                            None,
+                            None,
+                            False,
+                            None,
+                        )
+                    if tx_delivery["state"] not in {"queued", "reserved"}:
+                        return (
+                            DeliveryResult(
+                                str(tx_delivery["id"]),
+                                str(tx_delivery.get("message_id") or "") or None,
+                                str(tx_delivery["state"]),
+                                str(
+                                    tx_delivery.get("turn_id")
+                                    or tx_delivery.get("current_target_turn_id")
+                                    or ""
+                                )
+                                or None,
+                            ),
+                            None,
+                            None,
+                            None,
+                            False,
+                            None,
+                        )
+                    from core.backend_failure_retry import admission_denial
+
+                    if reason := admission_denial(conn, tx_delivery):
+                        self._retire_delivery_not_written(
+                            conn, request.session_id, str(tx_delivery["id"]), reason=reason
+                        )
+                        tx_retry_denial = reason
+                        tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                        # Removing this reservation may unblock a newer P3 input.
+                        # Keep driving the existing FIFO, never leave that input idle
+                        # behind the fence that this rejection just removed.
+                    if tx_delivery["state"] == "reserved" or (
+                        delivery_store.failure_retry_binding(tx_delivery, unclaimed_only=True)
+                        and delivery_store.failure_retry_state(tx_delivery) == "reserved"
+                    ):
+                        queued = delivery_store.cas_delivery(
+                            conn,
+                            str(tx_delivery["id"]),
+                            expected_version=int(tx_delivery["version"]),
+                            expected_states=(str(tx_delivery["state"]),),
+                            values={"state": "queued"},
+                            history_event={"kind": "queue", "reason": "p3_admission"},
+                        )
+                        if queued is None:
+                            raise RuntimeError("P3 queue claim lost after writer reservation")
+                        tx_delivery = queued
+                    active = delivery_store.active_turn(conn, request.session_id)
+                    while (
+                        active is None
+                        and backend not in self._draining_backends
+                        and not request.admission_only
+                        and request.session_id not in self._resetting_conversations
+                    ):
+                        queued_payloads = delivery_store.claimable_fifo_prefix(
+                            conn, request.session_id
+                        )
+                        segment_payloads = _collect_delivery_segment(queued_payloads)
+                        segment = [
+                            delivery_store.get_delivery(conn, str(row["id"]))
+                            for row in segment_payloads
+                        ]
+                        if not segment or any(row is None for row in segment):
+                            break
+                        delivery_rows = [row for row in segment if row is not None]
+                        tx_turn_id = delivery_store.new_turn_id()
+                        claimed_batch = self._claim_start_batch(
+                            conn,
+                            owner=owner,
+                            turn_id=tx_turn_id,
+                            session_id=request.session_id,
+                            backend=backend,
+                            deliveries=delivery_rows,
+                            dispatch_text=_segment_dispatch_text(segment_payloads),
+                        )
+                        if claimed_batch is None:
+                            tx_turn_id = None
+                            # The claim path retired rows no Agent Run can execute; this
+                            # admission still deserves its turn, so re-derive and retry.
+                            if not self._start_claim_retired_rows(conn, delivery_rows):
+                                break
+                            tx_delivery = (
+                                delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                            )
+                            if tx_delivery["state"] != "queued" and not tx_retry_denial:
+                                break
+                            continue
+                        for claimed in claimed_batch.get("deliveries", []):
+                            if str(claimed["id"]) == str(tx_delivery["id"]):
+                                tx_delivery = claimed
+                                tx_delivery_turn_id = tx_turn_id
+                                if int(claimed.get("turn_position") or 0) == 0:
+                                    use_caller_context = True
+                                break
                         break
-                    continue
-                for claimed in claimed_batch.get("deliveries", []):
-                    if str(claimed["id"]) == str(delivery["id"]):
-                        delivery = claimed
-                        delivery_turn_id = turn_id
-                        if int(claimed.get("turn_position") or 0) == 0:
-                            start_context = context
-                        break
-                break
-        if backend_draining:
+                fenced_during_commit = bool(
+                    tx_turn_id
+                    and (
+                        backend in self._draining_backends
+                        or request.session_id in self._resetting_conversations
+                        or (
+                            owner_override is None
+                            and activation_registry is not None
+                            and owner.identity is not None
+                            and not activation_registry.is_current(owner.identity)
+                        )
+                    )
+                )
+                if fenced_during_commit and tx_turn_id:
+                    self._compensate_retired_start_claim(tx_turn_id)
+                    tx_turn_id = None
+                    tx_delivery_turn_id = None
+                    use_caller_context = False
+                    with self._sqlite_engine().connect() as conn:
+                        tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                return (
+                    None,
+                    tx_delivery,
+                    tx_turn_id,
+                    tx_delivery_turn_id,
+                    use_caller_context,
+                    tx_retry_denial,
+                )
+
+            if needs_loop_activation_hold:
+                assert activation_registry is not None and start_owner.identity is not None
+                with activation_registry.hold_if_current(start_owner.identity) as admitted:
+                    (
+                        early_result,
+                        committed_delivery,
+                        turn_id,
+                        delivery_turn_id,
+                        use_caller_context,
+                        retry_denial,
+                    ) = _admit_p3_tx(replace(start_owner, admitted=bool(admitted)))
+            else:
+                step, cancelled = await land_step(self._run_off_loop(_admit_p3_tx))
+                if cancelled and (step.cancelled() or step.exception() is not None):
+                    answer_caught_cancellation(step)
+                (
+                    early_result,
+                    committed_delivery,
+                    turn_id,
+                    delivery_turn_id,
+                    use_caller_context,
+                    retry_denial,
+                ) = step.result()
+                if (
+                    turn_id
+                    and (
+                        backend in self._draining_backends
+                        or request.session_id in self._resetting_conversations
+                    )
+                ):
+                    comp_step, comp_cancelled = await land_step(
+                        self._run_off_loop(partial(self._compensate_retired_start_claim, turn_id))
+                    )
+                    cancelled = cancelled or comp_cancelled
+                    comp_step.result()
+                    turn_id = None
+                    delivery_turn_id = None
+                    use_caller_context = False
+                    if committed_delivery is not None:
+                        with self._sqlite_engine().connect() as conn:
+                            committed_delivery = (
+                                delivery_store.get_delivery(conn, str(committed_delivery["id"]))
+                                or committed_delivery
+                            )
+            if use_caller_context:
+                start_context = context
+
+        if backend in self._draining_backends:
             self._deferred_restart_sessions.setdefault(backend, set()).add(
                 request.session_id
             )
+        if early_result is not None:
+            if cancelled:
+                rearm_caught_cancellation()
+            return early_result
+        assert committed_delivery is not None
+        delivery = committed_delivery
+        if cancelled:
+            rearm_caught_cancellation()
         if turn_id:
             await self._start_persisted_turn(turn_id, context=start_context)
             return self._committed_delivery_result(
@@ -3336,128 +3818,262 @@ class SessionTurnManager:
                 expected_delivery_id=request.expected_delivery_id,
             )
 
-        observed, identity = self._observe_active_delivery_turn(request.session_id)
-        observed_id = str((observed or {}).get("id") or "") or None
+        from core.runtime_work import answer_caught_cancellation, land_step, rearm_caught_cancellation
+
+        early_result: DeliveryResult | None = None
         attempt_id: str | None = None
         native_id: str | None = None
         turn_id: str | None = None
         steer_backend = backend
         delivery: dict[str, Any]
-        with self._runtime_start_owner(request.session_id, backend) as start_owner, self._sqlite_engine().begin() as conn:
-            reserve_write_lock(conn)
-            status = conn.execute(
-                select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
-            ).scalar_one_or_none()
-            if status != "active":
-                existing = (
-                    delivery_store.get_delivery(conn, request.delivery_id)
-                    if request.delivery_id
-                    else None
-                )
-                if existing is not None and existing["state"] == "reserved":
-                    self._retire_delivery_not_written(
-                        conn,
-                        request.session_id,
-                        str(existing["id"]),
-                        reason="session_archived",
-                    )
-                    return DeliveryResult(str(existing["id"]), None, "retired")
-                raise ValueError("Session is archived")
-            current = delivery_store.active_turn(conn, request.session_id)
-            delivery = self._insert_delivery(
-                conn,
-                request,
-                priority="p1",
-                state="reserved",
-            )
-            if delivery["state"] != "reserved":
-                return DeliveryResult(
-                    str(delivery["id"]),
-                    str(delivery.get("message_id") or "") or None,
-                    str(delivery["state"]),
-                    str(delivery.get("current_target_turn_id") or "") or None,
-                )
-            same_active = bool(
-                current is not None
-                and observed_id
-                and str(current["id"]) == observed_id
-                and current["state"] == "active"
-                and identity is not None
-                and identity[0] == observed_id
-            )
-            if same_active:
-                attempt_id = delivery_store.new_attempt_id()
-                native_id = str(identity[1])
-                turn_id = observed_id
-                steer_backend = str(current["backend"])
-                claimed = delivery_store.open_steer_attempt(
-                    conn,
-                    str(delivery["id"]),
-                    expected_version=int(delivery["version"]),
-                    turn_id=turn_id,
-                    attempt_id=attempt_id,
-                    expected_native_turn_id=native_id,
-                )
-                if claimed is None:
-                    raise RuntimeError("P1 steer claim lost after writer reservation")
-                delivery = claimed
-            elif current is None:
-                turn_id = delivery_store.new_turn_id()
-                if observed_id:
-                    delivery = delivery_store.cas_delivery(
-                        conn,
-                        str(delivery["id"]),
-                        expected_version=int(delivery["version"]),
-                        expected_states=("reserved",),
-                        values={},
-                        history_event={
-                            "kind": "admission",
-                            "turn_id": observed_id,
-                            "outcome": "observed_turn_settled_before_claim",
-                        },
-                    ) or delivery
-                claimed_batch = self._claim_start_batch(
-                    conn,
-                    owner=start_owner,
-                    turn_id=turn_id,
-                    session_id=request.session_id,
-                    backend=backend,
-                    deliveries=[delivery],
-                    dispatch_text=str(delivery.get("dispatch_text") or ""),
-                )
-                if claimed_batch is None:
-                    delivery = delivery_store.get_delivery(conn, str(delivery["id"])) or delivery
-                    turn_id = None
-                else:
-                    delivery = claimed_batch["deliveries"][0]
-            elif observed_id and str(current["id"]) == observed_id:
-                attempt_id = delivery_store.new_attempt_id()
-                pending_rows = delivery_store.open_pending_steer_batch(
-                    conn,
-                    deliveries=[delivery],
-                    turn_id=str(current["id"]),
-                    attempt_id=attempt_id,
-                )
-                delivery = pending_rows[0]
-                turn_id = str(current["id"])
-            else:
-                claimed = delivery_store.cas_delivery(
-                    conn,
-                    str(delivery["id"]),
-                    expected_version=int(delivery["version"]),
-                    expected_states=("reserved",),
-                    values={"priority": "p3", "state": "queued"},
-                    history_event={
-                        "kind": "steer",
-                        "turn_id": observed_id,
-                        "outcome": "target_changed_before_claim",
-                        "current_turn_id": str(current["id"]),
-                    },
-                )
-                if claimed is None:
-                    raise RuntimeError("P1 stale-target fallback claim lost")
-                delivery = claimed
+        cancelled = False
 
+        async with self._session_delivery_lock(request.session_id):
+            observed, identity = await self._observe_active_delivery_turn_async(request.session_id)
+            observed_id = str((observed or {}).get("id") or "") or None
+            start_owner, activation_registry, has_active_turn = (
+                await self._resolve_off_loop_start_owner(
+                    request.session_id,
+                    backend,
+                )
+            )
+            if request.session_id in self._resetting_conversations:
+                start_owner = replace(start_owner, admitted=False)
+            needs_loop_activation_hold = bool(
+                observed is None
+                and not has_active_turn
+                and activation_registry is not None
+                and start_owner.identity is not None
+                and start_owner.admitted
+            )
+
+            def _admit_p1_tx(owner_override: _RuntimeStartOwner | None = None) -> tuple[
+                DeliveryResult | None,
+                dict[str, Any] | None,
+                str | None,
+                str | None,
+                str | None,
+                str,
+            ]:
+                owner = owner_override or start_owner
+                if request.session_id in self._resetting_conversations or (
+                    owner_override is None
+                    and activation_registry is not None
+                    and owner.identity is not None
+                    and not activation_registry.is_current(owner.identity)
+                ):
+                    owner = replace(owner, admitted=False)
+                tx_attempt_id: str | None = None
+                tx_native_id: str | None = None
+                tx_turn_id: str | None = None
+                tx_steer_backend = backend
+                claimed_new_turn = False
+                with self._sqlite_engine().begin() as conn:
+                    reserve_write_lock(conn)
+                    status = conn.execute(
+                        select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
+                    ).scalar_one_or_none()
+                    if status != "active":
+                        existing = (
+                            delivery_store.get_delivery(conn, request.delivery_id)
+                            if request.delivery_id
+                            else None
+                        )
+                        if existing is not None and existing["state"] == "reserved":
+                            self._retire_delivery_not_written(
+                                conn,
+                                request.session_id,
+                                str(existing["id"]),
+                                reason="session_archived",
+                            )
+                            return (
+                                DeliveryResult(str(existing["id"]), None, "retired"),
+                                None,
+                                None,
+                                None,
+                                None,
+                                tx_steer_backend,
+                            )
+                        raise ValueError("Session is archived")
+                    current = delivery_store.active_turn(conn, request.session_id)
+                    tx_delivery = self._insert_delivery(
+                        conn,
+                        request,
+                        priority="p1",
+                        state="reserved",
+                    )
+                    if tx_delivery["state"] != "reserved":
+                        return (
+                            DeliveryResult(
+                                str(tx_delivery["id"]),
+                                str(tx_delivery.get("message_id") or "") or None,
+                                str(tx_delivery["state"]),
+                                str(tx_delivery.get("current_target_turn_id") or "") or None,
+                            ),
+                            None,
+                            None,
+                            None,
+                            None,
+                            tx_steer_backend,
+                        )
+                    same_active = bool(
+                        current is not None
+                        and observed_id
+                        and str(current["id"]) == observed_id
+                        and current["state"] == "active"
+                        and identity is not None
+                        and identity[0] == observed_id
+                    )
+                    if same_active:
+                        tx_attempt_id = delivery_store.new_attempt_id()
+                        tx_native_id = str(identity[1])
+                        tx_turn_id = observed_id
+                        tx_steer_backend = str(current["backend"])
+                        claimed = delivery_store.open_steer_attempt(
+                            conn,
+                            str(tx_delivery["id"]),
+                            expected_version=int(tx_delivery["version"]),
+                            turn_id=tx_turn_id,
+                            attempt_id=tx_attempt_id,
+                            expected_native_turn_id=tx_native_id,
+                        )
+                        if claimed is None:
+                            raise RuntimeError("P1 steer claim lost after writer reservation")
+                        tx_delivery = claimed
+                    elif current is None:
+                        tx_turn_id = delivery_store.new_turn_id()
+                        if observed_id:
+                            tx_delivery = delivery_store.cas_delivery(
+                                conn,
+                                str(tx_delivery["id"]),
+                                expected_version=int(tx_delivery["version"]),
+                                expected_states=("reserved",),
+                                values={},
+                                history_event={
+                                    "kind": "admission",
+                                    "turn_id": observed_id,
+                                    "outcome": "observed_turn_settled_before_claim",
+                                },
+                            ) or tx_delivery
+                        claimed_batch = self._claim_start_batch(
+                            conn,
+                            owner=owner,
+                            turn_id=tx_turn_id,
+                            session_id=request.session_id,
+                            backend=backend,
+                            deliveries=[tx_delivery],
+                            dispatch_text=str(tx_delivery.get("dispatch_text") or ""),
+                        )
+                        if claimed_batch is None:
+                            tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                            tx_turn_id = None
+                        else:
+                            tx_delivery = claimed_batch["deliveries"][0]
+                            claimed_new_turn = True
+                    elif observed_id and str(current["id"]) == observed_id:
+                        tx_attempt_id = delivery_store.new_attempt_id()
+                        pending_rows = delivery_store.open_pending_steer_batch(
+                            conn,
+                            deliveries=[tx_delivery],
+                            turn_id=str(current["id"]),
+                            attempt_id=tx_attempt_id,
+                        )
+                        tx_delivery = pending_rows[0]
+                        tx_turn_id = str(current["id"])
+                    else:
+                        claimed = delivery_store.cas_delivery(
+                            conn,
+                            str(tx_delivery["id"]),
+                            expected_version=int(tx_delivery["version"]),
+                            expected_states=("reserved",),
+                            values={"priority": "p3", "state": "queued"},
+                            history_event={
+                                "kind": "steer",
+                                "turn_id": observed_id,
+                                "outcome": "target_changed_before_claim",
+                                "current_turn_id": str(current["id"]),
+                            },
+                        )
+                        if claimed is None:
+                            raise RuntimeError("P1 stale-target fallback claim lost")
+                        tx_delivery = claimed
+
+                fenced_p1_start = bool(
+                    claimed_new_turn
+                    and tx_turn_id
+                    and (
+                        request.session_id in self._resetting_conversations
+                        or (
+                            owner_override is None
+                            and activation_registry is not None
+                            and owner.identity is not None
+                            and not activation_registry.is_current(owner.identity)
+                        )
+                    )
+                )
+                if fenced_p1_start and tx_turn_id:
+                    self._compensate_retired_start_claim(tx_turn_id)
+                    tx_turn_id = None
+                    with self._sqlite_engine().connect() as conn:
+                        tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                return (
+                    None,
+                    tx_delivery,
+                    tx_turn_id,
+                    tx_attempt_id,
+                    tx_native_id,
+                    tx_steer_backend,
+                )
+
+            if needs_loop_activation_hold:
+                assert activation_registry is not None and start_owner.identity is not None
+                with activation_registry.hold_if_current(start_owner.identity) as admitted:
+                    (
+                        early_result,
+                        committed_delivery,
+                        turn_id,
+                        attempt_id,
+                        native_id,
+                        steer_backend,
+                    ) = _admit_p1_tx(replace(start_owner, admitted=bool(admitted)))
+            else:
+                step, cancelled = await land_step(self._run_off_loop(_admit_p1_tx))
+                if cancelled and (step.cancelled() or step.exception() is not None):
+                    answer_caught_cancellation(step)
+                (
+                    early_result,
+                    committed_delivery,
+                    turn_id,
+                    attempt_id,
+                    native_id,
+                    steer_backend,
+                ) = step.result()
+                if (
+                    committed_delivery is not None
+                    and committed_delivery.get("state") == "claimed"
+                    and turn_id
+                    and request.session_id in self._resetting_conversations
+                ):
+                    comp_step, comp_cancelled = await land_step(
+                        self._run_off_loop(partial(self._compensate_retired_start_claim, turn_id))
+                    )
+                    cancelled = cancelled or comp_cancelled
+                    comp_step.result()
+                    turn_id = None
+                    with self._sqlite_engine().connect() as conn:
+                        committed_delivery = (
+                            delivery_store.get_delivery(conn, str(committed_delivery["id"]))
+                            or committed_delivery
+                        )
+
+        if early_result is not None:
+            if cancelled:
+                rearm_caught_cancellation()
+            return early_result
+        assert committed_delivery is not None
+        delivery = committed_delivery
+        if cancelled:
+            rearm_caught_cancellation()
         if delivery["state"] == "claimed" and turn_id:
             await self._start_persisted_turn(turn_id, context=context)
             return self._committed_delivery_result(
@@ -3643,6 +4259,8 @@ class SessionTurnManager:
         expected_attempt_id: Optional[str] = None,
         retire_delivery_ids: set[str] | None = None,
     ) -> DeliveryResult:
+        from core.runtime_work import land_step, rearm_caught_cancellation
+
         outcome = getattr(receipt, "outcome", SteerOutcome.UNKNOWN)
         outcome_value = str(getattr(outcome, "value", outcome))
         body = {
@@ -3655,49 +4273,73 @@ class SessionTurnManager:
         saved: dict[str, Any] | None = None
         accepted_run_ids: list[str] = []
         terminal_target: dict[str, Any] | None = None
+        target_turn_id = ""
         session_id = ""
-        try:
-            with self._sqlite_engine().connect() as conn:
-                observed = delivery_store.get_delivery(conn, delivery_id)
-            pending = self._pending_terminals.get(str((observed or {}).get("current_target_turn_id") or ""))
-            if pending is not None and pending.result is None and outcome_value == SteerOutcome.ACCEPTED.value:
-                from core.runtime_work import land_step, rearm_caught_cancellation
+        caught_cancel = False
 
-                attempt_id = str((observed or {}).get("current_attempt_id") or "")
-                if attempt_id and (expected_attempt_id is None or expected_attempt_id == attempt_id):
-                    # Retain proof before yielding. If this join expires, B writes
-                    # the accepted recovery fence in its eventual transaction;
-                    # recovery need not ask an ended native Turn to remember it.
-                    pending.accepted_steers.setdefault((delivery_id, attempt_id), body)
-                step, cancelled = await land_step(self._ensure_terminal_completion(pending))
-                step.result()
-                if cancelled:
-                    # The receipt used to commit before this caller's next await.
-                    rearm_caught_cancellation()
-                if self._pending_terminals.get(pending.turn_id) is pending:
-                    return DeliveryResult(delivery_id, None, "reconciling_steer", reason="terminal_commit_pending")
+        def _persist_steer_receipt() -> tuple[
+            DeliveryResult | None,
+            bool,
+            bool,
+            bool,
+            dict[str, Any] | None,
+            list[str],
+            dict[str, Any] | None,
+            str,
+            str,
+        ]:
+            nonlocal session_id
+            tx_should_drain = False
+            tx_materialized = False
+            tx_carried_late = False
+            tx_saved: dict[str, Any] | None = None
+            tx_accepted_run_ids: list[str] = []
+            tx_terminal_target: dict[str, Any] | None = None
+            tx_target_turn_id = ""
+            tx_session_id = ""
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
                 delivery = delivery_store.get_delivery(conn, delivery_id)
                 if delivery is None:
-                    return DeliveryResult(
-                        delivery_id,
+                    return (
+                        DeliveryResult(
+                            delivery_id,
+                            None,
+                            "reconciling_steer",
+                            reason="missing_delivery",
+                        ),
+                        False,
+                        False,
+                        False,
                         None,
-                        "reconciling_steer",
-                        reason="missing_delivery",
+                        [],
+                        None,
+                        "",
+                        "",
                     )
-                target_turn_id = str(delivery.get("current_target_turn_id") or "")
-                session_id = str(delivery["session_id"])
+                tx_target_turn_id = str(delivery.get("current_target_turn_id") or "")
+                tx_session_id = str(delivery["session_id"])
+                session_id = tx_session_id
                 attempt_id = str(delivery.get("current_attempt_id") or "")
                 if expected_attempt_id is not None and attempt_id != expected_attempt_id:
                     # A receipt for an attempt this Delivery no longer has (settled, or
                     # superseded by a newer attempt) changes nothing.
-                    return DeliveryResult(
-                        delivery_id,
+                    return (
+                        DeliveryResult(
+                            delivery_id,
+                            None,
+                            str(delivery.get("state") or "reconciling_steer"),
+                            tx_target_turn_id or None,
+                            "receipt_cas_lost",
+                        ),
+                        False,
+                        False,
+                        False,
                         None,
-                        str(delivery.get("state") or "reconciling_steer"),
-                        target_turn_id or None,
-                        "receipt_cas_lost",
+                        [],
+                        None,
+                        tx_target_turn_id,
+                        tx_session_id,
                     )
                 attempt_rows = (
                     delivery_store.attempt_deliveries(conn, attempt_id)
@@ -3705,7 +4347,7 @@ class SessionTurnManager:
                     else [delivery]
                 )
                 if outcome_value == SteerOutcome.ACCEPTED.value:
-                    accepted_run_ids = list(
+                    tx_accepted_run_ids = list(
                         dict.fromkeys(
                             run_id
                             for row in attempt_rows
@@ -3716,25 +4358,35 @@ class SessionTurnManager:
                         conn,
                         leader_delivery_id=delivery_id,
                         expected_attempt_id=attempt_id,
-                        turn_id=target_turn_id,
+                        turn_id=tx_target_turn_id,
                         evidence={"kind": "steer_receipt", "receipt": body},
                     )
                     if not accepted_rows:
-                        return DeliveryResult(
-                            delivery_id,
+                        return (
+                            DeliveryResult(
+                                delivery_id,
+                                None,
+                                "reconciling_steer",
+                                tx_target_turn_id or None,
+                                "receipt_cas_lost",
+                            ),
+                            False,
+                            False,
+                            False,
                             None,
-                            "reconciling_steer",
-                            target_turn_id or None,
-                            "receipt_cas_lost",
+                            [],
+                            None,
+                            tx_target_turn_id,
+                            tx_session_id,
                         )
-                    carried_late = self._flush_late_carry_notices(conn, session_id)
-                    saved = accepted_rows[0]
-                    materialized = True
-                    target_turn = delivery_store.get_turn(conn, target_turn_id)
+                    tx_carried_late = self._flush_late_carry_notices(conn, tx_session_id)
+                    tx_saved = accepted_rows[0]
+                    tx_materialized = True
+                    target_turn = delivery_store.get_turn(conn, tx_target_turn_id)
                     # A receipt that lands after its Turn ended, with or without Runs:
                     # it may have queued a carry or cleared the queue's fence (#4010).
                     if target_turn is not None and target_turn["state"] == "terminal":
-                        terminal_target = target_turn
+                        tx_terminal_target = target_turn
                 if outcome_value == SteerOutcome.UNKNOWN.value:
                     unknown_rows = delivery_store.mark_attempt_receipt_batch(
                         conn,
@@ -3742,13 +4394,26 @@ class SessionTurnManager:
                         outcome="unknown",
                         receipt=body,
                     )
-                    saved = unknown_rows[0] if unknown_rows else None
+                    tx_saved = unknown_rows[0] if unknown_rows else None
                     if not unknown_rows or not all(unknown_rows):
-                        return DeliveryResult(
-                            delivery_id, None, "reconciling_steer",
-                            target_turn_id or None, "receipt_cas_lost",
+                        return (
+                            DeliveryResult(
+                                delivery_id,
+                                None,
+                                "reconciling_steer",
+                                tx_target_turn_id or None,
+                                "receipt_cas_lost",
+                            ),
+                            False,
+                            False,
+                            False,
+                            None,
+                            [],
+                            None,
+                            tx_target_turn_id,
+                            tx_session_id,
                         )
-                elif not materialized:
+                elif not tx_materialized:
                     # A negative receipt is fenced like the ACCEPTED and UNKNOWN branches:
                     # it settles only a current attempt whose Deliveries are still steering
                     # or reconciling. A late or duplicate one for an attempt already settled
@@ -3756,12 +4421,22 @@ class SessionTurnManager:
                     if not attempt_id or not attempt_rows or any(
                         row["state"] not in {"steering", "reconciling_steer"} for row in attempt_rows
                     ):
-                        return DeliveryResult(
-                            delivery_id,
+                        return (
+                            DeliveryResult(
+                                delivery_id,
+                                None,
+                                str(delivery.get("state") or "reconciling_steer"),
+                                tx_target_turn_id or None,
+                                "receipt_cas_lost",
+                            ),
+                            False,
+                            False,
+                            False,
                             None,
-                            str(delivery.get("state") or "reconciling_steer"),
-                            target_turn_id or None,
-                            "receipt_cas_lost",
+                            [],
+                            None,
+                            tx_target_turn_id,
+                            tx_session_id,
                         )
                     session_status = conn.execute(
                         select(agent_sessions.c.status).where(
@@ -3783,37 +4458,105 @@ class SessionTurnManager:
                         for row in attempt_rows
                     ]
                     if not fallback_rows or not all(fallback_rows):
-                        return DeliveryResult(
-                            delivery_id,
+                        return (
+                            DeliveryResult(
+                                delivery_id,
+                                None,
+                                "reconciling_steer",
+                                tx_target_turn_id or None,
+                                "fallback_cas_lost",
+                            ),
+                            False,
+                            False,
+                            False,
                             None,
-                            "reconciling_steer",
-                            target_turn_id or None,
-                            "fallback_cas_lost",
+                            [],
+                            None,
+                            tx_target_turn_id,
+                            tx_session_id,
                         )
-                    saved = fallback_rows[0]
-                    should_drain = any(row is not None and row["state"] == "queued" for row in fallback_rows)
+                    tx_saved = fallback_rows[0]
+                    tx_should_drain = any(row is not None and row["state"] == "queued" for row in fallback_rows)
+            return (
+                None,
+                tx_should_drain,
+                tx_materialized,
+                tx_carried_late,
+                tx_saved,
+                tx_accepted_run_ids,
+                tx_terminal_target,
+                tx_target_turn_id,
+                tx_session_id,
+            )
+
+        def _persist_steer_recovery_fence() -> None:
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                persisted_outcome = (
+                    "accepted"
+                    if outcome_value == SteerOutcome.ACCEPTED.value
+                    else "unknown"
+                )
+                persisted_rows = delivery_store.mark_attempt_receipt_batch(
+                    conn,
+                    leader_delivery_id=delivery_id,
+                    outcome=persisted_outcome,
+                    receipt=(
+                        body
+                        if persisted_outcome == "accepted"
+                        else {"reason": "receipt_persistence_lost"}
+                    ),
+                )
+                if not persisted_rows:
+                    raise RuntimeError("steer receipt batch is no longer recoverable")
+
+        try:
+            with self._sqlite_engine().connect() as conn:
+                observed = delivery_store.get_delivery(conn, delivery_id)
+            if observed is not None:
+                session_id = str(observed.get("session_id") or "")
+            pending = self._pending_terminals.get(str((observed or {}).get("current_target_turn_id") or ""))
+            if pending is not None and pending.result is None and outcome_value == SteerOutcome.ACCEPTED.value:
+                attempt_id = str((observed or {}).get("current_attempt_id") or "")
+                if attempt_id and (expected_attempt_id is None or expected_attempt_id == attempt_id):
+                    # Retain proof before yielding. If this join expires, B writes
+                    # the accepted recovery fence in its eventual transaction;
+                    # recovery need not ask an ended native Turn to remember it.
+                    pending.accepted_steers.setdefault((delivery_id, attempt_id), body)
+                step, cancelled = await land_step(self._ensure_terminal_completion(pending))
+                step.result()
+                if cancelled:
+                    # The receipt used to commit before this caller's next await.
+                    rearm_caught_cancellation()
+                if self._pending_terminals.get(pending.turn_id) is pending:
+                    return DeliveryResult(delivery_id, None, "reconciling_steer", reason="terminal_commit_pending")
+            step, cancelled = await land_step(self._run_off_loop(_persist_steer_receipt))
+            caught_cancel = caught_cancel or cancelled
+            (
+                early_result,
+                should_drain,
+                materialized,
+                carried_late,
+                saved,
+                accepted_run_ids,
+                terminal_target,
+                target_turn_id,
+                committed_session_id,
+            ) = step.result()
+            if committed_session_id:
+                session_id = committed_session_id
+            if early_result is not None:
+                if caught_cancel:
+                    rearm_caught_cancellation()
+                return early_result
         except Exception:
             logger.exception("failed to persist steering receipt for delivery=%s", delivery_id)
             try:
-                with self._sqlite_engine().begin() as conn:
-                    reserve_write_lock(conn)
-                    persisted_outcome = (
-                        "accepted"
-                        if outcome_value == SteerOutcome.ACCEPTED.value
-                        else "unknown"
-                    )
-                    persisted_rows = delivery_store.mark_attempt_receipt_batch(
-                        conn,
-                        leader_delivery_id=delivery_id,
-                        outcome=persisted_outcome,
-                        receipt=(
-                            body
-                            if persisted_outcome == "accepted"
-                            else {"reason": "receipt_persistence_lost"}
-                        ),
-                    )
-                    if not persisted_rows:
-                        raise RuntimeError("steer receipt batch is no longer recoverable")
+                fence_step, fence_cancelled = await land_step(
+                    self._run_off_loop(_persist_steer_recovery_fence)
+                )
+                caught_cancel = caught_cancel or fence_cancelled
+                fence_step.result()
             except Exception:
                 logger.exception(
                     "failed to persist steer receipt recovery fence for delivery=%s",
@@ -3821,6 +4564,8 @@ class SessionTurnManager:
                 )
             if session_id:
                 self._publish_queue_update(session_id)
+            if caught_cancel:
+                rearm_caught_cancellation()
             return DeliveryResult(
                 delivery_id,
                 None,
@@ -3853,6 +4598,8 @@ class SessionTurnManager:
                 asyncio.create_task(
                     self._resume_post_terminal(session_id), name=f"late-receipt-resume:{session_id}",
                 )
+            if caught_cancel:
+                rearm_caught_cancellation()
             return DeliveryResult(
                 delivery_id,
                 str((saved or {}).get("message_id") or delivery_id),
@@ -3864,6 +4611,8 @@ class SessionTurnManager:
             # Publish only after the receipt transaction commits, including
             # recovery refusal: otherwise a viewer stays stuck in confirming.
             self._publish_queue_update(session_id)
+        if caught_cancel:
+            rearm_caught_cancellation()
         if should_drain:
             await self.drain_delivery_queue(session_id)
             committed = self._committed_delivery_result(delivery_id)
@@ -4282,6 +5031,7 @@ class SessionTurnManager:
         projected.task.cancel()
         await asyncio.gather(projected.task, return_exceptions=True)
 
+        await self._join_pending_native_start(logical_turn_id)
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, logical_turn_id)
             initial_delivery_ids = {
@@ -4716,11 +5466,19 @@ class SessionTurnManager:
         shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
 
         def validate_start():
-            # Wait for the file-backed watermark before reserving SQLite's
-            # writer. Once reserved, re-read the current Turn and local authority.
+            # Shared-bot starts wait on a file-backed watermark and take the
+            # write lock off-loop before checking authority. Ordinary starts
+            # only read a consistent WAL snapshot, so they never need to take
+            # SQLite's write lock or stall the controller loop on writers.
             revisions = {str(row["id"]): self._read_web_bot_revision(row) for row in shared_bot_inputs}
-            with self._sqlite_engine().begin() as conn:
-                reserve_write_lock(conn)
+            conn_ctx = (
+                self._sqlite_engine().begin()
+                if shared_bot_inputs
+                else self._sqlite_engine().connect()
+            )
+            with conn_ctx as conn:
+                if shared_bot_inputs:
+                    reserve_write_lock(conn)
                 latest = delivery_store.get_turn(conn, turn_id)
                 session_status = conn.execute(
                     select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
@@ -4890,9 +5648,14 @@ class SessionTurnManager:
                 if notice_route is not None:
                     # The caller may have cooled after enqueue, while this notice
                     # waited behind another Turn. Park it before crossing native.
-                    with self._sqlite_engine().begin() as conn:
-                        reserve_write_lock(conn)
-                        delivery_store.park_outage_action_delivery(conn, deliveries[0]["id"], notice_route, state="claimed")
+                    def _park_notice() -> None:
+                        with self._sqlite_engine().begin() as conn:
+                            reserve_write_lock(conn)
+                            delivery_store.park_outage_action_delivery(
+                                conn, deliveries[0]["id"], notice_route, state="claimed"
+                            )
+
+                    await self._run_off_loop(_park_notice)
                     self._terminalize_durable_turn(
                         turn_id, "not_written", settled_by="pre_write_failure",
                         evidence_kind="outage_notice_route_cooling", expected_start_attempt_id=attempt_id,
@@ -4902,18 +5665,22 @@ class SessionTurnManager:
             if not await self._run_off_loop(partial(self._fence_outage_trial_native_start, turn_id, attempt_id)):
                 return False
         try:
-            await self._run(
-                str(turn["session_id"]),
-                resolved,
-                text,
-                source=source,
-                logical_turn_id=turn_id,
-                delivery_id=str((delivery or {}).get("id") or "") or None,
-                durable_preallocated=True,
-                lifecycle_snapshot=(
-                    lifecycle_snapshot if source == SOURCE_HUMAN else None
-                ),
-            )
+            async with self._session_launch_lock(session_id):
+                projected = self.in_flight.get(session_id)
+                if projected is not None and not projected.task.done():
+                    return projected.logical_turn_id == turn_id
+                await self._run(
+                    str(turn["session_id"]),
+                    resolved,
+                    text,
+                    source=source,
+                    logical_turn_id=turn_id,
+                    delivery_id=str((delivery or {}).get("id") or "") or None,
+                    durable_preallocated=True,
+                    lifecycle_snapshot=(
+                        lifecycle_snapshot if source == SOURCE_HUMAN else None
+                    ),
+                )
             if not guarded_start:
                 return True
             projected = self.in_flight.get(session_id)
@@ -5058,16 +5825,20 @@ class SessionTurnManager:
             resolved.platform_specific.update({"vibe_agent_name": agent.name, "vibe_agent_id": agent.id})
             if execution:
                 resolved.platform_specific["vibey_execution"] = execution
-        await self._run(
-            session_id,
-            resolved,
-            "",
-            source=source,
-            logical_turn_id=turn_id,
-            delivery_id=str(deliveries[0]["id"]),
-            durable_preallocated=True,
-            lifecycle_snapshot=lifecycle_snapshot if source == SOURCE_HUMAN else None,
-        )
+        async with self._session_launch_lock(session_id):
+            projected = self.in_flight.get(session_id)
+            if projected is not None and not projected.task.done():
+                return projected.logical_turn_id == turn_id
+            await self._run(
+                session_id,
+                resolved,
+                "",
+                source=source,
+                logical_turn_id=turn_id,
+                delivery_id=str(deliveries[0]["id"]),
+                durable_preallocated=True,
+                lifecycle_snapshot=lifecycle_snapshot if source == SOURCE_HUMAN else None,
+            )
         projected = self.in_flight.get(session_id)
         if projected is not None and projected.logical_turn_id == turn_id:
             projected.task.add_done_callback(partial(self._after_rerun, session_id))
@@ -5219,6 +5990,7 @@ class SessionTurnManager:
         expected_head_id: str | None = None,
         expected_head_version: int | None = None,
     ) -> bool:
+        await self._join_session_native_start(session_id)
         if self._defer_for_pending_terminal(session_id):
             return False
         turn_id: str | None = None
@@ -5335,6 +6107,7 @@ class SessionTurnManager:
         deadline = loop.time() + self.TERMINAL_WRITE_RETRY_SECONDS
         try:
             while self._pending_terminals.get(pending.turn_id) is pending:
+                await self._join_pending_native_start(pending.turn_id)
                 if pending.result is not None:
                     if pending.settle_runs is not None:
                         from core.runtime_work import land_step
@@ -5356,6 +6129,11 @@ class SessionTurnManager:
                         settled_by=pending.settled_by,
                         evidence_kind=pending.evidence_kind,
                         evidence=pending.evidence,
+                        expected_start_attempt_id=pending.expected_start_attempt_id,
+                        replay_unknown_start=pending.replay_unknown_start,
+                        abandon_unaccepted_start=pending.abandon_unaccepted_start,
+                        retire_unwritten_delivery_ids=pending.retire_unwritten_delivery_ids,
+                        retire_unwritten_attempt_outcome=pending.retire_unwritten_attempt_outcome,
                         resume_successors=pending.resume_successors,
                     )
                     if result.get("contended"):
@@ -5713,6 +6491,46 @@ class SessionTurnManager:
                 "defer_queue_resume": False,
             }
         pending = self._pending_terminals.get(turn_id)
+        pending_start = getattr(self, "_pending_native_starts", {}).get(turn_id)
+        if pending_start is not None and not pending_start.task.done():
+            # Preserve strict happens-before ordering: wait for the off-loop
+            # native-start commit to finish before terminalizing this Turn.
+            incoming_delivered = evidence_kind in {"terminal_result", "agent_initiated_terminal"}
+            if pending is None:
+                pending = _PendingDurableTerminal(
+                    session_id=pending_start.session_id,
+                    turn_id=turn_id,
+                    outcome=outcome,
+                    settled_by=settled_by,
+                    evidence_kind=evidence_kind,
+                    evidence=dict(evidence) if evidence is not None else None,
+                    resume_successors=resume_successors,
+                    expected_start_attempt_id=expected_start_attempt_id,
+                    replay_unknown_start=replay_unknown_start,
+                    abandon_unaccepted_start=abandon_unaccepted_start,
+                    retire_unwritten_delivery_ids=(
+                        set(retire_unwritten_delivery_ids)
+                        if retire_unwritten_delivery_ids is not None
+                        else None
+                    ),
+                    retire_unwritten_attempt_outcome=retire_unwritten_attempt_outcome,
+                    is_delivered_outcome=incoming_delivered,
+                )
+                self._pending_terminals[turn_id] = pending
+            else:
+                pending.resume_successors = pending.resume_successors and resume_successors
+                if incoming_delivered and not pending.is_delivered_outcome and pending.result is None:
+                    pending.outcome = outcome
+                    pending.settled_by = settled_by
+                    pending.evidence_kind = evidence_kind
+                    pending.evidence = dict(evidence) if evidence is not None else None
+                    pending.expected_start_attempt_id = None
+                    pending.replay_unknown_start = False
+                    pending.abandon_unaccepted_start = False
+                    pending.retire_unwritten_delivery_ids = None
+                    pending.is_delivered_outcome = True
+            self._ensure_terminal_completion(pending)
+            return {"changed": False, "contended": True, "defer_queue_resume": True}
         if pending is not None:
             # Competing terminal writers inherit the delivered evidence, but
             # retain their own stricter shutdown/cancellation resume decision.
@@ -5722,9 +6540,16 @@ class SessionTurnManager:
                 return {"changed": False, "defer_queue_resume": True, "completion_pending": True}
             outcome, settled_by = pending.outcome, pending.settled_by
             evidence_kind, evidence = pending.evidence_kind, pending.evidence
-            expected_start_attempt_id = None
-            replay_unknown_start = abandon_unaccepted_start = False
-            retire_unwritten_delivery_ids = None
+            if pending.is_delivered_outcome:
+                expected_start_attempt_id = None
+                replay_unknown_start = abandon_unaccepted_start = False
+                retire_unwritten_delivery_ids = None
+            else:
+                expected_start_attempt_id = pending.expected_start_attempt_id
+                replay_unknown_start = pending.replay_unknown_start
+                abandon_unaccepted_start = pending.abandon_unaccepted_start
+                retire_unwritten_delivery_ids = pending.retire_unwritten_delivery_ids
+                retire_unwritten_attempt_outcome = pending.retire_unwritten_attempt_outcome
             resume_successors = pending.resume_successors
         result: dict[str, Any]
         materialized_id: str | None = None
@@ -6845,6 +7670,181 @@ class SessionTurnManager:
                 exc_info=True,
             )
 
+    def _commit_native_start_db(
+        self,
+        *,
+        session_id: str,
+        logical_turn_id: str,
+        runtime_key: str,
+        runtime_turn_id: str,
+        native_turn_id: str | None,
+        execution: dict[str, Any] | None,
+        handoff_id: str,
+    ) -> tuple[list[dict[str, Any]], bool, bool] | None:
+        if not self._durable_schema_available():
+            return None
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, logical_turn_id)
+            if turn is None or turn["session_id"] != session_id:
+                return None
+            bound = delivery_store.bind_native_start(
+                conn,
+                logical_turn_id,
+                expected_version=int(turn["version"]),
+                runtime_key=runtime_key,
+                runtime_turn_id=runtime_turn_id,
+                native_turn_id=native_turn_id,
+                # The request a Vibey Turn runs with, so a rerun after a restart keeps it.
+                execution=execution,
+            )
+            materialized: list[dict[str, Any]] = []
+            if bound is not None and handoff_id:
+                # The new backend accepted the turn that carried the switch
+                # handoff; once the row also holds its native, later turns
+                # continue that conversation without one.
+                accept_backend_handoff(conn, session_id, handoff_id)
+            if bound is not None:
+                materialized = delivery_store.materialize_start_acceptance(
+                    conn,
+                    turn_id=logical_turn_id,
+                    evidence={
+                        "kind": "native_start",
+                        "runtime_key": runtime_key,
+                        "runtime_turn_id": runtime_turn_id,
+                        "native_turn_id": native_turn_id,
+                    },
+                )
+                if not materialized:
+                    raise RuntimeError("native start could not materialize initial Delivery batch")
+            has_pending_interrupt = bool(
+                bound is not None
+                and delivery_store.pending_control_for_turn(conn, logical_turn_id)
+            )
+            has_pending_steer = bool(
+                bound is not None
+                and native_turn_id
+                and not has_pending_interrupt
+                and delivery_store.pending_steer_for_turn(conn, logical_turn_id)
+            )
+        return materialized, has_pending_interrupt, has_pending_steer
+
+    def schedule_native_start(
+        self,
+        context: "MessageContext",
+        *,
+        backend: str,
+        runtime_key: str,
+        runtime_turn_id: str,
+    ) -> asyncio.Task[None] | None:
+        """Schedule the durable native-start SQLite commit off the controller loop.
+
+        In-memory runtime gate state and adapter identity lookup happen
+        synchronously on the loop before returning. All callers that observe or
+        transition the same Turn/Session (terminalization, steer, cancel,
+        deliver, lifecycle) await this task before touching the durable Turn.
+        Falls back to synchronous ``on_native_start`` when no event loop runs.
+        """
+        payload = getattr(context, "platform_specific", None) or {}
+        logical_turn_id = str(payload.get("turn_token") or "").strip()
+        session_id = self.controller._session_id_from_context(context) if self.controller else None
+        if not logical_turn_id or not session_id:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self.on_native_start(
+                context,
+                backend=backend,
+                runtime_key=runtime_key,
+                runtime_turn_id=runtime_turn_id,
+            )
+        pending_map = getattr(self, "_pending_native_starts", None)
+        if pending_map is None:
+            pending_map = {}
+            self._pending_native_starts = pending_map
+        existing = pending_map.get(logical_turn_id)
+        if existing is not None and not existing.task.done():
+            return existing.task
+        execution_raw = payload.get("vibey_execution")
+        execution = dict(execution_raw) if backend == "vibey" and isinstance(execution_raw, dict) else None
+        handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
+        try:
+            identity = self._active_identity(backend, session_id, logical_turn_id)
+            native_turn_id = identity[1] if identity and identity[0] == logical_turn_id else None
+        except Exception:
+            logger.exception(
+                "durable native start identity lookup deferred to reconciliation for Turn=%s",
+                logical_turn_id,
+            )
+            return None
+
+        async def _commit_off_loop() -> None:
+            from core.runtime_work import land_step
+
+            result: tuple[list[dict[str, Any]], bool, bool] | None = None
+            try:
+                step, _cancelled = await land_step(
+                    self._run_off_loop(
+                        partial(
+                            self._commit_native_start_db,
+                            session_id=session_id,
+                            logical_turn_id=logical_turn_id,
+                            runtime_key=runtime_key,
+                            runtime_turn_id=runtime_turn_id,
+                            native_turn_id=native_turn_id,
+                            execution=execution,
+                            handoff_id=handoff_id,
+                        )
+                    )
+                )
+                result = step.result()
+            except Exception:
+                logger.exception(
+                    "durable native start binding deferred to reconciliation for Turn=%s",
+                    logical_turn_id,
+                )
+            finally:
+                current = pending_map.get(logical_turn_id)
+                if current is not None and current.task is asyncio.current_task():
+                    pending_map.pop(logical_turn_id, None)
+            if result is None:
+                return
+            materialized, has_pending_interrupt, has_pending_steer = result
+            if materialized:
+                self._publish_materialized_delivery(
+                    str(materialized[0].get("message_id") or materialized[0]["id"])
+                )
+            if logical_turn_id in self._pending_terminals:
+                return
+            if has_pending_interrupt:
+                asyncio.create_task(
+                    self._run_pending_interrupt(session_id, logical_turn_id),
+                    name=f"durable-interrupt:{session_id}",
+                )
+            elif has_pending_steer:
+                asyncio.create_task(
+                    self._run_pending_steers(session_id, logical_turn_id, context),
+                    name=f"durable-steer:{session_id}",
+                )
+
+        task = loop.create_task(_commit_off_loop(), name=f"durable-native-start:{logical_turn_id}")
+        entry = _PendingNativeStart(
+            session_id=session_id,
+            turn_id=logical_turn_id,
+            runtime_turn_id=runtime_turn_id,
+            task=task,
+        )
+        pending_map[logical_turn_id] = entry
+
+        def _cleanup(finished: asyncio.Task[None]) -> None:
+            current = pending_map.get(logical_turn_id)
+            if current is entry and current.task is finished:
+                pending_map.pop(logical_turn_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
     def on_native_start(
         self,
         context: "MessageContext",
@@ -6853,72 +7853,35 @@ class SessionTurnManager:
         runtime_key: str,
         runtime_turn_id: str,
     ) -> asyncio.Task[None] | None:
-        logical_turn_id = str(
-            (getattr(context, "platform_specific", None) or {}).get("turn_token") or ""
-        ).strip()
+        payload = getattr(context, "platform_specific", None) or {}
+        logical_turn_id = str(payload.get("turn_token") or "").strip()
         session_id = self.controller._session_id_from_context(context) if self.controller else None
         if not logical_turn_id or not session_id:
-            return
-        if not self._durable_schema_available():
-            return
-        execution = (getattr(context, "platform_specific", None) or {}).get("vibey_execution")
+            return None
+        execution = payload.get("vibey_execution")
         execution = execution if backend == "vibey" and isinstance(execution, dict) else None
+        handoff_id = str(payload.get(BACKEND_HANDOFF_TURN_KEY) or "").strip()
         try:
             identity = self._active_identity(backend, session_id, logical_turn_id)
             native_turn_id = identity[1] if identity and identity[0] == logical_turn_id else None
-            with self._sqlite_engine().begin() as conn:
-                reserve_write_lock(conn)
-                turn = delivery_store.get_turn(conn, logical_turn_id)
-                if turn is None or turn["session_id"] != session_id:
-                    return
-                bound = delivery_store.bind_native_start(
-                    conn,
-                    logical_turn_id,
-                    expected_version=int(turn["version"]),
-                    runtime_key=runtime_key,
-                    runtime_turn_id=runtime_turn_id,
-                    native_turn_id=native_turn_id,
-                    # The request a Vibey Turn runs with, so a rerun after a restart keeps it.
-                    execution=execution,
-                )
-                materialized: list[dict[str, Any]] = []
-                handoff_id = str(
-                    (getattr(context, "platform_specific", None) or {}).get(BACKEND_HANDOFF_TURN_KEY) or ""
-                ).strip()
-                if bound is not None and handoff_id:
-                    # The new backend accepted the turn that carried the switch
-                    # handoff; once the row also holds its native, later turns
-                    # continue that conversation without one.
-                    accept_backend_handoff(conn, session_id, handoff_id)
-                if bound is not None:
-                    materialized = delivery_store.materialize_start_acceptance(
-                        conn,
-                        turn_id=logical_turn_id,
-                        evidence={
-                            "kind": "native_start",
-                            "runtime_key": runtime_key,
-                            "runtime_turn_id": runtime_turn_id,
-                            "native_turn_id": native_turn_id,
-                        },
-                    )
-                    if not materialized:
-                        raise RuntimeError("native start could not materialize initial Delivery batch")
-                has_pending_interrupt = bool(
-                    bound is not None
-                    and delivery_store.pending_control_for_turn(conn, logical_turn_id)
-                )
-                has_pending_steer = bool(
-                    bound is not None
-                    and native_turn_id
-                    and not has_pending_interrupt
-                    and delivery_store.pending_steer_for_turn(conn, logical_turn_id)
-                )
+            committed = self._commit_native_start_db(
+                session_id=session_id,
+                logical_turn_id=logical_turn_id,
+                runtime_key=runtime_key,
+                runtime_turn_id=runtime_turn_id,
+                native_turn_id=native_turn_id,
+                execution=execution,
+                handoff_id=handoff_id,
+            )
         except Exception:
             logger.exception(
                 "durable native start binding deferred to reconciliation for Turn=%s",
                 logical_turn_id,
             )
             return None
+        if committed is None:
+            return None
+        materialized, has_pending_interrupt, has_pending_steer = committed
         if materialized:
             self._publish_materialized_delivery(
                 str(materialized[0].get("message_id") or materialized[0]["id"])
@@ -6981,6 +7944,29 @@ class SessionTurnManager:
                         # delivery. Its waiter owns the authoritative completed /
                         # failed / canceled outcome after sink settlement.
                         return None
+        pending_start = getattr(self, "_pending_native_starts", {}).get(logical_turn_id)
+        if pending_start is not None and not pending_start.task.done():
+            if pending_start.runtime_turn_id and runtime_turn_id != pending_start.runtime_turn_id:
+                return None
+            semantic_outcome = outcome if outcome in {
+                "completed",
+                "failed",
+                "canceled",
+                "not_written",
+            } else "completed"
+            pending = self._pending_terminals.get(logical_turn_id)
+            if pending is None:
+                pending = _PendingDurableTerminal(
+                    session_id=pending_start.session_id,
+                    turn_id=logical_turn_id,
+                    outcome=semantic_outcome,
+                    settled_by="native_terminal",
+                    evidence_kind="native_terminal",
+                    evidence={"reported_outcome": outcome},
+                    resume_successors=True,
+                )
+                self._pending_terminals[logical_turn_id] = pending
+            return self._ensure_terminal_completion(pending)
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, logical_turn_id)
         if turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES:
@@ -8348,6 +9334,10 @@ class SessionTurnManager:
         cannot still be executing in another live controller recovery pass.
         """
 
+        if session_id is not None:
+            await self._join_session_native_start(session_id)
+        else:
+            await self._join_all_pending_native_starts()
         with self._sqlite_engine().connect() as conn:
             turns = delivery_store.recovery_turns(conn, session_id)
         pending_interrupts: list[tuple[str, str]] = []
@@ -9238,6 +10228,7 @@ class SessionTurnManager:
                 logger.exception("internal async dispatch failed for session=%s", session_id)
             finally:
                 if isinstance(session_id, str):
+                    await self._join_pending_native_start(logical_turn_id)
                     await self._join_terminal_cleanup(logical_turn_id)
                     durable_terminal_result: dict[str, Any] = {}
                     prewrite_refused = prewrite_refused or (
@@ -9357,6 +10348,7 @@ class SessionTurnManager:
                     # emit above so the honest outbound terminal writes first and this
                     # guarded write degrades to a no-op.
                     self._settle_turn_owned_agent_runs(context, settled_by)
+                    await self._flush_controller_session_bind(session_id)
                     # A real start/reconciliation fence may defer resume. Stop,
                     # failure, and natural completion are all terminal and therefore
                     # all release the Session to its oldest claimable queue segment.
@@ -9387,8 +10379,80 @@ class SessionTurnManager:
                             str(logical_turn_id or ""),
                         )
 
-        task = asyncio.create_task(_runner(), name="internal-dispatch-async")
         if isinstance(session_id, str) and session_id:
+            from core.runtime_work import land_step, rearm_caught_cancellation
+
+            # Make the DB row authoritative at ACCEPTANCE, before the dispatch
+            # task can start: ``update_session``'s backend lock re-checks
+            # ``agent_status`` inside its UPDATE predicate, so persisting
+            # ``running`` off-loop before creating ``_runner`` closes the
+            # startup window without blocking the controller event loop.
+            status_step, status_cancelled = await land_step(
+                self._set_agent_status_async(session_id, "running")
+            )
+            try:
+                status_step.result()
+            except Exception:
+                logger.debug("set_agent_status_async failed for session=%s", session_id, exc_info=True)
+            if durable_turn_registered and logical_turn_id:
+                backend = self._context_backend(context)
+                projected = self.in_flight.get(session_id)
+                aborted = bool(
+                    (projected is not None and not projected.task.done())
+                    or session_id in self._resetting_conversations
+                    or self._defer_for_pending_terminal(session_id)
+                    or backend in self._draining_backends
+                )
+                if (
+                    not aborted
+                    and isinstance(lifecycle_snapshot, SessionLifecycleSnapshot)
+                    and lifecycle_snapshot._state.epoch != lifecycle_snapshot.epoch
+                ):
+                    aborted = True
+                if not aborted:
+                    with self._sqlite_engine().connect() as conn:
+                        latest_turn = delivery_store.get_turn(conn, logical_turn_id)
+                        session_status = conn.execute(
+                            select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
+                        ).scalar_one_or_none()
+                    if (
+                        latest_turn is None
+                        or latest_turn["state"] not in delivery_store.TURN_OWNER_STATES
+                        or session_status != "active"
+                    ):
+                        aborted = True
+                if aborted:
+                    if backend in self._draining_backends:
+                        self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+                    if projected is None or projected.task.done():
+                        with self._sqlite_engine().connect() as conn:
+                            live_owner = delivery_store.active_turn(conn, session_id)
+                            current_status = conn.execute(
+                                select(agent_sessions.c.agent_status).where(
+                                    agent_sessions.c.id == session_id
+                                )
+                            ).scalar_one_or_none()
+                        same_or_no_owner = (
+                            live_owner is None
+                            or str(live_owner["id"]) == str(logical_turn_id)
+                        )
+                        if same_or_no_owner and current_status == "running":
+                            idle_step, idle_cancelled = await land_step(
+                                self._set_agent_status_async(session_id, "idle")
+                            )
+                            status_cancelled = status_cancelled or idle_cancelled
+                            try:
+                                idle_step.result()
+                            except Exception:
+                                logger.debug(
+                                    "set_agent_status_async(idle) rollback failed for session=%s",
+                                    session_id,
+                                    exc_info=True,
+                                )
+                    if status_cancelled:
+                        rearm_caught_cancellation()
+                    return
+            task = asyncio.create_task(_runner(), name="internal-dispatch-async")
             self.in_flight[session_id] = Turn(
                 task=task,
                 context=context,
@@ -9396,20 +10460,14 @@ class SessionTurnManager:
                 logical_turn_id=logical_turn_id,
                 delivery_id=delivery_id,
             )
-            # Make the DB row authoritative at ACCEPTANCE, not at dispatch start:
-            # ``update_session``'s backend lock re-checks ``agent_status`` inside
-            # its UPDATE predicate, so writing ``running`` synchronously here —
-            # before the loop can start the dispatch task — closes the startup
-            # window where a cross-backend PATCH could land while the row still
-            # read idle (and would then be silently undone by the bind-time
-            # backfill). The inbound chokepoint's own ``running`` write becomes a
-            # no-op; every terminal path still settles the status (outbound
-            # chokepoint / cancel / startup recovery).
-            self.controller.set_agent_status(session_id, "running")
             bus.publish(
                 "turn.start",
                 _turn_event_payload(session_id, logical_turn_id),
             )
+            if status_cancelled:
+                rearm_caught_cancellation()
+        else:
+            asyncio.create_task(_runner(), name="internal-dispatch-async")
 
     async def flush_queue(self, session_id: str) -> bool:
         """Drain one claimable Delivery through the sole FIFO owner."""
@@ -9794,6 +10852,7 @@ class SessionTurnManager:
 
         if not self._durable_schema_available():
             return 0
+        await self._join_all_pending_native_starts()
 
         def live_owners() -> dict[str, dict[str, Any]]:
             with self._sqlite_engine().connect() as conn:
@@ -9930,6 +10989,8 @@ class SessionTurnManager:
         """
         if not backend or not base_session_ids:
             return 0
+        for pending_sid in list(base_session_ids):
+            await self._join_session_native_start(pending_sid)
         delivered_turns = {
             pending.turn_id for pending in self._pending_terminals.values()
             if pending.session_id in base_session_ids
@@ -10014,7 +11075,7 @@ class SessionTurnManager:
             await asyncio.gather(*tasks_to_settle, return_exceptions=True)
         if self.controller is not None:
             for session_id in legacy_projection_sessions:
-                self.controller.set_agent_status(session_id, "idle")
+                await self._set_agent_status_async(session_id, "idle")
             for session_id, turn in interrupted_turns:
                 self._notify_backend_refresh(
                     session_id, "", turn.logical_turn_id or "", backend, context=turn.context, settled_by=settled_by
@@ -10182,6 +11243,7 @@ class SessionTurnManager:
         A Run whose input may have reached the live Turn stops that whole Turn,
         exactly like Session Stop; a Run still outside it is canceled alone.
         """
+        await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
         normalized_agent_run_id = (
             str(agent_run_id).strip() if agent_run_id is not None else None
@@ -10416,6 +11478,7 @@ class SessionTurnManager:
         self._resetting_conversations.add(session_id)
         predecessor: str | None = None
         try:
+            await self._join_session_native_start(session_id)
             turn = self.in_flight.get(session_id)
             owner = await self._run_off_loop(active)
             if owner is not None:
@@ -10495,7 +11558,7 @@ class SessionTurnManager:
                         _turn_event_payload(session_id, turn.logical_turn_id),
                     )
                 if self.controller is not None:
-                    self.controller.set_agent_status(session_id, "idle")
+                    await self._set_agent_status_async(session_id, "idle")
                 backend = self._context_backend(turn.context)
                 deferred = self._deferred_restart_sessions.get(backend)
                 if deferred is not None:
@@ -10527,6 +11590,7 @@ class SessionTurnManager:
         expected_delivery_id: str | None = None,
     ) -> dict:
         """Promote the exact Delivery ordering head through empty P1."""
+        await self._join_session_native_start(session_id)
         with self._sqlite_engine().connect() as conn:
             head = delivery_store.ordering_head(conn, session_id)
         if head is None:
@@ -10616,6 +11680,18 @@ class SessionTurnManager:
         session_id = self.controller._session_id_from_context(context)
         if session_id:
             self.controller.set_agent_status(session_id, "running")
+
+    async def on_running_async(self, context: "MessageContext") -> None:
+        """Async inbound turn chokepoint that offloads the status write."""
+        if self.controller is None:
+            return
+        if self._agent_initiated_turn_will_register(context):
+            self._set_context_flag(context, _SHOW_CHECKPOINT_DEFERRED_START_KEY, True)
+        else:
+            self._begin_show_checkpoint(context)
+        session_id = self.controller._session_id_from_context(context)
+        if session_id:
+            await self._set_agent_status_async(session_id, "running")
 
     @staticmethod
     def _durable_terminal_outcome(*, is_error: bool, settled_by: str | None) -> str:
@@ -10956,6 +12032,7 @@ class SessionTurnManager:
                 cancelled = True
                 raise
             finally:
+                await self._join_pending_native_start(turn_token)
                 await self._join_terminal_cleanup(turn_token)
                 sink = self.get_turn_sink(session_key)
                 settled_by = str((sink or {}).get("settled_by") or "")

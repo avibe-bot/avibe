@@ -52,6 +52,7 @@ let catalogReasoning: Record<string, { value: string; label: string }[]> = {
   // Haiku does not support reasoning effort.
   'claude-haiku-4': [],
 };
+let catalogEffortMenus: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }> | undefined;
 
 const API = {
   readModelHubAgentCatalogForModelPicker: () => Promise.resolve({ backend: 'claude', mode: 'direct' as const }),
@@ -73,6 +74,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => ({
       models: string[];
       modelLabels: Record<string, string>;
       reasoningOptions: Record<string, { value: string; label: string }[]>;
+      effortMenus?: Record<string, { omitted: string[]; not_on: Record<string, string[]>; aliases?: Record<string, string> }>;
       catalogRefreshPending: boolean;
     }) => void,
   ) => {
@@ -80,6 +82,7 @@ vi.mock('../../lib/backendModels', async (importOriginal) => ({
       models: catalogModels,
       modelLabels: catalogLabels,
       reasoningOptions: catalogReasoning,
+      ...(catalogEffortMenus ? { effortMenus: catalogEffortMenus } : {}),
       catalogRefreshPending: false,
     });
     return () => {};
@@ -198,7 +201,7 @@ const highlightedModel = () =>
   document.querySelector<HTMLElement>('[data-highlighted="true"]')?.getAttribute('data-model') ?? null;
 
 const checkedEffort = () => {
-  const group = screen.queryByRole('radiogroup', { name: /Effort|思考强度/ });
+  const group = screen.queryByRole('radiogroup', { name: /Effort|推理强度/ });
   if (!group) return null;
   const radio = within(group).getAllByRole('radio').find((el) => el.getAttribute('aria-checked') === 'true');
   return radio?.textContent ?? null;
@@ -653,5 +656,178 @@ describe('AgentRoutePicker keyboard model switching', () => {
     fireEvent.keyDown(surface, { code: 'Escape', key: 'Escape' });
     await waitFor(() => expect(pickerSurface()).toBeNull());
     expect(pickerTrigger().textContent).toContain('gemini-3.8-flash-high');
+  });
+
+  it('preserves raw aliased xhigh on keyboard no-op Enter and steps cleanly from its canonical high chip', async () => {
+    catalogModels = ['gemini-4-carbon', 'gemini-4-neon'];
+    catalogLabels = { 'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-neon': 'Gemini 4 Neon' };
+    catalogReasoning = {
+      'gemini-4-carbon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+      ],
+      'gemini-4-neon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+      ],
+    };
+    catalogEffortMenus = {
+      'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      'gemini-4-neon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+    };
+    const onPatch = vi.fn();
+    try {
+      render(
+        <ConversationHarness
+          initialRoute={{
+            agent_name: 'claude',
+            agent_id: 'agt-claude',
+            agent_backend: 'claude',
+            agent_variant: 'claude',
+            model: 'gemini-4-carbon',
+            reasoning_effort: 'xhigh',
+          }}
+          onPatch={onPatch}
+        />,
+      );
+
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const surface = pickerSurface()!;
+
+      // Only canonical High is checked; no duplicate Extra High or refusal warning.
+      expect(within(surface).getByRole('radio', { name: 'High' }).getAttribute('aria-checked')).toBe('true');
+      expect(within(surface).queryByRole('radio', { name: 'Extra High' })).toBeNull();
+
+      // Confirming with Enter without changing anything is a no-op, preserving raw saved `xhigh`.
+      fireEvent.keyDown(surface, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).not.toHaveBeenCalled();
+
+      // Stepping Left from the active canonical High lands on Medium and commits it cleanly.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const reopened = pickerSurface()!;
+      fireEvent.keyDown(reopened, { key: 'ArrowLeft' });
+      expect(within(reopened).getByRole('radio', { name: 'Medium' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(reopened, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenCalledWith({ reasoning_effort: 'medium' });
+
+      // Explicit-agent session inheriting Agent `xhigh` names the canonical alias target `Default (High)`.
+      cleanup();
+      render(
+        <MemoryRouter>
+          <I18nextProvider i18n={i18n}>
+            <BotsContext.Provider value={EMPTY_BOTS}>
+              <AgentRoutePicker
+                presentation="compact"
+                value={{
+                  agent_name: 'claude',
+                  agent_id: 'agt-claude',
+                  agent_backend: 'claude',
+                  agent_variant: 'claude',
+                  model: 'gemini-4-carbon',
+                  reasoning_effort: null,
+                }}
+                agents={[{ ...CLAUDE_AGENT, model: 'gemini-4-carbon', reasoning_effort: 'xhigh' }]}
+                onChange={vi.fn()}
+                shortcutEnabled
+              />
+            </BotsContext.Provider>
+          </I18nextProvider>
+        </MemoryRouter>,
+      );
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      expect(within(pickerSurface()!).getByRole('radio', { name: 'Default (High)' }).getAttribute('aria-checked')).toBe('true');
+    } finally {
+      catalogEffortMenus = undefined;
+    }
+  });
+
+  it('preserves raw xhigh across GPT -> Carbon -> GPT keyboard round-trip and displays canonical High on Carbon', async () => {
+    catalogModels = ['gpt-6-astra', 'gemini-4-carbon', 'gemini-basic'];
+    catalogLabels = {
+      'gpt-6-astra': 'GPT-6 Astra',
+      'gemini-4-carbon': 'Gemini 4 Carbon',
+      'gemini-basic': 'Gemini 4 Basic',
+    };
+    catalogReasoning = {
+      'gpt-6-astra': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+        { value: 'xhigh', label: 'Extra High' },
+      ],
+      'gemini-4-carbon': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+      ],
+      'gemini-basic': [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+      ],
+    };
+    catalogEffortMenus = {
+      'gpt-6-astra': { omitted: [], not_on: {} },
+      'gemini-4-carbon': { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+      'gemini-basic': { omitted: [], not_on: {} },
+    };
+    const onPatch = vi.fn();
+    try {
+      render(
+        <ConversationHarness
+          initialRoute={{
+            agent_name: 'claude',
+            agent_id: 'agt-claude',
+            agent_backend: 'claude',
+            agent_variant: 'claude',
+            model: 'gpt-6-astra',
+            reasoning_effort: 'xhigh',
+          }}
+          onPatch={onPatch}
+        />,
+      );
+
+      // GPT (xhigh) -> ArrowDown Carbon + Enter: preserves raw xhigh, shows High on Carbon.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const firstOpen = pickerSurface()!;
+      fireEvent.keyDown(firstOpen, { key: 'ArrowDown' });
+      expect(within(firstOpen).getByRole('radio', { name: 'High' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(firstOpen, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenNthCalledWith(1, { model: 'gemini-4-carbon' });
+      expect(pickerTrigger().textContent).toContain('High');
+      expect(pickerTrigger().textContent).not.toContain('Extra High');
+
+      // Reopen on Carbon -> ArrowUp GPT + Enter: restores Extra High because raw xhigh was never rewritten.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const secondOpen = pickerSurface()!;
+      expect(within(secondOpen).getByRole('radio', { name: 'High' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(secondOpen, { key: 'ArrowUp' });
+      expect(within(secondOpen).getByRole('radio', { name: 'Extra High' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.keyDown(secondOpen, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenNthCalledWith(2, { model: 'gpt-6-astra' });
+      expect(pickerTrigger().textContent).toContain('Extra High');
+
+      // Reopen on GPT -> ArrowDown x2 to incompatible Gemini 4 Basic + Enter: clears reasoning_effort.
+      fireEvent.keyDown(window, { code: 'Slash', key: '/', metaKey: true });
+      await waitFor(() => expect(pickerSurface()).not.toBeNull());
+      const thirdOpen = pickerSurface()!;
+      fireEvent.keyDown(thirdOpen, { key: 'ArrowDown' });
+      fireEvent.keyDown(thirdOpen, { key: 'ArrowDown' });
+      fireEvent.keyDown(thirdOpen, { key: 'Enter' });
+      await waitFor(() => expect(pickerSurface()).toBeNull());
+      expect(onPatch).toHaveBeenNthCalledWith(3, { model: 'gemini-basic', reasoning_effort: null });
+    } finally {
+      catalogEffortMenus = undefined;
+    }
   });
 });

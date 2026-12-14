@@ -407,19 +407,29 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     client, options = _client(tmp_path, role)
     path = f"/api/sessions/{session}/restore-points"
     routes = [(client.get, path), (client.post, path), (client.post, path + "/preview-return"),
-              (client.patch, path + "/p"), (client.delete, path + "/p")]
+              (client.post, path + "/return"), (client.patch, path + "/p"), (client.delete, path + "/p")]
     if role != "owner":
         for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
             response = method(url, **options)
             assert response.status_code == 403 and response.get_json()["code"] == "not_owner"
+        boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
+        assert "restore_points" not in boot
         return
     assert client.get(SETTING, **options).get_json() == {"enabled": False}
+    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
+        "enabled": False,
+        "return_available": False,
+    }
     ipc = AsyncMock(side_effect=AssertionError("no controller call while off"))
     monkeypatch.setattr(internal_client, "restore_points", ipc)
     for method, url in routes:
         assert method(url, **options).get_json()["code"] == "feature_off"
     ipc.assert_not_called()
     assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
+    assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["restore_points"] == {
+        "enabled": True,
+        "return_available": False,
+    }
     app = create_app(manager.controller)
 
     async def send(data):
@@ -434,11 +444,14 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     pid = saved["point_id"]
     item = client.get(path, **options).get_json()["points"][0]
     assert item["label"] is None and item["label_params"] == {} and item["kind"] == "manual" and item["created_at"]
-    assert client.post(path + "/return", json={"point_id": pid, "save_present": True}, **options).status_code in (404, 405)
+    payload = {"point_id": pid, "save_present": True}
+    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", False)
+    assert client.post(path + "/return", json=payload, **options).get_json() == {"ok": False, "code": "feature_off"}
+    monkeypatch.setattr(service, "RESTORE_POINT_RETURN_ENABLED", True)
     with engine.begin() as conn:
         _insert_session(conn, "ses_other", _SCOPES["avibe"])
     other = "/api/sessions/ses_other/restore-points"
-    for route, method, body in (("/preview-return", client.post, {"point_id": pid}),
+    for route, method, body in (("/preview-return", client.post, {"point_id": pid}), ("/return", client.post, payload),
                                 ("/" + pid, client.patch, {"label": "other"}), ("/" + pid, client.delete, {})):
         refused = method(other + route, json=body, **options)
         assert refused.status_code == 404 and refused.get_json()["code"] == "not_found"
@@ -456,6 +469,23 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     manager.in_flight[session] = object()
     assert client.post(path + "/preview-return", json={"point_id": pid}, **options).get_json()["busy_reason"] == "busy"
     manager.in_flight.clear()
+    assert client.post(path + "/return", json={"point_id": pid}, **options).status_code == 400
+    receipt = client.post(path + "/return", json=payload, **options).get_json()
+    assert receipt["ok"] and receipt["saved_point_id"] and receipt["present_is_point"]
+    assert "private fixture" not in json.dumps(receipt) and "second displayed" not in json.dumps(receipt)
+    assert next(p for p in receipt["points"] if p["current"])["id"] == pid
+    listing_path = f"/api/sessions/{session}/messages"
+    def texts():
+        return [m["text"] for m in client.get(listing_path, **options).get_json()["messages"]]
+    assert texts() == ["private fixture body"]
+    assert client.put(SETTING, json={"enabled": False}, **options).status_code == 200
+    assert client.post(path + "/return", json=payload, **options).get_json()["code"] == "feature_off"
+    assert texts() == ["private fixture body"]
+    assert client.put(SETTING, json={"enabled": True}, **options).status_code == 200
+    restored = client.post(path + "/return", json={**payload, "point_id": receipt["saved_point_id"]}, **options).get_json()
+    assert restored["ok"] and restored["saved_point_id"] is None
+    assert texts() == ["private fixture body", "second displayed input"]
+    assert client.delete(path + "/" + receipt["saved_point_id"], **options).get_json()["ok"]
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == session).values(status="archived"))
     assert client.get(path, **options).get_json()["points"][0]["id"] == pid

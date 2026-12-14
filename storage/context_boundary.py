@@ -22,6 +22,17 @@ class Boundary:
     event_id: str
     version_id: str
 
+    @classmethod
+    def from_row(cls, sid, row) -> Boundary:
+        event, seq, raw, visibility = row
+        data = json.loads(raw)
+        if visibility != 'context' or data.get('version') != 1 or not isinstance(data.get('version_id'), str):
+            raise ValueError('Invalid context return')
+        return cls(sid, seq, event, data['version_id'])
+
+    def includes(self, mid, seq, epoch, saved) -> bool:
+        return (seq or 0) > self.seq or mid in saved or (seq is None and epoch == self.event_id)
+
     def marker(self) -> ContextEntry:
         return ContextEntry(self.session_id, self.seq, "context_return", self.event_id,
                             payload={"version": 1, "version_id": self.version_id})
@@ -36,7 +47,7 @@ class Boundary:
 
 
 _SEEK = (
-    "SELECT id,context_seq,content_json,visibility FROM agent_events INDEXED BY ix_agent_events_session_type_context_seq "
+    "SELECT id,context_seq,content_json,visibility FROM main.agent_events INDEXED BY ix_agent_events_session_type_context_seq "
     "WHERE session_id = ? AND event_type = 'context_return' AND context_seq IS NOT NULL "
 )
 
@@ -49,10 +60,7 @@ def latest(conn: Connection, chain: Iterable[tuple[str, int | None]]) -> Boundar
             (member, bound) if bound is not None else (member,),
         ).first()
         if row:
-            data = json.loads(row.content_json)
-            if row.visibility != "context" or data.get("version") != 1 or not isinstance(data.get("version_id"), str):
-                raise ValueError("Invalid context return")
-            return Boundary(member, row.context_seq, row.id, data["version_id"])
+            return Boundary.from_row(member, row)
     return None
 
 
@@ -63,9 +71,9 @@ def bump_display(conn: Connection, sid: str | None) -> None:
     # A PK seek under BEGIN IMMEDIATE, not a count over the Session's lifetime.
     # Even an in-place promotion can change membership with no new context_seq.
     if sid and conn.exec_driver_sql(
-        "SELECT 1 FROM state_meta WHERE key=? AND value_json='true'", (SETTING_KEY,)
-    ).first() and conn.exec_driver_sql(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_display_heads'"
+    ).first() and conn.exec_driver_sql(
+        "SELECT 1 FROM state_meta WHERE key=? AND value_json='true'", (SETTING_KEY,)
     ).first():
         conn.exec_driver_sql(
             "INSERT INTO context_display_heads SELECT id,1 FROM agent_sessions WHERE id=? AND agent_backend='vibey' "
@@ -107,7 +115,7 @@ def display_rows(conn: Connection, sid: str, types):
         return list(rows.scalars())
     document, _ = boundary.read(conn)
     saved = set(document["display"])
-    return [mid for mid, seq, epoch in rows if mid in saved or (seq or 0) > boundary.seq or epoch == boundary.event_id]
+    return [mid for mid, seq, epoch in rows if boundary.includes(mid, seq, epoch, saved)]
 
 
 def base_rows(conn: Connection, chain, boundary: Boundary) -> dict[int, ContextEntry]:

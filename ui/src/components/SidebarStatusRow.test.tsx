@@ -12,6 +12,7 @@ import { useStatus, type RuntimeStatus } from '@/context/StatusContext';
 import { StatusProvider } from '@/context/StatusProvider';
 import { ServiceStartButton } from './ServiceStartButton';
 import { RunningStatus, SidebarStatusNotice, SidebarStatusRow } from './SidebarStatusRow';
+import { ChatOfflineNotice } from './workbench/ChatOfflineState';
 
 const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
@@ -216,5 +217,42 @@ describe('SidebarStatusRow startup refusal', () => {
     expect(sidebarButton.getAttribute('aria-busy')).toBeNull();
     expect(sidebarButton.querySelector('.animate-spin')).toBeNull();
     expect(screen.getByRole('alert').querySelector('p')?.textContent).toContain('1.6 GB');
+  });
+});
+
+describe('database_migrating neutral UI state', () => {
+  it('shows Starting and the shared sentence in en and zh for SidebarStatusRow and ChatOfflineNotice', () => {
+    const enI18n = makeI18n('en');
+    render(
+      <I18nextProvider i18n={enI18n}>
+        <SidebarStatusRow
+          status={<RunningStatus running={false} starting />}
+          version={<span>v3.2.12</span>}
+          notice={<SidebarStatusNotice tone="neutral" message={enI18n.t('common.databaseMigrating')} />}
+        />
+        <ChatOfflineNotice migrating />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(en.common.starting)).toBeTruthy();
+    expect(screen.queryByText(en.common.stopped)).toBeNull();
+    expect(screen.queryByText(en.chat.offline.notice)).toBeNull();
+    expect(screen.getAllByText(en.common.databaseMigrating)).toHaveLength(2);
+    cleanup();
+
+    const zhI18n = makeI18n('zh');
+    render(
+      <I18nextProvider i18n={zhI18n}>
+        <SidebarStatusRow
+          status={<RunningStatus running={false} starting />}
+          version={<span>v3.2.12</span>}
+          notice={<SidebarStatusNotice tone="neutral" message={zhI18n.t('common.databaseMigrating')} />}
+        />
+        <ChatOfflineNotice migrating />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(zh.common.starting)).toBeTruthy();
+    expect(screen.queryByText(zh.common.stopped)).toBeNull();
+    expect(screen.queryByText(zh.chat.offline.notice)).toBeNull();
+    expect(screen.getAllByText(zh.common.databaseMigrating)).toHaveLength(2);
   });
 });

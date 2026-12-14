@@ -664,11 +664,19 @@ const MessageRowInner = memo(function MessageRowInner({
           {bodyNode}
           {attachmentsNode}
         </div>
-        {/* A spoken message says so under its bubble (ui/design: mobile/main-bot-voice/i-conversation). */}
-        {isVoiceMessage(message.metadata) ? (
+        {/* A spoken or context-edited message says so under its bubble. */}
+        {isVoiceMessage(message.metadata) || message.edited === true ? (
           <div className="flex items-center gap-1.5">
             {senderHead ? null : time}
-            <VoiceMark />
+            {isVoiceMessage(message.metadata) && <VoiceMark />}
+            {message.edited === true && (
+              <span
+                data-message-edited=""
+                className="rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
+              >
+                {t('chat.messageEditedTag')}
+              </span>
+            )}
           </div>
         ) : senderHead ? null : time}
       </div>
@@ -812,6 +820,14 @@ const MessageRowInner = memo(function MessageRowInner({
             className="rounded border border-border/80 bg-foreground/[0.03] px-1.5 py-px text-[10px] leading-tight text-muted"
           >
             {t('chat.midTurnReplyTag')}
+          </span>
+        )}
+        {message.edited === true && (
+          <span
+            data-message-edited=""
+            className="rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
+          >
+            {t('chat.messageEditedTag')}
           </span>
         )}
       </div>

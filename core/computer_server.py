@@ -33,10 +33,14 @@ if __package__ in {None, ""}:
 from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import translate_computer_error
 from vibe.i18n import t as i18n_t
+from core.computer_cli import session_cli_arguments_allowed
 from core.computer_use import (
+    COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
     ComputerUseState,
+    ComputerUseStateError,
     ComputerUseStatus,
+    ToolSnapshot,
     computer_use_state_path,
     effective_computer_use_status,
     read_computer_use_state,
@@ -515,12 +519,25 @@ class _SessionState:
     element_token_windows: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
-def _load_snapshot(
-    state_path: Path,
-) -> tuple[list[dict[str, Any]], set[str], frozenset[str]]:
+_SurfaceKey = tuple[tuple[str, int], ToolSnapshot]
+
+
+@dataclass(frozen=True)
+class _ToolSurface:
+    key: _SurfaceKey
+    tools: list[dict[str, Any]]
+    accepts_session: frozenset[str]
+    names: frozenset[str]
+
+
+def _require_state(state_path: Path) -> ComputerUseState:
     state = read_computer_use_state(state_path)
     if state is None:
         raise RuntimeError("computer-use state is missing")
+    return state
+
+
+def _load_snapshot(state: ComputerUseState) -> _ToolSurface:
     try:
         snapshot_bytes = state.tool_snapshot.path.read_bytes()
     except OSError as exc:
@@ -546,6 +563,11 @@ def _load_snapshot(
             raise RuntimeError("computer-use tool snapshot contains a non-object tool")
         tool = deepcopy(source)
         name = str(tool["name"])
+        if name in COMPUTER_USE_AGENT_FORBIDDEN_TOOLS:
+            # The driver may still ship a user-owned control, such as cursor
+            # visibility. An Agent reaches this server only, so it is never
+            # advertised or callable from any entry.
+            continue
         if name == "invoke_menu" and _windows_host():
             continue
         schema = tool.get("inputSchema")
@@ -571,7 +593,12 @@ def _load_snapshot(
         schema["required"] = [*dict.fromkeys([*required, "session"])]
         tool.pop("outputSchema", None)
         advertised.append(tool)
-    return advertised, accepted_session, frozenset(tool["name"] for tool in advertised)
+    return _ToolSurface(
+        (state.daemon_key, state.tool_snapshot),
+        advertised,
+        frozenset(accepted_session),
+        frozenset(tool["name"] for tool in advertised),
+    )
 
 
 def _bounded_diagnostic(value: Any) -> str | None:
@@ -1091,55 +1118,68 @@ class ComputerUseServer:
     ) -> None:
         self._state_path = state_path or computer_use_state_path()
         _remove_legacy_lease_files(self._state_path.parent)
-        (
-            self._tools,
-            self._upstream_accepts_session,
-            self._tool_names,
-        ) = _load_snapshot(self._state_path)
+        # Construction is synchronous, so this first read is the only one that
+        # may block its caller. Every later read happens off the event loop.
+        self._surface = _load_snapshot(_require_state(self._state_path))
         self._status_reader = status_reader or (
             lambda: effective_computer_use_status(state_path=self._state_path)
         )
         self._upstream_factory = upstream_factory
         self._target_lock_manager = target_lock_manager or _TargetLockManager()
         self._upstream: Upstream | None = None
-        self._upstream_daemon_key: tuple[str, int] | None = None
+        self._upstream_key: _SurfaceKey | None = None
         self._upstream_lock = asyncio.Lock()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, _SessionState] = {}
 
-    @property
-    def tools(self) -> list[dict[str, Any]]:
-        return deepcopy(self._tools)
+    def _surface_for(self, state: ComputerUseState) -> _ToolSurface:
+        """Reload the checked snapshot when the published daemon changes.
 
-    def _current_ready_daemon_key(self) -> tuple[str, int] | None:
+        Blocking: reads and hashes the snapshot file, so call it from a worker
+        thread, never directly on the event loop.
+        """
+        surface = self._surface
+        if surface.key != (state.daemon_key, state.tool_snapshot):
+            surface = self._surface = _load_snapshot(state)
+        return surface
+
+    def _published_tools(self) -> list[dict[str, Any]]:
+        """Blocking. Discovery reads the published file, not a live proxy."""
+        try:
+            state = read_computer_use_state(self._state_path)
+            return deepcopy(self._surface_for(state).tools) if state is not None else []
+        except (OSError, RuntimeError, ComputerUseStateError):
+            return []
+
+    async def tools(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._published_tools)
+
+    def _revalidate_daemon_key(self, expected: _SurfaceKey) -> None:
         status = self._status_reader()
-        if status.status != "ready" or status.state is None:
-            return None
-        return status.state.daemon_key
-
-    def _revalidate_daemon_key(self, expected: tuple[str, int]) -> None:
-        if self._current_ready_daemon_key() != expected:
+        state = status.state
+        current = None if state is None else (state.daemon_key, state.tool_snapshot)
+        if status.status != "ready" or current != expected:
             raise _DaemonGenerationChanged(
                 "computer-use daemon generation changed before forwarding"
             )
 
     async def _ensure_upstream(self, state: ComputerUseState) -> Upstream:
         async with self._upstream_lock:
-            daemon_key = state.daemon_key
+            key = (state.daemon_key, state.tool_snapshot)
             if (
                 self._upstream is not None
                 and self._upstream.alive
-                and self._upstream_daemon_key == daemon_key
+                and self._upstream_key == key
             ):
                 return self._upstream
             previous = self._upstream
             self._upstream = None
-            self._upstream_daemon_key = None
+            self._upstream_key = None
             if previous is not None:
                 await previous.close()
             upstream = await self._upstream_factory(state)
             self._upstream = upstream
-            self._upstream_daemon_key = daemon_key
+            self._upstream_key = key
             for session_state in self._sessions.values():
                 session_state.active_proxy_serial = None
                 session_state.active_daemon_key = None
@@ -1154,7 +1194,7 @@ class ComputerUseServer:
             current = self._upstream is upstream
             if current:
                 self._upstream = None
-                self._upstream_daemon_key = None
+                self._upstream_key = None
                 for session_state in self._sessions.values():
                     session_state.active_proxy_serial = None
                     session_state.active_daemon_key = None
@@ -1312,7 +1352,8 @@ class ComputerUseServer:
                 dispatched=False,
             )
         session = session.strip()
-        if name not in self._tool_names or (name == "invoke_menu" and _windows_host()):
+        # Snapshot membership is checked per admission attempt below.
+        if name == "invoke_menu" and _windows_host():
             return _error_result("unknown_tool", dispatched=False, tool=name)
         if not isinstance(arguments, dict):
             return _error_result(
@@ -1320,6 +1361,12 @@ class ComputerUseServer:
                 "Tool arguments must be an object.",
                 dispatched=False,
             )
+        # The same allowlist the HTTP route rejects with, so an MCP or direct
+        # caller cannot pass fields the CLI route already denies. It never
+        # applies to legacy tools, and the trusted session proved above is not
+        # one of its fields.
+        if not session_cli_arguments_allowed(name, arguments):
+            return _error_result("invalid_arguments", dispatched=False)
         parsed_handle = None
         if handle_descriptor is not _NO_SCRIPT_HANDLE:
             try:
@@ -1363,6 +1410,19 @@ class ComputerUseServer:
                             reason=status.reason,
                         )
                     state = status.state
+                    # Pin membership and wire schema together on every attempt,
+                    # including a reconnect or a driver-session revival.
+                    try:
+                        surface = await asyncio.to_thread(self._surface_for, state)
+                    except RuntimeError:
+                        return _error_result(
+                            "computer_use_unavailable",
+                            dispatched=False,
+                            status="unavailable",
+                            reason="snapshot_invalid",
+                        )
+                    if name not in surface.names:
+                        return _error_result("unknown_tool", dispatched=False, tool=name)
                     if launch_path is None and name == "launch_app" and _windows_host():
                         launch_path = await asyncio.to_thread(
                             _windows_executable_path, arguments.get("path")
@@ -1370,7 +1430,7 @@ class ComputerUseServer:
                     upstream = await self._ensure_upstream(state)
                     await asyncio.to_thread(
                         self._revalidate_daemon_key,
-                        state.daemon_key,
+                        surface.key,
                     )
                     session_state = self._sessions.setdefault(
                         session,
@@ -1392,7 +1452,7 @@ class ComputerUseServer:
                                 **discovery_arguments,
                                 "session": session,
                             }
-                            if discovery_tool not in self._upstream_accepts_session:
+                            if discovery_tool not in surface.accepts_session:
                                 forwarded_discovery.pop("session", None)
                             discovered = await self._upstream_call(
                                 upstream,
@@ -1433,7 +1493,7 @@ class ComputerUseServer:
                     if launch_path is not None:
                         forwarded["path"] = launch_path
                     forwarded["session"] = session
-                    if name not in self._upstream_accepts_session:
+                    if name not in surface.accepts_session:
                         forwarded.pop("session", None)
 
                     target_lock = await self._target_lock_manager.acquire(
@@ -1445,7 +1505,7 @@ class ComputerUseServer:
                     async with target_lock:
                         await asyncio.to_thread(
                             self._revalidate_daemon_key,
-                            state.daemon_key,
+                            surface.key,
                         )
                         pre_forward = False
                         result = await self._upstream_call(
@@ -1631,7 +1691,7 @@ class ComputerUseServer:
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": {"tools": self.tools},
+                "result": {"tools": await self.tools()},
             }
         if method == "tools/call":
             params = message.get("params")
@@ -1661,7 +1721,7 @@ class ComputerUseServer:
         async with self._upstream_lock:
             upstream = self._upstream
             self._upstream = None
-            self._upstream_daemon_key = None
+            self._upstream_key = None
         if upstream is not None:
             await upstream.close()
 
