@@ -797,6 +797,51 @@ def test_ios_gate_selects_only_the_pinned_simulator(tmp_path: Path, inventory: s
         assert f"No available iPhone 18 Pro simulator for {pinned}" in result.stderr
 
 
+def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention() -> None:
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
+    )
+    build_steps = workflow["jobs"]["gate-build"]["steps"]
+    cache_steps = [
+        (index, step) for index, step in enumerate(build_steps)
+        if step.get("uses", "").startswith("actions/cache@")
+    ]
+    assert len(cache_steps) == 1
+    cache_index, cache_step = cache_steps[0]
+    assert cache_step["uses"] == "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    assert cache_step["with"] == {
+        "path": "ios/Avibe/IrohLib",
+        "key": "ios-iroh-app-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/iroh-apple/release.json') }}",
+    }
+    assert "restore-keys" not in cache_step["with"]
+
+    def step_index(steps: list[dict], name: str) -> int:
+        return next(index for index, step in enumerate(steps) if step.get("name") == name)
+
+    prepare_index = step_index(build_steps, "Prepare published iroh App artifact")
+    build_select_index = step_index(build_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
+    build_early_boot_index = step_index(build_steps, "Request early simulator boot")
+    build_schemes_index = step_index(build_steps, "Build both simulator test schemes once")
+    build_boot_index = step_index(build_steps, "Boot the pinned simulator")
+
+    assert cache_index + 1 == prepare_index
+    assert prepare_index < build_select_index
+    assert build_select_index + 1 == build_early_boot_index
+    assert build_early_boot_index < build_schemes_index < build_boot_index
+
+    shard_steps = workflow["jobs"]["gate-shard"]["steps"]
+    shard_download_products = step_index(shard_steps, "Download prebuilt test products and gate plan")
+    shard_inspect_node = step_index(shard_steps, "Inspect shard Node fixture requirement")
+    shard_download_node = step_index(shard_steps, "Download sealed pinned Node fixture bundle (consumer shard only)")
+    shard_select_index = step_index(shard_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
+    shard_early_boot_index = step_index(shard_steps, "Request early simulator boot")
+    shard_boot_index = step_index(shard_steps, "Boot the pinned simulator")
+
+    assert shard_download_products < shard_inspect_node < shard_download_node < shard_select_index
+    assert shard_select_index + 1 == shard_early_boot_index
+    assert shard_early_boot_index < shard_boot_index
+
+
 @pytest.mark.parametrize("pin_state", ["pending", "published"])
 def test_xcode_mobile_bundle_guard_is_actionable_and_checks_vite_assets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_state: str,
