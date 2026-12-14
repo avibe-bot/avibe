@@ -64,6 +64,7 @@ _SCRUBBED_GIT_ENV = {
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
@@ -462,8 +463,11 @@ class ShowGitRepository:
             subject = "out-of-band changes" if checkpoint == PRE_TURN else sanitize_checkpoint_subject(message)
             created = self._commit_if_dirty(subject, run_id=run_id, checkpoint=checkpoint)
 
-        self._prune_if_needed()
-        self._record_main_anchor()
+        try:
+            self._maintain_if_needed()
+        finally:
+            # A successful checkpoint must remain the recovery point even if maintenance fails.
+            self._record_main_anchor()
         return created
 
     def _workspace_ownership(self) -> tuple[bool, bool]:
@@ -595,7 +599,7 @@ class ShowGitRepository:
             return False
         raise ShowGitError(result.stderr.strip() or result.stdout.strip() or "failed to commit Show Page checkpoint")
 
-    def _prune_if_needed(self) -> None:
+    def _maintain_if_needed(self) -> None:
         if not self._has_commits():
             return
         count_result = self._run_checked(["rev-list", "--count", "refs/heads/main"])
@@ -606,23 +610,24 @@ class ShowGitRepository:
         if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
             return
 
-        remotes = self._run_checked(["remote"])
-        if remotes.stdout.strip():
-            self._run_checked(["gc"], timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS)
+        # The bundled Git disables `remote`. Read all remote subsections, including
+        # repository includes and worktree config (global/system config is scrubbed).
+        remotes = self._run(["config", "--name-only", "--get-regexp", r"^remote\..+\."], check=False)
+        if remotes.returncode == 1:
+            # A size or count threshold alone is not permission to discard restore history.
             return
+        if remotes.returncode != 0:
+            raise ShowGitError(remotes.stderr.strip() or "failed to check Show Page checkpoint remotes")
 
-        old_head = self._run_checked(["rev-parse", "refs/heads/main"]).stdout.strip()
-        tree = self._run_checked(["rev-parse", "refs/heads/main^{tree}"]).stdout.strip()
-        message = self._run_checked(["log", "-1", "--format=%B", "refs/heads/main"]).stdout.rstrip()
-        baseline = self._run_checked(["commit-tree", tree], input_text=message + "\n").stdout.strip()
-        self._run_checked(["update-ref", "refs/heads/main", baseline, old_head])
-
-        refs = self._run_checked(["for-each-ref", "--format=%(refname)"]).stdout.splitlines()
-        for ref in refs:
-            if ref and ref != "refs/heads/main":
-                self._run_checked(["update-ref", "-d", ref])
-        self._run_checked(["reflog", "expire", "--expire=now", "--all"])
-        self._run_checked(["gc", "--prune=now"], timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS)
+        self._run_checked(
+            [
+                "-c", "gc.reflogExpire=never",
+                "-c", "gc.reflogExpireUnreachable=never",
+                "-c", "gc.worktreePruneExpire=never",
+                "gc", "--no-prune",
+            ],
+            timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
+        )
 
     def _gitdir_size_at_most(self, limit: int) -> bool:
         total = 0
@@ -667,8 +672,11 @@ class ShowGitRepository:
                 check=False,
                 capture_output=True,
                 text=True,
+                # Git names are bytes. A multibyte locale can make config's regexp
+                # silently miss a remote, and its key need not decode as UTF-8.
+                errors="surrogateescape",
                 input=input_text,
-                env=_git_environment(),
+                env={**_git_environment(), "LC_ALL": "C"},
                 timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError) as exc:

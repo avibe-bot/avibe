@@ -805,6 +805,10 @@ def http_authorization_policy(
         return HttpAuthorizationPolicy("viewer")
     if _http_rule_matches(normalized_method, path, _OWNER_ONLY_VAULT_HTTP_RULES):
         return HttpAuthorizationPolicy("owner")
+    if normalized_method in {"GET", "HEAD", "OPTIONS"} and path == "/api/vault/agent/status":
+        # Host process facts (resident avault PID, verified digest, socket match):
+        # local or signed-in Owner only, never remote Member or Viewer callers.
+        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _MEMBER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("member")
     if _path_in_namespaces(path, (_REMOTE_ACCESS_HTTP_NAMESPACE,)):

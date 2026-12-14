@@ -232,6 +232,12 @@ class _UIApp(CompatApp):
     """Backstop for middleware denials and framework errors that bypass after_request."""
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            from vibe.ui_browser_channel_routes import refuse_upgrade
+
+            if refuse_upgrade(scope):
+                await send({"type": "websocket.close", "code": 1008})
+                return
         if device_channel_release.SHIPS_V1:
             from vibe.ui_device_channel_routes import guard_workbench_document
             send = guard_workbench_document(scope, send)
@@ -250,6 +256,9 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
+    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+        from vibe.ui_browser_channel_routes import register_browser_channel_routes
+        register_browser_channel_routes(app)
 register_mobile_routes(app)
 register_connection_routes(app)
 register_assistant_routes(app)
@@ -879,8 +888,13 @@ def _ensure_csrf_cookie(response: Response) -> Response:
     return response
 
 
-def _load_remote_access_config() -> V2Config | None:
+def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
     try:
+        if not recover:
+            config_path = paths.get_config_path()
+            if not config_path.exists():
+                return None
+            return V2Config.load(config_path, persist_migrations=False, recover=False)
         from core.services import settings as settings_service
 
         return settings_service.load_config()
@@ -2646,12 +2660,21 @@ def enforce_remote_access_cookie():
     if http_authorization_policy(request.method, request.path).direct_loopback_only:
         if not _is_direct_loopback_connection():
             return jsonify({"ok": False, "error": "direct_loopback_required"}), 403
-    if request.method == "GET" and request.path == "/health" and _is_direct_loopback_connection():
+    if (
+        request.method == "GET"
+        and request.path in {"/health", "/api/vault/agent/status"}
+        and _is_direct_loopback_connection()
+    ):
         from vibe.authorization import instance_owner_context
 
         g.authorization_context = instance_owner_context()
         return None
-    config = _load_remote_access_config()
+    non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
+    config = (
+        _load_remote_access_config(recover=False)
+        if non_recovering_status_read
+        else _load_remote_access_config()
+    )
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
@@ -2670,7 +2693,11 @@ def enforce_remote_access_cookie():
     channel_route = False
     if device_channel_release.SHIPS_V1:
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
-        channel_route = (request.method, request.path) in CHANNEL_NATIVE_ROUTES
+        from vibe.ui_browser_channel_routes import TICKET_ROUTE
+        route = (request.method, request.path)
+        channel_route = route in CHANNEL_NATIVE_ROUTES or (
+            device_channel_release.SHIPS_BROWSER_CONNECTION and route == TICKET_ROUTE
+        )
     if channel_route or is_device_route(request.method, request.path):
         if channel_route:
             canonical = (request._request.scope.get('raw_path') == request.path.encode('ascii')
@@ -3954,7 +3981,14 @@ class _SetupNetworkMiddleware:
         ):
             scope = {**scope, "scheme": "wss" if scope["type"] == "websocket" else "https"}
 
-        config, state = await asyncio.to_thread(position_snapshot)
+        non_recovering_status_read = (
+            scope["type"] == "http"
+            and scope.get("method") == "GET"
+            and scope.get("path") == "/api/vault/agent/status"
+        )
+        config, state = await asyncio.to_thread(
+            lambda: position_snapshot(recover=not non_recovering_status_read)
+        )
         name = _websocket_normalized_host(conn)
         if state is not BindingState.UNBOUND and config is not None and _remote_access_host_allowed(config, name):
             # The signed route handles its own role, expiry and revocation.
@@ -5567,13 +5601,61 @@ async def _proxy_show_runtime_websocket(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def _can_read_vault_agent_status() -> bool:
+    """Admit only direct loopback callers or signed-in remote Owners.
+
+    Rejects synthetic Owner contexts granted to unauthenticated public-origin
+    proxy visitors or unbound LAN setup hosts.
+    """
+    authorization_context = _request_authorization_context()
+    if authorization_context is None or not authorization_context.is_instance_owner:
+        return False
+    if authorization_context.is_remote:
+        return bool(authorization_context.subject)
+    return _is_direct_loopback_connection()
+
+
+def _filter_doctor_report_for_caller(report: Any, *, allow_vault_agent: bool) -> Any:
+    """Strip Owner-only resident helper diagnostics from Doctor reports for other callers."""
+    if allow_vault_agent or not isinstance(report, dict) or not isinstance(report.get("groups"), list):
+        return report
+    filtered_groups: list[dict[str, Any]] = []
+    summary = {"pass": 0, "warn": 0, "fail": 0}
+    for group in report["groups"]:
+        if not isinstance(group, dict):
+            continue
+        raw_items = group.get("items")
+        if not isinstance(raw_items, list):
+            filtered_groups.append(group)
+            continue
+        kept_items = [
+            item
+            for item in raw_items
+            if not (isinstance(item, dict) and str(item.get("code") or "").startswith("vault.agent."))
+        ]
+        if not kept_items and raw_items:
+            continue
+        for item in kept_items:
+            if isinstance(item, dict):
+                status = item.get("status")
+                if status in summary:
+                    summary[status] += 1
+        filtered_groups.append({**group, "items": kept_items})
+    return {
+        **report,
+        "groups": filtered_groups,
+        "summary": summary,
+        "ok": summary["fail"] == 0,
+    }
+
+
 @app.route("/api/doctor", methods=["GET"])
 def doctor_get():
     payload = {}
     doctor_path = paths.get_runtime_doctor_path()
     if doctor_path.exists():
         payload = json.loads(doctor_path.read_text(encoding="utf-8"))
-    return jsonify(payload)
+    return jsonify(_filter_doctor_report_for_caller(payload, allow_vault_agent=_can_read_vault_agent_status()))
 
 
 @app.route("/api/config", methods=["GET"])
@@ -6278,6 +6360,17 @@ def vault_agent_pubkey_get():
         return jsonify(api.get_vault_agent_pubkey())
     except ValueError as exc:
         return _vault_error_response(exc)
+
+
+@app.route("/api/vault/agent/status", methods=["GET"])
+def vault_agent_status_get():
+    from vibe import api
+
+    if not _can_read_vault_agent_status():
+        return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
+    response = jsonify(api.get_vault_agent_status())
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/macos/login-session", methods=["GET"])
@@ -11117,7 +11210,7 @@ def doctor_post():
     payload = request.json or {}
     deep = _parse_explicit_bool(payload.get("deep")) or _parse_explicit_bool(request.args.get("deep"))
     result = _doctor(deep=deep, language=settings_service.load_config_or_default().language)
-    return jsonify(result)
+    return jsonify(_filter_doctor_report_for_caller(result, allow_vault_agent=_can_read_vault_agent_status()))
 
 
 @app.route("/api/logs", methods=["POST"])

@@ -8,11 +8,17 @@ import { nativeDirectPathReported, onNativeDirectPreference, readNativeDirectPat
 const DIRECT_PATH_REREAD_MS = 5_000;
 
 /**
- * The App's own direct path, read for display; re-read when it changes, and, from an App that
- * reports its path, every few seconds while the page is shown.
+ * The App's own direct path, read for display, together with whether the first read has settled.
+ * Re-reads when it changes, and, from an App that reports its path, every few seconds while shown.
  */
-export function useNativeDirectPath(pageVia: LiveStreamVia): NativeDirectPathSnapshot | null {
-  const [snapshot, setSnapshot] = useState<NativeDirectPathSnapshot | null>(null);
+export function useNativeDirectPathState(pageVia: LiveStreamVia): {
+  snapshot: NativeDirectPathSnapshot | null;
+  settled: boolean;
+} {
+  const [state, setState] = useState<{ snapshot: NativeDirectPathSnapshot | null; settled: boolean }>({
+    snapshot: null,
+    settled: false,
+  });
   useEffect(() => {
     let alive = true;
     let latest = 0;
@@ -20,7 +26,7 @@ export function useNativeDirectPath(pageVia: LiveStreamVia): NativeDirectPathSna
       // Only the latest read is shown, whatever order the answers come back in.
       const mine = ++latest;
       void readNativeDirectPath().then((next) => {
-        if (alive && mine === latest) setSnapshot(next);
+        if (alive && mine === latest) setState({ snapshot: next, settled: true });
       });
     };
     read();
@@ -36,5 +42,13 @@ export function useNativeDirectPath(pageVia: LiveStreamVia): NativeDirectPathSna
       if (timer !== null) window.clearInterval(timer);
     };
   }, [pageVia]);
-  return snapshot;
+  return state;
+}
+
+/**
+ * The App's own direct path, read for display; re-read when it changes, and, from an App that
+ * reports its path, every few seconds while the page is shown.
+ */
+export function useNativeDirectPath(pageVia: LiveStreamVia): NativeDirectPathSnapshot | null {
+  return useNativeDirectPathState(pageVia).snapshot;
 }

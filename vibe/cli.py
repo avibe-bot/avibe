@@ -10502,6 +10502,181 @@ def _add_dependency_download_failure(
         )
 
 
+def _vault_agent_doctor_items(*, language: str = "en") -> list[dict]:
+    """Read-only Vault resident helper diagnostics for ``vibe doctor``."""
+    from vibe import api
+
+    items: list[dict] = []
+    try:
+        agent_status = api.get_vault_agent_status()
+    except Exception as exc:  # noqa: BLE001
+        _add_doctor_item(
+            items,
+            "warn",
+            i18n_t("doctor.item.vaultAgentStatusFailed", language, reason=exc),
+            code="vault.agent.status_failed",
+        )
+        return items
+
+    binary_verified = bool(agent_status.get("binary_verified"))
+    managed_unverified = bool(agent_status.get("managed_binary_unverified"))
+    verified_version = agent_status.get("verified_version")
+    verified_sha256 = agent_status.get("verified_sha256")
+    verified_path = agent_status.get("verified_path")
+
+    if binary_verified and verified_version and verified_sha256:
+        _add_doctor_item(
+            items,
+            "pass",
+            i18n_t(
+                "doctor.item.vaultAgentBinaryVerified",
+                language,
+                version=verified_version,
+                sha256=verified_sha256,
+            ),
+            code="vault.agent.binary.verified",
+            binary_verified=True,
+            verified_version=verified_version,
+            verified_sha256=verified_sha256,
+            verified_path=verified_path,
+        )
+    elif managed_unverified:
+        _add_doctor_item(
+            items,
+            "warn",
+            i18n_t("doctor.item.vaultAgentBinaryUnverified", language),
+            i18n_t("doctor.action.vaultAgentBinaryRepair", language),
+            code="vault.agent.binary.unverified",
+            repair_target="avault",
+            repair_risk="medium",
+            binary_verified=False,
+            managed_binary_unverified=True,
+        )
+    else:
+        _add_doctor_item(
+            items,
+            "warn",
+            i18n_t("doctor.item.vaultAgentBinaryMissing", language),
+            i18n_t("doctor.action.vaultAgentBinaryRepair", language),
+            code="vault.agent.binary.missing",
+            repair_target="avault",
+            repair_risk="medium",
+            binary_verified=False,
+            managed_binary_unverified=False,
+        )
+
+    resident_details = {
+        "agent_status": agent_status.get("status"),
+        "supported": agent_status.get("supported"),
+        "running": agent_status.get("running"),
+        "pid": agent_status.get("pid"),
+        "socket_present": agent_status.get("socket_present"),
+        "sidecar_present": agent_status.get("sidecar_present"),
+        "sidecar_matches_verified_binary": agent_status.get("sidecar_matches_verified_binary"),
+        "peer_matches_sidecar": agent_status.get("peer_matches_sidecar"),
+        "peer_matches_verified_binary": agent_status.get("peer_matches_verified_binary"),
+        "matches_verified_binary": agent_status.get("matches_verified_binary"),
+    }
+
+    if not agent_status.get("supported"):
+        _add_doctor_item(
+            items,
+            "pass",
+            i18n_t("doctor.item.vaultAgentUnsupported", language),
+            code="vault.agent.unsupported",
+            **resident_details,
+        )
+        return items
+
+    state = str(agent_status.get("status") or "")
+    if state == "untrusted_socket_path":
+        _add_doctor_item(
+            items,
+            "fail",
+            i18n_t("doctor.item.vaultAgentUntrustedSocket", language),
+            i18n_t("doctor.action.vaultAgentUntrustedSocket", language),
+            code="vault.agent.untrusted_socket_path",
+            **resident_details,
+        )
+    elif not agent_status.get("running"):
+        if state == "probe_failed":
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentProbeFailed", language),
+                code="vault.agent.probe_failed",
+                **resident_details,
+            )
+        else:
+            _add_doctor_item(
+                items,
+                "pass",
+                i18n_t("doctor.item.vaultAgentNotRunning", language),
+                code="vault.agent.not_running",
+                **resident_details,
+            )
+    else:
+        pid = agent_status.get("pid")
+        if agent_status.get("matches_verified_binary") is True and pid is not None:
+            _add_doctor_item(
+                items,
+                "pass",
+                i18n_t("doctor.item.vaultAgentMatched", language, pid=pid),
+                code="vault.agent.ready",
+                **resident_details,
+            )
+        elif pid is None:
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentPeerUnattested", language),
+                code="vault.agent.peer_unattested",
+                **resident_details,
+            )
+        elif state == "probe_failed":
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentPeerProbeFailed", language, pid=pid),
+                code="vault.agent.peer_probe_failed",
+                **resident_details,
+            )
+        elif not binary_verified:
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentListeningBinaryUnverified", language, pid=pid),
+                code="vault.agent.binary_unverified",
+                **resident_details,
+            )
+        elif not agent_status.get("sidecar_present"):
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentSidecarMissing", language, pid=pid),
+                code="vault.agent.sidecar_missing",
+                **resident_details,
+            )
+        elif agent_status.get("sidecar_matches_verified_binary") is not True:
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentSidecarMismatch", language, pid=pid),
+                code="vault.agent.sidecar_mismatch",
+                **resident_details,
+            )
+        else:
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.vaultAgentPeerMismatch", language, pid=pid),
+                code="vault.agent.peer_mismatch",
+                **resident_details,
+            )
+
+    return items
+
+
 def _managed_dependencies_doctor_items(*, language: str = "en", deep: bool = False) -> list[dict]:
     from vibe import api
     from core.dependency_network import probe_url
@@ -11502,6 +11677,13 @@ def _doctor(*, deep: bool = False, language: str = "en"):
         if status in summary:
             summary[status] += 1
     groups.append({"name": i18n_t("doctor.group.dependencies", language), "items": dependency_items})
+
+    vault_agent_items = _vault_agent_doctor_items(language=language)
+    for item in vault_agent_items:
+        status = item.get("status")
+        if status in summary:
+            summary[status] += 1
+    groups.append({"name": i18n_t("doctor.group.vaultResidentHelper", language), "items": vault_agent_items})
 
     local_cli_items = [*_stable_launcher_items(language=language), *_local_cli_installation_items(language=language)]
     for item in local_cli_items:

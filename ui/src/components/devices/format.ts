@@ -69,6 +69,7 @@ const pathKeys = {
   relay: 'remoteAccess.direct.usingRelay',
   lan: 'remoteAccess.direct.usingLan',
   punched: 'remoteAccess.direct.usingPunched',
+  direct: 'remoteAccess.direct.usingDirect',
 } as const satisfies Record<PathKind, TranslationKey>;
 
 export const pathName = (t: TFunction, path: PathKind) => t(pathKeys[path]);
@@ -77,7 +78,7 @@ export const pathName = (t: TFunction, path: PathKind) => t(pathKeys[path]);
 export function connectionText(t: TFunction, connection: DeviceConnection, withDetail: boolean): string {
   let text = connection.path ? pathName(t, connection.path) : t('devices.list.online');
   if (!withDetail) return text;
-  if (connection.family && (connection.path === 'lan' || connection.path === 'punched')) {
+  if (connection.family && (connection.path === 'lan' || connection.path === 'punched' || connection.path === 'direct')) {
     const family = t(connection.family === 'ipv4' ? 'remoteAccess.direct.familyIpv4' : 'remoteAccess.direct.familyIpv6');
     text = t('remoteAccess.direct.withDetail', { path: text, detail: family });
   }

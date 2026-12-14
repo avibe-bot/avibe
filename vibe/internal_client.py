@@ -1569,3 +1569,42 @@ def health_sync(
             return resp.status_code == 200 and (resp.json() or {}).get("ok") is True
     except Exception:
         return False
+
+
+async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Use the same authenticated, instance-fenced IPC as other controller calls."""
+    endpoint = await _resolve_endpoint_async(None)
+    async with httpx.AsyncClient(
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+        timeout=httpx.Timeout(20.0, connect=5.0),
+    ) as client:
+        response = await client.post(f"/internal/browser-channel/{operation}", json=data)
+        return _browser_channel_response(response, endpoint)
+
+
+async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+    endpoint = await _resolve_endpoint_async(None)
+    async with httpx.AsyncClient(
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+        timeout=httpx.Timeout(None, connect=5.0),
+    ) as client:
+        async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket}) as response:
+            _validate_response(response, endpoint)
+            if response.status_code != 200:
+                await response.aread()
+                _browser_channel_response(response, endpoint)
+            async for line in response.aiter_lines():
+                yield json.loads(line)
+
+
+def _browser_channel_response(response, endpoint):
+    from core.mobile_health_contract import MobileError
+
+    _validate_response(response, endpoint)
+    if response.status_code != 200:
+        try:
+            code = response.json().get("code", "device_channel_not_ready")
+        except ValueError:
+            code = "device_channel_not_ready"
+        raise MobileError(code, response.status_code)
+    return response.json()
