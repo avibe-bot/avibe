@@ -3841,10 +3841,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         sqlite_engine = getattr(session_turns, "_sqlite_engine", None)
         if not (callable(schema_available) and callable(sqlite_engine)):
             return None
-        if not schema_available():
-            return None
-
         def _query() -> tuple[str, str | None] | None:
+            if not schema_available():
+                return None
             from storage import message_deliveries as delivery_store
 
             with sqlite_engine().connect() as conn:

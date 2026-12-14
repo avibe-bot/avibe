@@ -1200,3 +1200,52 @@ def test_f3_offline_completed_reconciles_unaccepted_start_before_retiring_poll(
             assert h3.agent._polls_awaiting_restore == {"oc_unacc"}
 
     asyncio.run(_run())
+
+
+def test_f3_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
+    """Contract: _read_durable_turn_status executes _durable_schema_available() inside
+    the worker thread (asyncio.to_thread) so synchronous SQLite reflection/lock waits
+    cannot stall the controller asyncio event loop.
+
+    Regression: Calling schema_available() before asyncio.to_thread ran synchronous
+    SQLite connection + dialect.has_table calls on the controller loop.
+    Gap: Existing restore tests stubbed _read_durable_turn_status directly.
+    """
+    import threading
+    import time
+
+    main_thread = threading.current_thread()
+    schema_threads: list[threading.Thread] = []
+    ticks = 0
+
+    def _slow_schema_check() -> bool:
+        schema_threads.append(threading.current_thread())
+        time.sleep(0.12)
+        return False
+
+    agent = OpenCodeAgent.__new__(OpenCodeAgent)
+    agent.controller = SimpleNamespace(
+        session_turns=SimpleNamespace(
+            _durable_schema_available=_slow_schema_check,
+            _sqlite_engine=lambda: None,
+        )
+    )
+
+    async def _run() -> None:
+        nonlocal ticks
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            for _ in range(4):
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        read_task = asyncio.create_task(agent._read_durable_turn_status("turn_slow_1"))
+        tick_task = asyncio.create_task(_ticker())
+        result, _ = await asyncio.gather(read_task, tick_task)
+        assert result is None
+
+    asyncio.run(_run())
+    assert len(schema_threads) == 1
+    assert schema_threads[0] is not main_thread
+    assert ticks == 4
