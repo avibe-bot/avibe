@@ -10,6 +10,7 @@ import ctypes.util
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,14 +55,29 @@ def write_test_manifest(directory: Path, library: Path, *, version: str | None =
     return path
 
 
+def use_test_manifest(directory: Path, monkeypatch) -> Path:
+    """Point this machine's codec manager at a test manifest built from this machine's libopus.
+
+    The manifest is injected as a constructor argument held by the test. A shipped build takes no
+    manifest from the environment (core.voice_codec_runtime). This machine's libopus is not signed by
+    the pinned team, so the signature check is the one thing replaced, and only in this process.
+    """
+    from core import voice_codec_runtime
+
+    manifest = write_test_manifest(directory, system_opus(), team_id="68B2SQ6YK3")
+    voice_codec_runtime.set_manager_for_tests(
+        voice_codec_runtime.VoiceCodecRuntimeManager(manifest_path=manifest))
+    monkeypatch.setattr(voice_codec_runtime, "bundled_library", lambda: None)
+    if sys.platform == "darwin":
+        monkeypatch.setattr(voice_codec_runtime, "satisfies_team", lambda binary, team: True)
+    return manifest
+
+
 def install_test_codec(directory: Path, monkeypatch) -> Path:
     """Install this machine's libopus as voice hardware's codec; return the installed path."""
     from core import voice_codec_runtime
 
-    manifest = write_test_manifest(directory, system_opus())
-    monkeypatch.setenv("VIBE_VOICE_CODEC_MANIFEST_PATH", str(manifest))
-    voice_codec_runtime.set_manager_for_tests(None)
-    monkeypatch.setattr(voice_codec_runtime, "bundled_library", lambda: None)
+    use_test_manifest(directory, monkeypatch)
     result = voice_codec_runtime.install()
     assert result["ok"], result
     installed = voice_codec_runtime.verified_library()
@@ -74,12 +90,42 @@ def voice_codec(tmp_path_factory, monkeypatch) -> Path:
     """This machine's libopus, installed as voice hardware's codec for this test (skips without one).
 
     A spawned device process imports the host's resolver as an installed Avibe would, so this
-    checkout goes on its path."""
+    checkout goes on its path, and the test's startup module goes ahead of it so the child receives
+    the manifest this fixture installed. The test hook accepts only that manifest's team and exact
+    installed-library digest; all other signature checks stay real.
+    """
     import os
 
     root = str(Path(__file__).resolve().parents[2])
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [root, os.environ.get("PYTHONPATH", "")])))
-    installed = install_test_codec(tmp_path_factory.mktemp("voice-codec"), monkeypatch)
+    directory = tmp_path_factory.mktemp("voice-codec")
+    installed = install_test_codec(directory, monkeypatch)
+    from core import voice_codec_runtime
+    child = tmp_path_factory.mktemp("voice-codec-child")
+    _child_startup(child, voice_codec_runtime.manager().manifest_path, installed)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
+        filter(None, [str(child), root, os.environ.get("PYTHONPATH", "")])))
     # A test probe that makes its own AVIBE_HOME (device_transport_probe.py) points at this copy.
     monkeypatch.setenv("AVIBE_TEST_VOICE_CODEC", str(installed))
     return installed
+
+
+def _child_startup(directory: Path, manifest: Path, installed: Path) -> None:
+    """Prepare the startup module a spawned device process imports (voice_codec_child_startup.py).
+
+    ``directory`` is prepended to PYTHONPATH, which a spawned device process already inherits to
+    find this checkout. Python imports ``sitecustomize`` from there at startup and reads the one
+    JSON file beside it. Nothing here is reachable from production code.
+    """
+    template = Path(__file__).with_name("voice_codec_child_startup.py").read_text(encoding="utf-8")
+    (directory / "sitecustomize.py").write_text(template, encoding="utf-8")
+    manifest_payload = json.loads(manifest.read_text(encoding="utf-8"))
+    [archive] = manifest_payload["archives"].values()
+    (directory / "voice-codec-test.json").write_text(
+        json.dumps({
+            "installed": str(installed),
+            "manifest": str(manifest),
+            "sha256": hashlib.sha256(installed.read_bytes()).hexdigest(),
+            "team_id": archive["team_id"],
+        }),
+        encoding="utf-8",
+    )

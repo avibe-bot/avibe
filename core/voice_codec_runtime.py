@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,11 +41,15 @@ from core.process_isolation import isolated_subprocess_kwargs
 RUNTIME_ID = "voice_codec"
 SUPPORTED_PLATFORMS = frozenset({"darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"})
 _CODESIGN = Path("/usr/bin/codesign")
+# require_current_manifest: an installed library resolves only while the shipped (or pinned) manifest
+# still vouches for exactly that archive. Without it the shared core admits an older on-disk
+# selection by its own recorded digest, which no current pin has to name.
 _SPEC = ManagedRuntimeSpec(
     runtime_id=RUNTIME_ID,
     manifest_resource="voice_codec_runtime_manifest.json",
     version_field="opus_version",
     default_bin_path="lib/libopus.dylib",
+    require_current_manifest=True,
 )
 # Loads the candidate in a fresh copy of this interpreter: on Desktop that is the hardened-runtime
 # Python, whose library validation decides; a refused or crashing load cannot take the host down.
@@ -59,13 +64,46 @@ def platform_supported() -> bool:
     return runtime_platform_tag() in SUPPORTED_PLATFORMS
 
 
+# Apple team identifiers as codesign names them in a requirement (letters and digits).
+_TEAM_ID = re.compile(r"[A-Z0-9]{1,32}")
+
+
+def _codesign(*arguments: str) -> subprocess.CompletedProcess | None:
+    """Run the system codesign; None when it could not run."""
+    if not _CODESIGN.is_file():
+        return None
+    try:
+        return subprocess.run([str(_CODESIGN), *arguments], capture_output=True, text=True, timeout=20,
+                              check=False, **isolated_subprocess_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def satisfies_team(binary: Path, team: str) -> bool:
+    """Does ``binary`` satisfy ``anchor apple generic and certificate leaf[subject.OU] = team``?
+
+    The system evaluates the requirement, so nothing here reads or parses signature text: an
+    ad-hoc signature, a broken one, another team's, or one not chained to Apple all fail alike.
+    """
+    if not _TEAM_ID.fullmatch(team):
+        return False
+    # `=` marks the argument as an inline requirement; without it codesign reads a requirement file.
+    requirement = f'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
+    result = _codesign("--verify", "--strict", "-R", f"={requirement}", str(binary))
+    return result is not None and result.returncode == 0
+
+
 class VoiceCodecRuntimeManager(ManagedRuntimeManager):
+
     def __init__(self, *, runtime_dir: Path | None = None, manifest_path: Path | str | None = None,
                  offline: bool | None = None) -> None:
+        # ``manifest_path`` is an argument only, never an environment variable: nothing a process can
+        # inherit may choose the manifest, and so waive the signature a shipped pin requires. Tests
+        # inject it through set_manager_for_tests.
         super().__init__(
             spec=_SPEC,
             runtime_dir=runtime_dir or paths.get_runtime_dir() / "voice-codec",
-            manifest_path=manifest_path or os.environ.get("VIBE_VOICE_CODEC_MANIFEST_PATH"),
+            manifest_path=manifest_path,
             manifest_url=None,
             offline=env_flag_enabled("VIBE_VOICE_CODEC_OFFLINE") if offline is None else offline,
         )
@@ -86,17 +124,15 @@ class VoiceCodecRuntimeManager(ManagedRuntimeManager):
             self.on_step("enable")  # Next: this interpreter loads it (_binary_version).
 
     def _check_signature(self, binary: Path, manifest: ManagedRuntimeManifest) -> dict[str, Any]:
+        """On macOS the library must satisfy the pinned team's signature: Apple-anchored, valid as a
+        whole, signed by that team. A manifest that names no team pins nothing, so nothing installs."""
         if sys.platform != "darwin":
-            return {"ok": True, "skipped": True}
+            return {"ok": True}
         archive = (manifest.payload.get("archives") or {}).get(runtime_platform_tag()) or {}
         team = archive.get("team_id")
-        if not team:
-            # Only an explicit manifest override (VIBE_VOICE_CODEC_MANIFEST_PATH, which also pins the
-            # sha256) may name no team, for a locally built library; the shipped pin must name one.
-            if self.manifest_path is None:
-                return {"ok": False, "reason": self._reason("signature_rejected")}
-            return {"ok": True, "skipped": True}
-        if signing_team(binary) != team:
+        if not isinstance(team, str) or not _TEAM_ID.fullmatch(team):
+            return {"ok": False, "reason": self._reason("signature_rejected")}
+        if not satisfies_team(binary, team):
             return {"ok": False, "reason": self._reason("signature_rejected")}
         return {"ok": True}
 
@@ -118,24 +154,6 @@ def _probe_version(binary: Path | None) -> str | None:
     if proc.returncode != 0 or not output.startswith("libopus "):
         return None
     return output.split()[1].split("-")[0]
-
-
-def signing_team(binary: Path) -> str | None:
-    """The TeamIdentifier of a strictly valid signature, else None."""
-    if not _CODESIGN.is_file():
-        return None
-    run = dict(capture_output=True, text=True, timeout=20, check=False, **isolated_subprocess_kwargs())
-    try:
-        if subprocess.run([str(_CODESIGN), "--verify", "--strict", str(binary)], **run).returncode != 0:
-            return None
-        details = subprocess.run([str(_CODESIGN), "-dv", str(binary)], **run)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    for line in (details.stderr or "").splitlines():
-        if line.startswith("TeamIdentifier="):
-            value = line.split("=", 1)[1].strip()
-            return None if value in {"", "not set"} else value
-    return None
 
 
 _manager: VoiceCodecRuntimeManager | None = None
