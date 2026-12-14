@@ -534,6 +534,53 @@ def test_ui_checks_run_once_without_fencing_artifact_consumers() -> None:
     assert jobs["windows-install-smoke-runners"]["needs"] == ["changes", "build-linux-artifacts"]
 
 
+def test_main_flow_smoke_preparation_waits_for_both_branches_and_propagates_failures(tmp_path: Path) -> None:
+    """A passing UI build must never hide a failed offline contract or vice versa.
+
+    The browser smoke cannot detect a missing prerequisite that leaves usable
+    files behind. Run the workflow shell with recording tools, including a
+    failure before the last command of each background branch.
+    """
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ui-browser-main-flow-smoke.yml").read_text())
+    job = workflow["jobs"]["main-flow-smoke"]
+    (step,) = [s for s in job["steps"] if "uv sync" in s.get("run", "")]
+    log = tmp_path / "calls"
+    for name in ("uv", "npm", ".venv/bin/python", "ui/node_modules/.bin/playwright"):
+        tool = tmp_path / name
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text(
+            "#!/bin/bash\n"
+            'call="$(basename "$0") $1"\n'
+            'echo "$call" >> "$LOG"\n'
+            'if [[ "$call" == "$FAIL" ]]; then exit 17; fi\n'
+        )
+        tool.chmod(0o755)
+
+    def run(browser: str, fail: str = "") -> tuple[int, set[str]]:
+        log.write_text("")
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", step["run"]],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+                "LOG": str(log),
+                "TARGET_BROWSER": browser,
+                "FAIL": fail,
+            },
+            timeout=10,
+        )
+        return result.returncode, set(log.read_text().splitlines())
+
+    common = {"uv sync", "python -c", "npm ci", "npm run"}
+    assert run("webkit") == (0, common)
+    assert run("chromium") == (0, common | {"python -m", "playwright install"})
+    for failure in ("uv sync", "python -m", "npm ci", "playwright install", "npm run"):
+        code, calls = run("chromium", failure)
+        assert code == 17, failure
+        assert ("npm run" if failure.startswith(("uv", "python")) else "python -m") in calls
+
+
 def test_browser_lanes_use_matching_preinstalled_engines_without_runtime_apt() -> None:
     browsers = _jobs()["ui-browser-checks"]
     lock = json.loads((ROOT / "ui/package-lock.json").read_text(encoding="utf-8"))

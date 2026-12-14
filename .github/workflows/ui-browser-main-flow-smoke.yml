@@ -45,18 +45,26 @@ jobs:
     name: ui-browser-main-flow-smoke (${{ matrix.browser }})
     needs: changes
     if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.main_flow_smoke == 'run'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
-    container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --init --ipc=host
+    # Only WebKit needs the full image. Chromium uses the headless shell
+    # selected by ui/package-lock.json on the hosted Ubuntu runner.
+    container: ${{ matrix.container }}
     defaults:
       run:
         shell: bash
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, webkit]
+        include:
+          - browser: chromium
+            container: ''
+            workers: 2
+          - browser: webkit
+            container:
+              image: mcr.microsoft.com/playwright:v1.64.1-noble
+              options: --init --ipc=host
+            workers: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -74,25 +82,37 @@ jobs:
           cache-dependency-glob: uv.lock
           prune-cache: true
 
-      - name: Sync isolated Python runtime dependencies
+      - name: Prepare Python harness and build UI in parallel
+        env:
+          TARGET_BROWSER: ${{ matrix.browser }}
         run: |
-          uv sync --python 3.12 --locked --no-install-project --group dev
-          .venv/bin/python -c "import ssl, jwt, cryptography, fastapi, uvicorn, pytest; print('python-runtime-ok', ssl.OPENSSL_VERSION)"
+          # The offline tests bootstrap isolated services without ui/dist.
+          # Wait for both branches and surface a failure in either one.
+          (
+            uv sync --python 3.12 --locked --no-install-project --group dev
+            .venv/bin/python -c "import ssl, jwt, cryptography, fastapi, uvicorn, pytest; print('python-runtime-ok', ssl.OPENSSL_VERSION)"
+            if [[ "$TARGET_BROWSER" == chromium ]]; then
+              started=$SECONDS
+              .venv/bin/python -m pytest -q tests/e2e/test_browser_main_flow_harness.py
+              echo "CI_HARNESS_OFFLINE_CONTRACT seconds=$((SECONDS - started))"
+            fi
+          ) &
+          harness=$!
+          (
+            cd ui
+            npm ci
+            if [[ "$TARGET_BROWSER" == chromium ]]; then
+              ./node_modules/.bin/playwright install --only-shell chromium
+            fi
+            npm run build
+          ) &
+          ui=$!
+          result=0
+          wait "$harness" || result=$?
+          wait "$ui" || result=$?
+          exit "$result"
 
-      - name: Run offline harness contract tests (no browser)
-        if: matrix.browser == 'chromium'
-        run: |
-          started=$SECONDS
-          .venv/bin/python -m pytest -q tests/e2e/test_browser_main_flow_harness.py
-          echo "CI_HARNESS_OFFLINE_CONTRACT seconds=$((SECONDS - started))"
-
-      - name: Install UI dependencies and build real ui/dist
-        working-directory: ui
-        run: |
-          npm ci
-          npm run build
-
-      - name: Verify preinstalled browser engine
+      - name: Verify browser engine
         timeout-minutes: 5
         working-directory: ui
         env:
@@ -112,7 +132,8 @@ jobs:
           AVIBE_SMOKE_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: |
           started=$SECONDS
-          npm run test:main-flow-smoke -- --project=${{ matrix.browser }}
+          # Separate files own separate harnesses. Keep each serial suite ordered.
+          npm run test:main-flow-smoke -- --project=${{ matrix.browser }} --workers=${{ matrix.workers }}
           echo "CI_MAIN_FLOW_SMOKE engine=${{ matrix.browser }} seconds=$((SECONDS - started))"
 
       - name: Upload sanitized main-flow smoke evidence
@@ -130,11 +151,8 @@ jobs:
     name: ui-update-check-contract-u1 (chromium)
     needs: changes
     if: needs.changes.outputs.mode != 'PR' || needs.changes.outputs.u1_update_check == 'run'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --init --ipc=host
     defaults:
       run:
         shell: bash
@@ -147,11 +165,13 @@ jobs:
           cache: "npm"
           cache-dependency-path: ui/package-lock.json
 
-      - name: Install UI dependencies
+      - name: Install UI dependencies and Chromium headless shell
         working-directory: ui
-        run: npm ci
+        run: |
+          npm ci
+          ./node_modules/.bin/playwright install --only-shell chromium
 
-      - name: Verify preinstalled Chromium engine
+      - name: Verify Chromium engine
         timeout-minutes: 5
         working-directory: ui
         run: |
