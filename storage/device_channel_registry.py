@@ -233,6 +233,7 @@ def _link_kind(conn, row):
         link_kinds.c.binding == row['binding'],
         link_kinds.c.subject == row['subject'],
         link_kinds.c.device_id == row['device_id'],
+        link_kinds.c.link_epoch == row['epoch'],
     )) or 'iphone_app'
 
 
@@ -455,11 +456,12 @@ def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='ipho
             binding=owner.binding,
             subject=subject,
             device_id=installation['device_id'],
+            link_epoch=epoch,
             device_kind=device_kind,
         )
         conn.execute(kind_row.on_conflict_do_update(
             index_elements=['binding', 'subject', 'device_id'],
-            set_={'device_kind': device_kind},
+            set_={'link_epoch': epoch, 'device_kind': device_kind},
         ))
     conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
     if active:

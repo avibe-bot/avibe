@@ -1526,7 +1526,8 @@ device_channel_links = Table(
 device_channel_link_kinds = Table(
     "device_channel_link_kinds", metadata,
     Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),
-    Column("device_id", String, primary_key=True), Column("device_kind", String, nullable=False),
+    Column("device_id", String, primary_key=True), Column("link_epoch", String, nullable=False),
+    Column("device_kind", String, nullable=False),
 )
 
 device_channel_digests = Table(

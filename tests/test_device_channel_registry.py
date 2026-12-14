@@ -11,7 +11,11 @@ from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as r
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import device_channel_links as links, remote_device_sessions as sessions
+from storage.models import (
+    device_channel_link_kinds as link_kinds,
+    device_channel_links as links,
+    remote_device_sessions as sessions,
+)
 
 
 OWNER = r.Owner('binding', 'instance', 'subject', 'test-pairing')
@@ -120,8 +124,38 @@ def test_admission_and_redemption_recheck_the_same_device_kind(engine):
             db, candidate, 102, expected_kind='browser_extension',
         )
         assert row['device_kind'] == 'browser_extension'
+        assert db.scalar(select(link_kinds.c.link_epoch)) == link['link_epoch']
         with pytest.raises(MobileError, match='device_kind_mismatch'):
             r.known_device(db, candidate, 102, expected_kind='iphone_app')
+
+
+def test_reenrollment_does_not_apply_a_revoked_browser_kind_to_an_iphone(engine):
+    with write(engine) as db:
+        db.execute(sessions.update().where(
+            sessions.c.session_id == 'signed',
+        ).values(kind='browser_extension'))
+    browser, code = issue(engine, device_kind='browser_extension')
+    browser_link = redeem(
+        engine, code, browser, device_kind='browser_extension',
+    )
+    with write(engine) as db:
+        r.revoke(db, r.scoped(links, OWNER, 'first'), 102)
+        db.execute(sessions.update().where(
+            sessions.c.session_id == 'signed',
+        ).values(kind='iphone_app'))
+
+    iphone, code = issue(engine, now=103)
+    iphone_link = redeem(engine, code, iphone, now=104)
+    assert iphone_link['link_epoch'] != browser_link['link_epoch']
+    rotated, code = issue(engine, now=105, rotate=True)
+    assert redeem(
+        engine, code, rotated, old=iphone, now=106,
+    ) == iphone_link
+    with write(engine) as db:
+        assert r.known_device(
+            db, rotated, 106, expected_kind='iphone_app',
+        )['device_kind'] == 'iphone_app'
+        assert db.scalar(select(link_kinds.c.link_epoch)) == browser_link['link_epoch']
 
 
 def test_backward_clock_does_not_make_issued_link_replaceable(engine):

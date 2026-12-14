@@ -17,6 +17,7 @@ def upgrade() -> None:
         sa.Column("binding", sa.String(), primary_key=True),
         sa.Column("subject", sa.String(), primary_key=True),
         sa.Column("device_id", sa.String(), primary_key=True),
+        sa.Column("link_epoch", sa.String(), nullable=False),
         sa.Column("device_kind", sa.String(), nullable=False),
         if_not_exists=True,
     )
