@@ -81,7 +81,7 @@ on:
         default: ""
 
 concurrency:
-  group: desktop-package-${{ inputs.release_tag || github.ref }}
+  group: desktop-package-${{ inputs.release_tag || github.ref }}${{ inputs.targets != '' && format('-{0}', inputs.targets) || '' }}
   # Only master cache warm-ups may cancel an older warm-up. Release and manual
   # non-warm-up builds must not cancel one another.
   cancel-in-progress: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || inputs.warmup == true) && github.ref == 'refs/heads/master' && !inputs.release_tag }}
