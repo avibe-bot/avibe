@@ -7747,10 +7747,12 @@ async def device_listener_ready():
 async def version():
     from vibe import api
 
-    payload = await asyncio.to_thread(api.get_version_info)
     if not device_channel_release.SHIPS_V1:
-        return jsonify(payload)
-    proved = await device_listener_ready()
+        return jsonify(await asyncio.to_thread(api.get_version_info))
+    payload, proved = await asyncio.gather(
+        asyncio.to_thread(api.get_version_info),
+        device_listener_ready(),
+    )
     answer = {**payload, 'device_channel': int(proved)}
     if not proved:
         from vibe.device_quiet_home import restart_hint
