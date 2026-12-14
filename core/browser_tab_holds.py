@@ -32,6 +32,7 @@ END_REASONS = frozenset({
     "round_finished",
     "switch_disabled",
     "taken_back",
+    "user_reply_timeout",
 })
 
 

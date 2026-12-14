@@ -1,0 +1,457 @@
+"""Controller-owned browser connections and handover settlement."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import secrets
+import time
+
+from anyio import CancelScope
+from sqlalchemy import select
+
+from config.v2_config import V2Config
+from core.browser_channel_contract import TICKET_TTL, Click
+from core.browser_tab_holds import BROWSER_DEVICE_KIND, BrowserHold, BrowserHoldEnd, BrowserHoldError, BrowserLink, BrowserTabHoldService
+from core.caller_context import CallerContext
+from core.handlers import devices
+from core.handlers.model_hub.async_owner import await_owned_task
+from core.mobile_health_contract import MobileError
+from storage import browser_handover as store, device_channel_registry as registry, workbench_sessions_service as sessions
+from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
+from vibe.remote_access import accepted_link_account_context
+
+REQUEST_TTL = 5 * 60
+USER_REPLY_TTL = 30 * 60
+
+
+@dataclass(frozen=True)
+class Admission:
+    owner: registry.Owner
+    link: BrowserLink
+    credential_hash: str = field(repr=False)
+
+    @property
+    def scope(self):
+        return self.owner.instance, self.owner.binding, self.owner.pairing_epoch
+
+
+@dataclass
+class Connection:
+    id: str
+    admission: Admission
+    frames: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=128))
+    hold: BrowserHold | None = None
+    request_id: str | None = None
+    member: str | None = None
+    waiting: asyncio.TimerHandle | None = None
+    wait_deadline: float | None = None
+    reply_queued: bool = False
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class BrowserChannel:
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._tickets: dict[str, tuple[float, Admission]] = {}
+        self._connections: dict[str, Connection] = {}
+        self._by_device: dict[str, Connection] = {}
+        self.holds = BrowserTabHoldService(on_end=self._hold_ended)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._initialized = False
+        self._pending: dict[tuple[str, str], set[str]] = {}
+
+    async def issue_ticket(self, credential: str) -> str:
+        admission = await asyncio.to_thread(_admit_bearer, credential)
+        async with self._lock:
+            now = time.monotonic()
+            # Each link has at most one live offer. Remove expired offers as new ones arrive.
+            self._tickets = {
+                ticket: (deadline, prior) for ticket, (deadline, prior) in self._tickets.items()
+                if deadline > now and prior.link.device_id != admission.link.device_id
+            }
+            ticket = secrets.token_urlsafe(32)
+            self._tickets[registry.digest(ticket)] = (now + TICKET_TTL, admission)
+            return ticket
+
+    async def attach(self, ticket: str) -> Connection:
+        async with self._lock:
+            entry = self._tickets.pop(registry.digest(ticket), None)
+            if entry is None or entry[0] <= time.monotonic():
+                raise MobileError("invalid_ticket", 401)
+            admission = entry[1]
+            await asyncio.to_thread(_require_connection, admission)
+            if admission.link.device_id in self._by_device:
+                raise MobileError("browser_already_online", 409)
+            if not self._initialized:
+                await asyncio.to_thread(_discard_interrupted_requests)
+                self._initialized = True
+            connection = Connection(secrets.token_hex(24), admission)
+            self._connections[connection.id] = connection
+            self._by_device[admission.link.device_id] = connection
+            self._loop = asyncio.get_running_loop()
+            return connection
+
+    async def detach(self, connection: Connection) -> None:
+        async with self._lock:
+            if self._connections.pop(connection.id, None) is None:
+                return
+            link = connection.admission.link
+            self._by_device.pop(link.device_id, None)
+            connection.closed.set()
+            if connection.hold is not None:
+                self.holds.end_device(connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch,
+                                      reason="device_disconnected")
+            _clear_wait(connection)
+            await asyncio.to_thread(_remove_connection_requests, connection.id)
+
+    def _send(self, connection: Connection, frame: dict) -> None:
+        if connection.closed.is_set():
+            return
+        try:
+            connection.frames.put_nowait(frame)
+        except asyncio.QueueFull:
+            connection.closed.set()
+
+    def _hold_ended(self, event: BrowserHoldEnd) -> None:
+        if self._loop is None:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            self._publish_end(event)
+        else:
+            self._loop.call_soon_threadsafe(self._publish_end, event)
+
+    def _publish_end(self, event: BrowserHoldEnd) -> None:
+        connection = self._by_device.get(event.device_id)
+        if connection is None or connection.hold is None or connection.hold.id != event.hold_id:
+            return
+        connection.hold = connection.member = connection.request_id = None
+        connection.reply_queued = False
+        _clear_wait(connection)
+        self._send(connection, {"type": "hold.ended", "hold_id": event.hold_id, "reason": event.reason})
+
+    async def create(self, caller: CallerContext, device_id: str) -> dict:
+        chain = _chain(caller)
+        async with self._lock:
+            connection = self._by_device.get(device_id)
+            if connection is None or connection.closed.is_set():
+                raise MobileError("browser_offline", 409)
+            request_id = "bhreq_" + secrets.token_hex(16)
+            values = dict(id=request_id, connection_id=connection.id, device_id=device_id,
+                          account_id=connection.admission.link.account_id, session_id=caller.session_id,
+                          run_chain_id=chain, target=secrets.token_hex(16), expires_at=int(time.time()) + REQUEST_TTL)
+            await _write(_store_offer, connection.admission, caller, values)
+            self.holds.register_handover(request_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
+            self._pending.setdefault((caller.session_id, chain), set()).add(request_id)
+            # Keep the queue free of titles. Check access again at frame delivery.
+            self._send(connection, {"type": "handover.offer", "request_id": request_id})
+            return {"request_id": request_id, "expires_at": values["expires_at"]}
+
+    async def offer_frame(self, connection: Connection, request_id: str) -> dict | None:
+        return await asyncio.to_thread(_offer_frame, connection, request_id)
+
+    async def cancel(self, caller: CallerContext, request_id: str) -> None:
+        chain = _chain(caller)
+        async with self._lock:
+            connection_id = await _write(_cancel_request, request_id, caller.session_id, chain)
+            self._forget_pending(caller.session_id, chain, request_id)
+            self._send_cancelled(connection_id, request_id)
+
+    def _forget_pending(self, session_id, chain, request_id):
+        key = (session_id, chain)
+        if pending := self._pending.get(key):
+            pending.discard(request_id)
+            if not pending:
+                del self._pending[key]
+
+    def _send_cancelled(self, connection_id, request_id):
+        self.holds.cancel_handover(request_id)
+        connection = self._connections.get(connection_id)
+        if connection is not None:
+            self._send(connection, {"type": "handover.cancelled", "request_id": request_id})
+
+    async def status(self, caller: CallerContext, request_id: str) -> dict:
+        async with self._lock:
+            request = await asyncio.to_thread(_read_request, request_id)
+            if request is None or (request["session_id"], request["run_chain_id"]) != (caller.session_id, _chain(caller)):
+                raise MobileError("request_unknown", 404)
+            code = request["state"]
+            if code == "pending" and time.time() >= request["expires_at"]:
+                code = "request_expired"
+            result = {"request_id": request_id, "code": code, "expires_at": request["expires_at"]}
+            connection = self._connections.get(request["connection_id"])
+            if code == "accepted" and connection and connection.request_id == request_id and connection.hold:
+                result["hold_id"] = connection.hold.id
+            return result
+
+    async def click(self, connection_id: str, click: Click) -> dict:
+        async with self._lock:
+            connection = self._connections.get(connection_id)
+            result = {"type": "handover.result", "request_id": click.request_id}
+            if connection is None or connection.closed.is_set():
+                return {**result, "code": "browser_offline"}
+            try:
+                code, hold, request_chain = await _write(self._settle, connection, click)
+            except BrowserHoldError as error:
+                code, hold, request_chain = error.code, None, None
+            if request_chain:
+                self._forget_pending(*request_chain, click.request_id)
+            if hold is None:
+                return {**result, "code": code}
+            connection.hold = hold
+            connection.request_id = click.request_id
+            connection.member = hold.root_run_chain_id
+            return {**result, "code": code, "hold_id": hold.id}
+
+    def _settle(self, connection: Connection, click: Click):
+        hold = None
+        try:
+            with registry.settings_writer() as db:
+                request = store.read(db, click.request_id)
+                if request is None:
+                    return "request_unknown", None, None
+                if request["account_id"] != connection.admission.link.account_id:
+                    return "account_changed", None, None
+                if (request["connection_id"], request["target"]) != (connection.id, click.target):
+                    return "target_changed", None, None
+                if request["state"] != "pending":
+                    return request["state"] if request["state"] == "request_cancelled" else "request_settled", None, None
+                now = int(time.time())
+                if now >= request["expires_at"]:
+                    return "request_expired", None, None
+                changed = _link_change(db, connection.admission, V2Config.load(), now)
+                if changed is not None:
+                    return changed, None, None
+                if not _active_session(db, request["session_id"]):
+                    return "target_changed", None, None
+                if click.decision == "accept":
+                    hold = self.holds.accept_handover(click.request_id, connection.admission.link)
+                code = "accepted" if hold is not None else "declined"
+                store.settle(db, click.request_id, code)
+            return code, hold, (request["session_id"], request["run_chain_id"])
+        except BaseException:
+            # A failed commit never leaves a B0 hold usable or an accepted frame visible.
+            if hold is not None:
+                self.holds.cancel_handover(click.request_id)
+            raise
+
+    async def wait_for_user(self, caller: CallerContext, hold_id: str) -> None:
+        async with self._lock:
+            chain = _chain(caller)
+            connection = next((c for c in self._by_device.values() if c.hold and c.hold.id == hold_id), None)
+            if connection is None:
+                raise MobileError("hold_inactive", 409)
+            self.holds.authorize(hold_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
+            if connection.waiting is None and not connection.reply_queued:
+                loop = asyncio.get_running_loop()
+                connection.wait_deadline = loop.time() + USER_REPLY_TTL
+                connection.waiting = loop.call_at(connection.wait_deadline, self._schedule_timeout, connection, hold_id)
+                self._send(connection, {"type": "hold.waiting_for_user", "hold_id": hold_id})
+
+    def _schedule_timeout(self, connection: Connection, hold_id: str) -> None:
+        asyncio.create_task(self._timeout(connection, hold_id))
+
+    async def _timeout(self, connection: Connection, hold_id: str) -> None:
+        async with self._lock:
+            if connection.waiting is not None and connection.hold and connection.hold.id == hold_id:
+                self._expire_wait(connection)
+
+    def _expire_wait(self, connection: Connection) -> None:
+        hold = connection.hold
+        _clear_wait(connection)
+        self.holds.release(hold.id, session_id=hold.session_id, reason="user_reply_timeout")
+
+    async def queue_reply(self, session_id: str) -> None:
+        async with self._lock:
+            for connection in self._by_device.values():
+                hold = connection.hold
+                if hold and hold.session_id == session_id and connection.waiting is not None:
+                    if asyncio.get_running_loop().time() >= connection.wait_deadline:
+                        self._expire_wait(connection)
+                    else:
+                        _clear_wait(connection)
+                        connection.reply_queued = True
+
+    async def resume_reply(self, caller: CallerContext) -> None:
+        async with self._lock:
+            for connection in self._by_device.values():
+                hold = connection.hold
+                if not (hold and hold.session_id == caller.session_id and (connection.waiting or connection.reply_queued)):
+                    continue
+                if connection.wait_deadline is not None and asyncio.get_running_loop().time() >= connection.wait_deadline:
+                    self._expire_wait(connection)
+                    continue
+                continuation = _chain(caller)
+                self.holds.register_continuation(hold.id, connection.admission.link, session_id=caller.session_id,
+                                                 parent_run_chain_id=connection.member, continuation_run_chain_id=continuation)
+                if continuation != connection.member:
+                    self.holds.finish_run_chain_member(hold.id, session_id=caller.session_id, run_chain_id=connection.member)
+                connection.member = continuation
+                connection.reply_queued = False
+                _clear_wait(connection)
+                self._send(connection, {"type": "hold.resumed", "hold_id": hold.id})
+
+    async def finish_turn(self, caller: CallerContext) -> None:
+        async with self._lock:
+            chain = _chain(caller)
+            key = (caller.session_id, chain)
+            if pending := self._pending.get(key):
+                cancelled = await _write(_cancel_pending, pending)
+                del self._pending[key]
+                for request_id, connection_id in cancelled:
+                    self._send_cancelled(connection_id, request_id)
+            for connection in self._by_device.values():
+                hold = connection.hold
+                if (hold and hold.session_id == caller.session_id and connection.member == chain
+                        and connection.waiting is None and not connection.reply_queued):
+                    self.holds.finish_run_chain_member(hold.id, session_id=caller.session_id, run_chain_id=connection.member)
+
+
+async def _write(operation, *args):
+    # Finish the mutation and its in-memory publication within the owner lock.
+    with CancelScope(shield=True):
+        return await await_owned_task(asyncio.create_task(asyncio.to_thread(operation, *args)))
+
+
+def _chain(caller: CallerContext) -> str:
+    chain = caller.turn_id or caller.run_id
+    if not chain:
+        raise MobileError("active_turn_required", 409)
+    return chain
+
+
+def _clear_wait(connection: Connection) -> None:
+    if connection.waiting is not None:
+        connection.waiting.cancel()
+        connection.waiting = None
+        connection.wait_deadline = None
+
+
+def _admit_bearer(credential: str) -> Admission:
+    with devices._preflight_read() as db:
+        registry.known_device(db, credential, int(time.time()), expected_kind=BROWSER_DEVICE_KIND)
+    with devices._live_transaction() as (db, owner, now, _):
+        row = registry.known_device(db, credential, now, expected_kind=BROWSER_DEVICE_KIND)
+        registry.require_pairing(row, owner)
+        # The B1 channel speaks only version 1. Per-capability negotiation belongs to the manifest.
+        link = BrowserLink(row["subject"], row["device_id"], row["epoch"], 1)
+        return Admission(owner, link, row["credential_hash"])
+
+
+def _link_change(db, admission, config, now):
+    try:
+        scope = devices._scope(config)
+    except MobileError:
+        return "account_changed"
+    owner = admission.owner
+    current = db.execute(select(registry.observations.c.subject, registry.observations.c.pairing_epoch).where(
+        registry.observations.c.binding == owner.binding, registry.observations.c.instance_id == owner.instance,
+        registry.observations.c.applied > 0,
+    )).first()
+    if (scope != admission.scope or current != (owner.subject, owner.pairing_epoch)
+            or registry.device_registry.binding_retired(db, owner.binding)):
+        return "account_changed"
+    link = admission.link
+    rows = registry.read_links(db, registry.scoped(registry.links, owner, link.device_id, link_subject=link.account_id),
+                               now, expected_epoch=link.link_epoch)
+    if not rows or rows[0]["link_state"] != "usable" or rows[0]["credential_hash"] != admission.credential_hash:
+        return "target_changed"
+    return None
+
+
+def _require_connection(admission):
+    with devices._preflight_read() as db:
+        if code := _link_change(db, admission, V2Config.load(), int(time.time())):
+            raise MobileError(code, 403)
+
+
+def _active_session(db, session_id):
+    # Lifecycle only. Title reads always carry the linked account's authority.
+    from storage.models import agent_sessions
+
+    return db.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == session_id,
+                                                      agent_sessions.c.status != "archived")) is not None
+
+
+def _chat_title(db, admission, config, session_id):
+    instance = admission.owner.instance
+    kind = config.remote_access.vibe_cloud.instance_kind
+    ready = instance_binding_generation(instance_id=instance, instance_kind=kind, conn=db) is not None
+    account = load_scoped_in_transaction(db, instance_id=instance, subject=admission.link.account_id,
+                                         scope_kind="instance", scope_ref=instance)
+    authority = accepted_link_account_context(config, account, binding_gate=ready)
+    if authority is None or not authority.can_read_instance:
+        return None
+    try:
+        return sessions.get_active_session(db, session_id, authorization_context=authority)["title"]
+    except (LookupError, PermissionError):
+        return None
+
+
+def _store_offer(admission, caller, values):
+    with registry.settings_writer() as db:
+        config = V2Config.load()
+        if code := _link_change(db, admission, config, int(time.time())):
+            raise MobileError(code, 409)
+        if caller.is_remote and (not caller.resource_user_context or
+                                 caller.resource_user_context.get("sub") != admission.link.account_id):
+            raise MobileError("account_changed", 403)
+        if not _active_session(db, caller.session_id):
+            raise MobileError("target_changed", 409)
+        name = config.remote_access.vibe_cloud.instance_name or admission.owner.instance
+        store.create(db, {**values, "instance_name": name, "chat_title": _chat_title(db, admission, config, caller.session_id)})
+
+
+def _offer_frame(connection, request_id):
+    with devices._preflight_read() as db:
+        now = int(time.time())
+        request = store.read(db, request_id)
+        if (request is None or request["connection_id"] != connection.id or request["state"] != "pending"
+                or request["expires_at"] <= now):
+            return None
+        config = V2Config.load()
+        if _link_change(db, connection.admission, config, now):
+            return None
+        frame = {"type": "handover.offer", "request_id": request_id, "target": request["target"],
+                 "expires_at": request["expires_at"], "instance_name": request["instance_name"]}
+        if request["chat_title"] is not None and _chat_title(db, connection.admission, config, request["session_id"]) is not None:
+            frame["chat_title"] = request["chat_title"]
+        return frame
+
+
+def _read_request(request_id):
+    with devices._preflight_read() as db:
+        return store.read(db, request_id)
+
+
+def _cancel_request(request_id, session_id, chain):
+    with registry.settings_writer() as db:
+        request = store.read(db, request_id)
+        if request is None or (request["session_id"], request["run_chain_id"]) != (session_id, chain):
+            raise MobileError("request_unknown", 404)
+        store.settle(db, request_id, "request_cancelled")
+        return request["connection_id"]
+
+
+def _cancel_pending(ids):
+    with registry.settings_writer() as db:
+        cancelled = []
+        for request_id in ids:
+            request = store.read(db, request_id)
+            if request is not None and request["state"] == "pending":
+                store.settle(db, request_id, "request_cancelled")
+                cancelled.append((request_id, request["connection_id"]))
+        return cancelled
+
+
+def _remove_connection_requests(connection_id):
+    with registry.settings_writer() as db:
+        store.disconnect(db, connection_id)
+
+
+def _discard_interrupted_requests():
+    with registry.settings_writer() as db:
+        db.execute(store.requests.delete())

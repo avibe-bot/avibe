@@ -1018,7 +1018,11 @@ def add_device_parser(subparsers) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe device --help",
     )
+    from core.device_channel_release import SHIPS_BROWSER_CONNECTION
+
     names = ("list", *(capability.name for capability in CAPABILITIES), "request")
+    if SHIPS_BROWSER_CONNECTION:
+        names += ("tab",)
     commands = root.add_subparsers(dest="device_command", metavar="{" + ",".join(names) + "}")
     commands.required = True
     commands.add_parser(
@@ -1044,6 +1048,17 @@ def add_device_parser(subparsers) -> None:
         verbs = parser.add_subparsers(dest="device_verb", metavar="VERB")
         verbs.required = True
         capability.add_verbs(verbs)
+
+    if SHIPS_BROWSER_CONNECTION:
+        tab = commands.add_parser("tab", help="Request or manage a browser tab handover")
+        actions = tab.add_subparsers(dest="device_verb", required=True)
+        for verb, target, help_text in (
+            ("request", "DEVICE_ID", "Ask for a tab on a connected browser"),
+            ("status", "REQUEST_ID", "Check whether the user handed over the tab"),
+            ("cancel", "REQUEST_ID", "Cancel a tab request"),
+            ("wait-for-user", "HOLD_ID", "Keep the handover while waiting for a chat reply"),
+        ):
+            actions.add_parser(verb, help=help_text).add_argument("target", metavar=target)
 
     request = commands.add_parser(
         "request",
@@ -1115,7 +1130,31 @@ def emit(payload: dict) -> None:
 
 
 def cmd_device(args) -> int:
+    if args.device_command == "tab":
+        return _execute_tab(args, emit)
     return execute(args, emit)
+
+
+def _execute_tab(args, write) -> int:
+    import asyncio
+    import os
+    import httpx
+    from core.caller_context import CALLER_CONTEXT_ENV_NAMES
+    from core.mobile_health_contract import MobileError
+    from vibe.internal_client import InternalServerUnavailable, browser_channel_request
+
+    payload = {"verb": args.device_verb, "target": args.target,
+               "caller_env": {key: os.environ[key] for key in CALLER_CONTEXT_ENV_NAMES if key in os.environ}}
+    try:
+        result = asyncio.run(browser_channel_request("agent", payload))
+    except (InternalServerUnavailable, httpx.TransportError):
+        write(error_payload("device_channel_not_ready", "Check that the Avibe service is running."))
+        return 1
+    except MobileError as error:
+        write(error_payload(error.code, "Check the active Session and browser request."))
+        return 1
+    write(success_payload("browser_handover", result))
+    return 0
 
 
 def execute(args, write: Callable[[dict], None]) -> int:

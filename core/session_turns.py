@@ -3496,10 +3496,19 @@ class SessionTurnManager:
             elif request.priority == "p1":
                 return DeliveryResult(request.expected_delivery_id, None, "refused", reason="session_reset_busy")
         if request.priority == "p3":
-            return await self._admit_p3(request, backend, resolved_context)
-        if request.priority == "p1":
-            return await self._admit_p1(request, backend, resolved_context)
-        return await self._admit_p0(request, backend, resolved_context)
+            result = await self._admit_p3(request, backend, resolved_context)
+        elif request.priority == "p1":
+            result = await self._admit_p1(request, backend, resolved_context)
+        else:
+            result = await self._admit_p0(request, backend, resolved_context)
+        browser = getattr(self, "browser_channel", None)
+        if browser is not None and content_present and request.source == "user" and request.author == "user":
+            if result.admission == "steered" and result.turn_id:
+                from core.caller_context import CallerContext
+                await browser.resume_reply(CallerContext(request.session_id, turn_id=result.turn_id))
+            elif result.state in ENQUEUED_SUBMISSION_STATES:
+                await browser.queue_reply(request.session_id)
+        return result
 
     async def _admit_p3(
         self,
@@ -10146,6 +10155,13 @@ class SessionTurnManager:
 
         async def _runner() -> None:
             nonlocal lifecycle_snapshot
+            browser = getattr(self, "browser_channel", None)
+            browser_caller = None
+            if browser is not None and session_id:
+                from core.caller_context import CallerContext, caller_context_from_platform_payload
+
+                browser_caller = caller_context_from_platform_payload(context.platform_specific, message=context)
+                browser_caller = browser_caller or CallerContext(session_id, turn_id=logical_turn_id)
             cancelled = False
             failed = False
             prewrite_refused = False
@@ -10175,6 +10191,9 @@ class SessionTurnManager:
                     if lifecycle_snapshot is not None
                     else {}
                 )
+                if (browser_caller is not None and source == SOURCE_HUMAN and delivery_id
+                        and context.platform_specific.get("delivery_source") == "user"):
+                    await browser.resume_reply(browser_caller)
                 dispatch = dispatch_turn_with_outcome(
                     self.controller,
                     context,
@@ -10348,6 +10367,8 @@ class SessionTurnManager:
                     # emit above so the honest outbound terminal writes first and this
                     # guarded write degrades to a no-op.
                     self._settle_turn_owned_agent_runs(context, settled_by)
+                    if browser_caller is not None:
+                        await browser.finish_turn(browser_caller)
                     await self._flush_controller_session_bind(session_id)
                     # A real start/reconciliation fence may defer resume. Stop,
                     # failure, and natural completion are all terminal and therefore

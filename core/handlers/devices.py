@@ -269,6 +269,19 @@ def issue_link(viewer, instance, data, *, open_source=None):
 
 def redeem_link(data, prior, *, open_source=None):
     _enabled()
+    if 'device_kind' in data:
+        from core.browser_tab_holds import BROWSER_DEVICE_KIND
+
+        object_fields(data, {'code', 'device_kind', 'credential_digest'})
+        if data['device_kind'] != BROWSER_DEVICE_KIND:
+            raise MobileError('invalid_payload')
+        if not device_channel_release.SHIPS_BROWSER_CONNECTION:
+            raise MobileError('not_found', 404)
+        options = {'device_kind': BROWSER_DEVICE_KIND, 'digest_only': True}
+        with _preflight_read() as db:
+            registry.precheck_redeem(db, data['code'], data['credential_digest'], prior, int(time.time()), **options)
+        with _live_transaction() as (db, owner, now, _):
+            return registry.redeem(db, owner, data['code'], data['credential_digest'], prior, now, **options)
     object_fields(data, {'code', 'credential'})
     registry.digest(data['credential'])
     with _preflight_read() as db:
