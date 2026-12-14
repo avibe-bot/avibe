@@ -11,6 +11,8 @@ transport, so recognition is proved where Avibe actually observes the failure.
 from __future__ import annotations
 
 import os
+import shlex
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,8 +26,10 @@ from modules.agents.codex.transport import CodexTransport
 from tests.test_codex_runtime_generations import _Router, _agent, _launch, _request
 from vibe import backend_model_catalog
 from vibe.codex_launch_failure import (
+    BUN_NOT_FOUND,
     CLI_NOT_FOUND,
     INSTALL_INCOMPLETE,
+    NODE_NOT_FOUND,
     PERMISSION_DENIED,
     CodexLaunchError,
     launch_failure_from_stderr,
@@ -98,6 +102,7 @@ For more information, try '--help'.
 """
 # The launcher's interpreter is not on PATH (exit 127).
 NODE_MISSING = "env: node: No such file or directory\n"
+BUN_MISSING = "/usr/bin/env: ‘bun’: No such file or directory\n"
 
 # Stands for anything a process prints: it must never leave recognition.
 SENTINEL = "printed-only-to-stderr-5c1e"
@@ -113,7 +118,8 @@ SENTINEL = "printed-only-to-stderr-5c1e"
         (NATIVE_NOT_EXECUTABLE_0_162, PERMISSION_DENIED),
         (CODEX_MISSING_FILE, None),
         (CODEX_USAGE, None),
-        (NODE_MISSING, None),
+        (NODE_MISSING, NODE_NOT_FOUND),
+        (BUN_MISSING, BUN_NOT_FOUND),
         ("Error: ENOENT: no such file or directory, open '/opt/codex-fixture/config.toml'\n", None),
         ("", None),
     ],
@@ -152,11 +158,12 @@ UNRUNNABLE = [
     ),
     pytest.param(_missing_cli, CLI_NOT_FOUND, id="cli-missing"),
     pytest.param(_unexecutable_cli, PERMISSION_DENIED, id="cli-not-executable"),
+    pytest.param(lambda path: _replaying_cli(path, NODE_MISSING, code=127), NODE_NOT_FOUND, id="node-not-on-path"),
+    pytest.param(lambda path: _replaying_cli(path, BUN_MISSING, code=127), BUN_NOT_FOUND, id="bun-not-on-path"),
 ]
 ORDINARY = [
     pytest.param(CODEX_MISSING_FILE, 1, id="codex-error"),
     pytest.param(CODEX_USAGE, 2, id="codex-usage"),
-    pytest.param(NODE_MISSING, 127, id="node-missing"),
 ]
 
 
@@ -179,6 +186,67 @@ def test_catalog_export_keeps_other_failures_retryable(tmp_path, stderr, code):
 
     assert not isinstance(raised.value, CodexLaunchError)
     assert SENTINEL not in repr(raised.value)
+
+
+def test_catalog_export_appends_private_node_when_runtime_path_has_none(tmp_path):
+    runtime = tmp_path / "runtime"
+    node = runtime / "tools" / "bin" / "node"
+    node.parent.mkdir(parents=True)
+    node.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    node.chmod(0o755)
+    codex = tmp_path / "codex"
+    codex.write_text(
+        "#!/usr/bin/env node\n"
+        "print('{\"models\":[{\"slug\":\"gpt-private-node\"}]}')\n",
+        encoding="utf-8",
+    )
+    codex.chmod(0o755)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    env = {
+        "PATH": str(empty_bin),
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime),
+        "VIBE_SHOW_RUNTIME_NODE_BIN": str(node),
+    }
+
+    exported = backend_model_catalog._export_codex_bundled_catalog(str(codex), env)
+
+    assert exported == b'{"models":[{"slug":"gpt-private-node"}]}\n'
+
+
+def test_app_server_environment_appends_private_node_after_user_path(
+    monkeypatch,
+    tmp_path,
+):
+    runtime = tmp_path / "runtime"
+    node = runtime / "tools" / "bin" / "node"
+    node.parent.mkdir(parents=True)
+    node.write_text("#!/bin/sh\n", encoding="utf-8")
+    node.chmod(0o755)
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    codex.chmod(0o755)
+    user_bin = tmp_path / "user-bin"
+    user_bin.mkdir()
+    monkeypatch.setenv("PATH", str(user_bin))
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ROOT", str(runtime))
+    monkeypatch.setenv("VIBE_SHOW_RUNTIME_NODE_BIN", str(node))
+    agent, _cwd = _agent(tmp_path)
+    agent.codex_config.binary = str(codex)
+
+    env = agent._codex_runtime_environment()
+
+    assert env["PATH"].split(os.pathsep) == [str(user_bin), str(node.parent)]
+
+
+def test_node_path_failure_copy_names_the_missing_runtime_dependency():
+    message = i18n_t(CodexLaunchError(NODE_NOT_FOUND).copy_key, "en")
+
+    assert "requires Node.js" in message
+    assert "node was not found on the Runtime PATH" in message
 
 
 @pytest.mark.asyncio

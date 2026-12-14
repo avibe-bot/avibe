@@ -668,6 +668,44 @@ def test_codex_hub_catalog_export_uses_stable_supervisor(monkeypatch):
     assert captured["max_output_bytes"] == backend_model_catalog.CODEX_HUB_CATALOG_MAX_BYTES
 
 
+def test_codex_hub_catalog_export_keeps_user_node_before_private_fallback(monkeypatch, tmp_path):
+    user_bin = tmp_path / "user-bin"
+    user_bin.mkdir()
+    node = user_bin / "node"
+    node.write_text("#!/bin/sh\n", encoding="utf-8")
+    node.chmod(0o755)
+    runtime = tmp_path / "runtime"
+    private_node = runtime / "tools" / "bin" / "node"
+    private_node.parent.mkdir(parents=True)
+    private_node.write_text("#!/bin/sh\n", encoding="utf-8")
+    private_node.chmod(0o755)
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    codex.chmod(0o755)
+    captured = {}
+
+    async def run(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            exit_code=0,
+            stdout='{"models":[{"slug":"gpt-test"}]}',
+            stderr="",
+            timed_out=False,
+            stdout_truncated=False,
+        )
+
+    monkeypatch.setattr(backend_model_catalog, "run_supervised_command", run)
+    env = {
+        "PATH": str(user_bin),
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime),
+        "VIBE_SHOW_RUNTIME_NODE_BIN": str(private_node),
+    }
+
+    backend_model_catalog._export_codex_bundled_catalog(str(codex), env)
+
+    assert captured["extra_env"]["PATH"] == str(user_bin)
+
+
 def test_codex_hub_catalog_export_survives_deleted_service_cwd(monkeypatch, tmp_path):
     captured = {}
 

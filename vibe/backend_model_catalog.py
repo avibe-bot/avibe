@@ -32,6 +32,7 @@ from vibe.claude_model_catalog import (
     get_catalog_path as get_claude_catalog_path,
     load_catalog_models,
 )
+from vibe.codex_launch_environment import codex_interpreter_path_fallback
 from vibe.codex_launch_failure import CodexLaunchError, launch_failure_from_stderr
 
 if TYPE_CHECKING:
@@ -496,6 +497,12 @@ def _export_codex_bundled_catalog(
     from vibe.upgrade import get_safe_cwd
 
     env = dict(base_env or {})
+    fallback_path = codex_interpreter_path_fallback(
+        binary,
+        {**os.environ, **env},
+    )
+    if fallback_path is not None:
+        env["PATH"] = fallback_path
     removed_env = (
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",

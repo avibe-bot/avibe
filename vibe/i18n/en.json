@@ -774,6 +774,8 @@
     "codexCliInstallIncomplete": "Codex could not start because its installation is incomplete: part of the Codex CLI is missing. Retrying alone will not fix this. Reinstall Codex, then retry this input.",
     "codexCliPermissionDenied": "Codex could not start because the system did not allow the Codex CLI to run. Retrying alone will not fix this. Make the Codex CLI executable or reinstall Codex, then retry this input.",
     "codexCliNotFound": "Codex could not start because its CLI was not found. Install Codex or set its CLI path on the Backends page in Settings, then retry this input.",
+    "codexCliNodeNotFound": "Codex could not start because its launcher requires Node.js, but node was not found on the Runtime PATH. Install Node.js or make it available on PATH, then retry this input.",
+    "codexCliBunNotFound": "Codex could not start because its launcher requires Bun, but bun was not found on the Runtime PATH. Install Bun or make it available on PATH, then retry this input.",
     "agentRuntimeRetired": "{agent} was turned off, or Avibe is stopping, so this message was not started. Send it again once {agent} is enabled.",
     "antigravityAuthRequired": "Antigravity needs you to sign in: {detail}",
     "antigravityVerificationRequired": "Your Antigravity account still needs a one-time Google verification. Run `agy` once in a terminal, follow its prompts, then retry.\n\n{detail}",
