@@ -60,5 +60,7 @@ adb -s "$ANDROID_SERIAL" shell am start -n bot.avibe.android.fixture/bot.avibe.a
 
 The fixture uses synthetic sign-in and chat HTML on separate loopback origins.
 It exercises the Android transport and navigation with real WebView documents.
-The regular debug app loads the Web UI served by the configured instance.
+The bridge checks reuse the shared `tests/fixtures/native_bridge_v1.json`
+vectors used by the Node tests. The regular debug app loads the Web UI served
+by the configured instance.
 When finished, remove the four mappings with `reverse --remove tcp:<port>`.

@@ -4,7 +4,8 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const origin = 'https://instance.example';
-const metadata = { contract: 1, platform: 'android', shellVersion: '0.1.0 (1)', capabilities: { app: 1 } };
+const fixture = JSON.parse(readFileSync(new URL('../../tests/fixtures/native_bridge_v1.json', import.meta.url), 'utf8'));
+const metadata = { ...fixture.appInfo.result, platform: 'android', shellVersion: '0.1.0 (1)' };
 const script = readFileSync(new URL('../app/src/main/assets/native-bridge.js', import.meta.url), 'utf8')
   .replace('__AVIBE_ORIGIN__', JSON.stringify(origin))
   .replace('__AVIBE_METADATA__', JSON.stringify(metadata));
@@ -33,37 +34,51 @@ test('bridge is absent outside the selected origin main frame and when transport
 test('the selected main frame sees only the implemented v1 capability before page code', async () => {
   const { window, messages, send } = documentFor();
   const native = window.avibeNative;
-  assert.equal(native.contract, 1);
+  assert.equal(native.contract, fixture.appInfo.result.contract);
   assert.equal(native.platform, 'android');
-  assert.deepEqual({ ...native.capabilities }, { app: 1 });
+  assert.deepEqual({ ...native.capabilities }, fixture.appInfo.result.capabilities);
   assert.equal(Object.isFrozen(native.capabilities), true);
-  const info = native.call('app.info');
-  assert.deepEqual(messages[0], { id: '1', method: 'app.info', params: {} });
+  const request = fixture.appInfo.request;
+  const info = native.call(request.method);
+  assert.deepEqual(messages[0], { id: '1', ...request });
   send({ id: '1', ok: true, result: metadata });
   assert.deepEqual(JSON.parse(JSON.stringify(await info)), metadata);
 });
 
 test('simultaneous requests receive their own structured result or error', async () => {
   const { window, messages, send } = documentFor();
-  const first = window.avibeNative.call('app.openExternal', { url: 'https://example.com/' });
-  const second = window.avibeNative.call('files.read', { token: '未提供' });
-  assert.equal(messages[1].params.token, '未提供');
-  send({ id: '2', ok: false, error: { code: 'unsupported', message: 'Unavailable' } });
-  send({ id: '1', ok: true, result: { opened: true } });
-  await assert.rejects(second, { code: 'unsupported', message: 'Unavailable' });
-  assert.equal((await first).opened, true);
+  const external = fixture.openExternal.request;
+  const unknown = fixture.unknownMethod.request;
+  const first = window.avibeNative.call(external.method, external.params);
+  const second = window.avibeNative.call(unknown.method, unknown.params);
+  assert.deepEqual(messages, [{ id: '1', ...external }, { id: '2', ...unknown }]);
+  send({ id: '2', ok: false, error: { code: fixture.unknownMethod.errorCode, message: 'Unavailable' } });
+  send({ id: '1', ...fixture.openExternal.reply });
+  await assert.rejects(second, { code: fixture.unknownMethod.errorCode, message: 'Unavailable' });
+  assert.equal((await first).opened, fixture.openExternal.reply.result.opened);
+});
+
+test('an invalid external URL rejects with the v1 error shape', async () => {
+  const { window, messages, send } = documentFor();
+  const request = fixture.invalidExternal.request;
+  const pending = window.avibeNative.call(request.method, request.params);
+  const error = { code: fixture.invalidExternal.errorCode, message: 'Expected a valid external URL.' };
+  assert.deepEqual(messages, [{ id: '1', ...request }]);
+  send({ id: '1', ok: false, error });
+  await assert.rejects(pending, error);
 });
 
 test('document restore registers its own event proxy and unsubscription stops delivery', () => {
   const { window, messages, events, send } = documentFor();
   const foregrounds = [];
-  const off = window.avibeNative.on('app.foreground', (payload) => foregrounds.push(payload));
+  const off = window.avibeNative.on(fixture.foreground.event, (payload) => foregrounds.push(payload));
   events.dispatchEvent(new Event('pageshow'));
   assert.deepEqual(messages, [{ subscribe: true }]);
-  send({ event: 'app.foreground', payload: null });
+  send(fixture.foreground);
+  send(fixture.background);
   off();
-  send({ event: 'app.foreground', payload: null });
-  assert.deepEqual(foregrounds, [null]);
+  send(fixture.foreground);
+  assert.deepEqual(foregrounds, [fixture.foreground.payload]);
 });
 
 test('an event handler failure never logs values from the page and does not stop other handlers', () => {
@@ -72,7 +87,7 @@ test('an event handler failure never logs values from the page and does not stop
   const foregrounds = [];
   window.avibeNative.on('app.foreground', () => { throw new Error('fixture-private-value'); });
   window.avibeNative.on('app.foreground', (payload) => foregrounds.push(payload));
-  send({ event: 'app.foreground', payload: null });
+  send(fixture.foreground);
   assert.deepEqual(logs, [['An Avibe native event handler failed.']]);
   assert.deepEqual(foregrounds, [null]);
 });

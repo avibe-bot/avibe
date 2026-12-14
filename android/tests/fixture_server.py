@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Serve the loopback-only Android shell acceptance fixture."""
 
+import json
 from html import escape
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -15,6 +17,8 @@ EXTERNAL = 48653
 BROWSER_MODE = 48654
 INSTANCE_PORTS = {INSTANCE, BROWSER_MODE}
 FIXTURE_CODE = "123456"
+BRIDGE_FIXTURE_PATH = Path(__file__).resolve().parents[2] / "tests/fixtures/native_bridge_v1.json"
+BRIDGE_FIXTURE = json.loads(BRIDGE_FIXTURE_PATH.read_text(encoding="utf-8"))
 
 STYLE = """
 :root { color-scheme: light dark; font: 100% system-ui; }
@@ -41,7 +45,16 @@ def document(title: str, body: str, script: str = "") -> str:
 </head><body><main><h1>{escape(title)}</h1>{body}</main></body></html>"""
 
 
-CHAT_SCRIPT = """
+CHAT_SCRIPT = f"const bridgeFixture = {json.dumps(BRIDGE_FIXTURE)};\n" + """
+async function rejectsWithCode(native, { request, errorCode }) {
+  try {
+    await native.call(request.method, request.params);
+    return false;
+  } catch (error) {
+    return error.code === errorCode && typeof error.message === 'string' && error.message.length > 0;
+  }
+}
+
 window.addEventListener('message', ({ source, origin, data }) => {
   const frame = document.querySelector('iframe');
   if (source !== frame.contentWindow || origin !== location.origin) return;
@@ -52,9 +65,19 @@ window.addEventListener('DOMContentLoaded', async () => {
   const status = document.querySelector('#bridge');
   if (!native) return;
   try {
-    const info = await native.call('app.info');
-    status.textContent = info.platform === 'android' && info.contract === 1
-      && JSON.stringify(info.capabilities) === '{"app":1}' ? 'Native bridge ready' : 'Unexpected bridge metadata';
+    const { request, result } = bridgeFixture.appInfo;
+    const info = await native.call(request.method, request.params);
+    const metadataMatches = info.platform === 'android' && info.contract === result.contract
+      && JSON.stringify(info.capabilities) === JSON.stringify(result.capabilities);
+    if (!metadataMatches) {
+      status.textContent = 'Unexpected bridge metadata';
+      return;
+    }
+    const checks = await Promise.all([
+      rejectsWithCode(native, bridgeFixture.invalidExternal),
+      rejectsWithCode(native, bridgeFixture.unknownMethod),
+    ]);
+    status.textContent = checks.every(Boolean) ? 'Native bridge ready' : 'Unexpected bridge response';
   } catch (error) {
     status.textContent = 'Native bridge failed: ' + error.code;
   }
