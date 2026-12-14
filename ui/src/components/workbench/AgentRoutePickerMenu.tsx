@@ -341,6 +341,7 @@ export const AgentRoutePickerMenu: React.FC<AgentRoutePickerMenuProps> = ({
           directTrialBackendsRef.current.delete(backend);
         }
         reloadOnNextOpen = Boolean(catalogRefreshPending)
+          || backend === 'antigravity' // Each ACP session can narrow the public menu.
           || hubBackendsRef.current.has(backend)
           || directTrialBackendsRef.current.has(backend);
         setLoadingModels(false);

@@ -133,6 +133,8 @@ describe('restorePointsFormat structured labels and errors', () => {
       ),
     ).toBe('Before rewrite · Today 01:52');
 
+    // Automatic before-return labels never nest target names or duplicate times,
+    // including older stored entries that still carry `label_params.target`.
     expect(
       formatRestorePointLabel(
         {
@@ -145,7 +147,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tZh,
         FIXED_NOW,
       ),
-    ).toBe('回到「Draft 1」前 · 昨天 21:40');
+    ).toBe('返回前 · 昨天 21:40');
     expect(
       formatRestorePointLabel(
         {
@@ -158,7 +160,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tEn,
         FIXED_NOW,
       ),
-    ).toBe('Before returning to "Draft 1" · Yesterday 21:40');
+    ).toBe('Before returning · Yesterday 21:40');
 
     // Row titles omit the timestamp (the timeline meta line shows `time · tokens`).
     expect(
@@ -185,7 +187,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tZh,
         FIXED_NOW,
       ),
-    ).toBe('回到「调研初稿」前');
+    ).toBe('返回前');
     expect(
       formatRestorePointRowName(
         { kind: 'auto_before_return', label: null, created_at: localIso(-1, 21, 40) },
@@ -193,10 +195,15 @@ describe('restorePointsFormat structured labels and errors', () => {
         tZh,
         FIXED_NOW,
       ),
-    ).toBe('回到前');
+    ).toBe('返回前');
     expect(
       formatRestorePointRowName(
-        { kind: 'auto_before_return', label: null, created_at: localIso(-1, 21, 40) },
+        {
+          kind: 'auto_before_return',
+          label: null,
+          label_params: { target: { kind: 'manual', label: null, created_at: localIso(-1, 20, 0) } },
+          created_at: localIso(-1, 21, 40),
+        },
         'en',
         tEn,
         FIXED_NOW,
@@ -205,6 +212,14 @@ describe('restorePointsFormat structured labels and errors', () => {
     expect(
       formatRestorePointRowName({ kind: 'manual', label: '对比表定稿', created_at: localIso(0, 1, 52) }, 'zh', tZh, FIXED_NOW),
     ).toBe('对比表定稿');
+
+    // Return-with-backup toast stays plain with no nested quotes or double timestamps.
+    expect(tEn('chat.restorePoints.returnToastWithBackup', { target: 'Manual · Today 04:46' })).toBe(
+      'Returned to "Manual · Today 04:46". The conversation before it is saved as a restore point.',
+    );
+    expect(tZh('chat.restorePoints.returnToastWithBackup', { target: '手动 · 今天 04:46' })).toBe(
+      '已回到「手动 · 今天 04:46」。之前的对话已存为存档点。',
+    );
 
     // Cost and token formatting in both zh and en (regression guard against 10x scaling).
     expect(formatRestorePointCostLine(52_000, 0.16, 'en', tEn)).toBe('Next turn will re-read ~52k tokens, adding about $0.16.');
@@ -356,6 +371,17 @@ describe('RestorePointsPanel manage-only and dormant return flows', () => {
     // Current point has NO return button; non-current points do.
     const returnBtn = await screen.findByTestId('restore-point-return-pt_manual');
     expect(screen.queryByTestId('restore-point-return-pt_current')).toBeNull();
+
+    // Desktop hover/focus actions overlay the row rather than reserving flex width,
+    // and meta lines stay single-line (whitespace-nowrap) on both current and non-current rows.
+    for (const id of ['pt_current', 'pt_manual', 'pt_before_return']) {
+      const meta = document.querySelector(`[data-rp-row-meta="${id}"]`) as HTMLElement;
+      expect(meta.className).toContain('whitespace-nowrap');
+      const actions = document.querySelector(`[data-rp-row-actions="${id}"]`) as HTMLElement;
+      expect(actions.className).toContain('absolute');
+      expect(actions.className).toContain('focus-within:opacity-100');
+      expect(actions.className).toContain('group-hover:opacity-100');
+    }
 
     // Open confirm modal: default ticked, shows preview counts & cost line.
     fireEvent.click(returnBtn);

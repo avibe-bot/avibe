@@ -7304,8 +7304,9 @@ def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypa
 
     # This suite forbids child processes. Reuse the agy fixture's state and
     # protocol script through the existing in-process transport boundary.
+    choices = [{"value": "gemini-4-neon"}]
     Client, observed = make_probe_client(
-        options=[{"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon"}]}],
+        options=[{"id": "model", "category": "model", "currentValue": "gemini-4-neon", "options": choices}],
         chunks=[("sess-probe-1", "echo:Hi")],
         authenticated=lambda: json.loads(fake_agy.state_file.read_text())["authenticated"],
     )
@@ -7356,6 +7357,9 @@ def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypa
         from modules.agents.antigravity.models import read_antigravity_live_models
 
         assert read_antigravity_live_models(config) is None  # The live probe succeeded, but OAuth has no account key.
+        assert api.antigravity_models(schedule_refresh=False)["models"] == ["gemini-4-neon"]
+        choices.append({"value": "gemini-4-carbon"})
+        observed["prompt_called"] = False
         # Exercise the Web wire contract with valid credentials: the HTTP
         # start must publish the CLI URL and accept code before committing.
         process = FakeProcess()
@@ -7433,6 +7437,9 @@ def test_antigravity_auth_error_recovery_and_explicit_probe_closed_loop(monkeypa
                 assert status["state"] == "success" and status["authorization_completed"] is True
                 assert V2Config.load().agents.antigravity.auth_mode == "oauth-personal"
                 assert read_antigravity_live_models(config) is None
+                menu = (await client.get("/api/antigravity/models")).json()
+                assert menu["models"] == ["gemini-4-neon", "gemini-4-carbon"]
+                assert not observed["prompt_called"]
             finally:
                 await service.cancel_web_flow(flow_id)
 

@@ -539,6 +539,7 @@ SERVICE_SOURCES = (
 NATIVE_ONLY = {
     "admission_closed": "redeem", "claim_mismatch": "claim lease",
     "credential_reused": "link issue", "device_revoked": "link issue/redeem", "device_unauthorized": "bearer",
+    "device_kind_mismatch": "link kind",
     "incomplete_window": "health receipt", "invalid_receipt": "receipt", "link_changed": "redeem",
     "link_rate_limited": "link issue", "poll_detached": "held poll", "push_delivery_unavailable": "alert handoff",
     "receipt_conflict": "receipt", "receipt_mismatch": "receipt", "recovery_required": "receipt",

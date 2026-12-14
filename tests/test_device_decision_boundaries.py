@@ -123,8 +123,8 @@ def test_rotation_preflight_pins_snapshot_and_writer_rechecks(channel,monkeypatc
     instance = cfg.remote_access.vibe_cloud.instance_id
     code = devices.issue_link(viewer, instance, {'challenge':challenge,'mode':'rotate'})['code']
     known, commits = registry.known_device, []
-    def after_auth(conn,*args):
-        row = known(conn,*args)
+    def after_auth(conn, *args, **kwargs):
+        row = known(conn, *args, **kwargs)
         if not commits:
             assert conn.connection.driver_connection.in_transaction
             commits.append(event)

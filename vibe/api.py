@@ -9325,10 +9325,16 @@ def direct_model_menu(
         return snapshot
     labels = snapshot.get("model_labels") or {}
     options = snapshot.get("reasoning_options") or {}
+    fallback = snapshot.get("models") or []
+    if backend == "antigravity" and not snapshot.get("authoritative"):
+        from modules.agents.antigravity.models import unavailable_public_models
+
+        unavailable = unavailable_public_models()
+        fallback = [mid for mid in fallback if mid not in unavailable]
     menu = read_menu(
         backend,
         _direct_menu_identity(backend),
-        fallback=_direct_menu_rows(snapshot.get("models") or []),
+        fallback=_direct_menu_rows(fallback),
         removed=removed,
     )
     models: list[str] = []

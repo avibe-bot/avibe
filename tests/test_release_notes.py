@@ -75,9 +75,11 @@ def release_tree(tmp_path, monkeypatch):
     # Older releases can run a newer script from a separate tooling checkout.
     i18n = tmp_path / "ui/src/i18n"
     i18n.mkdir(parents=True)
-    for lang, member in (("en", "Teammate"), ("zh", "队友")):
-        roles = {"owner": "A", "member": member, "editor": "B", "viewer": "C"}
-        (i18n / f"{lang}.json").write_text(json.dumps({"permissions": {"roles": roles}}), encoding="utf-8")
+    for lang, member, feature in (("en", "Teammate", "Cocoon"), ("zh", "队友", "茧房")):
+        catalog = json.loads((Path("ui/src/i18n") / f"{lang}.json").read_text(encoding="utf-8"))
+        catalog["permissions"]["roles"]["member"] = member
+        catalog["settings"]["experimental"]["sourceFilter"]["title"] = feature
+        (i18n / f"{lang}.json").write_text(json.dumps(catalog), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     return i18n
 
@@ -108,6 +110,8 @@ def rehearsal_repo(release_tree, monkeypatch):
 
 def rehearsal_args(monkeypatch, repo, notes_range):
     git, candidate = repo
+    for name in ("NOTES_REHEARSAL_OUT", "GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_REF_TYPE", "TAG"):
+        monkeypatch.delenv(name, raising=False)
     for name, value in {
         "NOTES_RANGE": notes_range, "DRY_RUN_SHA": candidate, "GITHUB_REPOSITORY": "avibe-bot/avibe",
         "GITHUB_STEP_SUMMARY": "summary.md", "OPENAI_API_KEY": "fixture-key", "MAX_COMMITS": "",
@@ -121,10 +125,13 @@ def rehearsal_args(monkeypatch, repo, notes_range):
 @pytest.mark.parametrize(("notes_range", "tip", "count", "parts"), [
     ("v3.2.12..master", "HEAD", 1, 1), ("v3.2.11..v3.2.12", "v3.2.12", 406, 13),
 ])
-def test_rehearsal_reads_exact_local_range_and_writes_only_metrics(
+def test_rehearsal_reads_exact_local_range_and_keeps_summary_metrics_only(
     tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys, notes_range, tip, count, parts,
 ):
     git, _ = rehearsal_args(monkeypatch, rehearsal_repo, notes_range)
+    output = tmp_path / "preview.md"
+    if tip != "HEAD":  # Rehearsing a range ending at a tag is not a tag run.
+        monkeypatch.setenv("NOTES_REHEARSAL_OUT", str(output))
     left = notes_range.split("..")[0]
     commits = [tuple(line.split(" ", 1)) for line in git("log", "--format=%H %s", f"{left}..{tip}").splitlines()]
     calls = fake_api(fake_notes(commits))
@@ -134,9 +141,45 @@ def test_rehearsal_reads_exact_local_range_and_writes_only_metrics(
     assert re.fullmatch(r"Characters out: [1-9][0-9]*", fields[4])
     assert re.fullmatch(r"Seconds: [0-9]+\.[0-9]+", fields[5])
     assert len(fields) == 6 and len(calls) == parts + 1
-    assert "Teammate/队友" in json.loads(calls[-1].data)["messages"][0]["content"]
+    system = json.loads(calls[-1].data)["messages"][0]["content"]
+    assert "Teammate/队友" in system and "Cocoon/茧房" in system
+    if tip != "HEAD":
+        body = output.read_text(encoding="utf-8")
+        assert "Upgrade benefit" in body and "升级改进" in body and body.count("**Full Changelog**") == 2
+        assert fields[4] == f"Characters out: {len(body)}"
+    else:
+        assert not output.exists()
     assert not (tmp_path / "release.md").exists() and not (tmp_path / "commits.txt").exists()
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("TAG", "v3.2.13"), ("GITHUB_REF", "refs/tags/gh-v3.2.13rc1"), ("GITHUB_REF_TYPE", "tag"), ("GITHUB_ACTIONS", "true"),
+    ("NOTES_REHEARSAL_OUT", "./summary.md"), ("NOTES_REHEARSAL_OUT", "missing/preview.md"),
+    ("NOTES_REHEARSAL_OUT", "existing.md"),
+])
+def test_rehearsal_refuses_unsafe_output_before_inference(monkeypatch, fake_api, rehearsal_repo, capsys, name, value):
+    rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
+    Path("existing.md").write_text("keep")
+    monkeypatch.setenv("NOTES_REHEARSAL_OUT", "preview.md")
+    monkeypatch.setenv(name, value)
+    calls = fake_api(lambda _: pytest.fail("Refuse before inference"))
+    assert notes.main() == 1 and "NOTES_REHEARSAL_OUT" in capsys.readouterr().err
+    assert not calls and not Path("preview.md").exists() and not Path("summary.md").exists()
+    assert Path("existing.md").read_text() == "keep"
+
+
+@pytest.mark.parametrize("summary", [None, ""])
+def test_local_preview_needs_no_step_summary(monkeypatch, fake_api, rehearsal_repo, summary):
+    git, candidate = rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
+    if summary is None:
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY")
+    else:
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+    monkeypatch.setenv("NOTES_REHEARSAL_OUT", "preview.md")
+    fake_api(fake_notes([(candidate, git("log", "-1", "--format=%s"))]))
+    assert notes.main() == 0
+    assert "升级改进" in Path("preview.md").read_text(encoding="utf-8")
 
 
 def test_rehearsal_missing_accounting_fails_closed_even_for_rc(
@@ -174,9 +217,11 @@ def test_rehearsal_rejects_invalid_range_before_any_provider_call(
     assert not calls and not (tmp_path / "summary.md").exists()
 
 
-def test_406_commits_are_all_sent_and_accounted_for_before_bilingual_merge(fake_api, commits):
+def test_406_commits_are_all_sent_and_accounted_for_before_bilingual_merge(fake_api, commits, tmp_path):
     calls = fake_api(fake_notes(commits))
-    result = generate(commits)
+    preview = tmp_path / "preview.md"
+    result = generate(commits, NOTES_REHEARSAL_OUT=str(preview))
+    assert not preview.exists()
     assert len(calls) > 2
     url = "https://github.com/avibe-bot/avibe/compare/v3.2.12...v3.2.13"
     assert result == (
@@ -230,16 +275,25 @@ def test_byte_budget_splits_before_the_commit_count_limit(fake_api):
         assert len(prompt.split("\nCommit data:\n", 1)[1].encode()) <= 24_000
 
 
-@pytest.mark.parametrize(("tag", "lang", "role"), [
-    ("v3.2.13", "en", "member"), ("gh-v3.2.13rc1", "zh", "editor"),
+@pytest.mark.parametrize(("tag", "lang", "key", "blank"), [
+    ("v3.2.13", "en", "permissions.roles.member", False), ("gh-v3.2.13rc1", "zh", "permissions.roles.viewer", False),
+    ("gh-v3.2.13rc1", "en", "agents.detail.effort", True),
+    ("gh-v3.2.13rc1", "zh", "settings.experimental.contextRewrite.title", False),
 ])
-def test_missing_role_stops_before_inference_or_fallback(release_tree, fake_api, commits, tag, lang, role):
+def test_invalid_ui_name_stops_before_inference_or_fallback(release_tree, fake_api, commits, tag, lang, key, blank):
     path = release_tree / f"{lang}.json"
     catalog = json.loads(path.read_text(encoding="utf-8"))
-    del catalog["permissions"]["roles"][role]
+    parent = catalog
+    *parts, leaf = key.split(".")
+    for part in parts:
+        parent = parent[part]
+    if blank:
+        parent[leaf] = "  "
+    else:
+        del parent[leaf]
     path.write_text(json.dumps(catalog), encoding="utf-8")
     calls = fake_api(fake_notes(commits[:1]))
-    with pytest.raises(notes.NotesError, match=rf"{lang}\.json.*permissions\.roles\.{role}"):
+    with pytest.raises(notes.NotesError, match=rf"{lang}\.json.*{re.escape(key)}"):
         generate(commits[:1], tag=tag)
     assert not calls
 
@@ -266,14 +320,15 @@ def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commit
     assert len(calls) > len(covered_parts) + 1
 
     # Even intermediate English summaries must use the UI name, not a translation.
-    i18n = Path("ui/src/i18n")
-    en, zh = (json.loads((i18n / f"{lang}.json").read_text(encoding="utf-8"))["permissions"]["roles"]
-              for lang in ("en", "zh"))
     for call in calls:
         system = json.loads(call.data)["messages"][0]["content"]
         assert "English/Chinese" in system and "never translate or invent" in system
-        for role in en:
-            assert f"{en[role]}/{zh[role]}" in system
+        assert "Owner/所有者, Member/管理者, Viewer/查看者" in system
+        assert "Editor" not in system and "编辑者" not in system
+        assert "Restore points/存档点, Context rewrite/上下文改写, Information cocoon/信息茧房, Reasoning effort/推理强度" in system
+        assert "In the final release notes, leave out commits that only change tests, CI, release tooling, design frames or plans" in system
+        assert "unless they change how installed Avibe behaves" in system
+        assert "Never use our internal build-team words: floor, probe, fixture, gate, harness" in system
 
 
 @pytest.mark.parametrize("stable", [True, False])

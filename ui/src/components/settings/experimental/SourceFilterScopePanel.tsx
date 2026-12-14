@@ -9,6 +9,7 @@ import clsx from 'clsx';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { SegmentedRadio } from '@/components/ui/segmented';
+import { useBots } from '@/context/BotsContext';
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { SettingsPanel } from '../SettingsPrimitives';
 import type { SourceFilterScope, SourceFilterSessionEntry } from './sourceFilterApi';
@@ -148,7 +149,8 @@ const SelectedSessionSummaryRow: React.FC<{
   onRemove: (sessionId: string) => void;
 }> = ({ entry, disabled, onRemove }) => {
   const { t } = useTranslation();
-  const title = sessionDisplayTitle(entry, t);
+  const bots = useBots();
+  const title = sessionDisplayTitle(entry, t, bots);
   const mutedRow = !isEntryEligible(entry);
 
   return (

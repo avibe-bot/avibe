@@ -24,8 +24,8 @@ from modules.agents import acp
 from modules.agents.antigravity.models import (
     AntigravityModelSelectionError,
     apply_model_and_effort,
-    auth_config_fingerprint,
     extract_live_model_catalog_entries,
+    observation_scope,
     record_antigravity_live_models,
 )
 
@@ -473,6 +473,25 @@ def _default_classify_failure(_stdout: str, stderr: str, auth_mode: str) -> str:
     return "cli_failed"
 
 
+async def refresh_personal_menu_after_login(binary: str) -> None:
+    """Get first-turn choices after explicit consent, without sending a prompt."""
+    scope = await asyncio.to_thread(observation_scope, None)
+    binary, env = await asyncio.to_thread(_resolve_and_prepare_auth_subprocess, binary, auth_mode="oauth-personal")
+    cmd = antigravity_acp_command(binary, login=False)
+    # Do not open the user's project or load its workspace hooks on sign-in.
+    cwd = await asyncio.to_thread(tempfile.mkdtemp, prefix="avibe-agy-models-")
+    try:
+        async with acp.AcpClient(cmd, cwd=cwd, env=env) as client:
+            await client.initialize(client_info=_ACP_CLIENT_INFO)
+            session = await client.session_new(cwd, mcp_servers=())
+            if session.get("sessionId"):
+                await asyncio.to_thread(record_antigravity_live_models, None, session, auth_fingerprint=scope)
+                if client.supports_close:
+                    await client.session_close(session["sessionId"])
+    finally:
+        await asyncio.to_thread(shutil.rmtree, cwd, ignore_errors=True)
+
+
 async def run_antigravity_connection_probe(
     *,
     binary: str,
@@ -487,7 +506,7 @@ async def run_antigravity_connection_probe(
     """Run explicit Antigravity ACP probe distinguishing auth, catalog, and inference."""
     started = time.monotonic()
     auth_mode, env, local_creds, missing = _probe_context(config, base_env)
-    probe_fingerprint = auth_config_fingerprint(config)
+    probe_fingerprint = await asyncio.to_thread(observation_scope, config)
     classifier = classify_failure or _default_classify_failure
     excerpt_picker = pick_excerpt or _default_pick_excerpt
     state: dict[str, Any] = {

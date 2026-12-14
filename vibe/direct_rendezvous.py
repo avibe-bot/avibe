@@ -444,6 +444,7 @@ class DirectRendezvous:
         # Distinguishes this process's generations from any earlier process's.
         self._boot = secrets.token_hex(8)
         self._revision = 0
+        self._last_dial: tuple | None = None
         self._next_epoch = 1
         self._endpoint: DirectEndpoint | None = None
         self._retire_at: float | None = None
@@ -479,9 +480,8 @@ class DirectRendezvous:
                 publisher: object | None = None) -> None:
         """Replace the published endpoint; ``None`` withdraws it for ``reason``.
 
-        A change of endpoint ID or of the address set starts a new generation.
-        A change of endpoint ID also ends every admission: a new endpoint key
-        means a new transport, with no peers.
+        Only ready offers advance the generation. Withdrawal, rekeying or a
+        policy change also ends every admission, even between offers.
         """
 
         candidates: tuple[dict[str, str], ...] = ()
@@ -511,10 +511,8 @@ class DirectRendezvous:
                     for key in self._admissions:
                         self._admission_listener(key, 0, 0)
                 self._admissions.clear()
-            previous_origin = self._endpoint.relay_origin if self._endpoint else None
-            current_origin = endpoint.relay_origin if endpoint else None
-            if previous_id != current_id or candidates != self._candidates or previous_origin != current_origin or previous_policy != current_policy:
-                self._revision += 1
+                # Never renew a route across a break in admission authority.
+                self._last_dial = None
             self._endpoint = endpoint
             self._retire_at = retire_at if endpoint is not None else None
             self._candidates = candidates
@@ -536,9 +534,8 @@ class DirectRendezvous:
         now = int(self._clock())
         base = {"version": RENDEZVOUS_VERSION, "instance_id": instance_id, "hostname": hostname}
         with self._lock:
-            generation = f"{self._boot}:{self._revision}"
-            response = self._offer_locked(base, generation, now, subject, client_endpoint_id, is_owner, session, session_kind)
-            summary = self._log_summary(response, generation)
+            response = self._offer_locked(base, now, subject, client_endpoint_id, is_owner, session, session_kind)
+            summary = self._log_summary(response, self._generation)
             tick = time.monotonic()
             previous = self._log_callers.pop(subject, None)
             suppressed = previous[2] if previous else 0
@@ -565,7 +562,11 @@ class DirectRendezvous:
             "offered" if offered else "refused", "none" if offered else reason if reason in _LOG_REFUSALS else "unavailable",
         )
 
-    def _offer_locked(self, base, generation, now, subject, client_endpoint_id, is_owner, session, session_kind):
+    @property
+    def _generation(self) -> str:
+        return f"{self._boot}:{self._revision}"
+
+    def _offer_locked(self, base, now, subject, client_endpoint_id, is_owner, session, session_kind):
         endpoint = self._endpoint
         relay = None
         if endpoint and endpoint.relay_policy == PUBLIC_TRIAL:
@@ -586,8 +587,14 @@ class DirectRendezvous:
             for endpoint_id, ttl_seconds in notifications:
                 grant = self._admissions.get(endpoint_id)
                 self._admission_listener(endpoint_id, ttl_seconds, grant.epoch if ttl_seconds and grant else 0)
+        # Compare consecutive ready offers, not sidecar observations. An unseen
+        # A → B → A needs no redial; issuing B must permanently retire A's generation.
+        dial = (base["version"], DIRECT_ALPN, endpoint.endpoint_id, self._candidates, endpoint.relay_origin, endpoint.relay_policy)
+        if dial != self._last_dial:
+            self._revision += 1
+            self._last_dial = dial
         return {
-            **base, "status": "ready", "generation": generation, "issued_at": now, "expires_at": expires_at,
+            **base, "status": "ready", "generation": self._generation, "issued_at": now, "expires_at": expires_at,
             "alpn": DIRECT_ALPN,
             "endpoint": {"id": endpoint.endpoint_id, "addresses": [dict(c) for c in self._candidates], "relay": relay},
             "client": {"endpoint_id": client_endpoint_id, "admitted_until": expires_at},

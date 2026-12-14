@@ -86,10 +86,10 @@ from modules.agents.antigravity.auth import (
 from modules.agents.antigravity.models import (
     AntigravityModelSelectionError,
     apply_model_and_effort,
-    auth_config_fingerprint as auth_config_fingerprint,
     extract_current_model_and_effort,
     extract_initial_default_effort,
     has_model_config_option,
+    observation_scope,
     record_antigravity_live_models,
     resolve_requested_model_and_effort,
 )
@@ -514,7 +514,7 @@ class AntigravityAgent(AcpRuntimeBase):
         spec = AntigravityLaunchSpec(
             command=command,
             cwd=request.working_path,
-            auth_fingerprint=auth_config_fingerprint(self.antigravity_config),
+            auth_fingerprint=await asyncio.to_thread(observation_scope, self.antigravity_config),
             caller_env=tuple(sorted(caller_env.items())),
             managed_skills_env=tuple(sorted(managed_skills_env.items())),
             managed_path=launch_env.get("PATH", ""),
