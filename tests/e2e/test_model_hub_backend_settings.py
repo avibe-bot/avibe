@@ -20,7 +20,9 @@ from config.v2_config import ModelHubBackendModelConfig, ModelHubMenuConfig
 from core.handlers.model_hub.identifiers import OPENCODE_PROVIDER_BY_NATIVE_PROTOCOL
 from modules.agents.codex.transport import CodexTransport
 from modules.agents.model_hub import ModelHubLaunch, ModelHubRuntimeRouter, build_codex_hub_launch
+from modules.agents.opencode import client_manager, server
 from modules.agents.opencode.caller_context import PLUGIN_FILENAME, PLUGIN_SOURCE
+from modules.agents.opencode.v2_client import PROTOCOL_V2, write_v2_generation_plugin
 from tests.e2e.drivers.model_hub_app import ModelHubTestApp
 from tests.e2e.drivers.mock_llm_upstream import MockLLMUpstream
 from tests.e2e.test_model_hub_catalog_consumer import (
@@ -39,7 +41,6 @@ from tests.scenario_harness.model_hub import (
     source,
 )
 from vibe.backend_model_catalog import _codex_hub_catalog_bytes
-from vibe.opencode_config import managed_opencode_runtime_config_content
 
 
 pytestmark = pytest.mark.e2e_model_hub
@@ -179,19 +180,30 @@ def test_opencode_native_settings_cannot_change_hub_transport(tmp_path, options_
         native_settings = runtime.home / "opencode.json"
         native_payload = json.dumps({"$schema": "https://opencode.ai/config.json", "provider": {provider_id: provider}})
         native_settings.write_text(native_payload)
-        env = {
-            **runtime.env,
-            "OPENCODE_CONFIG": str(overlay.path),
-            "OPENCODE_CONFIG_CONTENT": managed_opencode_runtime_config_content(overlay.content),
-            "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
-            "OPENCODE_DISABLE_MODELS_FETCH": "1",
-            "AVIBE_OPENCODE_MODEL_HUB": "1",
-        }
-        plugin = runtime.home / ".config" / "opencode" / "plugins" / PLUGIN_FILENAME
-        plugin.parent.mkdir(parents=True)
-        plugin.write_text(PLUGIN_SOURCE)
+        base_env = {**runtime.env, "OPENCODE_DISABLE_MODELS_FETCH": "1"}
+        spec = client_manager.compute_launch_spec(client_manager.read_launch_inputs(binary, 0), overlay)
+        if spec.protocol == PROTOCOL_V2:
+            generation = "ocg_abcd012345678901"
+            plugin_dir, ready_dir = write_v2_generation_plugin(tmp_path / "generations", generation)
+            env = asyncio.run(
+                server._launch_environment(
+                    spec,
+                    overlay.path,
+                    base_env,
+                    generation_id=generation,
+                    v2_plugin_dir=plugin_dir,
+                    v2_ready_dir=ready_dir,
+                )
+            )
+            cmd = [binary, "run", "--standalone", "--format", "json", "--model", f"{provider_id}/{model}", "hello"]
+        else:
+            env = asyncio.run(server._launch_environment(spec, overlay.path, base_env))
+            plugin = runtime.home / ".config" / "opencode" / "plugins" / PLUGIN_FILENAME
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text(PLUGIN_SOURCE)
+            cmd = [binary, "run", "--format", "json", "--model", f"{provider_id}/{model}", "hello"]
         process = subprocess.Popen(
-            [binary, "run", "--format", "json", "--model", f"{provider_id}/{model}", "hello"],
+            cmd,
             cwd=runtime.home, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         )
         try:
