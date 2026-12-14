@@ -1042,6 +1042,12 @@ vibe restart --delay-seconds 60
 vibe restart --delay-seconds 60
 ```
 
+Avibe 同时支持 OpenCode 1.x 与 OpenCode 2.x 原生 HTTP 协议，并按每次启动的二进制版本自动选择协议：
+
+- **从 1.x 升级到 2.x**：OpenCode 2.x 会原生迁移 1.x 会话历史；Avibe 会等待迁移完成，并在同一 Session ID 下继续对话。
+- **从 2.x 降级回 1.x**：OpenCode 1.x 无法读取 2.x 新表中写入的消息。Avibe 会检测连续性不匹配并拒绝在旧历史基础上继续写入；请切回 OpenCode 2.x 打开该会话，或新建会话。
+- **OpenCode 2.x 上的 Model Hub**：Avibe 通过按代隔离的托管 V2 插件强制回环网关路由并拦截 WebSocket 绕过，不改写用户的 `opencode.json`。若用户配置中的 `enabled_providers` / `disabled_providers` 显式拒绝 Avibe Hub Provider，将按 OpenCode 2.x 多层策略以 fail-closed 方式拒绝。
+
 ### 更新 Avibe
 
 ```bash

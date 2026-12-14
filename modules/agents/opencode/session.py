@@ -588,7 +588,12 @@ def read_continuity_checkpoint(
     getter = getattr(sessions, "get_agent_session_runtime_marker", None)
     if not callable(getter):
         return None
-    marker = getter(agent_session_id, backend, native_session_id, OPENCODE_CONTINUITY_MARKER)
+    marker = getter(
+        agent_session_id,
+        backend=backend,
+        native_session_id=native_session_id,
+        key=OPENCODE_CONTINUITY_MARKER,
+    )
     if not isinstance(marker, dict):
         return None
     if str(marker.get("native_session_id") or "") != native_session_id:
@@ -620,10 +625,10 @@ def write_continuity_checkpoint(
         turn_seq = 1
     setter(
         agent_session_id,
-        backend,
-        native_session_id,
-        OPENCODE_CONTINUITY_MARKER,
-        {
+        backend=backend,
+        native_session_id=native_session_id,
+        key=OPENCODE_CONTINUITY_MARKER,
+        value={
             "native_session_id": native_session_id,
             "protocol": protocol,
             "last_completed_message_id": last_completed_message_id,

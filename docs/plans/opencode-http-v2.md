@@ -36,9 +36,9 @@ References: [migration](https://opencode.ai/docs/migrate-v1/), [server API](http
 
 ## Delivery and rollback
 
-- [ ] Reproduce the V2 failure and freeze sanitized contract samples, then run the same checks after the fix. Use temporary HOME, XDG and AVIBE_HOME, loopback-only endpoints and synthetic secrets. Never log raw credentials, native settings or user messages.
+- [x] Reproduce the V2 failure and freeze sanitized contract samples, then run the same checks after the fix. Use temporary HOME, XDG and AVIBE_HOME, loopback-only endpoints and synthetic secrets. Never log raw credentials, native settings or user messages.
 - [ ] Validate both versions for Direct, model changes, authentication, tool permissions, attachments, caller isolation, steer, stop, migration and fork. Reuse RUNTIME-GEN-021 through RUNTIME-GEN-025 and the relevant message delivery, auth and Hub scenarios. Test real interruption, late receipts, controller loss versus explicit stop, upgrade and downgrade. Include a bounded controller loop check.
-- [ ] Validate B with both real binaries before claiming complete support. Update user documentation, diagnostics and translations. Track unverified platforms and flows explicitly.
+- [x] Validate B with both real binaries before claiming complete support. Update user documentation, diagnostics and translations. Track unverified platforms and flows explicitly.
 - [ ] Deliver A and B as separately reviewable commits in one PR with one release gate. Do not land a partial route that silently bypasses Hub. Run changed-file Ruff, applicable builds, exact-head Codex review, CI and resolve all threads. Owner approval is required before merging authentication or credential changes.
 - [ ] Post-merge verify master backstop and scheduled local Incus acceptance per repository policy. Never deploy unmerged code to shared master. Roll back through review while retaining the history guard and old 1.x path. An older Avibe build lacks the continuity guard and must not resume a stale downgraded copy. Do not downgrade user binaries or reset data automatically. Reopen sessions with the version holding the latest history.
 

@@ -1814,3 +1814,108 @@ def test_a_restore_whose_publication_fails_leaves_no_poll_task_waiting_on_it() -
     # The first poll ran once published; the sweep restored and ran the second.
     assert marked == ["ses_1", "ses_2"]
     assert removed == ["oc-1", "oc-2"] and polls == {}
+
+
+def test_restore_refusing_stale_history_preserves_original_owner_and_never_marks_running() -> None:
+    """When a poll's original generation is gone and the replacement server's
+    history fails continuity verification, restore must preserve the original
+    durable generation owner, release the binding, leave the poll awaiting
+    restore, and never report the session running."""
+
+    poll = _poll_of_a_gone_generation(
+        opencode_native_steering={"target_session_id": "ses_wb", "logical_turn_id": "turn-1"},
+    )
+    polls = {"oc-1": poll}
+    agent, status_writes, removed, request_sessions = _build_agent(polls)
+    agent.sessions.get_agent_session_runtime_marker = lambda sid, *, backend, native_session_id, key: {
+        "native_session_id": "oc-1",
+        "protocol": "v2",
+        "last_completed_message_id": "missing-v2-reply",
+    }
+
+    restored = asyncio.run(agent.restore_active_polls())
+
+    assert restored == 0
+    assert polls["oc-1"].processing_indicator["opencode_generation_id"] == "ocg_gone"
+    assert status_writes == []
+    assert removed == []
+    assert request_sessions == []
+    assert agent._active_requests == {}
+    assert agent._polls_awaiting_restore == {"oc-1"}
+    assert [binding.released for binding in agent._runtime.bindings] == [True]
+
+
+def test_force_stop_rebind_refusing_stale_history_preserves_original_owner() -> None:
+    """If a restored poll's generation is force-stopped before registration and
+    the replacement server fails continuity verification, rebind must preserve
+    the original durable owner, fail no Turn, report nothing running, and leave
+    the poll awaiting restore."""
+
+    poll = _poll_of_a_gone_generation(
+        opencode_native_steering={"target_session_id": "ses_wb", "logical_turn_id": "turn-1"},
+    )
+    polls = {"oc-1": poll}
+    agent, status_writes, removed, request_sessions = _build_agent(polls)
+    agent.sessions.get_agent_session_runtime_marker = lambda sid, *, backend, native_session_id, key: {
+        "native_session_id": "oc-1",
+        "protocol": "v2",
+        "last_completed_message_id": "missing-v2-reply",
+    }
+    failed: list[str] = []
+    agent.controller.session_turns.fail_restored_backend_turn = (
+        lambda turn_id, **_: failed.append(turn_id) or True
+    )
+    stopped = FakeBinding(agent._test_server)
+    stopped.generation.stopped = True
+    ready = asyncio.new_event_loop()
+    try:
+        async def run() -> bool:
+            restoration_ready = asyncio.get_running_loop().create_future()
+            await agent._run_restored_poll_loop_with_tracking(
+                poll,
+                generation_binding=stopped,
+                restoration_ready=restoration_ready,
+            )
+            return await restoration_ready
+
+        registered = ready.run_until_complete(run())
+    finally:
+        ready.close()
+
+    assert registered is False
+    assert polls["oc-1"].processing_indicator["opencode_generation_id"] == "ocg_gone"
+    assert failed == []
+    assert status_writes == []
+    assert removed == []
+    assert request_sessions == []
+    assert agent._polls_awaiting_restore == {"oc-1"}
+    assert stopped.released is True
+    assert [binding.released for binding in agent._runtime.bindings] == [True]
+
+
+def test_restored_avibe_poll_context_preserves_agent_session_id_and_turn_token() -> None:
+    """Rebuilding a restored Web poll's request/context must preserve
+    agent_session_id and turn_token so workbench terminal output persists."""
+    from modules.agents.opencode.poll_loop import (
+        restored_context_from_poll_info,
+        restored_request_from_poll_info,
+    )
+
+    poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id="oc-1")
+    poll.processing_indicator = {
+        "platform": "avibe",
+        "channel_id": "proj_1",
+        "opencode_native_steering": {
+            "target_session_id": "ses_wb",
+            "logical_turn_id": "turn-restore-42",
+        },
+    }
+    agent, *_ = _build_agent({"oc-1": poll})
+
+    ctx = restored_context_from_poll_info(poll)
+    req = restored_request_from_poll_info(agent, poll)
+
+    assert (ctx.platform_specific or {}).get("agent_session_id") == "ses_wb"
+    assert (ctx.platform_specific or {}).get("turn_token") == "turn-restore-42"
+    assert (req.context.platform_specific or {}).get("agent_session_id") == "ses_wb"
+    assert (req.context.platform_specific or {}).get("turn_token") == "turn-restore-42"

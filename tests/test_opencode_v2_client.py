@@ -32,15 +32,16 @@ from modules.agents.opencode.v2_client import (
     PROTOCOL_V2,
     OpenCodeForkBoundaryUnavailableError,
     OpenCodeHistoryContinuityError,
+    OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
     OpenCodeV2Generation,
-    OpenCodeV2HubUnsupportedError,
     OpenCodeV2ServerClient,
     generation_auth_path,
     protocol_for_version,
     read_v2_credential_metadata_sync,
     v2_generation_plugin_dir,
     v2_generation_ready_dir,
+    verify_v2_plugin_ready,
     write_generation_auth_secret,
     write_v2_generation_plugin,
 )
@@ -557,8 +558,12 @@ def test_continuity_guard_prevents_v2_to_v1_downgrade_and_stale_v1_overwrite():
     """
     store: dict[tuple, dict] = {}
     sessions = SimpleNamespace(
-        get_agent_session_runtime_marker=lambda sid, backend, native, key: store.get((sid, backend, native, key)),
-        set_agent_session_runtime_marker=lambda sid, backend, native, key, val: store.__setitem__((sid, backend, native, key), val),
+        get_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key: store.get(
+            (sid, backend, native_session_id, key)
+        ),
+        set_agent_session_runtime_marker=lambda sid, *, backend, native_session_id, key, value: store.__setitem__(
+            (sid, backend, native_session_id, key), value
+        ),
     )
 
     write_continuity_checkpoint(
@@ -652,11 +657,14 @@ def test_offline_v2_native_provider_fork_points_and_v2_unresolved_boundary_refus
         )
 
 
-def test_v2_sqlite_credentials_block_picker_and_migration_and_commit_a_closes_v2_hub(tmp_path, monkeypatch):
-    """Contract: V2 SQLite credentials reject picker profile and block migration before writes; Commit A closes V2 Hub.
-    Regression: Opaque V2 SQLite credentials silently slip through picker proof or migration; V2 Hub runs unisolated.
+def test_v2_sqlite_credentials_block_picker_and_migration_and_v2_hub_projection(tmp_path, monkeypatch):
+    """Contract: V2 SQLite credentials reject picker profile and block migration before writes; V2 Hub launch spec projects V2 providers, transport=http, and policies idempotently.
+    Regression: Opaque V2 SQLite credentials slip through picker/migration; V2 Hub overlay drops transport=http or fails idempotency across compute_launch_spec + _launch_environment.
     Gap: Existing picker/migration/launch-spec tests only seed V1 auth.json and V1 binaries.
     """
+    import hashlib
+    from vibe.opencode_config import managed_opencode_runtime_config_content
+
     xdg_data = tmp_path / ".local" / "share"
     xdg_cfg = tmp_path / ".config"
     db_path = xdg_data / "opencode" / "opencode.db"
@@ -699,17 +707,87 @@ def test_v2_sqlite_credentials_block_picker_and_migration_and_commit_a_closes_v2
     )
     assert any(item.proposed_action == "reauth" and item.notes_key == "settings.models.migration.blocked.credential" for item in items)
 
-    # Commit A: V2 + Hub overlay fails fast at compute_launch_spec
+    # Commit B: V2 + Hub overlay builds a valid V2 launch spec with V2 providers, transport=http, and policies
     fake_bin = tmp_path / "opencode"
     fake_bin.write_text("#!/bin/sh\necho 2.0.32\n", encoding="utf-8")
     fake_bin.chmod(0o755)
     monkeypatch.setattr(oc_client_manager, "_probe_binary_version", lambda _b: "2.0.32")
     monkeypatch.setattr(oc_client_manager, "_binary_versions", {})
     inputs = oc_client_manager.read_launch_inputs(str(fake_bin), 0)
-    overlay = SimpleNamespace(provider_ids=("avibe-openai",), content=b"{}", content_hash="abc")
-    with pytest.raises(OpenCodeV2HubUnsupportedError):
-        oc_client_manager.compute_launch_spec(inputs, overlay)
-    # Direct V2 succeeds cleanly
-    spec = oc_client_manager.compute_launch_spec(inputs, None)
-    assert spec.protocol == PROTOCOL_V2
-    assert spec.binary_version == "2.0.32"
+    overlay_bytes = json.dumps({
+        "enabled_providers": ["avibe-openai"],
+        "provider": {
+            "avibe-openai": {
+                "name": "Avibe OpenAI",
+                "npm": "@ai-sdk/openai",
+                "options": {"baseURL": "http://127.0.0.1:19999/v1", "apiKey": "hub-tok"},
+                "models": {
+                    "openai/gpt-5": {
+                        "id": "openai/gpt-5",
+                        "name": "GPT-5",
+                        "headers": {"x-avibe-opencode-route": "{\"source_id\":\"s1\"}"},
+                    }
+                },
+            }
+        },
+    }).encode()
+    overlay = SimpleNamespace(
+        provider_ids=("avibe-openai",),
+        content=overlay_bytes,
+        content_hash=hashlib.sha256(overlay_bytes).hexdigest(),
+    )
+    hub_spec = oc_client_manager.compute_launch_spec(inputs, overlay)
+    assert hub_spec.protocol == PROTOCOL_V2
+    assert hub_spec.binary_version == "2.0.32"
+    # Second pass in _launch_environment with v2_plugin_dir stays idempotent (no duplicate policies/plugins).
+    second_pass = json.loads(
+        managed_opencode_runtime_config_content(
+            hub_spec.overlay_inline_content,
+            opencode_version="2.0.32",
+            v2_plugin_dir="/tmp/fake-v2-plugin",
+        )
+    )
+    assert second_pass["providers"]["avibe-openai"]["settings"]["transport"] == "http"
+    assert second_pass["providers"]["avibe-openai"]["settings"]["baseURL"] == "http://127.0.0.1:19999/v1"
+    assert second_pass["plugins"] == [{"package": "/tmp/fake-v2-plugin"}]
+    assert second_pass["policies"].count({"action": "provider.use", "resource": "avibe-openai", "effect": "allow"}) == 1
+
+    # Hub readiness check rejects Direct-mode marker when require_hub_mode=True
+    ready_dir = tmp_path / "ready"
+    ready_dir.mkdir()
+    workdir = str(tmp_path / "work")
+    marker = ready_dir / f"{hashlib.sha256(workdir.encode()).hexdigest()}.json"
+    marker.write_text(json.dumps({
+        "plugin_id": "avibe-opencode-runtime-v2",
+        "generation_id": "ocg_1",
+        "directory": workdir,
+        "canonical": workdir,
+        "hub_mode": False,
+    }))
+    assert verify_v2_plugin_ready(ready_dir, generation_id="ocg_1", directories=(workdir,), require_hub_mode=False) is True
+    assert verify_v2_plugin_ready(ready_dir, generation_id="ocg_1", directories=(workdir,), require_hub_mode=True) is False
+
+
+def test_v2_config_layers_merge_for_default_config_and_direct_picker():
+    """Contract: V2 /api/config list-of-layers response merges cleanly into effective config dict for default config and picker proof.
+    Regression: Treating /api/config list response as empty dict breaks default model detection and V2 Direct picker verification.
+    Gap: V1 /config returns a flat JSON object.
+    """
+    merged = OpenCodeV2ServerClient._merge_config_response([
+        {"type": "directory", "path": "/cfg/opencode"},
+        {
+            "type": "document",
+            "path": "/cfg/opencode/opencode.json",
+            "info": {"model": {"providerID": "openai", "id": "gpt-5"}, "policies": [{"action": "a", "resource": "r", "effect": "deny"}]},
+        },
+        {
+            "type": "document",
+            "info": {
+                "plugins": [{"package": "/gen/ocg_1.plugin"}],
+                "policies": [{"action": "tool.use", "resource": "skill", "effect": "deny"}],
+            },
+        },
+    ])
+    assert merged["model"] == {"providerID": "openai", "id": "gpt-5"}
+    assert merged["plugins"] == [{"package": "/gen/ocg_1.plugin"}]
+    assert len(merged["policies"]) == 2

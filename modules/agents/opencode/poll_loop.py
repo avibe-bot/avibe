@@ -185,6 +185,32 @@ def restored_platform_from_poll_info(poll_info) -> str:
     return session_key.split("::", 1)[0] if "::" in session_key else ""
 
 
+def _attach_restored_session_identity(
+    platform_specific: dict[str, Any],
+    poll_info,
+    snapshot: dict[str, Any],
+    *,
+    platform: str,
+) -> None:
+    steering = snapshot.get("opencode_native_steering")
+    target_session_id = (
+        str(steering.get("target_session_id") or "").strip()
+        if isinstance(steering, dict)
+        else ""
+    )
+    if not target_session_id and platform == "avibe":
+        target_session_id = str(getattr(poll_info, "base_session_id", "") or "").strip()
+    if target_session_id:
+        platform_specific.setdefault("agent_session_id", target_session_id)
+    logical_turn_id = (
+        str(steering.get("logical_turn_id") or "").strip()
+        if isinstance(steering, dict)
+        else ""
+    )
+    if logical_turn_id:
+        platform_specific.setdefault("turn_token", logical_turn_id)
+
+
 def restored_context_from_poll_info(poll_info) -> MessageContext:
     snapshot = poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
     platform = restored_platform_from_poll_info(poll_info)
@@ -200,6 +226,7 @@ def restored_context_from_poll_info(poll_info) -> MessageContext:
         platform_specific["is_dm"] = True
     if context_token:
         platform_specific["context_token"] = context_token
+    _attach_restored_session_identity(platform_specific, poll_info, snapshot, platform=platform)
     return MessageContext(
         user_id=user_id,
         channel_id=channel_id,
@@ -237,6 +264,11 @@ def restored_request_from_poll_info(agent, poll_info) -> AgentRequest:
     }
     handle = agent.controller.processing_indicator.handle_from_snapshot(snapshot)
     context = handle.context
+    platform = restored_platform_from_poll_info(poll_info) or str(context.platform or "")
+    platform_specific = dict(context.platform_specific or {})
+    _attach_restored_session_identity(platform_specific, poll_info, snapshot, platform=platform)
+    if platform_specific:
+        context.platform_specific = platform_specific
     return AgentRequest(
         context=context,
         message="",

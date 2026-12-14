@@ -122,7 +122,6 @@ from .v2_client import (
     OpenCodeHistoryContinuityError,
     OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
-    OpenCodeV2HubUnsupportedError,
     OpenCodeV2ServerClient,
 )
 from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
@@ -1267,8 +1266,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         )
         if isinstance(error, OpenCodeUnsupportedProtocolError):
             return i18n_t("error.opencodeUnsupportedProtocol", language, version=error.version)
-        if isinstance(error, OpenCodeV2HubUnsupportedError):
-            return i18n_t("error.opencodeV2HubUnsupported", language)
         if isinstance(error, OpenCodePluginNotReadyError):
             return i18n_t("error.opencodePluginNotReady", language)
         if isinstance(error, OpenCodeHistoryContinuityError):
@@ -2950,41 +2947,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             server: OpenCodeGeneration | None = None
             try:
                 try:
-                    binding = await self._bind_restored_poll(poll_info)
+                    binding = await self._acquire_restored_poll_binding(poll_info)
                     server = binding.generation.runtime
-                    wait_mig = getattr(server, "wait_for_migration", None)
-                    if callable(wait_mig):
-                        await wait_mig()
-                    messages = await list_session_messages(
-                        server,
-                        poll_info.opencode_session_id,
-                        poll_info.working_path,
-                        stop_at_ids=set(poll_info.baseline_message_ids) or None,
-                    )
-                    restored_agent_session_id = (
-                        str(steering_snapshot.get("target_session_id") or "").strip()
-                        if isinstance(steering_snapshot, dict)
-                        else ""
-                    )
-                    verify_session_continuity(
-                        self.sessions,
-                        restored_agent_session_id or None,
-                        poll_info.opencode_session_id,
-                        server,
-                        messages,
-                        backend=self.name,
-                    )
+                    messages = await self._verify_restored_poll_messages(poll_info, server)
                 except RuntimeUnitStopping:
                     # OpenCode was disabled while restoring: the poll stays durable
                     # for the next controller that has OpenCode enabled.
                     continue
-                except _RestoredPollUnrecorded:
-                    # Still naming its old process, the poll waits for a later restore.
-                    self._polls_awaiting_restore.add(session_id)
-                    continue
                 except OpenCodeHistoryContinuityError as err:
-                    # Proven stale/downgraded history must never be reattached as a
-                    # transient failure or retired as missing.
+                    # Proven stale/downgraded history must never rewrite durable
+                    # ownership, mark running, or retire the poll.
                     logger.error(
                         "Refusing to restore OpenCode session %s due to history continuity mismatch: %s",
                         session_id,
@@ -2994,9 +2966,30 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._polls_awaiting_restore.add(session_id)
                     continue
                 except Exception as err:
+                    if (
+                        server is not None
+                        and server.generation_id != _poll_generation_id(poll_info)
+                        and self._restored_poll_continuity_checkpoint(poll_info) is not None
+                    ):
+                        logger.warning(
+                            "Deferring replacement OpenCode generation %s for %s until continuity can be verified: %s",
+                            server.generation_id,
+                            session_id,
+                            err,
+                        )
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
                     logger.warning(f"Failed to verify OpenCode session {session_id} for restoration: {err}")
                     messages = []
                     verification_unknown = True
+
+                try:
+                    await self._record_restored_poll_generation(poll_info, binding)
+                except _RestoredPollUnrecorded:
+                    # Still naming its old process, the poll waits for a later restore.
+                    self._polls_awaiting_restore.add(session_id)
+                    continue
 
                 baseline_message_ids = set(poll_info.baseline_message_ids)
                 start_attempt_part_id = (
@@ -3337,6 +3330,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._session_generations[poll_info.base_session_id] = server
                     await server.mark_run_active(poll_info.opencode_session_id)
                     break
+                except (OpenCodeHistoryContinuityError, _RestoredPollUnrecorded):
+                    raise
                 except Exception:
                     if attempt + 1 >= registration_attempts:
                         raise
@@ -3433,9 +3428,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._restored_poll_servers.get(current_task) or server,
                 )
             )
-        except _RestoredPollUnrecorded:
+        except (OpenCodeHistoryContinuityError, _RestoredPollUnrecorded) as err:
             if restoration_registered:
                 raise
+            if isinstance(err, OpenCodeHistoryContinuityError):
+                logger.error(
+                    "Refusing to rebind OpenCode session %s due to history continuity mismatch: %s",
+                    poll_info.opencode_session_id,
+                    err,
+                )
             # Unregistered and still naming its old process, the poll stays
             # durable with its Turn live, and a later restore retries it.
             self._polls_awaiting_restore.add(poll_info.opencode_session_id)
@@ -3529,8 +3530,67 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
 
-    async def _bind_restored_poll(self, poll_info) -> RuntimeBinding:
-        """Bind a restored poll to the generation whose process runs its native turn."""
+    def _restored_poll_agent_session_id(self, poll_info) -> str | None:
+        processing_snapshot = (
+            poll_info.processing_indicator
+            if isinstance(poll_info.processing_indicator, dict)
+            else {}
+        )
+        steering_snapshot = processing_snapshot.get(_STEERING_SNAPSHOT_KEY)
+        target_id = (
+            str(steering_snapshot.get("target_session_id") or "").strip()
+            if isinstance(steering_snapshot, dict)
+            else ""
+        )
+        if target_id:
+            return target_id
+        if hasattr(poll_info, "platform") and hasattr(poll_info, "base_session_id"):
+            return self._workbench_session_id_for_poll(poll_info)
+        return None
+
+    def _restored_poll_continuity_checkpoint(self, poll_info) -> dict[str, Any] | None:
+        return read_continuity_checkpoint(
+            self.sessions,
+            self._restored_poll_agent_session_id(poll_info),
+            poll_info.opencode_session_id,
+            backend=self.name,
+        )
+
+    async def _verify_restored_poll_messages(
+        self,
+        poll_info,
+        server: OpenCodeGeneration,
+    ) -> list[dict[str, Any]]:
+        wait_mig = getattr(server, "wait_for_migration", None)
+        if callable(wait_mig):
+            await wait_mig()
+        agent_session_id = self._restored_poll_agent_session_id(poll_info)
+        checkpoint = read_continuity_checkpoint(
+            self.sessions,
+            agent_session_id,
+            poll_info.opencode_session_id,
+            backend=self.name,
+        )
+        expected_id = str((checkpoint or {}).get("last_completed_message_id") or "").strip()
+        stop_ids = {expected_id} if expected_id else (set(poll_info.baseline_message_ids) or None)
+        messages = await list_session_messages(
+            server,
+            poll_info.opencode_session_id,
+            poll_info.working_path,
+            stop_at_ids=stop_ids,
+        )
+        verify_session_continuity(
+            self.sessions,
+            agent_session_id,
+            poll_info.opencode_session_id,
+            server,
+            messages,
+            backend=self.name,
+        )
+        return messages
+
+    async def _acquire_restored_poll_binding(self, poll_info) -> RuntimeBinding:
+        """Bind or acquire the generation for a restored poll without mutating durable ownership."""
 
         await self._ensure_adopted()
         generation_id = _poll_generation_id(poll_info)
@@ -3547,12 +3607,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 None,
             )
         if generation is not None:
-            binding = await self._runtime.bind(generation)
-        else:
-            # No live process owns this run any more. Its messages are in the
-            # shared database, so the current generation reads and settles it.
-            _config, _overlay, spec, _settings = await self._prepare_launch()
-            binding = await self._runtime.acquire(spec)
+            return await self._runtime.bind(generation)
+        # No live process owns this run any more. Its messages are in the
+        # shared database, so the current generation reads and settles it.
+        _config, _overlay, spec, _settings = await self._prepare_launch()
+        return await self._runtime.acquire(spec)
+
+    async def _record_restored_poll_generation(self, poll_info, binding: RuntimeBinding) -> None:
+        """Persist replacement generation ownership after evidence verification succeeds."""
+
+        generation_id = _poll_generation_id(poll_info)
         bound_id = binding.generation.runtime.generation_id
         if bound_id != generation_id:
             # The poll names the process that now runs its native turn, so a
@@ -3574,6 +3638,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     exc_info=True,
                 )
                 raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
+
+    async def _bind_restored_poll(self, poll_info) -> RuntimeBinding:
+        """Bind a restored poll to a live generation, verifying continuity before rewriting ownership."""
+
+        binding = await self._acquire_restored_poll_binding(poll_info)
+        if self._restored_poll_continuity_checkpoint(poll_info) is not None:
+            try:
+                await self._verify_restored_poll_messages(poll_info, binding.generation.runtime)
+            except OpenCodeHistoryContinuityError:
+                await self._release_binding(binding)
+                raise
+            except Exception as exc:
+                await self._release_binding(binding)
+                raise _RestoredPollUnrecorded(poll_info.opencode_session_id) from exc
+        await self._record_restored_poll_generation(poll_info, binding)
         return binding
 
     def _prepare_message_with_files(self, request: AgentRequest) -> str:

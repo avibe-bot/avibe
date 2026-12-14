@@ -38,7 +38,6 @@ from .v2_client import (
     SUPPORTED_PROTOCOLS,
     V2_PLUGIN_SOURCE,
     OpenCodeUnsupportedProtocolError,
-    OpenCodeV2HubUnsupportedError,
     OpenCodeV2ServerClient,
     protocol_for_version,
     read_generation_auth_secret,
@@ -221,10 +220,6 @@ def compute_launch_spec(inputs: OpenCodeLaunchInputs, overlay: Any | None) -> Op
 
     binary_version = _binary_version(inputs)
     protocol = protocol_for_version(binary_version, allow_unknown_as_v1=True)
-    if protocol == PROTOCOL_V2 and overlay is not None:
-        raise OpenCodeV2HubUnsupportedError(
-            "Model Hub routing is currently unavailable for OpenCode 2.x; disable Model Hub routing or use OpenCode 1.x."
-        )
     overlay_hash: Optional[str] = None
     provider_ids: tuple[str, ...] = ()
     file_content: Optional[bytes] = None

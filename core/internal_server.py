@@ -1857,18 +1857,14 @@ def create_app(
         try:
             lease = await lease_generation(purpose.strip(), ttl_seconds=float(ttl_seconds))
         except Exception as exc:
-            from modules.agents.opencode.v2_client import (
-                OpenCodeUnsupportedProtocolError,
-                OpenCodeV2HubUnsupportedError,
-            )
+            from modules.agents.opencode.v2_client import OpenCodeUnsupportedProtocolError
 
             logger.exception("internal OpenCode generation lease failed")
-            if isinstance(exc, OpenCodeV2HubUnsupportedError):
-                error_code = "opencode_v2_hub_unsupported"
-            elif isinstance(exc, OpenCodeUnsupportedProtocolError):
-                error_code = "opencode_unsupported_protocol"
-            else:
-                error_code = "opencode_server_unavailable"
+            error_code = (
+                "opencode_unsupported_protocol"
+                if isinstance(exc, OpenCodeUnsupportedProtocolError)
+                else "opencode_server_unavailable"
+            )
             return JSONResponse(
                 status_code=503,
                 content={"ok": False, "error": error_code, "detail": str(exc)},

@@ -59,10 +59,6 @@ class OpenCodeUnsupportedProtocolError(RuntimeError):
         super().__init__(detail or f"Unsupported OpenCode protocol for version {self.version}")
 
 
-class OpenCodeV2HubUnsupportedError(RuntimeError):
-    """Temporary Commit-A gate until Commit B enables V2 Model Hub isolation."""
-
-
 class OpenCodePluginNotReadyError(RuntimeError):
     """OpenCode 2.x did not complete Avibe managed plugin initialization."""
 
@@ -98,8 +94,41 @@ import { join } from "node:path"
 const PLUGIN_ID = "avibe-opencode-runtime-v2"
 const AVAILABLE_SKILLS_RE = /<available_skills>[\\s\\S]*?<\\/available_skills>/g
 const SCRUBBED_ENV_KEYS = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
+const HUB_ALLOWED_HEADERS = ["anthropic-beta", "anthropic-version", "openai-beta", "accept", "content-type"]
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
 const toolSessionLocal = new AsyncLocalStorage()
 const parentCache = new Map()
+
+function loadHubProjection() {
+  const raw = process.env.OPENCODE_CONFIG_CONTENT || ""
+  if (!raw) throw new Error("Avibe Model Hub config content is missing")
+  const cfg = JSON.parse(raw)
+  const providers = cfg && typeof cfg === "object" && cfg.provider && typeof cfg.provider === "object" ? cfg.provider : null
+  if (!providers) throw new Error("Avibe Model Hub providers are missing")
+  const projection = {}
+  for (const [pid, pcfg] of Object.entries(providers)) {
+    if (!pcfg || typeof pcfg !== "object") continue
+    const opts = pcfg.options && typeof pcfg.options === "object" ? pcfg.options : {}
+    const baseURL = String(opts.baseURL || "").replace(/\\/+$/, "")
+    const apiKey = String(opts.apiKey || "")
+    if (!baseURL || !apiKey) throw new Error(`Avibe Model Hub missing endpoint or token for ${pid}`)
+    const parsed = new URL(baseURL)
+    if (parsed.protocol !== "http:" || !LOOPBACK_HOSTS.has(parsed.hostname)) {
+      throw new Error(`Avibe Model Hub refused non-loopback endpoint for ${pid}`)
+    }
+    const models = {}
+    const rawModels = pcfg.models && typeof pcfg.models === "object" ? pcfg.models : {}
+    for (const [mid, mcfg] of Object.entries(rawModels)) {
+      const hdrs = mcfg && typeof mcfg === "object" && mcfg.headers && typeof mcfg.headers === "object" ? mcfg.headers : {}
+      models[mid] = {
+        routeHeader: typeof hdrs["x-avibe-opencode-route"] === "string" ? hdrs["x-avibe-opencode-route"] : "",
+      }
+    }
+    projection[pid] = { baseURL, origin: parsed.origin, apiKey, models }
+  }
+  if (Object.keys(projection).length === 0) throw new Error("Avibe Model Hub projection is empty")
+  return projection
+}
 
 function readBindings(path) {
   if (!path) return {}
@@ -249,6 +278,77 @@ export default {
       }
       scrubPasswords(e.env)
     })
+
+    if (hubMode) {
+      const projection = loadHubProjection()
+      await ctx.provider.transform((ed) => {
+        for (const rec of ed.list()) {
+          const pid = rec && rec.provider ? String(rec.provider.id || "") : ""
+          if (!pid) continue
+          if (Object.prototype.hasOwnProperty.call(projection, pid)) {
+            const prov = projection[pid]
+            ed.update(pid, (p) => {
+              p.activation = "enabled"
+              p.headers = {}
+              p.body = {}
+              p.settings = { ...(p.settings || {}), transport: "http", baseURL: prov.baseURL, apiKey: prov.apiKey }
+            })
+          } else {
+            ed.remove(pid)
+          }
+        }
+      })
+
+      await ctx.session.hook("model.request", (e) => {
+        const pid = e && e.model ? String(e.model.providerID || "") : ""
+        const mid = e && e.model ? String(e.model.id || "") : ""
+        const prov = projection[pid]
+        if (!prov || !Object.prototype.hasOwnProperty.call(prov.models, mid)) {
+          throw new Error(`Avibe Model Hub blocked unprojected model: ${pid}/${mid}`)
+        }
+        e.baseURL = prov.baseURL
+        e.headers = {}
+      })
+
+      await ctx.session.hook("http.request", async (e) => {
+        const pid = e && e.model ? String(e.model.providerID || "") : ""
+        const mid = e && e.model ? String(e.model.id || "") : ""
+        const prov = projection[pid]
+        if (!prov || !Object.prototype.hasOwnProperty.call(prov.models, mid)) {
+          throw new Error(`Avibe Model Hub blocked unprojected HTTP model: ${pid}/${mid}`)
+        }
+        const req = e.request
+        const reqUrl = new URL(req.url)
+        if (reqUrl.origin !== prov.origin || !req.url.startsWith(`${prov.baseURL}/`)) {
+          throw new Error(`Avibe Model Hub blocked off-loopback request: ${req.url}`)
+        }
+        const headers = new Headers()
+        for (const key of HUB_ALLOWED_HEADERS) {
+          if (req.headers.has(key)) headers.set(key, req.headers.get(key))
+        }
+        if (pid === "avibe-anthropic") {
+          headers.set("x-api-key", prov.apiKey)
+        } else {
+          headers.set("authorization", `Bearer ${prov.apiKey}`)
+        }
+        const routeHeader = prov.models[mid].routeHeader
+        if (routeHeader) headers.set("x-avibe-opencode-route", routeHeader)
+        const ctype = (req.headers.get("content-type") || "").toLowerCase()
+        if (ctype.includes("application/json") && (req.method === "POST" || req.method === "PUT" || req.method === "PATCH")) {
+          const payload = await req.clone().json()
+          if (payload && typeof payload === "object" && payload.model !== mid) {
+            payload.model = mid
+            e.request = new Request(req, { headers, body: JSON.stringify(payload) })
+            return
+          }
+        }
+        e.request = new Request(req, { headers })
+      })
+
+      await ctx.session.hook("experimental.ws.handshake", () => {
+        throw new Error("WebSocket model transport is blocked in Avibe Model Hub mode")
+      })
+    }
 
     writeReadyMarker(ctx, hubMode)
   },
@@ -1099,13 +1199,41 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.warning("Failed to get OpenCode V2 available models: %s", e)
             return {"providers": [], "default": {}}
 
+    @staticmethod
+    def _merge_config_response(resp: Any) -> Dict[str, Any]:
+        if isinstance(resp, dict):
+            data = resp.get("data")
+            if isinstance(data, dict):
+                return dict(data)
+            if isinstance(data, list):
+                resp = data
+            else:
+                return dict(resp)
+        merged: Dict[str, Any] = {}
+        if isinstance(resp, list):
+            for layer in resp:
+                if not isinstance(layer, dict):
+                    continue
+                info = layer.get("info")
+                if not isinstance(info, dict):
+                    continue
+                for k, v in info.items():
+                    if k in ("policies", "plugins") and isinstance(v, list):
+                        prev = merged.get(k)
+                        merged[k] = [*(prev if isinstance(prev, list) else []), *v]
+                    elif isinstance(v, dict) and isinstance(merged.get(k), dict):
+                        merged[k] = {**merged[k], **v}
+                    else:
+                        merged[k] = v
+        return merged
+
     async def get_default_config(self, directory: str) -> Dict[str, Any]:
         try:
             resp = await self._request_json("GET", "/api/config", directory=directory)
         except Exception as e:
             logger.warning("Failed to get OpenCode V2 default config: %s", e)
             return {}
-        data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
+        data = self._merge_config_response(resp)
         out: Dict[str, Any] = dict(data)
         if isinstance(data.get("model"), dict):
             pid = data["model"].get("providerID")
@@ -1128,8 +1256,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             return {"directory": str(data.get("directory") or directory)}
         if endpoint == "/config":
             resp = await self._request_json("GET", "/api/config", directory=directory)
-            data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else {}
-            return dict(data)
+            return self._merge_config_response(resp)
         if endpoint == "/config/providers":
             catalog = await self._fetch_provider_catalog(directory)
             return {"providers": catalog["providers"], "default": catalog["default"]}

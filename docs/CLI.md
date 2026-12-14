@@ -1309,6 +1309,19 @@ After installing a new version of OpenCode:
 vibe restart --delay-seconds 60
 ```
 
+Avibe supports both OpenCode 1.x and OpenCode 2.x over native HTTP, selecting the
+protocol automatically per server generation from the installed binary:
+
+- **Upgrading 1.x to 2.x**: OpenCode 2.x migrates 1.x session history natively. Avibe
+  waits for migration to finish and continues existing Sessions under the same Session ID.
+- **Downgrading 2.x to 1.x**: OpenCode 1.x cannot read messages written in OpenCode 2.x's
+  new tables. Avibe detects this continuity mismatch and refuses to resume stale history;
+  reopen the Session with OpenCode 2.x or start a new Session.
+- **Model Hub on OpenCode 2.x**: Avibe routes Hub turns through a managed per-generation
+  V2 plugin that enforces loopback gateway egress and blocks WebSocket bypasses without
+  modifying user `opencode.json`. User config policies or `enabled_providers`/`disabled_providers`
+  filters that explicitly deny Avibe Hub providers fail closed.
+
 ### Update Avibe
 
 ```bash
