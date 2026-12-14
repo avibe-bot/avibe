@@ -620,7 +620,12 @@ class ShowGitRepository:
             raise ShowGitError(remotes.stderr.strip() or "failed to check Show Page checkpoint remotes")
 
         self._run_checked(
-            ["-c", "gc.reflogExpire=never", "-c", "gc.reflogExpireUnreachable=never", "gc", "--no-prune"],
+            [
+                "-c", "gc.reflogExpire=never",
+                "-c", "gc.reflogExpireUnreachable=never",
+                "-c", "gc.worktreePruneExpire=never",
+                "gc", "--no-prune",
+            ],
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
         )
 

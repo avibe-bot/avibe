@@ -460,6 +460,22 @@ def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch,
     assert _platform_git(repo, "config", "--get", remote_key).stdout.strip() == value
 
 
+def test_remote_maintenance_preserves_offline_worktree(resolved_git, monkeypatch, tmp_path):
+    # Even gc --no-prune can remove an unavailable linked worktree's HEAD and refs.
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    repo.checkpoint(PRE_TURN)
+    _platform_git(repo, "config", "remote.backup.url", "backup")
+    _platform_git(repo, "config", "gc.worktreePruneExpire", "now")
+    linked = tmp_path / "linked"
+    _platform_git(repo, "worktree", "add", "--detach", str(linked))
+    linked.rename(tmp_path / "offline")
+    (workspace / "page.txt").write_text("second")
+    assert repo.checkpoint(POST_TURN)
+    assert _platform_git(repo, "rev-parse", "worktrees/linked/HEAD").stdout == _platform_git(repo, "rev-parse", "HEAD^").stdout
+
+
 def test_non_utf8_remote_preserves_ancestry_and_tags(resolved_git, monkeypatch):
     # Git accepts byte names. A locale-sensitive regexp can silently miss this remote.
     monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
