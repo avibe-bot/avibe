@@ -3238,47 +3238,25 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             session_id,
                             server.generation_id,
                         )
-                        if logical_turn_id:
-                            schedule_start = getattr(
-                                self.controller.session_turns,
-                                "schedule_native_start",
-                                None,
+                        try:
+                            start_reconciled = await self._reconcile_readonly_start_acceptance(
+                                poll_info,
+                                logical_turn_id=logical_turn_id,
+                                start_attempt_id=start_attempt_id,
+                                start_attempt_found=start_attempt_found,
                             )
-                            if callable(schedule_start) and (
-                                start_attempt_found or not start_attempt_id
-                            ):
-                                restored_context = restored_context_from_poll_info(poll_info)
-                                start_task = schedule_start(
-                                    restored_context,
-                                    backend=self.name,
-                                    runtime_key=f"{poll_info.base_session_id}:{poll_info.working_path}",
-                                    runtime_turn_id=poll_info.opencode_session_id,
-                                )
-                                if start_task is not None:
-                                    await start_task
-                            try:
-                                durable_status = await self._read_durable_turn_status(logical_turn_id)
-                            except Exception:
-                                logger.exception(
-                                    "Failed to verify durable Turn=%s start acceptance before offline delivery; preserving poll",
-                                    logical_turn_id,
-                                )
-                                await self._release_binding(binding)
-                                self._polls_awaiting_restore.add(session_id)
-                                continue
-                            if (
-                                durable_status is not None
-                                and durable_status[0] == "starting"
-                                and durable_status[1] != "accepted"
-                            ):
-                                logger.warning(
-                                    "Deferring offline-completed OpenCode session %s because durable Turn=%s start acceptance is unproven",
-                                    session_id,
-                                    logical_turn_id,
-                                )
-                                await self._release_binding(binding)
-                                self._polls_awaiting_restore.add(session_id)
-                                continue
+                        except Exception:
+                            logger.exception(
+                                "Failed to verify durable Turn=%s start acceptance before offline delivery; preserving poll",
+                                logical_turn_id,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        if not start_reconciled:
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
                         try:
                             await self._poll_loop.settle_restored_readonly_completed(
                                 poll_info,
@@ -3334,6 +3312,25 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         poll_generation_id,
                         server.generation_id,
                     )
+                    try:
+                        start_reconciled = await self._reconcile_readonly_start_acceptance(
+                            poll_info,
+                            logical_turn_id=logical_turn_id,
+                            start_attempt_id=start_attempt_id,
+                            start_attempt_found=start_attempt_found,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to verify durable Turn=%s start acceptance before interrupted settlement; preserving poll",
+                            logical_turn_id,
+                        )
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
+                    if not start_reconciled:
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
                     display_model_dict = processing_snapshot.get(_MODEL_HUB_DISPLAY_MODEL_KEY)
                     if not isinstance(display_model_dict, dict):
                         display_model_dict = poll_info.model_dict
@@ -3358,19 +3355,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         self._polls_awaiting_restore.add(session_id)
                         continue
                     if logical_turn_id:
-                        fail_turn = getattr(self.controller.session_turns, "fail_restored_backend_turn", None)
-                        if callable(fail_turn):
+                        fail_turn_async = getattr(
+                            self.controller.session_turns,
+                            "fail_restored_backend_turn_async",
+                            None,
+                        )
+                        if callable(fail_turn_async):
                             try:
-                                fail_turn(
+                                await fail_turn_async(
                                     logical_turn_id,
                                     backend="opencode",
                                     reason="original_generation_lost",
                                 )
                             except Exception:
                                 logger.exception(
-                                    "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement",
+                                    "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement; preserving poll",
                                     logical_turn_id,
                                 )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                     await self._release_binding(binding)
                     self.sessions.remove_active_poll(session_id)
                     continue
@@ -3827,6 +3831,47 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 await self._release_binding(generation_binding)
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
+
+    async def _reconcile_readonly_start_acceptance(
+        self,
+        poll_info,
+        *,
+        logical_turn_id: str,
+        start_attempt_id: str,
+        start_attempt_found: bool,
+    ) -> bool:
+        """Reconcile proven native start acceptance off-loop before read-only settlement."""
+
+        if not logical_turn_id:
+            return True
+        schedule_start = getattr(
+            self.controller.session_turns,
+            "schedule_native_start",
+            None,
+        )
+        if callable(schedule_start) and (start_attempt_found or not start_attempt_id):
+            restored_context = restored_context_from_poll_info(poll_info)
+            start_task = schedule_start(
+                restored_context,
+                backend=self.name,
+                runtime_key=f"{poll_info.base_session_id}:{poll_info.working_path}",
+                runtime_turn_id=poll_info.opencode_session_id,
+            )
+            if start_task is not None:
+                await start_task
+        durable_status = await self._read_durable_turn_status(logical_turn_id)
+        if (
+            durable_status is not None
+            and durable_status[0] == "starting"
+            and durable_status[1] != "accepted"
+        ):
+            logger.warning(
+                "Deferring read-only settlement for OpenCode session %s because durable Turn=%s start acceptance is unproven",
+                poll_info.opencode_session_id,
+                logical_turn_id,
+            )
+            return False
+        return True
 
     async def _read_durable_turn_status(
         self,

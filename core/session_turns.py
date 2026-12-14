@@ -11277,6 +11277,53 @@ class SessionTurnManager:
             )
         return bool(terminal.get("changed"))
 
+    async def fail_restored_backend_turn_async(
+        self,
+        turn_id: str,
+        *,
+        backend: str,
+        reason: str,
+    ) -> bool:
+        """Nonblocking terminal-fail for an exact durable owner whose backend restore failed."""
+
+        if not turn_id:
+            return False
+        pending = self._pending_terminals.get(turn_id)
+        if pending is None:
+            def _read_observed() -> dict[str, Any] | None:
+                if not self._durable_schema_available():
+                    return None
+                with self._sqlite_engine().connect() as conn:
+                    return delivery_store.get_turn(conn, turn_id)
+
+            observed_turn = await asyncio.to_thread(_read_observed)
+            if observed_turn is None or observed_turn["state"] == "terminal":
+                return False
+            pending = self._pending_terminals.setdefault(
+                turn_id,
+                _PendingDurableTerminal(
+                    session_id=str(observed_turn.get("session_id") or ""),
+                    turn_id=turn_id,
+                    outcome="failed",
+                    settled_by=SETTLED_BY_BACKEND_REFRESH,
+                    evidence_kind="backend_restore_failed",
+                    evidence={"backend": backend, "reason": reason},
+                    abandon_unaccepted_start=True,
+                    is_delivered_outcome=False,
+                ),
+            )
+        result = await self._join_terminal_cleanup(turn_id)
+        if self._pending_terminals.get(turn_id) is pending:
+            raise RuntimeError(f"durable terminal completion is unresolved: {turn_id}")
+        if result.get("changed"):
+            logger.error(
+                "Failed restored %s Turn=%s after backend registration error",
+                backend,
+                turn_id,
+            )
+            return True
+        return False
+
     async def cancel(
         self,
         session_id: str,

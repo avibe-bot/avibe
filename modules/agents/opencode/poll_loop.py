@@ -1120,6 +1120,17 @@ class OpenCodePollLoop:
                 session_id,
             )
 
+        last_message_id = str(last_info.get("id") or "").strip()
+        result_output = (
+            MessageOutput(
+                completes_turn=True,
+                completes_run=True,
+                idempotency_key=f"opencode-restored-result:{session_id}:{last_message_id}",
+            )
+            if last_message_id
+            else terminal_turn_output()
+        )
+
         if final_text:
             await self._agent.emit_result_message(
                 context,
@@ -1127,6 +1138,7 @@ class OpenCodePollLoop:
                 subtype="success",
                 started_at=started_at,
                 parse_mode="markdown",
+                output=result_output,
             )
         else:
             await self._agent.emit_result_message(
@@ -1134,6 +1146,7 @@ class OpenCodePollLoop:
                 "(No response from OpenCode)",
                 subtype="warning",
                 started_at=started_at,
+                output=result_output,
             )
 
         await self.remove_restored_ack(poll_info)

@@ -33,6 +33,7 @@ from modules.agents.opencode.v2_client import (
 )
 from modules.im import MessageContext
 from tests.opencode_generation_fakes import FakeBinding, serve_opencode_agent
+from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # noqa: F401 -- fixture dependencies
 
 ATTEMPT_ID = "atm_" + ("ab12cd34" * 4)
 ATTEMPT_MSG_ID = "msg_" + ("ab12cd34" * 4)
@@ -161,6 +162,9 @@ def _build_restore_harness(
         session_turns=SimpleNamespace(
             restore_running=lambda sid: restore_running_calls.append(sid),
             fail_restored_backend_turn=lambda *a, **k: fail_turn_calls.append((a, k)) or True,
+            fail_restored_backend_turn_async=AsyncMock(
+                side_effect=lambda *a, **k: fail_turn_calls.append((a, k)) or True
+            ),
             reconcile_start_attempt_not_written=lambda *a, **k: not_written_calls.append((a, k)) or True,
         ),
         set_agent_status=lambda *_a, **_k: None,
@@ -464,6 +468,7 @@ def test_f3_dead_v2_generation_idle_replacement_delivers_offline_completed_once(
             assert h.agent._session_generations == {}
             assert h.agent._steering_states == {}
             assert [txt for txt, _ in h.results_emitted] == ["Offline completed reply"]
+            assert h.results_emitted[0][1]["output"].idempotency_key == "opencode-restored-result:oc_done:msg_done"
             assert h.failures_emitted == []
             assert h.not_written_calls == []
             assert h.removed == ["oc_done"]
@@ -1249,3 +1254,170 @@ def test_f3_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
     assert len(schema_threads) == 1
     assert schema_threads[0] is not main_thread
     assert ticks == 4
+
+
+def test_f3_interrupted_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on_error(
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Read-only interrupted settlement uses fail_restored_backend_turn_async
+    (nonblocking _try_reserve_write_lock + async retry with abandon_unaccepted_start=True)
+    so a competing SQLite BEGIN IMMEDIATE lock never stalls the controller event loop,
+    awaits actual durable terminal outcome before removing the active poll, and preserves
+    the poll if durable terminalization fails.
+
+    Regression: Calling synchronous fail_restored_backend_turn on the controller loop
+    blocked up to busy_timeout (5s) under SQLite write contention and still removed the
+    active poll even when durable terminalization raised.
+    Gap: Existing F3 tests stubbed session_turns without real SQLite write contention.
+    """
+    import sqlite3
+    import threading
+    import time
+
+    from sqlalchemy import update
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_contend_1"
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir="/tmp/work")
+        )
+        delivery = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_contend_1",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="run task",
+            ),
+            dispatch_text="run task",
+        )
+        claimed = session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[delivery],
+            dispatch_text="run task",
+        )
+        assert claimed is not None
+
+    rows_desc = [
+        {
+            "id": ATTEMPT_MSG_ID,
+            "type": "user",
+            "time": {"created": 2000},
+            "text": "run task",
+            "metadata": {"avibeAttempt": ATTEMPT_ID},
+        },
+    ]
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_contend/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_contend/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
+            poll = _make_poll(
+                opencode_session_id="oc_contend",
+                base_session_id=session_id,
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id=turn_id,
+            )
+            h = _build_restore_harness({"oc_contend": poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+
+            db_path = engine.url.database
+            lock_held = threading.Event()
+            tick_ms: list[float] = []
+            locker_holder: list[threading.Thread] = []
+
+            def _hold_write_lock() -> None:
+                raw = sqlite3.connect(db_path)
+                try:
+                    raw.execute("BEGIN IMMEDIATE")
+                    lock_held.set()
+                    time.sleep(0.35)
+                    raw.rollback()
+                finally:
+                    raw.close()
+
+            orig_settle_interrupted = h.agent._poll_loop.settle_restored_readonly_interrupted
+
+            async def _settle_then_contend(*args: Any, **kwargs: Any) -> bool:
+                res = await orig_settle_interrupted(*args, **kwargs)
+                locker = threading.Thread(target=_hold_write_lock, daemon=True)
+                locker.start()
+                locker_holder.append(locker)
+                assert lock_held.wait(timeout=2.0)
+                loop = asyncio.get_running_loop()
+                started = time.monotonic()
+                loop.call_later(0.02, lambda: tick_ms.append((time.monotonic() - started) * 1000.0))
+                return res
+
+            h.agent._poll_loop.settle_restored_readonly_interrupted = _settle_then_contend  # type: ignore[method-assign]
+
+            restored = await h.agent.restore_active_polls()
+            for t in locker_holder:
+                t.join(timeout=2.0)
+
+            assert restored == 0
+            assert len(tick_ms) == 1
+            assert tick_ms[0] < 200.0, f"controller loop stalled for {tick_ms[0]:.1f}ms under SQLite contention"
+            assert h.removed == ["oc_contend"]
+            assert len(h.failures_emitted) == 1
+
+            with engine.connect() as conn:
+                final_turn = delivery_store.get_turn(conn, turn_id)
+                final_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+            assert final_turn is not None
+            assert final_turn["start_receipt_outcome"] == "accepted"
+            assert final_turn["native_turn_id"] is None
+            assert final_turn["state"] == "terminal"
+            assert final_turn["terminal_outcome"] == "failed"
+            assert all(row["state"] == "accepted" and bool(row.get("message_id")) for row in final_deliveries)
+
+            # Error path: if fail_restored_backend_turn_async raises, preserve poll instead of dropping it.
+            poll_err = _make_poll(
+                opencode_session_id="oc_contend",
+                base_session_id=session_id,
+                generation_id="ocg_dead_original",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id="turn_fail_err",
+            )
+            h_err = _build_restore_harness({"oc_contend": poll_err}, client, monkeypatch)
+            h_err.agent.controller.session_turns.fail_restored_backend_turn_async = AsyncMock(
+                side_effect=RuntimeError("durable terminal completion is unresolved")
+            )
+
+            assert await h_err.agent.restore_active_polls() == 0
+            assert h_err.removed == []
+            assert h_err.agent._polls_awaiting_restore == {"oc_contend"}
+
+    asyncio.run(_run())
