@@ -155,14 +155,31 @@ def test_rehearsal_reads_exact_local_range_and_keeps_summary_metrics_only(
 
 @pytest.mark.parametrize(("name", "value"), [
     ("TAG", "v3.2.13"), ("GITHUB_REF", "refs/tags/gh-v3.2.13rc1"), ("GITHUB_REF_TYPE", "tag"), ("GITHUB_ACTIONS", "true"),
+    ("NOTES_REHEARSAL_OUT", "./summary.md"), ("NOTES_REHEARSAL_OUT", "missing/preview.md"),
+    ("NOTES_REHEARSAL_OUT", "existing.md"),
 ])
-def test_rehearsal_output_is_local_only(monkeypatch, fake_api, rehearsal_repo, capsys, name, value):
+def test_rehearsal_refuses_unsafe_output_before_inference(monkeypatch, fake_api, rehearsal_repo, capsys, name, value):
     rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
-    monkeypatch.setenv(name, value)
+    Path("existing.md").write_text("keep")
     monkeypatch.setenv("NOTES_REHEARSAL_OUT", "preview.md")
+    monkeypatch.setenv(name, value)
     calls = fake_api(lambda _: pytest.fail("Refuse before inference"))
     assert notes.main() == 1 and "NOTES_REHEARSAL_OUT" in capsys.readouterr().err
-    assert not calls and not Path("preview.md").exists()
+    assert not calls and not Path("preview.md").exists() and not Path("summary.md").exists()
+    assert Path("existing.md").read_text() == "keep"
+
+
+@pytest.mark.parametrize("summary", [None, ""])
+def test_local_preview_needs_no_step_summary(monkeypatch, fake_api, rehearsal_repo, summary):
+    git, candidate = rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
+    if summary is None:
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY")
+    else:
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", summary)
+    monkeypatch.setenv("NOTES_REHEARSAL_OUT", "preview.md")
+    fake_api(fake_notes([(candidate, git("log", "-1", "--format=%s"))]))
+    assert notes.main() == 0
+    assert "升级改进" in Path("preview.md").read_text(encoding="utf-8")
 
 
 def test_rehearsal_missing_accounting_fails_closed_even_for_rc(
