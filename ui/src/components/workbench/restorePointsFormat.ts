@@ -112,7 +112,7 @@ export function formatRestorePointLabel(
 /**
  * Row title without the timestamp (the timeline meta line already renders `time · tokens`).
  * Named points return the person's label; unnamed points use the short structured kind name
- * (`手动`, `改写前`, `返回之前`). Stored `label_params.target` on older points is ignored so
+ * (`手动`, `改写前`, `返回前`). Stored `label_params.target` on older points is ignored so
  * automatic names never nest another point's name or duplicate timestamps.
  */
 export function formatRestorePointRowName(

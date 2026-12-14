@@ -307,15 +307,18 @@ export const RestorePointReturnToast: React.FC<{
     >
       <div
         role="status"
-        className="pointer-events-auto flex w-full items-start gap-2.5 rounded-xl border border-mint/35 bg-card px-3.5 py-3 text-xs leading-snug text-foreground shadow-elevation-2"
+        className="pointer-events-auto flex w-full items-center gap-2.5 rounded-xl border border-mint/35 bg-card px-3.5 py-2.5 text-xs leading-snug text-foreground shadow-elevation-2"
       >
-        <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-mint-ink" aria-hidden="true" />
+        <CheckCircle2 className="size-4 shrink-0 text-mint-ink" aria-hidden="true" />
         <span className="min-w-0 flex-1 font-medium">{message}</span>
         <button
           type="button"
           aria-label={t('chat.restorePoints.dismissToast')}
           onClick={onDismiss}
-          className="-my-1.5 -mr-2 grid size-11 shrink-0 place-items-center rounded-lg text-muted hover:text-foreground"
+          className={clsx(
+            'grid shrink-0 place-items-center rounded-lg text-muted hover:text-foreground',
+            placement === 'phone' ? '-my-2 -mr-2 size-11' : '-my-1 -mr-1.5 size-7',
+          )}
         >
           <X className="size-4" aria-hidden="true" />
         </button>

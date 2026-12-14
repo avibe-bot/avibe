@@ -147,7 +147,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tZh,
         FIXED_NOW,
       ),
-    ).toBe('返回之前 · 昨天 21:40');
+    ).toBe('返回前 · 昨天 21:40');
     expect(
       formatRestorePointLabel(
         {
@@ -187,7 +187,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tZh,
         FIXED_NOW,
       ),
-    ).toBe('返回之前');
+    ).toBe('返回前');
     expect(
       formatRestorePointRowName(
         { kind: 'auto_before_return', label: null, created_at: localIso(-1, 21, 40) },
@@ -195,7 +195,7 @@ describe('restorePointsFormat structured labels and errors', () => {
         tZh,
         FIXED_NOW,
       ),
-    ).toBe('返回之前');
+    ).toBe('返回前');
     expect(
       formatRestorePointRowName(
         {

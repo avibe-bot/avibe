@@ -369,19 +369,25 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         const showReturn = effectiveReturnAvailable && !point.current;
         const isLast = idx === points.length - 1;
 
+        const rowBg = isSelected
+          ? 'color-mix(in srgb, var(--mint) 11%, var(--surface))'
+          : point.current
+            ? 'color-mix(in srgb, var(--mint) 8%, var(--surface))'
+            : 'var(--color-surface-wash)';
+
         return (
           <li
             key={point.id}
             data-rp-row={point.id}
             data-restore-point-id={point.id}
+            style={{
+              '--rp-row-bg': rowBg,
+              backgroundColor: isSelected || point.current ? 'var(--rp-row-bg)' : undefined,
+            } as React.CSSProperties}
             className={clsx(
               'group relative flex items-center gap-3 rounded-lg pr-2 transition-colors',
               isPhone ? 'min-h-14 pl-2' : 'min-h-12 pl-1.5',
-              isSelected
-                ? 'bg-mint-soft/70'
-                : point.current
-                  ? 'bg-mint-soft/50'
-                  : 'hover:bg-surface-wash',
+              !isSelected && !point.current && 'hover:bg-surface-wash focus-within:bg-surface-wash',
             )}
           >
             {/* Timeline gutter */}
@@ -531,56 +537,69 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                 ) : (
                   <span
                     data-rp-row-actions={point.id}
+                    style={{
+                      background:
+                        'linear-gradient(to right, transparent 0%, var(--rp-row-bg) 1.75rem, var(--rp-row-bg) 100%)',
+                    }}
                     className={clsx(
-                      'absolute right-1.5 top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5 rounded-lg border border-edge/80 bg-surface/95 px-1 py-0.5 shadow-elevation-1 backdrop-blur-md transition-opacity',
+                      'pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-lg pl-7 pr-1.5 transition-opacity',
                       isSelected
-                        ? 'pointer-events-auto opacity-100'
-                        : 'pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100',
+                        ? 'opacity-100'
+                        : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100',
                     )}
                   >
-                    {showReturn && (
+                    <span
+                      className={clsx(
+                        'flex items-center gap-0.5',
+                        isSelected
+                          ? 'pointer-events-auto'
+                          : 'pointer-events-none focus-within:pointer-events-auto group-hover:pointer-events-auto',
+                      )}
+                    >
+                      {showReturn && (
+                        <Button
+                          type="button"
+                          variant="text"
+                          size="xs"
+                          disabled={isBusy}
+                          data-testid={`restore-point-return-${point.id}`}
+                          className="mr-1 h-7 border border-mint/40 bg-mint-soft/60 px-2.5"
+                          onClick={() => {
+                            setSelectedId(point.id);
+                            setReturnTarget(point);
+                          }}
+                        >
+                          <RotateCcw className="size-3" aria-hidden="true" />
+                          <span>{t('chat.restorePoints.returnHere')}</span>
+                        </Button>
+                      )}
                       <Button
                         type="button"
-                        variant="text"
-                        size="xs"
-                        disabled={isBusy}
-                        data-testid={`restore-point-return-${point.id}`}
-                        className="mr-1 h-7 border border-mint/40 bg-mint-soft/60 px-2.5"
+                        variant="ghost"
+                        size="icon"
+                        aria-label={t('chat.restorePoints.rename')}
+                        title={t('chat.restorePoints.rename')}
+                        className="size-7 text-muted hover:text-foreground"
+                        onClick={() => startRename(point)}
+                      >
+                        <Pencil className="size-3.5" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        aria-label={t('chat.restorePoints.delete')}
+                        title={t('chat.restorePoints.delete')}
+                        className="size-7 text-muted hover:bg-destructive/10 hover:text-destructive-ink"
                         onClick={() => {
                           setSelectedId(point.id);
-                          setReturnTarget(point);
+                          setDeleteErrorCode(null);
+                          setDeleteTarget(point);
                         }}
                       >
-                        <RotateCcw className="size-3" aria-hidden="true" />
-                        <span>{t('chat.restorePoints.returnHere')}</span>
+                        <Trash2 className="size-3.5" aria-hidden="true" />
                       </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      aria-label={t('chat.restorePoints.rename')}
-                      title={t('chat.restorePoints.rename')}
-                      className="size-7 text-muted hover:text-foreground"
-                      onClick={() => startRename(point)}
-                    >
-                      <Pencil className="size-3.5" aria-hidden="true" />
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      aria-label={t('chat.restorePoints.delete')}
-                      title={t('chat.restorePoints.delete')}
-                      className="size-7 text-muted hover:bg-destructive/10 hover:text-destructive-ink"
-                      onClick={() => {
-                        setSelectedId(point.id);
-                        setDeleteErrorCode(null);
-                        setDeleteTarget(point);
-                      }}
-                    >
-                      <Trash2 className="size-3.5" aria-hidden="true" />
-                    </Button>
+                    </span>
                   </span>
                 )}
               </>
