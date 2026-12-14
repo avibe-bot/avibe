@@ -64,6 +64,7 @@ _SCRUBBED_GIT_ENV = {
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
@@ -462,8 +463,11 @@ class ShowGitRepository:
             subject = "out-of-band changes" if checkpoint == PRE_TURN else sanitize_checkpoint_subject(message)
             created = self._commit_if_dirty(subject, run_id=run_id, checkpoint=checkpoint)
 
-        self._prune_if_needed()
-        self._record_main_anchor()
+        try:
+            self._prune_if_needed()
+        finally:
+            # Maintenance can fail either side of replacing main with a new root.
+            self._record_main_anchor()
         return created
 
     def _workspace_ownership(self) -> tuple[bool, bool]:
@@ -606,10 +610,14 @@ class ShowGitRepository:
         if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
             return
 
-        remotes = self._run_checked(["remote"])
-        if remotes.stdout.strip():
+        # The bundled Git disables `remote`. Read all remote subsections, including
+        # repository includes and worktree config (global/system config is scrubbed).
+        remotes = self._run(["config", "--name-only", "--get-regexp", r"^remote\..+\."], check=False)
+        if remotes.returncode == 0:
             self._run_checked(["gc"], timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS)
             return
+        if remotes.returncode != 1:  # Only a definite no-match permits a rewrite.
+            raise ShowGitError(remotes.stderr.strip() or "failed to check Show Page checkpoint remotes")
 
         old_head = self._run_checked(["rev-parse", "refs/heads/main"]).stdout.strip()
         tree = self._run_checked(["rev-parse", "refs/heads/main^{tree}"]).stdout.strip()

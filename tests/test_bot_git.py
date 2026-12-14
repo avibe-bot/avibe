@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -16,15 +15,13 @@ from core.bots import ensure_bot_directory
 from core.git_binary import ResolvedGit
 from core.inbox_events import InboxEventBus
 from core.show_git import ShowGitCheckpointService, TurnCheckpointContext
+from tests.fixtures.checkpoint_git import checkpoint_git  # noqa: F401
 
 
 @pytest.fixture
-def git(monkeypatch, tmp_path) -> ResolvedGit:
-    candidate = shutil.which("git")
-    if candidate is None:
-        pytest.skip("system Git is required for Bot directory history")
+def git(monkeypatch, tmp_path, checkpoint_git) -> ResolvedGit:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
-    return ResolvedGit(path=Path(candidate), source="system")
+    return checkpoint_git
 
 
 def _log(directory: Path, fmt: str = "%an|%s") -> list[str]:
