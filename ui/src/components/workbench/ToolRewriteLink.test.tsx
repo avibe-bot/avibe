@@ -3,9 +3,10 @@
 // Focused contract tests for the chat tool-row rewrite link & zero-request gating:
 // - Feature off, scripts mode, incomplete simple config, out-of-scope session, or non-owner => ZERO requests.
 // - Live sourceFilterApi.update() saves propagate immediately to a retained ChatPage provider.
-// - Exact match renders "已改写 · 查看对照" / "Rewritten · View diff".
-// - Approximate match (hosted tools) renders "可能是这次调用的改写 · 查看对照" / "Possibly this call's rewrite · View diff".
-// - Non-rewritten / missing / ambiguous match renders nothing.
+// - Exact & approximate matches for rewritten (mint), failed_blocked (gold), and failed_passed (gold) in zh + en.
+// - data-tool-rewrite-match and data-tool-rewrite-outcome attributes on the wrapper.
+// - HostedToolRow renders blocked / passed marks when completed.
+// - Non-rewritten (unchanged) / missing / null match renders nothing.
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
@@ -14,10 +15,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+import fetches from '@/lib/hostedFetchActivity.fixture.json';
+import { hostedActivityFrom } from '@/lib/hostedActivity';
 import {
   isSimpleSourceFilterActiveForSession,
   sourceFilterApi,
+  type RewriteLogOutcome,
 } from '../settings/experimental/sourceFilterApi';
+import { HostedToolRow } from './HostedToolRow';
 import { ToolRewriteLink, ToolRewriteProvider } from './ToolRewriteLink';
 
 const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
@@ -237,6 +242,11 @@ describe('ToolRewriteLink', () => {
 
     const exactLink = await screen.findByRole('link', { name: '已改写 · 查看对照' });
     expect(exactLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log/log_exact_1');
+    expect(exactLink.className).toContain('text-mint-ink');
+    expect(exactLink.className).toContain('hover:bg-mint-soft');
+    const exactWrapper = exactLink.closest('[data-tool-rewrite-match]');
+    expect(exactWrapper?.getAttribute('data-tool-rewrite-match')).toBe('exact');
+    expect(exactWrapper?.getAttribute('data-tool-rewrite-outcome')).toBe('rewritten');
     first.unmount();
 
     apiFetch.mockResolvedValueOnce(jsonResponse({
@@ -272,6 +282,8 @@ describe('ToolRewriteLink', () => {
 
     const approxLink = await screen.findByRole('link', { name: '可能是这次调用的改写 · 查看对照' });
     expect(approxLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log/log_approx_2');
+    expect(approxLink.closest('[data-tool-rewrite-match]')?.getAttribute('data-tool-rewrite-match')).toBe('approximate');
+    expect(approxLink.closest('[data-tool-rewrite-match]')?.getAttribute('data-tool-rewrite-outcome')).toBe('rewritten');
 
     // English approximate copy must read naturally and never claim certainty.
     cleanup();
@@ -306,6 +318,121 @@ describe('ToolRewriteLink', () => {
     });
     const approxEnLink = await screen.findByRole('link', { name: "Possibly this call's rewrite · View diff" });
     expect(approxEnLink.getAttribute('href')).toBe('/settings/experimental/source-filter/log/log_approx_en');
+    expect(approxEnLink.closest('[data-tool-rewrite-match]')?.getAttribute('data-tool-rewrite-outcome')).toBe('rewritten');
+  });
+
+  it.each<{
+    outcome: RewriteLogOutcome;
+    expectedOutcomeAttr: 'blocked' | 'passed';
+    match: 'exact' | 'approximate';
+    lng: 'zh' | 'en';
+    expectedLabel: string;
+  }>([
+    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'exact', lng: 'zh', expectedLabel: '已拦截 · 查看日志' },
+    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'exact', lng: 'en', expectedLabel: 'Blocked · View log' },
+    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'approximate', lng: 'zh', expectedLabel: '可能是这次调用被拦截 · 查看日志' },
+    { outcome: 'failed_blocked', expectedOutcomeAttr: 'blocked', match: 'approximate', lng: 'en', expectedLabel: 'Possibly this call was blocked · View log' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'exact', lng: 'zh', expectedLabel: '未改写 · 查看日志' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'exact', lng: 'en', expectedLabel: 'Not rewritten · View log' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'approximate', lng: 'zh', expectedLabel: '可能是这次调用未改写 · 查看日志' },
+    { outcome: 'failed_passed', expectedOutcomeAttr: 'passed', match: 'approximate', lng: 'en', expectedLabel: "Possibly this call wasn't rewritten · View log" },
+  ])('renders warning mark for $outcome ($match, $lng)', async ({ outcome, expectedOutcomeAttr, match, lng, expectedLabel }) => {
+    const entryId = `log_${expectedOutcomeAttr}_${match}_${lng}`;
+    apiFetch.mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      contract_version: 1,
+      entry: {
+        id: entryId,
+        created_at: '2026-12-12T10:03:00Z',
+        tool: 'web_fetch',
+        hook: 'after_fetch',
+        session_id: 'ses_1',
+        turn_id: null,
+        call_ref: match === 'exact' ? 'call_fetch_1' : null,
+        model: 'deepseek-v4-flash',
+        effort: null,
+        elapsed_ms: 9400,
+        outcome,
+        reason: 'timeout',
+        usage: null,
+        truncated: false,
+      },
+      match,
+    }));
+
+    await renderLink({
+      bootstrapConfig: ACTIVE_CONFIG,
+      isOwner: true,
+      sessionId: 'ses_1',
+      tool: 'web_fetch',
+      callRef: match === 'exact' ? 'call_fetch_1' : undefined,
+      at: '2026-12-12T10:03:00Z',
+      lng,
+    });
+
+    const link = await screen.findByRole('link', { name: expectedLabel });
+    expect(link.getAttribute('href')).toBe(`/settings/experimental/source-filter/log/${entryId}`);
+    expect(link.className).toContain('text-gold-ink');
+    expect(link.className).toContain('hover:bg-gold-soft');
+    expect(link.className).not.toContain('text-mint-ink');
+    const wrapper = link.closest('[data-tool-rewrite-match]');
+    expect(wrapper?.getAttribute('data-tool-rewrite-match')).toBe(match);
+    expect(wrapper?.getAttribute('data-tool-rewrite-outcome')).toBe(expectedOutcomeAttr);
+  });
+
+  it('renders blocked and passed marks under a completed HostedToolRow', async () => {
+    const card = hostedActivityFrom(fetches.tavily.activity);
+    expect(card).not.toBeNull();
+    if (!card) return;
+
+    for (const [outcome, expectedAttr, expectedLabel] of [
+      ['failed_blocked', 'blocked', '已拦截 · 查看日志'],
+      ['failed_passed', 'passed', '未改写 · 查看日志'],
+    ] as const) {
+      apiFetch.mockResolvedValueOnce(jsonResponse({
+        ok: true,
+        contract_version: 1,
+        entry: {
+          id: `log_hosted_${expectedAttr}`,
+          created_at: '2026-12-12T10:04:00Z',
+          tool: 'web_fetch',
+          hook: 'after_fetch',
+          session_id: 'ses_1',
+          turn_id: null,
+          call_ref: card.call_id,
+          model: 'deepseek-v4-flash',
+          effort: null,
+          elapsed_ms: 8200,
+          outcome,
+          reason: 'timeout',
+          usage: null,
+          truncated: false,
+        },
+        match: 'exact',
+      }));
+
+      const i18n = createInstance();
+      await i18n.init({
+        lng: 'zh',
+        resources: { en: { translation: en }, zh: { translation: zh } },
+        interpolation: { escapeValue: false },
+      });
+
+      render(
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter>
+            <ToolRewriteProvider bootstrapConfig={ACTIVE_CONFIG} isOwner sessionId="ses_1">
+              <HostedToolRow card={card} createdAt="2026-12-12T10:04:00Z" />
+            </ToolRewriteProvider>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+
+      const link = await screen.findByRole('link', { name: expectedLabel });
+      expect(link.getAttribute('href')).toBe(`/settings/experimental/source-filter/log/log_hosted_${expectedAttr}`);
+      expect(link.closest('[data-tool-rewrite-outcome]')?.getAttribute('data-tool-rewrite-outcome')).toBe(expectedAttr);
+      cleanup();
+    }
   });
 
   it('renders nothing when match is null or outcome is unchanged', async () => {
@@ -331,7 +458,7 @@ describe('ToolRewriteLink', () => {
       match: 'exact',
     }));
 
-    await renderLink({
+    const first = await renderLink({
       bootstrapConfig: ACTIVE_CONFIG,
       isOwner: true,
       sessionId: 'ses_1',
@@ -342,6 +469,27 @@ describe('ToolRewriteLink', () => {
     });
 
     await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('link')).toBeNull();
+    first.unmount();
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({
+      ok: true,
+      contract_version: 1,
+      entry: null,
+      match: null,
+    }));
+
+    await renderLink({
+      bootstrapConfig: ACTIVE_CONFIG,
+      isOwner: true,
+      sessionId: 'ses_1',
+      tool: 'bash',
+      callRef: 'call_bash_none',
+      at: '2026-12-12T10:05:00Z',
+      lng: 'en',
+    });
+
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole('link')).toBeNull();
   });
 });
