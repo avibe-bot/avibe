@@ -23,7 +23,7 @@ CLEANUP_ONLY = 'device.storage.clear-cleanup.v1'
 
 # Positive list: browser sessions, authorization and sign-out tombstones,
 # instance-address state, push subscriptions and ordinary backups are not ours.
-_DEVICE_TABLES = ('device_channel_codes', 'device_channel_links', 'device_channel_digests',
+_DEVICE_TABLES = ('device_channel_codes', 'device_channel_links', 'device_channel_link_kinds', 'device_channel_digests',
                   'device_channel_observations', 'device_health_links', 'device_health_owner_checks',
                   'device_schedule_links',
                   *reversed(cut.MAIN_TABLES), *(cut.PREFIX + t for t in reversed(cut.MAIN_TABLES)))

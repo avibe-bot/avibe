@@ -79,6 +79,62 @@ _SCOPE_ID_DRIFT_TABLES = ("messages", "agent_events", "media_objects")
 _MIGRATION_FK_NAMING_CONVENTION = {
     "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s"
 }
+
+
+def test_device_link_kind_extension_preserves_released_iphone_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "vibe.sqlite"
+    _seed_revision(db_path, "20261213_0115")
+    released = (
+        "binding",
+        "subject",
+        "iphone",
+        "instance",
+        "pairing",
+        "0123456789abcdef0123456789abcdef",
+        "credential",
+        10,
+        None,
+        None,
+        "My iPhone",
+        None,
+        0,
+        None,
+        None,
+        None,
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO device_channel_links (
+                binding, subject, device_id, instance_id, pairing_epoch, epoch,
+                credential_hash, last_seen, revoked_at, manifest, display_name,
+                health_device_id, grant_revision, grant_id, poll_id, poll_until
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            released,
+        )
+
+    command.upgrade(migrations.alembic_config(db_path), "20261214_0116")
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT binding, subject, device_id, instance_id, pairing_epoch, epoch, "
+            "credential_hash, last_seen, revoked_at, manifest, display_name, "
+            "health_device_id, grant_revision, grant_id, poll_id, poll_until "
+            "FROM device_channel_links"
+        ).fetchone() == released
+        assert conn.execute(
+            "SELECT count(*) FROM device_channel_link_kinds"
+        ).fetchone() == (0,)
+
+    command.downgrade(migrations.alembic_config(db_path), "20261213_0115")
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT binding, subject, device_id FROM device_channel_links"
+        ).fetchone() == released[:3]
+        assert conn.execute(
+            "SELECT count(*) FROM sqlite_schema "
+            "WHERE type = 'table' AND name = 'device_channel_link_kinds'"
+        ).fetchone() == (0,)
 MESSAGE_PARTIAL_INDEX_PREDICATES = {
     "ix_messages_inbox_activity": (
         "session_id is not null and type in "

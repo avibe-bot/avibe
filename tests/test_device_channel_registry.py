@@ -40,16 +40,22 @@ def engine(monkeypatch, request):
     return engine
 
 
-def issue(engine, *, sid='signed', subject=OWNER.subject, now=100, rotate=False):
+def issue(engine, *, sid='signed', subject=OWNER.subject, now=100, rotate=False,
+          device_kind='iphone_app'):
     credential = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(credential.encode()).digest()).decode().rstrip('=')
     with write(engine) as db:
-        return credential, r.issue(db, OWNER, subject, sid, now, challenge=challenge, rotate=rotate)['code']
+        return credential, r.issue(
+            db, OWNER, subject, sid, now, challenge=challenge, rotate=rotate,
+            device_kind=device_kind,
+        )['code']
 
 
-def redeem(engine, code, credential, *, old=None, now=101):
+def redeem(engine, code, credential, *, old=None, now=101, device_kind='iphone_app'):
     with write(engine) as db:
-        return r.redeem(db, OWNER, code, credential, old, now)
+        return r.redeem(
+            db, OWNER, code, credential, old, now, device_kind=device_kind,
+        )
 
 
 def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(engine):
@@ -80,6 +86,42 @@ def test_admission_is_one_use_and_rotating_a_bearer_preserves_management_epoch(e
         # No intervening owner GET or registry retirement after the pairing secret changed.
         assert not r.active_link_locked(db, **(scope | {'pairing_epoch': 'new-pairing'}),
                                         device_id='first', epoch=link['link_epoch'], now=103)
+
+
+def test_admission_and_redemption_recheck_the_same_device_kind(engine):
+    with write(engine) as db:
+        db.execute(
+            sessions.insert().values(
+                session_id='browser',
+                binding='binding',
+                subject='subject',
+                email='same',
+                login_role='owner',
+                device_id='browser-device',
+                identity_source='installation',
+                kind='browser_extension',
+                signed_in_at=1,
+                last_active_at=2,
+                cookie_exp=10000,
+                expires_at=20000,
+            )
+        )
+    candidate, code = issue(
+        engine, sid='browser', device_kind='browser_extension',
+    )
+    with pytest.raises(MobileError, match='device_kind_mismatch'):
+        redeem(engine, code, candidate)
+    link = redeem(
+        engine, code, candidate, device_kind='browser_extension',
+    )
+    assert link['device_id'] == 'browser-device'
+    with write(engine) as db:
+        row = r.known_device(
+            db, candidate, 102, expected_kind='browser_extension',
+        )
+        assert row['device_kind'] == 'browser_extension'
+        with pytest.raises(MobileError, match='device_kind_mismatch'):
+            r.known_device(db, candidate, 102, expected_kind='iphone_app')
 
 
 def test_backward_clock_does_not_make_issued_link_replaceable(engine):
