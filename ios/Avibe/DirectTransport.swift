@@ -290,6 +290,8 @@ struct DirectLocalInterface: Equatable, Sendable {
         defer {
             freeifaddrs(first)
         }
+        let familyOffset = MemoryLayout<sockaddr>.offset(of: \.sa_family) ?? 1
+        let minHeaderLength = familyOffset + MemoryLayout<sa_family_t>.size
         let ipv4Offset = MemoryLayout<sockaddr_in>.offset(of: \.sin_addr) ?? 4
         let ipv6Offset = MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr) ?? 8
         var found: [DirectLocalInterface] = []
@@ -302,16 +304,21 @@ struct DirectLocalInterface: Equatable, Sendable {
             else {
                 continue
             }
+            let rawAddress = UnsafeRawPointer(address)
+            let addressLength = Int(rawAddress.load(as: UInt8.self))
+            guard addressLength >= minHeaderLength else {
+                continue
+            }
             let flags = entry.pointee.ifa_flags
             let isUp = (flags & UInt32(IFF_UP)) != 0
             let isRunning = (flags & UInt32(IFF_RUNNING)) != 0
             let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
             let isPointToPoint = (flags & UInt32(IFF_POINTOPOINT)) != 0
             let name = String(cString: rawName)
-            let family = Int32(address.pointee.sa_family)
+            let family = Int32(rawAddress.load(fromByteOffset: familyOffset, as: sa_family_t.self))
             switch family {
             case AF_INET:
-                guard Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else {
+                guard addressLength >= MemoryLayout<sockaddr_in>.size else {
                     continue
                 }
                 let bytes = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
@@ -330,7 +337,7 @@ struct DirectLocalInterface: Equatable, Sendable {
                     isPointToPoint: isPointToPoint
                 ))
             case AF_INET6:
-                guard Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size else {
+                guard addressLength >= MemoryLayout<sockaddr_in6>.size else {
                     continue
                 }
                 let bytes = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { pointer in
@@ -357,7 +364,9 @@ struct DirectLocalInterface: Equatable, Sendable {
 
     /// Reads the netmask bytes bounded by `sa_len` (BSD/Darwin truncates
     /// trailing zero bytes in `ifa_netmask` sockaddrs) and zero-pads to
-    /// `width`. Returns empty when missing or of another family.
+    /// `width`. Checks `sa_len > offset` strictly before reading `sa_family`
+    /// or mask bytes; returns empty when missing, `/0` (`sa_len <= offset`),
+    /// or of another family.
     private static func readNetmask(
         _ pointer: UnsafeMutablePointer<sockaddr>?,
         family: Int32,
@@ -367,18 +376,21 @@ struct DirectLocalInterface: Equatable, Sendable {
         guard let pointer else {
             return []
         }
-        let maskFamily = Int32(pointer.pointee.sa_family)
+        let raw = UnsafeRawPointer(pointer)
+        let length = Int(raw.load(as: UInt8.self))
+        guard length > offset else {
+            return []
+        }
+        let familyOffset = MemoryLayout<sockaddr>.offset(of: \.sa_family) ?? 1
+        let maskFamily = Int32(raw.load(fromByteOffset: familyOffset, as: sa_family_t.self))
         guard maskFamily == 0 || maskFamily == family else {
             return []
         }
-        let length = Int(pointer.pointee.sa_len)
+        let available = min(width, length - offset)
         var bytes = [UInt8](repeating: 0, count: width)
-        if length > offset {
-            let available = min(width, length - offset)
-            let raw = UnsafeRawPointer(pointer).advanced(by: offset)
-            for index in 0..<available {
-                bytes[index] = raw.load(fromByteOffset: index, as: UInt8.self)
-            }
+        let maskBase = raw.advanced(by: offset)
+        for index in 0..<available {
+            bytes[index] = maskBase.load(fromByteOffset: index, as: UInt8.self)
         }
         return bytes
     }

@@ -1621,12 +1621,19 @@ final class DirectIrohTransportTests: XCTestCase {
             )
         }
 
-        // System walk sanity check: returns at least the loopback interface with a non-empty netmask.
+        // System walk sanity check: pin exact Darwin getifaddrs/sa_len netmask
+        // layout on lo0 (truncated sa_len=5 for IPv4 /8 -> [0xFF, 0, 0, 0],
+        // and full /128 -> 16 x 0xFF when ::1 is present).
         let systemInterfaces = DirectLocalInterface.system()
-        XCTAssertTrue(
-            systemInterfaces.contains { $0.isUp && $0.isLoopback && !$0.netmask.isEmpty },
-            "system interface walk should read loopback flags and netmask"
-        )
+        let lo0V4 = systemInterfaces.first {
+            $0.isUp && $0.isLoopback && $0.family == .ipv4 && $0.address == [127, 0, 0, 1]
+        }
+        XCTAssertEqual(lo0V4?.netmask, [0xFF, 0, 0, 0])
+        if let lo0V6 = systemInterfaces.first(where: {
+            $0.isUp && $0.isLoopback && $0.family == .ipv6 && $0.address == ipv6([], 1)
+        }) {
+            XCTAssertEqual(lo0V6.netmask, [UInt8](repeating: 0xFF, count: 16))
+        }
     }
 
     func testAChangeOfTheConnectionsPathIsReportedOnceAndOnlyWhileThePathIsLive() async throws {
