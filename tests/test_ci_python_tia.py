@@ -1783,8 +1783,14 @@ def test_ui_path_python_tia_fail_closed_invariants(tmp_path: Path) -> None:
     assert "UI AST dependency scan failed" in broken_plan.reason
 
 
-def test_real_repo_ui_path_python_tia_selects_sound_subset_for_pr5152_and_pr5144() -> None:
-    """Real-repo soundness: PR #5152 (UI + ApiContext + i18n) and PR #5144 (design frames) run 1 shard."""
+def test_real_repo_ui_path_python_tia_selects_sound_subset_for_pr5152_and_pr5144(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check real UI reader discovery independently of changing test durations."""
+    # Keep all readers and the real planner; the weight-cap test covers full-suite fallback.
+    weights = {path.relative_to(ROOT).as_posix(): 1.0 for path in discover_unit_test_files(ROOT / "tests")}
+    monkeypatch.setattr("scripts.ci_python_tia._load_planning_weights", lambda repo_root: weights)
+
     pr5152_scope = _scope(
         "ui/design/frames/settings/diagnostics.design.tsx",
         "ui/design/frames/settings/storage-slimming.design.tsx",
