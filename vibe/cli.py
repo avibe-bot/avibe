@@ -16332,6 +16332,7 @@ def build_parser():
     agent_run_parser = agent_subparsers.add_parser(
         "run",
         help="Run an Avibe Agent",
+        usage="%(prog)s [options] (--message TEXT | --message-file PATH)",
         description=(
             "New background Session, existing Session, or a fork. Runs are async. "
             "Needs Avibe running."
@@ -16348,11 +16349,11 @@ def build_parser():
         "--session-id", metavar="ID", help="Join this Session's running turn, or start one if idle"
     )
     agent_run_parser.add_argument("--queue", action="store_true", help="With --session-id/--bot: wait for the running turn")
+    agent_run_parser.add_argument("--fork-session", metavar="ID", help="Fork this Session's context, backend, scope, and cwd")
     agent_run_parser.add_argument(
         "--fork-after-message", metavar="ID",
         help="With --fork-session, branch after this Antigravity reply (Avibe result message ID)",
     )
-    agent_run_parser.add_argument("--fork-session", metavar="ID", help="Fork this Session's context, backend, scope, and cwd")
     agent_run_parser.add_argument("--fork-self", action="store_true", help="Fork the caller Session")
     agent_run_parser.add_argument("--same-scope", action="store_true", help="Place the new Session in the caller's scope")
     agent_run_parser.add_argument("--scope-id", metavar="ID", help="Place the new Session in this scopes.id")
