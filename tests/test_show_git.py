@@ -28,14 +28,7 @@ from core.show_git import (
     show_history_status,
     sanitize_checkpoint_subject,
 )
-
-
-@pytest.fixture
-def resolved_git() -> ResolvedGit:
-    candidate = shutil.which("git")
-    if candidate is None:
-        pytest.skip("system Git is required for Show checkpoint tests")
-    return ResolvedGit(path=Path(candidate), source="system")
+from tests.fixtures.checkpoint_git import checkpoint_git as resolved_git  # noqa: F401
 
 
 def _workspace(session_id: str = "ses_show_git") -> Path:
@@ -416,7 +409,7 @@ def test_dangling_managed_pointer_reinitializes_and_adopts(resolved_git, tmp_pat
     assert _platform_git(repo, "log", "-1", "--format=%s").stdout.strip() == "adopt existing workspace"
 
 
-def test_prune_squashes_to_current_baseline_without_remote(resolved_git, monkeypatch):
+def test_commit_limit_keeps_existing_checkpoints_without_remote(resolved_git, monkeypatch):
     monkeypatch.setattr(show_git, "MAX_COMMITS", 2)
     session_id = "ses_prune"
     workspace = _workspace(session_id)
@@ -427,16 +420,24 @@ def test_prune_squashes_to_current_baseline_without_remote(resolved_git, monkeyp
 
     target.write_text("v2\n", encoding="utf-8")
     repo.checkpoint(POST_TURN, message="second")
+    first = _platform_git(repo, "rev-parse", "HEAD^").stdout
+    _platform_git(repo, "tag", "saved", "HEAD^")
     target.write_text("v3\n", encoding="utf-8")
     repo.checkpoint(POST_TURN, message="third", run_id="run-prune")
 
-    assert _commit_count(repo) == 1
+    assert _commit_count(repo) == 3
+    assert _platform_git(repo, "rev-parse", "HEAD~2").stdout == first
+    assert _platform_git(repo, "rev-parse", "saved").stdout == first
     assert _platform_git(repo, "show", "HEAD:page.txt").stdout == "v3\n"
     assert _platform_git(repo, "log", "-1", "--format=%s").stdout.strip() == "third"
     assert "Avibe-Run: run-prune" in _head_message(repo)
 
 
-def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch):
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("url", "https://example.invalid/show.git"), ("pushurl", "backup"), ("fetch", "refs/heads/main"), ("tagopt", "--no-tags")],
+)
+def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch, key, value):
     monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
     session_id = "ses_remote_freeze"
     workspace = _workspace(session_id)
@@ -444,15 +445,63 @@ def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch)
     target.write_text("v1\n", encoding="utf-8")
     repo = _repo(session_id, resolved_git)
     repo.checkpoint(PRE_TURN)
-    _platform_git(repo, "remote", "add", "backup", "https://example.invalid/show.git")
+    remote_key = f"remote.back.up.{key}"
+    if key == "url":
+        # git remote also sees repository-local includes.
+        _platform_git(repo, "config", "include.path", "remotes.conf")
+        (repo.gitdir / "remotes.conf").write_text(f'[remote "back.up"]\nurl = {value}\n')
+    else:
+        _platform_git(repo, "config", remote_key, value)
+    monkeypatch.setenv("GIT_CONFIG", os.devnull)  # An ambient file must not hide the repository's remotes.
 
     target.write_text("v2\n", encoding="utf-8")
     assert repo.checkpoint(POST_TURN, message="preserve published ancestry") is True
     assert _commit_count(repo) == 2
-    assert _platform_git(repo, "remote").stdout.strip() == "backup"
+    assert _platform_git(repo, "config", "--get", remote_key).stdout.strip() == value
 
 
-def test_gitdir_size_limit_triggers_baseline_even_without_new_changes(resolved_git, monkeypatch):
+def test_non_utf8_remote_preserves_ancestry_and_tags(resolved_git, monkeypatch):
+    # Git accepts byte names. A locale-sensitive regexp can silently miss this remote.
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    repo.checkpoint(PRE_TURN)
+    _platform_git(repo, "tag", "before")
+    with (repo.gitdir / "config").open("ab") as config:
+        config.write(b'[remote "caf\xe9"]\nurl = backup\n')
+    (workspace / "page.txt").write_text("new content")
+    assert repo.checkpoint(POST_TURN)
+    assert _commit_count(repo) == 2
+    assert _platform_git(repo, "rev-parse", "before").stdout == _platform_git(repo, "rev-parse", "HEAD^").stdout
+
+
+@pytest.mark.parametrize("failure", ["config", "gc"])
+def test_maintenance_failure_still_anchors_committed_main(resolved_git, monkeypatch, failure):
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    repo.checkpoint(PRE_TURN)
+    if failure == "gc":
+        _platform_git(repo, "config", "remote.backup.url", "backup")
+    (workspace / "page.txt").write_text("new content")
+    run = repo._run_raw
+
+    def fail_maintenance(args, **kwargs):
+        if failure in args and (failure == "gc" or "--get-regexp" in args):
+            return subprocess.CompletedProcess(args, 128, "", "maintenance failed")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(repo, "_run_raw", fail_maintenance)
+    with pytest.raises(show_git.ShowGitError, match="maintenance failed"):
+        repo.checkpoint(POST_TURN)
+    assert _commit_count(repo) == 2
+    assert _platform_git(repo, "show", "main:page.txt").stdout == "new content"
+    anchor = _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout
+    assert anchor == _platform_git(repo, "rev-parse", "main").stdout
+
+
+def test_gitdir_size_limit_catches_up_anchor_without_rewriting_history(resolved_git, monkeypatch):
     session_id = "ses_size_prune"
     workspace = _workspace(session_id)
     (workspace / "page.txt").write_text("stable\n", encoding="utf-8")
@@ -461,15 +510,14 @@ def test_gitdir_size_limit_triggers_baseline_even_without_new_changes(resolved_g
     (workspace / "page.txt").write_text("stable v2\n", encoding="utf-8")
     repo.checkpoint(POST_TURN, message="second")
     old_head = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
-    old_tree = _platform_git(repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+    _platform_git(repo, "update-ref", "refs/avibe/checkpoint-main", "HEAD^")
     monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 1)
 
     assert repo.checkpoint(POST_TURN, message="unchanged") is False
 
-    new_head = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert new_head != old_head
-    assert _platform_git(repo, "rev-parse", "HEAD^{tree}").stdout.strip() == old_tree
-    assert _commit_count(repo) == 1
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout.strip() == old_head
+    assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout.strip() == old_head
+    assert _commit_count(repo) == 2
 
 
 def test_platform_git_scrubs_environment_and_ignores_global_hooks(resolved_git, monkeypatch, tmp_path):
