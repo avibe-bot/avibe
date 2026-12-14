@@ -2231,7 +2231,10 @@ def test_f1bc_already_accepted_inbox_steer_cancels_exact_id_and_blocks_false_com
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("failure_mode", ["http_500", "malformed_json", "busy_recheck", "v1_unknown"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["http_500", "malformed_json", "malformed_messages", "busy_recheck", "v1_unknown"],
+)
 def test_f1_unknown_malformed_busy_race_and_v1_preserve_safety_without_blind_replay(
     failure_mode: str,
     managers,
@@ -2278,6 +2281,14 @@ def test_f1_unknown_malformed_busy_race_and_v1_preserve_safety_without_blind_rep
 
     async def _run() -> None:
         active_calls = 0
+        message_calls = 0
+
+        async def _message_handler(_req: web.Request) -> web.Response:
+            nonlocal message_calls
+            message_calls += 1
+            if failure_mode == "malformed_messages" and message_calls >= 2:
+                return web.json_response({"data": "not-a-list"})
+            return web.json_response({"data": rows_desc, "cursor": {}})
 
         async def _active_handler(_req: web.Request) -> web.Response:
             nonlocal active_calls
@@ -2294,7 +2305,7 @@ def test_f1_unknown_malformed_busy_race_and_v1_preserve_safety_without_blind_rep
             return web.json_response({"data": []})
 
         routes = [
-            ("GET", f"/api/session/{oc_sid}/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", f"/api/session/{oc_sid}/message", _message_handler),
             ("GET", "/api/session/active", _active_handler),
             ("GET", f"/api/session/{oc_sid}/inbox", _inbox_handler),
         ]

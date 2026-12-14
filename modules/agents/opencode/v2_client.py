@@ -896,22 +896,23 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             resp = await self._request_json(
                 "GET", f"/api/session/{session_id}/message", directory=directory, params=params
             )
-            batch = resp.get("data") if isinstance(resp, dict) else None
-            if isinstance(batch, list):
-                for item in batch:
-                    if not isinstance(item, dict):
-                        continue
-                    row_id = str(item.get("id") or "")
-                    if row_id and row_id in seen_ids:
-                        continue
-                    if row_id:
-                        seen_ids.add(row_id)
-                        if item.get("type") in ("user", "assistant"):
-                            has_usable_message = True
-                    desc_rows.append(item)
-                    if boundary and row_id in boundary:
-                        reached_boundary = True
-                        break
+            if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+                raise RuntimeError("OpenCode V2 GET /message returned malformed payload")
+            batch = resp["data"]
+            for item in batch:
+                if not isinstance(item, dict):
+                    raise RuntimeError("OpenCode V2 GET /message returned malformed item")
+                row_id = str(item.get("id") or "")
+                if row_id and row_id in seen_ids:
+                    continue
+                if row_id:
+                    seen_ids.add(row_id)
+                    if item.get("type") in ("user", "assistant"):
+                        has_usable_message = True
+                desc_rows.append(item)
+                if boundary and row_id in boundary:
+                    reached_boundary = True
+                    break
             if reached_boundary or (tail_only and has_usable_message):
                 has_more = False
                 break
