@@ -9342,6 +9342,50 @@ class SessionTurnManager:
 
         return all_resolved
 
+    async def accepted_steer_attempt_ids_for_turn_async(
+        self,
+        turn_id: str,
+    ) -> list[str]:
+        """Return exact accepted steer attempt IDs belonging to one Turn, off-loop."""
+
+        if not turn_id:
+            return []
+
+        def _query() -> list[str]:
+            if not self._durable_schema_available():
+                return []
+            with self._sqlite_engine().connect() as conn:
+                rows = conn.execute(
+                    select(delivery_rows.c.delivery_history_json)
+                    .where(delivery_rows.c.turn_id == turn_id)
+                    .where(delivery_rows.c.turn_role == "steer")
+                ).all()
+            attempt_ids: list[str] = []
+            seen: set[str] = set()
+            for (raw_history,) in rows:
+                try:
+                    parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
+                except ValueError:
+                    parsed = {}
+                events = parsed.get("events") if isinstance(parsed, dict) else None
+                if not isinstance(events, list):
+                    continue
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    if (
+                        str(event.get("kind") or "") == "steer"
+                        and str(event.get("outcome") or "") == "accepted"
+                        and str(event.get("turn_id") or "") == turn_id
+                    ):
+                        aid = str(event.get("attempt_id") or "").strip()
+                        if aid and aid not in seen:
+                            seen.add(aid)
+                            attempt_ids.append(aid)
+            return attempt_ids
+
+        return await asyncio.to_thread(_query)
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 

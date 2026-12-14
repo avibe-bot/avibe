@@ -381,6 +381,23 @@ def _verify_canonical_directory(
     return actual_canonical
 
 
+def match_pending_inbox_item_id(items: List[Dict[str, Any]], attempt_id: str) -> Optional[str]:
+    """Match an exact V2 inbox item ID for ``attempt_id`` by deterministic ID or metadata."""
+
+    if not attempt_id:
+        return None
+    expected_id = native_message_id_for_attempt(attempt_id)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip()
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        if (item_id and item_id == expected_id) or meta.get(V2_ATTEMPT_METADATA_KEY) == attempt_id:
+            return item_id or expected_id
+    return None
+
+
 class OpenCodeV2ServerClient(OpenCodeServerClient):
     """Focused OpenCode 2.x HTTP client selected at creation time."""
 
@@ -795,27 +812,54 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             as_prompt_async=True,
         )
 
+    async def list_pending_inbox_items(
+        self, session_id: str, directory: str
+    ) -> List[Dict[str, Any]]:
+        """Return all pending V2 inbox items, raising on HTTP/transport/schema errors."""
+        resp = await self._request_json(
+            "GET", f"/api/session/{session_id}/inbox", directory=directory
+        )
+        if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
+            raise RuntimeError("OpenCode V2 GET /inbox returned malformed payload")
+        items: List[Dict[str, Any]] = []
+        for item in resp["data"]:
+            if not isinstance(item, dict):
+                raise RuntimeError("OpenCode V2 GET /inbox returned malformed item")
+            items.append(item)
+        return items
+
+    async def cancel_pending_inbox_item(
+        self, session_id: str, directory: str, inbox_id: str
+    ) -> bool:
+        """Delete one exact pending V2 inbox item by ID. Returns True on 200/204/404."""
+        normalized_id = str(inbox_id or "").strip()
+        if not normalized_id:
+            raise ValueError("inbox_id is required")
+        status, body = await self._request_json(
+            "DELETE",
+            f"/api/session/{session_id}/inbox/{normalized_id}",
+            directory=directory,
+            allow_404=True,
+            return_status=True,
+        )
+        if status in (200, 204, 404):
+            return True
+        raise RuntimeError(
+            f"OpenCode V2 DELETE /api/session/{session_id}/inbox/{normalized_id} failed: {body}"
+        )
+
     async def find_pending_attempt(
         self, session_id: str, directory: str, attempt_id: str
     ) -> Optional[str]:
         if not attempt_id:
             return None
-        expected_id = native_message_id_for_attempt(attempt_id)
         resp = await self._request_json(
             "GET", f"/api/session/{session_id}/inbox", directory=directory, allow_404=True
         )
         items = resp.get("data") if isinstance(resp, dict) else None
         if not isinstance(items, list):
             return None
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            item_id = str(item.get("id") or "")
-            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-            meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-            if item_id == expected_id or meta.get(V2_ATTEMPT_METADATA_KEY) == attempt_id:
-                return item_id or expected_id
-        return None
+        return match_pending_inbox_item_id(items, attempt_id)
 
     async def list_messages(
         self,
