@@ -24,6 +24,7 @@ import { SegmentedRadio } from '../ui/segmented';
 import { OpenNewAddress } from './OpenNewAddress';
 import { clientText, connectionText, deviceName, deviceTime, healthText, joinParts, longDay, signedInText, timeParts, unrecognized, upperFirst } from './format';
 import { BackToDevices, Confirm, IconTile, Notice, OptimizeRow } from './parts';
+import { ThisDeviceRouteBand, ThisDeviceRouteSkeleton } from './ThisDeviceRouteBand';
 import { SUPPORT_EMAIL } from '@/lib/support';
 import { claimProblemText, unbindNameKeptText } from './texts';
 import { sanitizeDeviceChannelWaitLabel } from './wire';
@@ -31,9 +32,11 @@ import {
   RECENT_ACTIVITY_LIMIT, TESTFLIGHT_INVITE_URL, activityText, functionControl, instanceUrl, lockedOutCount,
   newestFirst, othersSignedIn, remoteDevices,
 } from './rules';
+import type { DirectMeasurement } from '@/lib/nativeDirectMeasure';
+import { measureLegMatchesUsing } from '@/lib/remoteAccessDirect';
 import type {
-  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
-  UnlinkedHealth,
+  AddKind, Device, DeviceActivity, DeviceChannelWait, DeviceClearAction, DeviceConnection, DeviceFunction, DevicesConfirm, DeviceStorageState, FunctionKind, OptimizeState, ProxyAccess, Reach,
+  ThisDeviceMeasure, ThisDeviceRoute, UnlinkedHealth,
 } from './types';
 
 const functionKeys = {
@@ -55,6 +58,8 @@ export type DevicesPageActions = {
   onOpenAddress?: () => void;
   onOpenConnection?: () => void;
   onOptimizeRoute?: () => void;
+  /** Run or re-run this device's in-place speed test (`direct.measure`). */
+  onMeasureRoute?: () => void;
   /** To the bind-again row of the connection page. */
   onOpenRebind?: () => void;
   /** 「只允许这台电脑」 under the computer's row: asked first when pressed from another device. */
@@ -85,6 +90,12 @@ export type DevicesPageActions = {
 
 export type DevicesPageViewProps = DevicesPageActions & {
   reach: Reach;
+  /** This device's live route from the native shell (App or Desktop remote window); absent in a plain browser. */
+  thisDeviceRoute?: ThisDeviceRoute | null;
+  /** Native shell (`direct` >= 3) detected while live path / `pageVia` has not arrived yet: reserve band shape (no pop-in). */
+  thisDeviceRoutePending?: boolean;
+  /** In-place speed-test state for this device (`direct.measure`); absent when not in a native shell. */
+  thisDeviceMeasure?: ThisDeviceMeasure;
   devices: Device[];
   activity?: DeviceActivity[];
   /** The activity list has older entries the instance still keeps: offered, or being read. */
@@ -177,8 +188,12 @@ const healthSyncedKeys = {
 } as const satisfies Record<NonNullable<ReturnType<typeof timeParts>>['day'], TranslationKey>;
 
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, operate = false, optimize, terminal = true, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, actions }: {
   reach: Reach;
+  thisDeviceRoute?: ThisDeviceRoute | null;
+  thisDeviceRoutePending?: boolean;
+  thisDeviceMeasure?: ThisDeviceMeasure;
+  selfKind?: 'desktop' | 'phone';
   /** The terminal's way of binding exists on this instance. */
   terminal?: boolean;
   /** A member who may operate the instance: the switch and 「优化线路」, nothing of the owner's. */
@@ -265,6 +280,10 @@ function ReachCard({ reach, operate = false, optimize, terminal = true, actions 
   }
   const on = reach.state === 'on';
   const down = on && reach.tunnel === 'down';
+  const showRouteBand = on && Boolean(thisDeviceRoute);
+  const showRouteSkeleton = on && !thisDeviceRoute && thisDeviceRoutePending;
+  const hasNativeRouteSlot = showRouteBand || showRouteSkeleton;
+  const onDirectOrRelay = showRouteBand && thisDeviceRoute?.using.kind !== 'tunnel';
   const status = reach.state === 'paused'
     ? t('devices.reach.paused')
     : down
@@ -278,8 +297,8 @@ function ReachCard({ reach, operate = false, optimize, terminal = true, actions 
               : reach.tunnel === 'unsteady' ? 'devices.reach.unsteady'
                 : reach.tunnel === 'optimizing' ? 'devices.reach.optimizing'
                   : reach.tunnel === 'connected' ? 'devices.reach.connected' : 'devices.reach.good'),
-            reach.ms ? t('remoteAccess.direct.legMs', { ms: reach.ms }) : null,
-            reach.direct ? t('devices.reach.directOn') : null,
+            !hasNativeRouteSlot && reach.ms ? t('remoteAccess.direct.legMs', { ms: reach.ms }) : null,
+            !onDirectOrRelay && !showRouteSkeleton && reach.direct ? t('devices.reach.directOn') : null,
           ]);
   return (
     <SettingsPanel>
@@ -289,9 +308,13 @@ function ReachCard({ reach, operate = false, optimize, terminal = true, actions 
           <IconTile tone={on && !down ? 'on' : 'plain'}><Globe size={18} /></IconTile>
           <div className="min-w-0 flex-1">
             <div className={`break-all font-mono text-[14px] font-semibold md:truncate ${reach.state === 'paused' ? 'text-muted' : 'text-foreground'}`}>{reach.host}</div>
-            <div className="mt-0.5 flex min-w-0 flex-col gap-x-1.5 text-[11px] leading-relaxed text-muted md:flex-row md:items-center">
+            <div
+              className={hasNativeRouteSlot
+                ? 'mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-relaxed text-muted'
+                : 'mt-0.5 flex min-w-0 flex-col gap-x-1.5 text-[11px] leading-relaxed text-muted md:flex-row md:items-center'}
+            >
               {reach.account && <span className="truncate">{reach.account}</span>}
-              {reach.account && <span aria-hidden className="max-md:hidden">{t('devices.dot')}</span>}
+              {reach.account && <span aria-hidden className={hasNativeRouteSlot ? undefined : 'max-md:hidden'}>{t('devices.dot')}</span>}
               <span className={down || (on && (reach.tunnel === 'slow' || reach.tunnel === 'unsteady')) ? 'text-gold-ink' : undefined}>{status}</span>
             </div>
           </div>
@@ -313,6 +336,10 @@ function ReachCard({ reach, operate = false, optimize, terminal = true, actions 
           />
         </div>
       </div>
+      {showRouteBand && thisDeviceRoute && (
+        <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
+      )}
+      {showRouteSkeleton && <ThisDeviceRouteSkeleton selfKind={selfKind} />}
       {operate ? on && (
         <div className="border-t border-border"><OptimizeRow optimize={optimize} onOptimize={actions.onOptimizeRoute} /></div>
       ) : (
@@ -658,19 +685,39 @@ function UnlinkedHealthPanel({ items, canClear = false, onDisconnect, onClearHea
   );
 }
 
+function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasurement): DeviceConnection {
+  const { using } = route;
+  if (using.kind === 'tunnel') {
+    const tunnelMs = measured?.tunnel && measured.tunnel.ok > 0 && measured.tunnel.medianMs !== null
+      ? Math.round(measured.tunnel.medianMs)
+      : undefined;
+    return { path: 'tunnel', ms: tunnelMs };
+  }
+  const routeLeg = measured?.current && measureLegMatchesUsing(measured.current, using) ? measured.current : null;
+  const routeMs = routeLeg && routeLeg.ok > 0 && routeLeg.medianMs !== null
+    ? Math.round(routeLeg.medianMs)
+    : using.rttMs ?? undefined;
+  if (using.kind === 'relay') return { path: 'relay', ms: routeMs };
+  return { path: using.kind, family: using.family, ms: routeMs };
+}
+
 export function DevicesPageView({
-  reach, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
+  reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
   healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
   // 「更改域名」) only where this instance has binding again.
   const outsideWayOut = rebindOffered;
+  const liveSelfConnection = thisDeviceRoute ? liveConnectionFromRoute(thisDeviceRoute, thisDeviceMeasure?.result) : undefined;
+  const effectiveDevices = liveSelfConnection
+    ? devices.map((each) => (each.self && each.kind !== 'host' ? { ...each, online: liveSelfConnection } : each))
+    : devices;
   // Each device says which list it belongs to; nothing is inferred from an absent account.
-  const mine = devices.filter((each) => each.group === 'mine');
-  const others = devices.filter((each) => each.group === 'others');
-  const unattributed = devices.filter((each) => each.group === 'unattributed');
-  const opened = devices.find((each) => each.id === detail);
+  const mine = effectiveDevices.filter((each) => each.group === 'mine');
+  const others = effectiveDevices.filter((each) => each.group === 'others');
+  const unattributed = effectiveDevices.filter((each) => each.group === 'unattributed');
+  const opened = effectiveDevices.find((each) => each.id === detail);
   const owner = viewer === 'owner';
   const account = viewerAccount;
   const on = reach.state === 'on';
@@ -707,7 +754,13 @@ export function DevicesPageView({
     );
   }
 
-  const self = devices.find((each) => each.self);
+  const self = effectiveDevices.find((each) => each.self);
+  const selfKind: 'desktop' | 'phone' = self?.kind === 'iphone' ? 'phone' : 'desktop';
+  const ownerReachShown = owner && unbind?.state !== 'unbinding' && problem !== 'restrictedFromAfar' && !((problem === 'offFromAfar' || problem === 'closedFromAfar') && reach.state === 'unknown');
+  const operateReachShown = !owner && operate && (reach.state === 'on' || reach.state === 'paused');
+  const hasReachBand = (ownerReachShown || operateReachShown) && on;
+  const showStandaloneBand = !hasReachBand && Boolean(thisDeviceRoute) && unbind?.state !== 'unbinding'
+    && problem !== 'restrictedFromAfar' && problem !== 'offFromAfar' && problem !== 'closedFromAfar';
   const host = devices.find((each) => each.kind === 'host');
   const selfName = self && self.kind !== 'host' ? deviceName(t, self) : null;
   // Until a device besides the computer that runs Avibe is listed, the way to add one is in the list.
@@ -802,8 +855,13 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {owner && unbind?.state !== 'unbinding' && problem !== 'restrictedFromAfar' && !((problem === 'offFromAfar' || problem === 'closedFromAfar') && reach.state === 'unknown') && <ReachCard reach={reach} terminal={rebindOffered} actions={actions} />}
-      {!owner && operate && (reach.state === 'on' || reach.state === 'paused') && <ReachCard reach={reach} operate optimize={optimize} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} actions={actions} />}
+      {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
+      {showStandaloneBand && thisDeviceRoute && (
+        <SettingsPanel>
+          <ThisDeviceRouteBand standalone route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
+        </SettingsPanel>
+      )}
       {problem && (
         <Notice action={<Button variant="ghost" size="xs" onClick={actions.onDismissNotice}>{t('devices.notice.dismiss')}</Button>}>
           <KeptTail text={t(problemKeys[problem])} />

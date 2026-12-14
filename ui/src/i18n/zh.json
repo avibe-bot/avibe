@@ -4247,7 +4247,7 @@
     "diagnosticVersion": "{{version}}",
     "direct": {
       "label": "直连",
-      "using": "本设备正在使用：{{path}}",
+      "using": "本设备：{{path}}",
       "usingTunnel": "Cloudflare 隧道",
       "usingTunnelRelayUp": "Cloudflare 隧道（中继可用，但更慢）",
       "usingRelay": "中继",
@@ -9399,7 +9399,10 @@
       "tunnelUnknown": "现在读不到连接的状态",
       "optimizing": "已连接，正在优化线路",
       "connecting": "正在连接…",
-      "connected": "已连接"
+      "connected": "已连接",
+      "appDirectPageTunnel": "App 已连上{{path}} · {{ms}}；这个页面还走 Cloudflare 隧道，重开 App 可回到直连。",
+      "appRelayPageTunnel": "App 已连上中继 · {{ms}}；这个页面还走 Cloudflare 隧道。",
+      "notMeasured": "没能测"
     },
     "claim": {
       "account": "账号",

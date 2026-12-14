@@ -3,12 +3,25 @@ import type { TFunction } from 'i18next';
 import type { TranslationKey } from '../i18n/types';
 import type { LiveStreamVia } from './liveStreamVia';
 import type { NativeDirectPathKind, NativeDirectPathSnapshot } from './native';
+import type { MeasureLeg } from './nativeDirectMeasure';
 
 /** What this device's page is using, in the four agreed names. */
 export type DeviceUsing =
   | { kind: 'tunnel'; relayUp: boolean }
   | { kind: 'relay'; rttMs: number | null }
   | { kind: 'lan' | 'punched' | 'direct'; family: 'ipv4' | 'ipv6'; rttMs: number | null };
+
+/** A live direct or relay path reported by the App itself. */
+export type DeviceDirectPath = Exclude<DeviceUsing, { kind: 'tunnel' }>;
+
+function snapshotDirectPath(snapshot: NativeDirectPathSnapshot): DeviceDirectPath | null {
+  if (snapshot.path === 'relay') return { kind: 'relay', rttMs: snapshot.rttMs };
+  if (snapshot.path === 'ipv4' || snapshot.path === 'ipv6') {
+    const kind = snapshot.scope === 'local' ? 'lan' : snapshot.scope === 'global' ? 'punched' : 'direct';
+    return { kind, family: snapshot.path, rttMs: snapshot.rttMs };
+  }
+  return null;
+}
 
 /**
  * In the App: what this page is using. Whether it is on the direct ingress
@@ -30,12 +43,43 @@ export function deviceUsing(
   if (pageVia === 'other') {
     return { kind: 'tunnel', relayUp: snapshot.preferred === 'direct' && snapshot.path === 'relay' };
   }
-  if (snapshot.path === 'relay') return { kind: 'relay', rttMs: snapshot.rttMs };
-  if (snapshot.path === 'ipv4' || snapshot.path === 'ipv6') {
-    const kind = snapshot.scope === 'local' ? 'lan' : snapshot.scope === 'global' ? 'punched' : 'direct';
-    return { kind, family: snapshot.path, rttMs: snapshot.rttMs };
-  }
-  return null;
+  return snapshotDirectPath(snapshot);
+}
+
+/**
+ * When this page's own requests/stream are still going over the Cloudflare tunnel
+ * (`pageVia === 'other'`) even though the App itself already has a live direct or
+ * relay path (`preferred === 'direct'`), returns that App path so the Devices card
+ * can say so plainly. Null otherwise.
+ */
+export function appDirectWhileOnTunnel(
+  snapshot: NativeDirectPathSnapshot | null,
+  pageVia: LiveStreamVia,
+  appReportsPath: boolean,
+): DeviceDirectPath | null {
+  if (!appReportsPath || !snapshot || pageVia !== 'other' || snapshot.preferred !== 'direct') return null;
+  return snapshotDirectPath(snapshot);
+}
+
+/**
+ * Whether a measured `direct.measure` leg matches the route currently shown in `using`
+ * (kind, IP family, and local/global scope). Prevents a measurement taken on an earlier
+ * path (e.g. LAN IPv4) from being displayed under a newer live route (e.g. Relay or IPv6).
+ * A leg that did not succeed (`ok === 0`) or carries `scope: null` matches on kind + family
+ * so a failed current-route probe still surfaces as 「没能测」.
+ */
+export function measureLegMatchesUsing(
+  leg: MeasureLeg | null | undefined,
+  using: DeviceUsing,
+): boolean {
+  if (!leg) return false;
+  if (using.kind === 'tunnel') return leg.kind === 'tunnel';
+  if (using.kind === 'relay') return leg.kind === 'relay';
+  if (leg.kind !== using.family) return false;
+  if (leg.ok === 0 || leg.scope === null) return true;
+  if (using.kind === 'lan') return leg.scope === 'local';
+  if (using.kind === 'punched') return leg.scope === 'global';
+  return false;
 }
 
 const usingNameKeys = {
@@ -46,7 +90,7 @@ const usingNameKeys = {
 } as const satisfies Record<string, TranslationKey>;
 
 /**
- * The device line: 「本设备正在使用：」 and the path in use by name, then its
+ * The device line: 「本设备：」 and the path in use by name, then its
  * address family and its round trip when the App measured one.
  */
 export function deviceUsingText(t: TFunction, using: DeviceUsing): string {

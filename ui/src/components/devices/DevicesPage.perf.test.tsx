@@ -8,7 +8,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import i18n from '../../i18n';
 import { devicesApi } from './api';
-import { enrichDevicesWithActivity } from './devicesPerf';
+import { computeDevicesTimeDisplayKey, enrichDevicesWithActivity } from './devicesPerf';
 import type { Device, DeviceActivity } from './types';
 import type { DevicesSnapshot } from './wire';
 
@@ -240,5 +240,16 @@ describe('DevicesPage scale & render isolation', () => {
       await vi.advanceTimersByTimeAsync(3 * 60_000);
     });
     expect(screen.getByText(/昨天 23:55/)).toBeTruthy();
+  });
+
+  it('computeDevicesTimeDisplayKey tracks local calendar day when hasMeasuredAt is true', () => {
+    const beforeMidnight = new Date(2026, 11, 14, 23, 59, 0).getTime();
+    const afterMidnight = new Date(2026, 11, 15, 0, 1, 0).getTime();
+    expect(computeDevicesTimeDisplayKey([], [], [], beforeMidnight, false)).toBe('');
+    const keyBefore = computeDevicesTimeDisplayKey([], [], [], beforeMidnight, true);
+    const keyAfter = computeDevicesTimeDisplayKey([], [], [], afterMidnight, true);
+    expect(keyBefore).not.toBe('');
+    expect(keyAfter).not.toBe('');
+    expect(keyBefore).not.toBe(keyAfter);
   });
 });
