@@ -8462,8 +8462,9 @@ def browser_wait(managers, monkeypatch):
     "non-user", "other-account", "remote-owner", "wrong-instance", "empty-content", "pre-wait",
     "at-deadline", "post-deadline", "archived", "read-error",
 ])
-def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait, monkeypatch, case):
+def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait, monkeypatch, caplog, case):
     from datetime import timedelta
+    from time import monotonic
 
     from core.caller_context import CallerContext
     from core.handlers import browser_channel
@@ -8490,9 +8491,9 @@ def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait
                     assert delivery_store.retire_queued_with_run(conn, "ses_fsm", delivery_id)
 
         def observed_read(*args, **kwargs):
-            reads.append(None)
-            if case == "read-error" and len(reads) == 1:
-                raise OSError("injected read failure")
+            reads.append(monotonic())
+            if case == "read-error" and len(reads) <= 2:
+                raise OSError("private reply text must stay out of the log")
             result = original_read(*args, **kwargs)
             loop.call_soon_threadsafe(sampled.set)
             return result
@@ -8563,8 +8564,14 @@ def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait
             }
             assert connection.hold is None and connection.wait_task is None
             assert connection.frames.empty()
-            if case in {"withdrawn-after-deadline", "multiple-withdrawals", "remote-owner", "read-error"}:
+            if case in {"withdrawn-after-deadline", "multiple-withdrawals", "remote-owner"}:
                 assert len(reads) >= 2
+            if case == "read-error":
+                assert len(reads) == 3
+                assert all(later - earlier >= browser_channel.REPLY_RECHECK_SECONDS
+                           for earlier, later in zip(reads, reads[1:]))
+                assert caplog.messages.count("Browser reply deadline read failed; retrying") == 2
+                assert "private reply text" not in caplog.text
         finally:
             channel.holds.shutdown()
             await asyncio.gather(waiting_task, return_exceptions=True)
@@ -8576,7 +8583,7 @@ def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait
     "live-member", "different-live-turn", "accepted-before-hook-at-deadline", "terminal-commit-pending",
     "unknown-at-deadline", "unknown-lands-before-deadline", "unknown-lands-after-deadline", "pre-wait",
     "refused-then-withdrawn", "stale-hook-after-rewait", "batch", "at-wait-start", "post-deadline",
-    "steer-hook-error", "read-completes-after-rewait",
+    "steer-hook-error", "read-completes-after-rewait", "cancel-requested",
 ])
 def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monkeypatch, case):
     from core.browser_tab_holds import BrowserHoldError
@@ -8742,6 +8749,8 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
             else:
                 if case == "steer-hook-error":
                     monkeypatch.setattr(channel, "resume_reply", AsyncMock(side_effect=RuntimeError("hook test")))
+                if case == "cancel-requested":
+                    manager.in_flight["ses_fsm"].cancel_settled_by = SETTLED_BY_STOPPED
                 manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
                 result = await send_now(reply)
                 assert result.admission == "steered"
@@ -8782,7 +8791,9 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["drained-after-deadline", "start-hook-error", "finish-hook-error", "feature-off"])
+@pytest.mark.parametrize("case", [
+    "drained-after-deadline", "start-hook-error", "finish-hook-error", "feature-off", "prewrite-requeues",
+])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
     from datetime import datetime
 
@@ -8810,14 +8821,24 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
         first_ready = asyncio.Event()
         finish_first = asyncio.Event()
         next_ready = asyncio.Event()
+        before_prewrite_exit = asyncio.Event()
+        allow_prewrite_exit = asyncio.Event()
+        failed_turns = []
         dispatched = []
         actual_runner = SessionTurnManager._run.__get__(manager, SessionTurnManager)
         manager._run = actual_runner
 
         async def dispatch(_controller, context, text, **_kwargs):
             turn_id = context.platform_specific["turn_token"]
-            context.platform_specific["agent_runtime_turn_token"] = f"runtime-{turn_id}"
-            manager.on_native_start(
+            if case == "prewrite-requeues" and not failed_turns:
+                failed_turns.append(turn_id)
+                before_prewrite_exit.set()
+                await allow_prewrite_exit.wait()
+                return TurnDispatchOutcome(
+                    error="backend unavailable", settled_by=SETTLED_BY_TERMINAL_RESULT,
+                    backend_dispatch_attempted=False,
+                )
+            await manager.schedule_native_start(
                 context, backend="codex", runtime_key=f"runtime-key-{turn_id}", runtime_turn_id=f"runtime-{turn_id}",
             )
             dispatched.append((turn_id, text))
@@ -8845,9 +8866,10 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             if case == "feature-off":
                 assert "." not in submitted_at
             else:
-                assert connection.wait.started_at <= datetime.fromisoformat(submitted_at) < connection.wait.deadline
-                assert "." in submitted_at
-            if case == "drained-after-deadline":
+                assert submitted_at.endswith("Z") and "." in submitted_at
+                submitted = datetime.fromisoformat(submitted_at[:-1] + "+00:00")
+                assert connection.wait.started_at <= submitted < connection.wait.deadline
+            if case in {"drained-after-deadline", "prewrite-requeues"}:
                 sampled = asyncio.Event()
                 loop = asyncio.get_running_loop()
                 original_read = browser_channel._reply_targets
@@ -8859,17 +8881,36 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                     return result
 
                 monkeypatch.setattr(browser_channel, "_reply_targets", observe_clock)
-                await asyncio.wait_for(sampled.wait(), 3)
-                assert connection.hold is not None and not wait_task.done()
+                if case == "drained-after-deadline":
+                    await asyncio.wait_for(sampled.wait(), 3)
+                    assert connection.hold is not None and not wait_task.done()
             if case == "start-hook-error":
                 monkeypatch.setattr(channel, "resume_reply", AsyncMock(side_effect=RuntimeError("start hook test")))
             assert await manager.terminalize_turn(old_turn)
+            if case == "prewrite-requeues":
+                await asyncio.wait_for(before_prewrite_exit.wait(), 3)
+                assert _row(engine, reply)["state"] == "claimed"
+                assert connection.member == old_turn and connection.frames.empty()
+                failed_runner = manager.in_flight["ses_fsm"].task
+                allow_prewrite_exit.set()
+                await asyncio.wait_for(failed_runner, 3)
+                assert _row(engine, reply)["state"] == "queued"
+                with engine.connect() as conn:
+                    assert delivery_store.get_turn(conn, failed_turns[0])["terminal_outcome"] == "not_written"
+                await asyncio.wait_for(sampled.wait(), 3)
+                assert _row(engine, reply)["state"] == "queued"
+                assert connection.hold.id == hold_id and connection.wait_task is wait_task
+                assert connection.frames.empty()
+                retried = await manager.deliver(DeliveryRequest(
+                    session_id="ses_fsm", priority="p1", expected_delivery_id=reply,
+                ), context=_context())
+                assert retried.turn_id and retried.turn_id != failed_turns[0]
             await asyncio.wait_for(first_ready.wait(), 3)
             receiving_turn, _text = dispatched[0]
             runner = manager.in_flight["ses_fsm"].task
             assert receiving_turn != old_turn
             assert _row(engine, reply)["state"] == "accepted"
-            if case in {"drained-after-deadline", "finish-hook-error"}:
+            if case in {"drained-after-deadline", "finish-hook-error", "prewrite-requeues"}:
                 assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
                 assert channel.holds.authorize(
                     hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,
@@ -8889,6 +8930,7 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 }
                 assert connection.hold is None and connection.frames.empty()
         finally:
+            allow_prewrite_exit.set()
             finish_first.set()
             if wait_task is not None:
                 channel.holds.shutdown()
@@ -8975,7 +9017,7 @@ def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, 
         async def dispatch(_controller, context, text, **_kwargs):
             received.append(text)
             turn_id = context.platform_specific["turn_token"]
-            manager.on_native_start(context, backend="vibey", runtime_key="runtime", runtime_turn_id=turn_id)
+            await manager.schedule_native_start(context, backend="vibey", runtime_key="runtime", runtime_turn_id=turn_id)
             started.set()
             await finish.wait()
             manager.on_terminal_result(context, is_error=False, terminal_evidence={"result_text": "complete"})

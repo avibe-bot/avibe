@@ -7838,6 +7838,14 @@ class SessionTurnManager:
                     self._run_pending_steers(session_id, logical_turn_id, context),
                     name=f"durable-steer:{session_id}",
                 )
+            browser = getattr(self, "browser_channel", None)
+            if browser is not None and materialized and self.browser_receiving_turn_live(session_id, logical_turn_id):
+                # A claim can still fail before the backend takes the input.
+                # Continue the hold only after native start commits acceptance.
+                await self._run_browser_hook(
+                    browser.resume_reply, session_id, logical_turn_id, role="initial",
+                    delivery_ids=tuple(str(row["id"]) for row in materialized),
+                )
 
         task = loop.create_task(_commit_off_loop(), name=f"durable-native-start:{logical_turn_id}")
         entry = _PendingNativeStart(
@@ -10116,7 +10124,7 @@ class SessionTurnManager:
         entry = self.in_flight.get(session_id)
         return (
             entry is not None and entry.logical_turn_id == turn_id
-            and not (entry.finishing or entry.task.done() or entry.task.cancelling())
+            and not (entry.finishing or entry.task.done() or entry.cancel_settled_by)
             and turn_id not in self._pending_terminals
         )
 
@@ -10208,10 +10216,6 @@ class SessionTurnManager:
                     if lifecycle_snapshot is not None
                     else {}
                 )
-                if browser_caller is not None and durable_turn_registered and delivery_id:
-                    await self._run_browser_hook(
-                        browser.resume_reply, session_id, logical_turn_id, role="initial",
-                    )
                 dispatch = dispatch_turn_with_outcome(
                     self.controller,
                     context,

@@ -297,6 +297,7 @@ class BrowserChannel:
                 targets = await asyncio.to_thread(_reply_targets, connection.admission, session_id, wait)
             except Exception:
                 logger.warning("Browser reply deadline read failed; retrying")
+                due = loop.time() + REPLY_RECHECK_SECONDS
                 targets = {None}
             async with self._lock:
                 if not _owns_wait(connection, wait):
@@ -401,7 +402,7 @@ def _reply_targets(
     # Include the boundary seconds, then compare exact UTC datetimes below.
     first_second = wait.started_at.strftime("%Y-%m-%dT%H:%M:%S")
     after_last_second = (wait.deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
-    live_turn = (turn.session_id == session_id) & turn.state.in_(("starting", "active"))
+    live_turn = (turn.session_id == session_id) & (turn.state == "active")
     query = (select(message_deliveries)
              .outerjoin(session_turns, turn.id == row.turn_id)
              .where(row.session_id == session_id, row.submitted_at >= first_second,
@@ -412,8 +413,7 @@ def _reply_targets(
         query = query.where(row.state.in_((*_FORWARD_DELIVERY_STATES, "accepted")),
                             (row.state != "accepted") | live_turn)
     else:
-        states = ("claimed", "accepted") if role == "initial" else ("accepted",)
-        query = query.where(row.turn_id == turn_id, row.turn_role == role, row.state.in_(states), live_turn)
+        query = query.where(row.turn_id == turn_id, row.turn_role == role, row.state == "accepted", live_turn)
     if delivery_ids is not None:
         query = query.where(row.id.in_(delivery_ids))
     targets: set[str | None] = set()
@@ -430,9 +430,14 @@ def _reply_targets(
 
 
 def _qualifying_reply(db, row, admission, wait):
+    timestamp = row["submitted_at"]
+    if not isinstance(timestamp, str):
+        return False
+    if timestamp.endswith("Z"):
+        timestamp = f"{timestamp[:-1]}+00:00"
     try:
-        submitted = datetime.fromisoformat(row["submitted_at"])
-    except (ValueError, TypeError):
+        submitted = datetime.fromisoformat(timestamp)
+    except ValueError:
         return False
     if submitted.tzinfo is None or not wait.started_at <= submitted < wait.deadline:
         return False
