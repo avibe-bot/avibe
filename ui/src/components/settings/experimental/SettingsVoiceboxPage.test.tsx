@@ -4,7 +4,7 @@
 // page only reads status, every transition is an explicit press, no polling, no device identity
 // from the browser, wrong codes fail in place, Unpair is conditional on the binding shown.
 import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -98,6 +98,71 @@ describe('voice hardware settings', () => {
     cleanup();
     await renderPage('owner', 'en', '/settings/experimental');
     expect(await screen.findByText('Voice hardware')).toBeTruthy();
+  });
+
+  it('opens the detail page from the whole row without changing feature or listener state', async () => {
+    routeApi({ [`GET ${BASE}`]: () => answer(installed({ enabled: true })) });
+    await renderPage('owner', 'en', '/settings/experimental');
+    const row = await screen.findByRole('link', { name: /Voice hardware/ });
+    expect(row.getAttribute('href')).toBe('/settings/experimental/voicebox');
+    expect(row.className).toContain('min-h-16');
+    expect(within(row).queryByRole('switch')).toBeNull();
+    expect(within(row).queryByRole('button')).toBeNull();
+    expect(within(row).queryByText('On')).toBeNull();
+
+    fireEvent.click(row);
+    await screen.findByRole('heading', { name: 'Voice hardware' });
+    await waitFor(() => expect(calls().filter((call) => call.includes('voicebox'))).toEqual([
+      `GET ${BASE}`,
+      `GET ${BASE}`,
+    ]));
+    expect(calls().some((call) => call.startsWith('PUT ') || call.includes('/listener'))).toBe(false);
+  });
+
+  it('treats a paired device as On even when the stored feature flag is off', async () => {
+    routeApi({ [`GET ${BASE}`]: () => answer(installed({ enabled: false, paired: true, binding })) });
+    await renderPage('owner', 'en', '/settings/experimental');
+    const row = await screen.findByRole('link', { name: /Voice hardware/ });
+    expect(within(row).getByText('On')).toBeTruthy();
+    expect(within(row).queryByRole('switch')).toBeNull();
+    expect(calls().filter((call) => call.includes('voicebox'))).toEqual([`GET ${BASE}`]);
+  });
+
+  it('keeps loading, failure, and unsupported status guidance while the row stays navigable', async () => {
+    let settleVoicebox: ((response: Response) => void) | undefined;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === BASE) return new Promise<Response>((resolve) => { settleVoicebox = resolve; });
+      if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
+      if (path === '/api/settings/experimental/bot-replies') return answer({ enabled: false });
+      if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
+      if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
+      return answer({ ok: false, error: 'unexpected' }, 500);
+    });
+    await renderPage('owner', 'en', '/settings/experimental');
+    let row = await screen.findByRole('link', { name: /Voice hardware/ });
+    expect(row.getAttribute('aria-busy')).toBe('true');
+    expect(within(row).getByRole('status').textContent).toBe('Loading status…');
+    settleVoicebox?.(answer(installed()));
+    await waitFor(() => expect(row.getAttribute('aria-busy')).toBe('false'));
+
+    cleanup();
+    routeApi({ [`GET ${BASE}`]: () => answer({ ok: false, error: 'unavailable' }, 503) });
+    await renderPage('owner', 'en', '/settings/experimental');
+    row = await screen.findByRole('link', { name: /Voice hardware/ });
+    expect(within(row).getByRole('alert').textContent).toBe('Couldn’t load status. Open voice hardware settings to try again.');
+
+    cleanup();
+    routeApi({
+      [`GET ${BASE}`]: () => answer({
+        ...installed(),
+        installed: false,
+        reason: null,
+        plugin: { state: 'unsupported', source: null, version: null, download_size: null },
+      }),
+    });
+    await renderPage('owner', 'en', '/settings/experimental');
+    row = await screen.findByRole('link', { name: /Voice hardware/ });
+    expect(within(row).getByText('Needs Avibe running on macOS or Linux. This computer runs Windows.')).toBeTruthy();
   });
 
   it('opening the page only reads status and never polls', async () => {
@@ -277,21 +342,6 @@ describe('voice hardware settings', () => {
     await renderPage('owner');
     expect(await screen.findByText("Voice hardware isn't available on this computer")).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Install' })).toBeNull();
-  });
-
-  it('switches voice hardware from the Experimental list', async () => {
-    let state = notInstalled({ enabled: false });
-    routeApi({
-      [`GET ${BASE}`]: () => answer(state),
-      [`PUT ${BASE}/enabled`]: () => { state = notInstalled(); return answer(state); },
-    });
-    await renderPage('owner', 'en', '/settings/experimental');
-    const toggle = await screen.findByRole('switch', { name: 'Turn on voice hardware' });
-    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
-    expect(screen.queryByRole('link', { name: 'Open voice hardware' })).toBeNull();
-    fireEvent.click(toggle);
-    expect(await screen.findByRole('link', { name: 'Open voice hardware' })).toBeTruthy();
-    expect(calls()).toContain(`PUT ${BASE}/enabled`);
   });
 
   it('names each paired device by its model', async () => {
