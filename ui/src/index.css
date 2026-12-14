@@ -257,6 +257,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --color-wash-press: color-mix(in srgb, var(--foreground) 6%, transparent);
   --color-surface-wash: color-mix(in srgb, var(--foreground) 4%, var(--surface));
   --color-surface-wash-press: color-mix(in srgb, var(--foreground) 6%, var(--surface));
+  --color-surface-mint: var(--surface-mint);
+  --color-surface-mint-strong: var(--surface-mint-strong);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
@@ -582,6 +584,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --mint: #5bffa0;
   --route-manual: #8bb4ff;
   --mint-soft: rgba(91, 255, 160, 0.16);
+  --surface-mint: color-mix(in srgb, var(--mint) 8%, var(--surface));
+  --surface-mint-strong: color-mix(in srgb, var(--mint) 11.2%, var(--surface));
   --mint-ink: #5bffa0;
   --mint-hover: #6fffab;
   --cyan: #3fe0e5;
@@ -810,6 +814,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --mint: #10b981;
     --route-manual: #245bcd;
     --mint-soft: rgba(16, 185, 129, 0.14);
+    --surface-mint: color-mix(in srgb, var(--mint) 7%, var(--surface));
+    --surface-mint-strong: color-mix(in srgb, var(--mint) 9.8%, var(--surface));
     --mint-ink: #10b981;
     --mint-hover: #0ea372;
     --cyan: #0891b2;
@@ -989,6 +995,8 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --mint: #10b981;
   --route-manual: #245bcd;
   --mint-soft: rgba(16, 185, 129, 0.14);
+  --surface-mint: color-mix(in srgb, var(--mint) 7%, var(--surface));
+  --surface-mint-strong: color-mix(in srgb, var(--mint) 9.8%, var(--surface));
   --mint-ink: #10b981;
   --mint-hover: #0ea372;
   --cyan: #0891b2;

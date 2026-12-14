@@ -369,25 +369,28 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
         const showReturn = effectiveReturnAvailable && !point.current;
         const isLast = idx === points.length - 1;
 
-        const rowBg = isSelected
-          ? 'color-mix(in srgb, var(--mint) 11%, var(--surface))'
+        const rowSurfaceBg = isSelected
+          ? 'bg-surface-mint-strong'
           : point.current
-            ? 'color-mix(in srgb, var(--mint) 8%, var(--surface))'
-            : 'var(--color-surface-wash)';
+            ? 'bg-surface-mint'
+            : 'bg-surface-wash';
+        const rowSurfaceFadeTo = isSelected
+          ? 'to-surface-mint-strong'
+          : point.current
+            ? 'to-surface-mint'
+            : 'to-surface-wash';
 
         return (
           <li
             key={point.id}
             data-rp-row={point.id}
             data-restore-point-id={point.id}
-            style={{
-              '--rp-row-bg': rowBg,
-              backgroundColor: isSelected || point.current ? 'var(--rp-row-bg)' : undefined,
-            } as React.CSSProperties}
             className={clsx(
               'group relative flex items-center gap-3 rounded-lg pr-2 transition-colors',
               isPhone ? 'min-h-14 pl-2' : 'min-h-12 pl-1.5',
-              !isSelected && !point.current && 'hover:bg-surface-wash focus-within:bg-surface-wash',
+              isSelected || point.current
+                ? rowSurfaceBg
+                : 'hover:bg-surface-wash focus-within:bg-surface-wash',
             )}
           >
             {/* Timeline gutter */}
@@ -537,20 +540,21 @@ export const RestorePointsPanel: React.FC<RestorePointsPanelProps> = ({
                 ) : (
                   <span
                     data-rp-row-actions={point.id}
-                    style={{
-                      background:
-                        'linear-gradient(to right, transparent 0%, var(--rp-row-bg) 1.75rem, var(--rp-row-bg) 100%)',
-                    }}
                     className={clsx(
-                      'pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-lg pl-7 pr-1.5 transition-opacity',
+                      'pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-lg transition-opacity',
                       isSelected
                         ? 'opacity-100'
                         : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100',
                     )}
                   >
                     <span
+                      aria-hidden="true"
+                      className={clsx('h-full w-7 shrink-0 bg-gradient-to-r from-transparent', rowSurfaceFadeTo)}
+                    />
+                    <span
                       className={clsx(
-                        'flex items-center gap-0.5',
+                        'flex h-full items-center gap-0.5 rounded-r-lg pr-1.5',
+                        rowSurfaceBg,
                         isSelected
                           ? 'pointer-events-auto'
                           : 'pointer-events-none focus-within:pointer-events-auto group-hover:pointer-events-auto',
