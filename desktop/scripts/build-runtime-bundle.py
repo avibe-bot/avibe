@@ -513,6 +513,9 @@ def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], c
     destination.mkdir(parents=True, exist_ok=True)
     library = destination / "libopus.dylib"
     shutil.copyfile(prefix / "lib" / "libopus.0.dylib", library)
+    # libtool appends its own prefix-qualified install name after LDFLAGS. Normalize the copied
+    # library before the verifier reads it and before any signature is applied.
+    run(["install_name_tool", "-id", _VOICE_CODEC_INSTALL_NAME, str(library)])
     _voice_codec_verified(library, arch=arch, minimum=minimum, version=source["version"])
     # Like every other Runtime Mach-O it carries a signature before the tree is signed: ad-hoc here,
     # replaced by the release (or acceptance) identity when the Runtime is signed.

@@ -514,23 +514,31 @@ def test_runtime_bundle_pins_the_voice_codec_source():
 
 def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(monkeypatch, tmp_path):
     commands = []
+    events = []
+    install_name = {"value": "@rpath/libopus.0.dylib"}  # What the verifier rejects without normalization.
     tree = tmp_path / "opus-1.5.2"
     tree.mkdir()
     (tree / "COPYING").write_text("Opus licence and patent notices")
 
     def fake_run(command, *, cwd=None, env=None):
         commands.append((command, env))
+        events.append(command)
         if command[:2] == ["make", "install"]:
             prefix = Path(next(c for c in commands[0][0] if c.startswith("--prefix=")).split("=", 1)[1])
             (prefix / "lib").mkdir(parents=True)
             (prefix / "lib" / "libopus.0.dylib").write_bytes(b"\xcf\xfa\xed\xfe codec")
-        elif command[:2] == ["codesign", "--force"]:
-            pass
+        elif command[0] == "install_name_tool":
+            install_name["value"] = command[2]
 
     verified = []
+
+    def fake_verified(library, **expected):
+        assert install_name["value"] == builder._VOICE_CODEC_INSTALL_NAME
+        events.append(["verify", str(library)])
+        verified.append((library, expected))
+
     monkeypatch.setattr(builder, "run", fake_run)
-    monkeypatch.setattr(builder, "_voice_codec_verified",
-                        lambda library, **expected: verified.append((library, expected)))
+    monkeypatch.setattr(builder, "_voice_codec_verified", fake_verified)
     monkeypatch.setattr(builder, "download", lambda source, cache: tmp_path / "opus.tar.gz")
     monkeypatch.setattr(builder, "extract_source", lambda archive, destination: tree)
     source = {"url": "https://example.invalid/opus.tar.gz", "sha256": "0" * 64, "version": "1.5.2"}
@@ -548,9 +556,11 @@ def test_voice_codec_is_built_only_for_macos_and_lands_where_the_host_loads_it(m
     assert "-install_name,@rpath/libopus.dylib" in env["LDFLAGS"]
     library = payload / "python" / "lib" / "avibe-voice-codec" / "libopus.dylib"
     assert library.read_bytes().endswith(b"codec")
-    # The file is verified before it is signed and before it enters the bundle.
+    # The copied library is normalized, then verified, then signed before it enters the bundle.
+    normalizer = ["install_name_tool", "-id", "@rpath/libopus.dylib", str(library)]
+    signature = ["codesign", "--force", "--sign", "-", str(library)]
+    assert events[-3:] == [normalizer, ["verify", str(library)], signature]
     assert verified == [(library, {"arch": "arm64", "minimum": "11.0", "version": "1.5.2"})]
-    assert commands[-1][0] == ["codesign", "--force", "--sign", "-", str(library)]
     assert (payload / "licenses" / "opus-COPYING").read_text() == "Opus licence and patent notices"
 
     builder.record_voice_codec(payload, "1.5.2")
