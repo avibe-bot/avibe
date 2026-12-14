@@ -181,25 +181,33 @@ def test_explicit_end_is_immediate_deduplicated_and_late_events_cannot_end_a_new
     clock = Clock()
     events = []
     service = BrowserTabHoldService(clock=clock, on_end=events.append)
-    old_link = browser_link(epoch="old")
-    old = service.acquire_direct(old_link, session_id="old-session", run_chain_id="old-run")
+    link = browser_link()
+    old = service.acquire_direct(link, session_id="old-session", run_chain_id="old-run")
 
     ended = service.end_device(
-        old_link.device_id, link_epoch=old_link.link_epoch, reason="taken_back",
+        old.id,
+        device_id=link.device_id,
+        link_epoch=link.link_epoch,
+        reason="taken_back",
     )
     assert ended is not None and ended.ended_at == 0
     assert service.end_device(
-        old_link.device_id, link_epoch=old_link.link_epoch, reason="device_disconnected",
-    ) is None
+        old.id,
+        device_id=link.device_id,
+        link_epoch=link.link_epoch,
+        reason="device_disconnected",
+    ) == ended
 
-    new_link = browser_link(epoch="new")
-    new = service.acquire_direct(new_link, session_id="new-session", run_chain_id="new-run")
+    new = service.acquire_direct(link, session_id="new-session", run_chain_id="new-run")
     assert service.release(old.id, session_id="old-session") == ended
     assert service.end_device(
-        new_link.device_id, link_epoch=old_link.link_epoch, reason="device_disconnected",
-    ) is None
+        old.id,
+        device_id=link.device_id,
+        link_epoch=link.link_epoch,
+        reason="device_disconnected",
+    ) == ended
     assert service.authorize(
-        new.id, new_link, session_id="new-session", run_chain_id="new-run",
+        new.id, link, session_id="new-session", run_chain_id="new-run",
     ) == new
     assert events == [ended]
 
@@ -210,11 +218,17 @@ def test_disconnect_remove_and_restart_are_explicit_ends_without_a_timer():
     link = browser_link()
     first = service.acquire_direct(link, session_id="session", run_chain_id="run-1")
     assert service.end_device(
-        link.device_id, link_epoch=link.link_epoch, reason="device_disconnected",
+        first.id,
+        device_id=link.device_id,
+        link_epoch=link.link_epoch,
+        reason="device_disconnected",
     ).hold_id == first.id
     second = service.acquire_direct(link, session_id="session", run_chain_id="run-2")
     assert service.end_device(
-        link.device_id, link_epoch=link.link_epoch, reason="device_removed",
+        second.id,
+        device_id=link.device_id,
+        link_epoch=link.link_epoch,
+        reason="device_removed",
     ).hold_id == second.id
     third = service.acquire_direct(link, session_id="session", run_chain_id="run-3")
     assert service.shutdown()[0].hold_id == third.id
@@ -371,6 +385,6 @@ def test_revoked_or_incompatible_browser_link_cannot_start_or_continue_a_hold(li
         with pytest.raises(BrowserHoldError) as revoked:
             linked_browser(conn, credential, account_id="account", now=104)
         assert revoked.value.code == "link_revoked"
-    assert service.end_device(
-        link.device_id, link_epoch=link.link_epoch, reason="device_removed",
+    assert service.revoke_link(
+        link.device_id, link_epoch=link.link_epoch,
     ).hold_id == hold.id

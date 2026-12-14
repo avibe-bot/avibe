@@ -340,17 +340,46 @@ class BrowserTabHoldService:
 
     def end_device(
         self,
-        device_id: str,
+        hold_id: str,
         *,
+        device_id: str,
         link_epoch: str,
         reason: str,
     ) -> BrowserHoldEnd | None:
+        """End only the hold named by a browser lifecycle event."""
         self._reason(reason)
+        event = None
+        with self._lock:
+            active = self._holds.get(hold_id)
+            if active is None:
+                ended = self._ended.get(hold_id)
+                if (
+                    ended is not None
+                    and ended.device_id == device_id
+                    and ended.link_epoch == link_epoch
+                ):
+                    return ended
+                return None
+            if (
+                active.hold.device_id == device_id
+                and active.hold.link_epoch == link_epoch
+            ):
+                event = self._end_locked(hold_id, reason)
+        self._emit(event)
+        return event
+
+    def revoke_link(
+        self,
+        device_id: str,
+        *,
+        link_epoch: str,
+    ) -> BrowserHoldEnd | None:
+        """End the current hold after the owning browser link is revoked."""
         event = None
         with self._lock:
             active = self._active_by_device.get(device_id)
             if active is not None and active.hold.link_epoch == link_epoch:
-                event = self._end_locked(active.hold.id, reason)
+                event = self._end_locked(active.hold.id, "device_removed")
         self._emit(event)
         return event
 
