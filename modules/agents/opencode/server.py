@@ -1688,14 +1688,14 @@ class _OpenCodeGenerationLifecycle:
         await super().ensure_directory_ready(directory)
         # Only normal work bootstraps a directory (which can install plugins).
         # The background picker is not a reason to initialize a cold workspace.
-        directory = os.path.abspath(directory)
-        self._picker_ready_directories.pop(directory, None)
-        self._picker_ready_directories[directory] = None
+        canonical = os.path.realpath(directory)
+        self._picker_ready_directories.pop(canonical, None)
+        self._picker_ready_directories[canonical] = None
         if len(self._picker_ready_directories) > 8:
             self._picker_ready_directories.pop(next(iter(self._picker_ready_directories)))
 
     def has_served_directory(self, directory: str) -> bool:
-        return directory in self._picker_ready_directories
+        return os.path.realpath(directory) in self._picker_ready_directories
 
     @property
     def record_path(self) -> Path:

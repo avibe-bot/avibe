@@ -43,16 +43,23 @@ function loadHubProjection() {
 }
 
 function readBindings(path) {
-  if (!path) return {}
+  if (!path) throw new Error("Avibe blocked shell execution: caller context path is missing")
+  let raw
   try {
-    const raw = readFileSync(path, "utf8")
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object"
-      ? parsed.sessions
-      : {}
-  } catch {
-    return {}
+    raw = readFileSync(path, "utf8")
+  } catch (err) {
+    throw new Error(`Avibe blocked shell execution: caller context bindings unavailable (${err && err.code ? err.code : "read_error"})`)
   }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error("Avibe blocked shell execution: caller context bindings are invalid")
+  }
+  if (!parsed || typeof parsed !== "object" || !parsed.sessions || typeof parsed.sessions !== "object") {
+    throw new Error("Avibe blocked shell execution: caller context bindings are malformed")
+  }
+  return parsed.sessions
 }
 
 function isBindingExpired(entry) {
@@ -64,34 +71,60 @@ function isBindingExpired(entry) {
 
 async function resolveBinding(ctx, sessionID) {
   const path = process.env.AVIBE_OPENCODE_CALLER_CONTEXT_PATH || ""
-  if (!path || !sessionID) return null
-  const bindings = readBindings(path)
   const expectedGen = process.env.AVIBE_OPENCODE_GENERATION_ID || ""
+  if (!expectedGen) {
+    throw new Error("Avibe blocked shell execution: generation identity is missing")
+  }
+  if (!sessionID) {
+    throw new Error("Avibe blocked shell execution: session attribution is missing")
+  }
+  const bindings = readBindings(path)
+  const visited = new Set()
   let current = sessionID
   for (let depth = 0; depth < 8 && current; depth++) {
-    const entry = bindings[current]
-    if (entry && typeof entry === "object" && entry.env && typeof entry.env === "object") {
-      if (!entry.generation_id || !expectedGen || entry.generation_id === expectedGen) {
-        if (isBindingExpired(entry)) return null
-        return entry
+    if (visited.has(current)) {
+      throw new Error("Avibe blocked shell execution: session parentage cycle detected")
+    }
+    visited.add(current)
+    if (Object.prototype.hasOwnProperty.call(bindings, current)) {
+      const entry = bindings[current]
+      if (
+        !entry ||
+        typeof entry !== "object" ||
+        !entry.env ||
+        typeof entry.env !== "object" ||
+        typeof entry.generation_id !== "string" ||
+        entry.generation_id !== expectedGen ||
+        isBindingExpired(entry)
+      ) {
+        throw new Error(`Avibe blocked shell execution: caller context binding for ${current} is expired or mismatched`)
       }
+      return entry
     }
     let parentID = parentCache.get(current)
     if (parentID === undefined) {
-      parentID = ""
-      try {
-        const res = await ctx.client.session.get({ id: current })
-        const data = res && (res.data || res)
-        if (data && typeof data.parentID === "string") parentID = data.parentID
-      } catch {
-        parentID = ""
+      if (!ctx || !ctx.session || typeof ctx.session.get !== "function") {
+        throw new Error(`Avibe blocked shell execution: cannot verify child session parentage for ${current}`)
       }
-      parentCache.set(current, parentID)
-      if (parentCache.size > 512) parentCache.delete(parentCache.keys().next().value)
+      let res
+      try {
+        res = await ctx.session.get({ sessionID: current })
+      } catch {
+        throw new Error(`Avibe blocked shell execution: failed to verify child session parentage for ${current}`)
+      }
+      const data = res && typeof res === "object" ? (res.data && typeof res.data === "object" ? res.data : res) : null
+      if (!data) {
+        throw new Error(`Avibe blocked shell execution: session lookup returned no data for ${current}`)
+      }
+      parentID = typeof data.parentID === "string" ? data.parentID : ""
+      if (parentID) {
+        parentCache.set(current, parentID)
+        if (parentCache.size > 512) parentCache.delete(parentCache.keys().next().value)
+      }
     }
     current = parentID
   }
-  return null
+  throw new Error(`Avibe blocked shell execution: no active caller context binding for ${sessionID}`)
 }
 
 function scrubPasswords(env) {
@@ -188,9 +221,7 @@ export default {
       e.env = e.env || {}
       scrubPasswords(e.env)
       const sid = (typeof e.sessionID === "string" && e.sessionID) || toolSessionLocal.getStore()
-      if (typeof sid !== "string" || !sid) return
-      const binding = await resolveBinding(ctx, sid)
-      if (!binding) return
+      const binding = await resolveBinding(ctx, typeof sid === "string" ? sid : "")
       for (const [k, v] of Object.entries(binding.env)) {
         if (typeof k === "string" && typeof v === "string") {
           if (v.length > 0 || k === "AVIBE_BUILTIN_SKILLS_ROOT") e.env[k] = v
