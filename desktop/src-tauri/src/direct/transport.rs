@@ -4,7 +4,7 @@ use super::{
     clock::Clock,
     connect::Authority,
     offer::{Offer, Verdict, ALPN},
-    path::{AddressClass, SelectedPath, TrialRelay},
+    path::{self, AddressClass, SelectedPath, TrialRelay},
     selection::Selection,
 };
 use futures_util::{FutureExt, StreamExt};
@@ -287,6 +287,10 @@ fn consumed_close_requires_a_new_snapshot_but_only_the_selected_close_removes_el
 struct Observation {
     events: PathEventStream,
     state: Reselection,
+    /// Cached on-link classification for the currently selected remote IP.
+    /// Cleared on `PathEvent::Selected`, path absence, or remote IP change so
+    /// stream I/O polls do not re-enumerate OS interfaces on every read/write.
+    on_link: Option<(std::net::IpAddr, bool)>,
     #[cfg(test)]
     fixture_snapshot: Option<Option<TransportAddr>>,
 }
@@ -370,7 +374,9 @@ impl Link {
     }
     #[cfg(test)]
     pub(super) fn fixture_snapshot(&self, path: Option<TransportAddr>) {
-        self.observation.lock().unwrap().fixture_snapshot = Some(path);
+        let mut observation = self.observation.lock().unwrap();
+        observation.fixture_snapshot = Some(path);
+        observation.on_link = None;
     }
     fn observe_locked(
         &self,
@@ -381,6 +387,7 @@ impl Link {
         }
         let state = &mut observation.state;
         let events = &mut observation.events;
+        let on_link = std::cell::Cell::new(observation.on_link);
         let mut was_held = state.until.is_some();
         let confirmed = confirmed(
             || {
@@ -394,13 +401,30 @@ impl Link {
                 #[cfg(test)]
                 let addr = observation.fixture_snapshot.clone().unwrap_or(addr);
                 let Some(addr) = addr else {
+                    on_link.set(None);
                     // Remember the first empty read even if more events follow. Only
                     // the final confirmed positive can end an existing hold.
                     let _ = state.observe(observed_at, Err(FaultCode::PathUnselected))?;
                     was_held = true;
                     return Ok(None);
                 };
-                match self.offer.judge(self.conn.remote_id(), [(true, addr.clone())]) {
+                let remote_ip = match &addr {
+                    TransportAddr::Ip(a) => Some(a.ip()),
+                    _ => None,
+                };
+                if on_link.get().is_some_and(|(cached_ip, _)| Some(cached_ip) != remote_ip) {
+                    on_link.set(None);
+                }
+                match self.offer.judge(self.conn.remote_id(), [(true, addr.clone())], |ip| {
+                    if let Some((cached_ip, cached)) = on_link.get() {
+                        if cached_ip == ip {
+                            return cached;
+                        }
+                    }
+                    let local = path::is_on_link(ip, &path::local_interfaces());
+                    on_link.set(Some((ip, local)));
+                    local
+                }) {
                     Verdict::Accepted(path) => Ok(Some((addr, path))),
                     Verdict::Refused(class) => Err(FaultCode::refused(class)),
                     Verdict::Unselected => Err(FaultCode::ConnectionEnded), // not a complete observation
@@ -409,7 +433,12 @@ impl Link {
             || match tokio::task::unconstrained(events.next()).now_or_never() {
                 None => Ok(false),
                 Some(Some(PathEvent::Selected { remote_addr, .. })) => {
-                    match self.offer.judge(self.conn.remote_id(), [(true, remote_addr)]) {
+                    on_link.set(None);
+                    // Acceptance vs refusal does not depend on local interfaces.
+                    match self
+                        .offer
+                        .judge(self.conn.remote_id(), [(true, remote_addr)], |_| false)
+                    {
                         Verdict::Refused(class) => Err(FaultCode::refused(class)),
                         _ => Ok(true),
                     }
@@ -418,6 +447,7 @@ impl Link {
                 Some(Some(_)) => Ok(true),
             },
         );
+        observation.on_link = on_link.get();
         let now = self.clock.now();
         let seen = match &confirmed {
             Err(code) => Err(*code),
@@ -491,6 +521,7 @@ impl Link {
             observation: Mutex::new(Observation {
                 events,
                 state: Reselection::default(),
+                on_link: None,
                 #[cfg(test)]
                 fixture_snapshot: None,
             }),

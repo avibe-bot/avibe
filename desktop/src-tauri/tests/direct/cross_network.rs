@@ -1,7 +1,7 @@
 use super::{
     connect::Authority,
     offer::{Offer, Verdict},
-    path::{class, AddressClass, TrialRelay},
+    path::{class, is_on_link, push_netdev_interface, AddressClass, LocalInterface, TrialRelay},
     AddressFamily::{Ipv4, Ipv6},
     SelectedPath::{Lan, Punched, Relay},
 };
@@ -62,12 +62,16 @@ fn only_exact_trial_policy_and_home_url_enable_the_custom_map() {
     assert_eq!(map, iroh::defaults::prod::default_relay_map());
     assert_eq!(map.urls::<Vec<_>>().len(), 4);
     for url in map.urls::<Vec<_>>() {
-        assert_eq!(offer.selected(offer.id, &TransportAddr::Relay(url)), Some(Relay));
+        assert_eq!(
+            offer.selected(offer.id, &TransportAddr::Relay(url), |_| false),
+            Some(Relay)
+        );
     }
     assert_eq!(
         offer.selected(
             offer.id,
-            &TransportAddr::Relay("https://other.invalid/".parse().unwrap())
+            &TransportAddr::Relay("https://other.invalid/".parse().unwrap()),
+            |_| false,
         ),
         None
     );
@@ -83,7 +87,10 @@ fn only_exact_trial_policy_and_home_url_enable_the_custom_map() {
         let lan = parse(json!([{"kind":"lan","address":"10.1.1.2:123"}]), bad).unwrap();
         assert_eq!(lan.bootstrap().relay_urls().count(), 0);
         assert!(matches!(TrialRelay::mode(lan.relay.as_ref()), RelayMode::Disabled));
-        assert_eq!(lan.selected(lan.id, &TransportAddr::Relay(home.parse().unwrap())), None);
+        assert_eq!(
+            lan.selected(lan.id, &TransportAddr::Relay(home.parse().unwrap()), |_| false),
+            None
+        );
     }
 }
 
@@ -123,10 +130,10 @@ fn bootstrap_and_authenticated_migration_have_distinct_authority() {
         ("8.8.8.8:123", Punched(Ipv4)),
         ("[2606:4700::2]:123", Punched(Ipv6)),
     ] {
-        assert_eq!(wide.selected(peer, &ip(addr)), Some(kind));
-        assert_eq!(wide.selected(wrong, &ip(addr)), None);
+        assert_eq!(wide.selected(peer, &ip(addr), |_| false), Some(kind));
+        assert_eq!(wide.selected(wrong, &ip(addr), |_| false), None);
         assert_eq!(
-            only_lan.selected(peer, &ip(addr)),
+            only_lan.selected(peer, &ip(addr), |_| false),
             (addr == "10.1.1.2:123").then_some(kind)
         );
     }
@@ -144,7 +151,7 @@ fn bootstrap_and_authenticated_migration_have_distinct_authority() {
         "[::ffff:8.8.8.8]:80",
         "[64:ff9b::1]:80",
     ] {
-        assert_eq!(wide.selected(peer, &ip(addr)), None);
+        assert_eq!(wide.selected(peer, &ip(addr), |_| false), None);
         assert!(parse(json!([{"kind":"ipv6","address":addr}]), Value::Null).is_none());
     }
     for (kind, addr) in [
@@ -182,11 +189,11 @@ fn a_selected_path_in_shared_address_space_is_a_local_one() {
             ("100.127.255.255:80", Lan(Ipv4)),
             ("100.128.0.0:80", Punched(Ipv4)),
         ] {
-            assert_eq!(offer.selected(peer, &ip(addr)), Some(kind), "{addr}");
+            assert_eq!(offer.selected(peer, &ip(addr), |_| false), Some(kind), "{addr}");
             // Only on the peer the grant names.
-            assert_eq!(offer.selected(wrong, &ip(addr)), None, "{addr}");
+            assert_eq!(offer.selected(wrong, &ip(addr), |_| false), None, "{addr}");
         }
-        assert_eq!(offer.selected(peer, &ip("100.64.0.1:0")), None);
+        assert_eq!(offer.selected(peer, &ip("100.64.0.1:0"), |_| false), None);
         // The other classes without a name stay refused.
         for addr in [
             "198.18.0.1:80",
@@ -194,11 +201,11 @@ fn a_selected_path_in_shared_address_space_is_a_local_one() {
             "[64:ff9b::6440:1]:80",
             "[::ffff:100.64.0.1]:80",
         ] {
-            assert_eq!(offer.selected(peer, &ip(addr)), None, "{addr}");
+            assert_eq!(offer.selected(peer, &ip(addr), |_| false), None, "{addr}");
         }
     }
     // A grant for listed local addresses alone carries only those.
-    assert_eq!(only_lan.selected(peer, &ip("100.64.0.1:80")), None);
+    assert_eq!(only_lan.selected(peer, &ip("100.64.0.1:80"), |_| false), None);
     // No offer makes such an address one to dial: it is not listed under any
     // kind, and an offer of nothing else is no offer.
     for kind in ["lan", "ipv4", "ipv6"] {
@@ -219,7 +226,7 @@ fn a_link_is_judged_by_its_selected_path_alone() {
     let home = "https://aps1-1.relay.n0.iroh.link./";
     let relay = || TransportAddr::Relay(home.parse().unwrap());
     let offer = parse(json!([]), json!({"policy":"public-trial-v1","url":home})).unwrap();
-    let judge = |paths: Vec<(bool, TransportAddr)>| offer.judge(offer.id, paths);
+    let judge = |paths: Vec<(bool, TransportAddr)>| offer.judge(offer.id, paths, |_| false);
 
     assert_eq!(judge(vec![(true, relay())]), Verdict::Accepted(Relay));
     // A refused candidate beside the selected relay, or beside a selected
@@ -262,7 +269,7 @@ fn a_link_is_judged_by_its_selected_path_alone() {
     // Another peer's path is refused, whatever its address.
     let other = SecretKey::from_bytes(&[3; 32]).public();
     assert_eq!(
-        offer.judge(other, vec![(true, relay())]),
+        offer.judge(other, vec![(true, relay())], |_| false),
         Verdict::Refused(AddressClass::Relay)
     );
 }
@@ -300,5 +307,254 @@ fn an_address_is_reported_by_its_class_alone() {
         ("[2002::1]:80", Other),
     ] {
         assert_eq!(class(&ip(addr)), named, "{addr}");
+    }
+}
+
+fn iface(name: &str, addr: &str, prefix_len: u8) -> LocalInterface {
+    LocalInterface {
+        name: name.to_owned(),
+        addr: addr.parse().unwrap(),
+        prefix_len,
+        up: true,
+        running: true,
+        loopback: false,
+        point_to_point: false,
+    }
+}
+
+#[test]
+fn same_on_link_prefix_classifies_global_address_as_lan_and_excludes_tunnels_down_and_short_masks() {
+    let peer = SecretKey::from_bytes(&[2; 32]).public();
+    let ip = |a: &str| TransportAddr::Ip(a.parse().unwrap());
+    let home = "https://aps1-1.relay.n0.iroh.link./";
+    let wide = parse(
+        json!([{"kind":"ipv6","address":"[2408:8207:1980:abcd::20]:4433"}]),
+        json!({"policy":"public-trial-v1","url":home}),
+    )
+    .unwrap();
+    let only_lan = parse(json!([{"kind":"lan","address":"10.1.1.2:123"}]), Value::Null).unwrap();
+
+    // Same /64 on an up, running, non-tunnel, non-point-to-point interface => Lan(Ipv6).
+    let lan_v6 = [iface("en0", "2408:8207:1980:abcd::10", 64)];
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+            addr, &lan_v6
+        )),
+        Some(Lan(Ipv6))
+    );
+    assert_eq!(
+        wide.judge(peer, vec![(true, ip("[2408:8207:1980:abcd::20]:4433"))], |addr| {
+            is_on_link(addr, &lan_v6)
+        },),
+        Verdict::Accepted(Lan(Ipv6))
+    );
+
+    // Bridge members are fine.
+    let bridge = [iface("bridge0", "2408:8207:1980:abcd::10", 64)];
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+            addr, &bridge
+        )),
+        Some(Lan(Ipv6))
+    );
+
+    // Another global IPv6 prefix => stays Punched(Ipv6).
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:ffff::20]:4433"), |addr| is_on_link(
+            addr, &lan_v6
+        )),
+        Some(Punched(Ipv6))
+    );
+
+    // Point-to-point interface with matching prefix => stays Punched(Ipv6).
+    let mut p2p = iface("en0", "2408:8207:1980:abcd::10", 64);
+    p2p.point_to_point = true;
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+            addr,
+            &[p2p.clone()]
+        )),
+        Some(Punched(Ipv6))
+    );
+
+    // Tunnel/VPN/relay-named interfaces with matching prefix => stays Punched(Ipv6).
+    for name in [
+        "utun0", "UTUN3", "ipsec0", "ppp0", "tun0", "tap0", "wg0", "WG1", "gif0", "stf0", "awdl0", "llw0",
+    ] {
+        let tunnel = [iface(name, "2408:8207:1980:abcd::10", 64)];
+        assert_eq!(
+            wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+                addr, &tunnel
+            )),
+            Some(Punched(Ipv6)),
+            "{name}"
+        );
+    }
+
+    // Loopback interface with matching prefix => stays Punched(Ipv6).
+    let mut lo = iface("lo0", "2408:8207:1980:abcd::10", 64);
+    lo.loopback = true;
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+            addr,
+            &[lo.clone()]
+        )),
+        Some(Punched(Ipv6))
+    );
+
+    // Interface that is down or not running => stays Punched(Ipv6).
+    let mut not_up = iface("en0", "2408:8207:1980:abcd::10", 64);
+    not_up.up = false;
+    let mut not_running = iface("en0", "2408:8207:1980:abcd::10", 64);
+    not_running.running = false;
+    for down in [not_up, not_running] {
+        assert_eq!(
+            wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+                addr,
+                &[down.clone()]
+            )),
+            Some(Punched(Ipv6))
+        );
+    }
+
+    // Minimum IPv6 prefix length is /48; shorter masks (/47, /0) stay Punched(Ipv6).
+    let v6_48 = [iface("en0", "2408:8207:1980::1", 48)];
+    assert_eq!(
+        wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+            addr, &v6_48
+        )),
+        Some(Lan(Ipv6))
+    );
+    for short in [47, 32, 0] {
+        let short_mask = [iface("en0", "2408:8207:1980:abcd::10", short)];
+        assert_eq!(
+            wide.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+                addr,
+                &short_mask
+            )),
+            Some(Punched(Ipv6)),
+            "/{short}"
+        );
+    }
+
+    // IPv4 public on same prefix (/24, /16) => Lan(Ipv4); shorter than /16 or other public IP => Punched(Ipv4).
+    let lan_v4_24 = [iface("en0", "93.184.216.10", 24)];
+    assert_eq!(
+        wide.selected(peer, &ip("93.184.216.20:4433"), |addr| is_on_link(addr, &lan_v4_24)),
+        Some(Lan(Ipv4))
+    );
+    let lan_v4_16 = [iface("en0", "93.184.1.10", 16)];
+    assert_eq!(
+        wide.selected(peer, &ip("93.184.216.20:4433"), |addr| is_on_link(addr, &lan_v4_16)),
+        Some(Lan(Ipv4))
+    );
+    for short in [15, 8, 0] {
+        let short_v4 = [iface("en0", "93.184.216.10", short)];
+        assert_eq!(
+            wide.selected(peer, &ip("93.184.216.20:4433"), |addr| is_on_link(addr, &short_v4)),
+            Some(Punched(Ipv4)),
+            "/{short}"
+        );
+    }
+    assert_eq!(
+        wide.selected(peer, &ip("8.8.8.8:4433"), |addr| is_on_link(addr, &lan_v4_24)),
+        Some(Punched(Ipv4))
+    );
+
+    // Existing classifications stay unchanged: ULA/private/CGNAT => Lan, Relay => Relay,
+    // link-local still refused by Offer::selected, LAN-only grant still refuses unlisted global IPv6.
+    assert_eq!(
+        wide.selected(peer, &ip("[fdab::1]:4433"), |addr| is_on_link(addr, &lan_v6)),
+        Some(Lan(Ipv6))
+    );
+    assert_eq!(
+        wide.selected(peer, &ip("192.168.1.5:4433"), |addr| is_on_link(addr, &lan_v6)),
+        Some(Lan(Ipv4))
+    );
+    assert_eq!(
+        wide.selected(peer, &ip("100.64.0.1:4433"), |addr| is_on_link(addr, &lan_v6)),
+        Some(Lan(Ipv4))
+    );
+    assert_eq!(
+        wide.selected(peer, &TransportAddr::Relay(home.parse().unwrap()), |addr| is_on_link(
+            addr, &lan_v6
+        )),
+        Some(Relay)
+    );
+    assert_eq!(
+        wide.selected(peer, &ip("[fe80::1]:4433"), |addr| is_on_link(addr, &lan_v6)),
+        None
+    );
+    assert_eq!(
+        wide.selected(peer, &ip("169.254.1.2:4433"), |addr| is_on_link(addr, &lan_v6)),
+        None
+    );
+    assert_eq!(
+        only_lan.selected(peer, &ip("[2408:8207:1980:abcd::20]:4433"), |addr| is_on_link(
+            addr, &lan_v6
+        )),
+        None
+    );
+    // Candidate parsing is unchanged: global IPv6 is never accepted under kind "lan".
+    assert!(parse(
+        json!([{"kind":"lan","address":"[2408:8207:1980:abcd::20]:4433"}]),
+        Value::Null,
+    )
+    .is_none());
+}
+
+#[test]
+fn netdev_interface_mapping_preserves_windows_friendly_tunnel_names_and_tunnel_types() {
+    use netdev::{
+        interface::{flags, types::InterfaceType},
+        ipnet::Ipv6Net,
+        Interface,
+    };
+
+    let up_flags = (flags::IFF_UP as u32) | {
+        #[cfg(unix)]
+        {
+            flags::IFF_RUNNING as u32
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    };
+    let net: Ipv6Net = "2408:8207:1980:abcd::10/64".parse().unwrap();
+    let remote: std::net::IpAddr = "2408:8207:1980:abcd::20".parse().unwrap();
+
+    // Up non-tunnel Ethernet interface matches on-link.
+    let mut lan = Interface::dummy();
+    lan.name = "{11111111-2222-3333-4444-555555555555}".into();
+    lan.friendly_name = Some("Wi-Fi".into());
+    lan.if_type = InterfaceType::Wireless80211;
+    lan.flags = up_flags;
+    lan.ipv6 = vec![net];
+    let mut mapped = Vec::new();
+    push_netdev_interface(lan, &mut mapped);
+    assert!(is_on_link(remote, &mapped));
+
+    // Windows GUID adapter with a tunnel friendly name (e.g. `wg0`) is excluded.
+    let mut friendly_tunnel = Interface::dummy();
+    friendly_tunnel.name = "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".into();
+    friendly_tunnel.friendly_name = Some("wg0".into());
+    friendly_tunnel.if_type = InterfaceType::Ethernet;
+    friendly_tunnel.flags = up_flags;
+    friendly_tunnel.ipv6 = vec![net];
+    let mut mapped = Vec::new();
+    push_netdev_interface(friendly_tunnel, &mut mapped);
+    assert!(!is_on_link(remote, &mapped));
+
+    // Tunnel / PPP interface types are excluded even without IFF_POINTOPOINT or tunnel name.
+    for if_type in [InterfaceType::Tunnel, InterfaceType::Ppp] {
+        let mut typed_tunnel = Interface::dummy();
+        typed_tunnel.name = "en9".into();
+        typed_tunnel.if_type = if_type;
+        typed_tunnel.flags = up_flags;
+        typed_tunnel.ipv6 = vec![net];
+        let mut mapped = Vec::new();
+        push_netdev_interface(typed_tunnel, &mut mapped);
+        assert!(!is_on_link(remote, &mapped));
     }
 }

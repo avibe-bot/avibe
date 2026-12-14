@@ -1,7 +1,7 @@
 //! The wire grants an identity, not arbitrary UDP destinations or relay URLs.
 //! Before authentication only the offer's `lan` and `ipv6` sockets are dialled.
 use iroh::{RelayMap, RelayMode, RelayUrl, TransportAddr};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressFamily {
@@ -142,4 +142,113 @@ pub(super) fn punched_family(a: SocketAddr) -> Option<AddressFamily> {
         IpAddr::V6(_) if global_v6(a) => Some(AddressFamily::Ipv6),
         _ => None,
     }
+}
+
+/// Snapshot of one local host interface address used to test whether a global
+/// remote address shares an on-link prefix with this machine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LocalInterface {
+    pub name: String,
+    pub addr: IpAddr,
+    pub prefix_len: u8,
+    pub up: bool,
+    pub running: bool,
+    pub loopback: bool,
+    pub point_to_point: bool,
+}
+
+const TUNNEL_PREFIXES: [&str; 10] = ["utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "stf", "awdl", "llw"];
+const MIN_V6_PREFIX_LEN: u8 = 48;
+const MIN_V4_PREFIX_LEN: u8 = 16;
+
+fn is_tunnel_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    TUNNEL_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+fn same_prefix_v6(remote: Ipv6Addr, local: Ipv6Addr, prefix_len: u8) -> bool {
+    if !(MIN_V6_PREFIX_LEN..=128).contains(&prefix_len) {
+        return false;
+    }
+    let mask = u128::MAX.checked_shl(128 - u32::from(prefix_len)).unwrap_or(0);
+    (u128::from(remote) & mask) == (u128::from(local) & mask)
+}
+
+fn same_prefix_v4(remote: Ipv4Addr, local: Ipv4Addr, prefix_len: u8) -> bool {
+    if !(MIN_V4_PREFIX_LEN..=32).contains(&prefix_len) {
+        return false;
+    }
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix_len)).unwrap_or(0);
+    (u32::from(remote) & mask) == (u32::from(local) & mask)
+}
+
+/// Returns `true` when `remote` is a global unicast address on the same
+/// on-link prefix as one of this machine's up, running, non-loopback,
+/// non-tunnel, non-point-to-point local interface global unicast addresses.
+pub(super) fn is_on_link(remote: IpAddr, interfaces: &[LocalInterface]) -> bool {
+    interfaces.iter().any(|iface| {
+        if !iface.up || !iface.running || iface.loopback || iface.point_to_point || is_tunnel_name(&iface.name) {
+            return false;
+        }
+        match (remote, iface.addr) {
+            (IpAddr::V6(r), IpAddr::V6(l)) => {
+                global_v6(SocketAddr::new(IpAddr::V6(r), 1))
+                    && global_v6(SocketAddr::new(IpAddr::V6(l), 1))
+                    && same_prefix_v6(r, l, iface.prefix_len)
+            }
+            (IpAddr::V4(r), IpAddr::V4(l)) => global_v4(r) && global_v4(l) && same_prefix_v4(r, l, iface.prefix_len),
+            _ => false,
+        }
+    })
+}
+
+pub(super) fn push_netdev_interface(iface: netdev::Interface, out: &mut Vec<LocalInterface>) {
+    use netdev::interface::types::InterfaceType;
+
+    let up = iface.is_up();
+    let running = iface.is_running();
+    let loopback = iface.is_loopback();
+    let point_to_point =
+        iface.is_point_to_point() || matches!(iface.if_type, InterfaceType::Ppp | InterfaceType::Tunnel);
+    // On Unix `name` is the kernel name (`en0`, `utun0`, `bridge0`).
+    // On Windows `name` is an adapter GUID while `friendly_name` holds the
+    // human name (`Wi-Fi`, `wg0`). Preserve any tunnel-matching name so
+    // `is_on_link` excludes it uniformly.
+    let name = if is_tunnel_name(&iface.name) {
+        iface.name
+    } else if let Some(friendly) = iface.friendly_name.filter(|n| is_tunnel_name(n)) {
+        friendly
+    } else {
+        iface.name
+    };
+    for net in iface.ipv4 {
+        out.push(LocalInterface {
+            name: name.clone(),
+            addr: IpAddr::V4(net.addr()),
+            prefix_len: net.prefix_len(),
+            up,
+            running,
+            loopback,
+            point_to_point,
+        });
+    }
+    for net in iface.ipv6 {
+        out.push(LocalInterface {
+            name: name.clone(),
+            addr: IpAddr::V6(net.addr()),
+            prefix_len: net.prefix_len(),
+            up,
+            running,
+            loopback,
+            point_to_point,
+        });
+    }
+}
+
+pub(super) fn local_interfaces() -> Vec<LocalInterface> {
+    let mut out = Vec::new();
+    for iface in netdev::get_interfaces() {
+        push_netdev_interface(iface, &mut out);
+    }
+    out
 }
