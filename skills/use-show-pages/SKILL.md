@@ -2,7 +2,7 @@
 name: use-show-pages
 slug: use-show-pages
 description: Build, inspect, update, restore, or share Avibe Show Pages for visual explanations, diagrams, reports, or interactive prototypes. Covers the page workspace and its Git history.
-version: 0.5.0
+version: 0.5.1
 ---
 
 # Use Show Pages
@@ -54,40 +54,39 @@ the declaration does not publish a page or install/start its Runtime.
 
 ### Show Page workspace history
 
-These rules apply only to this Session's Show Page workspace and its Avibe
-history. Avibe manages page checkpoints automatically; do not create versions
-manually for page edits.
+These rules apply only to this Session's Show Page workspace and Avibe history.
+Avibe checkpoints edits automatically; do not version them manually. On linear
+history without a remote, Avibe trims to 500 newest checkpoints or ~200 MiB
+(whichever comes first), keeping at least five if available; a remote or
+non-linear history prevents trimming. Trimming older history can change commit
+IDs. Restore via native Git: if an ID is missing, recheck current log by time
+or message and offer a match to confirm—never silently substitute. Explain
+plainly instead of pasting raw Git errors (e.g. "That checkpoint is no longer
+in history, or its ID changed when older checkpoints were trimmed.").
 
-Before operating on history, run `vibe show status`. Use its `path`
-as `<show-workspace>` and inspect `history.mode`, `history.checkpointing_active`,
-and `history.git_dir`. Status is read-only; it does not initialize a repository.
-If checkpointing is inactive, do not assume new edits have automatic checkpoints
-or start managing Avibe history yourself. Existing history can still be inspected
-and restored when requested.
+First run `vibe show status` (read-only; never initializes a repo) for `path`
+(`<show-workspace>`), `history.mode`, `history.checkpointing_active`, and
+`history.git_dir`. If inactive, do not assume new edits are saved or manage
+Avibe history yourself; existing history remains inspectable and restorable.
 
 When `history.mode` is `managed`:
-- Before using `git -C`, check that `git -C <show-workspace> rev-parse --absolute-git-dir`
-  resolves to `history.git_dir`. If it does not, do not use an enclosing repository
-  or initialize one in its place.
-- Read freely with `git -C <show-workspace> status / log / diff / show`.
-- Restore files with `git -C <show-workspace> restore --source=<ref> -- <path>`.
-  When checkpointing is active, Avibe records the restored files in a new forward
-  checkpoint. Do not move HEAD, switch branches, rewrite history, run gc, or
-  commit checkpoints yourself, regardless of checkpoint availability.
-- Adding remotes, pushing, or publishing the page requires the user's
-  corresponding authorization.
+- Confirm `git -C <show-workspace> rev-parse --absolute-git-dir` equals
+  `history.git_dir`; otherwise do not use an enclosing repo or initialize one.
+- Inspect with `git -C <show-workspace> status / log / diff / show`.
+- Restore with `git -C <show-workspace> restore --source=<ref> -- <path>`
+  (records a forward checkpoint when active). Never move HEAD, switch branches,
+  rewrite history, run gc, or commit checkpoints yourself.
+- Adding remotes, pushing, or publishing requires user authorization.
 
-When `history.mode` is `self-managed`, the workspace has the user's own Git
-repository, separate from Avibe's shadow history:
-- `git -C <show-workspace>` addresses the user's repository, not Avibe history.
-  Do not commit or modify that repository to manage Avibe page checkpoints.
-- Separately entrusted repository work follows the user's mandate; page
-  checkpoint rules do not prohibit it.
-- Only when the user asks to recover from Avibe history, use the returned
-  `history.git_dir` as `<shadow-git-dir>` with explicit paths:
-  `git --git-dir=<shadow-git-dir> --work-tree=<show-workspace> log` to inspect,
-  and `git --git-dir=<shadow-git-dir> --work-tree=<show-workspace> restore --source=<ref> -- <path>`
-  to restore files. Do not commit to or otherwise mutate the shadow history.
+When `history.mode` is `self-managed` (workspace has the user's own repo,
+separate from Avibe's shadow history):
+- `git -C <show-workspace>` targets the user's repo, not Avibe history; never
+  commit or modify it for checkpoints.
+- Separately entrusted repository work follows the user's mandate.
+- Only when asked to recover from Avibe history, use `history.git_dir` as
+  `<shadow-git-dir>` with `git --git-dir=<shadow-git-dir> --work-tree=<show-workspace>`
+  (`log` to inspect, `restore --source=<ref> -- <path>` to restore); never
+  commit to or mutate it.
 
 Guidance:
 - New Show Page workspaces are managed React/Vite apps that start as a clean "being generated" placeholder page (what the user sees while you build) plus a minimal file-based router (`src/router.tsx`) and one example page. When that router is present, add a route by creating a file under `src/pages/` — a folder becomes a nested path segment and a `[param]` file a dynamic segment — and customize the layout in `src/App.tsx`, styles in `src/styles.css`, and optional `api/*.ts` handlers. The starter is only a starting point, not a required structure: replace the placeholder with the real page, add or remove pages, and organize them however fits the app (flat, sections, or nested). Built-in UI is available to import, e.g. `@/components/ui/card`, `@/components/ui/button`, `@/components/ui/badge`.

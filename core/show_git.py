@@ -8,18 +8,23 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+import psutil
 
 from config import paths
 from config.atomic_io import write_atomic
 from core.git_binary import ResolvedGit, resolve_git
 from core.ordered_worker import OrderedWorker
+from core.process_isolation import KILL_SIGNAL, isolated_subprocess_kwargs, signal_process_tree
 from vibe.message_types import input_author_type_pairs
 
 logger = logging.getLogger(__name__)
@@ -28,9 +33,11 @@ PRE_TURN = "pre-turn"
 POST_TURN = "post-turn"
 ADOPT = "adopt"
 MAX_COMMITS = 500
+MIN_CHECKPOINTS = 5
 MAX_GITDIR_BYTES = 200 * 1024 * 1024
 STALE_INDEX_LOCK_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 60
+MAINTENANCE_QUIET_SECONDS = 10 * 60
 GIT_MAINTENANCE_TIMEOUT_SECONDS = 5 * 60
 # Queued checkpoints get this long at service stop before the rest are abandoned.
 CHECKPOINT_DRAIN_SECONDS = 10.0
@@ -77,6 +84,10 @@ _SCRUBBED_GIT_ENV = {
 _INPUT_TURN_MESSAGE_TYPES = tuple(
     dict.fromkeys(message_type for _, message_type in input_author_type_pairs())
 )
+
+
+class _MaintenanceInterrupted(Exception):
+    """The next turn owns the page; this is not a checkpoint failure."""
 
 
 class ShowGitError(RuntimeError):
@@ -434,6 +445,8 @@ class ShowGitRepository:
         self.workspace = workspace or paths.get_show_page_dir(session_id)
         self.gitdir = gitdir or paths.get_show_git_dir(session_id)
         self.hooks_dir = self.gitdir / "avibe-empty-hooks"
+        self.interrupted = threading.Event()
+        self.cleanup_tip: str | None = None
 
     def checkpoint(self, checkpoint: str, *, message: str = "", run_id: str | None = None) -> bool:
         if checkpoint not in {PRE_TURN, POST_TURN}:
@@ -463,11 +476,7 @@ class ShowGitRepository:
             subject = "out-of-band changes" if checkpoint == PRE_TURN else sanitize_checkpoint_subject(message)
             created = self._commit_if_dirty(subject, run_id=run_id, checkpoint=checkpoint)
 
-        try:
-            self._maintain_if_needed()
-        finally:
-            # A successful checkpoint must remain the recovery point even if maintenance fails.
-            self._record_main_anchor()
+        self._record_main_anchor()
         return created
 
     def _workspace_ownership(self) -> tuple[bool, bool]:
@@ -599,50 +608,169 @@ class ShowGitRepository:
             return False
         raise ShowGitError(result.stderr.strip() or result.stdout.strip() or "failed to commit Show Page checkpoint")
 
-    def _maintain_if_needed(self) -> None:
-        if not self._has_commits():
+    def maintain(self) -> None:
+        """Run after a completed turn, with exclusive access to this page's checkpoints."""
+        if not self.gitdir.is_dir() or not self._has_commits():
             return
         count_result = self._run_checked(["rev-list", "--count", "refs/heads/main"])
         try:
             commit_count = int(count_result.stdout.strip())
         except ValueError:
             commit_count = 0
-        if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
+        size = self._gitdir_size()
+        under_limits = commit_count <= MAX_COMMITS and size is not None and size <= MAX_GITDIR_BYTES
+        if size is None or (under_limits and not self.cleanup_tip):
+            return
+        # Old and new packs can coexist. If we cannot establish headroom,
+        # leave the original chain alone and retry after a later turn.
+        try:
+            if shutil.disk_usage(self.gitdir).free < size + max(size // 4, 64 * 1024 * 1024):
+                return
+        except OSError:
             return
 
+        if self._has_remote():
+            if not under_limits:
+                self._collect_history(prune=False)
+            return
+        if self.cleanup_tip:
+            # Cancellation after publication: retry cleanup, not the rewrite.
+            # Don't apply an old request to a replacement repository or a merge.
+            if self._run(["merge-base", "--is-ancestor", self.cleanup_tip, "refs/heads/main"], check=False).returncode:
+                self.cleanup_tip = None
+            elif not self._run_checked(["rev-list", "--min-parents=2", "--max-count=1", "refs/heads/main"]).stdout:
+                self._finish_trim()
+                size = self._gitdir_size()
+                if size is None or (commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES):
+                    return
+        if under_limits:
+            return
+        if size > MAX_GITDIR_BYTES:
+            # Loose versions of the same file may shrink to tiny deltas. Never
+            # discard a restore point just because automatic packing is disabled.
+            loose = self._run_checked(["count-objects", "-v"]).stdout
+            if "count: 0" not in loose.splitlines():
+                self._collect_history(prune=False)
+                size = self._gitdir_size()
+                if size is None or (commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES):
+                    return
+        self._trim_local_history()
+
+    def _has_remote(self) -> bool:
         # The bundled Git disables `remote`. Read all remote subsections, including
         # repository includes and worktree config (global/system config is scrubbed).
-        remotes = self._run(["config", "--name-only", "--get-regexp", r"^remote\..+\."], check=False)
-        if remotes.returncode == 1:
-            # A size or count threshold alone is not permission to discard restore history.
-            return
-        if remotes.returncode != 0:
+        # A direct URL upstream need not have a named remote. Treat even
+        # ambiguous tracking settings as a reason to keep the original chain.
+        pattern = r"^(remote\..+\.|remote\.pushdefault$|branch\..+\.(pushremote|remote)$)"
+        remotes = self._run(["config", "--name-only", "--get-regexp", pattern], check=False)
+        if remotes.returncode == 0:
+            return True
+        if remotes.returncode != 1:
             raise ShowGitError(remotes.stderr.strip() or "failed to check Show Page checkpoint remotes")
+        for directory in (self.gitdir / "remotes", self.gitdir / "branches"):
+            try:
+                if any(directory.iterdir()):
+                    return True
+            except FileNotFoundError:
+                pass
+        tracking = self._run_checked(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"])
+        return bool(tracking.stdout)
 
+    def _collect_history(self, *, prune: bool) -> None:
         self._run_checked(
             [
                 "-c", "gc.reflogExpire=never",
                 "-c", "gc.reflogExpireUnreachable=never",
                 "-c", "gc.worktreePruneExpire=never",
-                "gc", "--no-prune",
+                "-c", "pack.threads=1",
+                "gc", "--prune=now" if prune else "--no-prune",
             ],
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
         )
 
-    def _gitdir_size_at_most(self, limit: int) -> bool:
-        total = 0
+    def _trim_local_history(self) -> None:
+        # Only linear checkpoint chains can be rebuilt without losing merge semantics.
+        main = "refs/heads/main"
+        limit = max(MAX_COMMITS, MIN_CHECKPOINTS)
+        ids = self._run_checked(["rev-list", f"--max-count={limit + 1}", main]).stdout.splitlines()
+        if len(ids) <= MIN_CHECKPOINTS:
+            return
+        tip = ids[0]
+        if self._run_checked(["rev-list", "--min-parents=2", "--max-count=1", tip]).stdout:
+            return
+
+        # --no-walk counts the specified commits and their distinct trees/blobs,
+        # not the ancestors we would drop. Disk usage is an estimate before repacking.
+        low, high = MIN_CHECKPOINTS, min(limit, len(ids))
+        while low < high:
+            count = (low + high + 1) // 2
+            usage = self._run_checked(["rev-list", "--objects", "--disk-usage", "--no-walk", *ids[:count]])
+            if int(usage.stdout) <= MAX_GITDIR_BYTES:
+                low = count
+            else:
+                high = count - 1
+        if low == len(ids):
+            return
+
+        new_tip = self._rebuild_tail(tip, low)
+        if self._has_remote():  # One may have been added during the rebuild.
+            return
+        # Publish together: a crash between independent writes could cause recovery
+        # to move main back to the pre-trim chain at the next checkpoint.
+        self._run_checked(
+            ["update-ref", "--stdin"],
+            input_text=f"update {main} {new_tip} {tip}\nupdate {_MAIN_ANCHOR_REF} {new_tip}\n",
+        )
+        self.cleanup_tip = new_tip
+        self._finish_trim()
+
+    def _finish_trim(self) -> None:
+        for ref in ("HEAD", "refs/heads/main", _MAIN_ANCHOR_REF):
+            if self._run(["reflog", "exists", ref], check=False).returncode == 0:
+                self._run_checked(["reflog", "expire", "--expire=never", "--expire-unreachable=now", ref])
+        self._collect_history(prune=True)
+        self.cleanup_tip = None
+
+    def _rebuild_tail(self, tip: str, count: int) -> str:
+        # Git commit fields cannot contain NUL. Keep multiline messages and their
+        # trailing newlines; the oldest retained checkpoint has no parent.
+        log = self._run_checked(
+            [
+                "log", "--no-show-signature", "--no-notes", "--reverse", "-z", f"--max-count={count}",
+                "--format=%T%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B", tip,
+            ]
+        )
+        fields = log.stdout.removesuffix("\0").split("\0")
+        if len(fields) != count * 8:
+            raise ShowGitError("failed to read Show Page checkpoint history")
+        parent = ""
+        for first in range(0, len(fields), 8):
+            tree, author, email, date, committer, contact, timestamp, message = fields[first:first + 8]
+            command = ["commit-tree", tree]
+            if parent:
+                command.extend(["-p", parent])
+            parent = self._run(
+                command, check=True, input_text=message,
+                commit_env={
+                    "GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date,
+                    "GIT_COMMITTER_NAME": committer, "GIT_COMMITTER_EMAIL": contact, "GIT_COMMITTER_DATE": timestamp,
+                },
+            ).stdout.strip()
+        return parent
+
+    def _gitdir_size(self) -> int | None:
+        def fail(error: OSError) -> None:
+            raise error
+
         try:
-            for root, _dirs, files in os.walk(self.gitdir):
+            size = 0
+            for root, _, files in os.walk(self.gitdir, onerror=fail):
                 for filename in files:
-                    try:
-                        total += (Path(root) / filename).stat().st_size
-                    except OSError:
-                        continue
-                    if total > limit:
-                        return False
+                    self._check_interrupted()
+                    size += (Path(root) / filename).stat().st_size
+            return size
         except OSError:
-            return True
-        return True
+            return None
 
     def _base_command(self) -> list[str]:
         return [
@@ -659,16 +787,78 @@ class ShowGitRepository:
             "gc.auto=0",
         ]
 
+    def _check_interrupted(self) -> None:
+        if self.interrupted.is_set():
+            raise _MaintenanceInterrupted
+
+    def _open_pack_files(self, pid: int) -> dict[Path, os.stat_result]:
+        # pack-objects can leave an incomplete tmp_pack_* on SIGTERM. Never
+        # sweep the directory: match the actual writer and recheck the inode.
+        owned: dict[Path, os.stat_result] = {}
+        try:
+            directory = (self.gitdir / "objects/pack").resolve()
+            for child in psutil.Process(pid).children(recursive=True):
+                if os.getpgid(child.pid) != pid:
+                    continue
+                for opened in child.open_files():
+                    path = Path(opened.path)
+                    if path.parent == directory and re.fullmatch(r"tmp_(pack|idx)_[A-Za-z0-9]{6}", path.name):
+                        owned[path] = path.lstat()
+        except (OSError, RuntimeError, psutil.Error):
+            logger.debug("Could not identify all temporary Git packs", exc_info=True)
+        return owned
+
+    def _run_interruptible(
+        self, command: list[str], env: dict[str, str], timeout: int, *, packing: bool
+    ) -> subprocess.CompletedProcess[str]:
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(
+            command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            errors="surrogateescape", **isolated_subprocess_kwargs(),
+        ) as process:
+            while not self.interrupted.is_set() and time.monotonic() < deadline:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.01)
+                except subprocess.TimeoutExpired:
+                    continue
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+            owned = self._open_pack_files(process.pid) if packing else {}
+            signal_process_tree(process, signal.SIGTERM, logger, "Show Git maintenance")
+            try:
+                process.communicate(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                signal_process_tree(process, KILL_SIGNAL, logger, "Show Git maintenance")
+                process.communicate()
+            for path, original in owned.items():
+                try:
+                    if os.path.samestat(original, path.lstat()):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass  # Git already moved or removed it.
+            self._check_interrupted()
+            raise subprocess.TimeoutExpired(command, timeout)
+
     def _run_raw(
         self,
         args: list[str],
         *,
         timeout: int,
         input_text: str | None = None,
+        commit_env: dict[str, str] | None = None,
+        interruptible: bool = False,
+        packing: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        self._check_interrupted()
+        command = [*self._base_command(), *args]
+        env = {**_git_environment(), "LC_ALL": "C", **(commit_env or {})}
         try:
+            # Never signal a ref transaction. Yield between the short writes;
+            # only the potentially long history walks and packs need polling.
+            if os.name == "posix" and (packing or interruptible):
+                return self._run_interruptible(command, env, timeout, packing=packing)
             return subprocess.run(
-                [*self._base_command(), *args],
+                command,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -676,7 +866,7 @@ class ShowGitRepository:
                 # silently miss a remote, and its key need not decode as UTF-8.
                 errors="surrogateescape",
                 input=input_text,
-                env={**_git_environment(), "LC_ALL": "C"},
+                env=env,
                 timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError) as exc:
@@ -689,11 +879,15 @@ class ShowGitRepository:
         check: bool,
         timeout: int = GIT_COMMAND_TIMEOUT_SECONDS,
         input_text: str | None = None,
+        commit_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         result = self._run_raw(
             [f"--git-dir={self.gitdir}", f"--work-tree={self.workspace}", *args],
             timeout=timeout,
             input_text=input_text,
+            commit_env=commit_env,
+            interruptible=args[0] in {"rev-list", "log", "count-objects", "merge-base"},
+            packing=args[-2:-1] == ["gc"],
         )
         if check and result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip() or f"git {' '.join(args)} failed"
@@ -731,8 +925,9 @@ class ShowGitCheckpointService:
     committed before it starts and after it ends, in the same ordered worker.
 
     The bus delivers turn events on the controller loop. The subscriber records
-    them there and runs the checkpoint work, storage reads and ``git``, on one
-    ordered worker thread (#2734), so a slow or hung ``git`` stalls no Session.
+    them there and runs snapshots and message links on an ordered worker (#2734).
+    A separate worker maintains one idle repository at a time. Same-page work
+    interrupts maintenance and runs in order once Git has released the page.
     Order is kept per event: a Turn's PRE_TURN snapshot runs before its POST_TURN
     one, and before the next Turn's. A Turn's dispatch waits for its own PRE_TURN
     snapshot (``wait_for_turn_start``) before the prompt reaches the backend, so
@@ -747,6 +942,16 @@ class ShowGitCheckpointService:
         self._active_turns: dict[str, _ActiveTurnCheckpoint] = {}
         self._open_bus_turns: set[str] = set()
         self._worker = OrderedWorker("show-git-checkpoints")
+        self._maintenance = OrderedWorker("show-git-maintenance")
+        # Protect admission only. No Git, disk access or Future waits under this lock.
+        self._admission = threading.Lock()
+        self._latest: dict[str, Future[None]] = {}
+        self._scheduled: dict[str, ShowGitRepository] = {}
+        self._maintaining: str | None = None
+        # Only accessed by the maintenance worker, across fresh POST repositories.
+        self._cleanup_tips: dict[str, str] = {}
+        self._deferred: list[tuple[Future[None], Callable[..., object], tuple[Any, ...]]] = []
+        self._stopping = False
         # Each Session's latest PRE_TURN job, until its dispatch has waited for it.
         self._pre_turn_jobs: dict[str, Future[None]] = {}
         # The same worker orders inbound linking before checkpoint reads. Its
@@ -766,6 +971,7 @@ class ShowGitCheckpointService:
         if event_bus is None:
             from core.inbox_events import bus as event_bus
 
+        self._stopping = False
         self._bus = event_bus
         self._subscription_id = event_bus.subscribe_callback(self._handle_event)
         _record_checkpoint_service_state(True)
@@ -777,14 +983,80 @@ class ShowGitCheckpointService:
             self._bus.unsubscribe(self._subscription_id)
         self._bus = None
         self._subscription_id = None
-        # A Turn that ended just before shutdown still gets its POST_TURN snapshot.
-        self._worker.drain(CHECKPOINT_DRAIN_SECONDS)
+        # Skip pending maintenance and give snapshots one shared shutdown budget.
+        deadline = time.monotonic() + CHECKPOINT_DRAIN_SECONDS
+        with self._admission:
+            self._stopping = True
+            self._latest.clear()
+            for repo in self._scheduled.values():
+                repo.interrupted.set()
+            self._scheduled.clear()
+        if not self._maintenance.drain(CHECKPOINT_DRAIN_SECONDS):
+            with self._admission:
+                abandoned, self._deferred = self._deferred, []
+            for job, _, _ in abandoned:
+                job.cancel()
+        self._worker.drain(max(0, deadline - time.monotonic()))
         self._active_turns.clear()
         self._open_bus_turns.clear()
         self._pre_turn_jobs.clear()
         self._message_link_jobs.clear()
         _record_checkpoint_service_state(False)
         _checkpoint_service_active = None
+
+    def _submit(self, session_id: str, fn: Callable[..., object], *args: Any) -> Future[None]:
+        job: Future[None] = Future()
+        with self._admission:
+            self._latest[session_id] = job
+            if repo := self._scheduled.pop(session_id, None):
+                repo.interrupted.set()
+            if self._maintaining == session_id:
+                self._deferred.append((job, fn, args))
+            else:
+                self._worker.submit(self._run_job, session_id, job, fn, args, future=job)
+        return job
+
+    def _run_job(self, session_id: str, job: Future[None], fn: Callable[..., object], args: tuple[Any, ...]) -> None:
+        # Only a successful page POST_TURN returns a repository to maintain.
+        result = None
+        try:
+            result = fn(*args)
+        finally:
+            with self._admission:
+                if self._latest.get(session_id) is job:
+                    del self._latest[session_id]
+                    if not self._stopping and isinstance(result, ShowGitRepository):
+                        self._scheduled[session_id] = result
+                        deadline = time.monotonic() + MAINTENANCE_QUIET_SECONDS
+                        self._maintenance.submit(self._maintain, result, deadline)
+
+    def _maintain(self, repo: ShowGitRepository, deadline: float) -> None:
+        # Equal quiet intervals mean FIFO submission is already deadline order.
+        # A cancelled slot wakes immediately; no per-page timers or loop waits.
+        if repo.interrupted.wait(max(0, deadline - time.monotonic())):
+            return
+        session_id = repo.session_id
+        with self._admission:
+            if self._scheduled.get(session_id) is not repo:
+                return
+            self._maintaining = session_id
+        repo.cleanup_tip = self._cleanup_tips.pop(session_id, None)
+        try:
+            repo.maintain()
+        except _MaintenanceInterrupted:
+            pass  # The next successful POST schedules a fresh attempt.
+        except Exception:
+            logger.exception("Show Page history maintenance failed for session=%s", session_id)
+        finally:
+            if repo.cleanup_tip:
+                self._cleanup_tips[session_id] = repo.cleanup_tip
+            # Restore original order before accepting new work for the same page.
+            with self._admission:
+                self._scheduled.pop(session_id, None)
+                self._maintaining = None
+                for pending, fn, args in self._deferred:
+                    self._worker.submit(self._run_job, session_id, pending, fn, args, future=pending)
+                self._deferred.clear()
 
     @staticmethod
     def _turn_state(context: Any) -> dict[str, Any] | None:
@@ -821,8 +1093,8 @@ class ShowGitCheckpointService:
             return False
         # Capture scalar inputs on the owning loop. The worker never receives or
         # mutates the live context, and never publishes bus lifecycle events.
-        self._message_link_jobs[session_id] = self._worker.submit(
-            self._link_message, platform, message_id, session_id
+        self._message_link_jobs[session_id] = self._submit(
+            session_id, self._link_message, platform, message_id, session_id
         )
         return True
 
@@ -948,16 +1220,16 @@ class ShowGitCheckpointService:
             self._open_bus_turns.discard(session_id)
         if not paths.get_show_page_dir(session_id).is_dir() and _bot_directory_for_session(session_id) is None:
             if event_type == "turn.end":
-                self._worker.submit(self._active_turns.pop, session_id, None)
+                self._submit(session_id, self._active_turns.pop, session_id, None)
             return
         turn_id = str(data.get("turn_id") or "").strip() or None
         if event_type == "turn.start":
             started_at = datetime.now(timezone.utc).isoformat()
-            self._pre_turn_jobs[session_id] = self._worker.submit(
-                self._checkpoint_turn_start, session_id, turn_id, started_at
+            self._pre_turn_jobs[session_id] = self._submit(
+                session_id, self._checkpoint_turn_start, session_id, turn_id, started_at
             )
         else:
-            self._worker.submit(self._checkpoint_turn_end, session_id, turn_id)
+            self._submit(session_id, self._checkpoint_turn_end, session_id, turn_id)
 
     def _checkpoint_turn_start(self, session_id: str, turn_id: str | None, started_at: str) -> None:
         try:
@@ -977,7 +1249,7 @@ class ShowGitCheckpointService:
         except Exception:
             logger.exception("Show Page checkpoint failed at turn.start for session=%s", session_id)
 
-    def _checkpoint_turn_end(self, session_id: str, turn_id: str | None) -> None:
+    def _checkpoint_turn_end(self, session_id: str, turn_id: str | None) -> ShowGitRepository | None:
         try:
             active = self._active_turns.pop(session_id, None)
             if active is None:
@@ -1006,9 +1278,12 @@ class ShowGitCheckpointService:
             message = start_context.message if start_context.message_id is not None else context.message
             self._checkpoint_bot_directory(session_id, POST_TURN, message=message, run_id=run_id)
             if paths.get_show_page_dir(session_id).is_dir():
-                self._repository(session_id).checkpoint(POST_TURN, message=message, run_id=run_id)
+                repo = self._repository(session_id)
+                repo.checkpoint(POST_TURN, message=message, run_id=run_id)
+                return repo
         except Exception:
             logger.exception("Show Page checkpoint failed at turn.end for session=%s", session_id)
+        return None
 
     def _checkpoint_bot_directory(
         self, session_id: str, checkpoint: str, *, message: str = "", run_id: str | None = None
