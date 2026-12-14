@@ -9,12 +9,13 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -464,11 +465,7 @@ class ShowGitRepository:
             subject = "out-of-band changes" if checkpoint == PRE_TURN else sanitize_checkpoint_subject(message)
             created = self._commit_if_dirty(subject, run_id=run_id, checkpoint=checkpoint)
 
-        try:
-            self._maintain_if_needed()
-        finally:
-            # A successful checkpoint must remain the recovery point even if maintenance fails.
-            self._record_main_anchor()
+        self._record_main_anchor()
         return created
 
     def _workspace_ownership(self) -> tuple[bool, bool]:
@@ -600,28 +597,37 @@ class ShowGitRepository:
             return False
         raise ShowGitError(result.stderr.strip() or result.stdout.strip() or "failed to commit Show Page checkpoint")
 
-    def _maintain_if_needed(self) -> None:
-        if not self._has_commits():
+    def maintain(self) -> None:
+        """Run after a completed turn, with exclusive access to this page's checkpoints."""
+        if not self.gitdir.is_dir() or not self._has_commits():
             return
         count_result = self._run_checked(["rev-list", "--count", "refs/heads/main"])
         try:
             commit_count = int(count_result.stdout.strip())
         except ValueError:
             commit_count = 0
-        within_size = self._gitdir_size_at_most(MAX_GITDIR_BYTES)
-        if commit_count <= MAX_COMMITS and within_size:
+        size = self._gitdir_size()
+        if size is None or (commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES):
+            return
+        # Old and new packs can coexist. If we cannot establish headroom,
+        # leave the original chain alone and retry after a later turn.
+        try:
+            if shutil.disk_usage(self.gitdir).free < size + max(size // 4, 64 * 1024 * 1024):
+                return
+        except OSError:
             return
 
         if self._has_remote():
             self._collect_history(prune=False)
             return
-        if not within_size:
+        if size > MAX_GITDIR_BYTES:
             # Loose versions of the same file may shrink to tiny deltas. Never
             # discard a restore point just because automatic packing is disabled.
             loose = self._run_checked(["count-objects", "-v"]).stdout
             if "count: 0" not in loose.splitlines():
                 self._collect_history(prune=False)
-                if commit_count <= MAX_COMMITS and self._gitdir_size_at_most(MAX_GITDIR_BYTES):
+                size = self._gitdir_size()
+                if size is None or (commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES):
                     return
         self._trim_local_history()
 
@@ -651,6 +657,7 @@ class ShowGitRepository:
                 "-c", "gc.reflogExpire=never",
                 "-c", "gc.reflogExpireUnreachable=never",
                 "-c", "gc.worktreePruneExpire=never",
+                "-c", "pack.threads=1",
                 "gc", "--prune=now" if prune else "--no-prune",
             ],
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
@@ -721,20 +728,18 @@ class ShowGitRepository:
             ).stdout.strip()
         return parent
 
-    def _gitdir_size_at_most(self, limit: int) -> bool:
-        total = 0
+    def _gitdir_size(self) -> int | None:
+        def fail(error: OSError) -> None:
+            raise error
+
         try:
-            for root, _dirs, files in os.walk(self.gitdir):
-                for filename in files:
-                    try:
-                        total += (Path(root) / filename).stat().st_size
-                    except OSError:
-                        continue
-                    if total > limit:
-                        return False
+            return sum(
+                (Path(root) / filename).stat().st_size
+                for root, _, files in os.walk(self.gitdir, onerror=fail)
+                for filename in files
+            )
         except OSError:
-            return True
-        return True
+            return None
 
     def _base_command(self) -> list[str]:
         return [
@@ -826,8 +831,9 @@ class ShowGitCheckpointService:
     committed before it starts and after it ends, in the same ordered worker.
 
     The bus delivers turn events on the controller loop. The subscriber records
-    them there and runs the checkpoint work, storage reads and ``git``, on one
-    ordered worker thread (#2734), so a slow or hung ``git`` stalls no Session.
+    them there and runs snapshots and message links on an ordered worker (#2734).
+    A separate worker maintains one repository at a time after POST_TURN. Only
+    that Session waits for active maintenance; newer work supersedes queued maintenance.
     Order is kept per event: a Turn's PRE_TURN snapshot runs before its POST_TURN
     one, and before the next Turn's. A Turn's dispatch waits for its own PRE_TURN
     snapshot (``wait_for_turn_start``) before the prompt reaches the backend, so
@@ -842,6 +848,13 @@ class ShowGitCheckpointService:
         self._active_turns: dict[str, _ActiveTurnCheckpoint] = {}
         self._open_bus_turns: set[str] = set()
         self._worker = OrderedWorker("show-git-checkpoints")
+        self._maintenance = OrderedWorker("show-git-maintenance")
+        # Protect admission only. No Git, disk access or Future waits under this lock.
+        self._admission = threading.Lock()
+        self._latest: dict[str, Future[None]] = {}
+        self._maintaining: str | None = None
+        self._deferred: list[tuple[Future[None], Callable[..., object], tuple[Any, ...]]] = []
+        self._stopping = False
         # Each Session's latest PRE_TURN job, until its dispatch has waited for it.
         self._pre_turn_jobs: dict[str, Future[None]] = {}
         # The same worker orders inbound linking before checkpoint reads. Its
@@ -861,6 +874,7 @@ class ShowGitCheckpointService:
         if event_bus is None:
             from core.inbox_events import bus as event_bus
 
+        self._stopping = False
         self._bus = event_bus
         self._subscription_id = event_bus.subscribe_callback(self._handle_event)
         _record_checkpoint_service_state(True)
@@ -872,14 +886,64 @@ class ShowGitCheckpointService:
             self._bus.unsubscribe(self._subscription_id)
         self._bus = None
         self._subscription_id = None
-        # A Turn that ended just before shutdown still gets its POST_TURN snapshot.
-        self._worker.drain(CHECKPOINT_DRAIN_SECONDS)
+        # Skip pending maintenance and give snapshots one shared shutdown budget.
+        deadline = time.monotonic() + CHECKPOINT_DRAIN_SECONDS
+        with self._admission:
+            self._stopping = True
+            self._latest.clear()
+        if not self._maintenance.drain(CHECKPOINT_DRAIN_SECONDS):
+            with self._admission:
+                abandoned, self._deferred = self._deferred, []
+            for job, _, _ in abandoned:
+                job.cancel()
+        self._worker.drain(max(0, deadline - time.monotonic()))
         self._active_turns.clear()
         self._open_bus_turns.clear()
         self._pre_turn_jobs.clear()
         self._message_link_jobs.clear()
         _record_checkpoint_service_state(False)
         _checkpoint_service_active = None
+
+    def _submit(self, session_id: str, fn: Callable[..., object], *args: Any) -> Future[None]:
+        job: Future[None] = Future()
+        with self._admission:
+            self._latest[session_id] = job
+            if self._maintaining == session_id:
+                self._deferred.append((job, fn, args))
+            else:
+                self._worker.submit(self._run_job, session_id, job, fn, args, future=job)
+        return job
+
+    def _run_job(self, session_id: str, job: Future[None], fn: Callable[..., object], args: tuple[Any, ...]) -> None:
+        # Only a successful page POST_TURN returns a repository to maintain.
+        result = None
+        try:
+            result = fn(*args)
+        finally:
+            with self._admission:
+                if self._latest.get(session_id) is job:
+                    if not self._stopping and isinstance(result, ShowGitRepository):
+                        self._maintenance.submit(self._maintain, session_id, job, result)
+                    else:
+                        del self._latest[session_id]
+
+    def _maintain(self, session_id: str, job: Future[None], repo: ShowGitRepository) -> None:
+        with self._admission:
+            if self._latest.get(session_id) is not job:
+                return  # Another turn arrived before this page got its maintenance slot.
+            del self._latest[session_id]
+            self._maintaining = session_id
+        try:
+            repo.maintain()
+        except Exception:
+            logger.exception("Show Page history maintenance failed for session=%s", session_id)
+        finally:
+            # Restore original order before accepting new work for the same page.
+            with self._admission:
+                self._maintaining = None
+                for pending, fn, args in self._deferred:
+                    self._worker.submit(self._run_job, session_id, pending, fn, args, future=pending)
+                self._deferred.clear()
 
     @staticmethod
     def _turn_state(context: Any) -> dict[str, Any] | None:
@@ -916,8 +980,8 @@ class ShowGitCheckpointService:
             return False
         # Capture scalar inputs on the owning loop. The worker never receives or
         # mutates the live context, and never publishes bus lifecycle events.
-        self._message_link_jobs[session_id] = self._worker.submit(
-            self._link_message, platform, message_id, session_id
+        self._message_link_jobs[session_id] = self._submit(
+            session_id, self._link_message, platform, message_id, session_id
         )
         return True
 
@@ -1043,16 +1107,16 @@ class ShowGitCheckpointService:
             self._open_bus_turns.discard(session_id)
         if not paths.get_show_page_dir(session_id).is_dir() and _bot_directory_for_session(session_id) is None:
             if event_type == "turn.end":
-                self._worker.submit(self._active_turns.pop, session_id, None)
+                self._submit(session_id, self._active_turns.pop, session_id, None)
             return
         turn_id = str(data.get("turn_id") or "").strip() or None
         if event_type == "turn.start":
             started_at = datetime.now(timezone.utc).isoformat()
-            self._pre_turn_jobs[session_id] = self._worker.submit(
-                self._checkpoint_turn_start, session_id, turn_id, started_at
+            self._pre_turn_jobs[session_id] = self._submit(
+                session_id, self._checkpoint_turn_start, session_id, turn_id, started_at
             )
         else:
-            self._worker.submit(self._checkpoint_turn_end, session_id, turn_id)
+            self._submit(session_id, self._checkpoint_turn_end, session_id, turn_id)
 
     def _checkpoint_turn_start(self, session_id: str, turn_id: str | None, started_at: str) -> None:
         try:
@@ -1072,7 +1136,7 @@ class ShowGitCheckpointService:
         except Exception:
             logger.exception("Show Page checkpoint failed at turn.start for session=%s", session_id)
 
-    def _checkpoint_turn_end(self, session_id: str, turn_id: str | None) -> None:
+    def _checkpoint_turn_end(self, session_id: str, turn_id: str | None) -> ShowGitRepository | None:
         try:
             active = self._active_turns.pop(session_id, None)
             if active is None:
@@ -1101,9 +1165,12 @@ class ShowGitCheckpointService:
             message = start_context.message if start_context.message_id is not None else context.message
             self._checkpoint_bot_directory(session_id, POST_TURN, message=message, run_id=run_id)
             if paths.get_show_page_dir(session_id).is_dir():
-                self._repository(session_id).checkpoint(POST_TURN, message=message, run_id=run_id)
+                repo = self._repository(session_id)
+                repo.checkpoint(POST_TURN, message=message, run_id=run_id)
+                return repo
         except Exception:
             logger.exception("Show Page checkpoint failed at turn.end for session=%s", session_id)
+        return None
 
     def _checkpoint_bot_directory(
         self, session_id: str, checkpoint: str, *, message: str = "", run_id: str | None = None

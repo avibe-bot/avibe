@@ -409,6 +409,81 @@ def test_dangling_managed_pointer_reinitializes_and_adopts(resolved_git, tmp_pat
     assert _platform_git(repo, "log", "-1", "--format=%s").stdout.strip() == "adopt existing workspace"
 
 
+def test_low_space_defers_pack_and_retries_without_losing_a_checkpoint(resolved_git, monkeypatch):
+    workspace = _workspace()
+    repo = _repo("ses_show_git", resolved_git)
+    monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 1)
+    for index in range(6):
+        (workspace / "page.txt").write_text(str(index))
+        repo.checkpoint(POST_TURN)
+    head = _platform_git(repo, "rev-parse", "HEAD").stdout
+    with monkeypatch.context() as limited:
+        limited.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=1))
+        repo.maintain()
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout == head
+    assert _commit_count(repo) == 6
+    assert not list((repo.gitdir / "objects/pack").glob("*.pack"))
+    assert not repo.checkpoint(POST_TURN)
+    repo.maintain()
+    assert _commit_count(repo) == 5
+    assert _platform_git(repo, "show", "HEAD:page.txt").stdout == "5"
+
+
+@pytest.mark.asyncio
+async def test_maintenance_holds_only_its_own_page_and_preserves_turn_order(resolved_git, monkeypatch):
+    slow, other = "ses_packing", "ses_unrelated"
+    target = _workspace(slow) / "page.txt"
+    target.write_text("before")
+    _workspace(other)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    links = []
+    original = ShowGitRepository.maintain
+
+    def held(repo):
+        calls.append(repo.session_id)
+        if repo.session_id == slow:
+            entered.set()
+            assert release.wait(10)
+        original(repo)
+
+    monkeypatch.setattr(ShowGitRepository, "maintain", held)
+    monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
+    service = ShowGitCheckpointService(resolved_git)
+    monkeypatch.setattr(service, "_link_message", lambda platform, message, sid: links.append(sid))
+    bus = InboxEventBus()
+    service.start(bus)
+    try:
+        bus.publish("turn.start", {"session_id": slow})
+        await service.wait_for_turn_start(slow)
+        assert not entered.is_set()
+        bus.publish("turn.end", {"session_id": slow})
+        assert await asyncio.to_thread(entered.wait, 5)
+        target.write_text("during pack")
+        bus.publish("turn.start", {"session_id": slow})
+        waiting = asyncio.create_task(service.wait_for_turn_start(slow))
+        context = SimpleNamespace(platform="slack", message_id="m1", platform_specific={})
+        service.begin_turn(SimpleNamespace(_session_id_from_context=lambda _: other), context)
+        assert await asyncio.wait_for(service.wait_for_turn_start(other), 5)
+        assert links == [other]
+        assert _commit_count(_repo(other, resolved_git)) == 1
+        assert not waiting.done()
+        assert _commit_count(_repo(slow, resolved_git)) == 1
+        service.end_turn(context)
+        release.set()
+        assert await asyncio.wait_for(waiting, 5)
+        assert _platform_git(_repo(slow, resolved_git), "show", "HEAD:page.txt").stdout == "during pack"
+        target.write_text("after")
+        bus.publish("turn.end", {"session_id": slow})
+    finally:
+        release.set()
+        service.stop()
+    repo = _repo(slow, resolved_git)
+    assert _commit_count(repo) == 3
+    assert _platform_git(repo, "show", "HEAD:page.txt").stdout == "after"
+    assert calls[0] == slow
+
+
 def test_pack_shared_versions_before_dropping_any_history(resolved_git, monkeypatch):
     workspace = _workspace()
     repo = _repo("ses_show_git", resolved_git)
@@ -419,7 +494,7 @@ def test_pack_shared_versions_before_dropping_any_history(resolved_git, monkeypa
     head = _platform_git(repo, "rev-parse", "HEAD").stdout
     # Loose versions total >512 KiB; delta packing fits all of them.
     monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 256 * 1024)
-    assert not repo.checkpoint(PRE_TURN)
+    repo.maintain()
     assert _commit_count(repo) == 8
     assert _platform_git(repo, "rev-parse", "HEAD").stdout == head
     assert int(_platform_git(repo, "rev-list", "--disk-usage", "--objects", "HEAD").stdout) < 256 * 1024
@@ -441,6 +516,7 @@ def test_remote_without_named_section_still_protects_history(resolved_git, monke
     monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
     (workspace / "page.txt").write_text("second")
     assert repo.checkpoint(POST_TURN)
+    repo.maintain()
     assert _commit_count(repo) == 2
 
 
@@ -471,6 +547,8 @@ def test_trim_keeps_newest_restore_points_and_metadata(resolved_git, monkeypatch
         monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 104 * 1024 if limit == "size" else 1)
 
     assert not repo.checkpoint(PRE_TURN)
+    assert _commit_count(repo) == 8  # No maintenance on the turn path.
+    repo.maintain()
     assert _commit_count(repo) == keep
     assert _platform_git(repo, *metadata).stdout == expected
     assert target.read_bytes() == versions[-1]
@@ -478,7 +556,7 @@ def test_trim_keeps_newest_restore_points_and_metadata(resolved_git, monkeypatch
     assert head != before
     assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout == head
     assert _platform_git(repo, "rev-parse", "saved").stdout == _platform_git(repo, "rev-parse", "refs/avibe/other").stdout
-    assert not repo.checkpoint(PRE_TURN)
+    repo.maintain()
     assert _platform_git(repo, "rev-parse", "HEAD").stdout == head
     _platform_git(repo, "restore", f"--source=HEAD~{keep - 1}", "--", "asset.bin")
     assert target.read_bytes() == versions[-keep]
@@ -501,8 +579,9 @@ def test_trim_failure_keeps_anchor_and_current_files(resolved_git, monkeypatch, 
         return run(args, **kwargs)
 
     monkeypatch.setattr(repo, "_run_raw", fail_command)
+    repo.checkpoint(POST_TURN)
     with pytest.raises(show_git.ShowGitError, match="trim failed"):
-        repo.checkpoint(POST_TURN)
+        repo.maintain()
     assert _commit_count(repo) == (6 if failure == "commit-tree" else 5)
     assert (workspace / "page.txt").read_text() == "latest"
     assert _platform_git(repo, "show", "refs/avibe/checkpoint-main:page.txt").stdout == "latest"
@@ -524,6 +603,7 @@ def test_commit_limit_keeps_existing_checkpoints_without_remote(resolved_git, mo
     _platform_git(repo, "tag", "saved", "HEAD^")
     target.write_text("v3\n", encoding="utf-8")
     repo.checkpoint(POST_TURN, message="third", run_id="run-prune")
+    repo.maintain()
 
     assert _commit_count(repo) == 3
     assert _platform_git(repo, "rev-parse", "HEAD~2").stdout == first
@@ -557,6 +637,7 @@ def test_remote_freezes_history_rewrite_but_allows_gc(resolved_git, monkeypatch,
 
     target.write_text("v2\n", encoding="utf-8")
     assert repo.checkpoint(POST_TURN, message="preserve published ancestry") is True
+    repo.maintain()
     assert _commit_count(repo) == 2
     assert _platform_git(repo, "config", "--get", remote_key).stdout.strip() == value
 
@@ -574,6 +655,7 @@ def test_remote_maintenance_preserves_offline_worktree(resolved_git, monkeypatch
     linked.rename(tmp_path / "offline")
     (workspace / "page.txt").write_text("second")
     assert repo.checkpoint(POST_TURN)
+    repo.maintain()
     assert _platform_git(repo, "rev-parse", "worktrees/linked/HEAD").stdout == _platform_git(repo, "rev-parse", "HEAD^").stdout
 
 
@@ -590,6 +672,7 @@ def test_non_utf8_remote_preserves_ancestry_and_tags(resolved_git, monkeypatch):
         config.write(b'[remote "caf\xe9"]\nurl = backup\n')
     (workspace / "page.txt").write_text("new content")
     assert repo.checkpoint(POST_TURN)
+    repo.maintain()
     assert _commit_count(repo) == 2
     assert _platform_git(repo, "rev-parse", "before").stdout == _platform_git(repo, "rev-parse", "HEAD^").stdout
 
@@ -611,8 +694,9 @@ def test_maintenance_failure_still_anchors_committed_main(resolved_git, monkeypa
         return run(args, **kwargs)
 
     monkeypatch.setattr(repo, "_run_raw", fail_maintenance)
+    repo.checkpoint(POST_TURN)
     with pytest.raises(show_git.ShowGitError, match="maintenance failed"):
-        repo.checkpoint(POST_TURN)
+        repo.maintain()
     assert _commit_count(repo) == 2
     assert _platform_git(repo, "show", "main:page.txt").stdout == "new content"
     anchor = _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout
@@ -632,6 +716,7 @@ def test_gitdir_size_limit_catches_up_anchor_without_rewriting_history(resolved_
     monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 1)
 
     assert repo.checkpoint(POST_TURN, message="unchanged") is False
+    repo.maintain()
 
     assert _platform_git(repo, "rev-parse", "HEAD").stdout.strip() == old_head
     assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout.strip() == old_head

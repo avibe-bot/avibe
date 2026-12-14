@@ -30,8 +30,10 @@ class OrderedWorker:
         self._start_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
-    def submit(self, fn: Callable[..., object], *args: Any) -> Future[None]:
-        future: Future[None] = Future()
+    def submit(self, fn: Callable[..., object], *args: Any, future: Future[None] | None = None) -> Future[None]:
+        # A caller that deferred admission can keep its original dispatch waiter.
+        if future is None:
+            future = Future()
         self._jobs.put((future, fn, args))
         with self._start_lock:
             if self._thread is None:
