@@ -1228,7 +1228,7 @@ async def test_opencode_stop_waits_for_in_flight_steering_write() -> None:
     controller.emit_agent_message = AsyncMock()
     removed_polls: list[str] = []
     agent.sessions = SimpleNamespace(
-        get_all_active_polls=lambda: {"opencode-session": object()},
+        get_active_poll={"opencode-session": object()}.get,
         remove_active_poll=removed_polls.append,
     )
     state = agent._steering_states[primary.base_session_id]

@@ -121,6 +121,9 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
         def __init__(self):
             self.update_errors: list[Exception] = []
 
+        def get_active_poll(self, session_id):
+            return active_polls.get(session_id)
+
         def get_all_active_polls(self):
             return dict(active_polls)
 
