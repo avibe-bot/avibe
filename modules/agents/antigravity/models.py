@@ -21,6 +21,7 @@ from modules.agents.acp.models import (
 
 logger = logging.getLogger(__name__)
 
+_PERSONAL_MENU = "antigravity.personal_menu.v1"
 _LIVE_MODELS_CACHE_FILENAME = "antigravity_models_cache.json"
 _CANONICAL_AUTH_MODES = ("oauth-personal", "oauth-business", "gemini-api-key", "agent-platform")
 
@@ -547,6 +548,42 @@ def auth_config_fingerprint(antigravity_config: Any) -> str:
     return current
 
 
+def observation_scope(config: Any) -> str:
+    """Capture before launching ACP. A login generation scopes public hints only."""
+    cfg = _extract_antigravity_config(config)
+    if _canonical_auth_mode(cfg) == "oauth-personal":
+        from modules.agents.antigravity.auth import read_antigravity_auth_generation
+
+        return "personal:" + read_antigravity_auth_generation()
+    return auth_config_fingerprint(cfg)
+
+
+def unavailable_public_models() -> set[str]:
+    """Personal OAuth cannot identify an account. Only narrow the public fallback."""
+    from config.v2_config import V2Config
+    from core.chat_discovery import get_state_meta
+
+    saved = get_state_meta(_PERSONAL_MENU)
+    if not saved:
+        return set()
+    try:
+        cfg = V2Config.load(persist_migrations=False).agents.antigravity
+    except (ValueError, OSError):
+        return set()
+    return set(saved["unavailable"]) if saved["scope"] == observation_scope(cfg) else set()
+
+
+def _record_personal_menu(scope: str, rows: list[dict[str, Any]]) -> None:
+    from core.chat_discovery import set_state_meta
+    from vibe.backend_model_catalog import backend_model_entries, load_bundled_catalog, load_cached_remote_catalog
+
+    # Never persist a private ID, label or effort under an OAuth generation.
+    catalogs = load_bundled_catalog(), load_cached_remote_catalog(schedule_refresh=False)
+    public = {item["id"] for catalog in catalogs for item in backend_model_entries("antigravity", catalog)}
+    missing = public.difference(row["id"] for row in rows)
+    set_state_meta(_PERSONAL_MENU, {"scope": scope, "unavailable": sorted(missing)})
+
+
 def account_cache_identity(config: Any) -> str | None:
     """Only the explicit Gemini key identifies an account across ACP sessions.
 
@@ -648,15 +685,18 @@ def record_antigravity_live_models(config: Any, payload, *, auth_fingerprint: st
 
     A session response replaces membership atomically (including a confirmed
     empty list); a selection update can enrich known rows but cannot add or
-    withdraw one. Keep failed, malformed and unscoped observations session-local.
+    withdraw one. Personal OAuth can only narrow the public menu. Keep failed
+    and malformed observations session-local.
     """
     from storage.lock import MigrationFileLock
     from core.handlers.direct_model_menu import PickerModel, publish_inventory, read_inventory
 
-    identity = account_cache_identity(config)
-    if not identity or (auth_fingerprint and auth_fingerprint != identity):
-        return
     complete = isinstance(payload, Mapping)
+    identity = account_cache_identity(config)
+    personal = _canonical_auth_mode(_extract_antigravity_config(config)) == "oauth-personal"
+    if not identity and not (personal and complete):
+        return
+    scope = auth_fingerprint or observation_scope(config)
     options = payload.get("configOptions") if complete else payload
     if not isinstance(options, (tuple, list)) or not all(isinstance(row, Mapping) for row in options):
         return
@@ -666,11 +706,17 @@ def record_antigravity_live_models(config: Any, payload, *, auth_fingerprint: st
         return
     if effort is not None and not _valid_picker_choices(effort.get("options")):
         return
-    rows = [PickerModel(**row) for row in extract_live_model_catalog_entries(payload)]
+    entries = extract_live_model_catalog_entries(payload)
     try:
         # ACP connection probes can run in Web as well as controller. Don't
         # let a delta race a replacement and revive a withdrawn model.
         with MigrationFileLock(paths.get_state_dir() / "antigravity-picker.lock", timeout_seconds=2):
+            if scope != observation_scope(config):
+                return
+            if personal:
+                _record_personal_menu(scope, entries)
+                return
+            rows = [PickerModel(**row) for row in entries]
             last = read_inventory("antigravity", identity)
             if not complete and last.observed_at is None:
                 return

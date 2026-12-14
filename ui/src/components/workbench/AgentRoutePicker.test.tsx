@@ -415,6 +415,30 @@ describe('AgentRoutePicker', () => {
       .toContain('chat.picker.effortNotOn:relay-gpt');
   });
 
+  it('reopens the Antigravity menu with the choices learned during the last session', async () => {
+    const user = userEvent.setup();
+    const agy = agent({ id: 'agt-agy', name: 'antigravity', display_name: 'Antigravity', backend: 'antigravity', model: 'gemini-4-neon' });
+    catalogModels = ['gemini-4-neon', 'gemini-3.8-flash'];
+    render(
+      <MemoryRouter>
+        <AgentRoutePicker
+          value={{ agent_name: agy.name, agent_backend: agy.backend, model: agy.model }}
+          agents={[agy]}
+          onChange={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const trigger = () => screen.getByRole('button', { name: /antigravity/i });
+    await user.click(trigger());
+    expect(await screen.findByRole('button', { name: 'gemini-3.8-flash' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+
+    catalogModels = ['gemini-4-neon', 'gemini-4-carbon'];
+    await user.click(trigger());
+    expect(await screen.findByRole('button', { name: 'gemini-4-carbon' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'gemini-3.8-flash' })).toBeNull();
+  });
+
   it('reads a Hub catalog again on every open, since its effort menu follows evidence any turn can change', async () => {
     hubMode = 'hub';
     catalogReasoning = { sonnet: [{ value: 'low', label: 'low' }, { value: 'high', label: 'high' }] };

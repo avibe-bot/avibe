@@ -2245,10 +2245,7 @@ class AgentAuthService:
                 if flow.backend == "codex":
                     await self._persist_backend_auth_mode(flow.backend, "oauth")
                 elif flow.backend == "antigravity":
-                    await self._persist_backend_auth_mode(
-                        flow.backend,
-                        flow.auth_method or "oauth-personal",
-                    )
+                    await self._complete_antigravity_login(flow.auth_method or "oauth-personal")
                 await self._refresh_backend_runtime(flow.backend)
                 await self._send_message(
                     flow.context,
@@ -4507,7 +4504,7 @@ class AgentAuthService:
                     if flow.auth_method in ANTIGRAVITY_OAUTH_METHODS
                     else "oauth-personal"
                 )
-                await self._persist_backend_auth_mode(flow.backend, target_mode, strict=True)
+                await self._complete_antigravity_login(target_mode, strict=True)
             else:
                 await self._persist_backend_auth_mode(flow.backend, "oauth", strict=True)
             await self._finish_claude_oauth_attempt(flow.claude_oauth_attempt, succeeded=True)
@@ -5112,6 +5109,18 @@ class AgentAuthService:
         finally:
             if backend == "antigravity":
                 await _native_auth_thread(bump_antigravity_auth_epoch)
+
+    async def _complete_antigravity_login(self, auth_mode: str, *, strict: bool = False) -> None:
+        from modules.agents.antigravity.auth import refresh_personal_menu_after_login
+
+        await self._persist_backend_auth_mode("antigravity", auth_mode, strict=strict)
+        if auth_mode == "oauth-personal":
+            try:
+                binary = await _native_auth_thread(self._get_cli_binary, "antigravity")
+                await asyncio.wait_for(refresh_personal_menu_after_login(binary), timeout=10)
+            except Exception:
+                # Login already succeeded. The next real session also supplies the menu.
+                logger.debug("Antigravity login menu unavailable")
 
     async def _terminate_web_flow(
         self,
