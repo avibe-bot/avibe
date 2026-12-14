@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import io
 import os
 from pathlib import Path
 import random
@@ -15,7 +16,7 @@ import time
 from PIL import Image
 import pytest
 
-from core import media_derivatives
+from core import media_derivatives, workbench_media
 from storage import media_service, settings_service
 from storage.db import create_sqlite_engine
 from storage.models import agent_sessions, media_objects
@@ -24,9 +25,11 @@ from tests.ui_server_test_helpers import _save_config, csrf_headers
 
 @pytest.fixture(autouse=True)
 def _clear_negative_cache():
+    media_derivatives.shutdown_warmup_executor(wait=True)
     with media_derivatives._NEGATIVE_CACHE_LOCK:
         media_derivatives._NEGATIVE_CACHE.clear()
     yield
+    media_derivatives.shutdown_warmup_executor(wait=True)
     with media_derivatives._NEGATIVE_CACHE_LOCK:
         media_derivatives._NEGATIVE_CACHE.clear()
 
@@ -436,7 +439,7 @@ def test_routes_fail_closed_when_source_swapped_to_symlink_after_auth(
         )
 
     orig_thumb = ui_media_preview_routes.get_or_create_image_thumbnail
-    orig_preview = ui_media_preview_routes.get_or_create_video_preview
+    orig_preview = ui_media_preview_routes.get_or_warm_video_preview
 
     def _swap_before_thumb(path: Path, **kwargs):
         path.unlink()
@@ -449,7 +452,7 @@ def test_routes_fail_closed_when_source_swapped_to_symlink_after_auth(
         return orig_preview(path, **kwargs)
 
     monkeypatch.setattr(ui_media_preview_routes, "get_or_create_image_thumbnail", _swap_before_thumb)
-    monkeypatch.setattr(ui_media_preview_routes, "get_or_create_video_preview", _swap_before_preview)
+    monkeypatch.setattr(ui_media_preview_routes, "get_or_warm_video_preview", _swap_before_preview)
 
     client = ui_server.app.test_client()
 
@@ -762,4 +765,474 @@ def test_preview_route_supports_range_206_and_blocks_active_and_unsafe_files(
         bad = client.post(path, headers=csrf_headers(client))
         assert bad.status_code == 405
         assert bad.headers["Cache-Control"] == "private, no-store"
+    engine.dispose()
+
+
+def test_preview_route_slow_ffmpeg_falls_back_within_wait_budget_then_serves_cached_derivative(
+    tmp_path, monkeypatch, sqlite_schema_db_factory
+):
+    """Cold slow transcodes must not block HTTP /preview beyond wait_seconds; once the
+    background worker finishes, the next request immediately serves the faststart MP4."""
+    from vibe import ui_media_preview_routes
+
+    ui_server, engine, _home = _setup_media_app(tmp_path, monkeypatch, sqlite_schema_db_factory)
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    original_payload = b"O" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 4096)
+    preview_payload = b"ftypmp42moov-warmed-faststart"
+    video_path = tmp_path / "slow_capture.mp4"
+    video_path.write_bytes(original_payload)
+
+    ffmpeg_started = threading.Event()
+    release_ffmpeg = threading.Event()
+    ffmpeg_calls: list[list[str]] = []
+
+    def _slow_ffmpeg(cmd, **_kwargs):
+        ffmpeg_calls.append(list(cmd))
+        ffmpeg_started.set()
+        assert release_ffmpeg.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(preview_payload)
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _slow_ffmpeg)
+    orig_get_or_warm = media_derivatives.get_or_warm_video_preview
+    monkeypatch.setattr(
+        ui_media_preview_routes,
+        "get_or_warm_video_preview",
+        lambda path, **kwargs: orig_get_or_warm(path, wait_seconds=0.1, **kwargs),
+    )
+
+    with engine.begin() as conn:
+        scope_id = _seed_scope_and_session(conn)
+        video_tok = media_service.register(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="file",
+            source="agent_reply",
+            local_path=str(video_path.resolve()),
+            file_name="slow_capture.mp4",
+            content_type="video/mp4",
+        )
+
+    client = ui_server.app.test_client()
+
+    # 1. Cold request exceeds wait budget -> falls back immediately to original without cancelling warmup.
+    t0 = time.monotonic()
+    first = client.get(f"/api/media/{video_tok}/preview")
+    elapsed = time.monotonic() - t0
+    assert first.status_code == 200
+    assert first.content == original_payload
+    assert first.headers["Cache-Control"] == "private, no-cache"
+    assert first.headers["Vary"] == "Cookie"
+    assert elapsed < 1.0
+    assert ffmpeg_started.wait(timeout=2)
+    orig_etag = first.headers["ETag"]
+
+    # 2. Let background transcode finish; wait for the warmup pool to settle.
+    release_ffmpeg.set()
+    media_derivatives.shutdown_warmup_executor(wait=True)
+
+    # 3. Subsequent request (even carrying the original ETag) gets the warmed faststart derivative!
+    t1 = time.monotonic()
+    second = client.get(
+        f"/api/media/{video_tok}/preview",
+        headers={"If-None-Match": orig_etag},
+    )
+    hit_elapsed = time.monotonic() - t1
+    assert second.status_code == 200
+    assert second.content == preview_payload
+    assert second.headers["Content-Type"].startswith("video/mp4")
+    assert second.headers["ETag"] != orig_etag
+    assert hit_elapsed < 0.5
+    assert len(ffmpeg_calls) == 1
+
+    # 4. Revalidation with the derivative's ETag returns 304 Not Modified.
+    reval = client.get(
+        f"/api/media/{video_tok}/preview",
+        headers={"If-None-Match": second.headers["ETag"]},
+    )
+    assert reval.status_code == 304
+    engine.dispose()
+
+
+def test_concurrent_cold_get_or_warm_video_preview_deduplicates_single_ffmpeg(tmp_path, monkeypatch):
+    """Concurrent cold preview requests share one background ffmpeg invocation."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    video_path = tmp_path / "concurrent.mp4"
+    video_path.write_bytes(b"V" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 2048))
+
+    started = threading.Event()
+    release = threading.Event()
+    ffmpeg_calls: list[list[str]] = []
+
+    def _fake_ffmpeg(cmd, **_kwargs):
+        ffmpeg_calls.append(list(cmd))
+        started.set()
+        assert release.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"single-flight-faststart-mp4")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _fake_ffmpeg)
+
+    with ThreadPoolExecutor(max_workers=4) as callers:
+        futures = [
+            callers.submit(
+                media_derivatives.get_or_warm_video_preview,
+                video_path,
+                wait_seconds=2.0,
+                require_canonical=True,
+            )
+            for _ in range(4)
+        ]
+        assert started.wait(timeout=5)
+        time.sleep(0.05)
+        release.set()
+        results = [f.result(timeout=5) for f in futures]
+
+    assert len(ffmpeg_calls) == 1
+    assert all(r is not None for r in results)
+    assert len({r.path for r in results if r is not None}) == 1
+    assert len({r.etag for r in results if r is not None}) == 1
+    assert media_derivatives.get_cached_video_preview(video_path, require_canonical=True) is not None
+
+
+def test_warmup_queue_saturation_drops_excess_cleanly_and_frees_slots(tmp_path, monkeypatch):
+    """When MAX_WARMUP_PENDING is reached, excess warmups return None cleanly without
+    blocking or raising, while in-flight duplicates still join and slots reopen after completion."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(media_derivatives, "MAX_WARMUP_PENDING", 3)
+
+    videos = []
+    for idx in range(4):
+        vid = tmp_path / f"vid_{idx}.mp4"
+        vid.write_bytes(bytes([65 + idx]) * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024 + idx))
+        videos.append(vid)
+
+    release = threading.Event()
+    started_count = 0
+    started_lock = threading.Lock()
+    workers_busy = threading.Event()
+
+    def _blocking_ffmpeg(cmd, **_kwargs):
+        nonlocal started_count
+        with started_lock:
+            started_count += 1
+            if started_count >= media_derivatives.MAX_WARMUP_WORKERS:
+                workers_busy.set()
+        assert release.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"warmed")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _blocking_ffmpeg)
+
+    f0 = media_derivatives.schedule_video_preview_warmup(videos[0], require_canonical=True)
+    f1 = media_derivatives.schedule_video_preview_warmup(videos[1], require_canonical=True)
+    assert workers_busy.wait(timeout=5)
+    f2 = media_derivatives.schedule_video_preview_warmup(videos[2], require_canonical=True)
+    assert f0 is not None and f1 is not None and f2 is not None
+
+    # Duplicate for an already in-flight video still joins the existing future even at cap.
+    f0_dup = media_derivatives.schedule_video_preview_warmup(videos[0], require_canonical=True)
+    assert f0_dup is f0
+
+    # Queue is full (3/3): 4th distinct video is dropped cleanly.
+    f3_dropped = media_derivatives.schedule_video_preview_warmup(videos[3], require_canonical=True)
+    assert f3_dropped is None
+
+    # Release workers and wait for completion: slots free up and 4th video now schedules cleanly.
+    release.set()
+    for fut in (f0, f1, f2):
+        res = fut.result(timeout=5)
+        assert res is not None
+
+    deadline = time.monotonic() + 2.0
+    while True:
+        with media_derivatives._WARMUP_LOCK:
+            if not media_derivatives._WARMUP_INFLIGHT:
+                break
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    f3 = media_derivatives.schedule_video_preview_warmup(videos[3], require_canonical=True)
+    assert f3 is not None
+    res3 = f3.result(timeout=5)
+    assert res3 is not None
+    assert res3.path.exists()
+
+
+def test_warmup_symlink_swap_between_schedule_and_execution_fails_closed(tmp_path, monkeypatch):
+    """If a queued source is swapped to a symlink before the background worker executes,
+    the worker must fail closed with UnsafeMediaSourceError and never invoke ffmpeg."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    blockers = []
+    for idx in range(media_derivatives.MAX_WARMUP_WORKERS):
+        b = tmp_path / f"blocker_{idx}.mp4"
+        b.write_bytes(b"B" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 1024 + idx))
+        blockers.append(b)
+
+    target = tmp_path / "queued_target.mp4"
+    target.write_bytes(b"T" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 2048))
+    secret = tmp_path / "secret_target.mp4"
+    secret.write_bytes(b"S" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 4096))
+
+    release_blockers = threading.Event()
+    blockers_running = threading.Event()
+    running_count = 0
+    running_lock = threading.Lock()
+    invoked_inputs: list[str] = []
+
+    def _ffmpeg_spy(cmd, **_kwargs):
+        nonlocal running_count
+        input_path = cmd[cmd.index("-i") + 1]
+        invoked_inputs.append(input_path)
+        if Path(input_path).name.startswith("blocker_"):
+            with running_lock:
+                running_count += 1
+                if running_count >= media_derivatives.MAX_WARMUP_WORKERS:
+                    blockers_running.set()
+            assert release_blockers.wait(timeout=5)
+        Path(cmd[-1]).write_bytes(b"preview")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _ffmpeg_spy)
+
+    # Occupy all warmup workers so `target` stays queued until we swap it.
+    blocker_futures = [
+        media_derivatives.schedule_video_preview_warmup(b, require_canonical=True)
+        for b in blockers
+    ]
+    assert all(f is not None for f in blocker_futures)
+    assert blockers_running.wait(timeout=5)
+
+    target_future = media_derivatives.schedule_video_preview_warmup(target, require_canonical=True)
+    assert target_future is not None
+
+    # Swap `target` to a symlink pointing at `secret` before the worker runs it.
+    target.unlink()
+    target.symlink_to(secret)
+    release_blockers.set()
+
+    for bf in blocker_futures:
+        assert bf is not None
+        bf.result(timeout=5)
+
+    with pytest.raises(media_derivatives.UnsafeMediaSourceError):
+        target_future.result(timeout=5)
+
+    assert str(target) not in invoked_inputs
+    assert str(secret.resolve()) not in invoked_inputs
+
+
+def test_warmup_refuses_mobile_private_and_live_database_paths(tmp_path, monkeypatch):
+    """Warmup must never touch mobile-private storage or live SQLite database files."""
+    avibe_home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(avibe_home))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    from config import paths as config_paths
+
+    mobile_dir = config_paths.get_state_dir() / "mobile" / "photos"
+    mobile_dir.mkdir(parents=True, exist_ok=True)
+    mobile_img = _make_large_png(mobile_dir / "private.png", (640, 480))
+
+    db_file = config_paths.get_sqlite_state_path()
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(db_file).close()
+
+    def _fail_open(*_a, **_kw):
+        raise AssertionError("unsafe path must never be opened by Pillow")
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _fail_open)
+
+    with pytest.raises(media_derivatives.UnsafeMediaSourceError):
+        media_derivatives.schedule_image_thumbnail_warmup(mobile_img.resolve(), require_canonical=True)
+    with pytest.raises(media_derivatives.UnsafeMediaSourceError):
+        media_derivatives.schedule_image_thumbnail_warmup(db_file.resolve(), require_canonical=True)
+
+    # Best-effort dispatcher swallows errors and returns None without touching Pillow.
+    assert (
+        media_derivatives.schedule_media_derivative_warmup(
+            mobile_img.resolve(),
+            mime_type="image/png",
+            require_canonical=True,
+        )
+        is None
+    )
+    assert (
+        media_derivatives.schedule_media_derivative_warmup(
+            db_file.resolve(),
+            mime_type="image/png",
+            require_canonical=True,
+        )
+        is None
+    )
+
+
+def test_workbench_media_registration_warms_safe_media_and_skips_active_types(
+    tmp_path, monkeypatch, sqlite_schema_db_factory
+):
+    """register_agent_reply_media and materialize_workbench_attachment trigger non-blocking
+    warmup for inline-safe images/videos and never warm HTML, SVG, or non-media files."""
+    avibe_home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(avibe_home))
+    monkeypatch.setattr(media_derivatives.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    db = tmp_path / "vibe.sqlite"
+    sqlite_schema_db_factory(db)
+    engine = create_sqlite_engine(db)
+
+    ffmpeg_inputs: list[str] = []
+
+    def _fake_ffmpeg(cmd, **_kwargs):
+        ffmpeg_inputs.append(cmd[cmd.index("-i") + 1])
+        Path(cmd[-1]).write_bytes(b"warmed-mp4-preview")
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(media_derivatives.subprocess, "run", _fake_ffmpeg)
+
+    png_path = _make_large_png(tmp_path / "reply_shot.png", (1200, 900))
+    vid_path = tmp_path / "reply_clip.mp4"
+    vid_path.write_bytes(b"M" * (media_derivatives.VIDEO_PREVIEW_MIN_SOURCE_BYTES + 2048))
+    html_path = tmp_path / "evil.html"
+    html_path.write_text("<script>alert(1)</script>", encoding="utf-8")
+    svg_path = tmp_path / "vector.svg"
+    svg_path.write_text("<svg onload='alert(1)'></svg>", encoding="utf-8")
+    pdf_path = tmp_path / "doc.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 hello")
+
+    warmup_calls: list[tuple[Path, str]] = []
+    orig_schedule = media_derivatives.schedule_media_derivative_warmup
+
+    def _spy_schedule(source_path: Path, *, mime_type: str, **kwargs):
+        result = orig_schedule(source_path, mime_type=mime_type, **kwargs)
+        if result is not None:
+            warmup_calls.append((Path(source_path), mime_type))
+        return result
+
+    monkeypatch.setattr(workbench_media, "schedule_media_derivative_warmup", _spy_schedule)
+
+    upload_png_bytes = _make_large_png(tmp_path / "upload_src.png", (1200, 900)).read_bytes()
+
+    with engine.begin() as conn:
+        scope_id = _seed_scope_and_session(conn)
+        workbench_media.register_agent_reply_media(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="image",
+            local_path=str(png_path.resolve()),
+            file_name="reply_shot.png",
+        )
+        workbench_media.register_agent_reply_media(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="file",
+            local_path=str(vid_path.resolve()),
+            file_name="reply_clip.mp4",
+        )
+        # Active / non-media types MUST NOT schedule warmup.
+        for path, kind, ctype in (
+            (html_path, "file", "text/html"),
+            (svg_path, "image", "image/svg+xml"),
+            (pdf_path, "file", "application/pdf"),
+        ):
+            workbench_media.register_agent_reply_media(
+                conn,
+                scope_id=scope_id,
+                session_id="sess_media",
+                kind=kind,
+                local_path=str(path.resolve()),
+                file_name=path.name,
+                content_type=ctype,
+            )
+
+        uploaded = workbench_media.materialize_workbench_attachment(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            file_name="upload.png",
+            content_type="image/png",
+            source=io.BytesIO(upload_png_bytes),
+            upload_id="upload_key_12345678",
+        )
+        assert uploaded.created is True
+
+        # Idempotent retry (created=False) must not re-schedule warmup.
+        retry = workbench_media.materialize_workbench_attachment(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            file_name="upload.png",
+            content_type="image/png",
+            source=io.BytesIO(upload_png_bytes),
+            upload_id="upload_key_12345678",
+        )
+        assert retry.created is False
+
+        # Uploading SVG or HTML must not schedule warmup.
+        svg_upload = workbench_media.materialize_workbench_attachment(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            file_name="bad.svg",
+            content_type="image/svg+xml",
+            source=io.BytesIO(b"<svg></svg>"),
+        )
+        assert svg_upload.created is True
+
+    media_derivatives.shutdown_warmup_executor(wait=True)
+
+    warmed_paths = {p.resolve() for p, _mime in warmup_calls}
+    assert warmed_paths == {
+        png_path.resolve(),
+        vid_path.resolve(),
+        Path(uploaded.path).resolve(),
+    }
+    assert ffmpeg_inputs == [str(vid_path.resolve())]
+
+    # Both the reply video and the thumbnails are now warm in disk cache.
+    assert media_derivatives.get_cached_video_preview(vid_path.resolve(), require_canonical=True) is not None
+
+    def _fail_open(*_a, **_kw):
+        raise AssertionError("warmed thumbnail should hit disk cache without Pillow")
+
+    monkeypatch.setattr(media_derivatives.Image, "open", _fail_open)
+    assert media_derivatives.get_or_create_image_thumbnail(png_path.resolve(), require_canonical=True) is not None
+    assert (
+        media_derivatives.get_or_create_image_thumbnail(Path(uploaded.path).resolve(), require_canonical=True)
+        is not None
+    )
+
+    # A warmup scheduler error must never break media registration or uploads.
+    monkeypatch.setattr(
+        workbench_media,
+        "schedule_media_derivative_warmup",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("warmup boom")),
+    )
+    with engine.begin() as conn:
+        tok = workbench_media.register_agent_reply_media(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            kind="image",
+            local_path=str(png_path.resolve()),
+            file_name="reply_shot.png",
+        )
+        assert tok
+        mat = workbench_media.materialize_workbench_attachment(
+            conn,
+            scope_id=scope_id,
+            session_id="sess_media",
+            file_name="upload2.png",
+            content_type="image/png",
+            source=io.BytesIO(upload_png_bytes),
+        )
+        assert mat.created is True
     engine.dispose()

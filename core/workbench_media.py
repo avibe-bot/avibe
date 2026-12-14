@@ -20,6 +20,7 @@ import base64
 import binascii
 import io
 import logging
+import mimetypes
 import os
 import re
 import threading
@@ -34,6 +35,8 @@ from sqlalchemy.exc import DBAPIError
 
 from config import paths
 from config.atomic_io import replace_snapshot
+from core.media_derivatives import schedule_media_derivative_warmup
+from core.media_types import resolve_media_row_type
 from core.reply_enhancer import _file_uri_to_local_path, _parse_file_uri, _replace_file_links
 from storage import media_service
 
@@ -247,6 +250,11 @@ def materialize_workbench_attachment(
         local_path.unlink(missing_ok=True)
         raise
 
+    _schedule_warmup_best_effort(
+        canonical_path,
+        resolve_media_row_type(row.get("content_type") if row else mime, canonical_path),
+    )
+
     return MaterializedWorkbenchAttachment(
         token=token,
         name=name,
@@ -258,6 +266,20 @@ def materialize_workbench_attachment(
         height=row.get("height_px") if row else None,
         created=True,
     )
+
+
+def _schedule_warmup_best_effort(local_path: str, mime_type: str | None) -> None:
+    """Trigger non-blocking derivative warmup after a media registration succeeds."""
+    if not local_path or not mime_type:
+        return
+    try:
+        schedule_media_derivative_warmup(
+            Path(local_path),
+            mime_type=mime_type,
+            require_canonical=True,
+        )
+    except Exception:
+        logger.debug("workbench_media: skipping derivative warmup for %s", local_path, exc_info=True)
 
 
 def register_agent_reply_media(
@@ -272,7 +294,7 @@ def register_agent_reply_media(
 ) -> str:
     """Register a local agent-reply file under the shared media proxy. ``content_type`` is a type the producer
     knows; without one, the path's suffix decides."""
-    return media_service.register(
+    token = media_service.register(
         conn,
         scope_id=scope_id,
         session_id=session_id,
@@ -282,6 +304,12 @@ def register_agent_reply_media(
         file_name=file_name,
         content_type=content_type,
     )
+    resolved_mime = resolve_media_row_type(
+        content_type or mimetypes.guess_type(str(local_path))[0],
+        str(local_path),
+    )
+    _schedule_warmup_best_effort(local_path, resolved_mime)
+    return token
 
 
 def materialize_show_screenshot(

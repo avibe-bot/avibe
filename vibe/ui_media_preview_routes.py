@@ -25,7 +25,7 @@ from core.media_derivatives import (
     UnsafeMediaSourceError,
     clamp_thumb_width,
     get_or_create_image_thumbnail,
-    get_or_create_video_preview,
+    get_or_warm_video_preview,
     pin_and_stat_derivative,
 )
 from vibe.ui_compat import jsonify, request
@@ -279,7 +279,7 @@ async def media_preview_get(token: str, starlette_request: FastAPIRequest):
         if mime_base.startswith("video/"):
             try:
                 derivative = await asyncio.to_thread(
-                    get_or_create_video_preview,
+                    get_or_warm_video_preview,
                     candidate,
                     require_canonical=True,
                 )
