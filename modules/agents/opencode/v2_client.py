@@ -79,15 +79,15 @@ class OpenCodeHistoryContinuityError(RuntimeError):
 class OpenCodeForkBoundaryUnavailableError(RuntimeError):
     """An exact running-turn fork boundary could not be resolved on OpenCode 2.x."""
 
-
-class OpenCodeSharedIntegrationError(ValueError):
-    """Deleting an aliased provider would revoke a native credential shared with other providers."""
-
     def __init__(self, source_session_id: str, detail: str = "") -> None:
         self.source_session_id = source_session_id
         super().__init__(
             detail or f"Could not resolve an exact fork boundary for OpenCode session {source_session_id}"
         )
+
+
+class OpenCodeSharedIntegrationError(ValueError):
+    """Deleting an aliased provider would revoke a native credential shared with other providers."""
 
 
 V2_PLUGIN_SOURCE = """

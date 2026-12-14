@@ -1938,7 +1938,10 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
             ]
             res_shared = await api.delete_opencode_provider_auth_async("openai-alias")
             assert res_shared["ok"] is False, res_shared
-            assert "openai" in res_shared["message"]
+            assert res_shared["message"].startswith(
+                "Provider 'openai-alias' shares OpenCode integration 'openai' with openai;"
+            )
+            assert "fork boundary" not in res_shared["message"].lower()
             assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
 
             # 3) Shared alias WITH its own opencode.json apiKey: deletes ONLY its config key, preserves shared OAuth.
