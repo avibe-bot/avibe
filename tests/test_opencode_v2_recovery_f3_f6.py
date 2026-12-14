@@ -137,6 +137,9 @@ def _build_restore_harness(
     server.mark_run_inactive = _mark_inactive
 
     class _Sessions:
+        def get_active_poll(self, session_id):
+            return polls.get(session_id)
+
         def get_all_active_polls(self):
             return dict(polls)
 

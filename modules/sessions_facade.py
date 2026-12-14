@@ -715,5 +715,8 @@ class SessionsFacade:
                 poll_info.processing_indicator = processing_indicator
             self.sessions_store.update_active_poll(poll_info)
 
+    def get_active_poll(self, opencode_session_id: str) -> Optional[ActivePollInfo]:
+        return self.sessions_store.get_active_poll(opencode_session_id)
+
     def get_all_active_polls(self) -> Dict[str, Any]:
         return self.sessions_store.get_all_active_polls()

@@ -50,6 +50,7 @@ from modules.agents.opencode.v2_client import (
     write_v2_generation_plugin,
 )
 from modules.im import MessageContext
+from modules.sessions_facade import SessionsFacade
 
 
 async def _start_test_http_server(routes: list[tuple[str, str, object]]):
@@ -93,6 +94,7 @@ def _make_marker_sessions(polls: dict[str, ActivePollInfo] | None = None, *, on_
             (sid, backend, native_session_id, key), dict(value)
         )
         or True,
+        get_active_poll=poll_map.get,
         get_all_active_polls=lambda: dict(poll_map),
         remove_active_poll=_remove,
         update_active_poll_state=lambda *_a, **_k: None,
@@ -1148,7 +1150,12 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
     async def _run():
         agent = OpenCodeAgent.__new__(OpenCodeAgent)
         agent.name = "opencode"
-        agent.sessions = SimpleNamespace(get_all_active_polls=lambda: {})
+        polls = {
+            "oc_1": _make_wb_poll(baseline_message_ids=["msg_stored"]),
+            "oc_other": _make_wb_poll("oc_other", baseline_message_ids=["msg_other"]),
+        }
+        store = SimpleNamespace(get_active_poll=polls.get, get_all_active_polls=Mock(return_value=polls))
+        agent.sessions = SessionsFacade(store)
         agent._user_stopped_sessions = set()
         agent._settling_request_tasks = set()
         agent._session_manager = SimpleNamespace(
@@ -1198,6 +1205,12 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
             assert rec.outcome is SteerOutcome.UNKNOWN
             assert rec.reason == "untrusted_attempt_evidence"
             assert observed_stop_ids[-1] == {"msg_baseline"}
+
+            # With no in-memory state, only this session's persisted boundary is relevant.
+            agent._steering_states.clear()
+            await agent.reconcile_steer_attempt(req, target)
+            assert observed_stop_ids[-1] == {"msg_stored"}
+            store.get_all_active_polls.assert_not_called()
 
             # Reconcile when attempt is queued in V2 inbox returns ACCEPTED without needing unbounded history
             server.inbox_hit = "inb_123"
@@ -1522,6 +1535,8 @@ def test_stopped_v2_turn_persists_continuity_evidence_across_mid_poll_pre_poll_a
             [{"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []}],
         )
 
+    # Neither the pre-stop snapshot nor retention check should enumerate other sessions.
+    sessions.get_all_active_polls = lambda: pytest.fail("Stop enumerated all active polls")
     # 2) Explicit /stop BEFORE first poll and restored /stop via handle_stop capture V2 evidence before retiring poll.
     monkeypatch.setattr("modules.agents.opencode.agent.emit_output", AsyncMock())
 

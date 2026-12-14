@@ -365,6 +365,7 @@ def _process_message_agent(server, poll_loop=None):
     sessions = SimpleNamespace(
         add_active_poll=lambda **kwargs: polls.__setitem__(kwargs["opencode_session_id"], kwargs),
         remove_active_poll=lambda session_id: polls.pop(session_id, None),
+        get_active_poll=polls.get,
         get_all_active_polls=lambda: dict(polls),
     )
     agent = OpenCodeAgent.__new__(OpenCodeAgent)

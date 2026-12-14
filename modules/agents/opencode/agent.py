@@ -1128,7 +1128,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
     async def _active_poll_is_persisted(self, session_id: str) -> bool:
         try:
-            return session_id in await asyncio.to_thread(self.sessions.get_all_active_polls)
+            return await asyncio.to_thread(self.sessions.get_active_poll, session_id) is not None
         except Exception:
             logger.warning(
                 "Could not verify OpenCode active poll retention for session %s",
@@ -2711,12 +2711,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         active_state = state if (state is not None and state.native_session_id == native_session_id) else None
         fallback_poll = None
         if active_state is None or (not active_state.baseline_message_ids and not active_state.awaiting_after_message_ids):
-            get_polls = getattr(self.sessions, "get_all_active_polls", None)
-            if callable(get_polls):
-                try:
-                    fallback_poll = (await asyncio.to_thread(get_polls) or {}).get(native_session_id)
-                except Exception:
-                    fallback_poll = None
+            try:
+                fallback_poll = await asyncio.to_thread(self.sessions.get_active_poll, native_session_id)
+            except Exception:
+                fallback_poll = None
         boundary_ids = _steering_read_boundary(
             active_state,
             prefer_turn_baseline=True,
@@ -2793,9 +2791,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             stop_agent_session_id: Optional[str] = None
             stop_directory = req_info[1] if req_info and len(req_info) >= 2 else request.working_path
             if opencode_session_id and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
-                get_polls = getattr(self.sessions, "get_all_active_polls", None)
-                if callable(get_polls):
-                    active_poll_before_stop = (await asyncio.to_thread(get_polls) or {}).get(opencode_session_id)
+                active_poll_before_stop = await asyncio.to_thread(self.sessions.get_active_poll, opencode_session_id)
                 if active_poll_before_stop is not None:
                     stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
                     stop_agent_session_id = (
