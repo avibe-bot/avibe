@@ -10,6 +10,7 @@ build input, not a checked-in source tree.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -20,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import urllib.error
 import zipfile
 
@@ -30,11 +32,19 @@ BINARY_NAME = "IrohLib.xcframework.zip"
 SUPPORT_NAME = "IrohLib-support.zip"
 BINDING_NAME = "IrohLib.swift"
 MANIFEST_NAME = "manifest.json"
+FRAMEWORK_DIR_NAME = "Iroh.xcframework"
+VERIFIED_NAME = "verified.json"
 GRAPH_NAMES = (
     "feature-graph-aarch64-apple-ios.txt",
     "feature-graph-aarch64-apple-ios-sim.txt",
     "feature-graph-x86_64-apple-ios.txt",
 )
+ASSET_NAMES = (BINARY_NAME, SUPPORT_NAME, BINDING_NAME, MANIFEST_NAME, *GRAPH_NAMES)
+STAGED_TOP_LEVEL_FILES = frozenset((*ASSET_NAMES, VERIFIED_NAME))
+STAGED_TOP_LEVEL_ENTRIES = STAGED_TOP_LEVEL_FILES | {FRAMEWORK_DIR_NAME}
+DOWNLOAD_WORKERS = 4
+_FETCH_URL_BYTES_LOCK = threading.Lock()
+_FETCH_URL_BYTES_CACHE: dict[str, object] = {}
 MAX_BINARY_BYTES = 128 * 1024 * 1024
 MAX_MEMBER_BYTES = 128 * 1024 * 1024
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
@@ -68,6 +78,7 @@ def load_json(path: Path) -> dict:
 
 def load_pin(path: Path = PIN_PATH) -> dict:
     pin = load_json(path)
+    require(isinstance(pin, dict), "release pin is invalid")
     require(pin.get("schema_version") == 1, "unknown release pin schema")
     require(pin.get("release_state") == "published", "the iroh release pin is not published")
     require(isinstance(pin.get("release_tag"), str) and pin["release_tag"], "published pin has no release tag")
@@ -87,9 +98,28 @@ def asset(pin: dict, name: str) -> dict:
     return item
 
 
+def _validated_assets(pin: dict) -> list[tuple[str, dict, int]]:
+    specs = [
+        (name, asset(pin, name), MAX_BINARY_BYTES if name == BINARY_NAME else MAX_TOTAL_BYTES)
+        for name in ASSET_NAMES
+    ]
+    require(specs[0][1]["sha256"] == pin["sha256"], "published pin binary checksum is inconsistent")
+    return specs
+
+
+def _load_fetch_url_bytes():
+    script_path = str(ROOT / "scripts/release_asset_download.py")
+    with _FETCH_URL_BYTES_LOCK:
+        loader = _FETCH_URL_BYTES_CACHE.get(script_path)
+        if loader is None:
+            loader = run_path(script_path)["fetch_url_bytes"]
+            _FETCH_URL_BYTES_CACHE[script_path] = loader
+        return loader
+
+
 def download(item: dict, *, limit: int) -> bytes:
     require(item["size"] <= limit, "pinned asset exceeds the consumer size bound")
-    fetch_url_bytes = run_path(str(ROOT / "scripts/release_asset_download.py"))["fetch_url_bytes"]
+    fetch_url_bytes = _load_fetch_url_bytes()
     data = fetch_url_bytes(item["url"], timeout=90, read_limit=limit + 1)
     require(len(data) == item["size"], "downloaded asset size differs from the pin")
     require(sha256(data) == item["sha256"], "downloaded asset checksum differs from the pin")
@@ -148,27 +178,37 @@ def validate_binary(data: bytes) -> dict[str, bytes]:
 
 
 def verify_extracted_framework(staging: Path, expected: dict[str, bytes]) -> None:
-    root = staging / "Iroh.xcframework"
+    root = staging / FRAMEWORK_DIR_NAME
     require(root.is_dir() and not root.is_symlink(), "staged xcframework directory is missing")
     expected_files = {
-        name.removeprefix("Iroh.xcframework/"): content
+        name.removeprefix(f"{FRAMEWORK_DIR_NAME}/"): content
         for name, content in expected.items()
     }
-    actual_files: dict[str, bytes] = {}
+    expected_dirs = {
+        parent.as_posix()
+        for name in expected_files
+        for parent in PurePosixPath(name).parents
+        if parent.as_posix() != "."
+    }
+    seen_files: set[str] = set()
     for path in root.rglob("*"):
         require(not path.is_symlink(), f"symlink in staged xcframework: {path}")
-        if path.is_file():
-            relative = path.relative_to(root).as_posix()
-            require(relative in expected_files, f"unexpected staged xcframework file: {relative}")
-            require(path.stat().st_size == len(expected_files[relative]), f"staged xcframework file size differs: {relative}")
-            actual_files[relative] = path.read_bytes()
-    require(set(actual_files) == set(expected_files), "staged xcframework files differ from the published archive")
-    for name, content in expected_files.items():
-        require(actual_files[name] == content, f"staged xcframework file differs from the published archive: {name}")
+        relative = path.relative_to(root).as_posix()
+        if path.is_dir():
+            require(relative in expected_dirs, f"unexpected staged xcframework directory: {relative}")
+            continue
+        require(path.is_file(), f"unexpected staged xcframework entry: {relative}")
+        require(relative in expected_files, f"unexpected staged xcframework file: {relative}")
+        expected_content = expected_files[relative]
+        require(path.stat().st_size == len(expected_content), f"staged xcframework file size differs: {relative}")
+        require(path.read_bytes() == expected_content, f"staged xcframework file differs from the published archive: {relative}")
+        seen_files.add(relative)
+    require(seen_files == set(expected_files), "staged xcframework files differ from the published archive")
 
 
 def validate_graphs(pin: dict, downloaded: dict[str, bytes]) -> None:
     manifest = json.loads(downloaded[MANIFEST_NAME])
+    require(isinstance(manifest, dict), "artifact manifest is invalid")
     require(manifest.get("iroh_ffi_commit") == pin.get("upstream_commit"), "artifact commit differs from the published pin")
     require(manifest.get("iroh_core_version") == pin.get("iroh_core_version"), "artifact iroh version differs from the published pin")
     require(manifest.get("ios_deployment_target") == pin.get("deployment_target"), "artifact deployment target differs from the published pin")
@@ -183,79 +223,187 @@ def validate_graphs(pin: dict, downloaded: dict[str, bytes]) -> None:
         require('iroh feature "tls-ring"' in text, f"iroh tls-ring is missing from {name}")
 
 
+def _check_staging_layout(staging: Path) -> None:
+    require(staging.is_dir() and not staging.is_symlink(), "iroh staging directory is missing")
+    actual_entries: set[str] = set()
+    for entry in staging.iterdir():
+        require(not entry.is_symlink(), f"symlink in iroh staging: {entry.name}")
+        require(entry.name in STAGED_TOP_LEVEL_ENTRIES, f"unexpected file in iroh staging: {entry.name}")
+        actual_entries.add(entry.name)
+    require(actual_entries == STAGED_TOP_LEVEL_ENTRIES, "iroh staging is incomplete")
+    for name in STAGED_TOP_LEVEL_FILES:
+        path = staging / name
+        require(path.is_file() and not path.is_symlink(), f"iroh staging is missing {name}")
+    framework = staging / FRAMEWORK_DIR_NAME
+    require(framework.is_dir() and not framework.is_symlink(), "staged xcframework directory is missing")
+
+
+def _read_pinned_file(path: Path, item: dict, message: str) -> tuple[bytes, str]:
+    require(path.stat().st_size == item["size"], message)
+    data = path.read_bytes()
+    digest = sha256(data)
+    require(len(data) == item["size"] and digest == item["sha256"], message)
+    return data, digest
+
+
+def _verify_provenance_file(
+    staging: Path,
+    pin: dict,
+    *,
+    binding_sha: str,
+    support_sha: str,
+    manifest_sha: str,
+    graph_hashes: dict[str, str],
+) -> None:
+    verified_path = staging / VERIFIED_NAME
+    require(verified_path.is_file() and not verified_path.is_symlink(), "iroh staging provenance is missing")
+    require(verified_path.stat().st_size <= 1024 * 1024, "iroh staging provenance is oversized")
+    verified = load_json(verified_path)
+    require(isinstance(verified, dict), "iroh staging provenance is invalid")
+    require(verified.get("schema_version") == 1, "iroh staging provenance schema is stale")
+    require(verified.get("release_tag") == pin["release_tag"], "iroh staging was made from another release")
+    require(verified.get("binary_sha256") == pin["sha256"], "iroh staging provenance is stale")
+    require(verified.get("binding_sha256") == binding_sha, "iroh staging wrapper provenance is stale")
+    require(verified.get("support_sha256") == support_sha, "iroh staging support provenance is stale")
+    require(verified.get("manifest_sha256") == manifest_sha, "iroh staging manifest provenance is stale")
+    require(verified.get("graph_sha256") == graph_hashes, "iroh staging feature-graph provenance is stale")
+
+
+def _remove_staging(staging: Path) -> None:
+    if staging.is_symlink():
+        staging.unlink()
+    elif staging.is_dir():
+        shutil.rmtree(staging)
+    elif staging.exists():
+        staging.unlink()
+
+
+def _verify_staged_readback(
+    staging: Path,
+    pin: dict,
+    asset_items: dict[str, dict],
+    downloaded: dict[str, bytes],
+    binary_members: dict[str, bytes],
+) -> None:
+    _check_staging_layout(staging)
+    digests: dict[str, str] = {}
+    for name in ASSET_NAMES:
+        disk_data, digest = _read_pinned_file(
+            staging / name,
+            asset_items[name],
+            f"staged {name} does not match the published pin",
+        )
+        require(disk_data == downloaded[name], f"staged {name} does not match the published pin")
+        digests[name] = digest
+    verify_extracted_framework(staging, binary_members)
+    _verify_provenance_file(
+        staging,
+        pin,
+        binding_sha=digests[BINDING_NAME],
+        support_sha=digests[SUPPORT_NAME],
+        manifest_sha=digests[MANIFEST_NAME],
+        graph_hashes={name: digests[name] for name in GRAPH_NAMES},
+    )
+
+
 def verify_local(staging: Path, pin: dict | None = None) -> dict:
     pin = pin or load_pin()
     require(pin.get("release_state") == "published", "the iroh release pin is not published")
-    binary = staging / BINARY_NAME
-    binding = staging / BINDING_NAME
-    support = staging / SUPPORT_NAME
-    manifest = staging / MANIFEST_NAME
-    require(binary.is_file() and binding.is_file() and support.is_file() and manifest.is_file(), "iroh staging is incomplete")
+    asset_items = {name: item for name, item, _ in _validated_assets(pin)}
+    _check_staging_layout(staging)
 
-    binary_item = asset(pin, BINARY_NAME)
-    binary_data = binary.read_bytes()
-    require(len(binary_data) == binary_item["size"] and sha256(binary_data) == binary_item["sha256"], "staged binary does not match the published pin")
+    binary_data, _ = _read_pinned_file(
+        staging / BINARY_NAME,
+        asset_items[BINARY_NAME],
+        "staged binary does not match the published pin",
+    )
     binary_members = validate_binary(binary_data)
     verify_extracted_framework(staging, binary_members)
 
-    binding_item = asset(pin, BINDING_NAME)
-    binding_data = binding.read_bytes()
-    require(len(binding_data) == binding_item["size"] and sha256(binding_data) == binding_item["sha256"], "staged binding does not match the published pin")
+    binding_data, binding_sha = _read_pinned_file(
+        staging / BINDING_NAME,
+        asset_items[BINDING_NAME],
+        "staged binding does not match the published pin",
+    )
 
-    support_item = asset(pin, SUPPORT_NAME)
-    support_data = support.read_bytes()
-    require(len(support_data) == support_item["size"] and sha256(support_data) == support_item["sha256"], "staged support archive does not match the published pin")
+    support_data, support_sha = _read_pinned_file(
+        staging / SUPPORT_NAME,
+        asset_items[SUPPORT_NAME],
+        "staged support archive does not match the published pin",
+    )
     support_members = archive_members(support_data, label="support archive")
     require(support_members.get(BINDING_NAME) == binding_data, "staged wrapper differs from the support archive")
 
-    manifest_item = asset(pin, MANIFEST_NAME)
-    manifest_data = manifest.read_bytes()
-    require(len(manifest_data) == manifest_item["size"] and sha256(manifest_data) == manifest_item["sha256"], "staged manifest does not match the published pin")
+    manifest_data, manifest_sha = _read_pinned_file(
+        staging / MANIFEST_NAME,
+        asset_items[MANIFEST_NAME],
+        "staged manifest does not match the published pin",
+    )
     downloaded = {MANIFEST_NAME: manifest_data}
     graph_hashes = {}
     for name in GRAPH_NAMES:
-        path = staging / name
-        require(path.is_file(), f"iroh staging is missing {name}")
-        item = asset(pin, name)
-        content = path.read_bytes()
-        require(len(content) == item["size"] and sha256(content) == item["sha256"], f"staged {name} differs from the published pin")
+        content, content_sha = _read_pinned_file(
+            staging / name,
+            asset_items[name],
+            f"staged {name} differs from the published pin",
+        )
         downloaded[name] = content
-        graph_hashes[name] = sha256(content)
+        graph_hashes[name] = content_sha
     validate_graphs(pin, downloaded)
 
-    verified = load_json(staging / "verified.json") if (staging / "verified.json").is_file() else {}
-    require(verified.get("release_tag") == pin["release_tag"], "iroh staging was made from another release")
-    require(verified.get("binary_sha256") == pin["sha256"], "iroh staging provenance is stale")
-    require(verified.get("binding_sha256") == sha256(binding_data), "iroh staging wrapper provenance is stale")
-    require(verified.get("support_sha256") == sha256(support_data), "iroh staging support provenance is stale")
-    require(verified.get("manifest_sha256") == sha256(manifest_data), "iroh staging manifest provenance is stale")
-    require(verified.get("graph_sha256") == graph_hashes, "iroh staging feature-graph provenance is stale")
-    return {"release_tag": pin["release_tag"], "binary_sha256": pin["sha256"], "binding_sha256": sha256(binding_data), "support_sha256": sha256(support_data)}
+    _verify_provenance_file(
+        staging,
+        pin,
+        binding_sha=binding_sha,
+        support_sha=support_sha,
+        manifest_sha=manifest_sha,
+        graph_hashes=graph_hashes,
+    )
+    return {
+        "release_tag": pin["release_tag"],
+        "binary_sha256": pin["sha256"],
+        "binding_sha256": binding_sha,
+        "support_sha256": support_sha,
+    }
 
 
 def stage(staging: Path, pin_path: Path = PIN_PATH) -> None:
     pin = load_pin(pin_path)
-    names = (BINARY_NAME, SUPPORT_NAME, BINDING_NAME, MANIFEST_NAME, *GRAPH_NAMES)
-    downloaded = {name: download(asset(pin, name), limit=MAX_BINARY_BYTES if name == BINARY_NAME else MAX_TOTAL_BYTES) for name in names}
-    validate_binary(downloaded[BINARY_NAME])
+    asset_specs = _validated_assets(pin)
+    if staging.is_dir() and not staging.is_symlink():
+        try:
+            verify_local(staging, pin)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError, zipfile.BadZipFile) as error:
+            print(f"cached iroh staging rejected ({error}); re-staging {pin['release_tag']}", file=sys.stderr)
+        else:
+            print(f"reused verified published iroh Apple artifact {pin['release_tag']} in {staging}")
+            return
+
+    downloaded: dict[str, bytes] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(DOWNLOAD_WORKERS, len(asset_specs))) as executor:
+        futures = {
+            name: executor.submit(download, item, limit=limit)
+            for name, item, limit in asset_specs
+        }
+        for name, _, _ in asset_specs:
+            downloaded[name] = futures[name].result()
+
+    binary_members = validate_binary(downloaded[BINARY_NAME])
     support_members = archive_members(downloaded[SUPPORT_NAME], label="support archive")
     require(support_members.get(BINDING_NAME) == downloaded[BINDING_NAME], "published wrapper differs from the support archive")
     validate_graphs(pin, {MANIFEST_NAME: downloaded[MANIFEST_NAME], **{name: downloaded[name] for name in GRAPH_NAMES}})
-    if staging.exists():
-        shutil.rmtree(staging)
+
+    _remove_staging(staging)
     staging.mkdir(parents=True)
-    (staging / BINARY_NAME).write_bytes(downloaded[BINARY_NAME])
-    (staging / BINDING_NAME).write_bytes(downloaded[BINDING_NAME])
-    (staging / SUPPORT_NAME).write_bytes(downloaded[SUPPORT_NAME])
-    (staging / MANIFEST_NAME).write_bytes(downloaded[MANIFEST_NAME])
-    for name in GRAPH_NAMES:
+    for name in ASSET_NAMES:
         (staging / name).write_bytes(downloaded[name])
-    binary_members = validate_binary(downloaded[BINARY_NAME])
     for name, content in binary_members.items():
         path = staging / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
-    (staging / "verified.json").write_text(json.dumps({
+
+    asset_items = {name: item for name, item, _ in asset_specs}
+    (staging / VERIFIED_NAME).write_text(json.dumps({
         "schema_version": 1,
         "release_tag": pin["release_tag"],
         "binary_sha256": pin["sha256"],
@@ -264,7 +412,7 @@ def stage(staging: Path, pin_path: Path = PIN_PATH) -> None:
         "manifest_sha256": sha256(downloaded[MANIFEST_NAME]),
         "graph_sha256": {name: sha256(downloaded[name]) for name in GRAPH_NAMES},
     }, indent=2, sort_keys=True) + "\n")
-    verify_local(staging, pin)
+    _verify_staged_readback(staging, pin, asset_items, downloaded, binary_members)
     print(f"staged published iroh Apple artifact {pin['release_tag']} in {staging}")
 
 

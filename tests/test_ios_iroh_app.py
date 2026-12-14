@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import urllib.error
 import zipfile
+
+import pytest
 
 
 SCRIPT = Path(__file__).parents[1] / "ios/scripts/prepare_iroh_app.py"
@@ -330,3 +333,143 @@ def test_product_verifier_phase_propagates_pending_pin_failure(tmp_path):
     )[0]
     assert "IrohLib" not in notification
     assert "Iroh.xcframework" not in notification
+
+
+def _make_asset_bundle(tmp_path: Path) -> tuple[dict, Path, dict[str, bytes]]:
+    seed = make_staging(tmp_path / "seed")
+    pin = pin_for(seed)
+    pin_path = tmp_path / "release.json"
+    pin_path.write_text(json.dumps(pin), encoding="utf-8")
+    assets_by_url = {
+        pin["assets"][name]["url"]: (seed / name).read_bytes()
+        for name in app.ASSET_NAMES
+    }
+    return pin, pin_path, assets_by_url
+
+
+def test_stage_reuses_verified_staging_without_downloading(tmp_path, monkeypatch, capsys):
+    staging = make_staging(tmp_path)
+    pin = pin_for(staging)
+    pin_path = tmp_path / "release.json"
+    pin_path.write_text(json.dumps(pin), encoding="utf-8")
+
+    def fail_download(item: dict, *, limit: int) -> bytes:
+        raise AssertionError(f"download should not run on verified cache hit: {item['url']}")
+
+    monkeypatch.setattr(app, "download", fail_download)
+    app.stage(staging, pin_path=pin_path)
+
+    captured = capsys.readouterr()
+    assert f"reused verified published iroh Apple artifact {pin['release_tag']}" in captured.out
+    assert captured.err == ""
+    assert app.verify_local(staging, pin)["release_tag"] == pin["release_tag"]
+
+
+@pytest.mark.parametrize("tamper", [
+    "extracted_file",
+    "extra_framework_file",
+    "extra_framework_dir",
+    "tampered_zip",
+    "stale_verified_json",
+    "corrupt_verified_json",
+    "stray_top_level_file",
+    "top_level_symlink",
+    "framework_symlink",
+    "staging_is_symlink",
+])
+def test_stage_rejects_tampered_cache_and_restages_cleanly(tmp_path, monkeypatch, capsys, tamper):
+    pin, pin_path, assets_by_url = _make_asset_bundle(tmp_path)
+    staging = make_staging(tmp_path / "cached")
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir()
+    victim_sentinel = victim_dir / "keep.txt"
+    victim_sentinel.write_text("untouched", encoding="utf-8")
+
+    if tamper == "extracted_file":
+        (staging / "Iroh.xcframework/ios-arm64/libiroh_ffi.a").write_bytes(b"evil00")
+    elif tamper == "extra_framework_file":
+        (staging / "Iroh.xcframework/extra.txt").write_bytes(b"extra")
+    elif tamper == "extra_framework_dir":
+        (staging / "Iroh.xcframework/extra-dir").mkdir()
+    elif tamper == "tampered_zip":
+        (staging / app.BINARY_NAME).write_bytes(b"not-a-valid-zip")
+    elif tamper == "stale_verified_json":
+        stale = json.loads((staging / "verified.json").read_text(encoding="utf-8"))
+        stale["release_tag"] = "iroh-apple-v0.0.1-1"
+        (staging / "verified.json").write_text(json.dumps(stale), encoding="utf-8")
+    elif tamper == "corrupt_verified_json":
+        (staging / "verified.json").write_text("{broken json", encoding="utf-8")
+    elif tamper == "stray_top_level_file":
+        (staging / "stray.swift").write_text("// untrusted\n", encoding="utf-8")
+    elif tamper == "top_level_symlink":
+        external = tmp_path / "external.swift"
+        external.write_bytes((staging / app.BINDING_NAME).read_bytes())
+        (staging / app.BINDING_NAME).unlink()
+        (staging / app.BINDING_NAME).symlink_to(external)
+    elif tamper == "framework_symlink":
+        target = staging / "Iroh.xcframework/ios-arm64/libiroh_ffi.a"
+        external = tmp_path / "external.a"
+        external.write_bytes(target.read_bytes())
+        target.unlink()
+        target.symlink_to(external)
+    elif tamper == "staging_is_symlink":
+        shutil.rmtree(staging)
+        staging.symlink_to(victim_dir)
+
+    # First verify fail-closed when the cache is tampered and network download fails.
+    def blocked_download(item: dict, *, limit: int) -> bytes:
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(app, "download", blocked_download)
+    with pytest.raises(urllib.error.URLError, match="offline"):
+        app.stage(staging, pin_path=pin_path)
+
+    downloaded_urls: list[str] = []
+
+    def fake_download(item: dict, *, limit: int) -> bytes:
+        downloaded_urls.append(item["url"])
+        return assets_by_url[item["url"]]
+
+    monkeypatch.setattr(app, "download", fake_download)
+    app.stage(staging, pin_path=pin_path)
+
+    assert set(downloaded_urls) == set(assets_by_url)
+    assert not staging.is_symlink()
+    assert victim_sentinel.read_text(encoding="utf-8") == "untouched"
+    assert f"staged published iroh Apple artifact {pin['release_tag']}" in capsys.readouterr().out
+    assert app.verify_local(staging, pin)["release_tag"] == pin["release_tag"]
+
+
+def test_cold_miss_stage_decompresses_binary_once_and_verifies_disk_readback(tmp_path, monkeypatch, capsys):
+    pin, pin_path, assets_by_url = _make_asset_bundle(tmp_path)
+    staging = tmp_path / "cold-miss"
+
+    real_validate_binary = app.validate_binary
+    validate_calls = 0
+
+    def counting_validate_binary(data: bytes) -> dict[str, bytes]:
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate_binary(data)
+
+    monkeypatch.setattr(app, "validate_binary", counting_validate_binary)
+    monkeypatch.setattr(app, "download", lambda item, *, limit: assets_by_url[item["url"]])
+
+    app.stage(staging, pin_path=pin_path)
+
+    assert validate_calls == 1
+    assert f"staged published iroh Apple artifact {pin['release_tag']}" in capsys.readouterr().out
+    assert app.verify_local(staging, pin)["release_tag"] == pin["release_tag"]
+
+    # Even with single-pass decompression, disk corruption during staging must fail closed.
+    corrupt_staging = tmp_path / "corrupt-write"
+    real_write_bytes = Path.write_bytes
+
+    def corrupting_write_bytes(self: Path, data: bytes) -> int:
+        if self.name == "libiroh_ffi.a" and corrupt_staging in self.parents:
+            return real_write_bytes(self, b"X" * len(data))
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", corrupting_write_bytes)
+    with pytest.raises(ValueError, match="staged xcframework file differs"):
+        app.stage(corrupt_staging, pin_path=pin_path)
