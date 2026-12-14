@@ -11,7 +11,7 @@ from core.audio_asr import (
     append_audio_transcripts_to_message,
     format_audio_transcript_echo,
 )
-from core.agent_input import AgentInputMetadata, harness_hints, harness_label, is_voice_input
+from core.agent_input import AgentInputMetadata, harness_hints, harness_label, is_voice_input, is_workbench_owner
 from core.input_source import source_label
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
@@ -1611,12 +1611,13 @@ class MessageHandler(BaseHandler):
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec))
+        metadata = (context.platform_specific or {}).get("message_metadata")
         return AgentInputMetadata(
             user_id=context.user_id,
             user_name=await self._input_user_name(context),
-            # The durable Delivery's own metadata (``SessionTurnManager._hydrate_delivery_context``).
-            voice=is_voice_input((context.platform_specific or {}).get("message_metadata")),
-            source=source_label((context.platform_specific or {}).get("message_metadata"), context.platform),
+            workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
+            voice=is_voice_input(metadata),
+            source=source_label(metadata, context.platform),
         )
 
     async def _input_user_name(self, context: MessageContext) -> str:

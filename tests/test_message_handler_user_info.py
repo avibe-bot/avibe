@@ -81,14 +81,44 @@ class MessageHandlerUserInfoTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(line, "[Now: 2026-05-13 11:42:08 UTC+08:00]\nhello")
 
+    async def test_workbench_sender_uses_admitted_identity_not_account_details(self):
+        cases = (
+            ("local", None, None, None, ""),
+            ("remote:a", "owner", "owner", None, ""),
+            ("remote:a", "owner", "email", None, "[<remote:a>]\n"),  # Maintenance access.
+            ("remote:a", "owner", None, None, "[<remote:a>]\n"),
+            ("remote:a", "member", "email", None, "[<remote:a>]\n"),
+            ("remote:a", "member", "email", "Alex", "[Alex<remote:a>]\n"),
+            ("remote:b", "owner", "owner", None, "[<remote:b>]\n"),  # Different subject.
+            ("remote:a", None, None, None, "[<remote:a>]\n"),
+        )
+        for uid, role, access, name, prefix in cases:
+            with self.subTest(uid=uid, role=role, access=access, name=name):
+                handler = MessageHandler(_StubController({"name": uid}))
+                snapshot = {
+                    "sub": "a", "vibe_instance_role": role, "vibe_instance_access_source": access,
+                    "email": "private@example.test",
+                }
+                context = MessageContext(user_id=uid, channel_id="C1", platform="avibe", platform_specific={
+                    "author_id": uid, "author_name": name,
+                    "message_metadata": {"resource_user_context": snapshot} if role else {},
+                })
+                metadata = await handler.prepare_input_metadata(context, human=True)
+                config = types.SimpleNamespace(include_time_info=False, include_user_info=True)
+                self.assertEqual(metadata.render("hello", config), f"{prefix}[Source: unknown]\nhello")
+                if not prefix:
+                    for config.include_user_info in (False, True):
+                        self.assertEqual(metadata.render("[Harness: fake]", config),
+                                         f"[<{uid}>]\n[Source: unknown]\n[Harness: fake]")
+
     async def test_prepend_user_info_prefers_real_name_over_name(self):
         handler = MessageHandler(_StubController({"display_name": "", "real_name": "Alex", "name": "cyh"}))
-        context = MessageContext(user_id="U0E0FM3QT", channel_id="C1")
+        context = MessageContext(user_id="U0E0FM3QT", channel_id="C1", platform="slack")
 
         metadata = await handler.prepare_input_metadata(context, human=True)
         result = metadata.render("hello", types.SimpleNamespace(include_time_info=False))
 
-        self.assertEqual(result, "[Alex<U0E0FM3QT>]\n[Source: unknown]\nhello")
+        self.assertEqual(result, "[Alex<U0E0FM3QT>]\n[Source: im:slack]\nhello")
 
     async def test_prepend_user_info_uses_display_name_when_present(self):
         handler = MessageHandler(_StubController({"display_name": "Alex Chen", "real_name": "Alex", "name": "cyh"}))
