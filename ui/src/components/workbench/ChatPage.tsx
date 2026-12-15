@@ -1105,7 +1105,8 @@ export const ChatPage: React.FC = () => {
   // What the server holds apart from the queue proper: typed messages whose delivery stayed
   // unconfirmed after their Turn ended. They hold nothing back, so nothing below treats them as queued.
   const heldQueue = useMemo(() => queue.filter((row) => !isUnconfirmedRow(row)), [queue]);
-  const unconfirmedRows = useMemo(() => queue.filter(isUnconfirmedRow), [queue]);
+  const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const unconfirmedRows = useMemo(() => queue.filter((row) => isUnconfirmedRow(row) && !resendingIds.has(row.id)), [queue, resendingIds]);
   const [sendingQueueNow, setSendingQueueNow] = useState(false);
   // Each send-now invocation owns its completion state. A request can survive
   // navigation away and back to the same session, so the session id alone is
@@ -2825,7 +2826,7 @@ export const ChatPage: React.FC = () => {
       attachments?: ComposerAttachment[],
       metadata?: Record<string, unknown>,
       references?: MentionReference[],
-      { fromComposer = false }: { fromComposer?: boolean } = {},
+      { fromComposer = false, onAccepted }: { fromComposer?: boolean; onAccepted?: () => void } = {},
     ) => {
       if (!writable) return false;
       // NB: no ``working`` guard — sending WHILE a turn runs is the queue
@@ -3035,6 +3036,8 @@ export const ChatPage: React.FC = () => {
         // belongs to the previous session — don't append it / mutate working /
         // error on the chat they moved to (Codex P2). The turn still ran for the
         // original session; its rows live there.
+        // The instance holds this message now, whatever page the reader is on.
+        onAccepted?.();
         if (sessionId !== sessionIdRef.current) return;
         if (body?.already_answered) {
           // A duplicate quick-reply the backend already had (stale tab / missed
@@ -3409,25 +3412,35 @@ export const ChatPage: React.FC = () => {
 
   // Send again, on an unconfirmed typed message: its words and files go out as an ordinary new
   // message (queued or steered by the Session's usual rules), and only once the server has taken
-  // that one does the old row go. A failed send keeps the row, so the words are never in neither.
+  // that one does the old row go. Until then the row is hidden, not removed: any other outcome
+  // (a refused or failed send, a failed read) shows it again, so the words are never in neither place.
+  const resendingRef = useRef(new Set<string>());
+  const setResending = useCallback((id: string, on: boolean) => {
+    if (on) resendingRef.current.add(id);
+    else resendingRef.current.delete(id);
+    setResendingIds(new Set(resendingRef.current));
+  }, []);
   const sendUnconfirmedAgain = useCallback(
     async (item: WorkbenchMessage) => {
       const sid = sessionId;
-      if (!sid) return;
+      if (!sid || resendingRef.current.has(item.id)) return;
       const { text, attachments, references } = resendParts(item);
-      setQueue((prev) => prev.filter((m) => m.id !== item.id));
-      const sent = await sendMessage(text, attachments, undefined, references);
-      if (sent === false) {
-        if (sessionIdRef.current === sid) void refreshQueue();
-        return;
-      }
+      setResending(item.id, true);
+      let accepted = false;
       try {
-        await api.removeQueuedMessage(sid, item.id);
-      } catch {
-        if (sessionIdRef.current === sid) void refreshQueue();
+        await sendMessage(text, attachments, undefined, references, { onAccepted: () => { accepted = true; } });
+        if (!accepted) return;
+        try {
+          await api.removeQueuedMessage(sid, item.id);
+          setQueue((prev) => prev.filter((m) => m.id !== item.id));
+        } catch {
+          if (sessionIdRef.current === sid) void refreshQueue();
+        }
+      } finally {
+        setResending(item.id, false);
       }
     },
-    [api, sessionId, sendMessage, refreshQueue],
+    [api, sessionId, sendMessage, refreshQueue, setResending],
   );
 
   // Pull a queued message back into the composer (to edit / resend) and drop it

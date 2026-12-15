@@ -42,7 +42,6 @@ const UnconfirmedRow: React.FC<{
   };
   return (
     <div
-      role="status"
       data-unconfirmed-row="true"
       className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 rounded-xl border border-cyan/25 bg-cyan/[0.04] px-3.5 py-3 backdrop-blur-xl md:gap-y-0.5 md:py-2.5"
     >
@@ -65,7 +64,7 @@ const UnconfirmedRow: React.FC<{
       >
         {words}
       </p>
-      <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
+      <span role="status" className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
         <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
         <span className="min-w-0">{t('chat.queue.unconfirmed.status')}</span>
       </span>

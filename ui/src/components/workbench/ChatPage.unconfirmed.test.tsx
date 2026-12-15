@@ -334,18 +334,45 @@ describe('an unconfirmed typed message', () => {
       expect.objectContaining({ token: 'tok1', name: 'limits.png', mime: 'image/png', kind: 'image', url: '/api/media/tok1' }),
     ]);
 
+    // A queue read that lands while the send is out (the server still lists the row) does not bring it back.
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+
     await act(async () => answer({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) }));
     expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
   });
 
-  it('stays when the new message could not be sent', async () => {
+  it('stays when the new message could not be sent, even when the queue cannot be read', async () => {
     mocks.apiFetch.mockResolvedValue({ ok: false, status: 500, json: async () => ({ error: 'boom' }) });
+    mount([unconfirmed()]);
+
+    await screen.findByText('also add the concurrency limits');
+    mocks.api.listSessionQueue.mockRejectedValue(new Error('offline'));
+    await act(async () => sendsAgain().click());
+
+    expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
+    expect(await screen.findByText('also add the concurrency limits')).toBeTruthy();
+  });
+
+  it('stays when the session was archived meanwhile (nothing was sent)', async () => {
+    mocks.apiFetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: { code: 'session_archived' }, code: 'session_archived' }) });
     mount([unconfirmed()]);
 
     await screen.findByText('also add the concurrency limits');
     await act(async () => sendsAgain().click());
 
     expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
-    expect(await screen.findByText('also add the concurrency limits')).toBeTruthy();
+  });
+
+  it('is not the queue head: Send now acts on the queued message beside it', async () => {
+    mocks.api.sendQueuedNow.mockResolvedValue({ ok: true, status: 'sent' });
+    mount([unconfirmed(), row('q1', { text: 'next step' })]);
+
+    await screen.findByText('next step');
+    await act(async () => screen.getByRole('button', { name: 'chat.queue.sendNow' }).click());
+
+    expect(mocks.api.sendQueuedNow).toHaveBeenCalledWith(SESSION, 'q1');
   });
 });
