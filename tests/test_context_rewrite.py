@@ -58,7 +58,10 @@ def test_owner_only_web_and_ipc_default_off(preview_host, session, engine, tmp_p
     if role != "owner":
         for method, path in [(client.get, SETTING), (client.put, SETTING), *((client.post, route) for route in routes)]:
             denied = method(path, **options)
-            assert denied.status_code == 403 and denied.get_json()["code"] == "not_owner"
+            assert denied.status_code == 403 and denied.get_json() == {
+                "ok": False, "error": "instance_access_forbidden", "required_role": "owner",
+                "code": "not_owner", "message": "Only the instance owner can do this.",
+            }
         boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
         assert "context_rewrite" not in boot
         ipc.assert_not_called()
@@ -69,7 +72,12 @@ def test_owner_only_web_and_ipc_default_off(preview_host, session, engine, tmp_p
     }
     assert client.put(SETTING, json={"enabled": 1}, **options).status_code == 400
     for route in routes:
-        assert client.post(route, json={}, **options).get_json()["code"] == "feature_off"
+        refused = client.post(route, json={}, **options)
+        assert refused.status_code == 409 and refused.get_json() == {
+            "ok": False, "code": "feature_off", "switch": "context-rewrite",
+            "message": "Context rewrite is off. It is turned on in Settings › Experimental › Context rewrite. "
+                       "Do not turn it on unless the user asked.",
+        }
     ipc.assert_not_called()
     assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
     assert client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()["context_rewrite"] == {
@@ -99,13 +107,35 @@ def test_owner_only_web_and_ipc_default_off(preview_host, session, engine, tmp_p
     proposal = {"base_head": response.get_json()["base_head"],
                 "changes": [{"op": "insert", "before": None, "role": "user", "text": "new"}]}
     refused = client.post(routes[3], json=proposal, **options)
-    assert refused.status_code == 409 and refused.get_json()["code"] == "needs_restore_points"
+    assert refused.status_code == 409 and refused.get_json() == {
+        "ok": False, "code": "needs_restore_points", "switch": "restore-points",
+        "message": "Saving a rewrite needs Restore points on (Settings › Experimental › Restore points): "
+                   "it saves one first.",
+    }
     build.assert_not_called()
     with monkeypatch.context() as dormant:
         dormant.setattr(api, "CONTEXT_EDIT_ENABLED", False)
         assert client.post(routes[3], json=body, **options).get_json()["code"] == "feature_off"
     assert client.put(SETTING, json={"enabled": False}, **options).get_json() == {"enabled": False}
     assert asyncio.run(request(preview_host, session))["code"] == "feature_off"
+
+
+@pytest.mark.parametrize("family,action", [("context-rewrite", "save"), ("restore-points", "return")])
+def test_editor_web_refusals_from_controller(engine, session, tmp_path, monkeypatch, family, action):
+    client, options = _client(tmp_path, "owner")
+    assert client.put(f"/api/settings/experimental/{family}", json={"enabled": True}, **options).status_code == 200
+    ipc = AsyncMock()
+    monkeypatch.setattr(internal_client, family.replace("-", "_"), ipc)
+    for code, status, fields in [
+        ("busy", 409, {"message": "This conversation is running a Turn. Edits wait until it is idle; "
+                                  "you cannot change the conversation you are running in."}),
+        ("stale_head", 409, {"message": "The conversation changed since you listed it. List it again and redo the change."}),
+        ("not_owner", 403, {"message": "Only the instance owner can do this."}),
+        ("not_found", 404, {}),
+    ]:
+        ipc.return_value = {"ok": False, "code": code, "message": "private controller detail"}
+        response = client.post(f"/api/sessions/{session}/{family}/{action}", json={}, **options)
+        assert response.status_code == status and response.get_json() == {"ok": False, "code": code, **fields}
 
 
 async def test_detached_public_order_private_search_and_parallel_pair(editor, engine, session, monkeypatch):
