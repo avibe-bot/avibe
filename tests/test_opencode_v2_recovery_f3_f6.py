@@ -5452,7 +5452,7 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("evidence", ["late", "unavailable", "successor"])
+@pytest.mark.parametrize("evidence", ["late", "paged", "unavailable", "successor"])
 def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatch, evidence):
     """A lost human receipt after ordinary completion must not fence the next queued message.
     The live poll test retains its request session, which a controller restart loses.
@@ -5468,12 +5468,37 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
     )
 
     async def run():
+        if evidence == "paged":
+            # A full usable newest page hides an exact receipt after the poll is gone.
+            cursors = []
+
+            async def history(req):
+                cursor = req.query.get("cursor")
+                cursors.append(cursor)
+                if not cursor:
+                    rows = [{"id": f"answer_{n}", "type": "assistant"} for n in range(200)]
+                    return web.json_response({"data": rows, "cursor": {"next": "older"}})
+                return web.json_response({"data": [{"id": ATTEMPT_MSG_ID, "type": "user"}],
+                                          "cursor": {"next": "unrelated"}})
+
+            routes = [
+                ("GET", f"/api/session/{native}/inbox", lambda _: web.json_response({"data": []})),
+                ("GET", f"/api/session/{native}/message", history),
+            ]
+            async with _loopback_v2_client(routes, generation_id="new") as client:
+                await recover(client)
+            assert cursors == [None, "older"]
+            return
         server = SimpleNamespace(protocol=PROTOCOL_V1, generation_id="new", active_run_sessions=set())
         server.list_messages = AsyncMock(return_value=[
             {"info": {"id": ATTEMPT_MSG_ID, "role": "user"}, "parts": []},
         ])
         if evidence == "unavailable":
             server.list_messages.side_effect = TimeoutError()
+        await recover(server)
+
+    async def recover(server):
+        accepted = evidence in {"late", "paged"}
         h = _build_restore_harness({}, server, monkeypatch)
         agent = h.agent
         agent.controller.session_turns = turns
@@ -5505,7 +5530,7 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
         notify = restarted.controller.emit_agent_message = AsyncMock(return_value="notice")
         from sqlalchemy import update
         from storage.models import session_turns
-        if evidence != "late":
+        if not accepted:
             await restarted._recover_steer_attempts(sid, service_restart=True)
             notify.assert_not_awaited()
         with engine.begin() as conn:
@@ -5517,9 +5542,9 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
         assert not await restarted.recover_runtime_delivery_observation(obs)
         with engine.connect() as conn:
             row = store.get_delivery(conn, "follow")
-            assert row["state"] == ("accepted" if evidence == "late" else "retired")
+            assert row["state"] == ("accepted" if accepted else "retired")
             assert store.get_turn(conn, turn)["state"] == "terminal"
-            if evidence != "late":
+            if not accepted:
                 assert "unknown" in row["delivery_history_json"] and row["dispatch_text"] == "same"
             assert store.get_delivery(conn, "later")["state"] in {"queued", "claimed"}
             if not starts:
@@ -5527,7 +5552,7 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
         assert all(text == "later" for _, text in starts)
         if evidence == "successor":
             server.list_messages.assert_not_awaited()
-        if evidence == "late":
+        if accepted:
             notify.assert_not_awaited()
         else:
             notify.assert_awaited_once()

@@ -108,6 +108,7 @@ from .server import (
     OpenCodePromptRejectedError,
     OpenCodeRuntimeConfigInvalidError,
     list_session_messages,
+    native_message_id_for_attempt,
     native_part_id_for_attempt,
     writes_stable_v1_message_id,
     other_runtimes_live_records,
@@ -2935,8 +2936,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 server,
                 native_session_id,
                 directory,
-                stop_at_ids=boundary_ids,
-                tail_only=boundary_ids is None,
+                # After terminal cleanup there may be no poll boundary. The
+                # attempt itself ends pagination and remains eligible evidence.
+                stop_at_ids=boundary_ids or {native_message_id_for_attempt(request.attempt_id)},
             )
         except Exception as exc:  # noqa: BLE001 - absence is not negative proof
             return steer_result(
