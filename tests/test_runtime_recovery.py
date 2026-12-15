@@ -798,7 +798,7 @@ async def test_cancel_resumes_queued_successor_after_runtime_gone(
     started: list[str] = []
     resumed: list[str] = []
 
-    def _terminalize(turn_id: str, *_args, **_kwargs):
+    async def _terminalize(turn_id: str, *_args, **_kwargs):
         assert turn_id == "trn-owner"
         return {"changed": True, "successor_turn_id": "trn-successor"}
 
@@ -809,7 +809,7 @@ async def test_cancel_resumes_queued_successor_after_runtime_gone(
     async def _resume(session_id: str) -> None:
         resumed.append(session_id)
 
-    manager._terminalize_durable_turn = _terminalize
+    manager._terminalize_durable_turn_async = _terminalize
     manager._start_persisted_turn = _start
     manager._resume_post_terminal = _resume
     result = await manager.cancel("ses-queue")

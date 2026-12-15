@@ -4137,26 +4137,26 @@ def test_adapter_not_active_race_resumes_exact_linked_successor(
             return False
 
         manager.controller.command_handler.handle_stop = not_active
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
         competing_terminal_written = False
 
-        def terminalize_with_competing_result(candidate, outcome, **kwargs):
+        async def terminalize_with_competing_result(candidate, outcome, **kwargs):
             nonlocal competing_terminal_written
             if kwargs.get("settled_by") == "adapter_not_active":
                 assert competing_terminal_written is False
                 competing_terminal_written = True
-                won = original_terminalize(
+                won = await original_terminalize(
                     candidate,
                     "canceled",
                     settled_by=SETTLED_BY_STOPPED,
                     evidence_kind="competing_terminal_result",
                 )
                 assert won["successor_turn_id"]
-            return original_terminalize(candidate, outcome, **kwargs)
+            return await original_terminalize(candidate, outcome, **kwargs)
 
         monkeypatch.setattr(
             manager,
-            "_terminalize_durable_turn",
+            "_terminalize_durable_turn_async",
             terminalize_with_competing_result,
         )
         started: list[str] = []
@@ -4212,26 +4212,26 @@ def test_adapter_not_active_runner_cleanup_starts_linked_successor_once(
             return False
 
         manager.controller.command_handler.handle_stop = not_active
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
         competing_terminal_written = False
 
-        def terminalize_with_competing_result(candidate, outcome, **kwargs):
+        async def terminalize_with_competing_result(candidate, outcome, **kwargs):
             nonlocal competing_terminal_written
             if kwargs.get("settled_by") == "adapter_not_active":
                 assert competing_terminal_written is False
                 competing_terminal_written = True
-                won = original_terminalize(
+                won = await original_terminalize(
                     candidate,
                     "canceled",
                     settled_by=SETTLED_BY_STOPPED,
                     evidence_kind="competing_terminal_result",
                 )
                 assert won["successor_turn_id"]
-            return original_terminalize(candidate, outcome, **kwargs)
+            return await original_terminalize(candidate, outcome, **kwargs)
 
         monkeypatch.setattr(
             manager,
-            "_terminalize_durable_turn",
+            "_terminalize_durable_turn_async",
             terminalize_with_competing_result,
         )
         started: list[str] = []
@@ -4369,14 +4369,14 @@ def test_recovery_consumes_persisted_not_active_stop_receipt(managers) -> None:
         manager.controller.command_handler.handle_stop = AsyncMock(
             side_effect=not_active
         )
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
 
-        def crash_after_receipt(*args, **kwargs):
+        async def crash_after_receipt(*args, **kwargs):
             if kwargs.get("evidence_kind") == "stop_not_active":
                 raise OSError("crash after Stop receipt commit")
-            return original_terminalize(*args, **kwargs)
+            return await original_terminalize(*args, **kwargs)
 
-        manager._terminalize_durable_turn = crash_after_receipt
+        manager._terminalize_durable_turn_async = crash_after_receipt
         with pytest.raises(OSError, match="Stop receipt"):
             await manager.deliver(
                 DeliveryRequest(
@@ -9824,9 +9824,9 @@ async def test_agent_initiated_continuation_materializes_as_hidden_turn_input(
             "settles_run": True,
         },
     )
+    holder = manager.in_flight["ses_fsm"].task
     sink["done_event"].set()
-    for _ in range(4):
-        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(holder, return_exceptions=True), 5)
     with engine.connect() as conn:
         turn = delivery_store.get_turn(
             conn,
