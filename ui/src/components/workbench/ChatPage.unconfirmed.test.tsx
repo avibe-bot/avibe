@@ -201,7 +201,7 @@ vi.mock('./Composer', async () => {
 
 import { ChatPage } from './ChatPage';
 
-const SESSION = 'ses_unc';
+const SESSION = 'sesunc0000001'; // an ordinary chat: `ses_<handle>` ids are a Bot's conversation
 const idle: SessionRuntimeState = {
   in_flight: false,
   foreground: 'idle',
@@ -288,7 +288,7 @@ describe('a steer without a receipt yet', () => {
     await screen.findByText('also add the concurrency limits');
     expect(screen.getByText('chat.pendingSend.sending')).toBeTruthy();
     expect(document.querySelector('[data-unconfirmed-row="sending"]')).not.toBeNull();
-    expect(screen.queryByRole('button', { name: 'chat.unconfirmed.sendAgain' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ })).toBeNull();
     expect(document.querySelector('[data-queue-batch]')).toBeNull();
     expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
   });
@@ -298,6 +298,43 @@ describe('a steer without a receipt yet', () => {
 
     await screen.findByText('next step');
     expect((screen.getByRole('button', { name: 'chat.queue.sendingNow' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('the steer rows and the rest of the page', () => {
+  it("draws another source's steer in the strip, not as the person's sending row", async () => {
+    mount([row('h1', { state: 'reconciling_steer', source: 'harness', author: 'harness', type: 'harness', text: 'watch result' })]);
+
+    await screen.findByText('watch result');
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(screen.queryByText('chat.pendingSend.sending')).toBeNull();
+  });
+
+  it('draws a sending row once when the transcript already shows the same message', async () => {
+    const meta = { client_message_id: 'c1' };
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      session: { id: SESSION, title: 'Research', status: 'active', agent_name: 'vibey', agent_backend: 'vibey' } as WorkbenchSession,
+      capabilities: { can_chat: true },
+      agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief],
+      default_agent_name: 'vibey',
+      config: { ui: {} },
+      messages: [row('m1', { type: 'user', state: undefined, metadata: meta })],
+      next_after_id: null,
+      next_before_id: null,
+      turn_state: idle,
+      queued: [row('s1', { state: 'reconciling_steer', metadata: meta })],
+      draft: { text: '', updated_at: null },
+    });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [row('s1', { state: 'reconciling_steer', metadata: meta })] });
+    render(
+      <MemoryRouter initialEntries={[`/chat/${SESSION}`]}>
+        <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
+      </MemoryRouter>,
+    );
+
+    await screen.findByText('also add the concurrency limits');
+    expect(screen.getAllByText('also add the concurrency limits')).toHaveLength(1);
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
   });
 });
 

@@ -5,8 +5,11 @@ import type { MentionReference } from './mentions';
 /** The server's marker for a typed message whose Turn ended with its delivery unconfirmed. */
 export const isUnconfirmedRow = (row: WorkbenchMessage) => row.unconfirmed === true;
 
-/** A steer whose receipt is not known yet: drawn as sending, with nothing to do. */
-export const isSendingRow = (row: WorkbenchMessage) => row.state === 'reconciling_steer';
+/** The person's own steer whose receipt is not known yet: drawn as sending, with nothing to do.
+ *  Another source's (a Task's, a Watch's) stays in the queue strip, under its fence and hiding rules. */
+export const isSendingRow = (row: WorkbenchMessage) => (
+  row.state === 'reconciling_steer' && (row.source ?? row.author) === 'user'
+);
 
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 

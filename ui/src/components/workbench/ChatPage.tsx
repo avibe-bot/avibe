@@ -1109,7 +1109,7 @@ export const ChatPage: React.FC = () => {
   const heldQueue = useMemo(() => queue.filter((row) => !isUnconfirmedRow(row)), [queue]);
   const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
   const unconfirmedRows = useMemo(
-    () => queue.filter((row) => (isUnconfirmedRow(row) || isSendingRow(row)) && !resendingIds.has(row.id)),
+    () => queue.filter((row) => isUnconfirmedRow(row) && !resendingIds.has(row.id)),
     [queue, resendingIds],
   );
   const [sendingQueueNow, setSendingQueueNow] = useState(false);
@@ -1276,6 +1276,10 @@ export const ChatPage: React.FC = () => {
     move: movePendingSend,
     settle: settlePendingSend,
   } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation });
+  // The person's own steers with no receipt yet, drawn as sending rows before the unconfirmed ones. They
+  // come from the strip's rows, which already leave out what the transcript shows.
+  const sendingRows = useMemo(() => stripRows.filter(isSendingRow), [stripRows]);
+  const steerRows = useMemo(() => [...sendingRows, ...unconfirmedRows], [sendingRows, unconfirmedRows]);
   const [sentRowFollow, setSentRowFollow] = useState(0);
   // Sends the server queued, by client id. Each keeps its pending row until its
   // message is shown elsewhere: in the queue strip (a queue read begun after it
@@ -4685,7 +4689,7 @@ export const ChatPage: React.FC = () => {
             holding pre-archive rows, and every button here writes: Send now POSTs
             the flush, Recall appends into the disabled composer. */}
         {writable && <PendingSendLine rows={undecidedSendRows} />}
-        {writable && <UnconfirmedRows rows={unconfirmedRows} onSendAgain={sendUnconfirmedAgain} onRemove={removeQueued} />}
+        {writable && <UnconfirmedRows rows={steerRows} onSendAgain={sendUnconfirmedAgain} onRemove={removeQueued} />}
         {writable && (
           <QueueStrip
             queue={queueRows}

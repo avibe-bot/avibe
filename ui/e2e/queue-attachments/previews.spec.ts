@@ -140,7 +140,7 @@ test('a queued image is visible, 20px, centred, and costs the row no height', as
     .toBeGreaterThan(0);
 });
 
-test('an unconfirmed image survives reload and can be inspected but not resent or removed', async ({ page }) => {
+test('a fenced head with an image survives reload, can be inspected, and cannot be sent or removed', async ({ page }) => {
   await page.goto('/e2e/queue-attachments/fixture.html?confirming');
   for (let visit = 0; visit < 2; visit += 1) {
     if (visit) await page.reload();
