@@ -77,7 +77,7 @@ def _message_created_at(message: Dict[str, Any]) -> Optional[float]:
 def _uses_legacy_message_ordering(version: Optional[str]) -> bool:
     match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(version or "").strip())
     if not match:
-        return True
+        return False
     parsed = tuple(int(part) for part in match.groups())
     return parsed < _OPENCODE_TIME_ORDERED_MESSAGES_VERSION
 
@@ -229,6 +229,16 @@ class OpenCodeSessionManager:
             return True, None
         if bool(fork.get("opencode_fork_empty_history")):
             return False, None
+        idle_id = str(fork.get("opencode_fork_after_idle_id") or "").strip()
+        if idle_id:
+            if getattr(server, "protocol", PROTOCOL_V1) != PROTOCOL_V2:
+                raise OpenCodeForkBoundaryUnavailableError(source_session_id)
+            point = await asyncio.to_thread(
+                OpenCodeNativeSessionProvider().fork_point_after_idle, source_session_id, idle_id
+            )
+            if not point.available:
+                raise OpenCodeForkBoundaryUnavailableError(source_session_id)
+            return True, point.message_id
         message_id = str(fork.get("opencode_fork_message_id") or "").strip()
         if message_id:
             if bool(fork.get("opencode_boundary_from_active_run")):
@@ -263,6 +273,7 @@ class OpenCodeSessionManager:
             self._current_running_fork_point,
             source_session_id,
             protocol=getattr(server, "protocol", None),
+            start_attempt_id=fork.get("opencode_fork_start_attempt_id"),
         )
         if point.available:
             return (False, None) if point.empty_history else (True, point.message_id)
@@ -288,11 +299,17 @@ class OpenCodeSessionManager:
         source_session_id: str,
         *,
         protocol: Optional[str] = None,
+        start_attempt_id: Optional[str] = None,
     ):
+        sessions = getattr(self._settings_manager, "sessions", self._settings_manager)
+        get_poll = getattr(sessions, "get_active_poll", None)
+        poll = get_poll(source_session_id) if protocol != PROTOCOL_V2 and callable(get_poll) else None
         return OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
             source_session_id,
             include_completed_assistant_tail=False,
             protocol=protocol,
+            start_attempt_id=start_attempt_id,
+            poll=poll,
         )
 
     def ensure_agent_session_id(self, request: AgentRequest, session_anchor: str) -> Optional[str]:
@@ -382,9 +399,11 @@ class OpenCodeSessionManager:
             return session_id
 
         runtime_version = await server.get_version()
+        if not runtime_version and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V1:
+            runtime_version = getattr(server, "binary_version", None)
         if not _uses_legacy_message_ordering(runtime_version):
             logger.info(
-                "OpenCode %s already uses time-ordered messages; leaving session %s unchanged",
+                "No legacy message ordering confirmed for OpenCode %s; leaving session %s unchanged",
                 runtime_version,
                 session_id,
             )
