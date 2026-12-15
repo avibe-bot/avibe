@@ -205,7 +205,16 @@ def register_device_channel_routes(app):
                     operation = {CLAIM_PATH: device_schedule.claim_once, PROGRESS_PATH: device_schedule.progress,
                                  RESULT_PATH: partial(device_schedule.result, on_link=remember_link)}[path]
                     if path == CLAIM_PATH:
-                        result = await _attached_claim(request, operation, token, data, open_source=open_paired_source, ticket=ticket)
+                        from vibe.ui_compat import g
+                        waiting_poll = type(data.get('wait_seconds')) is int and data['wait_seconds'] > 0
+                        try:
+                            result = await _attached_claim(request, operation, token, data, open_source=open_paired_source, ticket=ticket)
+                        except MobileError as err:
+                            if waiting_poll and err.code == 'poll_detached':
+                                g.api_expected_long_poll = True
+                            raise
+                        if waiting_poll:
+                            g.api_expected_long_poll = True
                     else:
                         result = await asyncio.to_thread(operation, token, data, open_source=open_paired_source)
                 elif path == LINK_PATH:

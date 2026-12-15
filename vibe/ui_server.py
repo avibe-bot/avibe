@@ -3511,7 +3511,7 @@ def add_api_timing_headers(response: Response) -> Response:
     elapsed_text = f"{elapsed_ms:.1f}"
     response.headers["Server-Timing"] = f"app;dur={elapsed_text}"
     response.headers["X-Vibe-Request-Ms"] = elapsed_text
-    if elapsed_ms >= SLOW_API_REQUEST_MS:
+    if elapsed_ms >= SLOW_API_REQUEST_MS and not getattr(g, "api_expected_long_poll", False):
         payload_size = response.headers.get("Content-Length")
         graph_stages = getattr(g, "graph_stage_seconds", None)
         # Server-side only: pre-authorization stages reflect work on the
