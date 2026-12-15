@@ -695,8 +695,8 @@ def test_migration_scan_rejects_secret_host_labels_and_keeps_real_routes_private
                     "hdr-source": {
                         "options": {
                             "headers": {
-                                "X-Access": "abcd",
-                                "X-Access-Short": "a9b2",
+                                "X-Access": "qrst",
+                                "X-Access-Short": "q9r2",
                                 "X-Custom-Dotted": "tok.123",
                                 "X-Custom-Root": "rootlbl",
                                 "X-Custom-Tld": "tldlbl",
@@ -717,14 +717,14 @@ def test_migration_scan_rejects_secret_host_labels_and_keeps_real_routes_private
                     },
                 },
                 "providers": {
-                    "openai": {"settings": {"baseURL": "https://abcd.relay.example/v1"}},
-                    "anthropic": {"settings": {"baseURL": "https://relay.abcd/v1"}},
+                    "openai": {"settings": {"baseURL": "https://qrst.relay.example/v1"}},
+                    "anthropic": {"settings": {"baseURL": "https://relay.qrst/v1"}},
                     "deepseek": {"settings": {"baseURL": "https://gw-tok.123-end.relay.example/v1"}},
                     "openrouter": {"settings": {"baseURL": "https://api.tok.123/v1"}},
                     "google": {"settings": {"baseURL": "https://rootlbl.tldlbl/v1"}},
                     "groq": {"settings": {"baseURL": "https://api.anthropic.com/v1"}},
                     "mistral": {"settings": {"baseURL": "https://api.openai.com/v1"}},
-                    "xai": {"settings": {"baseURL": "https://gw-a9b2.relay.example/v1"}},
+                    "xai": {"settings": {"baseURL": "https://gw-q9r2.relay.example/v1"}},
                     "cohere": {"settings": {"baseURL": "https://opaque913.relay.example/v1"}},
                     "perplexity": {"settings": {"baseURL": "https://opaque777.relay.example/v1"}},
                 },
@@ -734,7 +734,7 @@ def test_migration_scan_rejects_secret_host_labels_and_keeps_real_routes_private
     service, _store, _adapter = _service(tmp_path, migration_home=home)
     scan_items = service.migration_scan()["items"]
     serialized = json.dumps(scan_items)
-    for leaked in ("abcd", "a9b2", "tok.123", "rootlbl", "tldlbl", "api.anthropic.com", "opaque913", "opaque777"):
+    for leaked in ("qrst", "q9r2", "tok.123", "rootlbl", "tldlbl", "api.anthropic.com", "opaque913", "opaque777"):
         assert leaked not in serialized
 
     by_vendor = {it.get("vendor"): it for it in scan_items if it.get("vendor") in {
