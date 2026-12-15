@@ -1398,6 +1398,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         try:
             int_resp = await self._request_json("GET", "/api/integration")
             int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
+            if strict and not isinstance(int_items, list):
+                raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/integration response")
             for item in int_items if isinstance(int_items, list) else []:
                 if not isinstance(item, dict):
                     continue
@@ -1414,7 +1416,13 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         connected_integration_ids.add(iid)
                     if runtime_ids or not loaded_provider_list or iid in canonical_builtin_ids:
                         _register(iid, iid)
-        except Exception:
+        except OpenCodeV2CredentialReadError:
+            raise
+        except Exception as exc:
+            if strict:
+                raise OpenCodeV2CredentialReadError(
+                    f"Failed to read OpenCode V2 /api/integration registry: {exc}"
+                ) from exc
             logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
 
         # OpenCode 2.x GET /api/config strips provider `integrationID` fields.
@@ -1545,8 +1553,15 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         creds = resp.get("data") if isinstance(resp, dict) else None
         if not isinstance(creds, list):
             raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/credential response")
+        for cred in creds:
+            if (
+                not isinstance(cred, dict)
+                or not str(cred.get("id") or "").strip()
+                or not str(cred.get("integrationID") or "").strip()
+            ):
+                raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/credential entry")
         if pid not in provider_to_integration:
-            if any(isinstance(cred, dict) and str(cred.get("id") or "").strip() for cred in creds):
+            if creds:
                 raise OpenCodeV2CredentialReadError(
                     f"Cannot verify OpenCode V2 integration mapping for '{pid}' while credentials are present"
                 )
