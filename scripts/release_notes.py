@@ -565,6 +565,13 @@ def rehearse(env):
     with summary_path.open("a", encoding="utf-8", newline="\n") as summary:
         if env.get("GITHUB_ACTIONS") == "true" and not tag_run:
             summary.write(actions_rehearsal_summary(counts, result.body, 1_048_576 - summary.tell()))
+            # Upload only this fresh file, never the whole step summary or a caller-supplied path.
+            try:
+                artifact = Path(env["RUNNER_TEMP"]) / "rehearsal-notes.txt"
+                with artifact.open("x", encoding="utf-8", newline="\n") as report:
+                    report.write(counts + "\n" + result.body)
+            except (KeyError, OSError):
+                raise NotesError("Could not create the release notes rehearsal artifact") from None
         else:
             summary.write(counts)
     if output:

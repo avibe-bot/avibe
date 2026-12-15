@@ -254,8 +254,12 @@ remain mandatory.
   enrichment) and fails closed like stable. On success, expand **Generated
   release notes** below the counts in the Actions step summary to review both
   languages. A marker flags previews shortened to fit the 1 MiB summary limit.
-  This skips the asset jobs and uploads no artifacts. It is **not** a build rehearsal;
-  leave `notes_range` empty for the regular pre-tag build rehearsal above.
+  This skips the asset jobs and uploads only the 3-day plain-text artifact
+  `dry-run-notes-rehearsal-<attempt>` (`rehearsal-notes.txt` with the counts
+  and full bilingual body), which can be fetched without a browser via
+  `gh run download <run-id> -n dry-run-notes-rehearsal-<attempt> -D <dir>`.
+  It is **not** a build rehearsal; leave `notes_range` empty for the regular
+  pre-tag build rehearsal above.
 
   Limits: a draft release of that name is not visible to the check; a stable
   `v*` tag has no dry run here (it is cut from a commit a candidate already
