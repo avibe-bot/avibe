@@ -4,6 +4,7 @@
 // App's PCM as it does the page's own.
 import { appRecordsEveryTake } from './voiceRuntimeCore';
 import {
+  isAndroidNativeShell,
   nativeVoiceCaptureStart,
   nativeVoiceCaptureStop,
   nativeVoiceHoldAdopt,
@@ -39,9 +40,11 @@ export { appRecordsEveryTake };
 /** Whether the App records this take: it records every take here, and its microphone is
  *  allowed. Until the user has answered the microphone question the take is WebKit's, which
  *  asks it. */
-export const nativeCaptureAllowed = async (): Promise<boolean> => (
-  appRecordsEveryTake() && (await nativeVoicePermission()) === 'granted'
-);
+export const nativeCaptureAllowed = async (): Promise<boolean> => {
+  if (!appRecordsEveryTake()) return false;
+  // Android prompts during captureStart, where the shell can verify the sender's frame.
+  return isAndroidNativeShell() || (await nativeVoicePermission()) === 'granted';
+};
 
 /** The stream a take the App records stands on: no track of the page's own. */
 export const emptyVoiceStream = (): MediaStream => (

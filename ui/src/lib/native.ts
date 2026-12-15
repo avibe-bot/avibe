@@ -192,6 +192,10 @@ function bridge(): AvibeNative | null {
   return bridgeOn(PHONE_PLATFORMS);
 }
 
+export function isAndroidNativeShell(): boolean {
+  return bridge()?.platform === 'android';
+}
+
 export function isNativeShell(): boolean {
   return bridge() !== null;
 }

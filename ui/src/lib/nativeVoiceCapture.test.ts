@@ -27,7 +27,10 @@ let startAnswer: () => Promise<unknown>;
 let adoptAnswer: () => Promise<unknown>;
 let permission: string;
 
-const install = (capabilities: Record<string, number> = { voice: 1, voiceCapture: 1, voiceHold: 2 }) => {
+const install = (
+  capabilities: Record<string, number> = { voice: 1, voiceCapture: 1, voiceHold: 2 },
+  platform: 'ios' | 'android' = 'ios',
+) => {
   listeners = [];
   holdListeners = [];
   call = vi.fn(async (method: string) => {
@@ -40,7 +43,7 @@ const install = (capabilities: Record<string, number> = { voice: 1, voiceCapture
     configurable: true,
     value: {
       contract: 1,
-      platform: 'ios',
+      platform,
       shellVersion: '1.0 (1)',
       capabilities,
       call,
@@ -351,6 +354,15 @@ describe('NativePcmCapture', () => {
       noteAppVoice({ app_hold: true });
     }
     expect(await nativeCaptureAllowed()).toBe(true);
+  });
+
+  it('routes Android’s first take to captureStart for the native permission prompt', async () => {
+    permission = 'prompt';
+    install({ voice: 1, voiceCapture: 1 }, 'android');
+    expect(await nativeCaptureAllowed()).toBe(true);
+    expect(call).not.toHaveBeenCalled();
+    install({ voice: 1 }, 'android');
+    expect(await nativeCaptureAllowed()).toBe(false);
   });
 
   it('reports a take the App ended on its own as a capture failure, keeping what came', async () => {
