@@ -4594,6 +4594,86 @@ def _truncate_vault_wal(
     return False
 
 
+def _acknowledge_vault_wal_checkpoint(engine, snapshot: dict | None, *, target: str | None = None) -> set[str]:
+    """Return unverified names. Never clear a post-TRUNCATE conversion."""
+    from sqlalchemy import select
+
+    from storage import vault_service
+    from storage.models import vault_secrets
+
+    cleared = []
+    with engine.begin() as conn:
+        # The checkpoint cannot run in this transaction. Recheck the snapshot
+        # under SQLite's writer lock in case another process converted a secret
+        # (even a newly created secret of the same name) in the meantime.
+        current = vault_service.read_wal_cleanup_owed(conn, for_update=True)
+        names = set(current["secrets"]) if current else set()
+        check = names | {target} if target else names
+        standard = select(vault_secrets.c.name).where(
+            vault_secrets.c.name.in_(check), vault_secrets.c.protection != "protected",
+        )
+        remaining = set(conn.scalars(standard))
+        if current and current == snapshot:
+            cleared = vault_service.clear_wal_cleanup_owed(conn, secret_names=names - remaining)
+    for name in cleared:
+        if name != target:  # The request publishes its own target once.
+            _publish_vaults_updated(scope="secret", secret_name=name)
+    return remaining | names.difference(cleared)
+
+
+def run_pending_vault_wal_cleanup(engine=None) -> dict:
+    """Retry conversion cleanup independently of general WAL maintenance thresholds."""
+    from storage import vault_service
+    from storage.db import get_cached_sqlite_engine
+
+    if engine is None:
+        if not paths.get_sqlite_state_path().is_file():
+            return {"pending": False}
+        engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        owed = vault_service.read_wal_cleanup_owed(conn)
+    if not owed:
+        return {"pending": False}
+    completed = _truncate_vault_wal(engine)
+    if completed and not _acknowledge_vault_wal_checkpoint(engine, owed):
+        return {"pending": False}
+    # A reused name can still have a Standard row even after a successful
+    # checkpoint. Count that retry without diagnosing the WAL as busy.
+    with engine.begin() as conn:
+        state, warn = vault_service.record_wal_cleanup_attempt(conn, busy=not completed)
+    if warn:
+        logger.warning("Vault WAL cleanup has been pending for at least 24 hours")
+    return {"pending": bool(state)}
+
+
+_VAULT_WAL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
+_vault_wal_retry_lock = threading.Lock()
+_vault_wal_retry_worker: threading.Thread | None = None
+
+
+def schedule_vault_wal_cleanup_retry(engine) -> None:
+    """One short retry ladder per UI process; the controller owns long-term retries."""
+    global _vault_wal_retry_worker
+
+    def retry() -> None:
+        for delay in _VAULT_WAL_RETRY_DELAYS:
+            time.sleep(delay)
+            try:
+                if not run_pending_vault_wal_cleanup(engine)["pending"]:
+                    return
+            except Exception:
+                logger.debug("Vault WAL cleanup retry deferred")
+
+    with _vault_wal_retry_lock:
+        if _vault_wal_retry_worker is not None and _vault_wal_retry_worker.is_alive():
+            return
+        _vault_wal_retry_worker = threading.Thread(target=retry, name="vault-wal-cleanup", daemon=True)
+        try:
+            _vault_wal_retry_worker.start()
+        except RuntimeError:
+            logger.debug("Vault WAL cleanup deferred to the controller")
+
+
 def stage_vault_standard_upgrade(
     name: str,
     payload: dict,
@@ -4726,6 +4806,11 @@ def commit_vault_standard_upgrade(
                     user_context=user_context,
                     owner_session_binding=owner_session_binding,
                 )
+            # Commit the debt with the replacement, not after TRUNCATE: a crash
+            # anywhere after the swap must leave a recoverable cleanup request.
+            secret_name = str(result["secret"]["name"])
+            verified_row_removed = bool(result.get("verified_standard_row_removed"))
+            owed = vault_service.mark_wal_cleanup_owed(conn, secret_name) if verified_row_removed else None
     except vault_service.StandardUpgradeError as exc:
         if is_key_commit and exc.code == "vault_standard_upgrade_commit_expired":
             # Durably erase expired staged ciphertext outside the rolled-back commit transaction.
@@ -4743,16 +4828,29 @@ def commit_vault_standard_upgrade(
         raise _vault_secret_access_forbidden(exc) from exc
 
     wal_checkpoint_completed = _truncate_vault_wal(engine)
-    verified_row_removed = bool(result.get("verified_standard_row_removed"))
+    if wal_checkpoint_completed and owed:
+        try:
+            remaining = _acknowledge_vault_wal_checkpoint(engine, owed, target=secret_name)
+            wal_checkpoint_completed = secret_name not in remaining
+        except Exception:
+            # The conversion is already durable. A failed acknowledgement must
+            # not skip grant release or ask the caller to replay its commit.
+            logger.debug("Vault WAL cleanup acknowledgement deferred")
+            wal_checkpoint_completed = False
+    pending = verified_row_removed and not wal_checkpoint_completed
+    if pending:
+        result["secret"]["wal_cleanup_pending"] = True
+        schedule_vault_wal_cleanup_retry(engine)
     verified_standard_removed = verified_row_removed and wal_checkpoint_completed
     release_scopes = result.pop("release_scopes", None) or []
     if release_scopes:
         release_vault_agent_scopes(release_scopes, reason="protection-upgraded")
-    _publish_vaults_updated(scope="secret", secret_name=str(result["secret"]["name"]))
+    _publish_vaults_updated(scope="secret", secret_name=secret_name)
     return {
         **result,
         "verified_standard_row_removed": verified_row_removed,
         "wal_checkpoint_completed": wal_checkpoint_completed,
+        "wal_cleanup_pending": pending,
         "verified_standard_removed": verified_standard_removed,
         "secret": vault_public_capabilities(result["secret"]),
     }
@@ -4764,8 +4862,6 @@ def cleanup_vault_standard_upgrade_wal(
     user_context: Any = None,
 ) -> dict:
     """Retry SQLite WAL checkpoint truncation after a Standard->Protected conversion."""
-    from sqlalchemy import text
-
     from storage import vault_service
 
     try:
@@ -4784,15 +4880,7 @@ def cleanup_vault_standard_upgrade_wal(
                     code="vault_standard_upgrade_not_protected",
                     status=409,
                 )
-            remaining_standard = int(
-                conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM vault_secrets WHERE name = :name AND protection != 'protected'"
-                    ),
-                    {"name": str(meta["name"])},
-                ).scalar()
-                or 0
-            )
+            owed = vault_service.read_wal_cleanup_owed(conn)
     except vault_service.SecretNotFoundError as exc:
         raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
     except vault_service.InvalidRequestError as exc:
@@ -4801,10 +4889,16 @@ def cleanup_vault_standard_upgrade_wal(
         raise _vault_secret_access_forbidden(exc) from exc
 
     completed = _truncate_vault_wal(engine)
-    verified_removed = completed and remaining_standard == 0
+    verified_removed = False
+    if completed:
+        remaining = _acknowledge_vault_wal_checkpoint(engine, owed, target=meta["name"])
+        verified_removed = meta["name"] not in remaining
+        if verified_removed:
+            _publish_vaults_updated(scope="secret", secret_name=meta["name"])
     return {
         "ok": True,
         "wal_checkpoint_completed": completed,
+        "wal_cleanup_pending": not verified_removed,
         "verified_standard_removed": verified_removed,
     }
 

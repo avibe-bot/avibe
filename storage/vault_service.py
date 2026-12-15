@@ -25,6 +25,7 @@ import secrets
 import shlex
 import threading
 import uuid
+from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -79,6 +80,7 @@ logger = logging.getLogger(__name__)
 
 SKILL_TAG_PREFIX = "skill:"
 VAULT_SETTINGS_META_KEY = "vault_settings"
+WAL_CLEANUP_OWED_META_KEY = "vault.wal_cleanup_owed.v1"
 PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY = "vault_protected_establishment_lock"
 WEBAUTHN_USER_HANDLE_META_KEY = "vault.webauthn_user_handle.v1"
 WEBAUTHN_USER_HANDLE_BYTES = 32
@@ -807,6 +809,110 @@ def _loads(raw: str | None) -> Any:
         return None
 
 
+def read_wal_cleanup_owed(conn: Connection, *, for_update: bool = False) -> dict | None:
+    # Legacy sqlite3 does not BEGIN on SELECT. Serialize read/modify/write
+    # across controller and UI, including first insert and once-only warnings.
+    if for_update and not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == WAL_CLEANUP_OWED_META_KEY))
+    try:
+        state = _loads(raw)
+    except RecursionError:
+        return None
+    if not isinstance(state, dict) or type(state.get("v")) is not int or state["v"] != 1:
+        return None
+    names = state.get("secrets")
+    if not isinstance(names, list) or not names or not all(
+        isinstance(n, str) and vault_crypto.is_valid_secret_name(n) for n in names
+    ):
+        return None
+    if type(state.get("attempt_count")) is not int or state["attempt_count"] < 0:
+        return None
+    if not all(isinstance(state.get(k), bool) for k in ("last_busy", "warned_at_24h")):
+        return None
+    # Never forward unvalidated metadata strings into logs or operator output.
+    for key in ("owed_since", "last_attempt_at"):
+        value = state.get(key)
+        if key == "last_attempt_at" and value is None:
+            state[key] = None
+            continue
+        try:
+            parsed = _parse_iso_datetime(value) if isinstance(value, str) else None
+        except OverflowError:
+            return None
+        if parsed is None:
+            return None
+        state[key] = parsed.isoformat()
+    state["secrets"] = list(dict.fromkeys(names))
+    return state
+
+
+def _save_wal_cleanup_owed(conn: Connection, state: dict) -> None:
+    values = {"value_json": json.dumps(state), "updated_at": _now()}
+    stmt = sqlite_insert(state_meta).values(key=WAL_CLEANUP_OWED_META_KEY, **values)
+    conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
+
+
+def mark_wal_cleanup_owed(conn: Connection, secret_name: str, *, now: datetime | None = None) -> dict:
+    state = read_wal_cleanup_owed(conn, for_update=True)
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    if state is None:
+        state = {"v": 1, "secrets": [], "owed_since": stamp, "attempt_count": 0, "warned_at_24h": False}
+    if secret_name not in state["secrets"]:
+        state["secrets"].append(secret_name)
+    state.update(last_busy=True, last_attempt_at=stamp)
+    _save_wal_cleanup_owed(conn, state)
+    return state
+
+
+def record_wal_cleanup_attempt(
+    conn: Connection, *, busy: bool, now: datetime | None = None,
+) -> tuple[dict | None, bool]:
+    state = read_wal_cleanup_owed(conn, for_update=True)
+    if not state:
+        return None, False
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    state["attempt_count"] += 1
+    state.update(last_attempt_at=current.isoformat(), last_busy=busy)
+    age = current - datetime.fromisoformat(state["owed_since"])
+    should_warn = not state["warned_at_24h"] and age >= timedelta(days=1)
+    if should_warn:
+        state["warned_at_24h"] = True
+    _save_wal_cleanup_owed(conn, state)
+    return state, should_warn
+
+
+def clear_wal_cleanup_owed(conn: Connection, *, secret_names: Iterable[str] | None = None) -> list[str]:
+    state = read_wal_cleanup_owed(conn, for_update=True)
+    if not state:
+        return []
+    names = state["secrets"]
+    verified = set(names if secret_names is None else secret_names)
+    cleared = [n for n in names if n in verified]
+    if cleared:
+        state["secrets"] = [n for n in names if n not in verified]
+        if state["secrets"]:
+            _save_wal_cleanup_owed(conn, state)
+        else:
+            conn.execute(state_meta.delete().where(state_meta.c.key == WAL_CLEANUP_OWED_META_KEY))
+    return cleared
+
+
+def wal_cleanup_owed_diagnostics(conn: Connection, *, now: datetime | None = None) -> dict:
+    state = read_wal_cleanup_owed(conn) or {}
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    since = state.get("owed_since")
+    return {
+        "pending": bool(state),
+        "secret_count": len(state.get("secrets", [])),
+        "owed_since": since,
+        "age_seconds": max(0, int((current - datetime.fromisoformat(since)).total_seconds())) if since else None,
+        "attempt_count": state.get("attempt_count", 0),
+        "last_attempt_at": state.get("last_attempt_at"),
+        "last_busy": state.get("last_busy"),
+    }
+
+
 def _public_meta(raw: str | None) -> dict[str, Any]:
     payload = _loads(raw)
     return payload if isinstance(payload, dict) else {}
@@ -1454,7 +1560,7 @@ def _move_generated_field(meta: dict[str, Any], old: str, new: str) -> None:
     move_generated_field(meta, old, new)
 
 
-def _meta_payload(row: dict[str, Any]) -> dict[str, Any]:
+def _meta_payload(row: dict[str, Any], *, cleanup_names: set[str] | None = None) -> dict[str, Any]:
     """Masked, value-free metadata for a secret row."""
     public_meta = _public_meta(row.get("public_meta"))
     kind = row.get("kind")
@@ -1476,6 +1582,8 @@ def _meta_payload(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
     }
+    if protection == "protected" and cleanup_names and row["name"] in cleanup_names:
+        payload["wal_cleanup_pending"] = True
     if _is_temporary(row):
         payload.update(temporary=True, expires_at=row["temporary_expires_at"])
     generated = _generated_metadata(row)
@@ -7804,7 +7912,9 @@ def get_hd_reconciliation(conn: Connection, name: str, *, user_context: Any = No
 
 
 def get_secret_meta(conn: Connection, name: str, *, user_context: Any = None) -> dict[str, Any]:
-    return _meta_payload(require_secret_access(conn, name, user_context=user_context))
+    row = require_secret_access(conn, name, user_context=user_context)
+    owed = read_wal_cleanup_owed(conn)
+    return _meta_payload(row, cleanup_names=set(owed["secrets"]) if owed else None)
 
 
 def get_secret_resource_metadata(conn: Connection, resource_id: str) -> dict[str, str] | None:
@@ -8064,7 +8174,12 @@ def list_secrets(
         raw_rows,
         connection=conn,
     )
-    rows = [_meta_payload(row) for row in accessible_rows if not _is_temporary(row) or _temporary_parent_matches(row)]
+    owed = read_wal_cleanup_owed(conn)
+    cleanup_names = set(owed["secrets"]) if owed else None
+    rows = [
+        _meta_payload(row, cleanup_names=cleanup_names)
+        for row in accessible_rows if not _is_temporary(row) or _temporary_parent_matches(row)
+    ]
     normalized_tags = _normalize_secret_filter_values([tag] if tag is not None else [], field="tags")
     normalized_tags.extend(_normalize_secret_filter_values(tags, field="tags"))
     normalized_tags = list(dict.fromkeys(normalized_tags))

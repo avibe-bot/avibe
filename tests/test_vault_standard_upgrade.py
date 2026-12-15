@@ -17,10 +17,17 @@ Covers all 5 security requirements and product invariants:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -241,6 +248,9 @@ def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_a
         row_before = conn.execute(select(vault_secrets).where(vault_secrets.c.name == "ACME_PROD")).mappings().one()
         assert row_before["protection"] == "standard"
 
+    # A successful commit must also settle older debt covered by the same WAL.
+    with api._vault_engine().begin() as conn:
+        vault_service.mark_wal_cleanup_owed(conn, "PREVIOUSLY_DELETED")
     # 3. Commit with Protected envelopes
     envelopes = [
         {"field": "password", "name": "ACME_PROD", "envelope": _protected_envelope_dict(cred, "ACME_PROD", "pw")},
@@ -266,6 +276,7 @@ def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_a
 
     secret = committed["secret"]
     with api._vault_engine().begin() as conn:
+        assert vault_service.read_wal_cleanup_owed(conn) is None
         after_id = conn.execute(select(vault_secrets.c.id).where(vault_secrets.c.name == "ACME_PROD")).scalar_one()
     assert after_id == original_id
     assert secret["name"] == "ACME_PROD"
@@ -369,6 +380,8 @@ def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_a
     # verified BEFORE disposing the engine (proving checkpoint ran live, not masked by last-close cleanup)!
     assert committed["verified_standard_row_removed"] is True
     assert committed["wal_checkpoint_completed"] is True
+    assert committed["wal_cleanup_pending"] is False
+    assert "wal_cleanup_pending" not in secret
     db_path = Path(str(api._vault_engine().url.database))
     db_files = [p for p in (db_path, Path(f"{db_path}-wal")) if p.exists()]
     assert db_files
@@ -1004,11 +1017,11 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
 
 
 def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_pinned_wal(tmp_path, monkeypatch):
-    import sqlite3
-
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
-    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+    events, scheduled = [], []
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: events.append(kwargs))
+    monkeypatch.setattr(api, "schedule_vault_wal_cleanup_retry", scheduled.append)
 
     cred, factor_id = _setup_durable_passkey()
     std_env = _std_sealed("RETAINED_CT_TEST")
@@ -1076,13 +1089,186 @@ def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_
         assert committed["verified_standard_row_removed"] is True
         assert committed["wal_checkpoint_completed"] is False
         assert committed["verified_standard_removed"] is False
+        assert committed["wal_cleanup_pending"] is committed["secret"]["wal_cleanup_pending"] is True
+        assert scheduled == [api._vault_engine()]
+        with scheduled[0].connect() as conn:
+            raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == "vault.wal_cleanup_owed.v1"))
+            owed = json.loads(raw)
+            assert owed == {
+                "v": 1, "secrets": ["STRICT_ENV"], "owed_since": owed["last_attempt_at"],
+                "attempt_count": 0, "last_attempt_at": owed["last_attempt_at"], "last_busy": True,
+                "warned_at_24h": False,
+            }
+            assert datetime.fromisoformat(owed["owed_since"]).utcoffset() == timedelta(0)
+            assert vault_service.get_secret_meta(conn, "STRICT_ENV")["wal_cleanup_pending"] is True
+            assert api.vault_public_capabilities(vault_service.list_secrets(conn)[0])["wal_cleanup_pending"] is True
     finally:
         pin_conn.rollback()
         pin_conn.close()
+    events.clear()
     retried = api.cleanup_vault_standard_upgrade_wal("STRICT_ENV")
     assert retried["ok"] is True
     assert retried["wal_checkpoint_completed"] is True
     assert retried["verified_standard_removed"] is True
+    assert retried["wal_cleanup_pending"] is False
+    assert events == [{"scope": "secret", "secret_name": "STRICT_ENV"}]
+    with scheduled[0].connect() as conn:
+        assert vault_service.read_wal_cleanup_owed(conn) is None
+        assert "wal_cleanup_pending" not in vault_service.get_secret_meta(conn, "STRICT_ENV")
+
+
+def test_wal_backoff_deduplicates_and_publishes_after_reader_releases(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    events = []
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: events.append(kwargs))
+    engine = api._vault_engine()
+    marker = _std_sealed("PINNED")
+    with engine.begin() as conn:
+        vault_service.create_secret(conn, name="PINNED", kind="static", protection="standard", sealed=marker)
+    wal = Path(f"{engine.url.database}-wal")
+    reader = sqlite3.connect(str(engine.url.database))
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM vault_secrets").fetchone()
+        with engine.begin() as conn:
+            vault_service.delete_secret(conn, "PINNED")
+            vault_service.mark_wal_cleanup_owed(conn, "PINNED")
+        assert marker.ciphertext.encode() in wal.read_bytes()
+        assert api.run_pending_vault_wal_cleanup(engine)["pending"] is True
+        with engine.connect() as conn:
+            assert vault_service.read_wal_cleanup_owed(conn)["attempt_count"] == 1
+        assert not events
+    finally:
+        reader.close()
+
+    started, resume = threading.Event(), threading.Event()
+    run = api.run_pending_vault_wal_cleanup
+    calls = []
+
+    def gated_run(engine):
+        calls.append(threading.current_thread())
+        started.set()
+        resume.wait(5)
+        return run(engine)
+
+    monkeypatch.setattr(api, "run_pending_vault_wal_cleanup", gated_run)
+    monkeypatch.setattr(api, "_VAULT_WAL_RETRY_DELAYS", (0, 0))
+    api.schedule_vault_wal_cleanup_retry(engine)
+    try:
+        assert started.wait(5)
+        worker = calls[0]
+        assert worker.daemon
+        api.schedule_vault_wal_cleanup_retry(engine)
+    finally:
+        resume.set()
+    worker.join(5)
+    assert not worker.is_alive() and calls == [worker]
+    assert events == [{"scope": "secret", "secret_name": "PINNED"}]
+    assert marker.ciphertext.encode() not in wal.read_bytes()
+    with engine.connect() as conn:
+        assert vault_service.read_wal_cleanup_owed(conn) is None
+    monkeypatch.setattr(api, "_truncate_vault_wal", lambda engine: pytest.fail("no cleanup owed"))
+    assert run(engine)["pending"] is False
+
+
+def test_controller_recovers_small_wal_before_first_sleep_and_on_throttled_sweep(tmp_path, monkeypatch):
+    from core.controller import Controller
+    from storage import db
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+    engine = api._vault_engine()
+    with engine.begin() as conn:
+        vault_service.mark_wal_cleanup_owed(conn, "RESTART")
+    db.dispose_cached_sqlite_engines()
+    engine = db.get_cached_sqlite_engine()
+    controller = object.__new__(Controller)
+    controller.config = SimpleNamespace(claude=None, codex=None)
+    controller.agent_service = SimpleNamespace(agents={}, retry_pending=AsyncMock())
+    controller.session_handler = SimpleNamespace(evict_idle_sessions=AsyncMock())
+    controller._last_sqlite_wal_checkpoint_at = time.monotonic()
+    monkeypatch.setattr(controller, "_maybe_prune_agent_core_disk", AsyncMock())
+    monkeypatch.setattr(db, "checkpoint_sqlite_wal", lambda: pytest.fail("generic checkpoint is throttled"))
+    truncate = api._truncate_vault_wal
+    threads = []
+
+    def observed_truncate(engine):
+        threads.append(threading.get_ident())
+        return truncate(engine)
+
+    monkeypatch.setattr(api, "_truncate_vault_wal", observed_truncate)
+
+    async def sleep(seconds):
+        assert seconds == 60
+        with engine.begin() as conn:
+            assert vault_service.read_wal_cleanup_owed(conn) is None
+            if len(threads) == 2:
+                raise asyncio.CancelledError
+            assert len(threads) == 1
+            vault_service.mark_wal_cleanup_owed(conn, "SWEEP")
+        assert 0 < Path(f"{engine.url.database}-wal").stat().st_size < 64 * 1024 * 1024
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(controller.periodic_cleanup())
+    assert len(threads) == 2 and threading.get_ident() not in threads
+
+
+def test_cleanup_only_acknowledges_verified_names_from_before_the_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    events = []
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: events.append(kwargs))
+    cred, _ = _setup_durable_passkey()
+    engine = api._vault_engine()
+    with engine.begin() as conn:
+        for name in ("READY", "OTHER"):
+            vault_service.create_secret(
+                conn, name=name, kind="static", protection="protected", sealed=_protected_sealed(cred, name, name),
+            )
+        vault_service.create_secret(conn, name="REUSED", kind="static", protection="standard", sealed=_std_sealed("REUSED"))
+        for name in ("READY", "REUSED", "READY"):
+            vault_service.mark_wal_cleanup_owed(conn, name)
+        assert [s["name"] for s in vault_service.list_secrets(conn) if s.get("wal_cleanup_pending")] == ["READY"]
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"] is True
+    assert events == [{"scope": "secret", "secret_name": "READY"}]
+    with engine.begin() as conn:
+        remaining = vault_service.read_wal_cleanup_owed(conn)
+        assert remaining["secrets"] == ["REUSED"] and remaining["last_busy"] is False
+        assert all("wal_cleanup_pending" not in s for s in vault_service.list_secrets(conn))
+        vault_service.delete_secret(conn, "REUSED")
+    truncate = api._truncate_vault_wal
+
+    def overlap(engine):
+        assert truncate(engine)
+        with engine.begin() as conn:
+            vault_service.mark_wal_cleanup_owed(conn, "REUSED")
+        return True
+
+    monkeypatch.setattr(api, "_truncate_vault_wal", overlap)
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"] is True
+    monkeypatch.setattr(api, "_truncate_vault_wal", truncate)
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"] is False
+    assert events[-1] == {"scope": "secret", "secret_name": "REUSED"}
+
+
+def test_long_owed_cleanup_warns_once_and_preserves_age_across_conversions(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_truncate_vault_wal", lambda engine: False)
+    engine = api._vault_engine()
+    start = datetime.now(timezone.utc) - timedelta(days=1)
+    with engine.begin() as conn:
+        vault_service.mark_wal_cleanup_owed(conn, "PRIVATE_NAME", now=start)
+        _, warn = vault_service.record_wal_cleanup_attempt(conn, busy=True, now=start + timedelta(seconds=86399))
+        assert not warn
+    caplog.clear()
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"]
+    with engine.begin() as conn:
+        state = vault_service.mark_wal_cleanup_owed(conn, "SECOND_NAME")
+        assert state["owed_since"] == start.isoformat() and state["warned_at_24h"] is True
+        assert state["attempt_count"] == 2
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"]
+    warnings = [r.message for r in caplog.records if r.name == api.__name__ and r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "24" in warnings[0] and "PRIVATE_NAME" not in warnings[0]
 
 
 def test_rejects_unreconciled_legacy_record_setup_preserved_after_member_create_delete(tmp_path, monkeypatch):

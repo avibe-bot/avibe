@@ -3131,6 +3131,21 @@ class Controller:
             if not await asyncio.to_thread(authorization_required):
                 await self.reconcile_platforms()
 
+    async def _maybe_cleanup_vault_wal(self) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
+
+        def sweep() -> None:
+            from vibe import api
+
+            api.run_pending_vault_wal_cleanup()
+
+        try:
+            await asyncio.to_thread(sweep)
+        except Exception:
+            # A missing/uninitialized database must not stop the idle sweep.
+            logger.debug("Vault WAL cleanup sweep deferred")
+
     async def _maybe_checkpoint_sqlite_wal(self) -> None:
         if getattr(self, "_shutdown_requested", False):
             return
@@ -3180,6 +3195,8 @@ class Controller:
         backend restart.
         """
         try:
+            # Recover committed conversions before the first idle interval.
+            await self._maybe_cleanup_vault_wal()
             while True:
                 await asyncio.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
                 try:
@@ -3257,6 +3274,7 @@ class Controller:
                     except Exception as e:
                         logger.error("Antigravity idle cleanup failed: %s", e, exc_info=True)
 
+                await self._maybe_cleanup_vault_wal()
                 try:
                     await self._maybe_checkpoint_sqlite_wal()
                 except Exception as e:
