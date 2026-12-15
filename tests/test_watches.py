@@ -6003,6 +6003,57 @@ def _sqlite_retrying_watch(tmp_path: Path, anchor: str):
     return store, request_store, service, watch
 
 
+@pytest.mark.asyncio
+async def test_forever_watches_survive_volume_outage_and_restart(tmp_path, monkeypatch):
+    """A missing volume for 27 minutes must not retire nine monitors or fence recovery behind notices."""
+    start = datetime(2026, 12, 10, 7, 18, tzinfo=timezone.utc)
+    clock = _ControlledWatchClock(start)
+    monkeypatch.setattr(watches_module, 'datetime', clock)
+    requests = TaskExecutionStore()
+    for i in range(9):
+        clock.current = start
+        _, _, _, watch = _sqlite_retrying_watch(tmp_path, f'volume_{i}')
+        attempts = []
+        for stop_after in (2, 3, None):
+            store = ManagedWatchStore()
+            store.load()
+            service = ManagedWatchService(controller=SimpleNamespace(config=SimpleNamespace(language='en')),
+                store=store, request_store=requests, runtime_store=WatchRuntimeStateStore(tmp_path / 'runtime.json'))
+            service._running = True
+            service._requires_service_lease = False
+
+            async def wait(delay):
+                assert 0 < delay <= 300
+                clock.current += timedelta(seconds=delay)
+                assert clock.current <= start + timedelta(minutes=32)
+
+            async def check(current, *, timeout_seconds):
+                elapsed = (clock.current - start).total_seconds()
+                attempts.append(elapsed)
+                if len(attempts) == stop_after or elapsed >= 27 * 60:
+                    service._running = False  # recreate the supervisor immediately after this commit
+                if elapsed < 27 * 60:
+                    return _CycleResult(126, '', 'Interrupted system call', False)
+                return _CycleResult(0, 'volume back', '', False)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(watches_module, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': wait}))
+                patch.setattr(service, '_run_cycle', check)
+                await service._run_watch(watch.id)
+            assert store.get_watch(watch.id).enabled
+            notices = [r for r in requests.list_pending() if r.task_id == watch.id]
+            if stop_after == 2:
+                assert not notices
+            elif stop_after == 3:
+                [notice] = notices
+                assert notice.session_id == watch.session_id and '126' in notice.prompt
+                assert 'Inspect it.' not in notice.prompt
+        assert attempts == [0, 30, 90, 210, 450, 750, 1050, 1350, 1650]
+        assert len(notices) == 2 and sum('volume back' in r.prompt for r in notices) == 1
+        assert not store.get_watch(watch.id).last_error
+    assert len(requests.list_pending()) == 18
+
+
 def test_a_same_store_pause_and_resume_during_the_check_gets_no_notice(tmp_path: Path, monkeypatch) -> None:
     """The published Watch object changes in place; the token taken before the check
     does not (#4015 review)."""
