@@ -9475,21 +9475,29 @@ class SessionTurnManager:
     async def read_turn_dispatch_texts_async(
         self,
         turn_id: str,
-    ) -> tuple[str | None, dict[str, str]]:
-        """Return ``(start_dispatch_text, {attempt_id: steer_dispatch_text})`` off-loop."""
+    ) -> tuple[str | None, int, dict[str, str]]:
+        """Return ``(start_dispatch_text, accepted_steer_count, {attempt_id: steer_dispatch_text})`` off-loop."""
 
         if not turn_id:
-            return None, {}
+            return None, 0, {}
 
-        def _query() -> tuple[str | None, dict[str, str]]:
+        def _query() -> tuple[str | None, int, dict[str, str]]:
             if not self._durable_schema_available():
-                return None, {}
+                return None, 0, {}
             with self._sqlite_engine().connect() as conn:
                 turn = delivery_store.get_turn(conn, turn_id)
                 start_text = (
                     str(turn.get("dispatch_text") or "").strip() or None
                     if turn is not None
                     else None
+                )
+                accepted_steer_count = len(
+                    conn.execute(
+                        select(delivery_rows.c.id)
+                        .where(delivery_rows.c.turn_id == turn_id)
+                        .where(delivery_rows.c.turn_role == "steer")
+                        .where(delivery_rows.c.state == "accepted")
+                    ).all()
                 )
                 steer_rows = conn.execute(
                     select(
@@ -9505,7 +9513,7 @@ class SessionTurnManager:
                 norm_text = str(dtext or "").strip()
                 if norm_aid and norm_text:
                     steer_texts[norm_aid] = norm_text
-            return start_text, steer_texts
+            return start_text, accepted_steer_count, steer_texts
 
         return await asyncio.to_thread(_query)
 

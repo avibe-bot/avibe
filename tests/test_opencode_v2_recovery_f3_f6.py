@@ -3790,3 +3790,241 @@ def test_r3_explicit_stop_serializes_with_initial_prompt_async_both_ways() -> No
                 assert await task2 == "survived"
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unwritten_suffix", "unwritten_repeated", "consumed_repeated", "ambiguous_extra_user"],
+)
+def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guard(
+    case: str,
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Cross-version V1-on-V2 user text matching requires exact text on a
+    distinct unclaimed post-start user row in chronological order:
+    - 'unwritten_suffix': steer '继续' must NOT match start row '不要继续'; with 0
+      post-start user rows on complete V2 history + empty inbox, requeues (NOT_ACTIVE).
+    - 'unwritten_repeated': steer '不要继续' must NOT reuse start row '不要继续';
+      with 0 post-start user rows, requeues (NOT_ACTIVE).
+    - 'consumed_repeated': second distinct row '不要继续' matches -> ACCEPTED, delivers
+      completed reply once with zero replay.
+    - 'ambiguous_extra_user': extra unclaimed post-start user row '其他内容' does not
+      exact-match steer '继续' -> UNKNOWN (preserves poll, never blindly replays).
+
+    Regression: endswith() and row reuse allowed '继续' and repeated '不要继续' to
+    both match the initial user prompt '不要继续' (id='first').
+    Gap: No test exercised suffix, repeated-text, or ambiguous extra-row cases through
+    actual restore_active_polls.
+    """
+    from sqlalchemy import update
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = f"turn_r3_cv_match_{case}"
+    oc_sid = f"oc_cv_{case}"
+    steer_attempt_id = "atm_" + ("ab12cd34" * 4)
+    steer_text = "不要继续" if "repeated" in case else "继续"
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir="/tmp/work")
+        )
+        init_del = delivery_store.insert_delivery(
+            conn,
+            delivery_id=f"del_init_cv_{case}",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="不要继续",
+            ),
+            dispatch_text="不要继续",
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[init_del],
+            dispatch_text="不要继续",
+        ) is not None
+        delivery_store.insert_delivery(
+            conn,
+            delivery_id=f"del_steer_cv_{case}",
+            session_id=session_id,
+            priority="p3",
+            state="steering",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text=steer_text,
+            ),
+            dispatch_text=steer_text,
+            current_attempt_id=steer_attempt_id,
+            current_attempt_kind="steer",
+            current_target_turn_id=turn_id,
+            current_expected_native_turn_id=f"opencode:{oc_sid}:ocg_dead_v1",
+        )
+
+    rows_desc: list[dict[str, Any]] = [
+        {
+            "id": "msg_asst_done",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2010, "completed": 2011},
+            "content": [{"type": "text", "text": "DONE_REPLY"}],
+        },
+    ]
+    if case == "consumed_repeated":
+        rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "不要继续"})
+    elif case == "ambiguous_extra_user":
+        rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "其他内容"})
+    rows_desc.append({"id": "first", "type": "user", "time": {"created": 2000}, "text": "不要继续"})
+
+    async def _run() -> None:
+        routes = [
+            ("GET", f"/api/session/{oc_sid}/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", f"/api/session/{oc_sid}/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_v2_rep") as client:
+            poll = _make_poll(
+                opencode_session_id=oc_sid,
+                base_session_id=session_id,
+                generation_id="ocg_dead_v1",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id=turn_id,
+            )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+
+            async def _emit_and_complete(_ctx, txt, **kw):
+                h.results_emitted.append((txt, kw))
+                session_turns._terminalize_durable_turn(
+                    turn_id,
+                    "completed",
+                    settled_by="terminal_result",
+                    evidence_kind="terminal_result",
+                    evidence={"test": True},
+                )
+
+            h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
+
+            assert await h.agent.restore_active_polls() == 0
+            with engine.connect() as conn:
+                steer_row = delivery_store.get_delivery(conn, f"del_steer_cv_{case}")
+            assert steer_row is not None
+            if case in {"unwritten_suffix", "unwritten_repeated"}:
+                assert steer_row["state"] in {"queued", "claimed"}
+                assert h.removed == [oc_sid]
+                assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
+            elif case == "consumed_repeated":
+                assert steer_row["state"] == "accepted"
+                assert h.removed == [oc_sid]
+                assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
+            else:
+                assert steer_row["state"] in {"steering", "reconciling_steer"}
+                assert h.removed == []
+                assert oc_sid in h.agent._polls_awaiting_restore
+
+    asyncio.run(_run())
+
+
+def test_r3_stop_rechecks_steering_owner_after_abort_handoff_preserving_natural_result() -> None:
+    """Contract: If Stop captures _PromptDispatchFence while state=None, and _run_turn
+    installs _steering_states and sets closing=True (natural result winning) while
+    abort_session is in flight, Stop rechecks _steering_states under state.lock after
+    abort_session and returns False without cancelling the task or adding stop intent.
+
+    Regression: Checking the stale state=None snapshot after abort_session cancelled
+    natural result delivery and reported STOPPED.
+    Gap: Existing fence test did not exercise fence->steering_state handoff during abort.
+    """
+    from modules.agents.opencode.agent import (
+        OpenCodeAgent,
+        _OpenCodeSteerState,
+        _PromptDispatchFence,
+    )
+
+    async def _run() -> None:
+        agent = object.__new__(OpenCodeAgent)
+        agent._steering_states = {}
+        agent._prompt_dispatch_fences = {}
+        agent._user_stopped_sessions = set()
+        agent._session_generations = {}
+        abort_entered = asyncio.Event()
+        release_abort = asyncio.Event()
+
+        class _Server:
+            async def abort_session(self, _sid: str, _dir: str) -> bool:
+                abort_entered.set()
+                await release_abort.wait()
+                return True
+
+        agent._session_generations["ses_ho"] = _Server()
+
+        async def _turn() -> str:
+            await asyncio.sleep(0.2)
+            return "natural_result"
+
+        task = asyncio.create_task(_turn())
+        fence = _PromptDispatchFence(task=task, dispatched=True)
+        agent._prompt_dispatch_fences["ses_ho"] = fence
+
+        stop_task = asyncio.create_task(
+            agent._abort_active_request(
+                "ses_ho", task, ("oc_ho", "/tmp", "k"), explicit_stop=True
+            )
+        )
+        await abort_entered.wait()
+        # Simulate _run_turn installing steer_state and winning natural completion during abort.
+        steer_state = _OpenCodeSteerState(
+            task=task,
+            base_session_id="ses_ho",
+            target_session_id="ses_ho",
+            logical_turn_id="turn_ho",
+            native_session_id="oc_ho",
+            directory="/tmp",
+            agent=None,
+            model=None,
+            reasoning_effort=None,
+            system=None,
+            baseline_message_ids=set(),
+            generation=agent._session_generations["ses_ho"],
+            closing=True,
+        )
+        agent._steering_states["ses_ho"] = steer_state
+        agent._prompt_dispatch_fences.pop("ses_ho", None)
+        release_abort.set()
+
+        stopped = await stop_task
+        assert stopped is False
+        assert "ses_ho" not in agent._user_stopped_sessions
+        assert await task == "natural_result"
+
+    asyncio.run(_run())

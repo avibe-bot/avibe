@@ -2990,6 +2990,23 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     return True
                 if server is None or not await server.abort_session(request_session[0], request_session[1]):
                     return False
+                # Re-check whether _run_turn installed _steering_states while
+                # abort_session was awaiting; synchronize with state.lock if
+                # guard_lock did not already hold it so natural delivery wins.
+                handoff_state = self._steering_states.get(base_session_id)
+                if handoff_state is not None and handoff_state.task is task:
+                    if state is None:
+                        async with handoff_state.lock:
+                            if _task_is_stopping(task) or handoff_state.closing:
+                                return False
+                            if not task.cancel():
+                                return False
+                            self._user_stopped_sessions.add(base_session_id)
+                            if dispatch_fence is not None:
+                                dispatch_fence.stopped = True
+                            handoff_state.closing = True
+                            return True
+                    state = handoff_state
                 if _task_is_stopping(task) or (state is not None and state.closing):
                     return False
 
@@ -3568,6 +3585,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 and poll_protocol != PROTOCOL_V2
                             )
                             cross_version_v1_steer_texts: dict[str, str] = {}
+                            cross_version_v1_reserved_user_count = 0
                             effective_start_attempt_found = start_attempt_found
                             if (
                                 readonly_replacement
@@ -3581,20 +3599,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     None,
                                 )
                                 if callable(read_texts_fn):
-                                    v1_start_text, cross_version_v1_steer_texts = (
-                                        await read_texts_fn(logical_turn_id)
+                                    (
+                                        v1_start_text,
+                                        accepted_steer_count,
+                                        cross_version_v1_steer_texts,
+                                    ) = await read_texts_fn(logical_turn_id)
+                                    post_baseline_users = self._post_baseline_user_rows(
+                                        messages, baseline_message_ids
                                     )
                                     if (
                                         not effective_start_attempt_found
                                         and v1_start_text
-                                        and self._match_post_baseline_user_text(
-                                            messages,
-                                            baseline_message_ids,
-                                            v1_start_text,
-                                        )
-                                        is not None
+                                        and post_baseline_users
+                                        and post_baseline_users[0][1] == v1_start_text.strip()
                                     ):
                                         effective_start_attempt_found = True
+                                    # Row 0 belongs to the initial start; accepted steers
+                                    # claim the next accepted_steer_count user rows.
+                                    cross_version_v1_reserved_user_count = (
+                                        (1 if post_baseline_users else 0) + accepted_steer_count
+                                    )
                             start_reconciled = (
                                 True
                                 if inbox_only_start_cancelled
@@ -3617,6 +3641,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     allow_v2_dead_generation_resolution=writer_proved_v2,
                                     allow_v1_dead_generation_resolution=writer_proved_v1,
                                     cross_version_v1_steer_texts=cross_version_v1_steer_texts,
+                                    cross_version_v1_reserved_user_count=cross_version_v1_reserved_user_count,
                                 )
                                 if inbox_only_start_cancelled:
                                     has_unanswered_inbox_steer = True
@@ -4265,16 +4290,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         await run_owned_in_thread(self.sessions.remove_active_poll, session_id)
 
     @staticmethod
-    def _match_post_baseline_user_text(
+    def _post_baseline_user_rows(
         candidate_messages: list[Dict[str, Any]],
         baseline_ids: set[str] | None,
-        target_text: str,
-    ) -> Optional[str]:
-        """Match a post-baseline native user message by exact durable dispatch text."""
-        needle = target_text.strip()
-        if not needle:
-            return None
+    ) -> list[tuple[str, str]]:
+        """Return chronological ``(msg_id, stripped_text)`` for post-baseline user rows."""
         excluded = baseline_ids or set()
+        rows: list[tuple[str, str]] = []
         for message in candidate_messages:
             info = message.get("info") if isinstance(message, dict) else None
             parts = message.get("parts") if isinstance(message, dict) else None
@@ -4290,9 +4312,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 for part in parts
                 if isinstance(part, dict) and part.get("type") == "text"
             ).strip()
-            if rendered and (rendered == needle or rendered.endswith(needle)):
-                return msg_id
-        return None
+            rows.append((msg_id, rendered))
+        return rows
 
     async def _reconcile_readonly_steer_attempts(
         self,
@@ -4304,6 +4325,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         allow_v2_dead_generation_resolution: bool = False,
         allow_v1_dead_generation_resolution: bool = False,
         cross_version_v1_steer_texts: Optional[dict[str, str]] = None,
+        cross_version_v1_reserved_user_count: int = 0,
     ) -> tuple[bool, bool]:
         """Reconcile unresolved and accepted steer receipts for a read-only restored Turn.
 
@@ -4345,6 +4367,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         has_unanswered_inbox_steer = False
         fresh_consumption_observed = False
         baseline_stop_ids = set(poll_info.baseline_message_ids) or None
+        cross_version_user_cursor = max(0, int(cross_version_v1_reserved_user_count))
 
         def _find_in_messages(
             candidate_messages: list[Dict[str, Any]],
@@ -4497,19 +4520,46 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     cross_version_v1_steer_texts
                     and attempt_id in cross_version_v1_steer_texts
                 ):
-                    matched_v1_msg_id = self._match_post_baseline_user_text(
-                        messages,
-                        baseline_stop_ids,
-                        cross_version_v1_steer_texts[attempt_id],
+                    nonlocal cross_version_user_cursor
+                    needle = cross_version_v1_steer_texts[attempt_id].strip()
+                    post_users = self._post_baseline_user_rows(
+                        messages, baseline_stop_ids
                     )
-                    if matched_v1_msg_id is not None:
+                    # Match at most one distinct unclaimed post-start user row by
+                    # exact text in chronological order (no suffix match, no reuse).
+                    matched_idx: int | None = None
+                    for idx in range(cross_version_user_cursor, len(post_users)):
+                        if post_users[idx][1] == needle:
+                            matched_idx = idx
+                            break
+                    if matched_idx is not None:
+                        cross_version_user_cursor = matched_idx + 1
                         return steer_result(
                             SteerOutcome.ACCEPTED,
                             reason="cross_version_v1_user_text_matched",
                             backend=self.name,
-                            native_message_id=matched_v1_msg_id,
+                            native_message_id=post_users[matched_idx][0],
                             native_part_id=native_part_id,
                         )
+                    # If zero unclaimed post-start user rows exist at all on a
+                    # complete V2 history + empty inbox, no V1 steer reached OpenCode.
+                    if len(post_users) <= cross_version_user_cursor:
+                        items = await _ensure_inbox_and_fresh_messages()
+                        if items is not None and match_pending_inbox_item_id(items, attempt_id) is None:
+                            refreshed_users = self._post_baseline_user_rows(
+                                current_messages, baseline_stop_ids
+                            )
+                            if len(refreshed_users) <= cross_version_user_cursor:
+                                return steer_result(
+                                    SteerOutcome.NOT_ACTIVE,
+                                    reason="dead_generation_v1_on_v2_no_post_start_user",
+                                    backend=self.name,
+                                )
+                    return steer_result(
+                        SteerOutcome.UNKNOWN,
+                        reason="untrusted_attempt_evidence",
+                        backend=self.name,
+                    )
                 if callable(find_pending):
                     try:
                         pending_id = await find_pending(
