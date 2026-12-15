@@ -2938,7 +2938,9 @@ def test_same_origin_completion_trace_survives_a_full_notice_budget_and_process_
     retry = 'same-origin document=0.93 seconds; exit=1.0 seconds; web-content=terminated'
     trace = (
         'same-origin document=0.93 seconds; js-start=0.94 seconds; js-created=0.95 seconds; '
-        'js-delivered=0.96 seconds; app-return=0.97 seconds; js-resolved=0.98 seconds; '
+        'js-delivered=0.96 seconds; confirmation-published=0.961 seconds; provisional-enter=0.962 seconds; '
+        'confirmation-nil-published=0.963 seconds; provisional-exit=0.964 seconds; receipt-armed=0.965 seconds; '
+        'app-await-returned=0.969 seconds; app-return=0.97 seconds; js-resolved=0.98 seconds; '
         'js-completion=335.3 seconds; js-resumed=335.31 seconds; js-task-end=335.32 seconds; '
         'exit=335.58 seconds; web-content=no-termination-seen; '
         'longest gap js-resolved -> js-completion (334.32 seconds); beats at js-completion: clocks at 12:00'

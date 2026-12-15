@@ -2795,7 +2795,7 @@ final class DirectPathAppTests: XCTestCase {
             reportingNavigationFor: attemptID, onScheduleDelivery: { _ in
                 trace.mark("js-delivered") // Entry to the schedule callback; app-return is its defer.
                 steps.note("JS request delivered")
-            }, onScheduleRequestReturn: { trace.mark("app-return") })
+            }, scheduleTrace: trace)
         trace.mark("document")
         steps.note("document loaded")
         defer { page.close() }
@@ -2829,6 +2829,13 @@ final class DirectPathAppTests: XCTestCase {
             // Drive the production provisional delegate before the old WebKit
             // document is replaced, so its outstanding JS call can read the
             // native rejection. Then actually replace it with a same-origin page.
+            // finishSystemSchedule publishes nil just before it resumes the
+            // pending request. Observe only this synchronous delegate call:
+            // the private resume itself is between this willSet and exit.
+            let clearing = app.$systemScheduleConfirmation.dropFirst().first(where: { $0 == nil }).sink { _ in
+                trace.mark("confirmation-nil-published")
+            }
+            defer { clearing.cancel() }
             trace.mark("provisional-enter")
             try page.beginPrimaryProvisionalNavigation()
             trace.mark("provisional-exit")
@@ -10459,11 +10466,11 @@ final class DirectPathAppTests: XCTestCase {
         fixtureDocumentOnly: Bool = false,
         reportingNavigationFor attemptID: Int? = nil,
         onScheduleDelivery: ((SystemScheduleAdmission) -> Void)? = nil,
-        onScheduleRequestReturn: (@MainActor () -> Void)? = nil
+        scheduleTrace: SameOriginTrace? = nil
     ) async throws -> RuntimePage {
         let controller = try makeRuntimeController(app, runtime, fixtureDocumentOnly: fixtureDocumentOnly,
             reportingNavigationFor: attemptID, onScheduleDelivery: onScheduleDelivery,
-            onScheduleRequestReturn: onScheduleRequestReturn)
+            scheduleTrace: scheduleTrace)
         app.registerRuntimeController(controller, for: runtime)
         let page = try RuntimePage(controller: controller)
         // Recorded before its first load, which is also the page's.
@@ -10515,7 +10522,7 @@ final class DirectPathAppTests: XCTestCase {
         reportingNavigationFor attemptID: Int? = nil,
         afterScheduleAdmission: ((SystemScheduleAdmission?) -> Void)? = nil,
         onScheduleDelivery: ((SystemScheduleAdmission) -> Void)? = nil,
-        onScheduleRequestReturn: (@MainActor () -> Void)? = nil
+        scheduleTrace: SameOriginTrace? = nil
     ) throws -> WebViewController {
         let origin = try XCTUnwrap(WebOrigin(url: runtime.instance.url))
         let loadGate: DirectLoadGateProvider?
@@ -10544,8 +10551,12 @@ final class DirectPathAppTests: XCTestCase {
             // As the root view wires them: the old bridge's own entry points.
             systemScheduleRequest: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
-                defer { onScheduleRequestReturn?() }
-                return await app?.requestPageSystemSchedule(request, admission: admission)
+                defer { scheduleTrace?.mark("app-return") } // Fixture wrapper's last observable point.
+                let result = await app?.requestPageSystemSchedule(request, admission: admission)
+                // First test-visible instruction after the App's await, not
+                // the instant its continuation started running again.
+                scheduleTrace?.mark("app-await-returned")
+                return result
             },
             systemScheduleCancel: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
