@@ -118,7 +118,6 @@ describe('Experimental list scope badge (selected vs eligible)', () => {
     { lng: 'en' as const, enabled: true, scope: 'selected' as SourceFilterScope, selected: 3, eligible: 2, expected: 'On · 2 sessions' },
   ])('renders $expected ($lng, enabled=$enabled, scope=$scope, $selected/$eligible)', async ({ lng, enabled, scope, selected, eligible, expected }) => {
     apiFetch.mockImplementation(async (path: string) => {
-      if (path === '/api/settings/experimental/bot-replies') return jsonResponse({ enabled: false });
       if (path === '/api/settings/experimental/restore-points') return jsonResponse({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return jsonResponse({ enabled: false });
       return jsonResponse(makeStatus({
