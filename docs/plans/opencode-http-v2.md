@@ -81,6 +81,13 @@ including when clearing a previous effort on a reused Session.
 - **Model settings.** Resolve adapters independently in V1 and V2 config.
   Preserve explicit adapter choices, provider-specific variants, Claude thinking
   budgets and disabled effort. Apply edits without rewriting unrelated settings.
+  Direct Anthropic variants in both `provider` and `providers` use the shared
+  Claude model rules. Budget-based models and opaque relay IDs need explicit
+  `budgetTokens` (high above low). Adaptive Claude models use top-level `effort`
+  alongside adaptive thinking. `none` disables thinking and clearing the selection
+  removes the variant. Re-save an affected model once to replace old generated
+  `thinking.effort` entries. Leave native files untouched on startup. Verify the
+  saved configuration and loopback requests with 1.19.6 and 2.0.32.
 - **Hub.** The [runtime router](../../modules/agents/model_hub.py) owns source
   selection and route identity. The V2 plugin checks the projected model and
   final loopback destination, sets permitted headers and the wire model, and
