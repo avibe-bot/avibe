@@ -741,7 +741,7 @@
     "settingsFailed": "Failed to open settings. Please try again.",
     "cwdChangeFailed": "Failed to open directory change dialog. Please try again.",
     "resumeFailed": "Failed to open resume dialog. Please try again.",
-    "stopFailed": "Error sending stop command: {error}",
+    "stopFailed": "We couldn't confirm that the task stopped. Check its status and try again if it's still running.",
     "cwdSetFailed": "Error setting working directory: {error}",
     "cwdCreateFailed": "Cannot create directory: {error}",
     "cwdNotDirectory": "Path exists but is not a directory: `{path}`",

@@ -114,6 +114,17 @@ class BaseHandler:
                 label = assistant_history.saved_label(metadata, binding["id"], backend)
         return label or self._t("common.removedAssistant")
 
+    async def _send_stop_failure_notice(self, context: MessageContext, reason: str | None) -> None:
+        # An internal Stop returns its receipt to the caller, which owns any
+        # user-facing notice. Only explicit absence proves there was no task.
+        if (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
+            return
+        if reason in ("not_active", "not_in_flight"):
+            text = f"ℹ️ {self._t('command.stop.noActiveSession')}"
+        else:
+            text = f"⚠️ {self._t('error.stopFailed')}"
+        await self._get_im_client(context).send_message(context, text)
+
     def _settings_error_text(self, error: Exception) -> str:
         """Describe a refused settings save the way the Web settings pages do."""
         code = getattr(error, "code", None)

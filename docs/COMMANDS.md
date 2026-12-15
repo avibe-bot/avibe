@@ -514,6 +514,7 @@ Interrupt the active backend execution for the current scope.
 - builds a stop request for the currently resolved backend
 - asks the backend adapter to interrupt the active task
 - if there is no active session, returns an informational response
+- if Avibe cannot confirm the stop, check the task status and retry only if it is still running
 
 #### Typical usage
 

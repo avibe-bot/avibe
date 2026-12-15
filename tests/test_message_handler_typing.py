@@ -171,6 +171,7 @@ class _StubAgentService:
         self.stop_requests = []
         self.error = None
         self.stop_result = True
+        self.stop_failure_reason = None
 
     async def handle_message(self, agent_name, request):
         if self.error is not None:
@@ -179,6 +180,7 @@ class _StubAgentService:
 
     async def handle_stop(self, agent_name, request):
         self.stop_requests.append((agent_name, request))
+        request.stop_failure_reason = self.stop_failure_reason
         return self.stop_result
 
 
@@ -1877,6 +1879,61 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stop_request.base_session_id, "base-session:reviewer")
         self.assertEqual(stop_request.composite_session_id, "base-session:reviewer:/tmp")
 
+    async def test_stop_failure_feedback_is_localized_and_consumes_only_the_control_input(self):
+        # Successful inline stops and a suppressed empty command do not exercise
+        # either the failure copy or the fallthrough to ordinary message delivery.
+        from core.handlers.command_handlers import CommandHandlers
+
+        for route, reason, lang, expected in (
+            ("command", "refused", "en", "couldn't confirm"),
+            ("command", "not_active", "en", "No active session"),
+            ("inline", "refused", "zh", "无法确认"),
+            ("inline", "refused", "en", None),
+            ("inline", "not_active", "en", "No active session"),
+            ("durable", "stop_failed", "en", "couldn't confirm"),
+            ("durable", "stop_unknown", "zh", "无法确认"),
+            ("durable", "stop_failed", "en", None),
+            ("durable", "not_in_flight", "zh", "没有要停止的活动会话"),
+        ):
+            with self.subTest(route=route, reason=reason, suppressed=expected is None):
+                controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)
+                controller._get_lang = Mock(return_value=lang)
+                controller.session_handler = _StubSessionHandler()
+                controller.resolve_agent_for_context = Mock(return_value="opencode")
+                context = MessageContext(
+                    user_id="U1", channel_id="C1", thread_id="T1", message_id="m-stop",
+                    platform="slack",
+                    platform_specific={
+                        "agent_session_id": "ses-stop",
+                        "suppress_stop_no_active_notice": expected is None,
+                    },
+                )
+
+                controller.agent_service.stop_result = False
+                controller.agent_service.stop_failure_reason = reason
+                if route == "command":
+                    self.assertFalse(await CommandHandlers(controller).handle_stop(context))
+                    self.assertEqual(context.platform_specific["stop_failure_reason"], reason)
+                else:
+                    if route == "durable":
+                        controller.session_turns = types.SimpleNamespace(
+                            cancel=AsyncMock(return_value={"ok": False, "code": reason}),
+                            deliver=AsyncMock(),
+                        )
+                    handler = MessageHandler(controller)
+                    handler.set_session_handler(controller.session_handler)
+                    await handler.handle_user_message(context, "stop")
+                    if route == "durable":
+                        controller.session_turns.cancel.assert_awaited_once_with("ses-stop")
+                        controller.session_turns.deliver.assert_not_awaited()
+                self.assertEqual(len(controller.agent_service.stop_requests), 0 if route == "durable" else 1)
+                self.assertEqual(controller.agent_service.requests, [])
+                if expected is None:
+                    self.assertEqual(controller.im_client.sent_messages, [])
+                else:
+                    self.assertEqual(len(controller.im_client.sent_messages), 1)
+                    self.assertIn(expected, controller.im_client.sent_messages[0][1])
+
     async def test_workbench_stop_suppresses_no_active_notice(self):
         from core.handlers.command_handlers import CommandHandlers
 
@@ -1884,17 +1941,21 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         controller.agent_service.stop_result = False
         controller.command_handler = CommandHandlers(controller)
         controller.session_handler = _StubSessionHandler()
-        context = MessageContext(
-            user_id="workbench",
-            channel_id="ses_main",
-            platform="avibe",
-            platform_specific={"suppress_stop_no_active_notice": True},
-        )
+        for reason in ("not_active", "refused"):
+            with self.subTest(reason=reason):
+                controller.agent_service.stop_failure_reason = reason
+                context = MessageContext(
+                    user_id="workbench",
+                    channel_id="ses_main",
+                    platform="avibe",
+                    platform_specific={"suppress_stop_no_active_notice": True},
+                )
 
-        handled = await controller.command_handler.handle_stop(context)
+                handled = await controller.command_handler.handle_stop(context)
 
-        self.assertFalse(handled)
-        self.assertEqual(controller.im_client.sent_messages, [])
+                self.assertFalse(handled)
+                self.assertEqual(context.platform_specific["stop_failure_reason"], reason)
+                self.assertEqual(controller.im_client.sent_messages, [])
 
     async def test_empty_fallback_uses_agent_message_not_control_text(self):
         controller = _StubController(platform="slack", ack_mode="reaction", typing_result=True)
