@@ -1509,7 +1509,11 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     for win_job_name, win_steps in (("windows-model-hub", wmh_steps), ("windows-control-ipc", ipc_steps)):
         uv_env = next(step for step in win_steps if step.get("name") == "Point uv at the saved cache")
         assert r"UV_CACHE_DIR=$HOME\.cache\uv" in uv_env["run"], win_job_name
-        uv_restore = next(step for step in win_steps if step.get("uses", "").startswith("actions/cache/restore@"))
+        uv_restore = next(
+            step for step in win_steps
+            if step.get("uses", "").startswith("actions/cache/restore@")
+            and step.get("with", {}).get("path") == "~/.cache/uv"
+        )
         assert uv_restore["with"]["path"] == agent_cache["with"]["path"], win_job_name
         assert uv_restore["with"]["key"] == agent_cache["with"]["key"], win_job_name
     assert jobs["windows-agent"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'"
@@ -4051,6 +4055,7 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     log_file = tmp_path / "npm-calls.log"
+    barrier_dir = tmp_path / "barrier"
     fake_npm = fake_bin / "npm"
     fake_npm.write_text(
         "#!/usr/bin/env bash\n"
@@ -4058,6 +4063,24 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
         f'printf "%s\\n" "$*" >> {shlex.quote(str(log_file))}\n'
         'if [ "$1" = "run" ] && [ "${2:-}" = "validate:theme" ]; then\n'
         '  echo "THEME_OUTPUT_MARKER"\n'
+        "fi\n"
+        'if [ "$1" = "run" ] && [ "${2:-}" = "lint" ]; then\n'
+        '  echo "LINT_OUTPUT_MARKER"\n'
+        "fi\n"
+        'if [ "${CHECK_OVERLAP:-0}" = "1" ] && [ "$1" = "run" ] && [[ "${2:-}" =~ ^(validate:theme|lint|typecheck:tests)$ ]]; then\n'
+        f'  bdir={shlex.quote(str(barrier_dir))}\n'
+        '  mkdir -p "$bdir"\n'
+        '  touch "$bdir/${2//:/_}"\n'
+        '  for _ in $(seq 1 100); do\n'
+        '    if [ -f "$bdir/validate_theme" ] && [ -f "$bdir/lint" ] && [ -f "$bdir/typecheck_tests" ]; then\n'
+        '      break\n'
+        '    fi\n'
+        '    sleep 0.05\n'
+        '  done\n'
+        '  if [ ! -f "$bdir/validate_theme" ] || [ ! -f "$bdir/lint" ] || [ ! -f "$bdir/typecheck_tests" ]; then\n'
+        '    echo "OVERLAP_BARRIER_TIMEOUT_${2}" >&2\n'
+        '    exit 23\n'
+        '  fi\n'
         "fi\n"
         'if [ "$1" = "run" ] && [ "${2:-}" = "${FAIL_SCRIPT:-}" ]; then\n'
         '  echo "FAILING_${2}" >&2\n'
@@ -4071,6 +4094,7 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
         **os.environ,
         "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         "FAIL_SCRIPT": failing_script or "",
+        "CHECK_OVERLAP": "1" if failing_script is None else "0",
     }
     res = subprocess.run(
         [bash, "-e", "-c", script_body],
@@ -4082,6 +4106,7 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
         check=False,
     )
     assert "THEME_OUTPUT_MARKER" in res.stdout
+    assert "LINT_OUTPUT_MARKER" in res.stdout
     called = log_file.read_text(encoding="utf-8").splitlines()
     if failing_script is None:
         assert res.returncode == 0, res.stdout + res.stderr
@@ -4097,6 +4122,66 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
     else:
         assert res.returncode != 0, f"Expected failure when {failing_script} fails"
         assert f"FAILING_{failing_script}" in (res.stdout + res.stderr)
+
+
+def test_windows_arm_x64_python_toolcache_is_cached_cleanly_before_package_installs() -> None:
+    """Every windows-11-arm job requesting x64 Python 3.12 caches only the pristine x64 toolcache."""
+    jobs = _jobs()
+    expected_jobs = {"model-hub-lifecycle-native", "windows-model-hub", "windows-agent"}
+    expected_key = "${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1"
+    expected_paths = [
+        "${{ runner.tool_cache }}/Python/3.12.*/x64",
+        "${{ runner.tool_cache }}/Python/3.12.*/x64.complete",
+    ]
+
+    discovered_arm_x64_jobs = set()
+    for job_name, job in jobs.items():
+        if "windows-11-arm" not in yaml.safe_dump(job.get("strategy", {})) and job.get("runs-on") != "windows-11-arm":
+            continue
+        for step in job.get("steps", []):
+            if not step.get("uses", "").startswith("actions/setup-python@"):
+                continue
+            step_with = step.get("with", {})
+            if str(step_with.get("python-version")) == "3.12" and step.get("if") != "matrix.runner == 'windows-latest'":
+                discovered_arm_x64_jobs.add(job_name)
+    assert discovered_arm_x64_jobs == expected_jobs
+
+    for job_name in sorted(expected_jobs):
+        steps = jobs[job_name]["steps"]
+        restore_idx, restore = next(
+            (i, s) for i, s in enumerate(steps)
+            if s.get("name") == "Restore Windows Arm x64 Python 3.12 toolcache"
+        )
+        save_idx, save = next(
+            (i, s) for i, s in enumerate(steps)
+            if s.get("name") == "Save Windows Arm x64 Python 3.12 toolcache"
+        )
+        setup_indices = [
+            i for i, s in enumerate(steps)
+            if s.get("uses", "").startswith("actions/setup-python@")
+        ]
+        first_pkg_install_idx = next(
+            i for i, s in enumerate(steps)
+            if "uv==0.13.7" in s.get("run", "") or "uv pip install" in s.get("run", "")
+        )
+        assert restore["uses"] == "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        assert save["uses"] == "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        assert restore["id"] == "python_toolcache"
+        assert "runner.os == 'Windows' && runner.arch == 'ARM64'" in restore["if"]
+        assert "runner.os == 'Windows' && runner.arch == 'ARM64'" in save["if"]
+        assert "steps.python_toolcache.outputs.cache-hit != 'true'" in save["if"]
+        for cache_step in (restore, save):
+            assert [p.strip() for p in cache_step["with"]["path"].splitlines() if p.strip()] == expected_paths
+            assert cache_step["with"]["key"] == expected_key
+            assert "restore-keys" not in cache_step["with"]
+        assert restore_idx < setup_indices[0] <= setup_indices[-1] < save_idx < first_pkg_install_idx
+
+    wmh_steps = jobs["windows-model-hub"]["steps"]
+    require_idx = next(i for i, s in enumerate(wmh_steps) if s.get("name") == "Require the requested Python")
+    wmh_save_idx = next(i for i, s in enumerate(wmh_steps) if s.get("name") == "Save Windows Arm x64 Python 3.12 toolcache")
+    assert require_idx < wmh_save_idx
+    assert any(s.get("id") == "python_retry" for s in wmh_steps)
+    assert any(s.get("id") == "python_retry" for s in jobs["model-hub-lifecycle-native"]["steps"])
 
 
 def test_manifest_consistency_lanes_run_concurrently_and_fail_closed(tmp_path: Path) -> None:
