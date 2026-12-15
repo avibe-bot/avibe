@@ -57,7 +57,7 @@ from core.run_settlement import (
     SETTLED_BY_STOPPED,
     SETTLED_BY_TERMINAL_RESULT,
 )
-from core.processing_indicator import INTERRUPTED_REACTION_EMOJI
+from core.processing_indicator import INTERRUPTED_REACTION_EMOJI, bot_im_indicators, im_receipt_context
 from core.services.dispatch import SOURCE_HUMAN, SOURCE_SCHEDULED, dispatch_turn_with_outcome
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.services.agent_steering import (
@@ -3258,6 +3258,7 @@ class SessionTurnManager:
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
         harness_sources = _batch_harness_sources(first, payloads)
+        context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         with self._sqlite_engine().connect() as conn:
             specs = resolve_attachment_specs(
@@ -8593,6 +8594,9 @@ class SessionTurnManager:
         platform = str(payload.get("platform") or "")
         native_message_id = str(payload.get("native_message_id") or "").strip()
         target = self._delivery_ack_target(delivery)
+        provenance = delivery_store.scheduled_delivery_provenance(payload)
+        if provenance and (origin := provenance["platform_specific"].get("im_origin")):
+            return im_receipt_context(origin)
         if not platform or platform == "avibe" or not target:
             # Nothing to decorate: only an IM input has a reaction target, and
             # the Workbench composer is P3 (it never reaches a pending steer).
@@ -11587,7 +11591,8 @@ class SessionTurnManager:
                     if lifecycle_snapshot is not None
                     else {}
                 )
-                dispatch = dispatch_turn_with_outcome(
+                dispatch = partial(
+                    dispatch_turn_with_outcome,
                     self.controller,
                     context,
                     text,
@@ -11605,7 +11610,8 @@ class SessionTurnManager:
                 )
                 snapshot_options.clear()
                 lifecycle_snapshot = None
-                outcome = await dispatch
+                async with bot_im_indicators(self.controller, context):
+                    outcome = await dispatch()
                 settled_by = outcome.settled_by
                 definitive_prewrite_exit = outcome.backend_dispatch_attempted is False
                 current = self.in_flight.get(str(session_id or ""))

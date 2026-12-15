@@ -12,7 +12,7 @@ from sqlalchemy.engine import Connection
 from core.agent_input import im_dispatch_text
 from core.input_admission import AdmittedInput, InputEnvelope, InputProvenance, InputSender, admit_input
 from core.input_source import IM_PLATFORMS
-from core.scheduled_tasks_models import build_session_key_for_context
+from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_context
 from modules.im import MessageContext
 from storage import message_deliveries
 from storage.models import scope_settings
@@ -54,6 +54,15 @@ def _is_reply(context: MessageContext, platform: str) -> bool:
     return bool(context.thread_id and context.thread_id != context.message_id)
 
 
+def bot_im_identity(context: MessageContext) -> tuple[ParsedSessionKey, str | None]:
+    """Also checked before routing: an IM retry may arrive after unbinding."""
+    address = build_session_key_for_context(context, include_thread=True)
+    if address.platform == "feishu":
+        address = replace(address, platform="lark")
+    # Both Deliveries and accepted Messages use the same room-qualified identity.
+    return address, message_deliveries.native_dedupe_key(address.platform, context.message_id, scope_id=address.to_key())
+
+
 def admit_bot_im_input(
     conn: Connection,
     context: MessageContext,
@@ -62,6 +71,7 @@ def admit_bot_im_input(
     sender_name: str,
     text: str,
     attachments: list[dict[str, Any]] | None = None,
+    delivery_id: str | None = None,
 ) -> AdmittedInput:
     """Reserve an already authorized input inside the caller's write transaction.
 
@@ -70,9 +80,7 @@ def admit_bot_im_input(
     """
     if not message_deliveries.has_substantive_input(text, has_attachments=bool(attachments)):
         raise ValueError("Message contains no deliverable text or attachment")
-    address = build_session_key_for_context(context, include_thread=True)
-    if address.platform == "feishu":
-        address = replace(address, platform="lark")
+    address, native_id = bot_im_identity(context)
     sender = context.user_id
     message_id = context.message_id
     ids = [sender, message_id, address.scope_id]
@@ -86,6 +94,8 @@ def admit_bot_im_input(
     origin = {
         "platform": address.platform,
         "room": room,
+        # A DM's room names the user, but a reaction needs the native chat.
+        "channel_id": context.channel_id,
         "message_id": message_id,
         "sender_id": sender,
         "sender_name": sender_name,
@@ -93,9 +103,6 @@ def admit_bot_im_input(
         "is_reply": _is_reply(context, address.platform),
         "body_chars": len(text),
     }
-    # Both Deliveries and accepted Messages enforce uniqueness. Use the same
-    # room-qualified native identity at both boundaries, not the bare chat-local ID.
-    native_id = message_deliveries.native_dedupe_key(address.platform, message_id, scope_id=room)
     envelope = InputEnvelope(
         session_id=session_id,
         scope_id=None,
@@ -111,7 +118,7 @@ def admit_bot_im_input(
     return admit_input(
         conn,
         envelope,
-        delivery_id=message_deliveries.new_delivery_id(),
+        delivery_id=delivery_id or message_deliveries.new_delivery_id(),
         dedupe_key=message_deliveries.native_dedupe_key(envelope.provenance.platform, native_id),
         reuse_existing=True,
     )
