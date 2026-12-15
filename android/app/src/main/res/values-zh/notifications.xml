@@ -1,0 +1,6 @@
+<resources>
+    <string name="reply_notification_channel">新回复</string>
+    <plurals name="reply_notification_body">
+        <item quantity="other">有 %d 条新回复</item>
+    </plurals>
+</resources>

@@ -27,6 +27,8 @@ internal class InstanceWebView(
     private val isActivityForeground: () -> Boolean,
     requestRecordingPermission: ((Boolean) -> Unit) -> Unit,
     private val documents: DocumentActions,
+    private val setUnreadCount: (Int) -> Unit,
+    private val resetUnreadCount: () -> Unit,
 ) {
     val view = WebView(activity)
     private var committedOrigin: WebOrigin? = null
@@ -36,7 +38,7 @@ internal class InstanceWebView(
     private var pendingBack: Any? = null
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice)
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount)
     val bridgeInstalled: Boolean
 
     init {
@@ -45,6 +47,10 @@ internal class InstanceWebView(
     }
 
     private fun isForegroundInstance() = !destroyed && !rendererGone && committedOrigin == origin && isActivityForeground()
+
+    private fun receiveUnreadCount(count: Int) {
+        if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadCount(count)
+    }
 
     private fun emitVoice(event: String, payload: JSONObject) {
         bridge.emit(event, payload)
@@ -116,7 +122,10 @@ internal class InstanceWebView(
                 voice.invalidate()
                 documents.cancel(this@InstanceWebView)
                 bridge.clearDocument()
-                if (policy.destination(url) == Destination.AUTHENTICATION) visitedAuthentication = true
+                if (policy.destination(url) == Destination.AUTHENTICATION) {
+                    visitedAuthentication = true
+                    resetUnreadCount()
+                }
                 if (!policy.isEmbedded(url)) fail()
             }
 

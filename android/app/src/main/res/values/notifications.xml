@@ -1,0 +1,7 @@
+<resources>
+    <string name="reply_notification_channel">New replies</string>
+    <plurals name="reply_notification_body">
+        <item quantity="one">You have %d new reply</item>
+        <item quantity="other">You have %d new replies</item>
+    </plurals>
+</resources>

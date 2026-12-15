@@ -32,8 +32,10 @@ class MainActivity : Activity() {
     private var runtime: InstanceWebView? = null
     private var activeOrigin: WebOrigin? = null
     private var isForeground = false
+    private var sawInstanceBadge = false
     private var permissionResult: ((Boolean) -> Unit)? = null
     private val documents = DocumentActions(this)
+    private val unreadNotifications = UnreadNotifications(this)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,13 +74,36 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isForeground = true
+        unreadNotifications.clear()
         runtime?.foreground()
+        maybeRequestNotificationPermission()
     }
 
     override fun onPause() {
         isForeground = false
         runtime?.background()
         super.onPause()
+    }
+
+    private fun setUnreadCount(count: Int) {
+        sawInstanceBadge = true
+        unreadNotifications.set(count, isForeground)
+        maybeRequestNotificationPermission()
+    }
+
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33 || !isForeground || !sawInstanceBadge || permissionResult != null ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
+            preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)
+        ) return
+        // The first authoritative Workbench badge arrives after instance entry.
+        preferences.edit().putBoolean(NOTIFICATION_PERMISSION_ASKED, true).apply()
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+    }
+
+    private fun resetUnreadCount() {
+        sawInstanceBadge = false
+        unreadNotifications.reset()
     }
 
     private fun requestRecordingPermission(result: (Boolean) -> Unit) {
@@ -165,6 +190,8 @@ class MainActivity : Activity() {
             isActivityForeground = { isForeground },
             requestRecordingPermission = ::requestRecordingPermission,
             documents = documents,
+            setUnreadCount = ::setUnreadCount,
+            resetUnreadCount = ::resetUnreadCount,
         )
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -193,6 +220,7 @@ class MainActivity : Activity() {
     }
 
     private fun closeRuntime() {
+        resetUnreadCount()
         val browser = runtime
         runtime = null
         if (browser != null) (browser.view.parent as? ViewGroup)?.removeView(browser.view)
@@ -311,6 +339,8 @@ class MainActivity : Activity() {
     private companion object {
         const val STATE_INSTANCE = "instance_origins"
         const val RECORDING_PERMISSION = 41
+        const val NOTIFICATION_PERMISSION = 42
+        const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
         val fixtureInstance = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48651"))
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))
         val fixtureExternal = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48653"))

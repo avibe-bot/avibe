@@ -20,8 +20,9 @@ internal class NativeBridge(
     private val openExternal: (String) -> Boolean,
     private val isForegroundInstance: () -> Boolean,
     private val voice: VoiceCapture,
+    private val setUnreadCount: (Int) -> Unit,
 ) {
-    private val capabilities = JSONObject().put("app", 1).put("haptics", 1).apply {
+    private val capabilities = JSONObject().put("app", 1).put("haptics", 1).put("badge", 1).apply {
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -132,6 +133,13 @@ internal class NativeBridge(
                     error("invalid_argument", "Expected an HTTP, HTTPS, mailto, or tel URL.")
                 !canOpenExternal() -> error("forbidden", "The selected instance is not visible.")
                 else -> success(JSONObject().put("opened", openExternal(url)))
+            }
+        }
+        "badge.set" -> {
+            val count = parseUnreadCount(params.opt("count")).takeIf { params.length() == 1 }
+            when {
+                count == null -> error("invalid_argument", "Expected a numeric unread count.")
+                else -> { setUnreadCount(count); success() }
             }
         }
         "haptics.impact", "haptics.notify", "haptics.selection" -> haptic(method, params)

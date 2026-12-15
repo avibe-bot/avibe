@@ -331,8 +331,13 @@ answer:
 The supported notification model is:
 
 1. Internal APK alpha relies on the existing instance realtime stream while
-   foregrounded and fetches missed messages when opened; it makes no background
-   IM-alert guarantee.
+   foregrounded and fetches missed messages when opened. While the app is in
+   the background and its WebView still receives unread updates, Android can
+   post one local system notification with the number of new replies. Opening
+   it returns to the selected instance. Returning to the foreground or clearing
+   the unread count removes the notification. Android 13 and later ask once
+   after the Workbench supplies its first unread count. Delivery depends on the
+   existing stream and stops when the OS suspends or stops the app.
 2. After the separate shared-core capability is delivered, an eligible
    Workbench event may notify the user's bound WeChat or Feishu/Lark private
    destination without duplicating an active foreground surface.
