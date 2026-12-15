@@ -8234,7 +8234,7 @@ def test_browser_instance_admission_to_live_connection(browser_channel_origin):
 
 
 def test_browser_account_assertion_to_authenticated_connection(account_socket):
-    """Scenario: AUTH-SETUP-945. Link and reconnect inside Noise without Web credentials."""
+    """Scenario: AUTH-SETUP-945. Link and reconnect inside Noise over credential-free HTTP."""
     from tests.test_browser_channel_identity import assert_account_link_and_reconnect_keep_credentials_inside_noise
 
     assert_account_link_and_reconnect_keep_credentials_inside_noise(account_socket)

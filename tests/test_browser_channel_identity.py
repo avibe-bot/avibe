@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import os
+import socket
 import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import jwt
 import pytest
+import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa, x25519
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
@@ -34,8 +37,12 @@ from tests.ui_server_test_helpers import _save_config
 from vibe import browser_channel_identity as identity, remote_access
 from vibe import internal_client, ui_server
 from vibe.browser_noise import PATTERN, SUBPROTOCOL
-from vibe.ui_browser_account_channel import register_browser_account_channel
-from vibe.ui_browser_channel_routes import SOCKET_PATH, TICKET_PATH
+from vibe import ui_browser_account_channel as account_channel
+from vibe.ui_browser_channel_routes import TICKET_PATH
+
+_ORIGIN = "chrome-extension://" + "a" * 32
+_OTHER_ORIGIN = "chrome-extension://" + "b" * 32
+_PATH = account_channel.CONNECTION_PATH
 
 
 def _encoded(value: bytes) -> str:
@@ -256,6 +263,7 @@ def account_socket(link_assertion, monkeypatch):
     registration, claims, make_token = link_assertion
     cloud = registration.config.remote_access.vibe_cloud
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    monkeypatch.setenv(account_channel.EXTENSION_ORIGINS_ENV, f"{_ORIGIN},{_OTHER_ORIGIN}")
     monkeypatch.setattr(devices, "live_owner", lambda _: {"id": cloud.instance_id, "owner_subject": "owner"})
     # App lifecycle callbacks can enqueue status reporting through a separate transport.
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
@@ -300,8 +308,11 @@ def account_socket(link_assertion, monkeypatch):
     monkeypatch.setattr(internal_client, "browser_channel_request", request)
     monkeypatch.setattr(internal_client, "browser_channel_events", events)
     router = ui_server.app.router
-    monkeypatch.setattr(router, "routes", router.routes.copy())
-    register_browser_account_channel(ui_server.app)
+    existing_routes = router.routes.copy()
+    monkeypatch.setattr(router, "routes", existing_routes.copy())
+    account_channel.register_browser_account_channel(ui_server.app)
+    # Production registers the account route before the SPA catch-all.
+    router.routes[:] = [*router.routes[len(existing_routes):], *existing_routes]
     state.key = registration.private_key.public_key().public_bytes_raw()
     state.claims, state.make_token = claims, make_token
     state.service = manager.browser_channel
@@ -310,91 +321,268 @@ def account_socket(link_assertion, monkeypatch):
         yield state
 
 
+class _Downlink:
+    def __init__(self, client):
+        self.client = client
+        self.messages = asyncio.Queue()
+        self.disconnected = asyncio.Event()
+        self.first_request = True
+
+    async def serve(self):
+        async def receive():
+            if self.first_request:
+                self.first_request = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await self.disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        await ui_server.app({
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": "GET", "scheme": "https",
+            "path": _PATH, "raw_path": _PATH.encode(), "root_path": "", "query_string": b"",
+            "headers": [(b"host", b"127.0.0.1"), (b"origin", _ORIGIN.encode())],
+            "client": ("127.0.0.1", 55123), "server": ("127.0.0.1", 443),
+        }, receive, self.messages.put)
+
+    def message(self):
+        async def read():
+            return await asyncio.wait_for(self.messages.get(), 5)
+
+        return self.client.portal.call(read)
+
+    def post(self, packet, *, origin=_ORIGIN):
+        return self.client.post(_PATH, content=packet, headers={
+            "Origin": origin, "Content-Type": "application/octet-stream",
+            account_channel.STREAM_HEADER: self.token,
+        })
+
+    def receive(self):
+        message = self.message()
+        assert message["type"] == "http.response.body"
+        if not message.get("more_body"):
+            raise EOFError
+        body = message["body"]
+        assert 1 <= int.from_bytes(body[:4], "big") == len(body) - 4 <= 65535
+        return body[4:]
+
+
+@contextmanager
+def _connect_http(state):
+    stream = _Downlink(state.client)
+    task = state.client.portal.start_task_soon(stream.serve)
+    try:
+        start = stream.message()
+        assert start["type"] == "http.response.start" and start["status"] == 200, start
+        headers = dict(start["headers"])
+        assert headers[b"access-control-allow-origin"] == _ORIGIN.encode()
+        assert headers[b"x-accel-buffering"] == b"no"
+        assert headers[b"content-type"] == b"application/octet-stream"
+        assert headers[b"access-control-expose-headers"] == b"X-Avibe-Stream"
+        assert b"access-control-allow-credentials" not in headers
+        stream.token = headers[b"x-avibe-stream"].decode()
+        assert len(stream.token) == 22
+        yield stream
+    finally:
+        state.client.portal.call(stream.disconnected.set)
+        task.result(timeout=5)
+
+
 class _NoiseClient:
-    def __init__(self, socket, static_key):
-        self.socket = socket
+    def __init__(self, stream, static_key):
+        self.stream = stream
         self.noise = NoiseConnection.from_name(PATTERN)
         self.noise.set_as_initiator()
         self.noise.set_prologue(SUBPROTOCOL.encode())
         self.noise.set_keypair_from_public_bytes(Keypair.REMOTE_STATIC, static_key)
         self.noise.start_handshake()
-        socket.send_bytes(bytes(self.noise.write_message()))
-        assert not self.noise.read_message(socket.receive_bytes())
+        assert stream.post(bytes(self.noise.write_message())).status_code == 204
+        assert not self.noise.read_message(stream.receive())
+
+    def encode(self, frame):
+        return self.noise.encrypt(json.dumps(frame).encode())
 
     def send(self, frame):
-        self.socket.send_bytes(self.noise.encrypt(json.dumps(frame).encode()))
+        assert self.stream.post(self.encode(frame)).status_code == 204
 
     def receive(self):
-        return json.loads(self.noise.decrypt(self.socket.receive_bytes()))
+        return json.loads(self.noise.decrypt(self.stream.receive()))
 
 
 @pytest.mark.parametrize(
-    ("suffix", "protocols", "headers"),
+    ("suffix", "headers"),
     [
-        ("", [SUBPROTOCOL], {"cookie": "session=test"}),
-        ("", [SUBPROTOCOL], {"authorization": "Bearer test"}),
-        ("", [SUBPROTOCOL, "ticket.test"], {}),
-        ("?ticket=test", [SUBPROTOCOL], {}),
-        ("", ["avibe-browser-v1", "ticket.test"], {}),
+        ("", {"cookie": "session=test"}),
+        ("", {"authorization": "Bearer test"}),
+        ("?ticket=test", {}),
+        ("", {"origin": "chrome-extension://" + "c" * 32}),
     ],
 )
-def test_v2_outer_upgrade_rejects_every_credential_carrier(account_socket, suffix, protocols, headers):
-    with pytest.raises(WebSocketDisconnect) as closed:
-        with account_socket.client.websocket_connect(
-            "wss://127.0.0.1" + SOCKET_PATH + suffix, subprotocols=protocols, headers=headers,
-        ):
-            pytest.fail("Credential-bearing upgrade was accepted")
-    assert closed.value.code == 1008
+@pytest.mark.parametrize("method", ["GET", "POST", "OPTIONS"])
+def test_v2_outer_requests_reject_credentials_and_unconfigured_origins(account_socket, method, suffix, headers):
+    response = account_socket.client.request(method, _PATH + suffix, headers={"origin": _ORIGIN, **headers})
+    assert response.status_code == 403
+    assert "access-control-allow-origin" not in response.headers
     assert account_socket.calls == []
+
+
+def test_v2_preflight_exposes_only_protocol_headers(account_socket):
+    # The signed public origin uses the native device route, without Web login.
+    response = account_socket.client.options("https://instance.test" + _PATH, headers={
+        "Origin": _ORIGIN, "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type, x-avibe-stream",
+    })
+    assert response.status_code == 204
+    assert response.headers["Access-Control-Allow-Origin"] == _ORIGIN
+    assert response.headers["Access-Control-Allow-Headers"] == "Content-Type, X-Avibe-Stream"
+    assert response.headers["Access-Control-Allow-Methods"] == "GET, POST"
+    assert "Access-Control-Allow-Credentials" not in response.headers
+
+
+def test_v2_downlink_headers_flush_before_the_first_post(account_socket):
+    async def tls_terminated_app(scope, receive, send):
+        # Model the HTTPS boundary on the test-owned loopback listener.
+        await ui_server.app({**scope, "scheme": "https"}, receive, send)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(tls_terminated_app, lifespan="off", log_config=None))
+
+        async def serve():
+            await server.serve(sockets=[listener])
+
+        async def ready():
+            while not server.started:
+                await asyncio.sleep(0.01)
+
+        portal = account_socket.client.portal
+        task = portal.start_task_soon(serve)
+        try:
+            portal.call(asyncio.wait_for, ready(), 3)
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=3, trust_env=False) as http:
+                with http.stream("GET", _PATH, headers={"Origin": _ORIGIN}) as downstream:
+                    assert downstream.status_code == 200
+                    token = downstream.headers[account_channel.STREAM_HEADER]
+                    noise = NoiseConnection.from_name(PATTERN)
+                    noise.set_as_initiator()
+                    noise.set_prologue(SUBPROTOCOL.encode())
+                    noise.set_keypair_from_public_bytes(Keypair.REMOTE_STATIC, account_socket.key)
+                    noise.start_handshake()
+                    response = http.post(_PATH, content=bytes(noise.write_message()), headers={
+                        "Origin": _ORIGIN, account_channel.STREAM_HEADER: token,
+                        "Content-Type": "application/octet-stream",
+                    })
+                    assert response.status_code == 204
+                    frame = next(downstream.iter_bytes(chunk_size=52))
+                    assert int.from_bytes(frame[:4], "big") == len(frame) - 4 == 48
+                    assert not noise.read_message(frame[4:])
+        finally:
+            server.should_exit = True
+            task.result(timeout=5)
+
+
+def test_v2_does_not_offer_the_old_websocket(account_socket):
+    with pytest.raises(WebSocketDisconnect):
+        with account_socket.client.websocket_connect("wss://127.0.0.1" + _PATH, subprotocols=[SUBPROTOCOL]):
+            pytest.fail("WebSocket was accepted for the HTTP account transport")
+
+
+@pytest.mark.parametrize("case", ["duplicate", "out_of_order", "oversize"])
+def test_v2_invalid_post_ends_the_noise_stream(account_socket, case):
+    with _connect_http(account_socket) as stream:
+        client = _NoiseClient(stream, account_socket.key)
+        first = client.encode({"type": "link_challenge"})
+        if case == "duplicate":
+            assert stream.post(first).status_code == 204
+            assert client.receive()["type"] == "link_challenge"
+            bad_packet = first
+        elif case == "out_of_order":
+            bad_packet = client.encode({"type": "link_challenge"})
+        else:
+            bad_packet = b"x" * 65536
+        assert stream.post(bad_packet, origin=_OTHER_ORIGIN).status_code == 404
+        assert stream.post(bad_packet).status_code == 400
+        with pytest.raises(EOFError):
+            stream.receive()
+        assert stream.post(first).status_code == 404
+
+
+def test_v2_concurrent_post_rejects_and_ends_the_stream(account_socket):
+    with _connect_http(account_socket) as stream:
+        client = _NoiseClient(stream, account_socket.key)
+        packet = client.encode({"type": "link_challenge"})
+        uploading = threading.Event()
+        finish_upload = asyncio.Event()
+
+        async def upload():
+            async def chunks():
+                uploading.set()
+                await finish_upload.wait()
+                yield packet
+
+            transport = httpx.ASGITransport(app=ui_server.app, client=("127.0.0.1", 55124))
+            async with httpx.AsyncClient(transport=transport, base_url="https://127.0.0.1") as http:
+                return await http.post(_PATH, content=chunks(), headers={
+                    "Origin": _ORIGIN, "Content-Type": "application/octet-stream",
+                    account_channel.STREAM_HEADER: stream.token,
+                })
+
+        first = account_socket.client.portal.start_task_soon(upload)
+        try:
+            assert uploading.wait(3)
+            assert stream.post(packet).status_code == 409
+            with pytest.raises(EOFError):
+                stream.receive()
+        finally:
+            account_socket.client.portal.call(finish_upload.set)
+        assert first.result(timeout=5).status_code == 404
+
+
+def _link(client, state, credential):
+    client.send({"type": "link_challenge"})
+    challenge = client.receive()
+    assert challenge["type"] == "link_challenge" and challenge["expires_in"] == 60
+    assertion = state.make_token({**state.claims, "challenge": challenge["challenge"]})
+    client.send({"type": "link", "assertion": assertion, "credential": credential})
+    assert client.receive() == {"type": "linked"}
 
 
 def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_socket):
     state = account_socket
     assert state.client.post(TICKET_PATH).status_code == 404
-    url = "wss://127.0.0.1" + SOCKET_PATH
     credential = _encoded(bytes(range(32)))
-    with state.client.websocket_connect(url, subprotocols=[SUBPROTOCOL]) as socket:
-        assert socket.accepted_subprotocol == SUBPROTOCOL
-        client = _NoiseClient(socket, state.key)
-        client.send({"type": "link_challenge"})
-        challenge = client.receive()
-        assert challenge["type"] == "link_challenge" and challenge["expires_in"] == 60
-        assertion = state.make_token({**state.claims, "challenge": challenge["challenge"]})
-        client.send({"type": "link", "assertion": assertion, "credential": credential})
-        assert client.receive() == {"type": "linked"}
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "ready"}
         client.send({"type": "ping", "seq": 1})
         assert client.receive() == {"type": "pong", "seq": 1}
+        previous = stream
 
     state.outcome = (503, "authorization_unavailable")
-    with state.client.websocket_connect(url, subprotocols=[SUBPROTOCOL]) as socket:
-        client = _NoiseClient(socket, state.key)
+    with _connect_http(state) as stream:
+        assert stream.token != previous.token
+        assert previous.post(b"x").status_code == 404
+        client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "error", "code": "authorization_unavailable"}
     state.outcome = None
-    with state.client.websocket_connect(url, subprotocols=[SUBPROTOCOL]) as socket:
-        client = _NoiseClient(socket, state.key)
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "ready"}
         client.send({"type": "link.revoke"})
         assert client.receive() == {"type": "link.revoked"}
-    with state.client.websocket_connect(url, subprotocols=[SUBPROTOCOL]) as socket:
-        client = _NoiseClient(socket, state.key)
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "error", "code": "invalid_link"}
     assert state.calls[0] == ("account-install", {"binding_id", "key_version", "assertion", "digest", "challenge"})
     assert state.calls[1] == ("account-ticket", {"binding_id", "key_version", "digest"})
 
 
-@pytest.mark.parametrize(
-    ("decision", "public_code", "can_reconnect"),
-    [(503, "authorization_unavailable", True), (403, "invalid_link", False)],
-)
-def test_authority_failure_detaches_a_live_hold(account_socket, monkeypatch, decision, public_code, can_reconnect):
-    state = account_socket
-    state.refresh_gate = threading.Event()
-    monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 10)
+def _take_hold(state, client):
     caller = CallerContext(
         "ses_browser_account", turn_id="turn-browser-account", is_remote=True,
         resource_user_context={"sub": state.claims["sub"], "vibe_instance_id": state.claims["instance_id"]},
@@ -406,43 +594,78 @@ def test_authority_failure_detaches_a_live_hold(account_socket, monkeypatch, dec
             title="Private", status="active", metadata_json="{}",
             created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
         ))
-    url = "wss://127.0.0.1" + SOCKET_PATH
+
+    async def offer():
+        device_id, = state.service._by_device
+        return await state.service.create(caller, device_id)
+
+    created = state.client.portal.call(offer)
+    offer_frame = client.receive()
+    assert offer_frame["request_id"] == created["request_id"]
+    client.send({
+        "type": "handover.click", "request_id": offer_frame["request_id"],
+        "target": offer_frame["target"], "decision": "accept",
+    })
+    result = client.receive()
+    assert result["code"] == "accepted"
+    return result["hold_id"]
+
+
+@pytest.mark.parametrize("termination", ["disconnect", "silence"])
+def test_v2_downlink_loss_ends_the_hold_and_keeps_the_link(account_socket, monkeypatch, termination):
+    state = account_socket
+    if termination == "silence":
+        monkeypatch.setattr(account_channel, "_SILENCE_TIMEOUT", 1)
     credential = _encoded(bytes(range(32)))
-    with state.client.websocket_connect(url, subprotocols=[SUBPROTOCOL]) as socket:
-        client = _NoiseClient(socket, state.key)
-        client.send({"type": "link_challenge"})
-        challenge = client.receive()["challenge"]
-        assertion = state.make_token({**state.claims, "challenge": challenge})
-        client.send({"type": "link", "assertion": assertion, "credential": credential})
-        assert client.receive() == {"type": "linked"}
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        hold_id = _take_hold(state, client)
+        client.send({"type": "ping", "seq": 1})
+        assert client.receive() == {"type": "pong", "seq": 1}
+        if termination == "silence":
+            # The authenticated POST succeeds. A stale sequence cannot keep the hold.
+            client.send({"type": "ping", "seq": 1})
+            assert client.receive() == {"type": "error", "code": "invalid_frame"}
+            with pytest.raises(EOFError):
+                client.receive()
+    assert state.service.holds._ended[hold_id].reason == "device_disconnected"
+
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        assert not state.service.holds._active_by_device
+
+
+@pytest.mark.parametrize(
+    ("decision", "public_code", "can_reconnect"),
+    [(503, "authorization_unavailable", True), (403, "invalid_link", False)],
+)
+def test_authority_failure_detaches_a_live_hold(account_socket, monkeypatch, decision, public_code, can_reconnect):
+    state = account_socket
+    state.refresh_gate = threading.Event()
+    monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 10)
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
         client.send({"type": "authenticate", "credential": credential})
         try:
             assert client.receive() == {"type": "ready"}
-            portal = state.client.portal
-
-            async def offer():
-                device_id, = state.service._by_device
-                return await state.service.create(caller, device_id)
-
-            created = portal.call(offer)
-            offer_frame = client.receive()
-            assert offer_frame["request_id"] == created["request_id"]
-            client.send({
-                "type": "handover.click", "request_id": offer_frame["request_id"],
-                "target": offer_frame["target"], "decision": "accept",
-            })
-            result = client.receive()
-            assert result["code"] == "accepted"
+            hold_id = _take_hold(state, client)
             state.outcome = (decision, "access_denied" if decision == 403 else "authorization_unavailable")
         finally:
             state.refresh_gate.set()
         assert client.receive() == {"type": "error", "code": public_code}
-        with pytest.raises(WebSocketDisconnect):
+        with pytest.raises(EOFError):
             client.receive()
-        assert state.service.holds._ended[result["hold_id"]].reason == "device_disconnected"
+        assert state.service.holds._ended[hold_id].reason == "device_disconnected"
     monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 2)
     state.outcome = None
-    with state.client.websocket_connect(url, subprotocols=[SUBPROTOCOL]) as socket:
-        client = _NoiseClient(socket, state.key)
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == ({"type": "ready"} if can_reconnect else {"type": "error", "code": "invalid_link"})

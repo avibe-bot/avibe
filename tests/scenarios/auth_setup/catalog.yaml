@@ -1882,7 +1882,8 @@ scenarios:
     backend: shared
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_browser_account_assertion_to_authenticated_connection
     reason: >-
-      The public WebSocket uses a fixed subprotocol. The client proves the pinned
-      instance key, redeems a signed assertion tied to the connection challenge,
-      authenticates the locally stored link, and reconnects after an account-service outage.
+      The credential-free HTTP stream returns its routing header before the
+      Noise handshake POST. The client verifies the pinned instance key, redeems
+      a signed assertion tied to the connection challenge, authenticates the
+      locally stored link, and reconnects after an account-service outage.
 next_priority: []
