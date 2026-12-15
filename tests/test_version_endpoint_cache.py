@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import urllib.error
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -45,10 +47,37 @@ def _pypi_metadata(versions: tuple[str, ...]) -> dict[str, object]:
 
 @pytest.fixture(autouse=True)
 def _isolated_feed_caches(monkeypatch):
+    inflight: dict[tuple[str, str], vibe_upgrade._InFlightFeedRead] = {}
     monkeypatch.setattr(vibe_upgrade, "_release_index_reads", {})
     monkeypatch.setattr(vibe_upgrade, "_update_metadata_reads", {})
-    monkeypatch.setattr(vibe_upgrade, "_remote_feed_inflight", {})
+    monkeypatch.setattr(vibe_upgrade, "_remote_feed_inflight", inflight)
     monkeypatch.setattr(vibe_upgrade, "_remote_feed_written_seq", {})
+    monkeypatch.setattr(vibe_upgrade, "_remote_feed_retry_after", {})
+    yield
+    for flight in list(inflight.values()):
+        flight.event.wait(timeout=2.0)
+    for thread in list(threading.enumerate()):
+        if thread.name.startswith("avibe-feed-refresh-"):
+            thread.join(timeout=2.0)
+            assert not thread.is_alive(), f"leaked background refresh thread: {thread.name}"
+
+
+def _wait_for_inflight_drain(timeout: float = 2.0) -> None:
+    deadline = time.perf_counter() + timeout
+    while True:
+        with vibe_upgrade._remote_feed_lock:
+            pending = list(vibe_upgrade._remote_feed_inflight.values())
+        if not pending:
+            break
+        remaining = deadline - time.perf_counter()
+        assert remaining > 0, "background feed refreshes did not finish in time"
+        for flight in pending:
+            assert flight.event.wait(timeout=remaining)
+    for thread in list(threading.enumerate()):
+        if thread.name.startswith("avibe-feed-refresh-"):
+            remaining = max(0.0, deadline - time.perf_counter())
+            thread.join(timeout=remaining)
+            assert not thread.is_alive(), f"background refresh thread did not exit: {thread.name}"
 
 
 def test_unprompted_version_read_caches_pypi_metadata_within_ttl_and_expires(monkeypatch):
@@ -61,11 +90,13 @@ def test_unprompted_version_read_caches_pypi_metadata_within_ttl_and_expires(mon
     monkeypatch.setattr(vibe_upgrade.time, "monotonic", lambda: now[0])
 
     calls: list[str] = []
+    calls_lock = threading.Lock()
     version_state = {"announced": ("3.2.6",), "stable": ("3.2.6",)}
 
     def fake_urlopen(req, timeout=10):
         url = req.full_url
-        calls.append(url)
+        with calls_lock:
+            calls.append(url)
         if url == index_url:
             return _FakeResponse(_release_index(version_state["announced"]))
         if url == pypi_url:
@@ -82,7 +113,7 @@ def test_unprompted_version_read_caches_pypi_metadata_within_ttl_and_expires(mon
         "error": None,
         "announced": True,
     }
-    assert calls == [index_url, pypi_url]
+    assert Counter(calls) == {index_url: 1, pypi_url: 1}
 
     # Advance within the 300s success TTL and publish a new upstream release:
     # unprompted reads must reuse both caches without issuing network calls.
@@ -91,15 +122,32 @@ def test_unprompted_version_read_caches_pypi_metadata_within_ttl_and_expires(mon
     version_state["stable"] = ("3.2.6", "3.2.7")
     second = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
     assert second == first
-    assert calls == [index_url, pypi_url]
+    assert Counter(calls) == {index_url: 1, pypi_url: 1}
 
-    # Once the 300s TTL expires, unprompted reads fetch fresh feeds once more.
+    # Once the 300s fresh TTL expires (within the bounded stale window),
+    # unprompted reads serve stale immediately and refresh in the background.
     now[0] += 2.0
     third = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
-    assert third["latest"] == "3.2.7"
-    assert third["has_update"] is True
-    assert third["error"] is None
-    assert calls == [index_url, pypi_url, index_url, pypi_url]
+    assert third == first
+    _wait_for_inflight_drain()
+    assert Counter(calls) == {index_url: 2, pypi_url: 2}
+
+    # Subsequent unprompted read sees the refreshed payload with zero extra calls.
+    fourth = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert fourth["latest"] == "3.2.7"
+    assert fourth["has_update"] is True
+    assert fourth["error"] is None
+    assert Counter(calls) == {index_url: 2, pypi_url: 2}
+
+    # Past the stale window, unprompted reads fetch synchronously instead of serving stale.
+    now[0] += 300.0 + vibe_upgrade._REMOTE_FEED_STALE_WINDOW_SECONDS + 1.0
+    version_state["announced"] = ("3.2.6", "3.2.7", "3.2.8")
+    version_state["stable"] = ("3.2.6", "3.2.7", "3.2.8")
+    fifth = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert fifth["latest"] == "3.2.8"
+    assert fifth["has_update"] is True
+    assert fifth["error"] is None
+    assert Counter(calls) == {index_url: 3, pypi_url: 3}
 
 
 def test_explicit_version_check_reads_fresh_and_refreshes_cache(monkeypatch):
@@ -112,11 +160,13 @@ def test_explicit_version_check_reads_fresh_and_refreshes_cache(monkeypatch):
     monkeypatch.setattr(vibe_upgrade.time, "monotonic", lambda: now[0])
 
     calls: list[str] = []
+    calls_lock = threading.Lock()
     version_state = {"announced": ("3.2.6",), "stable": ("3.2.6",)}
 
     def fake_urlopen(req, timeout=10):
         url = req.full_url
-        calls.append(url)
+        with calls_lock:
+            calls.append(url)
         if url == index_url:
             return _FakeResponse(_release_index(version_state["announced"]))
         if url == pypi_url:
@@ -127,7 +177,7 @@ def test_explicit_version_check_reads_fresh_and_refreshes_cache(monkeypatch):
 
     warm = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
     assert warm["latest"] == "3.2.6"
-    assert calls == [index_url, pypi_url]
+    assert Counter(calls) == {index_url: 1, pypi_url: 1}
 
     # Upstream publishes 3.2.7; explicit check bypasses cache and refreshes it.
     now[0] += 10.0
@@ -135,13 +185,13 @@ def test_explicit_version_check_reads_fresh_and_refreshes_cache(monkeypatch):
     version_state["stable"] = ("3.2.6", "3.2.7")
     explicit = vibe_upgrade.get_latest_version_info("3.2.5", prereleases=True, announced_only=False, listed_only=False)
     assert explicit["latest"] == "3.2.7"
-    assert calls == [index_url, pypi_url, index_url, pypi_url]
+    assert Counter(calls) == {index_url: 2, pypi_url: 2}
 
     # Next unprompted read hits the refreshed cache with zero extra network calls.
     after = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
     assert after["latest"] == "3.2.7"
     assert after["has_update"] is True
-    assert calls == [index_url, pypi_url, index_url, pypi_url]
+    assert Counter(calls) == {index_url: 2, pypi_url: 2}
 
 
 def test_unprompted_pypi_failure_cached_for_error_ttl_and_cleared_by_explicit_success(monkeypatch):
@@ -426,6 +476,310 @@ def test_remote_feed_caches_stay_bounded(monkeypatch):
 
     assert len(vibe_upgrade._update_metadata_reads) <= vibe_upgrade._REMOTE_FEED_CACHE_MAX_ENTRIES
     assert len(vibe_upgrade._remote_feed_written_seq) <= vibe_upgrade._REMOTE_FEED_CACHE_MAX_ENTRIES
+    assert len(vibe_upgrade._remote_feed_retry_after) <= vibe_upgrade._REMOTE_FEED_CACHE_MAX_ENTRIES
+
+
+def test_swr_returns_stale_immediately_coalesces_background_refresh_and_updates_cache(monkeypatch):
+    index_url = "https://example.test/releases-swr.json"
+    pypi_url = "https://example.test/pypi-swr.json"
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
+
+    now = [4000.0]
+    monkeypatch.setattr(vibe_upgrade.time, "monotonic", lambda: now[0])
+
+    counts = {index_url: 0, pypi_url: 0}
+    counts_lock = threading.Lock()
+    version_state = {"announced": ("3.2.6",), "stable": ("3.2.6",)}
+    slow_refresh = {"enabled": False}
+    refresh_entered = {index_url: threading.Event(), pypi_url: threading.Event()}
+    release_refresh = threading.Event()
+
+    def fake_urlopen(req, timeout=10):
+        url = req.full_url
+        with counts_lock:
+            counts[url] += 1
+        if slow_refresh["enabled"]:
+            refresh_entered[url].set()
+            time.sleep(0.3)
+            assert release_refresh.wait(timeout=5.0)
+        if url == index_url:
+            return _FakeResponse(_release_index(version_state["announced"]))
+        if url == pypi_url:
+            return _FakeResponse(_pypi_metadata(version_state["stable"]))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
+
+    initial = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert initial["latest"] == "3.2.6"
+    assert counts == {index_url: 1, pypi_url: 1}
+
+    # Move past 300s fresh TTL into SWR window and make upstream slow (0.3s + gate).
+    now[0] += 301.0
+    version_state["announced"] = ("3.2.6", "3.2.7")
+    version_state["stable"] = ("3.2.6", "3.2.7")
+    slow_refresh["enabled"] = True
+
+    # Multiple concurrent callers all receive the stale payload in < 50ms and coalesce
+    # onto a single background refresh per feed.
+    workers = 5
+    barrier = threading.Barrier(workers)
+
+    def call_swr() -> tuple[float, dict]:
+        barrier.wait(timeout=5.0)
+        started = time.perf_counter()
+        info = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+        return time.perf_counter() - started, info
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        outcomes = [future.result(timeout=5.0) for future in [pool.submit(call_swr) for _ in range(workers)]]
+
+    for elapsed, info in outcomes:
+        assert elapsed < 0.05, f"SWR call blocked for {elapsed:.3f}s"
+        assert info == initial
+
+    assert refresh_entered[index_url].wait(timeout=2.0)
+    assert refresh_entered[pypi_url].wait(timeout=2.0)
+    assert counts == {index_url: 2, pypi_url: 2}
+
+    # Release the background refreshes and verify subsequent reads see 3.2.7 with 0 new calls.
+    release_refresh.set()
+    _wait_for_inflight_drain()
+
+    refreshed = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert refreshed["latest"] == "3.2.7"
+    assert refreshed["has_update"] is True
+    assert refreshed["error"] is None
+    assert counts == {index_url: 2, pypi_url: 2}
+
+
+def test_explicit_check_bypasses_swr_and_is_not_clobbered_by_inflight_background_refresh(monkeypatch):
+    index_url = "https://example.test/releases-swr-explicit.json"
+    pypi_url = "https://example.test/pypi-swr-explicit.json"
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
+
+    now = [5000.0]
+    monkeypatch.setattr(vibe_upgrade.time, "monotonic", lambda: now[0])
+
+    pypi_calls = 0
+    lock = threading.Lock()
+    bg_entered = threading.Event()
+    release_bg = threading.Event()
+
+    def fake_urlopen(req, timeout=10):
+        nonlocal pypi_calls
+        url = req.full_url
+        if url == index_url:
+            return _FakeResponse(_release_index(("3.2.6", "3.2.7", "3.2.8")))
+        if url == pypi_url:
+            with lock:
+                pypi_calls += 1
+                call_no = pypi_calls
+            if call_no == 1:
+                return _FakeResponse(_pypi_metadata(("3.2.6",)))
+            if call_no == 2:
+                # Slow background SWR refresh returning older 3.2.7.
+                bg_entered.set()
+                assert release_bg.wait(timeout=5.0)
+                return _FakeResponse(_pypi_metadata(("3.2.7",)))
+            # Explicit check returns newest 3.2.8.
+            return _FakeResponse(_pypi_metadata(("3.2.8",)))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
+
+    warm = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert warm["latest"] == "3.2.6"
+
+    # Trigger SWR background refresh (call_no == 2) while returning stale 3.2.6.
+    now[0] += 305.0
+    stale = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert stale["latest"] == "3.2.6"
+    assert bg_entered.wait(timeout=2.0)
+
+    # Explicit check bypasses SWR and blocks for live 3.2.8.
+    explicit = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=False, listed_only=False)
+    assert explicit["latest"] == "3.2.8"
+    assert pypi_calls == 3
+
+    # Letting the older background SWR refresh complete must NOT overwrite 3.2.8.
+    release_bg.set()
+    _wait_for_inflight_drain()
+
+    after = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert after["latest"] == "3.2.8"
+    assert pypi_calls == 3
+
+
+def test_swr_background_failure_preserves_stale_entry_with_retry_backoff_until_stale_expiry(monkeypatch):
+    index_url = "https://example.test/releases-swr-err.json"
+    pypi_url = "https://example.test/pypi-swr-err.json"
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
+
+    now = [6000.0]
+    monkeypatch.setattr(vibe_upgrade.time, "monotonic", lambda: now[0])
+
+    pypi_calls = 0
+    calls_lock = threading.Lock()
+    mode = {"pypi": "ok_v1"}
+
+    def fake_urlopen(req, timeout=10):
+        nonlocal pypi_calls
+        url = req.full_url
+        if url == index_url:
+            return _FakeResponse(_release_index(("3.2.6", "3.2.7")))
+        if url == pypi_url:
+            with calls_lock:
+                pypi_calls += 1
+            if mode["pypi"] == "ok_v1":
+                return _FakeResponse(_pypi_metadata(("3.2.6",)))
+            if mode["pypi"] == "fail":
+                raise urllib.error.URLError("temporary upstream 503")
+            return _FakeResponse(_pypi_metadata(("3.2.7",)))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
+
+    initial = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert initial["latest"] == "3.2.6"
+    assert pypi_calls == 1
+
+    # Enter SWR window with failing upstream: returns stale payload without crashing or poisoning cache.
+    now[0] += 305.0
+    mode["pypi"] = "fail"
+    swr_hit = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert swr_hit["latest"] == "3.2.6"
+    assert swr_hit["error"] is None
+    _wait_for_inflight_drain()
+    assert pypi_calls == 2
+
+    # Within the 60s error backoff, polls keep serving stale without hammering upstream.
+    now[0] += 30.0
+    during_backoff = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert during_backoff["latest"] == "3.2.6"
+    assert during_backoff["error"] is None
+    assert pypi_calls == 2
+
+    # After 60s error backoff (still within stale window), next poll retries in background and recovers.
+    now[0] += 31.0
+    mode["pypi"] = "ok_v2"
+    retry_trigger = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert retry_trigger["latest"] == "3.2.6"
+    _wait_for_inflight_drain()
+    assert pypi_calls == 3
+
+    recovered = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert recovered["latest"] == "3.2.7"
+    assert recovered["error"] is None
+    assert pypi_calls == 3
+
+    # Once past the stale window with failing upstream, synchronous fetch surfaces the error.
+    now[0] += 300.0 + vibe_upgrade._REMOTE_FEED_STALE_WINDOW_SECONDS + 1.0
+    mode["pypi"] = "fail"
+    expired_err = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert expired_err["latest"] is None
+    assert expired_err["has_update"] is False
+    assert "temporary upstream 503" in str(expired_err["error"])
+    assert pypi_calls == 4
+
+
+def test_cold_get_latest_version_info_overlaps_release_index_and_update_metadata(monkeypatch):
+    index_url = "https://example.test/releases-parallel.json"
+    pypi_url = "https://example.test/pypi-parallel.json"
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
+
+    index_started = threading.Event()
+    pypi_started = threading.Event()
+
+    def fake_urlopen(req, timeout=10):
+        url = req.full_url
+        if url == index_url:
+            index_started.set()
+            assert pypi_started.wait(timeout=2.0), "update_metadata did not start concurrently"
+            time.sleep(0.15)
+            return _FakeResponse(_release_index(("3.2.6",)))
+        if url == pypi_url:
+            pypi_started.set()
+            assert index_started.wait(timeout=2.0), "release_index did not start concurrently"
+            time.sleep(0.15)
+            return _FakeResponse(_pypi_metadata(("3.2.6",)))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
+
+    started = time.perf_counter()
+    info = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    elapsed = time.perf_counter() - started
+
+    assert info == {
+        "current": "3.2.5",
+        "latest": "3.2.6",
+        "has_update": True,
+        "error": None,
+        "announced": True,
+    }
+    assert elapsed < 0.25, f"expected parallel fetches (<0.25s), took {elapsed:.3f}s"
+
+    # Warm reads must not spin up a ThreadPoolExecutor.
+    def fail_executor(*_args, **_kwargs):
+        raise AssertionError("warm version reads must not spawn ThreadPoolExecutor")
+
+    monkeypatch.setattr(vibe_upgrade, "ThreadPoolExecutor", fail_executor)
+    warm = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert warm == info
+
+
+def test_parallel_cold_fetch_preserves_error_fallback_semantics(monkeypatch):
+    index_url = "https://example.test/releases-fallback.json"
+    pypi_url = "https://example.test/pypi-fallback.json"
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", pypi_url)
+
+    mode = {"index": "fail", "pypi": "ok"}
+
+    def fake_urlopen(req, timeout=10):
+        url = req.full_url
+        if url == index_url:
+            if mode["index"] == "fail":
+                raise urllib.error.URLError("index down")
+            return _FakeResponse(_release_index(("3.2.6",)))
+        if url == pypi_url:
+            if mode["pypi"] == "fail":
+                raise urllib.error.URLError("pypi down")
+            return _FakeResponse(_pypi_metadata(("3.2.6",)))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fake_urlopen)
+
+    # Explicit prerelease check falls back to stable PyPI offer when release index fails.
+    fallback = vibe_upgrade.get_latest_version_info("3.2.5", prereleases=True, announced_only=False, listed_only=False)
+    assert fallback == {"current": "3.2.5", "latest": "3.2.6", "has_update": True, "error": None}
+
+    # Unprompted read offers nothing (and no error) when release index is unreachable.
+    vibe_upgrade._release_index_reads.clear()
+    vibe_upgrade._update_metadata_reads.clear()
+    unprompted = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert unprompted == {
+        "current": "3.2.5",
+        "latest": "",
+        "has_update": False,
+        "error": None,
+        "announced": False,
+    }
+
+    # Update-metadata failure still reports error and returns cleanly.
+    vibe_upgrade._release_index_reads.clear()
+    vibe_upgrade._update_metadata_reads.clear()
+    mode["index"] = "ok"
+    mode["pypi"] = "fail"
+    failed = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert failed["latest"] is None
+    assert failed["has_update"] is False
+    assert "pypi down" in str(failed["error"])
 
 
 def test_version_endpoint_overlaps_version_info_and_device_listener_ready_without_caching_proof(monkeypatch):
