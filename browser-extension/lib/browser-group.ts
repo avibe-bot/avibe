@@ -7,30 +7,24 @@ export function fixtureTab(tab: chrome.tabs.Tab | undefined, origin: string): Ta
   return { id: tab.id, title: tab.title || url.hostname, url: url.href };
 }
 
-export interface GroupLocation {
-  id: number;
-  windowId: number;
+interface GroupEvents {
+  changed(): void;
+  removed(id: number): void;
+  tabCreated(tab: chrome.tabs.Tab): void;
 }
 
 export class BrowserGroup {
-  private group?: GroupLocation;
+  constructor(private readonly origin: string) {}
 
-  constructor(private readonly origin: string, private readonly update: () => void, private readonly emptied: () => void) {}
-
-  listen() {
+  listen({ changed, removed, tabCreated }: GroupEvents) {
     chrome.tabs.onUpdated.addListener((_id, info) => {
-      if (info.groupId !== undefined || info.url !== undefined || info.title !== undefined || info.status === 'complete') this.update();
+      if (info.groupId !== undefined || info.url !== undefined || info.title !== undefined || info.status === 'complete') changed();
     });
-    chrome.tabs.onActivated.addListener(() => this.update());
-    chrome.tabs.onDetached.addListener(() => this.update());
-    chrome.tabs.onRemoved.addListener(() => this.update());
-    chrome.tabs.onCreated.addListener((tab) => { void this.includeChild(tab).catch(() => this.update()); });
-    chrome.tabGroups.onRemoved.addListener(({ id }) => {
-      if (this.group?.id === id) {
-        this.end();
-        this.emptied();
-      }
-    });
+    chrome.tabs.onActivated.addListener(changed);
+    chrome.tabs.onDetached.addListener(changed);
+    chrome.tabs.onRemoved.addListener(changed);
+    chrome.tabs.onCreated.addListener(tabCreated);
+    chrome.tabGroups.onRemoved.addListener(({ id }) => removed(id));
   }
 
   async activeTab(windowId: number): Promise<Tab | undefined> {
@@ -39,46 +33,36 @@ export class BrowserGroup {
   }
 
   async begin(windowId: number, expected: Tab) {
-    if (this.group) throw new Error('Browser is already in use');
     const active = await this.activeTab(windowId);
     if (!active || active.id !== expected.id || active.url !== expected.url) throw new Error('The tab changed');
     const id = await chrome.tabs.group({ tabIds: active.id, createProperties: { windowId } });
-    const group = { id, windowId };
-    this.group = group;
+    await chrome.tabGroups.update(id, { title: 'Avibe', color: 'cyan' });
+    if (!(await this.list(id)).some((tab) => tab.id === active.id && tab.url === expected.url)) throw new Error('The tab changed');
+    return id;
+  }
+
+  async exists(id: number): Promise<boolean> {
     try {
-      await chrome.tabGroups.update(id, { title: 'Avibe', color: 'cyan' });
-      if (!(await this.list()).some((tab) => tab.id === active.id && tab.url === expected.url)) throw new Error('The tab changed');
-      return group;
-    } catch (error) {
-      this.end();
-      throw error;
+      const group = await chrome.tabGroups.get(id);
+      return group.id === id;
+    } catch {
+      // A group that Chrome cannot confirm has no live handover.
+      return false;
     }
   }
 
-  async restore(group: GroupLocation): Promise<boolean> {
-    this.group = group;
-    const existing = await chrome.tabGroups.query({});
-    if (this.group === group && existing.some(({ id, windowId }) => id === group.id && windowId === group.windowId)) return true;
-    this.end();
-    return false;
+  async list(groupId: number | undefined): Promise<Tab[]> {
+    if (groupId === undefined) return [];
+    return (await chrome.tabs.query({ groupId })).flatMap((tab) => fixtureTab(tab, this.origin) ?? []);
   }
 
-  async list(): Promise<Tab[]> {
-    const group = this.group;
-    if (!group) return [];
-    const tabs = await chrome.tabs.query({ groupId: group.id, windowId: group.windowId });
-    return this.group === group ? tabs.flatMap((tab) => fixtureTab(tab, this.origin) ?? []) : [];
-  }
-
-  end() { this.group = undefined; }
-
-  private async includeChild(tab: chrome.tabs.Tab) {
-    const group = this.group;
+  async includeChild(groupId: number, tab: chrome.tabs.Tab) {
     const { id, openerTabId } = tab;
-    if (!group || id === undefined || openerTabId === undefined || tab.windowId !== group.windowId || tab.groupId !== -1) return;
-    const [opener, child] = await Promise.all([chrome.tabs.get(openerTabId), chrome.tabs.get(id)]);
-    if (this.group === group && opener.groupId === group.id && fixtureTab(opener, this.origin) && child.groupId === -1) {
-      await chrome.tabs.group({ tabIds: id, groupId: group.id });
+    if (id === undefined || openerTabId === undefined || tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) return;
+    const [group, opener, child] = await Promise.all([chrome.tabGroups.get(groupId), chrome.tabs.get(openerTabId), chrome.tabs.get(id)]);
+    if (opener.groupId === groupId && fixtureTab(opener, this.origin) && child.windowId === group.windowId &&
+        child.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
+      await chrome.tabs.group({ tabIds: id, groupId });
     }
   }
 }

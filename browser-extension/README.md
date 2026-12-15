@@ -27,3 +27,8 @@ and deletes the profile when the test ends. It captures six popup states in
 `browser-extension/test-results/`. Set `AVIBE_BROWSER_HEADED=1` to see the same
 run in a visible Chromium window. `npm run build --prefix browser-extension`
 validates the build with the fixture disabled.
+
+The Chromium test uses native group APIs to move a group between windows,
+move tabs in and out, close the last tab, and disband a group. It also stops the
+extension worker and checks what the next popup shows. Manual tab-strip drag
+and a full Chrome restart are outside this automated run.

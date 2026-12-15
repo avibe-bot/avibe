@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { fixtureTab } from '../lib/browser-group';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BrowserGroup, fixtureTab } from '../lib/browser-group';
 import { isPending, sameOffer, type Offer } from '../lib/popup-state';
 
 const origin = 'http://127.0.0.1:1234';
@@ -29,5 +29,21 @@ describe('popup handover', () => {
     expect(isPending(offer, 199.5)).toBe(true);
     expect(isPending(offer, 200)).toBe(false);
     expect(isPending(offer, 201)).toBe(false);
+  });
+});
+
+
+describe('tab group identity', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('recognizes the surviving group by ID across windows and fails closed when Chrome cannot find it', async () => {
+    const get = vi.fn().mockResolvedValueOnce({ id: 7, windowId: 2 }).mockResolvedValueOnce({ id: 7, windowId: 12 })
+      .mockRejectedValueOnce(new Error('Group unavailable'));
+    vi.stubGlobal('chrome', { tabGroups: { get } });
+    const group = new BrowserGroup(origin);
+    await expect(group.exists(7)).resolves.toBe(true);
+    await expect(group.exists(7)).resolves.toBe(true);
+    await expect(group.exists(7)).resolves.toBe(false);
+    expect(get.mock.calls).toEqual([[7], [7], [7]]);
   });
 });

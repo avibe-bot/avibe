@@ -43,6 +43,7 @@ test('the popup connects selected fixtures and hands over only the approved tab 
       args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, '--disable-background-networking', '--disable-sync'],
     });
     const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+    const workerUrl = worker.url();
     const popupUrl = new URL('popup.html', worker.url()).href;
     const putFixture = (instances: FixtureInstance[], offers: Offer[] = []) => worker.evaluate(async ({ key, instances, offers }) => {
       await chrome.storage.session.set({ [key]: { instances, offers } });
@@ -63,7 +64,7 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     const evidence = async (page: Page, name: string) => {
       const output = info.outputPath(`${name}.png`);
       await mkdir(info.outputDir, { recursive: true });
-      await page.screenshot({ path: output, fullPage: true });
+      await page.screenshot({ path: output });
       await info.attach(name, { path: output, contentType: 'image/png' });
     };
     await expect(popup.getByRole('button', { name: 'Sign in to Avibe' })).toBeEnabled();
@@ -121,7 +122,6 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     const child = await childPage;
     await expect(popup.getByText('Related record')).toBeVisible();
     await expect(popup.getByText('Outside the group')).toHaveCount(0);
-    await evidence(popup, '05-active-tabs');
     await worker.evaluate(async ({ groupId, url }) => {
       const [tab] = await chrome.tabs.query({ url });
       if (tab?.id === undefined || groupId === undefined) throw new Error('Missing test tab or group');
@@ -135,18 +135,40 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     }, `${site.origin}/outside`);
     await expect(popup.getByText('Outside the group')).toHaveCount(0);
 
-    const devtools = await browser.newCDPSession(popup);
-    const { targetInfos } = await devtools.send('Target.getTargets');
-    const targetWorker = targetInfos.find((target) => target.type === 'service_worker' && target.url === worker.url());
-    expect(targetWorker).toBeDefined();
-    expect((await devtools.send('Target.closeTarget', { targetId: targetWorker!.targetId })).success).toBe(true);
-    await expect.poll(async () => (await devtools.send('Target.getTargets')).targetInfos.some(
-      (target) => target.targetId === targetWorker!.targetId,
-    )).toBe(false);
-    await devtools.detach();
+    const moved = await worker.evaluate(async (groupId) => {
+      const destination = await chrome.windows.create({ type: 'normal', url: 'about:blank' });
+      if (groupId === undefined || destination?.id === undefined) throw new Error('Missing test group or destination');
+      const group = await chrome.tabGroups.move(groupId, { windowId: destination.id, index: -1 });
+      return { id: group?.id, windowId: group?.windowId, destination: destination.id };
+    }, groupId);
+    expect(moved).toEqual({ id: groupId, windowId: moved.destination, destination: moved.destination });
+    await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+    await expect(popup.getByText('Example invoice')).toBeVisible();
+    await expect(popup.getByText('Related record')).toBeVisible();
+    const movedChild = browser.waitForEvent('page');
+    await invoice.getByRole('link', { name: 'Open related record' }).click();
+    const sibling = await movedChild;
+    await expect(popup.getByText('Related record')).toHaveCount(2);
+    await evidence(popup, '05-active-tabs');
+
+    async function stopWorker() {
+      const devtools = await browser!.newCDPSession(popup);
+      try {
+        const current = (await devtools.send('Target.getTargets')).targetInfos.find(
+          (target) => target.type === 'service_worker' && target.url === workerUrl,
+        );
+        if (!current) throw new Error('The extension worker is not running');
+        expect((await devtools.send('Target.closeTarget', { targetId: current.targetId })).success).toBe(true);
+        await expect.poll(async () => (await devtools.send('Target.getTargets')).targetInfos.some(
+          (target) => target.targetId === current.targetId,
+        )).toBe(false);
+      } finally { await devtools.detach(); }
+    }
+
+    await stopWorker();
     await popup.reload();
     await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
-    await expect(popup.getByText('Related record')).toBeVisible();
+    await expect(popup.getByText('Related record')).toHaveCount(2);
 
     await popup.getByRole('button', { name: 'Take back' }).click();
     await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
@@ -154,6 +176,42 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     await evidence(popup, '06-taken-back');
     await expect(invoice.locator('h1')).toHaveText('Example invoice');
     await expect(child.locator('h1')).toHaveText('Related record');
+    await expect(sibling.locator('h1')).toHaveText('Related record');
+
+    for (const mode of ['remove-last-tab', 'close-last-tab', 'disband'] as const) {
+      await test.step(mode, async () => {
+        const testTab = await browser!.newPage();
+        const url = `${site.origin}/${mode}`;
+        await testTab.goto(url);
+        await popup.evaluate(async ({ key, instances, offers }) => {
+          await chrome.runtime.sendMessage({ type: 'done' });
+          await chrome.storage.session.set({ [key]: { instances, offers } });
+        }, { key: fixtureKey, instances: [home, studio, newInstance], offers: [offer(mode, home, 'Inspect the fixture')] });
+        await testTab.bringToFront();
+        await popup.reload();
+        await popup.getByRole('button', { name: 'Hand over this tab' }).click();
+        await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+        if (mode === 'disband') {
+          await testTab.getByRole('link', { name: 'Open related record' }).click();
+          await expect(popup.getByText('Related record')).toBeVisible();
+          await stopWorker();
+        }
+        await popup.evaluate(async ({ mode, url }) => {
+          const [tab] = await chrome.tabs.query({ url });
+          if (tab?.id === undefined || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) throw new Error('Missing handed-over test tab');
+          if (mode === 'close-last-tab') await chrome.tabs.remove(tab.id);
+          else if (mode === 'remove-last-tab') await chrome.tabs.ungroup(tab.id);
+          else {
+            const members = await chrome.tabs.query({ groupId: tab.groupId });
+            const [first, ...remaining] = members.flatMap(({ id }) => id === undefined ? [] : [id]);
+            if (first === undefined) throw new Error('The test group is empty');
+            await chrome.tabs.ungroup([first, ...remaining]);
+          }
+        }, { mode, url });
+        await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
+        await expect(popup.getByText('There are no tabs left with the Agent.')).toBeVisible();
+      });
+    }
 
     await popup.addInitScript(() => Object.defineProperty(navigator, 'language', { get: () => 'zh-CN' }));
     await popup.reload();

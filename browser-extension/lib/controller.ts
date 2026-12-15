@@ -1,4 +1,4 @@
-import { BrowserGroup, type GroupLocation } from './browser-group';
+import { BrowserGroup } from './browser-group';
 import { isPending, sameOffer, type Active, type Instance, type InstanceRow, type Offer, type PopupCommand, type Snapshot } from './popup-state';
 
 export const fixtureKey = 'popupFixture';
@@ -20,7 +20,7 @@ interface Preferences {
   confirmedSetup: boolean;
   connected: [string, string][];
   dismissed: string[];
-  handover?: { active: Active; group: GroupLocation };
+  handover?: { active: Active; groupId: number };
   ended?: Snapshot['ended'];
 }
 
@@ -39,23 +39,25 @@ export class FixtureController {
   private expiration?: ReturnType<typeof setTimeout>;
 
   constructor(origin: string) {
-    this.group = new BrowserGroup(origin, () => this.changed(), () => this.enqueue(async () => {
-      this.takeBack('group-emptied');
-      await this.publish();
-    }));
+    this.group = new BrowserGroup(origin);
   }
 
   start() {
-    this.group.listen();
     this.enqueue(async () => {
       const { popupPreferences, popupFixture } = await chrome.storage.session.get([fixtureKey, 'popupPreferences']);
       this.preferences = (popupPreferences as Preferences | undefined) ?? emptyPreferences;
       this.fixture = (popupFixture as Fixture | undefined) ?? defaults;
-      const handover = this.preferences.handover;
-      if (handover && !await this.group.restore(handover.group)) {
-        this.takeBack('group-emptied');
-        await this.publish();
-      } else this.changed();
+      const groupId = this.preferences.handover?.groupId;
+      if (groupId === undefined) this.changed();
+      else await this.reconcileGroup(groupId);
+    });
+    this.group.listen({
+      changed: () => this.changed(),
+      removed: (groupId) => { void this.enqueue(() => this.reconcileGroup(groupId)); },
+      tabCreated: (tab) => { void this.enqueue(async () => {
+        const groupId = this.preferences.handover?.groupId;
+        if (groupId !== undefined) await this.group.includeChild(groupId, tab).catch(() => this.changed());
+      }); },
     });
     chrome.storage.session.onChanged.addListener((changes) => {
       const fixture = changes[fixtureKey];
@@ -75,6 +77,17 @@ export class FixtureController {
     const next = this.queue.then(operation);
     this.queue = next.catch(() => {});
     return next;
+  }
+
+  // Cross-window moves also emit onRemoved. Reconcile in the same queue as
+  // accept and take-back so a delayed event cannot end a different handover.
+  private async reconcileGroup(groupId: number) {
+    if (groupId !== this.preferences.handover?.groupId) return;
+    if (await this.group.exists(groupId)) this.changed();
+    else {
+      this.takeBack('group-emptied');
+      await this.publish();
+    }
   }
 
   private rows(): InstanceRow[] {
@@ -101,7 +114,7 @@ export class FixtureController {
   }
 
   private async snapshot(windowId: number): Promise<Snapshot> {
-    const [tabs, tab] = await Promise.all([this.group.list(), this.group.activeTab(windowId)]);
+    const [tabs, tab] = await Promise.all([this.group.list(this.preferences.handover?.groupId), this.group.activeTab(windowId)]);
     return {
       account: this.preferences.signedIn ? account : undefined,
       instances: this.preferences.signedIn ? this.rows() : [],
@@ -115,7 +128,6 @@ export class FixtureController {
     if (!handover) return;
     this.preferences.ended = { reason, active: handover.active };
     this.preferences.handover = undefined;
-    this.group.end();
   }
 
   private async publish() {
@@ -161,13 +173,13 @@ export class FixtureController {
     if (!this.offers().some((pending) => sameOffer(pending, offer))) { this.issue = 'request-ended'; return; }
     if (tab) {
       if (this.preferences.handover) return;
-      let group: GroupLocation;
-      try { group = await this.group.begin(windowId, tab); }
+      let groupId: number;
+      try { groupId = await this.group.begin(windowId, tab); }
       catch { this.issue = 'tab-changed'; return; }
-      if (!isPending(offer, now())) { this.group.end(); this.issue = 'request-ended'; return; }
+      if (!isPending(offer, now())) { this.issue = 'request-ended'; return; }
       this.preferences.ended = undefined;
       const active = { ...offer, holdId: crypto.randomUUID(), startedAt: Date.now() };
-      this.preferences.handover = { active, group };
+      this.preferences.handover = { active, groupId };
     }
     this.preferences.dismissed = [...this.preferences.dismissed, offer.requestId];
   }
