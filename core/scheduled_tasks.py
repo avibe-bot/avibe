@@ -4268,7 +4268,9 @@ class ScheduledTaskService:
                                             cron=task.cron, run_at=task.run_at, timezone_name=task.timezone)
             if next_time:
                 body += f" Its next run is at {next_time}."
-        return body
+        # The definition can change between this fire and its owner's handoff.
+        instruction = run.get("prompt") or run.get("message")
+        return f"{body}\n\n{instruction}" if instruction else body
 
     def _failure_notice_body(self, run: dict[str, Any], notice: dict[str, Any]) -> str:
         """Actionable copy: what failed, why, its state, and how to re-run.

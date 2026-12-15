@@ -79,9 +79,12 @@ def test_deadline_action_reaches_only_its_owner_once_without_queueing(tmp_path, 
         fire = requests.enqueue_agent_run(message='event text', session_id='sesOwner', source_kind='agent',
                                           callback_session_id='sesSender')
     else:
-        _task(sqlite, 'daily', name='Digest', session_id='sesOwner')
+        _task(sqlite, 'daily', name='Digest', session_id='sesOwner', prompt='Summarize yesterday’s orders.')
         service.store.load()
         fire = requests.enqueue_task_run('daily', task=service.store.get_task('daily'))
+        # A later edit may keep the name but change the work. Report only this fire.
+        _task(sqlite, 'daily', name='Digest', session_id='sesOwner', prompt='Summarize returns instead.')
+        service.store.load()
     assert requests.claim(fire.id)
     reason = 'scheduled_input_expired' if kind == 'scheduled' else 'steer_unconfirmed'
     with run_update_event_transaction(sqlite.engine) as conn:
@@ -98,6 +101,8 @@ def test_deadline_action_reaches_only_its_owner_once_without_queueing(tmp_path, 
         assert 'Task "Digest" was due at ' in report.prompt
         assert 'did not start within 5 minutes, although this Session was idle.' in report.prompt
         assert 'Its next run is at ' in report.prompt
+        assert report.prompt.endswith('\n\nSummarize yesterday’s orders.')
+        assert 'Summarize returns instead.' not in report.prompt
     else:
         assert ('Your message to sesOwner' if kind == 'agent_run' else 'An input for this Session') in report.prompt
         assert 'at 2026-01-01T11:30:00Z could not be confirmed as delivered' in report.prompt
