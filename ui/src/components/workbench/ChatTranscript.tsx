@@ -94,17 +94,25 @@ const TAKEBACK_WINDOW_MS = 250;
 // its own momentum goes on (measured on iOS 27). One this soon after our last
 // write does not end the platform's scrolling.
 const SCROLLEND_AFTER_WRITE_MS = 100;
-// Only the reader's own input may end "following the latest message". A scroll
-// the page did not ask for and the reader did not make (a layout shift, a
-// skeleton replaced by rows, a height change, a platform delivering a scroll
-// event late) never does: the page stays pinned through it. The reader's input
-// is a finger down, a pointer held (a scrollbar drag), or one of their events
-// within PERSON_INPUT_GRACE_MS; momentum after a flick continues as long as its
-// scroll events follow each other within PERSON_MOMENTUM_GAP_MS (measured on
-// iOS 27: momentum can go quiet for up to 300 ms).
+// "Following the latest message" ends on the reader's own scroll. The reader's
+// input is a finger down, a pointer held (a scrollbar drag), or one of their
+// events within PERSON_INPUT_GRACE_MS; momentum after a flick continues as long
+// as its scroll events follow each other within PERSON_MOMENTUM_GAP_MS (measured
+// on iOS 27: momentum can go quiet for up to 300 ms).
+//
+// A scroll with no such input (a layout shift, a skeleton replaced by rows, a
+// platform delivering a scroll late) must never end it, but assistive scrolling
+// (VoiceOver, Switch Control, Voice Control, Full Keyboard Access) sends none of
+// those events either. What tells them apart is the page: a layout shift comes
+// with a change of the scroller's height or its content's, or while the open is
+// still loading; an assistive scroll comes on a settled page whose geometry has
+// not moved. So an input-less scroll ends the follow only once the open has
+// settled (OPEN_SETTLED_MS) and nothing has changed size for GEOMETRY_QUIET_MS.
 const PERSON_INPUT_GRACE_MS = 1000;
 const PERSON_MOMENTUM_GAP_MS = 400;
 const POINTER_HELD_MAX_MS = 15_000;
+const OPEN_SETTLED_MS = 2000;
+const GEOMETRY_QUIET_MS = 600;
 // Maximum downward scrollTop clamp (px) caused by non-user layout shrinkage
 // (e.g. WebKit sub-pixel rounding or ChatImage.onLoad aspect-ratio re-measure)
 // that may precede content growth without counting as upward reader input.
@@ -485,6 +493,28 @@ export const Transcript = memo(function Transcript({
     if (touchesRef.current > 0 || (pointerHeldRef.current > 0 && at - pointerHeldRef.current < POINTER_HELD_MAX_MS)) return true;
     return at - personInputAtRef.current < PERSON_INPUT_GRACE_MS || at - personScrollAtRef.current < PERSON_MOMENTUM_GAP_MS;
   }, []);
+  // When this chat opened, and the scroller's size (height of its content and of
+  // itself) as last seen, with when it last changed.
+  const openedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const geometryRef = useRef({ sh: 0, ch: 0, changedAt: Number.NEGATIVE_INFINITY });
+  const noteGeometry = useCallback((el: HTMLElement) => {
+    const g = geometryRef.current;
+    if (g.sh !== el.scrollHeight || g.ch !== el.clientHeight) {
+      g.sh = el.scrollHeight;
+      g.ch = el.clientHeight;
+      g.changedAt = performance.now();
+    }
+  }, []);
+  // Whether a scroll with no input from the reader may end the follow: the open
+  // has settled and the geometry has not moved (see OPEN_SETTLED_MS).
+  const settledAndStill = useCallback((el: HTMLElement) => {
+    const at = performance.now();
+    const g = geometryRef.current;
+    return at - openedAtRef.current >= OPEN_SETTLED_MS
+      && at - g.changedAt >= GEOMETRY_QUIET_MS
+      && g.sh === el.scrollHeight
+      && g.ch === el.clientHeight;
+  }, []);
   const pinWhenSettledRef = useRef(false);
   const setScrollNode = useCallback(
     (node: HTMLDivElement | null) => {
@@ -543,7 +573,9 @@ export const Transcript = memo(function Transcript({
   // away from the bottom (lib/chatOpenRecord): numbers only.
   const measureOpen = useCallback(() => {
     const el = scrollRef.current;
-    if (!el) return null;
+    // Nothing to measure while the transcript has no viewport (a hidden Chat
+    // surface under a Show Page).
+    if (!el || el.clientHeight === 0) return null;
     const rows = contentRef.current?.querySelectorAll('[data-message-id], [data-harness-members], [data-notice-members]');
     const newest = rows && rows.length > 0 ? rows[rows.length - 1].getBoundingClientRect() : null;
     const view = el.getBoundingClientRect();
@@ -973,10 +1005,10 @@ export const Transcript = memo(function Transcript({
     // reader follows the tail and the pinned branch would write the reader
     // back to the bottom. The current position is authoritative here: a gap
     // away from the bottom means the reader has already left the tail, but only
-    // the reader's own input says so: a scroll nobody made (layout shift,
-    // skeleton replaced by rows) is put right below, never taken for leaving.
+    // the reader's own input (or a scroll on a settled, unmoving page) says so: a
+    // scroll nobody made while the layout moves is put right below.
     if (pinnedRef.current
-      && personDriving()
+      && (personDriving() || settledAndStill(el))
       && drop > 0.5
       && !isShrinkClamp(drop, bottomGap)
       && bottomGap > 1
@@ -1069,7 +1101,7 @@ export const Transcript = memo(function Transcript({
     // A programmatic adjustment must not look like upward input when its
     // queued scroll event is delivered.
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
-  }, [captureAnchor, isAtRest, isShrinkClamp, jumpTarget, personDriving, pinnedRef, setFollowingTail, whenSettled]);
+  }, [captureAnchor, isAtRest, isShrinkClamp, jumpTarget, personDriving, pinnedRef, settledAndStill, setFollowingTail, whenSettled]);
 
   // Jump to the exact bottom and resume following. Instant, not smooth: a smooth
   // glide emits intermediate scroll events that would flip the pin off mid-flight
@@ -1329,10 +1361,14 @@ export const Transcript = memo(function Transcript({
         return;
       }
     }
-    // Following the latest message ends only with the reader's own scroll. This
-    // one is not (no finger, wheel, key or pointer, no momentum of theirs): a
-    // layout shift or a late scroll event. Stay on the bottom through it.
-    if (pinnedRef.current && !person) {
+    // This scroll has no input from the reader behind it (no finger, wheel, key
+    // or pointer, no momentum of theirs). While the open is settling, or the
+    // geometry moved with it, it is a layout shift or a late scroll event: stay
+    // on the bottom through it. On a settled page that has not moved it is
+    // assistive scrolling, which leaves the bottom like any other.
+    const leaving = person || settledAndStill(el);
+    if (pinnedRef.current && !leaving) {
+      noteGeometry(el);
       restoreScrollPosition();
       setShowJump(false);
       return;
@@ -1365,7 +1401,7 @@ export const Transcript = memo(function Transcript({
     const pinned = !needsLatestReload && (pinnedRef.current
       ? settlingAtBottom || (distance < 80 && !(movingUp && distance > 1))
       : distance <= 1 || (movingDown && distance < 80));
-    setFollowingTail(pinned, pinned ? 'reached-bottom' : 'person-scroll');
+    setFollowingTail(pinned, pinned ? 'reached-bottom' : person ? 'person-scroll' : 'scroll-without-input');
     setShowJump(distance > 240 || needsLatestReload);
     if (unreadChipVisible && !unreadChipDismissedRef.current) {
       const divider = el.querySelector<HTMLElement>('[data-unread-divider]');
@@ -1383,6 +1419,7 @@ export const Transcript = memo(function Transcript({
     if (pinned) anchorRef.current = null;
     else captureAnchor();
     if (top > olderPrefetchBand(el)) setOlderLoadFailed(false);
+    noteGeometry(el);
     if (movingUp) maybeLoadOlder();
   };
 
@@ -1472,6 +1509,8 @@ export const Transcript = memo(function Transcript({
     beginOpenRecord(session.id, measureOpen);
     if (jumpTarget) noteOpenDeliberate();
     const el = scrollRef.current;
+    openedAtRef.current = performance.now();
+    geometryRef.current = { sh: el?.scrollHeight ?? 0, ch: el?.clientHeight ?? 0, changedAt: openedAtRef.current };
     lastScrollTopRef.current = el ? Math.max(0, el.scrollTop) : 0;
     if (!jumpTarget) {
       scrollToBottom();
@@ -1857,6 +1896,7 @@ export const Transcript = memo(function Transcript({
       // of the anchor branches below so no early return can leave it stale.
       setHistoryOverflows(el.scrollHeight > el.clientHeight + 1);
       noteOpenResize(el);
+      noteGeometry(el);
       restoreScrollPosition();
       evaluateUnreadChip();
     });
@@ -1865,7 +1905,7 @@ export const Transcript = memo(function Transcript({
     // re-pin and the anchor has to hold, exactly as when the content itself grew.
     ro.observe(el);
     return () => ro.disconnect();
-  }, [empty, evaluateUnreadChip, restoreScrollPosition]);
+  }, [empty, evaluateUnreadChip, noteGeometry, restoreScrollPosition]);
 
   if (empty) {
     // Even with no transcript-visible messages, a session can have pending vault requests —

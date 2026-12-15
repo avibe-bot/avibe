@@ -49,6 +49,7 @@ _WRITE_SITES = {
 _FLAG_REASONS = {
     "open",
     "person-scroll",
+    "scroll-without-input",
     "person-upward-input",
     "person-touch-end",
     "person-disclosure",

@@ -753,6 +753,8 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("PUT", r"^/api/sessions/[^/]+/draft$"),
         ("POST", r"^/api/asr/transcribe$"),
         ("POST", r"^/api/asr/telemetry$"),
+        # A chat that opened away from its latest message: numbers and names, no content.
+        ("POST", r"^/api/ui/chat-open$"),
         ("POST", r"^/api/config$"),
         ("POST", r"^/api/show/sessions/[^/]+/events$"),
         ("POST", r"^/api/show/sessions/[^/]+/prewarm$"),

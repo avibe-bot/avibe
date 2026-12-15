@@ -37,11 +37,14 @@ to move under the reader:
   reader sees.
 - An image that lands above the reader while they scroll is compensated. It is
   not taken for the reader's own position.
-- Following the latest message ends only with the reader's own scroll (a finger,
-  the wheel, a key, a held pointer, or the momentum after them). A scroll event
-  with no input from the reader behind it (a layout shift, a late delivery) never
-  leaves the bottom, however far up it looks; the same scroll after the reader's
-  wheel does leave it (`open.spec.ts`).
+- Following the latest message ends on the reader's own scroll (a finger, the
+  wheel, a key, a held pointer, or the momentum after them), or on an input-less
+  scroll of a settled page (2 s after the open) whose geometry has not moved for
+  600 ms: that is assistive scrolling (VoiceOver, Switch Control, Voice Control,
+  Full Keyboard Access), which sends none of those events and must still be able
+  to read history. An input-less scroll while the open settles, or with the
+  geometry moving, is a layout shift or a late delivery and never leaves the
+  bottom, however far up it looks (`open.spec.ts`).
 - The reader's own scroll is not written back when a row commits before that
   scroll's event (asynchronous scrolling on iOS and WebKit).
 - A reader starting to scroll up is not pulled back to a tail that is still

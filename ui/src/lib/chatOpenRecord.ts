@@ -30,6 +30,7 @@ export type OpenWriteSite =
 export type OpenFlagReason =
   | 'open'
   | 'person-scroll'
+  | 'scroll-without-input'
   | 'person-upward-input'
   | 'person-touch-end'
   | 'person-disclosure'
@@ -135,12 +136,6 @@ export function beginOpenRecord(sessionId: string, measure: () => OpenMeasure | 
   active = a;
   a.quietTimer = window.setTimeout(() => settle(a), OPEN_QUIET_MS);
   a.capTimer = window.setTimeout(() => settle(a), OPEN_SETTLE_CAP_MS);
-}
-
-/** Tests only: forget what this page has already sent. */
-export function resetOpenRecordSendBudget(): void {
-  lastSentAt = Number.NEGATIVE_INFINITY;
-  sends = 0;
 }
 
 /** Drop the open without a verdict (the chat was left, or the page unmounted). */
