@@ -36,3 +36,14 @@ test('account operations retain their own replies and reject oversized requests 
   await assert.rejects(selection, { code: 'instance_unavailable' });
   assert.deepEqual(JSON.parse(JSON.stringify(await bootstrap)), { status: 'signedOut' });
 });
+
+test('a browser reply survives the deadline for account network requests', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { bridge, sent, answer } = install();
+  const page = bridge.call('app.openPage', { page: 'privacyPolicy' });
+  const timedOut = assert.rejects(bridge.call('session.refresh'), { code: 'network' });
+  t.mock.timers.tick(91_000);
+  await timedOut;
+  answer({ id: sent[0].id, ok: true, result: { completed: false } });
+  assert.equal((await page).completed, false);
+});

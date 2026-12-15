@@ -16,6 +16,8 @@ const accountFromEmail = (email) => typeof email === 'string' && email.endsWith(
   && testAccounts.has(email.split('@')[0]) ? email.split('@')[0] : null;
 const sessions = new Map();
 const sessionKeyFor = (req) => req.headers.cookie?.match(/(?:^|; )fixture_account=([^;]+)/)?.[1];
+const failAfterCallback = process.argv.includes('--fail-first-discovery');
+const observations = { grants: 0, callbacks: 0, discoveryFailures: 0 };
 let nextSession = 0;
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, origin).pathname;
@@ -39,6 +41,9 @@ const server = createServer(async (req, res) => {
   }
   const sessionKey = sessionKeyFor(req);
   const session = sessions.get(sessionKey);
+  if (failAfterCallback && req.method === 'GET' && path === '/__fixture/observations') {
+    return finish(200, observations);
+  }
   if (req.method === 'GET' && ['/privacy', '/account/delete'].includes(path)) {
     console.log(`GET ${path} 200`);
     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
@@ -55,6 +60,7 @@ const server = createServer(async (req, res) => {
     if (!kind || (path.endsWith('/verify') ? body.token !== '123456' : body.password !== 'fixture-password')) {
       return finish(400, { error_code: path.endsWith('/verify') ? 'otp_expired' : 'invalid_credentials' });
     }
+    observations.grants++;
     return finish(200, {
       access_token: `fixture-${kind}`, refresh_token: 'fixture-refresh',
       ...(kind === 'weak' ? { weak_password: { reasons: ['length'] } } : {}),
@@ -64,7 +70,11 @@ const server = createServer(async (req, res) => {
     const kind = typeof body.access_token === 'string' ? body.access_token.slice('fixture-'.length) : '';
     if (!testAccounts.has(kind) || body.refresh_token !== 'fixture-refresh') return finish(401, {});
     const key = String(++nextSession);
-    sessions.set(key, { kind, verified: !['mfa', 'recovery', 'passkey', 'enroll'].includes(kind) });
+    observations.callbacks++;
+    sessions.set(key, {
+      kind, verified: !['mfa', 'recovery', 'passkey', 'enroll'].includes(kind),
+      failDiscovery: failAfterCallback,
+    });
     return finish(200, {}, { 'Set-Cookie': `fixture_account=${key}; HttpOnly; SameSite=Lax; Max-Age=3600; Path=/` });
   }
   if (path === '/api/mobile/session' && req.method === 'DELETE') {
@@ -74,6 +84,11 @@ const server = createServer(async (req, res) => {
   }
   if (path === '/api/mobile/session' && req.method === 'GET') {
     if (!session) return finish(401, {});
+    if (session.failDiscovery) {
+      session.failDiscovery = false;
+      observations.discoveryFailures++;
+      return finish(503, {});
+    }
     if (!session.verified) {
       const gate = session.kind === 'enroll' ? 'enroll' : 'challenge';
       const methods = session.kind === 'passkey' ? ['passkey'] : gate === 'enroll' ? [] : ['totp', 'passkey'];

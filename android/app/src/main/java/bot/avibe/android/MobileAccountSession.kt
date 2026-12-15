@@ -54,12 +54,14 @@ internal class MobileAccountSession(context: Context) {
                 transport.requestOtp(email(params)).let(::Answer)
             }
             "auth.verifyOtp" -> {
-                requireSignedOut(transport)
-                Answer(adopt(transport.verifyOtp(email(params), code(params, "email"))))
+                val address = email(params)
+                val digits = code(params, "email")
+                Answer(signIn(transport, address) { transport.verifyOtp(address, digits) })
             }
             "auth.signInWithPassword" -> {
-                requireSignedOut(transport)
-                Answer(adopt(transport.password(email(params), value(params, "password", 1024))))
+                val address = email(params)
+                val password = value(params, "password", 1024)
+                Answer(signIn(transport, address) { transport.password(address, password) })
             }
             "auth.verifySecondFactor" -> {
                 val current = adopt(transport.discover())
@@ -101,6 +103,28 @@ internal class MobileAccountSession(context: Context) {
         val before = profileName
         if (adopt(transport.discover()).optString("status") != "signedOut") throw AccountError("invalid_argument")
         if (profileName != before) throw AccountError("network")
+    }
+
+    /** The callback may have established cookies even if the following discovery failed. */
+    private fun signIn(
+        transport: MobileAccountTransport,
+        email: String,
+        authenticate: () -> JSONObject,
+    ): JSONObject {
+        val before = profileName
+        val discovered = transport.discover()
+        val discoveredEmail = when (discovered.optString("status")) {
+            "signedIn" -> discovered.optJSONObject("account")?.optString("email")
+            "twoFactorRequired" -> discovered.opt("email") as? String
+            else -> null
+        }
+        if (discovered.optString("status") != "signedOut" && !email.equals(discoveredEmail, ignoreCase = true)) {
+            throw AccountError("invalid_argument")
+        }
+        val current = adopt(discovered)
+        if (profileName != before) throw AccountError("network")
+        // Carry forward the server's current status, including any unmet second factor.
+        return if (current.optString("status") == "signedOut") adopt(authenticate()) else current
     }
 
     private fun adopt(discovered: JSONObject): JSONObject {

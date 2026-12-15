@@ -1894,7 +1894,7 @@ scenarios:
       - ui/src/lib/vaultStandardUpgrade.test.ts
       - ui/src/components/ui/vault-standard-upgrade-dialog.test.tsx
   - id: AUTH-SETUP-947
-    name: Android onboarding offers supported second factors before instance discovery
+    name: Android onboarding recovers an established session and honors second factors before instance discovery
     status: covered
     kind: happy_path
     layer: scenario

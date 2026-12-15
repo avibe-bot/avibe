@@ -141,13 +141,15 @@ def _guard_native_auth_boundaries(monkeypatch, _arrange_auth_storage):
 
 
 @pytest.mark.skipif(os.environ.get("AVIBE_ANDROID_ACCOUNT_SCENARIO") != "1", reason="needs the isolated API 35 fixture")
-def test_android_onboarding_authenticates_before_opening_workbench():
-    """AUTH-SETUP-947: native password and TOTP unlock discovery and an authorized Workbench."""
+@pytest.mark.parametrize("account_kind", ["password", "mfa", "code"])
+def test_android_onboarding_authenticates_before_opening_workbench(account_kind):
+    """AUTH-SETUP-947: retry a failed discovery and honor MFA before selecting a Workbench."""
     from websockets.sync.client import connect
 
     devtools = "127.0.0.1:19235"
     mobile = "https://appassets.androidplatform.net/mobile/mobile.html"
     instance = "http://127.0.0.1:48651/"
+    observations = "http://127.0.0.1:48652/__fixture/observations"
 
     def wait_for(probe, description):
         deadline = time.monotonic() + 20
@@ -159,6 +161,7 @@ def test_android_onboarding_authenticates_before_opening_workbench():
         pytest.fail(f"Timed out waiting for {description}")
 
     with httpx.Client(trust_env=False, timeout=3) as inspector:
+        before = inspector.get(observations).raise_for_status().json()
         def target(url):
             pages = inspector.get(f"http://{devtools}/json/list").raise_for_status().json()
             return next(
@@ -208,16 +211,38 @@ def test_android_onboarding_authenticates_before_opening_workbench():
             wait_for(lambda: evaluate(socket, "window.avibeMobile?.platform === 'android' && !window.avibeNative"),
                      "native Android account bridge")
             press("Continue with email")
-            press("Sign in with password")
-            fill("#mobile-login-email", "mfa@example.test")
-            fill("#mobile-login-password", "fixture-password")
-            press("Sign in")
-            wait_for(lambda: evaluate(socket, "!!document.querySelector('#mobile-login-code')"),
-                     "authenticator challenge")
-            assert evaluate(socket, "!document.body.innerText.includes('Personal workstation')")
-            assert inspector.get(instance + "api/session").status_code == 401
-            assert target(instance) is None
-            fill("#mobile-login-code", "654321")
+            fill("#mobile-login-email", f"{account_kind}@example.test")
+            if account_kind == "code":
+                press("Send verification code")
+                fill("#mobile-login-code", "123456")
+            else:
+                press("Sign in with password")
+                fill("#mobile-login-password", "fixture-password")
+                press("Sign in")
+            wait_for(lambda: evaluate(socket, "document.body.innerText.includes('Could not reach avibe.bot')"),
+                     "discovery error after an accepted callback")
+            assert inspector.get(observations).raise_for_status().json() == {
+                name: count + 1 for name, count in before.items()
+            }
+            if account_kind == "code":
+                fill("#mobile-login-code", "123456")
+            else:
+                if account_kind == "password":
+                    fill("#mobile-login-email", "mfa@example.test")
+                    press("Sign in")
+                    wait_for(lambda: evaluate(socket, "!!document.querySelector('[role=alert]')"),
+                             "rejection of a different account")
+                    assert evaluate(socket, "!!document.querySelector('#mobile-login-password')")
+                    assert target(instance) is None
+                    fill("#mobile-login-email", "password@example.test")
+                press("Sign in")
+            if account_kind == "mfa":
+                wait_for(lambda: evaluate(socket, "!!document.querySelector('#mobile-login-code')"),
+                         "authenticator challenge after retry")
+                assert evaluate(socket, "!document.body.innerText.includes('Personal workstation')")
+                assert inspector.get(instance + "api/session").status_code == 401
+                assert target(instance) is None
+                fill("#mobile-login-code", "654321")
             wait_for(lambda: evaluate(socket, "document.body.innerText.includes('Organization lab')"),
                      "authorized instance list")
             press("Personal workstation", prefix=True)
@@ -231,6 +256,9 @@ def test_android_onboarding_authenticates_before_opening_workbench():
             })()"""), "authorized Workbench session with the instance bridge")
             wait_for(lambda: evaluate(socket, "!!document.querySelector('[contenteditable=true], textarea')"),
                      "Workbench composer")
+        assert inspector.get(observations).raise_for_status().json() == {
+            name: count + 1 for name, count in before.items()
+        }
 
 
 def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_browser, service_adoptions):

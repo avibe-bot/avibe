@@ -433,7 +433,7 @@ class MainActivity : Activity() {
         const val STATE_ROUTE = "workbench_route"
         const val RECORDING_PERMISSION = 41
         const val NOTIFICATION_PERMISSION = 42
-        const val ACCOUNT_PAGE = 43
+        const val ACCOUNT_PAGE = 45
         const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
         val fixtureInstance = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48651"))
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))

@@ -11,7 +11,7 @@
     const request = pending.get(reply?.id);
     if (!request) return;
     pending.delete(reply.id);
-    window.clearTimeout(request.timeout);
+    if (request.timeout !== null) window.clearTimeout(request.timeout);
     if (reply.ok) request.resolve(reply.result);
     else request.reject(reply.error);
   };
@@ -22,7 +22,8 @@
       reject({ code: 'invalid_argument', message: 'The request is too large.' });
       return;
     }
-    const timeout = window.setTimeout(() => {
+    // The native browser activity answers on return or cancellation.
+    const timeout = method === 'app.openPage' ? null : window.setTimeout(() => {
       pending.delete(id);
       reject({ code: 'network', message: 'The mobile account request timed out.' });
     }, 90000);

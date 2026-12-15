@@ -44,11 +44,18 @@ dependencies {
 
 val mobileUiDir = rootProject.file("../ui")
 val mobileAssets = layout.buildDirectory.dir("generated/mobileOnboarding/assets")
+val appLicensesScript = rootProject.file("../ios/scripts/app_licenses.py")
 val buildMobileOnboarding by tasks.registering(Exec::class) {
     workingDir(mobileUiDir)
     commandLine("npm", "run", "build:mobile", "--", "--mode", "android")
     inputs.files(fileTree(mobileUiDir) { exclude("node_modules/**", "dist/**", "*.tsbuildinfo") })
+    inputs.file(appLicensesScript)
     outputs.dir(mobileAssets)
+    doLast {
+        providers.exec {
+            commandLine("python3", appLicensesScript, "generate-web", "--bundle", mobileAssets.get().dir("mobile").asFile)
+        }.result.get().assertNormalExitValue()
+    }
 }
 android.sourceSets["main"].assets.srcDir(mobileAssets)
 tasks.named("preBuild") { dependsOn(buildMobileOnboarding) }

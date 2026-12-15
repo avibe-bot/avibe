@@ -11,6 +11,9 @@ pin is never consumed. Nothing here links iroh, publishes, or promotes a pin.
     app_licenses.py generate --bundle ios/Avibe/Resources/MobileApp
     app_licenses.py verify --bundle ios/Avibe/Resources/MobileApp
 
+`generate-web` writes the same grouped document for the Android Web bundle
+without loading the Apple release pin.
+
 `generate` downloads the pinned asset unless `--support-zip` names a local copy;
 either way the bytes must match the pin's size and SHA-256. The archive is read
 in memory and never extracted or executed.
@@ -337,11 +340,11 @@ def web_notices(data: bytes, texts: Texts) -> int:
     return len(packages)
 
 
-def assemble(pin: dict, texts: Texts, sources: list[dict], web: bytes, web_packages: int) -> dict:
+def assemble(native: dict | None, texts: Texts, sources: list[dict], web: bytes, web_packages: int) -> dict:
     groups = texts.result()
     return {
         "schema_version": SCHEMA_VERSION,
-        "native": native_state(pin),
+        "native": native,
         "web": {"sha256": sha256(web), "packages": web_packages},
         "components": len({(c["name"], c["version"], c["origin"]) for g in groups for c in g["components"]}),
         "sources": sources,
@@ -361,7 +364,7 @@ def generate(pin: dict, support_zip: Path | None, web: bytes) -> dict:
     else:
         # Pending: iroh is neither consumed nor linked, so the App carries no native notices.
         require(support_zip is None, "a pending pin cannot consume a support archive")
-    return assemble(pin, texts, sources, web, web_packages)
+    return assemble(native_state(pin), texts, sources, web, web_packages)
 
 
 def encode(data: dict) -> bytes:
@@ -392,21 +395,28 @@ def verify(pin: dict, bundle: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("generate", "verify"))
+    parser.add_argument("command", choices=("generate", "generate-web", "verify"))
     parser.add_argument("--bundle", type=Path, required=True, help="the bundled mobile UI directory")
     parser.add_argument("--pin", type=Path, default=PIN)
     parser.add_argument("--support-zip", type=Path, help="a local copy of the pinned support asset")
     args = parser.parse_args(argv)
-    pin = load_pin(args.pin)
     output = args.bundle / OUTPUT_NAME
     try:
+        if args.command == "generate-web":
+            require(args.support_zip is None, "generate-web does not use a support archive")
+            web = (args.bundle / WEB_NAME).read_bytes()
+            texts = Texts()
+            output.write_bytes(encode(assemble(None, texts, [], web, web_notices(web, texts))))
+            print(f"{output}: bundled JavaScript notices")
+            return 0
+        pin = load_pin(args.pin)
         if args.command == "generate":
             require(args.bundle.is_dir(), f"missing bundle directory: {args.bundle}")
             web = args.bundle / WEB_NAME
             require(web.is_file(), f"missing {web}; run 'npm run build:mobile' first")
             output.write_bytes(encode(generate(pin, args.support_zip, web.read_bytes())))
         verify(pin, args.bundle)
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"{output}: native notices {pin['release_state']}")

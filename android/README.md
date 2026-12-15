@@ -23,8 +23,9 @@ The device matrix will establish the supported Android and WebView versions.
 The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
 suffixes for local builds. System WebView is the only Web runtime.
 
-The Gradle build packages the shared mobile Web UI. Install its locked npm
-dependencies before building.
+The Gradle build packages the shared mobile Web UI and uses Python 3 to
+generate its grouped open-source notices. Install the locked npm dependencies
+before building.
 
 ```sh
 npm --prefix ui ci
@@ -35,11 +36,13 @@ node --test tests/native-bridge.test.mjs
 
 ## Isolated emulator preview
 
-`AUTH-SETUP-947` drives the bundled Android account page through password,
-authenticator verification, instance discovery, and selection into the built
-Workbench. The loopback server models the account provider and control plane.
-It serves the built Workbench and verifies the synthetic account's session on
-its `/api/session` route. Ordinary Python CI skips this opt-in scenario.
+`AUTH-SETUP-947` drives the bundled Android account page through sign-in,
+instance discovery, and selection into the built Workbench. The loopback
+server fails the first discovery after it establishes the session. Each
+variant retries from the same form, and the authenticator variant still
+completes its second factor. The built Workbench verifies the synthetic
+account's session on its `/api/session` route. Ordinary Python CI skips
+this opt-in scenario.
 
 From the repository root, build the Web UI and fixture APK, then start the
 loopback server with Node.js 22.18 or newer:
@@ -47,7 +50,7 @@ loopback server with Node.js 22.18 or newer:
 ```sh
 npm --prefix ui run build
 (cd android && ./gradlew :app:assembleFixture)
-node android/tests/mobile-account-fixture.mjs --workbench
+node android/tests/mobile-account-fixture.mjs --workbench --fail-first-discovery
 ```
 
 In another terminal, with an isolated API 35 emulator and its dedicated ADB
@@ -56,14 +59,16 @@ server running, use a fresh fixture installation:
 ```sh
 package=bot.avibe.android.fixture
 adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/fixture/app-fixture.apk
-adb -s "$ANDROID_SERIAL" shell pm clear "$package"
 adb -s "$ANDROID_SERIAL" reverse tcp:48651 tcp:48651
 adb -s "$ANDROID_SERIAL" reverse tcp:48652 tcp:48652
-adb -s "$ANDROID_SERIAL" shell am start -W -n "$package/bot.avibe.android.MainActivity"
-pid=$(adb -s "$ANDROID_SERIAL" shell pidof "$package")
-adb -s "$ANDROID_SERIAL" forward tcp:19235 "localabstract:webview_devtools_remote_$pid"
-AVIBE_ANDROID_ACCOUNT_SCENARIO=1 python -m pytest \
-  tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench
+for variant in password mfa code; do
+  adb -s "$ANDROID_SERIAL" shell pm clear "$package"
+  adb -s "$ANDROID_SERIAL" shell am start -W -n "$package/bot.avibe.android.MainActivity"
+  pid=$(adb -s "$ANDROID_SERIAL" shell pidof "$package")
+  adb -s "$ANDROID_SERIAL" forward tcp:19235 "localabstract:webview_devtools_remote_$pid"
+  AVIBE_ANDROID_ACCOUNT_SCENARIO=1 python -m pytest \
+    "tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench[$variant]" || break
+done
 ```
 
 On completion, remove the port forward and both reverse mappings before
