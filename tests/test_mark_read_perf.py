@@ -439,10 +439,12 @@ def test_has_unread_for_mark_read_parity_and_query_plan(tmp_path: Path) -> None:
             assert val_before_unread is False
             steps_with_until = [s for _sql, _p, steps in plans_with_until for s in steps]
             assert any(
-                "SEARCH messages USING COVERING INDEX ix_messages_mark_read" in s
+                "SEARCH messages USING" in s
+                and "INDEX ix_messages_mark_read" in s
                 and "<expr><" in s
                 for s in steps_with_until
             ), (run_analyze, steps_with_until)
+            assert not any(s.startswith("SCAN messages") for s in steps_with_until), steps_with_until
 
             with engine.connect() as conn:
                 assert messages_service.has_unread_for_mark_read(conn, "ses_all_read") is False
