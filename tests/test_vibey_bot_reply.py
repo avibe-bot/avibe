@@ -150,25 +150,71 @@ async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engi
     client.send_message.assert_awaited_once()
 
 
-@pytest.mark.parametrize("platform,thread,dm", [
-    ("slack", "100", False), ("lark", "om_1", True), ("telegram", "7", False),
-    ("discord", None, False), ("wechat", None, True),
-])
-async def test_reply_to_is_native_and_scoped(send, engine, bot, platform, thread, dm):
-    invoke, client, _ = send
+@pytest.mark.parametrize("platform", ["slack", "lark"])
+@pytest.mark.parametrize("thread,parent,applied", [(None, "123", True), ("123", "123", True), ("100", "100", False)])
+async def test_reply_receipt_matches_native_thread_parent(send, engine, bot, platform, thread, parent, applied):
+    from config.v2_config import LarkConfig, SlackConfig
+    from modules.im.feishu import FeishuBot
+    from modules.im.slack import SlackBot
+
+    invoke, _, controller = send
+    if platform == "slack":
+        client = SlackBot(SlackConfig(bot_token="xoxb-test"))
+        client._ensure_clients = lambda: None
+        post = AsyncMock(return_value={"ts": "out"})
+        client.web_client = SimpleNamespace(chat_postMessage=post)
+    else:
+        client = FeishuBot(LarkConfig(app_id="app-id", app_secret="app-secret"))
+        post = AsyncMock(return_value=SimpleNamespace(success=lambda: True, data={"message_id": "out"}))
+        client._api = SimpleNamespace(reply_message=post)
+    controller.im_clients[platform] = client
+    dm = platform == "lark"
     scope = f"{platform}::user::A" if dm else f"{platform}::channel::C"
     room = scope + (f"::thread::{thread}" if thread else "")
-    channel = "A" if platform == "wechat" else "D" if dm else "C"
+    channel = "D" if dm else "C"
     bind(engine, scope, chat=channel)
     context = MessageContext("A", channel, platform, thread, "123", {"is_dm": dm})
     with engine.begin() as conn:
         admit_bot_im_input(conn, context, session_id=bot[0].session_id, sender_name="A", text="hello")
     receipt = await invoke(room, reply_to="123")
-    applied = platform not in {"discord", "wechat"}
-    assert receipt == {"ok": True, "room": room, "message_id": "out", "reply_to_applied": applied}
-    args, kwargs = client.send_message.await_args
-    assert args[0].channel_id == channel and args[0].thread_id == thread
-    assert kwargs == {"parse_mode": "markdown", "reply_to": "123" if applied else None}
+    post.assert_awaited_once()
+    if platform == "slack":
+        assert post.await_args.kwargs["channel"] == channel
+        assert post.await_args.kwargs["thread_ts"] == parent
+    else:
+        assert post.await_args.args[0] == parent
+        assert post.await_args.kwargs["reply_in_thread"] is True
+    assert receipt == {"ok": True, "room": room, "message_id": "out", "reply_to_applied": applied, "threaded": True}
+
+
+async def test_telegram_reply_targets_message_within_topic(send, engine, bot, monkeypatch):
+    from config.v2_config import TelegramConfig
+    from modules.im.telegram import TelegramBot, telegram_api
+
+    invoke, _, controller = send
+    controller.im_clients["telegram"] = TelegramBot(TelegramConfig(bot_token="123456:test-token"))
+    post = AsyncMock(return_value={"result": {"message_id": 456}})
+    monkeypatch.setattr(telegram_api, "call_api", post)
+    bind(engine, "telegram::channel::C")
+    room = "telegram::channel::C::thread::7"
+    with engine.begin() as conn:
+        context = MessageContext("A", "C", "telegram", "7", "123")
+        admit_bot_im_input(conn, context, session_id=bot[0].session_id, sender_name="A", text="hello")
+    receipt = await invoke(room, reply_to="123")
+    assert receipt == {"ok": True, "room": room, "message_id": "456", "reply_to_applied": True}
+    payload = post.await_args.args[2]
+    assert payload["chat_id"] == "C" and payload["message_thread_id"] == 7
+    assert payload["reply_parameters"] == {"message_id": 123}
+
+
+@pytest.mark.parametrize("room,channel", [("discord::channel::C", "C"), ("wechat::user::A", "A")])
+async def test_room_only_send_does_not_claim_a_reply(send, engine, room, channel):
+    invoke, client, _ = send
+    bind(engine, room, chat=channel)
+    receipt = await invoke(room, reply_to="123")
+    assert receipt == {"ok": True, "room": room, "message_id": "out", "reply_to_applied": False}
+    assert client.send_message.await_args.args[0].channel_id == channel
+    assert client.send_message.await_args.kwargs["reply_to"] is None
 
 
 @pytest.mark.parametrize("error,code", [
