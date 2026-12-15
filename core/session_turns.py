@@ -2688,7 +2688,26 @@ class SessionTurnManager:
             return None
         if not wake_turn_id:
             return None
-        if await self._start_persisted_turn(wake_turn_id, read_owner_off_loop=True):
+        try:
+            started = await self._start_persisted_turn(wake_turn_id, read_owner_off_loop=True)
+        except Exception:
+            logger.warning(
+                "Optional post-compensation wake launch failed for Session=%s Turn=%s; "
+                "deferring to delivery recovery lane",
+                session_id,
+                wake_turn_id,
+                exc_info=True,
+            )
+            if not (
+                backend in self._draining_backends
+                or effective_backend in self._draining_backends
+                or session_id in self._resetting_conversations
+                or getattr(self, "_shutting_down", False)
+                or shutdown_fenced
+            ):
+                self._schedule_delivery_recovery_recheck()
+            return None
+        if started:
             return wake_turn_id
         return None
 
@@ -2754,7 +2773,24 @@ class SessionTurnManager:
                 )
             )
         if owner["state"] == "starting":
-            return await self._start_persisted_turn(str(owner["id"]), read_owner_off_loop=True)
+            try:
+                return await self._start_persisted_turn(str(owner["id"]), read_owner_off_loop=True)
+            except Exception:
+                logger.warning(
+                    "Uncompensated start recovery launch failed for Session=%s Turn=%s; "
+                    "deferring to delivery recovery lane",
+                    session_id,
+                    owner["id"],
+                    exc_info=True,
+                )
+                if not (
+                    backend in self._draining_backends
+                    or session_id in self._resetting_conversations
+                    or getattr(self, "_shutting_down", False)
+                    or inflight.shutdown_fenced
+                ):
+                    self._schedule_delivery_recovery_recheck()
+                return False
         return False
 
     def _compensate_retired_start_claim(self, turn_id: str) -> bool:

@@ -2174,3 +2174,111 @@ def test_failed_compensation_with_pinned_retired_identity_schedules_delivery_rec
     assert scheduled_rechecks == [(RuntimeWorkLane.SESSION_DELIVERIES, 1.0)]
 
 
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_wake_launch_sqlite_error_preserves_committed_turn_receipt_and_schedules_recovery(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """A transient SQLite error inside _start_persisted_turn (e.g. _read_start_owner)
+    during the optional wake must not escape to callers: return the live committed Turn
+    receipt, emit no stale queue.updated, and schedule a delivery recovery recheck."""
+    from sqlalchemy.exc import OperationalError
+
+    from core.runtime_work import RuntimeWorkLane
+
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_wake_launch_err_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    scheduled_rechecks: list[tuple[RuntimeWorkLane, float]] = []
+    ctrl.runtime_work_supervisor = SimpleNamespace(
+        notify_lane_after=lambda lane, delay: scheduled_rechecks.append((lane, delay)),
+    )
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+    current_identity = [identity]
+    ctrl.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda *_args, **_kwargs: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+
+    def _fail_read_start_owner(*_args, **_kwargs):
+        raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(manager, "_read_start_owner", _fail_read_start_owner)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for wake launch error",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    claimed_turn_ids: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+    paused_once = False
+
+    def _paused_claim(*args, **kwargs):
+        nonlocal paused_once
+        result = real_claim(*args, **kwargs)
+        if result is not None and "turn" in result:
+            claimed_turn_ids.append(str(result["turn"]["id"]))
+        if not paused_once:
+            paused_once = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="wake launch err p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="wake launch err p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        assert registry.retire_if_current(identity, lambda: True) is True
+        current_identity[0] = None
+        release.set()
+        return await asyncio.wait_for(admit_task, timeout=2.0)
+
+    loop_writers._totals.clear()
+    admit_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, (
+        f"Unexpected loop writes during wake launch error ({mode}): {loop_writers._totals}"
+    )
+    assert len(claimed_turn_ids) == 2
+    retired_turn_id, fresh_turn_id = claimed_turn_ids
+    assert admit_res.state == "claimed"
+    assert admit_res.turn_id == fresh_turn_id
+    assert admit_res.turn_id != retired_turn_id
+    assert ("queue.updated", {"session_id": session_id}) not in published
+    assert (RuntimeWorkLane.SESSION_DELIVERIES, 1.0) in scheduled_rechecks
+
+
