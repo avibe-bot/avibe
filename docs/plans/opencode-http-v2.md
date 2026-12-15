@@ -91,12 +91,27 @@ acceptance, a terminal answer and delivery.
 - Serialize Stop with dispatch. Confirm native interruption before reporting
   success. Keep monitoring a refused stop and preserve natural completion.
   Recheck ownership before retrying failed poll cleanup so a successor survives.
-- Current V1-to-V2 recovery still compares rendered input where native part
-  evidence was lost. It handles merged inputs, attachments, handoffs and CRLF.
-  Repeated text or a quoted full handoff trailer can remain ambiguous. Stable
-  V1 message IDs and lookup through retained legacy tables are proposed work.
-  Removing text matching requires proof of unique attribution and safe,
-  user-visible settlement when evidence is permanently unavailable.
+
+### One-way upgrade recovery by attempt
+
+Use one durable attempt per native batch. On verified 1.19.6, send the
+message and text part IDs in one request and record the intended format
+before dispatch. Keep older, unknown and V2 payloads unchanged. A snapshot
+records intent only. An inbox receipt proves acceptance, never completion.
+
+Match only unique user identities in the same directory and native session
+after the saved boundary. Recover old part-only IDs through indexed, read-only
+lookups on a worker including committed WAL data. Never reconstruct attachments
+or infer identity from rendered text, line endings or handoff markers.
+Require complete migration, inbox and history, idle replacement and unchanged
+ownership before settling. An absent mapping alone cannot prove non-delivery.
+Retry transient failures. When evidence is permanently missing or conflicting,
+retain the original input and unknown outcome, deliver one notice and release
+the turn without automatic replay.
+
+Exercise zero, one and two identical inputs, merged batches, missing tables,
+locks, lost receipts, interrupted streams, repeated restore and successor
+ownership. Count model calls and visible replies and verify the next turn.
 
 ## Acceptance and limits
 

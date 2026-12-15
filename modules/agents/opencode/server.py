@@ -241,6 +241,13 @@ def native_part_id_for_attempt(attempt_id: str) -> str:
     return f"prt_{match.group(1)}"
 
 
+def writes_stable_v1_message_id(server: Any) -> bool:
+    """Only this build has verified ordering and migration of caller IDs."""
+    return getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V1 and getattr(
+        server, "binary_version", None
+    ) in ("1.19.6", "v1.19.6")
+
+
 def native_message_id_for_attempt(attempt_id: str) -> str:
     """Map one durable attempt into OpenCode's message namespace."""
 
@@ -927,6 +934,8 @@ class OpenCodeServerClient:
             body: Dict[str, Any] = {
                 "parts": [text_part],
             }
+            if attempt_id and writes_stable_v1_message_id(self):
+                body["messageID"] = native_message_id_for_attempt(attempt_id)
             if agent:
                 body["agent"] = agent
             if model:

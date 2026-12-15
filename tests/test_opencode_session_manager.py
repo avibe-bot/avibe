@@ -140,6 +140,7 @@ def test_opencode_message_order_repair_forks_and_rebinds_full_history(health, bi
     [
         ("1.18.15", "1.18.14", "v1"),
         ("1.19.6", None, "v1"),
+        (None, "1.19.6", "v1"),
         ("2.0.32", None, "v2"),
         (None, "1.18.15", "v1"),
         (None, None, "v1"),
@@ -164,6 +165,8 @@ def test_opencode_message_order_repair_requires_known_legacy_runtime(version, bi
 
     session_id = asyncio.run(manager.repair_message_order(request, server, "oc-fixed", messages))
 
+    if binary == "1.19.6" or protocol == "v2":
+        server.get_version.assert_not_awaited()
     assert session_id == "oc-fixed"
     server.fork_session.assert_not_awaited()
     sessions.replace_agent_session_native.assert_not_called()

@@ -23,6 +23,7 @@ import time
 import uuid
 import weakref
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -200,6 +201,18 @@ SCHEDULED_QUEUE_FULL_DETAIL_LIMIT = 3
 _SHOW_CHECKPOINT_DEFERRED_START_KEY = "_avibe_show_git_deferred_start"
 _SHOW_CHECKPOINT_TERMINAL_PENDING_KEY = "_avibe_show_git_terminal_pending"
 _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
+_restore_failure: ContextVar[tuple[str, str] | None] = ContextVar("restore_failure", default=None)
+
+
+@contextmanager
+def restored_turn_failure(turn_id: str, reason: str) -> Iterator[None]:
+    """Carry restore evidence into the dispatcher's first terminal write for this Turn."""
+    token = _restore_failure.set((turn_id, reason))
+    try:
+        yield
+    finally:
+        _restore_failure.reset(token)
+
 
 # The platform_specific keys the FLUSH rebuilds fresh from the session row (avibe
 # routing). Everything ELSE the scheduled context carries is delivery / attribution
@@ -6698,8 +6711,9 @@ class SessionTurnManager:
                     and all(row["state"] == "claimed" for row in initial_batch)
                     and turn.get("start_receipt_outcome") == "unknown"
                 )
+                identity_unknown = (evidence or {}).get("reason") == "opencode_identity_unknown"
                 abandoned_start = bool(
-                    abandon_unaccepted_start
+                    (abandon_unaccepted_start or identity_unknown)
                     # A disable cancels an unresolved start; a refresh fails it.
                     and outcome in {"failed", "canceled"}
                     and initial_batch
@@ -6732,7 +6746,10 @@ class SessionTurnManager:
                                 user_canceled=settled_by in (SETTLED_BY_STOPPED, SETTLED_BY_BACKEND_DISABLED),
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
-                                outcome="backend_refresh_failed",
+                                outcome=(
+                                    "unknown" if identity_unknown
+                                    else "backend_refresh_failed"
+                                ),
                                 next_state="retired",
                                 receipt={"kind": evidence_kind, **(evidence or {})},
                             )
@@ -6901,6 +6918,18 @@ class SessionTurnManager:
                         "defer_queue_resume": False,
                     }
                 else:
+                    if identity_unknown:
+                        # Close unresolved batches atomically with their Turn. Preserve
+                        # the input and uncertainty without making either replayable.
+                        for row in delivery_store.unresolved_deliveries(conn, session_id):
+                            if (row["current_target_turn_id"] == turn_id
+                                    and row["state"] in {"steering", "reconciling_steer"}):
+                                if self._record_definitive_delivery_attempt(
+                                    conn, row["id"], expected_version=row["version"],
+                                    expected_states=(row["state"],), outcome="unknown",
+                                    next_state="retired", receipt=evidence,
+                                ) is None:
+                                    raise RuntimeError("Lost unresolved steer ownership")
                     # A never-called steer has definitive negative evidence once
                     # its exact target Turn settles. In-flight and unknown attempts
                     # remain untouched because they may already have written.
@@ -9166,6 +9195,7 @@ class SessionTurnManager:
         *,
         message_key: str = "turn.interrupted.serviceRestart",
         notice_name: str | None = None,
+        notice_id: str | None = None,
     ) -> bool:
         """Emit one interruption notice. ``False`` means it did NOT reach the user.
 
@@ -9205,8 +9235,8 @@ class SessionTurnManager:
                     backend,
                     output=MessageOutput(metadata=metadata),
                     # A legacy Turn has no durable id; its context token names it.
-                    failure_id=f"turn:{turn_id}" if turn_id else None,
-                    failure_id_authoritative=bool(turn_id),
+                    failure_id=notice_id or (f"turn:{turn_id}" if turn_id else None),
+                    failure_id_authoritative=bool(notice_id or turn_id),
                 ),
             )
         except Exception:
@@ -9238,6 +9268,61 @@ class SessionTurnManager:
                 exc_info=True,
             )
         return True
+
+    async def _retire_terminal_opencode_steer(self, attempt: dict[str, Any]) -> bool:
+        """Release a human FIFO fence only after reporting an unresolved terminal attempt."""
+        from storage.background import _parse_iso_instant
+        from storage.harness_delivery import STEER_GRACE
+
+        turn_id = attempt["current_target_turn_id"]
+        attempt_id = attempt["current_attempt_id"]
+        session_id = attempt["session_id"]
+
+        def owned_batch(conn):
+            turn = delivery_store.get_turn(conn, turn_id)
+            if not turn or turn["state"] != "terminal" or turn["backend"] != "opencode" or turn["session_id"] != session_id:
+                return []
+            ended = _parse_iso_instant(turn["terminal_at"])
+            if not ended or datetime.now(timezone.utc) - ended < STEER_GRACE:
+                return []
+            rows = delivery_store.attempt_deliveries(conn, attempt_id)
+            if not any(row["id"] == attempt["id"] and row["version"] == attempt["version"] for row in rows):
+                return []
+            if any(
+                row["session_id"] != session_id or row["current_target_turn_id"] != turn_id
+                or row["state"] != "reconciling_steer" or row["current_receipt_outcome"] != "unknown"
+                or delivery_store.delivery_payload(row).get("author") != "user"
+                for row in rows
+            ):
+                return []
+            return rows
+
+        def retire():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                rows = owned_batch(conn)
+                for row in rows:
+                    if self._record_definitive_delivery_attempt(
+                        conn, row["id"], expected_version=row["version"], expected_states=("reconciling_steer",),
+                        outcome="unknown", next_state="retired", receipt={"reason": "opencode_identity_unknown"},
+                    ) is None:
+                        raise RuntimeError("OpenCode steer ownership changed during retirement")
+                return bool(rows)
+
+        def eligible():
+            with self._sqlite_engine().connect() as conn:
+                return bool(owned_batch(conn))
+
+        if not await self._run_off_loop(eligible):
+            return False
+        context = self._delivery_context(session_id)
+        self._hydrate_delivery_context(context, attempt)
+        if not await self._emit_turn_interruption_notice(
+            context, session_id, "", turn_id, "opencode",
+            message_key="error.opencodeIdentityUnknown", notice_id=f"opencode-steer:{attempt_id}",
+        ):
+            return False
+        return await self._run_off_loop(retire)
 
     async def _end_unknown_steer(self, attempt: dict[str, Any], *, lost_runtime: bool = False) -> bool:
         from storage.harness_delivery import retire_unknown_steer
@@ -9343,6 +9428,9 @@ class SessionTurnManager:
                 if not saved or saved["current_attempt_id"] != attempt_id:
                     continue
                 attempt = saved
+            if backend == "opencode" and await self._retire_terminal_opencode_steer(attempt):
+                recovered.append(str(attempt["session_id"]))
+                continue
             missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
             if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
                 recovered.append(str(attempt["session_id"]))
@@ -9523,118 +9611,17 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_query)
 
-    async def read_turn_dispatch_texts_async(
-        self,
-        turn_id: str,
-    ) -> tuple[str | None, int, dict[str, str]]:
-        """Return ``(start_dispatch_text, distinct_accepted_steer_attempts, {attempt_id: merged_steer_text})`` off-loop."""
-
-        if not turn_id:
-            return None, 0, {}
-
-        def _query() -> tuple[str | None, int, dict[str, str]]:
-            if not self._durable_schema_available():
-                return None, 0, {}
-            from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
-            from modules.agents.base import message_with_files
-
-            def _render_with_attachments(
-                conn: Any,
-                session_id: str,
-                base_text: str,
-                rows: list[dict[str, Any]],
-            ) -> str | None:
-                attachments = [
-                    attachment
-                    for row in rows
-                    for attachment in (
-                        (delivery_store.delivery_payload(row).get("content") or {}).get("attachments")
-                        or []
-                    )
-                ]
-                if not attachments:
-                    return base_text.strip() or None
-                specs = resolve_attachment_specs(
-                    conn, session_id=session_id, attachments=attachments
-                )
-                files = tuple(file_attachments_from_specs(specs) or ())
-                if len(files) != len(attachments):
-                    # Cannot reconstruct complete attachment context; never fall back
-                    # to bare text that could match a different attachment.
-                    return None
-                return message_with_files(base_text, files).strip() or None
-
+    async def pending_steer_ids_for_turn_async(self, turn_id: str) -> set[str]:
+        """Read one identity per outstanding batch, including lost acknowledgements."""
+        def _query() -> set[str]:
             with self._sqlite_engine().connect() as conn:
-                turn = delivery_store.get_turn(conn, turn_id)
-                start_text: str | None = None
-                if turn is not None:
-                    raw_start = str(turn.get("dispatch_text") or "")
-                    init_rows = delivery_store.initial_deliveries_for_turn(conn, turn_id)
-                    start_text = _render_with_attachments(
-                        conn,
-                        str(turn.get("session_id") or ""),
-                        raw_start,
-                        init_rows,
+                return set(conn.execute(
+                    select(delivery_rows.c.current_attempt_id).where(
+                        delivery_rows.c.current_target_turn_id == turn_id,
+                        delivery_rows.c.state.in_(("steering", "reconciling_steer")),
+                        delivery_rows.c.current_attempt_id.is_not(None),
                     )
-                accepted_rows = conn.execute(
-                    select(
-                        delivery_rows.c.message_id,
-                        delivery_rows.c.delivery_history_json,
-                    )
-                    .where(delivery_rows.c.turn_id == turn_id)
-                    .where(delivery_rows.c.turn_role == "steer")
-                    .where(delivery_rows.c.state == "accepted")
-                ).all()
-                accepted_attempt_keys: set[str] = set()
-                for message_id, raw_history in accepted_rows:
-                    try:
-                        parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
-                    except ValueError:
-                        parsed = {}
-                    events = parsed.get("events") if isinstance(parsed, dict) else None
-                    matched_aid: str | None = None
-                    if isinstance(events, list):
-                        for ev in events:
-                            if (
-                                isinstance(ev, dict)
-                                and str(ev.get("kind") or "") == "steer"
-                                and str(ev.get("outcome") or "") == "accepted"
-                                and str(ev.get("turn_id") or "") == turn_id
-                            ):
-                                aid = str(ev.get("attempt_id") or "").strip()
-                                if aid:
-                                    matched_aid = aid
-                                    break
-                    key = matched_aid or (f"msg:{message_id}" if message_id else "")
-                    if key:
-                        accepted_attempt_keys.add(key)
-
-                steer_rows = [
-                    dict(row)
-                    for row in conn.execute(
-                        select(delivery_rows)
-                        .where(delivery_rows.c.current_target_turn_id == turn_id)
-                        .where(delivery_rows.c.current_attempt_kind == "steer")
-                        .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
-                    ).mappings().all()
-                ]
-                grouped: dict[str, list[dict[str, Any]]] = {}
-                for row in steer_rows:
-                    norm_aid = str(row.get("current_attempt_id") or "").strip()
-                    if norm_aid:
-                        grouped.setdefault(norm_aid, []).append(row)
-                steer_texts: dict[str, str] = {}
-                for aid, segment in grouped.items():
-                    merged = _segment_dispatch_text(segment)
-                    rendered = _render_with_attachments(
-                        conn,
-                        str(segment[0].get("session_id") or ""),
-                        merged,
-                        segment,
-                    )
-                    if rendered:
-                        steer_texts[aid] = rendered
-            return start_text, len(accepted_attempt_keys), steer_texts
+                ).scalars())
 
         return await asyncio.to_thread(_query)
 
@@ -12242,6 +12229,9 @@ class SessionTurnManager:
             (getattr(context, "platform_specific", None) or {}).get("turn_token")
             or ""
         ).strip()
+        failure = _restore_failure.get()
+        if is_error and failure and failure[0] == logical_turn_id:
+            terminal_evidence = {**(terminal_evidence or {}), "reason": failure[1]}
         if logical_turn_id:
             current = self.in_flight.get(session_id)
             if current is not None and current.logical_turn_id == logical_turn_id:
