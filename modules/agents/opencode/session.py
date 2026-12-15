@@ -19,7 +19,7 @@ from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvide
 from modules.agents.base import AgentRequest, BaseAgent
 from vibe.message_identity import is_input_turn
 
-from .server import OpenCodeServerClient, list_session_messages
+from .server import OpenCodeServerClient, list_session_messages, writes_stable_v1_message_id
 from .v2_client import (
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -395,6 +395,8 @@ class OpenCodeSessionManager:
     ) -> str:
         """Reindex a wrapped OpenCode history without dropping context."""
 
+        if getattr(server, "protocol", PROTOCOL_V1) != PROTOCOL_V1 or writes_stable_v1_message_id(server):
+            return session_id
         if not requires_message_order_repair(messages):
             return session_id
 

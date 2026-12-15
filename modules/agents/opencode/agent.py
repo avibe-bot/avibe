@@ -129,6 +129,7 @@ from .v2_client import (
     OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
     OpenCodeV2ServerClient,
+    V2_ATTEMPT_METADATA_KEY,
     match_pending_inbox_item_id,
 )
 from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
@@ -180,6 +181,61 @@ def _poll_generation_id(poll_info: Any) -> str | None:
     snapshot = getattr(poll_info, "processing_indicator", None)
     value = snapshot.get(_GENERATION_SNAPSHOT_KEY) if isinstance(snapshot, dict) else None
     return value if isinstance(value, str) and value else None
+
+
+class _ConflictingIdentity(ValueError):
+    """Complete history cannot be assigned to unique dispatch attempts."""
+
+
+def _attempt_messages(messages, baseline, legacy=None) -> tuple[dict[str, str], set[str]]:
+    """Index post-boundary user rows once. A synthesized V2 part proves no writer version."""
+    found = {}
+    users = set()
+    legacy_by_message = {mid: aid for aid, mid in (legacy or {}).items()}
+    if len(legacy_by_message) != len(legacy or {}):
+        raise _ConflictingIdentity
+    for message in messages:
+        info = message.get("info") or {}
+        mid = info.get("id")
+        if mid in baseline:
+            found.clear()
+            users.clear()
+            continue
+        if info.get("role") != "user":
+            continue
+        if not mid or mid in users:
+            raise _ConflictingIdentity
+        users.add(mid)
+        ids = set()
+        if mid in legacy_by_message:
+            ids.add(legacy_by_message[mid])
+        if re.fullmatch(r"msg_[0-9a-f]{32}", mid):
+            ids.add("atm_" + mid[4:])
+        meta = info.get("metadata") or {}
+        if V2_ATTEMPT_METADATA_KEY in meta:
+            aid = meta[V2_ATTEMPT_METADATA_KEY]
+            if not isinstance(aid, str) or not re.fullmatch(r"atm_[0-9a-f]{32}", aid):
+                raise _ConflictingIdentity
+            ids.add(aid)
+        for part in message.get("parts") or []:
+            pid = part.get("id") if isinstance(part, dict) else None
+            if isinstance(pid, str) and re.fullmatch(r"prt_[0-9a-f]{32}", pid):
+                ids.add("atm_" + pid[4:])
+        if ids:
+            aid = ids.pop()
+            if ids or aid in found:
+                raise _ConflictingIdentity
+            found[aid] = mid
+    return found, users
+
+
+async def _legacy_attempts(directory, sid, attempts):
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+
+    parts = {aid: native_part_id_for_attempt(aid) for aid in attempts}
+    return await asyncio.to_thread(
+        OpenCodeNativeSessionProvider().legacy_message_ids, directory, sid, parts
+    )
 
 
 class _RestoredPollUnrecorded(RuntimeError):
@@ -2874,26 +2930,22 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 backend=self.name,
                 diagnostic=str(exc),
             )
-        for message in messages:
-            info = message.get("info") if isinstance(message, dict) else None
-            parts = message.get("parts") if isinstance(message, dict) else None
-            if (
-                isinstance(info, dict)
-                and info.get("role") == "user"
-                and isinstance(parts, list)
-                and any(
-                    isinstance(part, dict)
-                    and str(part.get("id") or "") == native_part_id
-                    for part in parts
-                )
-            ):
-                return steer_result(
-                    SteerOutcome.ACCEPTED,
-                    reason="native_attempt_part_found",
-                    backend=self.name,
-                    native_message_id=str(info.get("id") or ""),
-                    native_part_id=native_part_id,
-                )
+        try:
+            found, users = _attempt_messages(messages, boundary_ids or set())
+            if (request.attempt_id not in found and users - set(found.values())
+                    and getattr(server, "protocol", None) == PROTOCOL_V2):
+                legacy = await _legacy_attempts(directory, native_session_id, [request.attempt_id])
+                found, _ = _attempt_messages(messages, boundary_ids or set(), legacy)
+        except Exception:
+            return steer_result(SteerOutcome.UNKNOWN, reason="attempt_evidence_unavailable", backend=self.name)
+        if request.attempt_id in found:
+            return steer_result(
+                SteerOutcome.ACCEPTED,
+                reason="native_attempt_part_found",
+                backend=self.name,
+                native_message_id=found[request.attempt_id],
+                native_part_id=native_part_id,
+            )
         return steer_result(
             SteerOutcome.UNKNOWN,
             reason="untrusted_attempt_evidence",
@@ -3396,21 +3448,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     verification_unknown = True
 
                 baseline_message_ids = set(poll_info.baseline_message_ids)
-                start_attempt_part_id = (
-                    native_part_id_for_attempt(start_attempt_id)
-                    if start_attempt_id
-                    else ""
-                )
-                start_attempt_found = any(
-                    start_attempt_part_id
-                    and message.get("info", {}).get("role") == "user"
-                    and any(
-                        isinstance(part, dict)
-                        and str(part.get("id") or "") == start_attempt_part_id
-                        for part in (message.get("parts") or [])
-                    )
-                    for message in messages
-                )
+                identity_unknown = False
+                try:
+                    found, user_ids = _attempt_messages(messages, baseline_message_ids)
+                except _ConflictingIdentity:
+                    identity_unknown = True
+                    found, user_ids = {}, set()
+                start_attempt_found = start_attempt_id in found
                 start_in_inbox_id: Optional[str] = None
                 if start_attempt_id and not start_attempt_found and not verification_unknown and server is not None:
                     find_pending = getattr(server, "find_pending_attempt", None)
@@ -3512,21 +3556,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     if server is not None
                     else PROTOCOL_V1
                 )
-                cross_version_v1_on_v2 = server_protocol == PROTOCOL_V2 and (
-                    poll_protocol == PROTOCOL_V1
-                    or (poll_protocol is None and checkpoint_protocol == PROTOCOL_V1)
-                )
-                unproved_v2_start_with_user = (
-                    server_protocol == PROTOCOL_V2
-                    and bool(start_attempt_id)
-                    and poll_protocol != PROTOCOL_V2
-                    and last_completed_assistant_index < 0
-                    and any(
-                        message.get("info", {}).get("role") == "user"
-                        and message.get("info", {}).get("id") not in baseline_message_ids
-                        for message in messages
+                # A synthesized part on a migrated message is not V2 writer evidence.
+                native_v2_start = poll_protocol == PROTOCOL_V2 or (
+                    poll_protocol is None and checkpoint_protocol != PROTOCOL_V1
+                    and start_attempt_found and any(
+                        (row["info"].get("metadata") or {}).get(V2_ATTEMPT_METADATA_KEY) == start_attempt_id
+                        for row in messages if row.get("info", {}).get("id") == found.get(start_attempt_id)
                     )
                 )
+                migrated = server_protocol == PROTOCOL_V2 and not native_v2_start
                 session_still_active = (
                     status_unknown
                     or native_status_is_active
@@ -3548,7 +3586,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 readonly_replacement = is_replacement_for_lost_owner and not native_status_is_active
                 missing_start = (
                     not session_still_active
-                    and not unproved_v2_start_with_user
+                    and not identity_unknown
+                    and not (migrated and start_attempt_id and user_ids)
                     and not (readonly_replacement and last_completed_is_terminal)
                 )
                 if missing_start or readonly_replacement:
@@ -3631,30 +3670,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     await self._release_binding(binding)
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
-                                recheck_has_user = (
-                                    server_protocol == PROTOCOL_V2
-                                    and bool(start_attempt_id)
-                                    and poll_protocol != PROTOCOL_V2
-                                    and last_completed_assistant_index < 0
-                                    and any(
-                                        msg.get("info", {}).get("role") == "user"
-                                        and msg.get("info", {}).get("id") not in baseline_message_ids
-                                        for msg in recheck_messages
-                                    )
-                                )
-                                recheck_has_start_part = bool(
-                                    start_attempt_part_id
-                                    and any(
-                                        msg.get("info", {}).get("role") == "user"
-                                        and any(
-                                            isinstance(part, dict)
-                                            and str(part.get("id") or "") == start_attempt_part_id
-                                            for part in (msg.get("parts") or [])
-                                        )
-                                        for msg in recheck_messages
-                                    )
-                                )
-                                if recheck_inbox_found or recheck_has_user or recheck_has_start_part:
+                                if recheck_inbox_found or recheck_messages != messages:
                                     await self._release_binding(binding)
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
@@ -3764,23 +3780,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 await self._release_binding(binding)
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
-                            consumed_start = bool(
-                                start_attempt_part_id
-                                and any(
-                                    msg.get("info", {}).get("role") == "user"
-                                    and any(
-                                        isinstance(part, dict)
-                                        and str(part.get("id") or "") == start_attempt_part_id
-                                        for part in (msg.get("parts") or [])
-                                    )
-                                    for msg in post_messages
-                                )
-                            )
+                            try:
+                                consumed_start = start_attempt_id in _attempt_messages(
+                                    post_messages, baseline_message_ids
+                                )[0]
+                            except _ConflictingIdentity:
+                                consumed_start = False
                             still_in_inbox = (
                                 match_pending_inbox_item_id(post_inbox, start_attempt_id)
                                 is not None
                             )
-                            if consumed_start or still_in_inbox:
+                            if post_messages != messages or still_in_inbox:
                                 if consumed_start and start_already_accepted and callable(record_cancel_fn):
                                     try:
                                         await record_cancel_fn(
@@ -3829,72 +3839,42 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     continue
                             inbox_only_start_cancelled = True
                         try:
-                            writer_proved_v2 = bool(
-                                readonly_replacement
-                                and server_protocol == PROTOCOL_V2
-                                and (
-                                    poll_protocol == PROTOCOL_V2
-                                    or (
-                                        poll_protocol is None
-                                        and checkpoint_protocol != PROTOCOL_V1
-                                        and start_attempt_found
-                                    )
-                                )
-                            )
-                            writer_proved_v1 = bool(
-                                readonly_replacement
-                                and server_protocol == PROTOCOL_V1
+                            legacy = {}
+                            allow_v2_resolution = readonly_replacement and native_v2_start
+                            allow_v1_resolution = (
+                                readonly_replacement and server_protocol == PROTOCOL_V1
                                 and poll_protocol != PROTOCOL_V2
                             )
-                            cross_version_v1_steer_texts: dict[str, str] = {}
-                            cross_version_v1_reserved_user_count = 0
-                            effective_start_attempt_found = start_attempt_found
                             if (
-                                readonly_replacement
-                                and server_protocol == PROTOCOL_V2
-                                and not writer_proved_v2
-                                and logical_turn_id
+                                readonly_replacement and logical_turn_id and start_attempt_id
+                                and (migrated or identity_unknown) and not inbox_only_start_cancelled
                             ):
-                                read_texts_fn = getattr(
-                                    self.controller.session_turns,
-                                    "read_turn_dispatch_texts_async",
-                                    None,
+                                # A restart can lose the in-memory delete retry after
+                                # terminal settlement. Never emit a second notice.
+                                durable = await self._read_durable_turn_status(logical_turn_id)
+                                if durable and durable[0] == "terminal":
+                                    await self._release_binding(binding)
+                                    await self._remove_settled_poll(poll_info, retry=True)
+                                    continue
+                                legacy, identity_unknown = await self._verify_attempt_inventory(
+                                    poll_info, server, messages, logical_turn_id, start_attempt_id,
+                                    processing_snapshot.get("opencode_stable_start_id") is True,
                                 )
-                                if callable(read_texts_fn):
-                                    (
-                                        v1_start_text,
-                                        accepted_steer_count,
-                                        cross_version_v1_steer_texts,
-                                    ) = await read_texts_fn(logical_turn_id)
-                                    post_baseline_users = self._post_baseline_user_rows(
-                                        messages, baseline_message_ids
-                                    )
-                                    if (
-                                        not effective_start_attempt_found
-                                        and v1_start_text
-                                        and post_baseline_users
-                                        and self._matches_rendered_dispatch_text(
-                                            post_baseline_users[0][1],
-                                            v1_start_text,
-                                        )
-                                    ):
-                                        effective_start_attempt_found = True
-                                    # Row 0 belongs to the initial start; accepted steers
-                                    # claim the next accepted_steer_count user rows.
-                                    cross_version_v1_reserved_user_count = (
-                                        (1 if post_baseline_users else 0) + accepted_steer_count
-                                    )
+                                start_attempt_found = not identity_unknown
+                                allow_v2_resolution = not identity_unknown
                             start_reconciled = (
                                 True
-                                if inbox_only_start_cancelled
+                                if inbox_only_start_cancelled or identity_unknown
                                 else await self._reconcile_readonly_start_acceptance(
                                     poll_info,
                                     logical_turn_id=logical_turn_id,
                                     start_attempt_id=start_attempt_id,
-                                    start_attempt_found=effective_start_attempt_found,
+                                    start_attempt_found=start_attempt_found,
                                 )
                             )
-                            if start_reconciled:
+                            if identity_unknown:
+                                steers_reconciled, has_unanswered_inbox_steer = True, True
+                            elif start_reconciled:
                                 (
                                     steers_reconciled,
                                     has_unanswered_inbox_steer,
@@ -3903,10 +3883,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     server=server,
                                     messages=messages,
                                     logical_turn_id=logical_turn_id,
-                                    allow_v2_dead_generation_resolution=writer_proved_v2,
-                                    allow_v1_dead_generation_resolution=writer_proved_v1,
-                                    cross_version_v1_steer_texts=cross_version_v1_steer_texts,
-                                    cross_version_v1_reserved_user_count=cross_version_v1_reserved_user_count,
+                                    allow_v2_dead_generation_resolution=allow_v2_resolution,
+                                    allow_v1_dead_generation_resolution=allow_v1_resolution,
+                                    legacy=legacy,
                                 )
                                 if inbox_only_start_cancelled:
                                     has_unanswered_inbox_steer = True
@@ -4012,6 +3991,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 poll_info.reasoning_effort,
                             )
                         )
+                        if identity_unknown:
+                            lang = getattr(getattr(self.controller, "config", None), "language", "en")
+                            interrupted_message = i18n_t("error.opencodeIdentityUnknown", lang)
                         try:
                             await self._poll_loop.settle_restored_readonly_interrupted(
                                 poll_info,
@@ -4039,7 +4021,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     await fail_turn_async(
                                         logical_turn_id,
                                         backend="opencode",
-                                        reason="original_generation_lost",
+                                        reason="opencode_identity_unknown" if identity_unknown else "original_generation_lost",
                                     )
                                 except Exception:
                                     logger.exception(
@@ -4583,119 +4565,45 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         await run_owned_in_thread(self.sessions.remove_active_poll, session_id)
 
-    _NOW_HEADER_RE = re.compile(r"^\[Now: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[^\]]*\]$")
-    _SENDER_HEADER_RE = re.compile(r"^\[[^\[\]\n]*<[^<>\[\]\n]+>\]$")
-    _SOURCE_HEADER_RE = re.compile(r"^\[Source: [^\[\]\n]+\]$")
-
-    @staticmethod
-    def _is_harness_hint_line(line: str) -> bool:
-        """Match only real ``AgentInputMetadata.harness_hints`` lines, never arbitrary body brackets."""
-        if line == "[No reply needed.]":
-            return True
-        if line.startswith("[Write back when the work is done, ") and line.endswith("]"):
-            return True
-        if line.startswith("[Scheduled for ") and line.endswith("check that it still applies before acting.]"):
-            return True
-        from storage.message_deliveries import TURN_CARRY_LINES
-
-        return line.startswith("[") and line.endswith("]") and line[1:-1] in TURN_CARRY_LINES.values()
-
-    @classmethod
-    def _matches_rendered_dispatch_text(cls, rendered: str, needle: str) -> bool:
-        """Match native user text against durable dispatch_text, stripping only
-        ordered ``AgentInputMetadata.render`` headers without discarding literal body lines."""
-        target = needle.replace("\r\n", "\n").replace("\r", "\n").strip()
-        text = rendered.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not target or not text:
-            return False
-        if text == target:
-            return True
-        from core.agent_input import HARNESS_MARKER, VOICE_INPUT_LINE
-
-        lines = text.splitlines()
-        idx = 0
-        if (
-            idx + 1 < len(lines)
-            and lines[idx] == "[Avibe handoff]"
-            and (
-                lines[idx + 1].startswith("This continues Avibe session ")
-                or lines[idx + 1].startswith(
-                    "This session is a bounded summary handoff forked from Avibe session "
-                )
+    async def _verify_attempt_inventory(
+        self, poll_info, server, messages, turn_id, start_id, stable_start
+    ) -> tuple[dict[str, str], bool]:
+        """Only allow negative steer evidence when every migrated user row is accounted for."""
+        sid = poll_info.opencode_session_id
+        directory = poll_info.working_path
+        turns = self.controller.session_turns
+        attempts = await turns.pending_steer_ids_for_turn_async(turn_id)
+        attempts.update(await turns.accepted_steer_attempt_ids_for_turn_async(turn_id))
+        attempts.add(start_id)
+        inbox = []
+        if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+            inbox = await server.list_pending_inbox_items(sid, directory)
+        fresh = await self._verify_restored_poll_messages(poll_info, server)
+        if fresh != messages:
+            raise RuntimeError("OpenCode history changed during settlement")
+        baseline = set(poll_info.baseline_message_ids)
+        legacy = {}
+        try:
+            found, users = _attempt_messages(messages, baseline)
+            unresolved = attempts - found.keys()
+            if stable_start:
+                unresolved.discard(start_id)
+            if unresolved and users - set(found.values()):
+                legacy = await _legacy_attempts(directory, sid, unresolved)
+                found, users = _attempt_messages(messages, baseline, legacy)
+            unknown = bool(
+                start_id not in found
+                or users - {found[aid] for aid in attempts if aid in found}
+                or legacy.keys() - found.keys()
             )
-        ):
-            # The producer quotes prior transcript lines verbatim. Consume
-            # only the first generated footer, leaving the current body intact.
-            from core.session_handoff import _history_query
-
-            session_id = lines[1].partition("`")[2].partition("`")[0]
-            query = _history_query(session_id)
-            end_idx = next(
-                (i for i in range(2, len(lines))
-                 if lines[i] == "[End of Avibe handoff]" and (not query or lines[i - 1] == query)),
-                -1,
-            )
-            if end_idx >= 0:
-                idx = end_idx + 1
-                if idx < len(lines) and lines[idx] == "":
-                    idx += 1
-                if "\n".join(lines[idx:]).strip() == target:
-                    return True
-        if (
-            idx < len(lines)
-            and lines[idx].startswith(f"{HARNESS_MARKER} ")
-            and lines[idx].endswith("]")
-        ):
-            idx += 1
-            if "\n".join(lines[idx:]).strip() == target:
-                return True
-            while idx < len(lines) and cls._is_harness_hint_line(lines[idx]):
-                idx += 1
-                if "\n".join(lines[idx:]).strip() == target:
-                    return True
-        if idx < len(lines) and cls._NOW_HEADER_RE.match(lines[idx]):
-            idx += 1
-            if "\n".join(lines[idx:]).strip() == target:
-                return True
-        if idx < len(lines) and cls._SENDER_HEADER_RE.match(lines[idx]):
-            idx += 1
-            if "\n".join(lines[idx:]).strip() == target:
-                return True
-        if idx < len(lines) and lines[idx] == VOICE_INPUT_LINE:
-            idx += 1
-            if "\n".join(lines[idx:]).strip() == target:
-                return True
-        if idx < len(lines) and cls._SOURCE_HEADER_RE.match(lines[idx]):
-            idx += 1
-            if "\n".join(lines[idx:]).strip() == target:
-                return True
-        return False
-
-    @staticmethod
-    def _post_baseline_user_rows(
-        candidate_messages: list[Dict[str, Any]],
-        baseline_ids: set[str] | None,
-    ) -> list[tuple[str, str]]:
-        """Return chronological ``(msg_id, stripped_rendered_text)`` for post-baseline user rows."""
-        excluded = baseline_ids or set()
-        rows: list[tuple[str, str]] = []
-        for message in candidate_messages:
-            info = message.get("info") if isinstance(message, dict) else None
-            parts = message.get("parts") if isinstance(message, dict) else None
-            if not isinstance(info, dict) or info.get("role") != "user":
-                continue
-            msg_id = str(info.get("id") or "")
-            if msg_id and msg_id in excluded:
-                continue
-            if not isinstance(parts, list):
-                continue
-            rendered = "\n".join(
-                str(part.get("text") or "")
-                for part in parts
-                if isinstance(part, dict) and part.get("type") == "text"
-            ).strip()
-            rows.append((msg_id, rendered))
-        return rows
+        except _ConflictingIdentity:
+            unknown = True
+        if unknown and any(match_pending_inbox_item_id(inbox, aid) for aid in attempts):
+            raise RuntimeError("OpenCode inbox still has unresolved input")
+        current = await asyncio.to_thread(self.sessions.get_active_poll, sid)
+        if not current or self._poll_owner(current) != self._poll_owner(poll_info):
+            raise RuntimeError("OpenCode settlement owner changed")
+        return legacy, unknown
 
     async def _reconcile_readonly_steer_attempts(
         self,
@@ -4706,8 +4614,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         logical_turn_id: str,
         allow_v2_dead_generation_resolution: bool = False,
         allow_v1_dead_generation_resolution: bool = False,
-        cross_version_v1_steer_texts: Optional[dict[str, str]] = None,
-        cross_version_v1_reserved_user_count: int = 0,
+        legacy: Optional[dict[str, str]] = None,
     ) -> tuple[bool, bool]:
         """Reconcile unresolved and accepted steer receipts for a read-only restored Turn.
 
@@ -4749,28 +4656,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         has_unanswered_inbox_steer = False
         fresh_consumption_observed = False
         baseline_stop_ids = set(poll_info.baseline_message_ids) or None
-        cross_version_user_cursor = max(0, int(cross_version_v1_reserved_user_count))
 
-        def _find_in_messages(
-            candidate_messages: list[Dict[str, Any]],
-            attempt_id: str,
-        ) -> Optional[str]:
-            native_part_id = native_part_id_for_attempt(attempt_id)
-            for message in candidate_messages:
-                info = message.get("info") if isinstance(message, dict) else None
-                parts = message.get("parts") if isinstance(message, dict) else None
-                if (
-                    isinstance(info, dict)
-                    and info.get("role") == "user"
-                    and isinstance(parts, list)
-                    and any(
-                        isinstance(part, dict)
-                        and str(part.get("id") or "") == native_part_id
-                        for part in parts
-                    )
-                ):
-                    return str(info.get("id") or "")
-            return None
+        indexed_messages = None
+        found = {}
+
+        def _find_in_messages(candidate_messages, attempt_id):
+            nonlocal indexed_messages, found
+            if indexed_messages is not candidate_messages:
+                found, _ = _attempt_messages(candidate_messages, baseline_stop_ids or set(), legacy)
+                indexed_messages = candidate_messages
+            return found.get(attempt_id)
 
         async def _ensure_inbox_and_fresh_messages() -> list[dict[str, Any]] | None:
             """Read /inbox then /message once so negative evidence cannot miss consumption."""
@@ -4896,50 +4791,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     return steer_result(
                         SteerOutcome.NOT_ACTIVE,
                         reason="dead_generation_v1_attempt_not_written",
-                        backend=self.name,
-                    )
-                if (
-                    cross_version_v1_steer_texts
-                    and attempt_id in cross_version_v1_steer_texts
-                ):
-                    nonlocal cross_version_user_cursor
-                    needle = cross_version_v1_steer_texts[attempt_id].strip()
-                    post_users = self._post_baseline_user_rows(
-                        messages, baseline_stop_ids
-                    )
-                    # Match at most one distinct unclaimed post-start user row by
-                    # exact body (stripping only ordered render headers, no suffix/reuse).
-                    matched_idx: int | None = None
-                    for idx in range(cross_version_user_cursor, len(post_users)):
-                        if self._matches_rendered_dispatch_text(post_users[idx][1], needle):
-                            matched_idx = idx
-                            break
-                    if matched_idx is not None:
-                        cross_version_user_cursor = matched_idx + 1
-                        return steer_result(
-                            SteerOutcome.ACCEPTED,
-                            reason="cross_version_v1_user_text_matched",
-                            backend=self.name,
-                            native_message_id=post_users[matched_idx][0],
-                            native_part_id=native_part_id,
-                        )
-                    # If zero unclaimed post-start user rows exist at all on a
-                    # complete V2 history + empty inbox, no V1 steer reached OpenCode.
-                    if len(post_users) <= cross_version_user_cursor:
-                        items = await _ensure_inbox_and_fresh_messages()
-                        if items is not None and match_pending_inbox_item_id(items, attempt_id) is None:
-                            refreshed_users = self._post_baseline_user_rows(
-                                current_messages, baseline_stop_ids
-                            )
-                            if len(refreshed_users) <= cross_version_user_cursor:
-                                return steer_result(
-                                    SteerOutcome.NOT_ACTIVE,
-                                    reason="dead_generation_v1_on_v2_no_post_start_user",
-                                    backend=self.name,
-                                )
-                    return steer_result(
-                        SteerOutcome.UNKNOWN,
-                        reason="untrusted_attempt_evidence",
                         backend=self.name,
                     )
                 if callable(find_pending):
@@ -5258,6 +5109,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             poll_info.working_path,
             stop_at_ids=baseline_stop_ids,
         )
+        if (baseline_stop_ids and getattr(server, "protocol", None) == PROTOCOL_V2
+                and not any(row.get("info", {}).get("id") in baseline_stop_ids for row in messages)):
+            raise OpenCodeHistoryContinuityError("missing_baseline", "OpenCode restore boundary is unavailable")
         await verify_session_checkpoint_history(
             self.sessions,
             restored_agent_session_id_from_poll_info(poll_info),

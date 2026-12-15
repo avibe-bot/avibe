@@ -2820,18 +2820,11 @@ def test_r3_accepted_inbox_steer_records_crash_safe_disposition_and_explicit_not
 )
 def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_replay(
     case: str,
+    tmp_path,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Restoring a V1-written (or unknown-writer) turn on a V2 replacement
-    never applies V2 negative-evidence rules: an accepted V1 steer preserves the
-    completed reply instead of falsely interrupting, and an unresolved V1 or
-    unknown-writer steer stays preserved (UNKNOWN) without replaying.
-
-    Regression: is_v2_dead_idle checked server.protocol (the V2 replacement) instead
-    of proving V2 write format, dropping completed V1 replies and replaying V1 steers.
-    Gap: No test restored a V1-written turn onto a V2 replacement generation.
-    """
+    """A migrated start and each follow-up require their own identity, even without a writer marker."""
     from storage import message_deliveries as delivery_store
 
     session_turns, _other, engine, _engine_b, _starts = managers
@@ -2856,6 +2849,11 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
         ),
         materialize_accepted=(case == "accepted_v1_steer"),
     )
+
+    if case != "unknown_writer_no_start_proof":
+        _legacy_attempts(monkeypatch, tmp_path, oc_sid, {
+            ATTEMPT_ID: "msg_v1_init_user", steer_attempt_id: "msg_v1_steer_user",
+        })
 
     # V1 history migrated to V2 has no V2 metadata.avibeAttempt on the user messages.
     rows_desc = [
@@ -2942,12 +2940,12 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
                     steer_row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
                 assert steer_row is not None and steer_row["state"] == "accepted"
             else:
-                assert h.removed == []
-                assert oc_sid in h.agent._polls_awaiting_restore
+                assert h.removed == [oc_sid]
+                assert len(h.failures_emitted) == 1
+                assert not h.results_emitted
                 with engine.connect() as conn:
-                    steer_row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
-                assert steer_row is not None
-                assert steer_row["state"] in {"steering", "reconciling_steer"}
+                    row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
+                assert row["state"] == "retired" and "unknown" in row["delivery_history_json"]
 
     asyncio.run(_run())
 
@@ -3793,31 +3791,92 @@ def test_r3_explicit_stop_serializes_with_initial_prompt_async_both_ways() -> No
     asyncio.run(_run())
 
 
+def _legacy_attempts(monkeypatch, tmp_path, sid, mapping, directory="/tmp/work"):
+    """Build the retained V1 tables independently of V2 HTTP history."""
+    import sqlite3
+    from contextlib import closing
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "opencode" / "opencode.db"
+    db.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS session(id TEXT PRIMARY KEY, directory TEXT);
+            CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+            CREATE TABLE IF NOT EXISTS part(id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT);
+        """)
+        conn.execute("INSERT INTO session VALUES (?,?)", (sid, directory))
+        for attempt, mid in mapping.items():
+            conn.execute("INSERT INTO message VALUES (?,?,?)", (mid, sid, '{"role":"user"}'))
+            conn.execute("INSERT INTO part VALUES (?,?,?)", ("prt_" + attempt[4:], sid, mid))
+        conn.commit()
+    return db
+
+
+def test_pending_steer_lookup_seeks_target_turn(managers):
+    """An empty restore must not scan historical deliveries as the database grows."""
+    from sqlalchemy import event
+
+    turns, _, engine, *_ = managers
+    plans = []
+
+    def explain(_conn, cursor, sql, params, *_):
+        if "FROM message_deliveries" in sql:
+            plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + sql, params))
+
+    event.listen(engine, "before_cursor_execute", explain)
+    try:
+        assert asyncio.run(turns.pending_steer_ids_for_turn_async("empty")) == set()
+    finally:
+        event.remove(engine, "before_cursor_execute", explain)
+    assert len(plans) == 1 and "SEARCH message_deliveries" in plans[0] and "current_target_turn_id=?" in plans[0], plans
+
+
+def test_legacy_lookup_reads_wal_by_primary_key_in_the_requested_session(tmp_path, monkeypatch):
+    """The ordinary restore fixture closes its writer and cannot expose stale immutable reads or scans."""
+    import sqlite3
+    from contextlib import closing
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+
+    db = _legacy_attempts(monkeypatch, tmp_path, "one", {})
+    provider = OpenCodeNativeSessionProvider()
+    traced = []
+    connect = sqlite3.connect
+
+    def reader(path, **kwargs):
+        assert path.endswith("?mode=ro") and kwargs["uri"] and kwargs["timeout"] < 1
+        conn = connect(path, **kwargs)
+        conn.set_trace_callback(traced.append)
+        return conn
+
+    with closing(connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("INSERT INTO message VALUES ('old','one',?)", ('{"role":"user"}',))
+        writer.execute("INSERT INTO part VALUES ('part1','one','old')")
+        writer.commit()
+        monkeypatch.setattr(sqlite3, "connect", reader)
+        parts = {ATTEMPT_ID: "part1"}
+        assert provider.legacy_message_ids("/tmp/work", "one", parts) == {ATTEMPT_ID: "old"}
+        assert not provider.legacy_message_ids("/tmp/work", "two", parts)
+        assert not provider.legacy_message_ids("/other", "one", parts)
+        sql = next(stmt for stmt in traced if "FROM part" in stmt)
+        plan = [row[3] for row in writer.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert len(plan) == 3 and all("SEARCH" in step and "id=?" in step for step in plan), plan
+
+
 @pytest.mark.parametrize(
     "case",
-    ["unwritten_suffix", "unwritten_repeated", "consumed_repeated", "ambiguous_extra_user"],
+    ["unwritten_suffix", "unwritten_repeated", "consumed_repeated", "ambiguous_extra_user",
+     "missing_table", "missing_db", "locked", "stable", "only_second", "both", "neither", "conflict", "duplicate", "baseline", "missing_boundary"],
 )
 def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guard(
     case: str,
     managers,
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Cross-version V1-on-V2 user text matching requires exact text on a
-    distinct unclaimed post-start user row in chronological order:
-    - 'unwritten_suffix': steer '继续' must NOT match start row '不要继续'; with 0
-      post-start user rows on complete V2 history + empty inbox, requeues (NOT_ACTIVE).
-    - 'unwritten_repeated': steer '不要继续' must NOT reuse start row '不要继续';
-      with 0 post-start user rows, requeues (NOT_ACTIVE).
-    - 'consumed_repeated': second distinct row '不要继续' matches -> ACCEPTED, delivers
-      completed reply once with zero replay.
-    - 'ambiguous_extra_user': extra unclaimed post-start user row '其他内容' does not
-      exact-match steer '继续' -> UNKNOWN (preserves poll, never blindly replays).
-
-    Regression: endswith() and row reuse allowed '继续' and repeated '不要继续' to
-    both match the initial user prompt '不要继续' (id='first').
-    Gap: No test exercised suffix, repeated-text, or ambiguous extra-row cases through
-    actual restore_active_polls.
-    """
+    """Identical bodies cannot distinguish a missing steer from a persisted one."""
+    import sqlite3
     from sqlalchemy import update
     from storage import message_deliveries as delivery_store
     from storage.models import agent_sessions
@@ -3826,7 +3885,7 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
     session_id = "ses_fsm"
     turn_id = f"turn_r3_cv_match_{case}"
     oc_sid = f"oc_cv_{case}"
-    steer_attempt_id = "atm_" + ("ab12cd34" * 4)
+    steer_attempt_id = "atm_" + "d" * 32
     steer_text = "不要继续" if "repeated" in case else "继续"
 
     with engine.begin() as conn:
@@ -3867,26 +3926,30 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
             deliveries=[init_del],
             dispatch_text="不要继续",
         ) is not None
-        delivery_store.insert_delivery(
-            conn,
-            delivery_id=f"del_steer_cv_{case}",
-            session_id=session_id,
-            priority="p3",
-            state="steering",
-            snapshot=delivery_store.message_snapshot(
-                scope_id=None,
+        steer_ids = [steer_attempt_id]
+        if case in {"only_second", "both", "neither"}:
+            steer_ids.append("atm_" + "e" * 32)
+        for index, aid in enumerate(steer_ids):
+            delivery_store.insert_delivery(
+                conn,
+                delivery_id=f"del_steer_cv_{case}_{index}",
                 session_id=session_id,
-                platform="avibe",
-                author="user",
-                source="human",
-                text=steer_text,
-            ),
-            dispatch_text=steer_text,
-            current_attempt_id=steer_attempt_id,
-            current_attempt_kind="steer",
-            current_target_turn_id=turn_id,
-            current_expected_native_turn_id=f"opencode:{oc_sid}:ocg_dead_v1",
-        )
+                priority="p3",
+                state="steering",
+                snapshot=delivery_store.message_snapshot(
+                    scope_id=None,
+                    session_id=session_id,
+                    platform="avibe",
+                    author="user",
+                    source="human",
+                    text=steer_text,
+                ),
+                dispatch_text=steer_text,
+                current_attempt_id=aid,
+                current_attempt_kind="steer",
+                current_target_turn_id=turn_id,
+                current_expected_native_turn_id=f"opencode:{oc_sid}:ocg_dead_v1",
+            )
 
     rows_desc: list[dict[str, Any]] = [
         {
@@ -3903,6 +3966,31 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
         rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "其他内容"})
     rows_desc.append({"id": "first", "type": "user", "time": {"created": 2000}, "text": "不要继续"})
 
+    mapping = {ATTEMPT_ID: "first"}
+    if case == "consumed_repeated":
+        mapping[steer_attempt_id] = "second"
+        rows_desc[1]["text"] = "rendered differently"
+    if case in {"only_second", "both"}:
+        for aid in (steer_ids if case == "both" else steer_ids[1:]):
+            mapping[aid] = "old_" + aid
+            rows_desc.insert(1, {"id": mapping[aid], "type": "user", "text": steer_text})
+    db = _legacy_attempts(monkeypatch, tmp_path, oc_sid, mapping)
+    if case == "missing_db":
+        db.unlink()
+    if case == "missing_table":
+        with sqlite3.connect(db) as conn:
+            conn.execute("DROP TABLE part")
+        conn.close()
+    if case in {"stable", "duplicate", "conflict"}:
+        rows_desc[-1]["id"] = ATTEMPT_MSG_ID
+        rows_desc.insert(1, {"id": "msg_" + "d" * 32, "type": "user", "text": "不要继续"})
+        if case == "conflict":
+            rows_desc[1]["metadata"] = {"avibeAttempt": ATTEMPT_ID}
+        if case == "duplicate":
+            rows_desc.insert(1, {"id": "extra", "type": "user", "metadata": {"avibeAttempt": steer_attempt_id}})
+    if case == "baseline":
+        rows_desc.append({"id": "msg_" + "d" * 32, "type": "user", "text": "继续"})
+
     async def _run() -> None:
         routes = [
             ("GET", f"/api/session/{oc_sid}/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
@@ -3918,6 +4006,10 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
                 logical_turn_id=turn_id,
             )
             poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            if case in {"baseline", "missing_boundary"}:
+                poll.baseline_message_ids = ["msg_" + "d" * 32]
+            if case in {"stable", "duplicate", "conflict"}:
+                poll.processing_indicator["opencode_stable_start_id"] = True
             h = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
             h.agent.controller.session_turns = session_turns
             session_turns.controller._session_id_from_context = (
@@ -3936,22 +4028,73 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
 
             h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
 
+            if case == "locked":
+                lock = sqlite3.connect(db)
+                try:
+                    lock.execute("BEGIN EXCLUSIVE")
+                    task = asyncio.create_task(h.agent.restore_active_polls())
+                    await asyncio.sleep(0.03)
+                    assert not task.done()
+                    assert await task == 0
+                    assert oc_sid in h.agent._polls_awaiting_restore
+                    assert not h.failures_emitted and not h.removed and not h.results_emitted
+                finally:
+                    lock.close()
             assert await h.agent.restore_active_polls() == 0
+            if case == "missing_boundary":
+                assert oc_sid in h.agent._polls_awaiting_restore
+                assert not h.failures_emitted and not h.removed and not h.results_emitted
+                return
             with engine.connect() as conn:
-                steer_row = delivery_store.get_delivery(conn, f"del_steer_cv_{case}")
+                steer_row = delivery_store.get_delivery(conn, f"del_steer_cv_{case}_0")
+                if len(steer_ids) > 1:
+                    second = delivery_store.get_delivery(conn, f"del_steer_cv_{case}_1")
+                    assert second["state"] in ({"queued", "claimed"} if case == "neither" else {"accepted"})
             assert steer_row is not None
-            if case in {"unwritten_suffix", "unwritten_repeated"}:
+            if case in {"unwritten_suffix", "unwritten_repeated", "baseline", "locked", "only_second", "neither"}:
                 assert steer_row["state"] in {"queued", "claimed"}
                 assert h.removed == [oc_sid]
                 assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
-            elif case == "consumed_repeated":
+            elif case in {"consumed_repeated", "stable", "both"}:
                 assert steer_row["state"] == "accepted"
                 assert h.removed == [oc_sid]
                 assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
             else:
-                assert steer_row["state"] in {"steering", "reconciling_steer"}
-                assert h.removed == []
-                assert oc_sid in h.agent._polls_awaiting_restore
+                assert steer_row["state"] == "retired"
+                assert "unknown" in steer_row["delivery_history_json"]
+                assert h.removed == [oc_sid]
+                assert not h.results_emitted
+                assert len(h.failures_emitted) == 1
+                assert "wasn’t resent automatically" in h.failures_emitted[0][1]["display_text"]
+                with engine.connect() as conn:
+                    assert delivery_store.active_turn(conn, session_id) is None
+                    initial = delivery_store.get_delivery(conn, f"del_init_cv_{case}")
+                    assert initial["state"] == "retired"
+                    assert "unknown" in initial["delivery_history_json"]
+                assert await h.agent.restore_active_polls() == 0
+                assert len(h.failures_emitted) == 1
+                assert h.failures_emitted[0][1]["failure_id"] == f"lost-generation:{oc_sid}:{turn_id}"
+                if case == "missing_db":
+                    # Simulate restart after durable settlement but before poll deletion.
+                    restarted = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
+                    restarted.agent.controller.session_turns = session_turns
+                    assert await restarted.agent.restore_active_polls() == 0
+                    assert not restarted.failures_emitted and restarted.removed == [oc_sid]
+                with engine.begin() as conn:
+                    new = delivery_store.insert_delivery(
+                        conn, delivery_id="next", session_id=session_id, priority="p3", state="queued",
+                        snapshot=delivery_store.message_snapshot(
+                            scope_id=None, session_id=session_id, platform="avibe",
+                            author="user", source="human", text="next",
+                        ), dispatch_text="next",
+                    )
+                    assert session_turns._claim_start_batch(
+                        conn, owner=SimpleNamespace(
+                            session_id=session_id, backend="opencode", session_anchor=session_id,
+                            workdir="/tmp/work", admitted=True, identity=None,
+                        ), turn_id="next_turn", session_id=session_id, backend="opencode",
+                        deliveries=[new], dispatch_text="next",
+                    ) is not None
 
     asyncio.run(_run())
 
@@ -4032,20 +4175,11 @@ def test_r3_stop_rechecks_steering_owner_after_abort_handoff_preserving_natural_
 
 
 def test_r3_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_wedge(
+    tmp_path,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Cross-version V1-on-V2 restore counts distinct accepted steer attempts
-    (not individual merged delivery rows), strips InputMetadata.render() [Now: ...]
-    headers before exact matching, and preserves all sibling rows of a merged
-    unresolved follow-up attempt.
-
-    Regression: (1) Two deliveries merged into one accepted steer reserved 2 rows
-    instead of 1, pushing the cursor past the real consumed follow-up and replaying it.
-    (2) [Now: ...]\nyes never matched bare 'yes', and merged sibling rows overwrote
-    each other in steer_texts, wedging the Session.
-    Gap: Prior cross-version tests used bare single-row deliveries without [Now: ...].
-    """
+    """Each merged steer has one identity shared by its siblings, independent of rendered headers."""
     from core.agent_input import AgentInputMetadata
     from sqlalchemy import update
     from storage import message_deliveries as delivery_store
@@ -4154,41 +4288,9 @@ def test_r3_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_we
     rendered_acc = meta.render("batch A1\nbatch A2", cfg)
     rendered_unres = meta.render("line one\nline two", cfg)
     assert rendered_unres.startswith("[Now: ")
-    # Also verify literal author text starting with [Source: ...] is preserved verbatim.
-    from modules.agents.opencode.agent import OpenCodeAgent
-
-    literal_source = "[Source: Slack]\nplease keep this"
-    assert OpenCodeAgent._matches_rendered_dispatch_text(literal_source, literal_source) is True
-    assert OpenCodeAgent._matches_rendered_dispatch_text(
-        meta.render(literal_source, cfg), literal_source
-    ) is True
-    assert OpenCodeAgent._matches_rendered_dispatch_text(
-        meta.render("不要继续", cfg), "继续"
-    ) is False
-    # Verify Harness headers (with/without [Now: ...] and hints) match ordinary and
-    # literal bracketed bodies while still rejecting suffix matches.
-    cfg_no_time = SimpleNamespace(include_time_info=False, include_user_info=False)
-    harness_meta = AgentInputMetadata(
-        harness_source="Task task_example",
-        harness_hints=("No reply needed.",),
-        workbench_owner=True,
-    )
-    for h_cfg in (cfg, cfg_no_time):
-        assert OpenCodeAgent._matches_rendered_dispatch_text(
-            harness_meta.render("continue", h_cfg), "continue"
-        ) is True
-        assert OpenCodeAgent._matches_rendered_dispatch_text(
-            harness_meta.render("[Bracketed Body]\nkeep", h_cfg), "[Bracketed Body]\nkeep"
-        ) is True
-        assert OpenCodeAgent._matches_rendered_dispatch_text(
-            harness_meta.render("[Bracketed Body]\nkeep", h_cfg), "keep"
-        ) is False
-        assert OpenCodeAgent._matches_rendered_dispatch_text(
-            harness_meta.render("不要继续", h_cfg), "继续"
-        ) is False
-    assert OpenCodeAgent._matches_rendered_dispatch_text(
-        "[Bracketed Body]\nkeep", "keep"
-    ) is False
+    _legacy_attempts(monkeypatch, tmp_path, oc_sid, {
+        ATTEMPT_ID: "msg_u0", acc_attempt_id: "msg_u1", unres_attempt_id: "msg_u2",
+    })
 
     rows_desc = [
         {
@@ -4594,16 +4696,7 @@ def test_r3_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Migrated V1->V2 start and merged steer correlation reconstructs
-    `message_with_files` attachment context from durable delivery attachment tokens
-    so consumed attachment-bearing turns reconcile ACCEPTED (no stale UNKNOWN),
-    while differing attachments with the same body text never falsely match.
-
-    Regression: read_turn_dispatch_texts_async returned bare text without
-    `[User Attachments]`, leaving valid attachment-bearing V1->V2 steers/starts
-    stuck in UNKNOWN (or falsely matching differing attachments if stripped).
-    Gap: No existing test exercised attachment-bearing V1->V2 restore correlation.
-    """
+    """Recover attachment batches by identity and leave an unattributed attachment unresolved."""
     from sqlalchemy import update
     from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
     from modules.agents.base import AgentInputMetadata, message_with_files
@@ -4751,6 +4844,9 @@ def test_r3_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments
     meta = AgentInputMetadata(workbench_owner=True)
     rendered_start = meta.render(message_with_files("check this", start_files), cfg)
     rendered_merged_steer = meta.render(message_with_files("part one\npart two", steer_ab_files), cfg)
+    _legacy_attempts(monkeypatch, tmp_path, oc_sid_1, {
+        start_aid_1: "msg_att_init_1", steer_aid_1: "msg_att_steer_1",
+    })
     rows_ok_desc = [
         {
             "id": "msg_att_asst_1",
@@ -4871,6 +4967,7 @@ def test_r3_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments
                 current_expected_native_turn_id=f"opencode:{oc_sid_2}:ocg_dead_v1_att_2",
             )
 
+        _legacy_attempts(monkeypatch, tmp_path, oc_sid_2, {start_aid_2: "msg_att_init_2"})
         rows_mismatch_desc = [
             {
                 "id": "msg_att_asst_2",
@@ -4911,12 +5008,12 @@ def test_r3_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments
             )
             assert await h2.agent.restore_active_polls() == 0
             # Differing attachment MUST NOT falsely match or replay or complete.
-            assert h2.removed == []
-            assert oc_sid_2 in h2.agent._polls_awaiting_restore
+            assert h2.removed == [oc_sid_2]
+            assert len(h2.failures_emitted) == 1
             assert h2.results_emitted == []
             with engine.connect() as conn:
                 s2 = delivery_store.get_delivery(conn, "del_steer_att_2")
-            assert s2 is not None and s2["state"] == "reconciling_steer"
+            assert s2 is not None and s2["state"] == "retired" and "unknown" in s2["delivery_history_json"]
 
     asyncio.run(_run())
 
@@ -5304,19 +5401,14 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("kind", ["backend", "fork"])
 def test_r4_v1_on_v2_legacy_handoff_prefix_and_crlf_body_match_without_suffix(
+    kind,
+    tmp_path,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Migrated V1->V2 correlation strips the exact legacy 3.2.12
-    `[Avibe handoff] ... [End of Avibe handoff]` prefix rendered by
-    `AgentInputMetadata.render` and normalizes CRLF line endings on both sides,
-    while preserving literal user text and strict no-suffix matching.
-
-    Regression: Starts carrying `[Avibe handoff]` or CRLF bodies never matched
-    durable `dispatch_text`, leaving the Session stuck waiting on a completed reply.
-    Gap: No existing test exercised `[Avibe handoff]` or CRLF bodies in V1->V2 restore.
-    """
+    """Literal handoff markers and CRLF in either renderer cannot change attempt ownership."""
     from sqlalchemy import update
     from core.session_handoff import render_backend_handoff, render_fork_summary_handoff
     from modules.agents.base import AgentInputMetadata
@@ -5347,28 +5439,9 @@ def test_r4_v1_on_v2_legacy_handoff_prefix_and_crlf_body_match_without_suffix(
         budget=4000,
     )
     crlf_body = "line one\r\n[End of Avibe handoff]\r\n\r\nline two"
-    meta_handoff = AgentInputMetadata(handoff=handoff_block, workbench_owner=True)
-    rendered_start = meta_handoff.render(crlf_body, cfg)
-
-    # Unit checks for fork handoff, literal user text preservation, and no suffix matching.
-    meta_fork = AgentInputMetadata(handoff=fork_block, workbench_owner=True)
-    assert not OpenCodeAgent._matches_rendered_dispatch_text(rendered_start, "line two")
-    # A verbatim quote of the full trailer has no unique delimiter.
-    trailer = handoff_block.splitlines()[-2:]
-    literal_body = "user text\r\n" + "\r\n".join(trailer) + "\r\n\r\ntail"
-    for meta in (meta_handoff, meta_fork):
-        rendered = meta.render(literal_body, cfg)
-        assert OpenCodeAgent._matches_rendered_dispatch_text(rendered, literal_body)
-        assert not OpenCodeAgent._matches_rendered_dispatch_text(rendered, "tail")
-    ambiguous = rendered_start.replace("quoted", "\n".join(trailer))
-    assert not OpenCodeAgent._matches_rendered_dispatch_text(ambiguous, crlf_body)
-    assert OpenCodeAgent._matches_rendered_dispatch_text(meta_fork.render(crlf_body, cfg), crlf_body) is True
-    assert OpenCodeAgent._matches_rendered_dispatch_text(
-        "[Avibe handoff]\nuser quoted block\n[End of Avibe handoff]\nkeep", "keep"
-    ) is False
-    assert OpenCodeAgent._matches_rendered_dispatch_text(
-        meta_handoff.render("不要继续", cfg), "继续"
-    ) is False
+    block = handoff_block if kind == "backend" else fork_block
+    crlf_body += "\r\n" + "\r\n".join(block.splitlines()[-2:])
+    rendered_start = AgentInputMetadata(handoff=block, workbench_owner=True).render(crlf_body, cfg)
 
     with engine.begin() as conn:
         conn.execute(
@@ -5412,6 +5485,7 @@ def test_r4_v1_on_v2_legacy_handoff_prefix_and_crlf_body_match_without_suffix(
         assert t is not None
         start_aid = str(t["start_attempt_id"])
 
+    _legacy_attempts(monkeypatch, tmp_path, oc_sid, {start_aid: "msg_r4_hc_user"})
     rows_desc = [
         {
             "id": "msg_r4_hc_asst",

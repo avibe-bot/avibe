@@ -243,7 +243,9 @@ def native_part_id_for_attempt(attempt_id: str) -> str:
 
 def writes_stable_v1_message_id(server: Any) -> bool:
     """Only this build has verified ordering and migration of caller IDs."""
-    return getattr(server, "binary_version", None) in ("1.19.6", "v1.19.6")
+    return getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V1 and getattr(
+        server, "binary_version", None
+    ) in ("1.19.6", "v1.19.6")
 
 
 def native_message_id_for_attempt(attempt_id: str) -> str:
