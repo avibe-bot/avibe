@@ -768,7 +768,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: release-notes-tooling
-          sparse-checkout: scripts/release_notes.py
+          sparse-checkout: |
+            scripts/release_notes.py
+            scripts/release_notes_terms.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
 

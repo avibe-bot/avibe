@@ -372,6 +372,21 @@ def test_invalid_ui_name_stops_before_inference_or_fallback(release_tree, fake_a
     assert not calls
 
 
+@pytest.mark.parametrize("content", [
+    None, "{", "[]", '{"terms":{"Session":"会话"}}', '{"terms":{"Session":" "},"unavailable":["Android app"]}',
+    '{"terms":{"Session":"会话"},"unavailable":"Android app"}',
+])
+def test_invalid_release_terms_stop_before_inference_or_fallback(tmp_path, monkeypatch, fake_api, commits, content):
+    path = tmp_path / "release_notes_terms.json"
+    monkeypatch.setattr(notes, "TERMS_FILE", path)
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    calls = fake_api(fake_notes(commits[:1]))
+    with pytest.raises(notes.NotesError, match="release_notes_terms.json"):
+        generate(commits[:1], tag="gh-v3.2.13rc1")
+    assert not calls
+
+
 def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commits):
     answers = fake_notes(commits)
     covered_parts = set()
@@ -396,7 +411,12 @@ def test_large_summary_set_reduces_all_parts_before_final_merge(fake_api, commit
     # Even intermediate English summaries must use the UI name, not a translation.
     for call in calls:
         system = json.loads(call.data)["messages"][0]["content"]
-        assert "English/Chinese" in system and "never translate or invent" in system
+        assert "English/Chinese" in system
+        assert "Standard/标准档, Protected/保护档" in system
+        assert "Settings > Messages/设置 > 消息" in system and "Session/会话" in system
+        assert "Deliver right away (steer switch)/立即送达" in system
+        assert "goes straight to it (steer behavior)/直接送达" in system
+        assert system.index("Session/会话") < system.index("Android app") < system.index("Highlights") < system.index("groundwork")
         assert "Owner/所有者, Member/管理者, Viewer/查看者" in system
         assert "Editor" not in system and "编辑者" not in system
         assert "Restore points/存档点, Context rewrite/上下文改写, Information cocoon/信息茧房, Reasoning effort/推理强度" in system
