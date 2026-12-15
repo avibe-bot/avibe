@@ -89,7 +89,7 @@ def test_invalid_and_lapsed_bot_bindings_never_resolve_as_agents(store):
     assert store._service.current_revision() == revision
     assert patch(CHANNEL, enabled=True)["routing"]["bot_handle"] == "receiver"
     context = MessageContext(platform="telegram", channel_id="chat", user_id="pat")
-    with pytest.raises(LookupError, match="bot_route"):
+    with pytest.raises(LookupError, match="room is bound to a Bot; name an Agent"):
         resolve_agent_run_target(context, controller=SimpleNamespace(sqlite_engine=store._service.engine), base_session_id="anchor")
     assert patch(CHANNEL, bot="receiver", routing={"bot_handle": None})["require_bind"] is True
 
@@ -135,11 +135,72 @@ async def test_bot_bound_message_neither_dispatches_nor_allocates_a_session(stor
     with caplog.at_level("INFO"):
         await handler.handle_user_message(context, "hi")
     assert "Skipping Agent dispatch" in caplog.text
+    assert await handler.handle_scheduled_message(context, "fire") == "room is bound to a Bot; name an Agent"
     handler.session_handler.get_session_info.assert_not_called()
     controller.agent_service.handle_message.assert_not_called()
     client.send_message.assert_not_called()
     with store._service.engine.connect() as conn:
         assert conn.execute(select(agent_sessions.c.id)).all() == before
+
+
+def test_inherited_topic_copies_gate_and_conflicting_overrides_are_invalid(store):
+    patch(CHANNEL, routing={"bot_handle": "main"})
+    patch(CHANNEL, require_bind=False)
+    override = patch(TOPIC, require_mention=False)
+    assert override["routing"]["bot_handle"] == "main" and override["require_bind"] is False
+    for changes in ({"custom_cwd": "/old"}, {"routing": {"model": "m"}}):
+        with pytest.raises(api.ScopeSettingsRequestError) as error:
+            patch(TOPIC, bot="main", **changes)
+        assert error.value.status == 400 and error.value.code == "invalid_changes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "stop", "resume", "new", "settings", "setup"])
+async def test_agent_commands_in_bot_room_stop_before_side_effects(store, caplog, tmp_path, command):
+    from core.handlers.command_handlers import CommandHandlers
+    from core.handlers.settings_handler import SettingsHandler
+
+    patch(CHANNEL, enabled=True, routing={"bot_handle": "main"})
+    client = AsyncMock()
+    controller = SimpleNamespace(config=SimpleNamespace(platform="telegram"), settings_manager=SettingsManager(platform="telegram"),
+                                 im_client=client, session_manager=Mock())
+    handler = SettingsHandler(controller) if command in {"settings", "routing"} else CommandHandlers(controller)
+    target = tmp_path / "not-created"
+    with caplog.at_level("INFO"):
+        await getattr(handler, f"handle_{command}")(MessageContext("pat", "chat", platform="telegram"), str(target))
+    assert caplog.text.count("Skipping Agent command") == 1
+    assert not target.exists() and not client.method_calls
+
+
+def test_task_watch_creation_and_runtime_require_agent_for_bot_room(store, tmp_path, monkeypatch):
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore, resolve_session_id_target
+    from vibe import cli, cli_task, cli_watch
+
+    patch(CHANNEL, enabled=True, routing={"bot_handle": "main"})
+    monkeypatch.setattr(cli, "_supported_task_platforms", lambda: {"telegram"})
+    scope_id = "telegram::channel::chat"
+    required = "room is bound to a Bot; name an Agent"
+    agents = VibeAgentStore()
+    agents.set_default_agent_name("pm")
+    invocation = SimpleNamespace(stores=SimpleNamespace(agent_store=agents), caller_env={}, cwd=str(tmp_path), home=str(tmp_path))
+    try:
+        for kind, add, extra in (("task", cli_task._task_add, ["--cron", "0 * * * *", "--message", "hi"]),
+                                 ("watch", cli_watch._watch_add, ["--shell", "echo done"])):
+            args = cli.build_parser().parse_args([kind, "add", "--create-session-per-run", "--scope-id", scope_id, *extra])
+            with pytest.raises(cli.TaskCliError, match=required):
+                add(args, invocation)
+    finally:
+        agents.close()
+    service = ScheduledTaskService(controller=SimpleNamespace(), store=ScheduledTaskStore(tmp_path / "tasks.json"),
+                                   request_store=TaskExecutionStore(tmp_path / "requests"))
+    for key in (scope_id, scope_id + "::thread::7"):
+        with pytest.raises(LookupError, match=required):
+            service._reserve_runtime_session(deliver_key=key)
+    pinned = service._reserve_runtime_session(deliver_key=scope_id, agent_name="pm")
+    assert resolve_session_id_target(pinned).agent_name == "pm"
+    patch(TOPIC, bot="main", routing={"agent_name": "pm"})
+    topic = service._reserve_runtime_session(deliver_key=scope_id + "::thread::7")
+    assert resolve_session_id_target(topic).agent_name == "pm"
 
 
 def test_stale_and_im_routing_saves_are_atomic(store):
