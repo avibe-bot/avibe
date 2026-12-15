@@ -161,7 +161,7 @@ localized copy from `ui/src/i18n/{en,zh}.json` via `copyFor(...)`.
   are transient. Cached rows remain visible during refresh. No cached data means
   skeleton, and a failed load gives retry in that region.
 - No instances: desktop first, CLI second. Commands preserve the repository's
-  install + `vibe remote` flow. Sign in with the same account and bind it, return and refresh.
+  install + `vibe remote` flow. Sign in with the same account and bind that computer, return and refresh.
 - Account uses the shipped `AccountPage` (`Account` in `MobileOnboarding.tsx`)
   with its own sign-out section and full-width switch or choose-instance action
   (**owner-approved**). Delete account leads to avibe.bot via `app.openPage`

@@ -1563,7 +1563,7 @@
       "oauth_exchange_failed_title": "登录未能完成",
       "oauth_exchange_failed_body": "Avibe Cloud 刚才没能完成登录,这通常是暂时的,请重试。",
       "remote_pairing_mismatch_title": "需要重新绑定这台 Avibe",
-      "remote_pairing_mismatch_body": "这台 Avibe 本机的绑定信息已经和当前域名在 Avibe Cloud 的记录不一致。请在拥有这个域名的机器上打开 Avibe,重新绑定远程访问。",
+      "remote_pairing_mismatch_body": "这台 Avibe 本机的绑定信息已经和当前域名在 Avibe Cloud 的记录不一致。请在拥有这个域名的机器上打开 Avibe,重新绑定这台电脑。",
       "oauth_time_mismatch_title": "请检查这台机器的时间",
       "oauth_time_mismatch_body": "Avibe Cloud 已完成登录,但这台机器因为本地时间不同步而拒绝了安全令牌。请校准系统时间后重试。",
       "invalid_oauth_nonce_title": "无法验证此次登录",

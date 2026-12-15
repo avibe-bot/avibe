@@ -5238,7 +5238,7 @@ def test_cmd_remote_pair_fails_when_tunnel_does_not_start(monkeypatch, capsys):
     assert result == 1
     output = capsys.readouterr()
     assert "Step 3: Binding saved" in output.out
-    assert "Remote access is bound, but the tunnel did not start." in output.err
+    assert "This computer is bound, but the tunnel did not start." in output.err
     assert "vibe remote start" in output.err
 
 

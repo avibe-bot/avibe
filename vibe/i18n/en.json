@@ -1563,7 +1563,7 @@
       "oauth_exchange_failed_title": "We couldn't finish signing you in",
       "oauth_exchange_failed_body": "Avibe Cloud didn't complete the sign-in just now. This is usually temporary — please try again.",
       "remote_pairing_mismatch_title": "Bind this Avibe again",
-      "remote_pairing_mismatch_body": "This Avibe's local binding no longer matches the Avibe Cloud record for this address. Open Avibe on the machine that owns this domain, then bind Remote Access again.",
+      "remote_pairing_mismatch_body": "This Avibe's local binding no longer matches the Avibe Cloud record for this address. Open Avibe on the machine that owns this domain, then bind this computer again.",
       "oauth_time_mismatch_title": "Check this machine's clock",
       "oauth_time_mismatch_body": "Avibe Cloud finished the sign-in, but this machine rejected the security token because the local clock appears out of sync. Correct the system time, then try again.",
       "invalid_oauth_nonce_title": "We couldn't verify this sign-in",

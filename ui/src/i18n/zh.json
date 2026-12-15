@@ -444,7 +444,7 @@
       "cliBody": "在 Linux 或服务器的终端里运行。Mac 和 Windows 电脑请从 avibe.bot 下载 Avibe 桌面应用。",
       "stepInstall": "1. 安装并完成设置",
       "installCommand": "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'",
-      "stepPair": "2. 用同一账号登录并绑定",
+      "stepPair": "2. 用同一账号登录，并绑定那台电脑",
       "pairCommand": "vibe remote",
       "pairBody": "按终端提示登录相同的 avibe.bot 账号，完成绑定后回到手机刷新。",
       "guide": "安装指南"
@@ -4438,7 +4438,7 @@
     "missing_tunnel_token": "绑定信息不完整，缺少 Tunnel 凭证。请重新绑定。",
     "cloudflared_install_failed": "连接器安装失败。请检查当前机器的网络连接和写入权限后重试。",
     "cloudflared_spawn_failed": "连接器启动失败。请检查 cloudflared 是否可执行，或查看运行日志。",
-    "cloudflared_exited": "连接器启动后立即退出。通常是 Tunnel 凭证无效或 Cloudflare 配置未生效，请重新绑定后再试。",
+    "cloudflared_exited": "连接器启动后立即退出。通常是 Tunnel 凭证无效或 Cloudflare 配置未生效，请重新绑定这台电脑后再试。",
     "cloudflared_stop_failed": "连接器暂时无法停止。请稍后重试，或在系统进程里手动结束 cloudflared。",
     "cloudflared_process_unknown": "检测到一个无法确认归属的连接器进程。为避免误杀其它进程，Avibe 没有自动处理。请手动检查 cloudflared 进程后再启动。",
     "remote_access_not_running": "请先启动远程访问，再优化线路。",

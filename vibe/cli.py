@@ -13998,7 +13998,7 @@ def _print_remote_pair_failure(result: dict) -> None:
 def _print_remote_start_failure(start_result: dict) -> None:
     error_code = str(start_result.get("error") or "unknown_error")
     if error_code != "remote_access_disabled":
-        print("Remote access is bound, but the tunnel did not start.", file=sys.stderr)
+        print("This computer is bound, but the tunnel did not start.", file=sys.stderr)
     if error_code == "cloudflared_install_failed":
         print("Avibe could not install cloudflared automatically.", file=sys.stderr)
     elif error_code == "cloudflared_spawn_failed":
