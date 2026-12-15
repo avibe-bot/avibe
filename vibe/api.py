@@ -18176,8 +18176,6 @@ async def _save_opencode_provider_auth_async(
     api_key: str | None,
     base_url: Any = _BASE_URL_UNCHANGED,
     *,
-    config_api_key: str | None = None,
-    cli_major: int | None = None,
     custom_provider: tuple[str, str] | None = None,
 ) -> dict:
     from modules.agents.opencode.v2_client import OpenCodeSharedIntegrationError
@@ -18193,7 +18191,25 @@ async def _save_opencode_provider_auth_async(
         if not isinstance(base_url, str) or not base_url.strip().lower().startswith(("http://", "https://")):
             return {"ok": False, "message": "base_url must start with http:// or https://"}
 
-    config_key = config_api_key or api_key
+    # Both editors use one version observation. Unknown is a result, not a
+    # request to probe again and possibly skip the V2 destination guard.
+    major = await _opencode_cli_major_version_async()
+    config_key = api_key
+    if not api_key and custom_provider is None and major == 1:
+        # Only confirmed V1 can repair a legacy split-store key on URL edits.
+        try:
+            config_key = await _read_opencode_config_api_key(provider_id)
+            if not config_key:
+                from vibe.opencode_config import read_opencode_provider_keys
+
+                keys = await asyncio.to_thread(read_opencode_provider_keys, logger_instance=logger)
+                config_key = keys.get(provider_id)
+            if not config_key and provider_id not in await _read_opencode_custom_provider_ids():
+                return {"ok": False, "message": "api_key is required"}
+        except Exception as exc:
+            logger.debug("OpenCode auth lookup failed during base-url-only save for %s: %s", provider_id, exc)
+            return {"ok": False, "message": "api_key is required"}
+
     needs_native_cleanup = False
     is_same_v1_migrated_key = False
     lease = None
@@ -18213,7 +18229,7 @@ async def _save_opencode_provider_auth_async(
 
             # Resolve runtime-only aliases after the local conflict check. V2
             # and unknown versions never use legacy auth.json for a URL edit.
-            if custom_provider is None and cli_major != 1 and not config_key:
+            if custom_provider is None and major != 1:
                 if not (
                     any(key and key.strip() for _, key in targets)
                     or await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
@@ -18223,7 +18239,6 @@ async def _save_opencode_provider_auth_async(
                     return {"ok": False, "message": "api_key is required"}
 
         if config_key or custom_provider is not None:
-            major = await _opencode_cli_major_version_async() if cli_major is None else cli_major
             if config_key and major != 1:
                 needs_native_cleanup = await asyncio.to_thread(
                     _has_active_v2_opencode_credential,
@@ -18359,34 +18374,8 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     if recovery_message:
         return {"ok": False, "error": "config_recovery", "message": recovery_message}
     raw_key = payload.get("api_key")
-    # ``api_key`` is optional when the provider is already configured: the
-    # UI's "Replace" flow hides the plaintext and only sends ``base_url``
-    # for relay-URL fixes. Without this, base-URL-only edits fail unless
-    # the user retypes the secret. We detect "already configured" by
-    # consulting provider.<id>.options.apiKey in opencode.json first,
-    # then falling back to OpenCode auth.json only to repair older
-    # split-store installs. This mirrors the Settings catalog badge, so a
-    # masked key shown in the UI can always save a base URL without
-    # requiring replacement.
     pid = provider_id.strip()
-    cli_major = await _opencode_cli_major_version_async()
-    is_confirmed_v1 = cli_major == 1
-    api_key: str | None = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
-    existing_api_key: str | None = None
-    if api_key is None and is_confirmed_v1:
-        try:
-            existing_api_key = await _read_opencode_config_api_key(pid)
-            if not existing_api_key:
-                from vibe.opencode_config import read_opencode_provider_keys
-
-                existing_keys = await asyncio.to_thread(read_opencode_provider_keys, logger_instance=logger)
-                existing_api_key = existing_keys.get(pid)
-            if not existing_api_key and pid not in await _read_opencode_custom_provider_ids():
-                return {"ok": False, "message": "api_key is required"}
-        except Exception as exc:
-            logger.debug("OpenCode auth lookup failed during base-url-only save for %s: %s", pid, exc)
-            return {"ok": False, "message": "api_key is required"}
-
+    api_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
     base_url: Any = _BASE_URL_UNCHANGED
     if "base_url" in payload:
         raw_base_url = payload.get("base_url")
@@ -18415,8 +18404,6 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
             pid,
             api_key,
             base_url,
-            config_api_key=existing_api_key if is_confirmed_v1 else None,
-            cli_major=cli_major,
         )
     except Exception as exc:
         logger.warning("OpenCode set-auth failed for %s: %s", provider_id, exc, exc_info=True)
@@ -18468,7 +18455,7 @@ async def _has_live_v2_alias_credential_async(provider_id: str) -> bool:
     if lease is None:
         return False
     try:
-        resolve_fn = getattr(lease.server, "_resolve_integration_id", None)
+        resolve_fn = getattr(lease.server, "lookup_integration_aliases", None)
         if not callable(resolve_fn):
             return False
         integration_id, _ = await resolve_fn(pid)
