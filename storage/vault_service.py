@@ -6114,6 +6114,12 @@ def cancel_standard_upgrade_key(
     return {"ok": True, "cancelled": int(res.rowcount or 0)}
 
 
+def _assert_key_upgrade_proof_scheme(signature: dict[str, Any], expected_scheme: str, slot: str) -> None:
+    if "scheme" in signature:
+        if not isinstance(signature["scheme"], str) or signature["scheme"] != expected_scheme:
+            raise ValueError(f"unexpected signature scheme for slot {slot}")
+
+
 def _verify_key_upgrade_proof_slot(
     *,
     slot: str,
@@ -6125,7 +6131,7 @@ def _verify_key_upgrade_proof_slot(
     verified_hd_table: list[dict[str, Any]] | None,
 ) -> None:
     """Verify one B1/B2 proof signature against pre-conversion OLD public keys (Guardrail #3)."""
-    if not isinstance(signature, dict) or set(signature) - {"signature", "recovery_id"}:
+    if not isinstance(signature, dict) or set(signature) - {"signature", "recovery_id", "scheme"}:
         raise ValueError(f"invalid signature shape for slot {slot}")
     raw_sig = signature.get("signature")
     if not isinstance(raw_sig, str) or not raw_sig or len(raw_sig) % 2:
@@ -6135,6 +6141,7 @@ def _verify_key_upgrade_proof_slot(
         assert old_local_pk_hex is not None
         pk_bytes = bytes.fromhex(old_local_pk_hex)
         if slot == "local:secp256k1:ecdsa":
+            _assert_key_upgrade_proof_scheme(signature, "ecdsa-secp256k1-recoverable", slot)
             vault_signatures.verify_ecdsa(
                 public_key_bytes=pk_bytes,
                 digest_bytes=digest,
@@ -6143,6 +6150,7 @@ def _verify_key_upgrade_proof_slot(
             )
             return
         if slot == "local:secp256k1:taproot":
+            _assert_key_upgrade_proof_scheme(signature, "schnorr-secp256k1-bip341-keypath", slot)
             if signature.get("recovery_id") is not None:
                 raise ValueError("Taproot Schnorr signature must not include recovery_id")
             vault_signatures.verify_taproot(
@@ -6157,6 +6165,7 @@ def _verify_key_upgrade_proof_slot(
         assert old_local_pk_hex is not None
         if slot != "local:ed25519":
             raise ValueError(f"unexpected ed25519 slot {slot}")
+        _assert_key_upgrade_proof_scheme(signature, "ed25519", slot)
         if signature.get("recovery_id") is not None:
             raise ValueError("Ed25519 signature must not include recovery_id")
         vault_solana.verify_signature(old_local_pk_hex, msg.hex(), raw_sig)
@@ -6172,6 +6181,7 @@ def _verify_key_upgrade_proof_slot(
     old_row = old_hd_accounts[acct_idx]
     v1_row = verified_hd_table[acct_idx]
     if len(parts) == 3 and parts[2] == "evm":
+        _assert_key_upgrade_proof_scheme(signature, "ecdsa-secp256k1-recoverable", slot)
         vault_signatures.verify_ecdsa(
             public_key_bytes=bytes.fromhex(old_row["evm"]),
             digest_bytes=digest,
@@ -6180,6 +6190,7 @@ def _verify_key_upgrade_proof_slot(
         )
         return
     if len(parts) == 3 and parts[2] == "solana":
+        _assert_key_upgrade_proof_scheme(signature, "ed25519", slot)
         if signature.get("recovery_id") is not None:
             raise ValueError("Ed25519 signature must not include recovery_id")
         vault_solana.verify_signature(old_row["solana"], msg.hex(), raw_sig)
@@ -6187,6 +6198,7 @@ def _verify_key_upgrade_proof_slot(
     if len(parts) == 4 and parts[2] == "btc":
         addr_type = parts[3]
         if addr_type == "p2tr":
+            _assert_key_upgrade_proof_scheme(signature, "schnorr-secp256k1-bip341-keypath", slot)
             if signature.get("recovery_id") is not None:
                 raise ValueError("Taproot Schnorr signature must not include recovery_id")
             vault_signatures.verify_taproot(
@@ -6196,6 +6208,7 @@ def _verify_key_upgrade_proof_slot(
             )
             return
         if addr_type in ("p2pkh", "p2wpkh"):
+            _assert_key_upgrade_proof_scheme(signature, vault_bitcoin.ECDSA_SCHEME, slot)
             key_field = "bitcoin_p2pkh" if addr_type == "p2pkh" else "bitcoin_p2wpkh"
             pk_hex = old_row.get(key_field) or v1_row[key_field]
             if pk_hex != v1_row[key_field]:

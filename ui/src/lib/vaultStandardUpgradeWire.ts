@@ -98,9 +98,16 @@ export type StandardUpgradeKeyVerifyContext = {
   enabledAccountCount?: number;
 };
 
+export type StandardUpgradeKeySignatureScheme =
+  | 'ecdsa-secp256k1-recoverable'
+  | 'ecdsa-secp256k1-der'
+  | 'schnorr-secp256k1-bip341-keypath'
+  | 'ed25519';
+
 export type StandardUpgradeKeySignature = {
+  scheme?: StandardUpgradeKeySignatureScheme;
   signature: string;
-  recovery_id?: number;
+  recovery_id?: number | null;
 };
 
 export type StandardUpgradeKeyVerifyResult = {
@@ -260,6 +267,35 @@ export function parseStandardUpgradeKeyCompleteResult(
   return value as StandardUpgradeKeyCompleteResult;
 }
 
+const HD_VERIFY_SLOT = /^hd:(\d+):(evm|solana|btc:(?:p2pkh|p2wpkh|p2tr))$/;
+const HD_ACCOUNT_LIMIT = 20;
+
+export function expectedSchemeForVerifySlot(
+  slot: string,
+  mode: StandardUpgradeKeyMode,
+): StandardUpgradeKeySignatureScheme | null {
+  if (mode === 'keypair-secp256k1') {
+    if (slot === 'local:secp256k1:ecdsa') return 'ecdsa-secp256k1-recoverable';
+    if (slot === 'local:secp256k1:taproot') return 'schnorr-secp256k1-bip341-keypath';
+    return null;
+  }
+  if (mode === 'keypair-ed25519') {
+    return slot === 'local:ed25519' ? 'ed25519' : null;
+  }
+  const match = HD_VERIFY_SLOT.exec(slot);
+  if (!match) return null;
+  const acct = Number(match[1]);
+  if (!Number.isInteger(acct) || acct < 0 || acct >= HD_ACCOUNT_LIMIT || String(acct) !== match[1]) {
+    return null;
+  }
+  const target = match[2];
+  if (target === 'evm') return 'ecdsa-secp256k1-recoverable';
+  if (target === 'solana') return 'ed25519';
+  if (target === 'btc:p2tr') return 'schnorr-secp256k1-bip341-keypath';
+  if (target === 'btc:p2pkh' || target === 'btc:p2wpkh') return 'ecdsa-secp256k1-der';
+  return null;
+}
+
 export function parseStandardUpgradeKeyVerifyResult(
   value: unknown,
   context: StandardUpgradeKeyVerifyContext,
@@ -276,12 +312,26 @@ export function parseStandardUpgradeKeyVerifyResult(
   const sigs = value.signatures;
   if (!isRecord(sigs) || !exactKeys(sigs, context.slots)) return null;
   for (const slot of context.slots) {
+    const expectedScheme = expectedSchemeForVerifySlot(slot, context.mode);
+    if (!expectedScheme) return null;
     const entry = sigs[slot];
     if (!isRecord(entry) || typeof entry.signature !== 'string' || entry.signature.length === 0) return null;
     for (const k of Object.keys(entry)) {
-      if (k !== 'signature' && k !== 'recovery_id') return null;
+      if (k !== 'signature' && k !== 'recovery_id' && k !== 'scheme') return null;
     }
-    if (entry.recovery_id !== undefined && (typeof entry.recovery_id !== 'number' || !Number.isInteger(entry.recovery_id))) {
+    if ('scheme' in entry && entry.scheme !== expectedScheme) {
+      return null;
+    }
+    if (expectedScheme === 'ecdsa-secp256k1-recoverable') {
+      if (
+        typeof entry.recovery_id !== 'number' ||
+        !Number.isInteger(entry.recovery_id) ||
+        entry.recovery_id < 0 ||
+        entry.recovery_id > 3
+      ) {
+        return null;
+      }
+    } else if (entry.recovery_id !== undefined && entry.recovery_id !== null) {
       return null;
     }
   }

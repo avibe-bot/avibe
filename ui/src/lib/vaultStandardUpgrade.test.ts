@@ -9,6 +9,13 @@ import {
   type StandardUpgradeSealedItem,
   type StandardUpgradeSessionBegin,
 } from './vaultStandardUpgrade';
+import {
+  parseStandardUpgradeAuthorizeResult,
+  parseStandardUpgradeKeyCompleteResult,
+  parseStandardUpgradeKeyVerifyResult,
+  parseStandardUpgradeSessionBegin,
+  type StandardUpgradeKeyVerifyContext,
+} from './vaultStandardUpgradeWire';
 
 const PUBKEY = '2J47rXlDfb7Z+ENBgwT0YP8Fx/6B/kqVd6gEy5Nn/2Y=';
 const PUBKEY_SHA = 'a'.repeat(64);
@@ -366,5 +373,218 @@ describe('upgradeStandardSecret orchestrator', () => {
       'win_step2',
     );
     expect(verifyErrOutcome).toEqual({ ok: false, reason: 'self_verify_failed' });
+  });
+
+  it('validates unmodified live vault-sandbox 7f90ab8f responses across all 4 key types and rejects invalid scheme/recovery_id', () => {
+    // 1. Unmodified beginStandardUpgradeKey response
+    const rawBegin = {
+      upgradeSessionId: 'vuk_live_session_01',
+      recipientPublicKey: PUBKEY,
+      recipientPublicKeySha256: PUBKEY_SHA,
+    };
+    expect(parseStandardUpgradeSessionBegin(rawBegin)).toEqual(rawBegin);
+
+    // 2. Unmodified authorizeStandardUpgradeKey response
+    const rawAuth = {
+      challengeId: 'vop_live_key_1',
+      assertion: makeAssertion(),
+    };
+    expect(parseStandardUpgradeAuthorizeResult(rawAuth, { challengeId: 'vop_live_key_1' })).toEqual(rawAuth);
+
+    // 3. Unmodified completeStandardUpgradeKey response
+    const rawComplete = {
+      name: 'WALLET_HD_V1',
+      mode: 'hd-seed' as const,
+      envelope: { ciphertext: 'Q1Q=', nonce: 'Tk9OQ0U=', wrap_meta: WRAP_META },
+    };
+    expect(parseStandardUpgradeKeyCompleteResult(rawComplete, 'WALLET_HD_V1', 'hd-seed')).toEqual(rawComplete);
+
+    // 4. Unmodified verifyStandardUpgradeKey responses (exact 3-key SignatureResult objects from live 7f90ab8f)
+    const baseCtx = {
+      v: 1 as const,
+      purpose: 'vault-standard-upgrade-key-verify' as const,
+      secretId: 'vlt_live',
+      proofNonce: 'd'.repeat(64),
+      stagedEnvelopeSha256: 'e'.repeat(64),
+      expiresAt: '2026-12-15T12:05:00.000Z',
+      rpId: 'sandbox.avibe.bot',
+      origin: 'https://sandbox.avibe.bot',
+    };
+
+    // 4a. Local secp256k1 (EVM recoverable + BTC Taproot recovery_id: null)
+    const secpCtx: StandardUpgradeKeyVerifyContext = {
+      ...baseCtx,
+      verifyChallengeId: 'vfy_secp',
+      name: 'KEY_LOCAL_SECP',
+      mode: 'keypair-secp256k1',
+      slots: ['local:secp256k1:ecdsa', 'local:secp256k1:taproot'],
+      expectedPublicKey: '03' + '11'.repeat(32),
+    };
+    const rawSecpVerify = {
+      verifyChallengeId: 'vfy_secp',
+      actualEnvelopeSha256: 'e'.repeat(64),
+      signatures: {
+        'local:secp256k1:ecdsa': {
+          scheme: 'ecdsa-secp256k1-recoverable',
+          signature: '47'.repeat(64),
+          recovery_id: 0,
+        },
+        'local:secp256k1:taproot': {
+          scheme: 'schnorr-secp256k1-bip341-keypath',
+          signature: '5e'.repeat(64),
+          recovery_id: null,
+        },
+      },
+    };
+    expect(parseStandardUpgradeKeyVerifyResult(rawSecpVerify, secpCtx)).toEqual(rawSecpVerify);
+
+    // 4b. Local ed25519 (Solana recovery_id: null)
+    const edCtx: StandardUpgradeKeyVerifyContext = {
+      ...baseCtx,
+      verifyChallengeId: 'vfy_ed',
+      name: 'KEY_LOCAL_ED',
+      mode: 'keypair-ed25519',
+      slots: ['local:ed25519'],
+      expectedPublicKey: '9e'.repeat(32),
+    };
+    const rawEdVerify = {
+      verifyChallengeId: 'vfy_ed',
+      actualEnvelopeSha256: 'e'.repeat(64),
+      signatures: {
+        'local:ed25519': {
+          scheme: 'ed25519',
+          signature: '38'.repeat(64),
+          recovery_id: null,
+        },
+      },
+    };
+    expect(parseStandardUpgradeKeyVerifyResult(rawEdVerify, edCtx)).toEqual(rawEdVerify);
+
+    // 4c. HD v1 5-key 2-account (all 8 slots across all 4 schemes)
+    const hdV1Ctx: StandardUpgradeKeyVerifyContext = {
+      ...baseCtx,
+      verifyChallengeId: 'vfy_hd_v1',
+      name: 'WALLET_HD_V1',
+      mode: 'hd-seed',
+      slots: [
+        'hd:0:evm',
+        'hd:0:btc:p2pkh',
+        'hd:0:btc:p2wpkh',
+        'hd:0:btc:p2tr',
+        'hd:0:solana',
+        'hd:1:evm',
+        'hd:1:btc:p2tr',
+        'hd:1:solana',
+      ],
+      enabledAccountCount: 2,
+    };
+    const rawHdV1Verify = {
+      verifyChallengeId: 'vfy_hd_v1',
+      actualEnvelopeSha256: 'e'.repeat(64),
+      signatures: {
+        'hd:0:evm': { scheme: 'ecdsa-secp256k1-recoverable', signature: 'a1'.repeat(64), recovery_id: 1 },
+        'hd:0:btc:p2pkh': { scheme: 'ecdsa-secp256k1-der', signature: '3045' + 'aa'.repeat(34), recovery_id: null },
+        'hd:0:btc:p2wpkh': { scheme: 'ecdsa-secp256k1-der', signature: '3044' + 'bb'.repeat(33), recovery_id: null },
+        'hd:0:btc:p2tr': { scheme: 'schnorr-secp256k1-bip341-keypath', signature: 'cc'.repeat(64), recovery_id: null },
+        'hd:0:solana': { scheme: 'ed25519', signature: 'dd'.repeat(64), recovery_id: null },
+        'hd:1:evm': { scheme: 'ecdsa-secp256k1-recoverable', signature: 'e1'.repeat(64), recovery_id: 0 },
+        'hd:1:btc:p2tr': { scheme: 'schnorr-secp256k1-bip341-keypath', signature: 'f1'.repeat(64), recovery_id: null },
+        'hd:1:solana': { scheme: 'ed25519', signature: 'f2'.repeat(64), recovery_id: null },
+      },
+    };
+    expect(parseStandardUpgradeKeyVerifyResult(rawHdV1Verify, hdV1Ctx)).toEqual(rawHdV1Verify);
+
+    // 4d. HD legacy 3-key -> v1 (5 Account #0 slots)
+    const hdLegacyCtx: StandardUpgradeKeyVerifyContext = {
+      ...baseCtx,
+      verifyChallengeId: 'vfy_hd_legacy',
+      name: 'WALLET_HD_LEGACY',
+      mode: 'hd-seed',
+      slots: ['hd:0:evm', 'hd:0:btc:p2pkh', 'hd:0:btc:p2wpkh', 'hd:0:btc:p2tr', 'hd:0:solana'],
+      enabledAccountCount: 1,
+    };
+    const rawHdLegacyVerify = {
+      verifyChallengeId: 'vfy_hd_legacy',
+      actualEnvelopeSha256: 'e'.repeat(64),
+      signatures: {
+        'hd:0:evm': rawHdV1Verify.signatures['hd:0:evm'],
+        'hd:0:btc:p2pkh': rawHdV1Verify.signatures['hd:0:btc:p2pkh'],
+        'hd:0:btc:p2wpkh': rawHdV1Verify.signatures['hd:0:btc:p2wpkh'],
+        'hd:0:btc:p2tr': rawHdV1Verify.signatures['hd:0:btc:p2tr'],
+        'hd:0:solana': rawHdV1Verify.signatures['hd:0:solana'],
+      },
+    };
+    expect(parseStandardUpgradeKeyVerifyResult(rawHdLegacyVerify, hdLegacyCtx)).toEqual(rawHdLegacyVerify);
+
+    // Negative checks: wrong scheme, null scheme, recovery_id: null on recoverable, non-null recovery_id on non-recoverable, extra field
+    expect(
+      parseStandardUpgradeKeyVerifyResult(
+        {
+          ...rawSecpVerify,
+          signatures: {
+            ...rawSecpVerify.signatures,
+            'local:secp256k1:taproot': {
+              scheme: 'schnorr-secp256k1-bip340',
+              signature: '5e'.repeat(64),
+              recovery_id: null,
+            },
+          },
+        },
+        secpCtx,
+      ),
+    ).toBeNull();
+
+    expect(
+      parseStandardUpgradeKeyVerifyResult(
+        {
+          ...rawEdVerify,
+          signatures: {
+            'local:ed25519': { scheme: null, signature: '38'.repeat(64), recovery_id: null },
+          },
+        },
+        edCtx,
+      ),
+    ).toBeNull();
+
+    expect(
+      parseStandardUpgradeKeyVerifyResult(
+        {
+          ...rawSecpVerify,
+          signatures: {
+            ...rawSecpVerify.signatures,
+            'local:secp256k1:ecdsa': {
+              scheme: 'ecdsa-secp256k1-recoverable',
+              signature: '47'.repeat(64),
+              recovery_id: null,
+            },
+          },
+        },
+        secpCtx,
+      ),
+    ).toBeNull();
+
+    expect(
+      parseStandardUpgradeKeyVerifyResult(
+        {
+          ...rawEdVerify,
+          signatures: {
+            'local:ed25519': { scheme: 'ed25519', signature: '38'.repeat(64), recovery_id: 0 },
+          },
+        },
+        edCtx,
+      ),
+    ).toBeNull();
+
+    expect(
+      parseStandardUpgradeKeyVerifyResult(
+        {
+          ...rawEdVerify,
+          signatures: {
+            'local:ed25519': { scheme: 'ed25519', signature: '38'.repeat(64), recovery_id: null, extra: true },
+          },
+        },
+        edCtx,
+      ),
+    ).toBeNull();
   });
 });

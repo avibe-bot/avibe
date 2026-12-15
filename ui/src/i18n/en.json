@@ -7837,7 +7837,7 @@
       "protectedHelp": "The agent can't use it on its own: you unlock it with your Passkey in your browser each time (end-to-end encrypted), so it stays safe even if this computer is stolen. Good for crypto wallets and other important secrets.",
       "standardHelp": "The agent can use it on its own. Good for API keys, environment variables, and most secrets.",
       "alwaysAskSign": "Ask me before every signature",
-      "alwaysAskSignHelp": "Standard keys can sign on their own. With this on, every signature needs your approval in the browser. It guards against mistakes, not against programs on this computer — including a tricked Agent; keep funded wallets in Protected.",
+      "alwaysAskSignHelp": "Guards against mistakes, not against programs and Agents on this computer.",
       "alwaysAskSignLocked": "On. It can’t be turned off here for now.",
       "alwaysAskSignOneWay": "Once saved, this can’t be turned off here for now.",
       "save": "Save",
@@ -8337,7 +8337,7 @@
         "windowWhy": "The recovery words appear only in a separate secure window that Avibe can't read or cover, which keeps them safer."
       },
       "nameTakenAfterSave": "Another key already uses this name, so the wallet isn’t saved yet. Change the name and save again; your recovery words stay the same.",
-      "standardTierLine": "You're using Standard: the words are entered on this page and stored encrypted on the computer that runs Avibe. Programs and Agents on this computer can reach it; choose Protected for wallets holding funds."
+      "standardTierLine": "You're using Standard: the words are entered on this page and stored encrypted on the computer that runs Avibe."
     },
     "generate": {
       "password": "Random password",

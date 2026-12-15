@@ -495,6 +495,22 @@ const designFrames = frames([
     ],
     render: consolePage(<VaultsPage />),
   },
+  {
+    name: 'copy-always-ask-help-phone',
+    title: '标准档口径更新 · 签名密钥「每次签名都要我确认」说明（alwaysAskSignHelp）· 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: walletPageFixtures,
+    click: [
+      'li:has-text("ETH_HOT_KEY") >> role=button[name="{t:vaults.rowActions}"]',
+      'role=menuitem[name="{t:vaults.editSecret}"]',
+      'role=dialog >> role=button[name="{t:vaults.dialog.moreInfo}"] >> nth=0',
+    ],
+    render: consolePage(<VaultsPage />),
+  },
 ]);
 
 export default designFrames;

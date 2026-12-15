@@ -7837,7 +7837,7 @@
       "protectedHelp": "AI 不能自行使用：每次都要你在浏览器里用 Passkey 解锁（端到端加密），电脑被偷也打不开。适合加密钱包和重要密钥。",
       "standardHelp": "AI 可以自行使用。适合 API Key、环境变量和大多数密钥。",
       "alwaysAskSign": "每次签名都要我确认",
-      "alwaysAskSignHelp": "标准档密钥默认可以自己签名。打开后，每次签名都要你在浏览器里亲自批准。它防的是误操作，防不了这台电脑上的程序，包括被诱导的 Agent；有资产的钱包请放保护档。",
+      "alwaysAskSignHelp": "防误操作，不防本机的程序和 Agent。",
       "alwaysAskSignLocked": "已打开。目前不能在这里关闭。",
       "alwaysAskSignOneWay": "保存后暂时不能在这里关闭。",
       "save": "保存",
@@ -8337,7 +8337,7 @@
         "windowWhy": "助记词只在独立安全窗口出现，Avibe 无权读取及覆盖，更加安全"
       },
       "nameTakenAfterSave": "这个名称已被其他密钥使用，钱包还没有保存。换一个名称再保存，助记词不变。",
-      "standardTierLine": "你选的是标准档：助记词在这个页面输入，加密后保存在运行 Avibe 的电脑上。这台电脑上的程序和 Agent 能接触到它，有资产的钱包请选保护档。"
+      "standardTierLine": "你选的是标准档：助记词在这个页面输入，加密后保存在运行 Avibe 的电脑上。"
     },
     "generate": {
       "password": "随机密码",

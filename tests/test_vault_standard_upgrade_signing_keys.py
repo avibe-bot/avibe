@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, utils
 from sqlalchemy import select
 
 from storage import (
+    vault_bitcoin,
     vault_hd,
     vault_protected_hd,
     vault_service,
@@ -71,6 +72,7 @@ def _sign_ecdsa_recoverable(priv_int: int, digest: bytes) -> dict[str, Any]:
             break
     assert rec_id is not None
     return {
+        "scheme": "ecdsa-secp256k1-recoverable",
         "signature": (r.to_bytes(32, "big") + s.to_bytes(32, "big")).hex(),
         "recovery_id": rec_id,
     }
@@ -82,7 +84,11 @@ def _sign_ecdsa_der(priv_int: int, digest: bytes) -> dict[str, Any]:
     r, s = utils.decode_dss_signature(der)
     if s > N // 2:
         s = N - s
-    return {"signature": utils.encode_dss_signature(r, s).hex()}
+    return {
+        "scheme": vault_bitcoin.ECDSA_SCHEME,
+        "signature": utils.encode_dss_signature(r, s).hex(),
+        "recovery_id": None,
+    }
 
 
 def _sign_schnorr_raw(priv_int: int, digest: bytes) -> dict[str, Any]:
@@ -98,7 +104,11 @@ def _sign_schnorr_raw(priv_int: int, digest: bytes) -> dict[str, Any]:
     r_x = r_pt[0].to_bytes(32, "big")
     e = int.from_bytes(vault_signatures.tagged_hash("BIP0340/challenge", r_x + p_x + digest), "big") % N
     s = (k + e * d) % N
-    return {"signature": (r_x + s.to_bytes(32, "big")).hex()}
+    return {
+        "scheme": "schnorr-secp256k1-bip341-keypath",
+        "signature": (r_x + s.to_bytes(32, "big")).hex(),
+        "recovery_id": None,
+    }
 
 
 def _sign_taproot_bip341(priv_int: int, digest: bytes) -> dict[str, Any]:
@@ -113,7 +123,7 @@ def _sign_taproot_bip341(priv_int: int, digest: bytes) -> dict[str, Any]:
 
 def _sign_ed25519(seed_bytes: bytes, msg: bytes) -> dict[str, Any]:
     priv = ed25519.Ed25519PrivateKey.from_private_bytes(seed_bytes)
-    return {"signature": priv.sign(msg).hex()}
+    return {"scheme": "ed25519", "signature": priv.sign(msg).hex(), "recovery_id": None}
 
 
 def _ed25519_pubkey_hex(seed_bytes: bytes) -> str:
@@ -1203,3 +1213,149 @@ def test_idle_sweep_avoids_writer_lock_and_respects_batch_limit(tmp_path, monkey
     vault_service.sweep_temporary_secrets(engine, limit=2)
     with engine.connect() as conn:
         assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+
+
+def test_live_sandbox_signature_result_shape_and_scheme_validation():
+    """Round 4: accept live vault-sandbox 3-key SignatureResult objects and reject scheme/recovery_id/extra-key violations."""
+    secp_d = 0x4242424242424242424242424242424242424242424242424242424242424242
+    secp_pk = _compressed_pubkey(secp_d)
+    ed_seed = hashlib.sha256(b"round4-ed-seed").digest()
+    ed_pk = _ed25519_pubkey_hex(ed_seed)
+    hd_accounts, hd_privs = _make_synthetic_hd_fixture()
+
+    msg = b"round4-proof-message"
+    digest = hashlib.sha256(msg).digest()
+
+    ecdsa_sig = _sign_ecdsa_recoverable(secp_d, digest)
+    taproot_sig = _sign_taproot_bip341(secp_d, digest)
+    ed_sig = _sign_ed25519(ed_seed, msg)
+    hd_evm_sig = _sign_ecdsa_recoverable(hd_privs[0]["evm"], digest)
+    hd_p2pkh_sig = _sign_ecdsa_der(hd_privs[0]["bitcoin_p2pkh"], digest)
+    hd_p2wpkh_sig = _sign_ecdsa_der(hd_privs[0]["bitcoin_p2wpkh"], digest)
+    hd_p2tr_sig = _sign_taproot_bip341(hd_privs[0]["bitcoin"], digest)
+    hd_sol_sig = _sign_ed25519(hd_privs[0]["solana"], msg)
+
+    # Exact 3-key live sandbox fixtures pass for every slot & scheme
+    assert set(ecdsa_sig) == {"scheme", "signature", "recovery_id"} and isinstance(ecdsa_sig["recovery_id"], int)
+    assert set(taproot_sig) == {"scheme", "signature", "recovery_id"} and taproot_sig["recovery_id"] is None
+    assert set(ed_sig) == {"scheme", "signature", "recovery_id"} and ed_sig["recovery_id"] is None
+    assert set(hd_p2pkh_sig) == {"scheme", "signature", "recovery_id"} and hd_p2pkh_sig["recovery_id"] is None
+
+    vault_service._verify_key_upgrade_proof_slot(
+        slot="local:secp256k1:ecdsa",
+        msg=msg,
+        signature=ecdsa_sig,
+        mode="keypair-secp256k1",
+        old_local_pk_hex=secp_pk,
+        old_hd_accounts=None,
+        verified_hd_table=None,
+    )
+    vault_service._verify_key_upgrade_proof_slot(
+        slot="local:secp256k1:taproot",
+        msg=msg,
+        signature=taproot_sig,
+        mode="keypair-secp256k1",
+        old_local_pk_hex=secp_pk,
+        old_hd_accounts=None,
+        verified_hd_table=None,
+    )
+    vault_service._verify_key_upgrade_proof_slot(
+        slot="local:ed25519",
+        msg=msg,
+        signature=ed_sig,
+        mode="keypair-ed25519",
+        old_local_pk_hex=ed_pk,
+        old_hd_accounts=None,
+        verified_hd_table=None,
+    )
+    for slot, sig in (
+        ("hd:0:evm", hd_evm_sig),
+        ("hd:0:btc:p2pkh", hd_p2pkh_sig),
+        ("hd:0:btc:p2wpkh", hd_p2wpkh_sig),
+        ("hd:0:btc:p2tr", hd_p2tr_sig),
+        ("hd:0:solana", hd_sol_sig),
+    ):
+        vault_service._verify_key_upgrade_proof_slot(
+            slot=slot,
+            msg=msg,
+            signature=sig,
+            mode="hd-seed",
+            old_local_pk_hex=None,
+            old_hd_accounts=hd_accounts,
+            verified_hd_table=hd_accounts,
+        )
+
+    # Reject mismatched or non-string scheme on every slot kind
+    for slot, sig, mode, pk, hda in (
+        ("local:secp256k1:ecdsa", {**ecdsa_sig, "scheme": "ecdsa-secp256k1-der"}, "keypair-secp256k1", secp_pk, None),
+        ("local:secp256k1:taproot", {**taproot_sig, "scheme": "schnorr-secp256k1-bip340"}, "keypair-secp256k1", secp_pk, None),
+        ("local:ed25519", {**ed_sig, "scheme": None}, "keypair-ed25519", ed_pk, None),
+        ("hd:0:evm", {**hd_evm_sig, "scheme": "ed25519"}, "hd-seed", None, hd_accounts),
+        ("hd:0:btc:p2pkh", {**hd_p2pkh_sig, "scheme": "ecdsa-secp256k1-recoverable"}, "hd-seed", None, hd_accounts),
+        ("hd:0:btc:p2tr", {**hd_p2tr_sig, "scheme": "ecdsa-secp256k1-der"}, "hd-seed", None, hd_accounts),
+        ("hd:0:solana", {**hd_sol_sig, "scheme": "ecdsa-secp256k1-recoverable"}, "hd-seed", None, hd_accounts),
+    ):
+        with pytest.raises(ValueError, match="unexpected signature scheme"):
+            vault_service._verify_key_upgrade_proof_slot(
+                slot=slot,
+                msg=msg,
+                signature=sig,
+                mode=mode,
+                old_local_pk_hex=pk,
+                old_hd_accounts=hda,
+                verified_hd_table=hda,
+            )
+
+    # Reject recovery_id: None on recoverable ECDSA slots
+    with pytest.raises(ValueError, match="recovery_id"):
+        vault_service._verify_key_upgrade_proof_slot(
+            slot="local:secp256k1:ecdsa",
+            msg=msg,
+            signature={**ecdsa_sig, "recovery_id": None},
+            mode="keypair-secp256k1",
+            old_local_pk_hex=secp_pk,
+            old_hd_accounts=None,
+            verified_hd_table=None,
+        )
+    with pytest.raises(ValueError, match="recovery_id"):
+        vault_service._verify_key_upgrade_proof_slot(
+            slot="hd:0:evm",
+            msg=msg,
+            signature={**hd_evm_sig, "recovery_id": None},
+            mode="hd-seed",
+            old_local_pk_hex=None,
+            old_hd_accounts=hd_accounts,
+            verified_hd_table=hd_accounts,
+        )
+
+    # Reject non-None recovery_id on non-recoverable slots
+    for slot, sig, mode, pk, hda in (
+        ("local:secp256k1:taproot", {**taproot_sig, "recovery_id": 0}, "keypair-secp256k1", secp_pk, None),
+        ("local:ed25519", {**ed_sig, "recovery_id": 0}, "keypair-ed25519", ed_pk, None),
+        ("hd:0:btc:p2pkh", {**hd_p2pkh_sig, "recovery_id": 0}, "hd-seed", None, hd_accounts),
+        ("hd:0:btc:p2wpkh", {**hd_p2wpkh_sig, "recovery_id": 0}, "hd-seed", None, hd_accounts),
+        ("hd:0:btc:p2tr", {**hd_p2tr_sig, "recovery_id": 0}, "hd-seed", None, hd_accounts),
+        ("hd:0:solana", {**hd_sol_sig, "recovery_id": 0}, "hd-seed", None, hd_accounts),
+    ):
+        with pytest.raises(ValueError, match="recovery_id"):
+            vault_service._verify_key_upgrade_proof_slot(
+                slot=slot,
+                msg=msg,
+                signature=sig,
+                mode=mode,
+                old_local_pk_hex=pk,
+                old_hd_accounts=hda,
+                verified_hd_table=hda,
+            )
+
+    # Reject unknown extra key
+    with pytest.raises(ValueError, match="invalid signature shape"):
+        vault_service._verify_key_upgrade_proof_slot(
+            slot="local:ed25519",
+            msg=msg,
+            signature={**ed_sig, "extra": True},
+            mode="keypair-ed25519",
+            old_local_pk_hex=ed_pk,
+            old_hd_accounts=None,
+            verified_hd_table=None,
+        )
