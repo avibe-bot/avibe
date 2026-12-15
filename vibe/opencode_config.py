@@ -915,6 +915,15 @@ def opencode_provider_settings(provider_config: Any) -> Dict[str, Any]:
     return out
 
 
+def _explicit_custom_provider_adapter(provider_config: Dict[str, Any]) -> Optional[str]:
+    meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
+    if isinstance(meta, dict) and meta.get("custom") is True:
+        adapter = meta.get("adapter")
+        if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
+            return adapter
+    return None
+
+
 def _provider_package_adapter(provider_config: Dict[str, Any]) -> Optional[str]:
     package = provider_config.get("npm") or provider_config.get("package")
     for adapter, name in _CUSTOM_PROVIDER_ADAPTERS.items():
@@ -940,11 +949,9 @@ def get_opencode_custom_provider_adapter(
     if is_reserved_opencode_provider_id(provider_id):
         return None
 
-    meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
-    if isinstance(meta, dict) and meta.get("custom") is True:
-        adapter = meta.get("adapter")
-        if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
-            return adapter
+    explicit = _explicit_custom_provider_adapter(provider_config)
+    if explicit is not None:
+        return explicit
 
     adapter = _provider_package_adapter(provider_config)
     if adapter is None:
@@ -1000,13 +1007,21 @@ def _normalize_base_url(base_url: str) -> str:
     return candidate
 
 
-def _provider_uses_anthropic_thinking(provider_id: str, provider_config: Dict[str, Any]) -> bool:
+def _provider_uses_anthropic_thinking(
+    provider_id: str, provider_config: Dict[str, Any], *, v2: bool
+) -> bool:
     if isinstance(provider_id, str) and provider_id.strip().lower() == "anthropic":
         return True
+    explicit = _explicit_custom_provider_adapter(provider_config)
+    if explicit is not None:
+        return explicit == "anthropic-compatible"
+    if v2:
+        return _provider_package_adapter(provider_config) == "anthropic-compatible"
+    # Legacy provider entries use npm and can predate the custom marker.
     meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
-    if isinstance(meta, dict) and meta.get("adapter") == "anthropic-compatible":
-        return True
-    return _provider_package_adapter(provider_config) == "anthropic-compatible"
+    return (isinstance(meta, dict) and meta.get("adapter") == "anthropic-compatible") or (
+        provider_config.get("npm") == _CUSTOM_PROVIDER_ADAPTERS["anthropic-compatible"]
+    )
 
 
 def _normalize_reasoning_variants(
@@ -1021,7 +1036,7 @@ def _normalize_reasoning_variants(
     if not isinstance(reasoning_efforts, list):
         raise ValueError("reasoning_efforts must be a list")
     variants: Dict[str, Dict[str, Any]] = {}
-    uses_anthropic_thinking = _provider_uses_anthropic_thinking(provider_id, provider_config)
+    uses_anthropic_thinking = _provider_uses_anthropic_thinking(provider_id, provider_config, v2=v2_model_id is not None)
     for raw in reasoning_efforts:
         if not isinstance(raw, str):
             raise ValueError("reasoning_efforts entries must be strings")
@@ -1244,12 +1259,12 @@ def upsert_opencode_provider_model(
     model_id = _normalize_model_id(model_id, provider_id=provider_id)
     config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
 
-    merged_config = iter_opencode_config_providers(config).get(provider_id, {})
+    # A shared ID can point to different SDKs in the two namespaces.
     for block_key, _settings_key, provider_config in _provider_write_targets(config, provider_id):
         variants = _normalize_reasoning_variants(
             reasoning_efforts,
             provider_id=provider_id,
-            provider_config=merged_config or provider_config,
+            provider_config=provider_config,
             v2_model_id=model_id if block_key == "providers" else None,
         )
         models = provider_config.setdefault("models", {})

@@ -24,6 +24,7 @@ from vibe.backend_model_catalog import REASONING_EFFORT_VOCABULARY
 from vibe.opencode_config import (
     OPENCODE_REASONING_VARIANTS,
     get_opencode_config_paths,
+    get_opencode_custom_provider_adapter,
     upsert_opencode_provider_model,
 )
 
@@ -65,6 +66,38 @@ def test_v2_custom_model_keeps_provider_settings_for_each_variant(
     upsert_opencode_provider_model("relay", model_id, reasoning_efforts=list(settings), home=tmp_path)
     model = json.loads(path.read_text())["providers"]["relay"]["models"][model_id]
     assert model["variants"] == [{"id": effort, "settings": value} for effort, value in settings.items()]
+
+
+@pytest.mark.parametrize(
+    ("legacy", "package", "adapter", "expected_v1", "expected_v2"),
+    [
+        ({}, "anthropic", None, {"reasoningEffort": "high"}, {"thinking": {"type": "enabled", "budgetTokens": 16384}}),
+        (
+            {"npm": "@ai-sdk/anthropic"},
+            "openai-compatible",
+            None,
+            {"thinking": {"type": "enabled", "effort": "high"}},
+            {"reasoningEffort": "high"},
+        ),
+        ({}, "anthropic", "openai-compatible", {"reasoningEffort": "high"}, {"reasoningEffort": "high"}),
+    ],
+)
+def test_model_variants_follow_each_provider_stanza(
+    tmp_path: Path, legacy: dict, package: str, adapter: str | None, expected_v1: dict, expected_v2: dict
+) -> None:
+    path = get_opencode_config_paths(tmp_path)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    relay = {"package": f"@ai-sdk/{package}", "settings": {"baseURL": "http://127.0.0.1:9/v1"}}
+    if adapter:
+        relay["vibe_remote"] = {"custom": True, "adapter": adapter}
+        assert get_opencode_custom_provider_adapter("relay", relay) == adapter
+    path.write_text(json.dumps({"provider": {"relay": legacy}, "providers": {"relay": relay}}))
+
+    upsert_opencode_provider_model("relay", "m1", reasoning_efforts=["high"], home=tmp_path)
+
+    saved = json.loads(path.read_text())
+    assert saved["providers"]["relay"]["models"]["m1"]["variants"] == [{"id": "high", "settings": expected_v2}]
+    assert saved["provider"]["relay"]["models"]["m1"]["variants"] == {"high": expected_v1}
 
 
 def test_every_vocabulary_tier_projects_to_an_openai_variant(tmp_path: Path) -> None:
