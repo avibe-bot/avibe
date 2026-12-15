@@ -3219,14 +3219,10 @@ class ConsolidatedMessageDispatcher:
             enhanced = process_reply(
                 raw_text,
                 include_quick_replies=quick_replies_on,
-                allow_empty_button_body=output_semantics.durable_call_reply,
                 allow_unseparated_quick_replies=self._supports_quick_replies(
                     quick_reply_target
                 ),
             )
-            if output_semantics.durable_call_reply and not (enhanced.text.strip() or enhanced.files):
-                # Neither a body nor an attachment remains after parsing controls.
-                return None
             text = enhanced.visible_text
         else:
             text = strip_silent_blocks(raw_text)
@@ -3889,12 +3885,7 @@ class ConsolidatedMessageDispatcher:
                 footer_kwargs = {"subtext": done_footer} if done_footer else {}
 
                 # Deliver the result as a NEW message: inline / split / summarized.
-                durable_web_reply = output_semantics.durable_call_reply and target_context.platform == "avibe"
-                if durable_web_reply:
-                    # On the Bot's own surface the row is the message. Do not send
-                    # a synthetic, uncommitted AvibeBot message before writing it.
-                    pass
-                elif self._result_within_limit(context, display_text):
+                if self._result_within_limit(context, display_text):
                     try:
                         primary_message_id = await self._send_result_inline(
                             im_client,
@@ -3969,7 +3960,7 @@ class ConsolidatedMessageDispatcher:
                             )
 
                 # --- Fallback: card content rejected (e.g. table over limit) ---
-                if not durable_web_reply and primary_message_id is None and display_text:
+                if primary_message_id is None and display_text:
                     logger.warning("All direct result sends failed; attempting fallback delivery")
                     file_uploaded = False
 
@@ -4123,11 +4114,6 @@ class ConsolidatedMessageDispatcher:
                             presentation=decision,
                             **delivered_reply,
                         )
-
-                if durable_web_reply:
-                    if not persisted_output:
-                        raise RuntimeError("Bot reply was not durably stored")
-                    primary_message_id = persisted_output["id"]
 
                 # The delivered-reply point: a non-terminal reply's Run output entry is
                 # written only with its delivery evidence (its Turn record committed

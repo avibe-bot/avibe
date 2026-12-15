@@ -34,7 +34,6 @@ async def settle_open_calls(
     job_ids: Mapping[CallInstance, str],
     render_result: RecoveryRenderer,
     wait_running: Optional[ForegroundWait] = None,
-    recorded_results: Mapping[CallInstance, ToolResult] | None = None,
 ) -> tuple[ContextEntry, ...]:
     """Commit one result per open call, using original-owner job lookup.
 
@@ -64,13 +63,9 @@ async def settle_open_calls(
     for owner, call in open_tool_calls(rows):
         instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
         job_id = job_ids.get(instance)
-        recorded = recorded_results.get(instance) if recorded_results else None
         message = interrupted_result(call)
         details = {RECOVERED: True}
-        if recorded is not None:
-            message = ToolResultMessage(call.id, call.name, recorded.content, recorded.is_error)
-            details.update(recorded.details)
-        elif job_id is None:
+        if job_id is None:
             message = ToolResultMessage(call.id, call.name, (text(UNRECORDED_EFFECT),), is_error=True)
         else:
             status = jobs.status(job_id)
