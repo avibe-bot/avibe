@@ -4180,6 +4180,9 @@ def test_r3_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_we
             harness_meta.render("[Bracketed Body]\nkeep", h_cfg), "[Bracketed Body]\nkeep"
         ) is True
         assert OpenCodeAgent._matches_rendered_dispatch_text(
+            harness_meta.render("[Bracketed Body]\nkeep", h_cfg), "keep"
+        ) is False
+        assert OpenCodeAgent._matches_rendered_dispatch_text(
             harness_meta.render("不要继续", h_cfg), "继续"
         ) is False
     assert OpenCodeAgent._matches_rendered_dispatch_text(

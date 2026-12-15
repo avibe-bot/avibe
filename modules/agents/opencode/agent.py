@@ -4440,6 +4440,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
     _SENDER_HEADER_RE = re.compile(r"^\[[^\[\]\n]*<[^<>\[\]\n]+>\]$")
     _SOURCE_HEADER_RE = re.compile(r"^\[Source: [^\[\]\n]+\]$")
 
+    @staticmethod
+    def _is_harness_hint_line(line: str) -> bool:
+        """Match only real ``AgentInputMetadata.harness_hints`` lines, never arbitrary body brackets."""
+        if line == "[No reply needed.]":
+            return True
+        if line.startswith("[Write back when the work is done, ") and line.endswith("]"):
+            return True
+        if line.startswith("[Scheduled for ") and line.endswith("check that it still applies before acting.]"):
+            return True
+        from storage.message_deliveries import TURN_CARRY_LINES
+
+        return line.startswith("[") and line.endswith("]") and line[1:-1] in TURN_CARRY_LINES.values()
+
     @classmethod
     def _matches_rendered_dispatch_text(cls, rendered: str, needle: str) -> bool:
         """Match native user text against durable dispatch_text, stripping only
@@ -4460,12 +4473,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             and lines[idx].endswith("]")
         ):
             idx += 1
-            while idx < len(lines) and lines[idx].startswith("[") and lines[idx].endswith("]"):
-                if "\n".join(lines[idx:]).strip() == target:
-                    return True
-                idx += 1
             if "\n".join(lines[idx:]).strip() == target:
                 return True
+            while idx < len(lines) and cls._is_harness_hint_line(lines[idx]):
+                idx += 1
+                if "\n".join(lines[idx:]).strip() == target:
+                    return True
         if idx < len(lines) and cls._NOW_HEADER_RE.match(lines[idx]):
             idx += 1
             if "\n".join(lines[idx:]).strip() == target:
