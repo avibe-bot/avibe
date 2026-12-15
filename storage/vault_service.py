@@ -80,6 +80,9 @@ VAULT_SETTINGS_META_KEY = "vault_settings"
 PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY = "vault_protected_establishment_lock"
 WEBAUTHN_USER_HANDLE_META_KEY = "vault.webauthn_user_handle.v1"
 WEBAUTHN_USER_HANDLE_BYTES = 32
+WEBAUTHN_USER_NAME_PREFIX = "avibe-vault"
+_WEBAUTHN_USER_NAME_DOMAIN = b"avibe:vault:webauthn-user-name:v1:"
+_WEBAUTHN_USER_NAME_TAG_HEX_LEN = 8
 DEFAULT_UNLOCK_WINDOW_SECONDS = 600
 UNLOCK_WINDOW_OPTIONS_SECONDS = (300, 600, 1800)
 GRANT_DURATION_ONE_TIME = "one-time"
@@ -4032,6 +4035,21 @@ def _load_or_create_webauthn_user_handle(conn: Connection) -> bytes:
     return persisted
 
 
+def _webauthn_user_name(user_handle: bytes) -> str:
+    """Derive a deterministic, instance-scoped WebAuthn ``user.name`` from ``user_handle``.
+
+    Password managers synced into macOS ``ASCredentialIdentityStore`` (including
+    1Password macOS AutoFill) can collapse multiple passkeys that share both
+    ``rpId`` and ``user.name``, shadowing other instances' credentials. Scoping
+    ``user.name`` to the persisted per-instance handle prevents collisions while
+    keeping raw handle bytes opaque and leaving existing credentials untouched.
+    """
+    tag = hashlib.sha256(_WEBAUTHN_USER_NAME_DOMAIN + user_handle).hexdigest()[
+        :_WEBAUTHN_USER_NAME_TAG_HEX_LEN
+    ]
+    return f"{WEBAUTHN_USER_NAME_PREFIX}-{tag}"
+
+
 def _webauthn_assertion_user_handle_aliases(conn: Connection, payload: dict[str, Any]) -> tuple[bytes, ...]:
     # Released sandbox clients serialized AuthenticatorAssertionResponse.userHandle with
     # bytesToBase64; pre-3.2.6 registration options therefore used these legacy bytes.
@@ -5395,7 +5413,7 @@ def create_webauthn_registration_options(
             "rp": {"name": "Avibe Vault", "id": rp_id},
             "user": {
                 "id": vault_webauthn.b64encode(webauthn_user_handle),
-                "name": "avibe-vault",
+                "name": _webauthn_user_name(webauthn_user_handle),
                 "displayName": "Avibe Vault",
             },
             "challenge": challenge,
