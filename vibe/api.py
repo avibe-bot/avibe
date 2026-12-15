@@ -8639,9 +8639,9 @@ async def opencode_options_async(
             build_reasoning_effort_options,
             project_opencode_model_hub_models,
         )
+        from modules.agents.opencode.client import PROTOCOL_V1, PROTOCOL_V2
         from modules.agents.opencode.client_manager import lease_opencode_server
         from modules.agents.opencode.utils import opencode_model_picker_value
-        from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
 
         v2_config = V2Config.load()
         if model_hub_models is None:
@@ -8740,7 +8740,7 @@ async def opencode_options_async(
             timeout=timeout_seconds,
         )
         server = lease.server
-        if isinstance(server, OpenCodeV2ServerClient):
+        if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
             await asyncio.wait_for(
                 server.ensure_plugin_ready(expanded_cwd),
                 timeout=timeout_seconds,

@@ -677,16 +677,15 @@ async def test_picker_inventory_accepts_v1_and_v2_config_namespaces_on_v2_server
         def has_served_directory(self, directory: str) -> bool:
             return directory == str(cwd)
 
-        async def direct_picker_get(self, endpoint: str, directory: str) -> dict:
-            if endpoint == "/path":
-                return {"directory": directory}
-            if endpoint == "/config":
-                return {
-                    **server_config,
-                    "plugins": [{"package": expected_plugin}],
-                    "policies": [{"action": "tool.use", "resource": "skill", "effect": "deny"}],
-                }
-            raise AssertionError(endpoint)
+        async def direct_picker_path(self, directory: str) -> dict:
+            return {"directory": directory}
+
+        async def direct_picker_config(self, _directory: str) -> dict:
+            return {
+                **server_config,
+                "plugins": [{"package": expected_plugin}],
+                "policies": [{"action": "tool.use", "resource": "skill", "effect": "deny"}],
+            }
 
         async def direct_picker_providers(self, _directory: str) -> list[dict]:
             return [

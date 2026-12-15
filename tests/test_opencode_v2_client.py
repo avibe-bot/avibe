@@ -39,7 +39,6 @@ from modules.agents.opencode.v2_client import (
     OpenCodeHistoryContinuityError,
     OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
-    OpenCodeV2Generation,
     OpenCodeV2ServerClient,
     generation_auth_path,
     protocol_for_version,
@@ -367,12 +366,13 @@ def test_listener_ownership_checked_before_authenticated_probe_and_record_exclud
             write_v2_generation_plugin(records_dir, gen_id)
             assert generation_auth_path(records_dir, gen_id).stat().st_mode & 0o777 == 0o600
 
-            gen = OpenCodeV2Generation(
+            gen = oc_server.OpenCodeGeneration(
                 generation_id=gen_id,
                 pid=99999,
                 port=port,
                 spec_digest="spec-v2",
                 process_created_at=10.0,
+                protocol=PROTOCOL_V2,
                 auth_secret=secret,
                 plugin_ready_dir=v2_generation_ready_dir(records_dir, gen_id),
             )
@@ -2036,6 +2036,7 @@ async def test_opencode_native_auth_is_protocol_scoped_across_settings_options_a
             get_available_models=models, get_native_available_models=models,
             get_providers=AsyncMock(return_value=inventory), get_default_config=AsyncMock(return_value={}),
             get_provider_auth=AsyncMock(return_value={"openai": [{"type": "oauth"}, {"type": "api"}]}),
+            ensure_plugin_ready=AsyncMock(),
         )
         lease = AsyncMock(return_value=SimpleNamespace(server=server, release=AsyncMock()))
         api._OPENCODE_OPTIONS_CACHE.clear()
@@ -2186,7 +2187,7 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
     orig_write_secret(records_dir, gen_id, "stop-secret")
     plugin_dir, ready_dir = orig_write_plugin(records_dir, gen_id)
     (ready_dir / "sys_sample.txt").write_text("prompt", encoding="utf-8")
-    gen = v2_mod.OpenCodeV2Generation(
+    gen = oc_server.OpenCodeGeneration(
         generation_id=gen_id,
         pid=999999,
         port=4096,
@@ -2195,6 +2196,7 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
         process_start_token=None,
         binary="/nonexistent/opencode",
         binary_version="2.0.32",
+        protocol=PROTOCOL_V2,
         caller_context_path="",
         auth_secret="stop-secret",
         plugin_ready_dir=ready_dir,
@@ -2315,7 +2317,7 @@ def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tre
     )
 
     def _make_gen(payload: dict, *, binary_version: str | None = "2.0.32"):
-        gen = v2_mod.OpenCodeV2Generation(
+        gen = oc_server.OpenCodeGeneration(
             generation_id="ocg_health_ver",
             pid=4242,
             port=4096,
@@ -2323,10 +2325,11 @@ def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tre
             process_created_at=None,
             binary="/fake/opencode",
             binary_version=binary_version,
+            protocol=PROTOCOL_V2,
             caller_context_path="",
             auth_secret="sec",
         )
-        gen._request_json = AsyncMock(return_value=(200, payload))  # type: ignore[method-assign]
+        gen.client._request_json = AsyncMock(return_value=(200, payload))  # type: ignore[method-assign]
         return gen
 
     async def _run():
@@ -2459,15 +2462,16 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
 
     async def _run():
         # 1) Concurrent mark_run_active + set_lease under slow write_atomic keeps heartbeat responsive & ordered.
-        for cls in (oc_server.OpenCodeGeneration, v2_mod.OpenCodeV2Generation):
-            gen = cls(
-                generation_id=f"ocg_ser_{cls.__name__}",
+        for proto in (PROTOCOL_V1, PROTOCOL_V2):
+            gen = oc_server.OpenCodeGeneration(
+                generation_id=f"ocg_ser_{proto}",
                 pid=999998,
                 port=4096,
                 spec_digest="d" * 64,
                 process_created_at=None,
                 binary="/fake/opencode",
-                binary_version="2.0.32" if cls is v2_mod.OpenCodeV2Generation else "1.19.6",
+                binary_version="2.0.32" if proto == PROTOCOL_V2 else "1.19.6",
+                protocol=proto,
                 caller_context_path="",
             )
             gen.process_alive = lambda: False  # type: ignore[method-assign]
@@ -2535,7 +2539,7 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
             assert not gen.record_path.exists()
 
         # 3) Cancelling OpenCodeRuntime.release_lease mid-drop_lease still releases the binding.
-        gen_rel = v2_mod.OpenCodeV2Generation(
+        gen_rel = oc_server.OpenCodeGeneration(
             generation_id="ocg_rel_cancel",
             pid=999997,
             port=4096,
@@ -2543,6 +2547,7 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
             process_created_at=None,
             binary="/fake/opencode",
             binary_version="2.0.32",
+            protocol=PROTOCOL_V2,
             caller_context_path="",
         )
         await gen_rel.set_lease("l_cancel", time.time() + 60)

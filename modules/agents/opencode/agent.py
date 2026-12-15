@@ -126,7 +126,6 @@ from .v2_client import (
     OpenCodeHistoryContinuityError,
     OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
-    OpenCodeV2ServerClient,
     V2_ATTEMPT_METADATA_KEY,
     match_pending_inbox_item_id,
 )
@@ -2633,7 +2632,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         "system": state.system,
                         "tools": {"question": False, "skill": False},
                     }
-                    if isinstance(server, OpenCodeV2ServerClient):
+                    if getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
                         prompt_kwargs["is_steer"] = True
                     if request.attempt_id:
                         prompt_kwargs["attempt_id"] = request.attempt_id

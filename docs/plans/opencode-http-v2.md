@@ -8,11 +8,14 @@ need their own compatibility checks.
 ## Runtime and project ownership
 
 [The controller](../../core/controller.py) owns one loopback server per
-[generation](../../modules/agents/opencode/server.py). Select the native HTTP
-client from the binary version and retain that protocol on adoption and Web
-leases. Confirm listener ownership before authentication. V2 checks authenticated
-JSON from `/api/info`. HTML from a legacy endpoint proves nothing. Bound startup
-retries and reject conflicting versions. Never switch protocols after a write.
+[generation](../../modules/agents/opencode/server.py), which composes its
+protocol-specific HTTP client ([V1](../../modules/agents/opencode/client.py) or
+[V2](../../modules/agents/opencode/v2_client.py)) with no circular imports.
+Select the native HTTP client from the binary version and retain that protocol
+on adoption and Web leases. Confirm listener ownership before authentication.
+V2 checks authenticated JSON from `/api/info`. HTML from a legacy endpoint
+proves nothing. Bound startup retries and reject conflicting versions. Never
+switch protocols after a write.
 
 [The V2 client](../../modules/agents/opencode/v2_client.py) initializes the
 project separately from server readiness. Pass `location.directory` on creation

@@ -25,31 +25,7 @@ from storage import message_deliveries as delivery_store
 from vibe.opencode_config import OPENCODE_REASONING_VARIANTS
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "modules" / "agents" / "opencode" / "server.py"
-
-
-def _load_server_module():
-    aiohttp_stub = types.ModuleType("aiohttp")
-    aiohttp_stub.ClientSession = object
-    aiohttp_stub.ClientTimeout = object
-    previous_aiohttp = sys.modules.get("aiohttp")
-    sys.modules["aiohttp"] = aiohttp_stub
-    try:
-        spec = importlib.util.spec_from_file_location("opencode_server_for_test", MODULE_PATH)
-        assert spec and spec.loader
-        module = importlib.util.module_from_spec(spec)
-        # Dataclasses resolve their annotations through the module registry.
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        if previous_aiohttp is None:
-            sys.modules.pop("aiohttp", None)
-        else:
-            sys.modules["aiohttp"] = previous_aiohttp
-
-
-SERVER_MODULE = _load_server_module()
+from modules.agents.opencode import server as SERVER_MODULE
 OpenCodeRuntimeConfigInvalidError = SERVER_MODULE.OpenCodeRuntimeConfigInvalidError
 OpenCodeServerClient = SERVER_MODULE.OpenCodeServerClient
 
