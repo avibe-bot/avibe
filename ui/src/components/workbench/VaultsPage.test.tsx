@@ -31,6 +31,7 @@ const eventHandlers = vi.hoisted(() => [] as WorkbenchEventHandlers[]);
 const api = vi.hoisted(() => ({
   deleteVaultSecret: vi.fn(),
   connectWorkbenchEvents: vi.fn(() => () => undefined),
+  cleanupVaultStandardUpgradeWal: vi.fn(),
   createVaultRevealContext: vi.fn(),
   createVaultStandardRevealChallenge: vi.fn(),
   completeVaultStandardReveal: vi.fn(),
@@ -1283,20 +1284,39 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
     await waitFor(() => expect(upgradeStandardSecret).toHaveBeenCalledOnce());
   }
 
-  it('finishes as an ordinary success when the re-read shows the secret is Protected', async () => {
+  function listedProtectedAfterLostAnswer() {
     // The list loaded as Standard; the re-read after the lost answer shows it committed.
     upgradeStandardSecret.mockImplementation(async () => {
       api.listVaultSecrets.mockResolvedValue({ secrets: [{ ...standardSecret, protection: 'protected' }] });
       return { ok: false, reason: 'commit_uncertain' };
     });
+  }
+
+  it('finishes as an ordinary success when the re-read shows Protected and the Standard copy is verified gone', async () => {
+    listedProtectedAfterLostAnswer();
+    api.cleanupVaultStandardUpgradeWal.mockResolvedValue({ ok: true, wal_checkpoint_completed: true, verified_standard_removed: true });
     await moveToProtected();
 
     await waitFor(() => expect(showToast).toHaveBeenCalledWith(
       `${standardSecret.name} moved to Protected`,
       'success',
     ));
+    expect(api.cleanupVaultStandardUpgradeWal).toHaveBeenCalledWith(standardSecret.name);
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it.each([
+    ['says the Standard copy is not verified gone', () => api.cleanupVaultStandardUpgradeWal.mockResolvedValue({ ok: true, wal_checkpoint_completed: true, verified_standard_removed: false })],
+    ['fails', () => api.cleanupVaultStandardUpgradeWal.mockRejectedValue(new Error('offline'))],
+  ])('keeps the cleanup-incomplete dialog with Retry cleanup when the re-read shows Protected and cleanup %s', async (_name, answer) => {
+    listedProtectedAfterLostAnswer();
+    answer();
+    await moveToProtected();
+
+    expect(await screen.findByRole('button', { name: en.vaults.standardUpgrade.retryCleanup })).toBeTruthy();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(showToast).not.toHaveBeenCalled();
   });
 
   it('says the secret is still Standard and leaves the dialog ready to try again', async () => {
