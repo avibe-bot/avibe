@@ -226,15 +226,19 @@ it.each([
   api.createVaultSecret.mockResolvedValue({ ok: true, secret, reconciliation: snapshot() });
   await launch();
   await screen.findByText(fill(en.vaults.hd.done.title, { name: NAME }));
-  const chip = screen.queryByRole('button', { name: fill(en.vaults.addresses.btcTypeChoose, { type: en.vaults.addresses.typeTaproot }) });
+  const chip = screen.queryByRole('button', { name: fill(en.vaults.addresses.btcTypeChoose, { type: en.vaults.addresses.typeSegwit }) });
   expect(Boolean(chip)).toBe(switchable);
-  expect(screen.getByText(wallet.expected_account0.btc_taproot)).toBeTruthy();
-  if (!chip) return;
-  // The other types are the window's own confirmed #0 addresses, never ones from the answer.
-  fireEvent.click(chip);
-  fireEvent.click(await screen.findByRole('radio', { name: new RegExp(`^${en.vaults.addresses.typeSegwit}`) }));
-  expect(await screen.findByText(wallet.expected_account0.btc_segwit)).toBeTruthy();
+  if (!chip) {
+    expect(screen.getByText(wallet.expected_account0.btc_taproot)).toBeTruthy();
+    return;
+  }
+  // SegWit is shown first using the window's confirmed #0 address, never the decoy from the save answer.
+  expect(screen.getByText(wallet.expected_account0.btc_segwit)).toBeTruthy();
   expect(screen.queryByText('bc1qDECOY')).toBeNull();
+  // Switching to Taproot also shows the window's confirmed #0 address.
+  fireEvent.click(chip);
+  fireEvent.click(await screen.findByRole('radio', { name: new RegExp(`^${en.vaults.addresses.typeTaproot}`) }));
+  expect(await screen.findByText(wallet.expected_account0.btc_taproot)).toBeTruthy();
 });
 
 it('a lost save reply is checked, never retried: unconfirmed until the exact wallet is found by name', async () => {

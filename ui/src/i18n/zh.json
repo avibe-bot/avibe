@@ -8233,7 +8233,7 @@
         "passphraseFolded": "大多数钱包没有设置",
         "passphraseHint": "只有原钱包设置过才填。填错不会报错，只会得到另一组地址，所以请对照下面的地址。",
         "previewTitle": "和原钱包的第一个账户核对",
-        "previewHint": "MetaMask 的 Account 1、Phantom 的第一个账户应显示相同的 EVM 和 Solana 地址。Taproot 地址只在 Phantom 等支持 Taproot 的钱包里看得到。"
+        "previewHint": "MetaMask 的 Account 1 应显示相同的 EVM 地址，Phantom 的第一个账户应显示相同的 EVM、SegWit BTC 和 Solana 地址。点击 BTC 标签可切换核对 Taproot 或传统地址。"
       },
       "avaultOld": "助记词钱包需要 avault {{version}} 或更新版本，当前是 {{installed}}。",
       "avaultOldHint": "更新后回到这里即可保存，已填写的内容会保留。现有密钥不受影响。",

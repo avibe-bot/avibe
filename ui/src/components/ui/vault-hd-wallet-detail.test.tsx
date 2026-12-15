@@ -204,10 +204,11 @@ it('a protected wallet offers the Bitcoin types the server lists, with no hint a
     bitcoin_profile: 'bitcoin-address-types-v1' as const,
   };
   open(secret);
-  fireEvent.click(screen.getByRole('button', { name: en.vaults.addresses.btcTypeChoose.replace('{{type}}', en.vaults.addresses.typeTaproot) }));
+  expect(screen.getByText('bc1qBTC0')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: en.vaults.addresses.btcTypeChoose.replace('{{type}}', en.vaults.addresses.typeSegwit) }));
   expect(screen.getAllByRole('radio').map((option) => option.textContent)).toEqual([
-    `${en.vaults.addresses.typeTaproot}${en.vaults.addresses.prefixTaproot}`,
     `${en.vaults.addresses.typeSegwit}${en.vaults.addresses.prefixSegwit}`,
+    `${en.vaults.addresses.typeTaproot}${en.vaults.addresses.prefixTaproot}`,
     `${en.vaults.addresses.typeLegacy}${en.vaults.addresses.prefixLegacy}`,
   ]);
   expect(screen.queryByRole('button', { name: en.vaults.dialog.moreInfo })).toBeNull();

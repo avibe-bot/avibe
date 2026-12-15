@@ -36,10 +36,10 @@ export function BtcAddressRow({ types, addresses, labelClassName, singleHint }: 
 }) {
   const { t } = useTranslation();
   const offered = offeredBitcoinTypes(types, addresses);
-  const [chosen, setChosen] = useState<BitcoinAddressType>('p2tr');
+  const [chosen, setChosen] = useState<BitcoinAddressType | null>(null);
   const [open, setOpen] = useState(false);
   if (offered.length === 0) return null;
-  const type = offered.includes(chosen) ? chosen : offered[0];
+  const type = chosen && offered.includes(chosen) ? chosen : offered[0];
   const typeLabel = t(TYPE_KEY[type]);
   // "BTC" over the type, so the label fits the column and the address keeps its full width.
   // One line, "BTC · Taproot ⌄", where the label column has room (owner's pick); at phone width
