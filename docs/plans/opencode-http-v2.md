@@ -86,6 +86,15 @@ refuse moving or clearing the destination without an explicit key before any
 write or restart. Check both save routes, unchanged destinations, legacy-only
 moves and explicit replacement. Preserve V2 and unknown-version behavior.
 
+[Mixed provider edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7730138555)
+must inspect each raw destination and key that the writer would touch. The
+merged display can hide a different V1 destination or key. Without an explicit
+key, refuse an address change or clear when the sections disagree. Do this
+before catalog access, writes, login cleanup or restart in both editors.
+When all addresses already match, preserve each key and the login. Exercise
+both section orders, absent and distinct logins, matching V2 credentials,
+aligned edits and explicit replacement with the existing safeguards.
+
 ## Fork boundaries
 
 Freeze the settled prefix when the fork is requested. On V2 retain the last
@@ -135,6 +144,16 @@ ownership before settling. An absent mapping alone cannot prove non-delivery.
 Retry transient failures. When evidence is permanently missing or conflicting,
 retain the original input and unknown outcome, deliver one notice and release
 the turn without automatic replay.
+
+After restart, expose unconfirmed typed steers with their text and files in
+the existing queue. They can be dismissed or explicitly resent without
+blocking later inputs. Preserve the original reply when an accepted V1
+follow-up has no publication evidence. Settle the reply before attempting a
+best-effort warning. A refused warning cannot block later messages.
+A failed baseline permits requeue only after a dead writer, idle replacement,
+complete empty history and inbox, and a fresh check of ownership and receipts.
+The restart sweep’s placeholder carries no native evidence. A failed status
+read defers only that poll and lets the rest of the batch proceed.
 
 Exercise zero, one and two identical inputs, merged batches, missing tables,
 locks, lost receipts, interrupted streams, repeated restore and successor

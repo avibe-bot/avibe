@@ -862,6 +862,22 @@ def _existing_provider_targets(
     return targets
 
 
+def read_opencode_provider_auth_targets(provider_id: str) -> set[tuple[str | None, str | None]]:
+    """Return distinct (base URL, API key) pairs from the sections an edit would touch."""
+    config, _ = _load_or_create_user_config()
+    pairs = set()
+    for _, field, provider in _existing_provider_targets(config, provider_id):
+        settings = provider.get(field, {})
+        if not isinstance(settings, dict):
+            raise ValueError(f"OpenCode provider '{provider_id}' {field} are not an object")
+        url = settings.get("baseURL")
+        key = settings.get("apiKey")
+        if (url is not None and not isinstance(url, str)) or (key is not None and not isinstance(key, str)):
+            raise ValueError("Invalid OpenCode provider settings")
+        pairs.add((url or None, key or None))
+    return pairs
+
+
 def _provider_write_targets(
     config: Dict[str, Any],
     provider_id: str,

@@ -800,7 +800,7 @@ class SessionTurnManager:
         # when recovery ran, keyed by platform. See ``_report_interrupted_turn``.
         # Keep the reason and presentation name at interruption time: a queued
         # notification must not change from disabled to removed before delivery.
-        self._pending_lost_turn_reports: dict[str, list[tuple[str, str, str, str, str, str | None]]] = {}
+        self._pending_lost_turn_reports: dict[str, list[tuple[str, str, str, str, str, str | None, str | None]]] = {}
         # One in-flight retry task per platform for the reports above.
         self._lost_turn_retry_tasks: dict[str, asyncio.Task[None]] = {}
         # Cut Vibey Turns whose rerun waits for their platform to deliver, held like the
@@ -6926,7 +6926,8 @@ class SessionTurnManager:
                                     and row["state"] in {"steering", "reconciling_steer"}):
                                 if self._record_definitive_delivery_attempt(
                                     conn, row["id"], expected_version=row["version"],
-                                    expected_states=(row["state"],), outcome="unknown",
+                                    expected_states=(row["state"],),
+                                    outcome=delivery_store.STEER_UNCONFIRMED,
                                     next_state="retired", receipt=evidence,
                                 ) is None:
                                     raise RuntimeError("Lost unresolved steer ownership")
@@ -8933,6 +8934,7 @@ class SessionTurnManager:
         *,
         message_key: str = "turn.interrupted.serviceRestart",
         notice_name: str | None = None,
+        notice_id: str | None = None,
         context: "MessageContext | None" = None,
     ) -> None:
         """Tell a turn's author that its runtime died under it.
@@ -8977,11 +8979,11 @@ class SessionTurnManager:
                 return
         platform = str(getattr(context, "platform", "") or "")
         if self._transport_can_deliver(platform) and await self._emit_turn_interruption_notice(
-            context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key, notice_name=notice_name
+            context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key, notice_name=notice_name, notice_id=notice_id
         ):
             return
         self._pending_lost_turn_reports.setdefault(platform, []).append(
-            (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key, notice_name)
+            (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key, notice_name, notice_id)
         )
         logger.info(
             "lost turn report held until %s transport can deliver (session=%s)",
@@ -9101,8 +9103,9 @@ class SessionTurnManager:
         if not pending or self.controller is None:
             return 0
         reported = 0
-        unsent: list[tuple[str, str, str, str, str, str | None]] = []
-        for session_id, origin_native_message_id, turn_id, backend, message_key, notice_name in pending:
+        unsent: list[tuple[str, str, str, str, str, str | None, str | None]] = []
+        for report in pending:
+            session_id, origin_native_message_id, turn_id, backend, message_key, notice_name, notice_id = report
             try:
                 context = self._delivery_context(session_id)
             except Exception:
@@ -9113,7 +9116,7 @@ class SessionTurnManager:
                 )
                 continue
             if await self._emit_turn_interruption_notice(
-                context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key, notice_name=notice_name
+                context, session_id, origin_native_message_id, turn_id, backend, message_key=message_key, notice_name=notice_name, notice_id=notice_id
             ):
                 reported += 1
             else:
@@ -9121,9 +9124,7 @@ class SessionTurnManager:
                 # transient API error still loses the notice. Popping happened
                 # first, so an unsent report has to be put BACK or the only
                 # record of the interruption is gone for the process's lifetime.
-                unsent.append(
-                    (session_id, str(origin_native_message_id or ""), turn_id, backend, message_key, notice_name)
-                )
+                unsent.append(report)
         if unsent:
             self._pending_lost_turn_reports.setdefault(platform, []).extend(unsent)
             logger.info(
@@ -9269,61 +9270,6 @@ class SessionTurnManager:
             )
         return True
 
-    async def _retire_terminal_opencode_steer(self, attempt: dict[str, Any]) -> bool:
-        """Release a human FIFO fence only after reporting an unresolved terminal attempt."""
-        from storage.background import _parse_iso_instant
-        from storage.harness_delivery import STEER_GRACE
-
-        turn_id = attempt["current_target_turn_id"]
-        attempt_id = attempt["current_attempt_id"]
-        session_id = attempt["session_id"]
-
-        def owned_batch(conn):
-            turn = delivery_store.get_turn(conn, turn_id)
-            if not turn or turn["state"] != "terminal" or turn["backend"] != "opencode" or turn["session_id"] != session_id:
-                return []
-            ended = _parse_iso_instant(turn["terminal_at"])
-            if not ended or datetime.now(timezone.utc) - ended < STEER_GRACE:
-                return []
-            rows = delivery_store.attempt_deliveries(conn, attempt_id)
-            if not any(row["id"] == attempt["id"] and row["version"] == attempt["version"] for row in rows):
-                return []
-            if any(
-                row["session_id"] != session_id or row["current_target_turn_id"] != turn_id
-                or row["state"] != "reconciling_steer" or row["current_receipt_outcome"] != "unknown"
-                or delivery_store.delivery_payload(row).get("author") != "user"
-                for row in rows
-            ):
-                return []
-            return rows
-
-        def retire():
-            with self._sqlite_engine().begin() as conn:
-                reserve_write_lock(conn)
-                rows = owned_batch(conn)
-                for row in rows:
-                    if self._record_definitive_delivery_attempt(
-                        conn, row["id"], expected_version=row["version"], expected_states=("reconciling_steer",),
-                        outcome="unknown", next_state="retired", receipt={"reason": "opencode_identity_unknown"},
-                    ) is None:
-                        raise RuntimeError("OpenCode steer ownership changed during retirement")
-                return bool(rows)
-
-        def eligible():
-            with self._sqlite_engine().connect() as conn:
-                return bool(owned_batch(conn))
-
-        if not await self._run_off_loop(eligible):
-            return False
-        context = self._delivery_context(session_id)
-        self._hydrate_delivery_context(context, attempt)
-        if not await self._emit_turn_interruption_notice(
-            context, session_id, "", turn_id, "opencode",
-            message_key="error.opencodeIdentityUnknown", notice_id=f"opencode-steer:{attempt_id}",
-        ):
-            return False
-        return await self._run_off_loop(retire)
-
     async def _end_unknown_steer(self, attempt: dict[str, Any], *, lost_runtime: bool = False) -> bool:
         from storage.harness_delivery import retire_unknown_steer
 
@@ -9428,12 +9374,17 @@ class SessionTurnManager:
                 if not saved or saved["current_attempt_id"] != attempt_id:
                     continue
                 attempt = saved
-            if backend == "opencode" and await self._retire_terminal_opencode_steer(attempt):
-                recovered.append(str(attempt["session_id"]))
-                continue
             missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
             if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
-                recovered.append(str(attempt["session_id"]))
+                sid = str(attempt["session_id"])
+                recovered.append(sid)
+                if backend == "opencode" and delivery_store.delivery_payload(attempt).get("source") == "user":
+                    context = self._delivery_context(sid)
+                    self._hydrate_delivery_context(context, attempt)
+                    await self._report_interrupted_turn(
+                        sid, "", attempt["current_target_turn_id"], backend, context=context,
+                        message_key="error.opencodeIdentityUnknown", notice_id=f"opencode-steer:{attempt_id}",
+                    )
         return recovered
 
     async def reconcile_restored_steer_attempts_async(
