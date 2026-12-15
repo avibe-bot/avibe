@@ -3,10 +3,13 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Iterator, TypeVar
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import url2pathname
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.engine import URL
@@ -38,6 +41,8 @@ SQLITE_MAX_OVERFLOW = 16
 SQLITE_CACHE_SIZE_PRAGMA = -16384
 #: Default per-connection SQLite busy timeout in milliseconds.
 SQLITE_BUSY_TIMEOUT_MS = 5000
+#: Busy timeout (ms) for lightweight read-only ``SqliteInvalidationProbe`` handles.
+SQLITE_PROBE_BUSY_TIMEOUT_MS = 1000
 #: Cap retained SQLite WAL file size on writable connections (64 MiB).
 #: SQLite applies this limit on WAL reset and connection close so a transient
 #: write burst does not leave a multi-hundred-MiB ``-wal`` file pinned on disk.
@@ -149,7 +154,7 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
     # error all survive, which is what a diagnostic actually needs.
     url = (
         URL.create("sqlite", database=path.as_uri(), query={"mode": "ro", "uri": "true"})
-        if read_only else sqlite_url(path)
+        if read_only else URL.create("sqlite", database=str(path))
     )
     # Every connection is a ``CensusConnection`` so the loop-writer census (#2710)
     # can time a loop transaction to the end of SQLite's own commit.
@@ -547,40 +552,146 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
         engine.dispose()
 
 
+def _sqlite_probe_file_path(engine: Engine) -> Path | None:
+    """Return the resolved existing file path for a file-backed SQLite engine, or None."""
+    url = getattr(engine, "url", None)
+    if url is None:
+        return None
+    drivername = getattr(url, "drivername", "")
+    if not isinstance(drivername, str) or not drivername.startswith("sqlite"):
+        return None
+    database = getattr(url, "database", None)
+    if not isinstance(database, str) or not database or database == ":memory:":
+        return None
+    query = getattr(url, "query", None) or {}
+    query_mode = query.get("mode") if hasattr(query, "get") else None
+    if isinstance(query_mode, (list, tuple)):
+        if any(str(value).lower() == "memory" for value in query_mode):
+            return None
+    elif query_mode is not None and str(query_mode).lower() == "memory":
+        return None
+
+    try:
+        if database.startswith("file:"):
+            parsed = urlsplit(database)
+            uri_modes = parse_qs(parsed.query).get("mode", [])
+            if any(mode.lower() == "memory" for mode in uri_modes):
+                return None
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                raw_path = url2pathname(f"//{parsed.netloc}{parsed.path}")
+            else:
+                raw_path = url2pathname(parsed.path)
+        else:
+            raw_path = database
+
+        if not raw_path or raw_path == ":memory:":
+            return None
+        resolved = Path(raw_path).expanduser().resolve()
+        if not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _close_probe_handle(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 class SqliteInvalidationProbe:
     """Detect external SQLite writes with PRAGMA data_version.
 
     SQLite data_version values are only meaningful when compared across
     repeated calls on the same connection, so this probe keeps one dedicated
-    connection for its lifetime.
+    connection for its lifetime. For file-backed SQLite engines, it opens a
+    lightweight read-only ``sqlite3`` connection with ``PRAGMA cache_size = 0``
+    and autocommit (``isolation_level=None``) so it never pins a pooled engine
+    connection, a 16 MiB SQLite page cache, or a WAL read snapshot.
     """
 
     def __init__(self, engine: Engine):
-        self._connection = engine.connect()
-        try:
-            self._last_data_version = int(
-                self._connection.exec_driver_sql("PRAGMA data_version").scalar_one()
-            )
-        except BaseException:
-            self._connection.close()
-            raise
         self._lock = RLock()
+        self._closed = False
+        self._raw_connection: sqlite3.Connection | None = None
+        self._connection = None
+        self._finalizer: weakref.finalize | None = None
+
+        probe_path = _sqlite_probe_file_path(engine)
+        if probe_path is not None:
+            raw_conn: sqlite3.Connection | None = None
+            try:
+                raw_conn = sqlite3.connect(
+                    f"{probe_path.as_uri()}?mode=ro",
+                    uri=True,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+            except sqlite3.OperationalError:
+                if probe_path.is_file():
+                    raise
+            if raw_conn is not None:
+                try:
+                    raw_conn.execute("PRAGMA query_only = ON")
+                    raw_conn.execute("PRAGMA cache_size = 0")
+                    raw_conn.execute(f"PRAGMA busy_timeout = {SQLITE_PROBE_BUSY_TIMEOUT_MS}")
+                    self._raw_connection = raw_conn
+                    self._last_data_version = self._read_data_version()
+                except BaseException:
+                    self._raw_connection = None
+                    self._closed = True
+                    raw_conn.close()
+                    raise
+                self._finalizer = weakref.finalize(self, _close_probe_handle, raw_conn)
+                return
+
+        conn = engine.connect()
+        try:
+            self._connection = conn
+            self._last_data_version = self._read_data_version()
+        except BaseException:
+            self._connection = None
+            self._closed = True
+            conn.close()
+            raise
+        self._finalizer = weakref.finalize(self, _close_probe_handle, conn)
+
+    def _read_data_version(self) -> int:
+        if self._raw_connection is not None:
+            row = self._raw_connection.execute("PRAGMA data_version").fetchone()
+            if row is None:
+                raise sqlite3.OperationalError("PRAGMA data_version returned no row")
+            return int(row[0])
+        if self._connection is not None:
+            return int(self._connection.exec_driver_sql("PRAGMA data_version").scalar_one())
+        raise sqlite3.ProgrammingError("Cannot operate on a closed SqliteInvalidationProbe.")
 
     def has_external_write(self) -> bool:
         # Runtime work lanes may ask the same store to refresh from separate
         # executor workers. The probe deliberately owns one persistent
         # connection, so its read-and-compare operation must remain single-file.
         with self._lock:
-            version = int(
-                self._connection.exec_driver_sql("PRAGMA data_version").scalar_one()
-            )
+            version = self._read_data_version()
             changed = version != self._last_data_version
             self._last_data_version = version
             return changed
 
     def close(self) -> None:
         with self._lock:
-            self._connection.close()
+            if self._closed:
+                return
+            self._closed = True
+            finalizer, self._finalizer = self._finalizer, None
+            if finalizer is not None:
+                finalizer.detach()
+            raw_conn, self._raw_connection = self._raw_connection, None
+            conn, self._connection = self._connection, None
+            if raw_conn is not None:
+                raw_conn.close()
+            if conn is not None:
+                conn.close()
 
     def __enter__(self) -> "SqliteInvalidationProbe":
         return self

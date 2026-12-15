@@ -3985,7 +3985,14 @@ def _second_owner_store(tmp_path: Path) -> tuple[SQLiteBackgroundTaskStore, Task
     connections and across processes.
     """
 
-    sqlite = SQLiteBackgroundTaskStore(tmp_path / "state" / "vibe.sqlite")
+    from storage.db import create_sqlite_engine
+
+    db_path = tmp_path / "state" / "vibe.sqlite"
+    sqlite = SQLiteBackgroundTaskStore(db_path)
+    # In-process stores reuse the cached engine by default; give this simulated
+    # second OS process its own private engine so the two owners share no pool.
+    sqlite.engine = create_sqlite_engine(db_path)
+    sqlite._owns_engine = True
     requests = TaskExecutionStore(tmp_path / "task_requests")
     requests._sqlite = sqlite
     return sqlite, requests
