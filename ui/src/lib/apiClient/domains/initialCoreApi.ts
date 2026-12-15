@@ -14,6 +14,7 @@ import { parseHomePreferences, type HomePreferences } from '../../homePreference
 import { forgetLocalSnapshots } from '../../localSnapshots';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
 import type { SessionInfo } from '../../sessionInfo';
+import { getExistingWebPushSubscription, getWebPushDeviceId } from '../../webPushIdentity';
 import { ApiError, CONFIG_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
   BackendConnectionState,
@@ -116,20 +117,13 @@ export function createInitialSystemApi({
       try {
         await forgetLocalSnapshots();
         let endpoint: string | undefined;
-        let deviceId: string | undefined;
         try {
-          const webPush = await import('../../webPush');
-          try {
-            endpoint = (await webPush.getExistingWebPushSubscription())?.endpoint;
-          } catch {
-            // Logout remains authoritative when Push APIs are unavailable.
-          }
-          deviceId = await webPush.getWebPushDeviceId();
+          endpoint = (await getExistingWebPushSubscription())?.endpoint;
         } catch {
-          // Logout remains authoritative if the webPush chunk cannot load.
+          // Logout remains authoritative when Push APIs are unavailable.
         }
         return await postJson<{ ok: boolean }>('/auth/logout', {
-          ...(deviceId ? { device_id: deviceId } : {}),
+          device_id: await getWebPushDeviceId(),
           ...(endpoint ? { endpoint } : {}),
         });
       } finally {
