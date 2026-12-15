@@ -375,6 +375,10 @@ def _codex_hub_catalog_bytes(
                 # user-authored BackendModel field. Codex 0.146.0 also requires
                 # supports_parallel_tool_calls.
                 row.update(_CODEX_CUSTOM_REQUIRED_DEFAULTS)
+                # Before 0.145, Codex required this flag and gated the entire
+                # reasoning object on it, including an explicit turn effort.
+                if "supports_reasoning_summaries" in template:
+                    row["supports_reasoning_summaries"] = True
             row["slug"] = model_id
             display_name = configured.get("display_name")
             row["display_name"] = (
