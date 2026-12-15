@@ -1625,6 +1625,7 @@ def test_stopped_v2_turn_persists_continuity_evidence_across_mid_poll_pre_poll_a
 
             async def abort_session(self, sid, directory):
                 aborted.append(sid)
+                return True
 
             async def mark_run_inactive(self, sid):
                 return None
