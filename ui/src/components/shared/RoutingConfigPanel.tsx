@@ -8,6 +8,7 @@ import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { AgentRoutePicker } from '../workbench/AgentRoutePicker';
 import type { VibeAgentBrief } from '../../context/ApiContext';
 import { agentDisplayLabel } from '../../lib/agentBackends';
+import type { ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
 
 // ui/design: settings/direct-messages/expanded. Shared between groups (channels)
 // and users — same form, same fields, same styles. The only difference is whether
@@ -20,14 +21,7 @@ import { agentDisplayLabel } from '../../lib/agentBackends';
 
 export interface RoutingConfigValue {
   custom_cwd: string;
-  routing: {
-    agent_name?: string | null;
-    model?: string | null;
-    reasoning_effort?: string | null;
-    opencode_agent?: string | null;
-    claude_agent?: string | null;
-    codex_agent?: string | null;
-  };
+  routing: ScopeRoutingSettings;
   show_message_types: string[];
   require_mention?: boolean | null;
   require_bind?: boolean | null;
@@ -207,6 +201,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
               if ('agent_name' in patch) next.agent_name = patch.agent_name ?? null;
               if ('model' in patch) next.model = patch.model ?? null;
               if ('reasoning_effort' in patch) next.reasoning_effort = patch.reasoning_effort ?? null;
+              if (next.bot_handle != null) next.bot_handle = null;
               onChange({ routing: next });
             }}
             defaultLabel={
