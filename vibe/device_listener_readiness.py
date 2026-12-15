@@ -24,7 +24,8 @@ from vibe.remote_access import origin_service_for_pairing
 CHALLENGE = 'X-Avibe-Device-Challenge'
 LISTENER = 'X-Avibe-Device-Listener'
 ACK = 'X-Avibe-Device-Ack'
-_TOKEN = re.compile('[0-9a-f]{32}')
+_TOKEN = re.compile('[0-9a-f]{32}', re.ASCII)
+_DIGEST = re.compile('[0-9a-f]{64}', re.ASCII)
 
 _DEFAULT_ASYNC_CLIENT = httpx.AsyncClient
 _DEFAULT_ORIGIN_SERVICE_FOR_PAIRING = origin_service_for_pairing
@@ -219,24 +220,6 @@ async def _release_client(holder: _LoopClient) -> None:
             pass
 
 
-async def aclose_client() -> None:
-    """Close and remove the cached loopback client for the running event loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    holder = None
-    with _CLIENTS_LOCK:
-        _prune_closed_clients_locked()
-        if loop is not None:
-            entry = _CLIENTS.pop(id(loop), None)
-            if entry is not None and entry[0]() is loop:
-                holder = entry[1]
-                holder.retired = True
-    if holder is not None and holder.in_flight == 0 and not holder.client.is_closed:
-        await holder.client.aclose()
-
-
 async def _drain_bounded_body(reply) -> None:
     aiter_bytes = getattr(reply, 'aiter_bytes', None)
     if aiter_bytes is None:
@@ -256,7 +239,7 @@ async def _probe_once(client, generation: str, origin: str, listener: str | None
             return False
         expected = _proof(generation, responder, origin, challenge)
         ack = reply.headers.get(ACK)
-        if not isinstance(ack, str) or not hmac.compare_digest(expected, ack):
+        if not isinstance(ack, str) or _DIGEST.fullmatch(ack) is None or not hmac.compare_digest(expected, ack):
             return False
         if drain_body:
             await _drain_bounded_body(reply)

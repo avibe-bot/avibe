@@ -39,14 +39,16 @@ async def _keepalive_health_server(handler):
                     # Simulate peer closing an idle keep-alive socket without replying.
                     break
                 status_line, headers, body = response
-                header_bytes = (
-                    f'{status_line}\r\n'
-                    f'Content-Type: application/json\r\n'
-                    f'Content-Length: {len(body)}\r\n'
-                    + ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
-                    + '\r\n'
-                ).encode('ascii')
-                writer.write(header_bytes + body)
+                header_lines = [
+                    f'{status_line}\r\n'.encode('ascii'),
+                    b'Content-Type: application/json\r\n',
+                    f'Content-Length: {len(body)}\r\n'.encode('ascii'),
+                ]
+                for key, value in headers.items():
+                    val_bytes = value if isinstance(value, bytes) else value.encode('latin-1')
+                    header_lines.append(key.encode('ascii') + b': ' + val_bytes + b'\r\n')
+                header_lines.append(b'\r\n')
+                writer.write(b''.join(header_lines) + body)
                 await writer.drain()
         except (ConnectionResetError, BrokenPipeError, OSError):
             pass
@@ -104,6 +106,8 @@ async def test_fresh_challenge_per_ticket_and_rejects_replay_wrong_ack_or_drift(
             ack = dict(saved_ack)
         elif mode == 'wrong_ack':
             ack = {**ack, proof.ACK: '0' * 64}
+        elif mode == 'non_ascii_ack':
+            ack = {**ack, proof.ACK: b'\xff' * 64}
         elif mode == 'generation_drift':
             generation = secrets.token_hex(16)
         elif mode == 'origin_drift':
@@ -116,30 +120,30 @@ async def test_fresh_challenge_per_ticket_and_rejects_replay_wrong_ack_or_drift(
         _write_config(tmp_path / 'home', port=port)
         expected_origin = f'http://127.0.0.1:{port}'
         loop = asyncio.get_running_loop()
-        try:
-            for _ in range(4):
-                result = await proof.ticket(listener=listener)
-                assert result == (generation, listener, expected_origin)
-            assert len(challenges) == 4
-            assert len(set(challenges)) == 4
-            assert stats['connections'] == 1
-            assert len(proof._CLIENTS[id(loop)][1].client.cookies) == 0
+        for _ in range(4):
+            result = await proof.ticket(listener=listener)
+            assert result == (generation, listener, expected_origin)
+        assert len(challenges) == 4
+        assert len(set(challenges)) == 4
+        assert stats['connections'] == 1
+        assert len(proof._CLIENTS[id(loop)][1].client.cookies) == 0
 
-            mode = 'replay'
-            assert await proof.ticket(listener=listener) is False
+        mode = 'replay'
+        assert await proof.ticket(listener=listener) is False
 
-            mode = 'wrong_ack'
-            assert await proof.ticket(listener=listener) is False
+        mode = 'wrong_ack'
+        assert await proof.ticket(listener=listener) is False
 
-            mode = 'generation_drift'
-            assert await proof.ticket(listener=listener) is None
+        mode = 'non_ascii_ack'
+        assert await proof.ticket(listener=listener) is False
 
-            mode = 'origin_drift'
-            assert await proof.ticket(listener=listener) is None
+        mode = 'generation_drift'
+        assert await proof.ticket(listener=listener) is None
 
-            assert len(set(challenges)) == len(challenges)
-        finally:
-            await proof.aclose_client()
+        mode = 'origin_drift'
+        assert await proof.ticket(listener=listener) is None
+
+        assert len(set(challenges)) == len(challenges)
 
 
 @pytest.mark.asyncio
@@ -162,56 +166,44 @@ async def test_reuses_loop_client_and_handles_multiple_event_loops_without_close
     async with _keepalive_health_server(handle) as (port, stats):
         _write_config(tmp_path / 'home', port=port)
         expected_origin = f'http://127.0.0.1:{port}'
-        try:
-            loop = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
+        assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
+        first_client = proof._CLIENTS[id(loop)][1].client
+
+        for _ in range(3):
             assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
-            first_client = proof._CLIENTS[id(loop)][1].client
+        assert proof._CLIENTS[id(loop)][1].client is first_client
+        assert stats['connections'] == 1
 
-            for _ in range(3):
-                assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
-            assert proof._CLIENTS[id(loop)][1].client is first_client
-            assert stats['connections'] == 1
+        # Two distinct asyncio.run() loops must neither fail with "Event loop is closed"
+        # nor retain closed loops once subsequent calls run.
+        loop_results: list[tuple[object, int]] = []
 
-            await proof.aclose_client()
-            assert first_client.is_closed
-            assert id(loop) not in proof._CLIENTS
+        def run_isolated_loop() -> None:
+            async def probe() -> tuple[object, int]:
+                res = await proof.ticket(listener=listener)
+                return res, id(asyncio.get_running_loop())
 
-            assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
-            second_client = proof._CLIENTS[id(loop)][1].client
-            assert second_client is not first_client
-            await proof.aclose_client()
+            loop_results.append(asyncio.run(probe()))
 
-            # Two distinct asyncio.run() loops without explicit aclose_client() on loop 1
-            # must neither fail with "Event loop is closed" nor retain closed loops.
-            loop_results: list[tuple[object, int]] = []
+        for _ in range(2):
+            worker = threading.Thread(target=run_isolated_loop)
+            worker.start()
+            while worker.is_alive():
+                await asyncio.sleep(0.01)
+            worker.join()
 
-            def run_isolated_loop() -> None:
-                async def probe() -> tuple[object, int]:
-                    res = await proof.ticket(listener=listener)
-                    return res, id(asyncio.get_running_loop())
+        assert loop_results[0][0] == (generation, listener, expected_origin)
+        assert loop_results[1][0] == (generation, listener, expected_origin)
+        assert loop_results[0][1] not in proof._CLIENTS
 
-                loop_results.append(asyncio.run(probe()))
-
-            for _ in range(2):
-                worker = threading.Thread(target=run_isolated_loop)
-                worker.start()
-                while worker.is_alive():
-                    await asyncio.sleep(0.01)
-                worker.join()
-
-            assert loop_results[0][0] == (generation, listener, expected_origin)
-            assert loop_results[1][0] == (generation, listener, expected_origin)
-            first_closed_loop_id = loop_results[0][1]
-            assert first_closed_loop_id not in proof._CLIENTS
-
-            # Clean up any remaining closed-loop entry from worker 2.
-            await proof.aclose_client()
-            assert not any(
-                (ref() is None or ref().is_closed())
-                for ref, _ in list(proof._CLIENTS.values())
-            )
-        finally:
-            await proof.aclose_client()
+        # Next call on the live loop prunes the remaining closed worker loop entry.
+        assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
+        assert loop_results[1][1] not in proof._CLIENTS
+        assert not any(
+            (ref() is None or ref().is_closed())
+            for ref, _ in list(proof._CLIENTS.values())
+        )
 
 
 @pytest.mark.asyncio
@@ -242,32 +234,40 @@ async def test_stale_pooled_connection_retries_once_with_fresh_challenge(tmp_pat
         _write_config(tmp_path / 'home', port=port)
         expected_origin = f'http://127.0.0.1:{port}'
         loop = asyncio.get_running_loop()
-        try:
-            # First call warms the pooled keep-alive connection.
-            assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
-            initial_client = proof._CLIENTS[id(loop)][1].client
-            assert stats['connections'] == 1
 
-            # Peer drops the pooled keep-alive socket right as the second probe arrives.
-            drop_next_request = True
-            assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
+        # First call warms the pooled keep-alive connection.
+        assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
+        initial_client = proof._CLIENTS[id(loop)][1].client
+        assert stats['connections'] == 1
 
-            # Retry used a brand-new challenge and replaced the stale client.
-            assert len(seen_challenges) == 3
-            assert len(set(seen_challenges)) == 3
-            replaced_client = proof._CLIENTS[id(loop)][1].client
-            assert replaced_client is not initial_client
-            assert initial_client.is_closed
-            assert stats['connections'] == 2
+        # Peer drops the pooled keep-alive socket right as the second probe arrives.
+        drop_next_request = True
+        assert await proof.ticket(listener=listener) == (generation, listener, expected_origin)
 
-            # A brand-new client that has never completed a request must NOT retry.
-            await proof.aclose_client()
-            seen_challenges.clear()
-            drop_next_request = True
-            assert await proof.ticket(listener=listener) is None
-            assert len(seen_challenges) == 1
-        finally:
-            await proof.aclose_client()
+        # Retry used a brand-new challenge and replaced the stale client.
+        assert len(seen_challenges) == 3
+        assert len(set(seen_challenges)) == 3
+        replaced_client = proof._CLIENTS[id(loop)][1].client
+        assert replaced_client is not initial_client
+        assert initial_client.is_closed
+        assert stats['connections'] == 2
+
+        # A brand-new client on a fresh event loop that has never completed a request must NOT retry.
+        seen_challenges.clear()
+        drop_next_request = True
+        fresh_result: list[object] = []
+
+        def run_fresh_loop() -> None:
+            fresh_result.append(asyncio.run(proof.ticket(listener=listener)))
+
+        worker = threading.Thread(target=run_fresh_loop)
+        worker.start()
+        while worker.is_alive():
+            await asyncio.sleep(0.01)
+        worker.join()
+
+        assert fresh_result == [None]
+        assert len(seen_challenges) == 1
 
 
 @pytest.mark.asyncio
