@@ -266,6 +266,10 @@ class _OpenCodeSteerState:
     reconcile_initial_status: bool = False
     status_reconciliation_failures: int = 0
     terminal_status_failure_messages: list[Dict[str, Any]] | None = None
+    # Monotonic counter bumped whenever steer_active_turn arms a follow-up
+    # (accepted or timed-out ACK) so an in-flight off-lock poll read discards
+    # any pre-steer idle snapshot on re-entry.
+    steer_epoch: int = 0
     # The generation whose process runs this native turn.
     generation: Any = None
 
@@ -529,6 +533,7 @@ class _SteeringAwareOpenCodeServer:
                 self.last_list_native_live = None
                 if self._state.terminal_status_failure_messages is not None:
                     return self._state.terminal_status_failure_messages
+                pre_epoch = self._state.steer_epoch
                 pre_awaiting = self._state.awaiting_after_message_ids
                 pre_reconcile_initial = self._state.reconcile_initial_status
 
@@ -556,6 +561,10 @@ class _SteeringAwareOpenCodeServer:
             async with self._state.lock:
                 if self._state.terminal_status_failure_messages is not None:
                     return self._state.terminal_status_failure_messages
+                if self._state.steer_epoch != pre_epoch:
+                    # A steer armed while messages/status were fetched off-lock;
+                    # discard the stale pre-steer snapshot and re-read fresh state.
+                    continue
                 if self._has_pending_question_tool(messages):
                     self._state.closing = True
                     return messages
@@ -2634,12 +2643,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 except aiohttp.ClientConnectorError:
                     raise
                 except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError):
+                    state.steer_epoch += 1
                     state.awaiting_after_message_ids = before_insert
                     state.awaiting_user_text = prompt_text
                     state.awaiting_prompt_accepted = False
                     state.awaiting_prompt_activity_deadline = None
                     state.awaiting_active_status_observed = False
                     raise
+                state.steer_epoch += 1
                 state.awaiting_after_message_ids = before_insert
                 state.awaiting_user_text = prompt_text
                 state.awaiting_prompt_accepted = True
@@ -2947,6 +2958,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             claimed = False
 
         if claimed:
+            # Refresh req_info in case legacy pre-1.18.15 message-order repair
+            # rebound the turn to a repaired session ID before abort settled.
+            live_req_info = self._session_manager.get_request_session(request.base_session_id)
+            if live_req_info:
+                opencode_session_id = live_req_info[0]
+                if len(live_req_info) >= 2:
+                    stop_directory = live_req_info[1]
             try:
                 await task
             except asyncio.CancelledError:
@@ -3088,7 +3106,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
             if _task_is_stopping(task) or (state is not None and state.closing):
                 return False
-            if request_session:
+            session_manager = getattr(self, "_session_manager", None)
+            live_request_session = (
+                session_manager.get_request_session(base_session_id)
+                if session_manager is not None
+                else None
+            )
+            effective_request_session = live_request_session or request_session
+            if effective_request_session:
                 if (
                     state is None
                     and dispatch_fence is not None
@@ -3101,7 +3126,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         return False
                     self._user_stopped_sessions.add(base_session_id)
                     return True
-                if server is None or not await server.abort_session(request_session[0], request_session[1]):
+                if server is None or not await server.abort_session(
+                    effective_request_session[0], effective_request_session[1]
+                ):
                     return False
                 # Re-check whether _run_turn installed _steering_states while
                 # abort_session was awaiting; synchronize with state.lock if
@@ -3285,20 +3312,30 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     self._polls_awaiting_restore.add(session_id)
                     continue
                 except Exception as err:
-                    if (
-                        server is not None
-                        and server.generation_id != _poll_generation_id(poll_info)
-                        and await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info) is not None
-                    ):
-                        logger.warning(
-                            "Deferring replacement OpenCode generation %s for %s until continuity can be verified: %s",
-                            server.generation_id,
-                            session_id,
-                            err,
-                        )
-                        await self._release_binding(binding)
-                        self._polls_awaiting_restore.add(session_id)
-                        continue
+                    if server is not None and server.generation_id != _poll_generation_id(poll_info):
+                        try:
+                            has_checkpoint = (
+                                await asyncio.to_thread(self._restored_poll_continuity_checkpoint, poll_info)
+                                is not None
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to read continuity checkpoint while verifying OpenCode session %s; deferring restore",
+                                session_id,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        if has_checkpoint:
+                            logger.warning(
+                                "Deferring replacement OpenCode generation %s for %s until continuity can be verified: %s",
+                                server.generation_id,
+                                session_id,
+                                err,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
                     logger.warning(f"Failed to verify OpenCode session {session_id} for restoration: {err}")
                     messages = []
                     verification_unknown = True
@@ -3400,7 +3437,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     str(processing_snapshot.get(_PROTOCOL_SNAPSHOT_KEY) or "").strip()
                     or None
                 )
-                checkpoint = self._restored_poll_continuity_checkpoint(poll_info)
+                try:
+                    checkpoint = await asyncio.to_thread(
+                        self._restored_poll_continuity_checkpoint, poll_info
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to read OpenCode continuity checkpoint for session %s; deferring restore",
+                        session_id,
+                    )
+                    await self._release_binding(binding)
+                    self._polls_awaiting_restore.add(session_id)
+                    continue
                 checkpoint_protocol = (
                     str((checkpoint or {}).get("protocol") or "").strip() or None
                 )
@@ -3679,13 +3727,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             )
                             if consumed_start or still_in_inbox:
                                 if consumed_start and start_already_accepted and callable(record_cancel_fn):
-                                    await record_cancel_fn(
-                                        logical_turn_id,
-                                        start_attempt_id,
-                                        disposition="consumed",
-                                        inbox_id=start_in_inbox_id,
-                                        only_if_pending=True,
-                                    )
+                                    try:
+                                        await record_cancel_fn(
+                                            logical_turn_id,
+                                            start_attempt_id,
+                                            disposition="consumed",
+                                            inbox_id=start_in_inbox_id,
+                                            only_if_pending=True,
+                                        )
+                                    except Exception:
+                                        logger.exception(
+                                            "Failed to persist consumed start reconciliation for Turn=%s; deferring restore",
+                                            logical_turn_id,
+                                        )
                                 await self._release_binding(binding)
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
@@ -3703,12 +3757,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     await self._remove_active_poll_off_loop(session_id)
                                 continue
                             if callable(record_cancel_fn):
-                                await record_cancel_fn(
-                                    logical_turn_id,
-                                    start_attempt_id,
-                                    disposition="undelivered_cancelled",
-                                    inbox_id=start_in_inbox_id,
-                                )
+                                try:
+                                    await record_cancel_fn(
+                                        logical_turn_id,
+                                        start_attempt_id,
+                                        disposition="undelivered_cancelled",
+                                        inbox_id=start_in_inbox_id,
+                                    )
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to finalize start inbox cancellation for Turn=%s; deferring restore",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
                             inbox_only_start_cancelled = True
                         try:
                             writer_proved_v2 = bool(
@@ -4457,8 +4520,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
     def _matches_rendered_dispatch_text(cls, rendered: str, needle: str) -> bool:
         """Match native user text against durable dispatch_text, stripping only
         ordered ``AgentInputMetadata.render`` headers without discarding literal body lines."""
-        target = needle.strip()
-        text = rendered.strip()
+        target = needle.replace("\r\n", "\n").replace("\r", "\n").strip()
+        text = rendered.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not target or not text:
             return False
         if text == target:
@@ -4467,6 +4530,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         lines = text.splitlines()
         idx = 0
+        if (
+            idx + 1 < len(lines)
+            and lines[idx] == "[Avibe handoff]"
+            and (
+                lines[idx + 1].startswith("This continues Avibe session ")
+                or lines[idx + 1].startswith(
+                    "This session is a bounded summary handoff forked from Avibe session "
+                )
+            )
+        ):
+            end_idx = next(
+                (i for i in range(idx + 2, len(lines)) if lines[i] == "[End of Avibe handoff]"),
+                -1,
+            )
+            if end_idx >= 0:
+                idx = end_idx + 1
+                if idx < len(lines) and lines[idx] == "":
+                    idx += 1
+                if "\n".join(lines[idx:]).strip() == target:
+                    return True
         if (
             idx < len(lines)
             and lines[idx].startswith(f"{HARNESS_MARKER} ")
@@ -5014,7 +5097,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 self._polls_awaiting_restore.add(session_id)
                 return False
             if retired is False:
-                turn_status = await self._read_durable_turn_status(logical_turn_id)
+                try:
+                    turn_status = await self._read_durable_turn_status(logical_turn_id)
+                except Exception:
+                    logger.exception(
+                        "Failed to read durable Turn=%s status after missing-start refusal; preserving poll",
+                        logical_turn_id,
+                    )
+                    await self._release_binding(binding)
+                    self._polls_awaiting_restore.add(session_id)
+                    return False
                 if turn_status is None or turn_status[0] != "terminal":
                     logger.warning(
                         "Preserving OpenCode poll %s because reconcile_start_attempt_not_written "
