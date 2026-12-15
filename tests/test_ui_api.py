@@ -334,9 +334,7 @@ def test_opencode_empty_hub_projection_does_not_poison_direct_cache(monkeypatch)
         ),
     )
     monkeypatch.setattr(opencode_client_manager, "lease_opencode_server", lease_via(_FakeServerManager.get_instance))
-    monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value=set()))
-    monkeypatch.setattr(api, "_read_opencode_custom_provider_ids", AsyncMock(return_value=set()))
-    monkeypatch.setattr(api, "_read_opencode_user_model_index", AsyncMock(return_value={}))
+    monkeypatch.setattr(api, "_read_opencode_user_config", AsyncMock(return_value=SimpleNamespace(providers={})))
 
     hub_result = asyncio.run(
         api.opencode_options_async("/tmp/workspace", model_hub_models={})
@@ -592,7 +590,11 @@ def test_opencode_options_filters_unconfigured_provider_models(monkeypatch, tmp_
     assert result["data"]["models"]["default"] == {}
 
 
-def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_path):
+@pytest.mark.parametrize("v2_first", [None, False, True], ids=["legacy", "mixed", "mixed-reversed"])
+def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_path, v2_first):
+    # A concurrent config replacement must not combine the first document's
+    # grant with a later model list. Static single-layer fixtures missed this.
+    from pathlib import Path
     import config.v2_compat as v2_compat
     import modules.agents.opencode as opencode_module
 
@@ -634,17 +636,24 @@ def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_
 
     config_path = tmp_path / ".config" / "opencode" / "opencode.json"
     config_path.parent.mkdir(parents=True)
-    config_path.write_text(
-        json.dumps(
-            {
-                "provider": {
-                    "poe": {"options": {"apiKey": "sk-poe"}},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    layers = {
+        "provider": {"poe": {"options": {"apiKey": "sk-poe"}, "models": {"local": {"name": "V1"}}}},
+        "providers": {"poe": {"models": {"local": {"name": "V2"}}}},
+    }
+    if v2_first is None:
+        del layers["providers"]
+    elif v2_first:
+        layers = dict(reversed(layers.items()))
+    config_path.write_text(json.dumps(layers), encoding="utf-8")
+    read_text = Path.read_text
 
+    def replace_after_read(path, *args, **kwargs):
+        content = read_text(path, *args, **kwargs)
+        if path == config_path:
+            path.write_text("{}", encoding="utf-8")
+        return content
+
+    monkeypatch.setattr(Path, "read_text", replace_after_read)
     monkeypatch.setattr(api, "_OPENCODE_OPTIONS_CACHE", {})
     monkeypatch.setattr(api.V2Config, "load", staticmethod(lambda: object()))
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
@@ -670,6 +679,7 @@ def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_
 
     providers = result["data"]["models"]["providers"]
     assert [p["id"] for p in providers] == ["poe"]
+    assert providers[0]["models"]["local"]["name"] == ("V1" if v2_first is None else "V2")
     assert result["data"]["models"]["default"] == {}
 
 

@@ -74,6 +74,11 @@ class OpenCodeConfigProbeResult:
     existing_paths: list[Path] = field(default_factory=list)
     errors: list[tuple[Path, str]] = field(default_factory=list)
 
+    @property
+    def providers(self) -> Dict[str, Dict[str, Any]]:
+        """Direct read view only. Writes and Hub import need the original namespaces."""
+        return iter_opencode_config_providers(self.config)
+
 
 class OpenCodeRuntimeConfigInvalidError(RuntimeError):
     """The inherited OpenCode runtime override cannot be safely managed."""
@@ -935,7 +940,7 @@ def iter_opencode_config_providers(config: Any) -> Dict[str, Dict[str, Any]]:
     if not isinstance(config, dict):
         return {}
     merged: Dict[str, Dict[str, Any]] = {}
-    for key in ("provider", "providers"):
+    for key, _ in _PROVIDER_NAMESPACES:
         block = config.get(key)
         if not isinstance(block, dict):
             continue
@@ -1145,6 +1150,18 @@ def normalize_opencode_model_entry(model_info: Dict[str, Any]) -> Dict[str, Any]
     return entry
 
 
+def opencode_provider_models(provider_config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Include built-in overrides as well as models created by the user."""
+    models = provider_config.get("models")
+    if not isinstance(models, dict):
+        return {}
+    return {
+        model_id: normalize_opencode_model_entry(model_info)
+        for model_id, model_info in models.items()
+        if isinstance(model_id, str) and isinstance(model_info, dict)
+    }
+
+
 def _is_vibe_user_model(model_id: str, model_info: Dict[str, Any]) -> bool:
     meta = model_info.get(_CUSTOM_PROVIDER_META_KEY)
     if isinstance(meta, dict) and meta.get("user_model") is True:
@@ -1173,24 +1190,10 @@ def read_opencode_provider_user_models(
 
     active_logger = logger_instance or logger
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
-    if probe.config is None:
-        return {}
-    provider_map = iter_opencode_config_providers(probe.config)
-    if not provider_map:
-        return {}
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
-        return {}
-    models = provider_config.get("models")
-    if not isinstance(models, dict):
-        return {}
-    out: Dict[str, Dict[str, Any]] = {}
-    for model_id, model_info in models.items():
-        if not isinstance(model_id, str) or not isinstance(model_info, dict):
-            continue
-        if _is_vibe_user_model(model_id, model_info):
-            out[model_id] = normalize_opencode_model_entry(model_info)
-    return out
+    return {
+        mid: model for mid, model in opencode_provider_models(probe.providers.get(provider_id, {})).items()
+        if _is_vibe_user_model(mid, model)
+    }
 
 
 def read_opencode_custom_providers(
@@ -1200,19 +1203,10 @@ def read_opencode_custom_providers(
 ) -> Dict[str, Dict[str, Any]]:
     active_logger = logger_instance or logger
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
-    if probe.config is None:
-        return {}
-    provider_map = iter_opencode_config_providers(probe.config)
-    if not provider_map:
-        return {}
-    out: Dict[str, Dict[str, Any]] = {}
-    for provider_id, provider_config in provider_map.items():
-        if not isinstance(provider_id, str) or not isinstance(provider_config, dict):
-            continue
-        if get_opencode_custom_provider_adapter(provider_id, provider_config) is None:
-            continue
-        out[provider_id] = provider_config
-    return out
+    return {
+        pid: provider for pid, provider in probe.providers.items()
+        if get_opencode_custom_provider_adapter(pid, provider) is not None
+    }
 
 
 def is_opencode_custom_provider(
@@ -1636,12 +1630,6 @@ def read_opencode_provider_base_url(
 
     active_logger = logger_instance or logger
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
-    if probe.config is None:
-        return None
-    provider_map = iter_opencode_config_providers(probe.config)
-    provider_config = provider_map.get(provider_id)
-    if not isinstance(provider_config, dict):
-        return None
-    options = opencode_provider_settings(provider_config)
+    options = opencode_provider_settings(probe.providers.get(provider_id))
     value = options.get("baseURL")
     return value if isinstance(value, str) and value.strip() else None
