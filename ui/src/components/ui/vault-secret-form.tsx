@@ -1394,28 +1394,28 @@ export const VaultSecretForm: React.FC<{
       {staticSource === 'text' ? (
         <div className="flex flex-col gap-2">
           <div className="flex items-start gap-2">
-            {isSingleTotp ? valueInput : (
-              <VaultGenerateControl
-                recipe={recipe}
-                onRecipeChange={(next) => {
-                  setRecipe(next);
-                  setRecipeChanged(true);
-                }}
-                onValue={(next) => {
-                  setValueFromGenerator(true);
-                  setStaticValue(next);
-                }}
-                open={generatorOpen === 'value'}
-                onOpenChange={(open) => setGeneratorOpen(open ? 'value' : null)}
-                labelled
-                showLabel={!value}
-                suggested={Boolean(specRecipe) && !specRecipeField}
-                suggestionAdjusted={Boolean(specPreset?.adjusted) && !recipeChanged}
-                disabled={submitting}
-              >
-                {valueInput}
-              </VaultGenerateControl>
-            )}
+            {/* Always mounted: a 2FA value hides the generator, so typing otpauth:// never remounts the input. */}
+            <VaultGenerateControl
+              hidden={isSingleTotp}
+              recipe={recipe}
+              onRecipeChange={(next) => {
+                setRecipe(next);
+                setRecipeChanged(true);
+              }}
+              onValue={(next) => {
+                setValueFromGenerator(true);
+                setStaticValue(next);
+              }}
+              open={generatorOpen === 'value'}
+              onOpenChange={(open) => setGeneratorOpen(open ? 'value' : null)}
+              labelled
+              showLabel={!value}
+              suggested={Boolean(specRecipe) && !specRecipeField}
+              suggestionAdjusted={Boolean(specPreset?.adjusted) && !recipeChanged}
+              disabled={submitting}
+            >
+              {valueInput}
+            </VaultGenerateControl>
             {isSingleTotp ? (
               <VaultTotpQrButton
                 disabled={formBusy}
@@ -1615,26 +1615,23 @@ export const VaultSecretForm: React.FC<{
                   <VaultGeneratedBadge />
                 ) : undefined
               }
-              wrapValue={
-                isTotp
-                  ? undefined
-                  : (input) => (
-                      <VaultGenerateControl
-                        recipe={row.recipe ?? rowPreset(row, index)}
-                        onRecipeChange={(next) => patchFieldRow(row.id, { recipe: next })}
-                        // Only the value: the settings were already set by onRecipeChange in the same tick.
-                        onValue={(next) => patchFieldRow(row.id, { value: next, generated: true, valueTouched: true })}
-                        open={generatorOpen === row.id}
-                        onOpenChange={(open) => setGeneratorOpen(open ? row.id : null)}
-                        triggerOutside
-                        suggested={!row.recipe && Boolean(specRecipe) && rowPreset(row, index) === specRecipe}
-                        suggestionAdjusted={!row.recipe && Boolean(specPreset?.adjusted) && rowPreset(row, index) === specRecipe}
-                        disabled={submitting}
-                      >
-                        {input}
-                      </VaultGenerateControl>
-                    )
-              }
+              wrapValue={(input) => (
+                <VaultGenerateControl
+                  hidden={isTotp}
+                  recipe={row.recipe ?? rowPreset(row, index)}
+                  onRecipeChange={(next) => patchFieldRow(row.id, { recipe: next })}
+                  // Only the value: the settings were already set by onRecipeChange in the same tick.
+                  onValue={(next) => patchFieldRow(row.id, { value: next, generated: true, valueTouched: true })}
+                  open={generatorOpen === row.id}
+                  onOpenChange={(open) => setGeneratorOpen(open ? row.id : null)}
+                  triggerOutside
+                  suggested={!row.recipe && Boolean(specRecipe) && rowPreset(row, index) === specRecipe}
+                  suggestionAdjusted={!row.recipe && Boolean(specPreset?.adjusted) && rowPreset(row, index) === specRecipe}
+                  disabled={submitting}
+                >
+                  {input}
+                </VaultGenerateControl>
+              )}
               onSetDefault={() => setDefaultFieldIndex(index)}
               remove={{
                 label: t('vaults.fields.remove', { field: label }),

@@ -635,7 +635,7 @@ export function VaultSecretFieldsEditor({
                 placeholder: isTotp ? t('vaults.totp.inputPlaceholder') : t('vaults.fields.replacePlaceholder'),
                 onChange: (next) => {
                   setDraft(field, next, false);
-                  autoSavedFieldType(field, renamingRow ? defaultLabel : '', next);
+                  autoSavedFieldType(field, renamingRow && defaultLabel !== defaultField ? defaultLabel : '', next);
                 },
                 forceReveal: !isTotp && generatorOpen === field,
                 generated: !isTotp && Boolean(draft) && generated.has(field),
@@ -696,23 +696,20 @@ export function VaultSecretFieldsEditor({
                   <VaultGeneratedBadge />
                 ) : undefined
               }
-              wrapValue={
-                isTotp
-                  ? undefined
-                  : (input) => (
-                      <VaultGenerateControl
-                        recipe={recipes.get(field) ?? DEFAULT_PASSWORD_RECIPE}
-                        onRecipeChange={(next) => updateRecipes(new Map(recipesRef.current).set(field, next))}
-                        onValue={(next) => setDraft(field, next, true)}
-                        open={generatorOpen === field}
-                        onOpenChange={(open) => setGeneratorOpen(open ? field : null)}
-                        triggerOutside
-                        disabled={fieldMutationLocked}
-                      >
-                        {input}
-                      </VaultGenerateControl>
-                    )
-              }
+              wrapValue={(input) => (
+                <VaultGenerateControl
+                  hidden={isTotp}
+                  recipe={recipes.get(field) ?? DEFAULT_PASSWORD_RECIPE}
+                  onRecipeChange={(next) => updateRecipes(new Map(recipesRef.current).set(field, next))}
+                  onValue={(next) => setDraft(field, next, true)}
+                  open={generatorOpen === field}
+                  onOpenChange={(open) => setGeneratorOpen(open ? field : null)}
+                  triggerOutside
+                  disabled={fieldMutationLocked}
+                >
+                  {input}
+                </VaultGenerateControl>
+              )}
               remove={isDefault ? undefined : {
                 label: t('vaults.fields.remove', { field }),
                 confirm: <VaultFieldRemoveConfirm field={field} revokesGrants />,
@@ -778,26 +775,23 @@ export function VaultSecretFieldsEditor({
                 <VaultGeneratedBadge />
               ) : undefined
             }
-            wrapValue={
-              totpSupported && newFieldType === 'totp'
-                ? undefined
-                : (input) => (
-                    <VaultGenerateControl
-                      recipe={newRecipe}
-                      onRecipeChange={setNewRecipe}
-                      onValue={(next) => {
-                        setNewValue(next);
-                        setNewGenerated(true);
-                      }}
-                      open={generatorOpen === NEW_FIELD}
-                      onOpenChange={(open) => setGeneratorOpen(open ? NEW_FIELD : null)}
-                      triggerOutside
-                      disabled={fieldMutationLocked}
-                    >
-                      {input}
-                    </VaultGenerateControl>
-                  )
-            }
+            wrapValue={(input) => (
+              <VaultGenerateControl
+                hidden={totpSupported && newFieldType === 'totp'}
+                recipe={newRecipe}
+                onRecipeChange={setNewRecipe}
+                onValue={(next) => {
+                  setNewValue(next);
+                  setNewGenerated(true);
+                }}
+                open={generatorOpen === NEW_FIELD}
+                onOpenChange={(open) => setGeneratorOpen(open ? NEW_FIELD : null)}
+                triggerOutside
+                disabled={fieldMutationLocked}
+              >
+                {input}
+              </VaultGenerateControl>
+            )}
             remove={{ label: t('vaults.fields.discardNew'), onRemove: discardNewField }}
             // An empty new row is skipped by Save only while nothing else changed; then its blank
             // name is no error, and leaving it says nothing (and moves nothing). Once it blocks Save

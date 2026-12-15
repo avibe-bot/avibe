@@ -939,4 +939,30 @@ describe('2FA auto-detection', () => {
     change('Value for username', uri);
     expect(screen.queryByRole('button', { name: en.vaults.totp.toggleAria })).toBeNull();
   });
+  // Switching the type must not remount the value input: it would drop keyboard focus mid-typing.
+  it.each(['New field value', 'Value for username'])('keeps keyboard focus in %s while the 2FA mark switches on and off', (label) => {
+    totpEditor();
+    if (label === 'New field value') {
+      addField();
+      change(newFieldName, 'recovery');
+    }
+    const input = inputLabeled(label);
+    input.focus();
+    fireEvent.change(input, { target: { value: 'otpauth://totp/' } });
+    expect(isTotp(label)).toBe(true);
+    expect(inputLabeled(label)).toBe(input);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: 'otpauth:/' } });
+    expect(isTotp(label)).toBe(false);
+    expect(inputLabeled(label)).toBe(input);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('does not switch an un-renamed saved default field named totp when a plain value is typed', () => {
+    totpEditor({ ...secret, default_field: 'totp', fields: ['totp', 'username'] });
+    change('Value for totp', 'plain-value');
+    expect(isTotp('Value for totp')).toBe(false);
+    change('Value for totp', uri);
+    expect(isTotp('Value for totp')).toBe(true);
+  });
 });

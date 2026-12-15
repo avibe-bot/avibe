@@ -1050,4 +1050,36 @@ describe('2FA auto-detection', () => {
     await waitFor(() => expect(api.createVaultSecret).toHaveBeenCalledOnce());
     expect(api.createVaultSecret.mock.calls[0][0].field_types).toEqual({ totp: 'totp' });
   });
+  // Switching the type must not remount the value input: it would drop keyboard focus mid-typing.
+  it('keeps keyboard focus in the single value while the 2FA mark switches on and off', async () => {
+    render(form(<VaultSecretForm fixedName="ACME_LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    const input = valueBox();
+    input.focus();
+    fireEvent.change(input, { target: { value: 'otpauth://totp/' } });
+    expect(marked()).toBe(true);
+    expect(valueBox()).toBe(input);
+    expect(input.isConnected).toBe(true);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: 'otpauth:/' } });
+    expect(marked()).toBe(false);
+    expect(valueBox()).toBe(input);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('keeps keyboard focus in a field row while the 2FA mark switches on and off', async () => {
+    render(form(<VaultSecretForm fixedName="LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    applyTemplate('Login + 2FA');
+    await waitFor(() => expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('true'));
+    const input = screen.getByLabelText('Value for username') as HTMLInputElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: 'otpauth://totp/' } });
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByLabelText('Value for username')).toBe(input);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: 'otpauth:/' } });
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByLabelText('Value for username')).toBe(input);
+    expect(document.activeElement).toBe(input);
+  });
 });

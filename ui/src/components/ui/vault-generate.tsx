@@ -185,6 +185,7 @@ export function VaultGenerateControl({
   suggestionAdjusted = false,
   disabled = false,
   triggerOutside = false,
+  hidden = false,
 }: {
   children: React.ReactNode;
   recipe: GenerateRecipe;
@@ -202,6 +203,8 @@ export function VaultGenerateControl({
   disabled?: boolean;
   /** Put the control beside the field instead of inside it (a field row, whose input has its eye). */
   triggerOutside?: boolean;
+  /** The generator is off for now (a 2FA value). The field stays mounted where it is, so it keeps focus. */
+  hidden?: boolean;
 }) {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
@@ -210,7 +213,11 @@ export function VaultGenerateControl({
   React.useLayoutEffect(() => {
     const anchor = anchorRef.current;
     const suffix = suffixRef.current;
-    if (!anchor || !suffix) return;
+    if (!anchor) return;
+    if (hidden || !suffix) {
+      anchor.style.removeProperty('--vault-gen-inset');
+      return;
+    }
     // right-1 offset + the control + a gap before it.
     const update = () => anchor.style.setProperty('--vault-gen-inset', `${suffix.offsetWidth + 8}px`);
     update();
@@ -218,7 +225,7 @@ export function VaultGenerateControl({
     const observer = new ResizeObserver(update);
     observer.observe(suffix);
     return () => observer.disconnect();
-  }, [triggerOutside]);
+  }, [triggerOutside, hidden]);
   const name = recipe.type === 'password' ? t('vaults.generate.password') : t('vaults.generate.key');
   const generate = (next: GenerateRecipe) => onValue(generateSecretValue(next));
   const trigger = (
@@ -249,7 +256,7 @@ export function VaultGenerateControl({
   };
   return (
     <Popover
-      open={open}
+      open={!hidden && open}
       onOpenChange={(next) => {
         if (next && !open) {
           if (isMobile) anchorRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -265,17 +272,20 @@ export function VaultGenerateControl({
         <PopoverAnchor asChild>
           <div ref={anchorRef} className="flex min-w-0 flex-1 scroll-mt-4 items-center gap-1.5">
             <div className="relative min-w-0 flex-1">{children}</div>
-            {trigger}
+            {hidden ? null : trigger}
           </div>
         </PopoverAnchor>
       ) : (
         <PopoverAnchor asChild>
           <div
             ref={anchorRef}
-            className="group/gen relative min-w-0 flex-1 scroll-mt-4 [&>input]:pr-[var(--vault-gen-inset,3rem)] [&>textarea]:pr-[var(--vault-gen-inset,3rem)]"
+            className={cn(
+              'group/gen relative min-w-0 flex-1 scroll-mt-4',
+              !hidden && '[&>input]:pr-[var(--vault-gen-inset,3rem)] [&>textarea]:pr-[var(--vault-gen-inset,3rem)]',
+            )}
           >
             {children}
-            <div ref={suffixRef} className="absolute inset-y-0 right-1 flex items-center">{trigger}</div>
+            {hidden ? null : <div ref={suffixRef} className="absolute inset-y-0 right-1 flex items-center">{trigger}</div>}
           </div>
         </PopoverAnchor>
       )}
