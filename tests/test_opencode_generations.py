@@ -1839,6 +1839,7 @@ def test_a_reenabled_backend_leaves_a_legacy_server_another_runtime_here_owns(is
         new = _runtime()
         new.durable_poll_generations = lambda: {"ses_restored": None}
         await new.ensure_adopted(spec)
+        await old._generations.settled()
         return old.generations(), new.generations()
 
     old, new = asyncio.run(scenario())

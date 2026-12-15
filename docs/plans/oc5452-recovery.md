@@ -35,3 +35,33 @@ This PR addresses two defects identified in post-landing review of #5452 while k
   - F3: dead vs live controller/process, offline completed (reply & error, single delivery), offline interrupted (user-only, tool-calls, in-progress, post-assistant steer), replacement with unknown status (deferred), live adopted process (busy = no false idle, idle unfinished = bounded settlement), restart vs explicit stop, force-stop rebind without execution evidence, V1 and V2 compatibility.
   - F6: `_normalize_v2_parts` with `name` -> `tool` (with and without `state`), preserving explicit `tool`, live and restored `OpenCodePollLoop` tool formatting/streaming, `_has_pending_question_tool` guard, and real OpenCode 2.0.32 integration.
 - Existing OpenCode test suite and `ruff check` on changed Python files.
+
+---
+
+## Round 2 Recovery — PR 1 Change Contract (F1 A + B + C)
+
+### Scope
+
+Fixes dead-generation OpenCode V2 steer reconciliation when the original generation exited and an idle replacement generation is used for read-only settlement:
+
+- **Owning files**:
+  - `modules/agents/opencode/v2_client.py`: narrow V2 pending inbox read (`list_pending_inbox_items`), exact item matcher (`match_pending_inbox_item_id`), and exact-ID delete (`cancel_pending_inbox_item` -> `DELETE /api/session/:sessionID/inbox/:inboxID`).
+  - `modules/agents/opencode/agent.py`: dead-generation V2 steer reconciliation & inbox cleanup inside `session_lock` with idle re-verification.
+  - `core/session_turns.py`: off-loop, turn-indexed `accepted_steer_attempt_ids_for_turn_async` helper to identify already-accepted steers belonging specifically to the restoring Turn.
+  - `tests/test_opencode_v2_recovery_f3_f6.py`: realistic boundary regressions for F1 A, B, C, unknown/malformed/error evidence, busy race, already-accepted inbox steers, unrelated inbox item preservation, and V1 non-regression.
+
+### Invariants
+
+1. **Original gone + replacement verified idle inside `session_lock` only**:
+   - Re-verify `get_session_status` is idle inside `session_lock` before reading/cancelling inbox or returning negative evidence. If busy/retry or status check fails, defer without mutating inbox or returning `NOT_ACTIVE`.
+   - Preserve V1 (`PROTOCOL_V1`) semantics unchanged.
+2. **Direction A — Complete negative evidence vs unknown/error**:
+   - Only when V2 `list_pending_inbox_items` succeeds with a well-formed list (and `find_pending_attempt` does not report a match) AND the attempt is absent from complete post-baseline `/message` history, return `SteerOutcome.NOT_ACTIVE` so `_finish_steer` moves the unreceived delivery to `queued` (never accepted twice, never wedged in `reconciling_steer`).
+   - On HTTP error, 404, timeout, or malformed `/inbox` payload, return `SteerOutcome.UNKNOWN` and defer (no blind replay).
+3. **Direction B — Exact-ID V2 `/inbox` cancellation without touching unrelated items**:
+   - For an unresolved steer found unconsumed in `/inbox`: call `DELETE /api/session/:sessionID/inbox/:inboxID` for that exact ID only, then verify via `/inbox` and `/message` that it is neither still pending nor consumed. Only on verified cancellation return `SteerOutcome.NOT_ACTIVE` -> `queued`.
+   - For an already-accepted steer belonging specifically to `logical_turn_id` (queried via `accepted_steer_attempt_ids_for_turn_async`) still pending in `/inbox`: cancel that exact `inboxID` so it cannot contaminate the next Turn, do NOT re-queue/replay it, and force the Turn to settle as interrupted (never falsely completed with a pre-steer reply).
+4. **Direction C — Unanswered inbox steer blocks false `completed`**:
+   - If any accepted steer for `logical_turn_id` remains pending/unanswered in `/inbox` (whether already accepted before restart or uncancelled during reconciliation), `last_completed_is_terminal` is forced `False` so the pre-steer reply is never falsely emitted as completing the Turn.
+5. **No direct native DB writes, no new FSM, no sync IO on the controller event loop**.
+

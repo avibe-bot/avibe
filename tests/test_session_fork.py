@@ -14,6 +14,7 @@ from core.services.session_fork import (
     SessionForkError,
     SourceMessageAnchor,
     fork_anchor_is_terminal_agent_output,
+    fork_metadata_from_request,
     fork_metadata_from_session_metadata,
     fork_source_has_agent_output_after_anchor,
     fork_source_state,
@@ -86,7 +87,9 @@ def _seed_source_session(db_path: Path, tmp_path: Path, *, backend: str = "codex
         engine.dispose()
 
 
-def _seed_started_delivery(conn, *, scope_id: str, session_id: str, text: str) -> str:
+def _seed_started_delivery(
+    conn, *, scope_id: str, session_id: str, text: str, backend: str = "codex", materialize: bool = True,
+) -> str:
     delivery_id = message_deliveries.new_delivery_id()
     turn_id = message_deliveries.new_turn_id()
     attempt_id = message_deliveries.new_attempt_id()
@@ -111,11 +114,13 @@ def _seed_started_delivery(conn, *, scope_id: str, session_id: str, text: str) -
         conn,
         turn_id=turn_id,
         session_id=session_id,
-        backend="codex",
+        backend=backend,
         deliveries=[delivery],
         dispatch_text=text,
         attempt_id=attempt_id,
     )
+    if not materialize:
+        return turn_id
     assert message_deliveries.bind_native_start(
         conn,
         turn_id,
@@ -546,6 +551,231 @@ def _seed_opencode_messages(
             )
 
 
+@pytest.mark.parametrize("materialize", [True, False])
+def test_opencode_v1_fork_anchors_on_native_start_even_after_a_steered_reply(tmp_path, monkeypatch, materialize):
+    # MESSAGE-DELIVERY-334: a completed reply alone does not end the active Turn.
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "vibe.sqlite"
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    scope = _source_scope(db, source)
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            turn = _seed_started_delivery(
+                conn, scope_id=scope, session_id=source, text="start", backend="opencode", materialize=materialize,
+            )
+            attempt = conn.execute(
+                select(session_turns.c.start_attempt_id).where(session_turns.c.id == turn)
+            ).scalar_one()
+    finally:
+        engine.dispose()
+    _seed_opencode_messages(tmp_path, "thread-source", ["user", "assistant", "user", "assistant", "user"])
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        conn.execute("UPDATE part SET id=? WHERE message_id='oc-msg-3'", ("prt_" + attempt.removeprefix("atm_"),))
+
+    result = reserve_forked_session(source_session_id=source, db_path=db)
+    assert result.fork.opencode_fork_message_id == "oc-msg-3"
+
+
+@pytest.mark.parametrize(
+    ("roles", "prior_count", "started_at", "expected"),
+    [
+        (["user", "user"], 1, 0.002, "oc-msg-2"),
+        (["user", "assistant", "user"], 2, 0.003, "oc-msg-3"),
+        (["user", "assistant", "user", "assistant", "user"], 2, 0.003, "oc-msg-3"),
+        (["user", "user"], 0, 0.001, "oc-msg-1"),
+        # V1 can continue after a failed snapshot. Older messages still predate this poll.
+        (["user", "assistant", "user"], 0, 0.003, "oc-msg-3"),
+    ],
+)
+def test_opencode_im_fork_uses_pre_prompt_history_without_an_attempt(
+    tmp_path, monkeypatch, roles, prior_count, started_at, expected,
+):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "vibe.sqlite"
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    _seed_opencode_messages(tmp_path, "thread-source", roles)
+    if len(roles) == 3:
+        with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+            conn.execute(
+                "UPDATE message SET data=? WHERE id='oc-msg-2'",
+                (json.dumps({"role": "assistant", "finish": "tool-calls", "time": {"completed": 2}}),),
+            )
+    sessions = SQLiteSessionsService(db)
+    try:
+        sessions.upsert_active_poll({
+            "opencode_session_id": "thread-source",
+            "started_at": started_at,
+            "baseline_message_ids": [f"oc-msg-{i}" for i in range(1, prior_count + 1)],
+        })
+        result = reserve_forked_session(source_session_id=source, db_path=db, trim_latest_running_turn=True)
+        assert result.fork.opencode_fork_message_id == expected
+    finally:
+        sessions.close()
+
+
+@pytest.mark.parametrize("poll_protocol", [None, "v2"])
+def test_opencode_upgrade_bounded_poll_keeps_users_before_v1_checkpoint(tmp_path, monkeypatch, poll_protocol):
+    from types import SimpleNamespace
+
+    from modules.agents.opencode.session import OpenCodeSessionManager
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "vibe.sqlite"
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    _seed_opencode_messages(tmp_path, "thread-source", ["user", "assistant"])
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            checkpoint = {"protocol": "v1", "native_session_id": "thread-source", "last_completed_message_id": "oc-msg-2"}
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == source).values(
+                metadata_json=json.dumps({"opencode_continuity": checkpoint}),
+            ))
+    finally:
+        engine.dispose()
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT)")
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('thread-source', ?, ?, ?, '{}')",
+            [(1, "oc-msg-1", "user"), (2, "oc-msg-2", "assistant"), (3, "oc-msg-3", "user")],
+        )
+    sessions = SQLiteSessionsService(db)
+    try:
+        # V2 stops its pre-prompt read at the last completed assistant.
+        sessions.upsert_active_poll({
+            "opencode_session_id": "thread-source", "started_at": 0.003, "baseline_message_ids": ["oc-msg-2"],
+            "processing_indicator": {"opencode_protocol": poll_protocol} if poll_protocol else {},
+        })
+        result = reserve_forked_session(source_session_id=source, db_path=db, trim_latest_running_turn=True)
+    finally:
+        sessions.close()
+    if poll_protocol:
+        # The serving poll knows the new protocol before the first V2 settlement.
+        assert result.fork.opencode_fork_message_id == "oc-msg-3"
+    manager = OpenCodeSessionManager(SimpleNamespace(), "opencode")
+    assert asyncio.run(manager._resolve_running_fork_point(
+        SimpleNamespace(protocol="v2"), "thread-source", str(tmp_path), result.fork.to_metadata(),
+    )) == (True, "oc-msg-3")
+
+
+def test_opencode_claimed_start_keeps_interrupted_history_until_native_part_exists(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from config import paths
+    from modules.agents.opencode.session import OpenCodeSessionManager
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    db = paths.get_sqlite_state_path()
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    scope = _source_scope(db, source)
+    _seed_opencode_messages(tmp_path, "thread-source", ["user", "assistant", "user"])
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            messages_service.append(
+                conn, scope_id=scope, session_id=source, platform="avibe", author="agent",
+                message_type="result", text="interrupted",
+            )
+            turn = _seed_started_delivery(
+                conn, scope_id=scope, session_id=source, text="new", backend="opencode", materialize=False,
+            )
+            attempt = conn.execute(
+                select(session_turns.c.start_attempt_id).where(session_turns.c.id == turn)
+            ).scalar_one()
+    finally:
+        engine.dispose()
+    result = reserve_forked_session(source_session_id=source, db_path=db)
+    fork = fork_metadata_from_session_metadata(_fork_metadata(db, result.session_id))
+    assert fork == fork_metadata_from_request({"session_fork": result.fork.to_metadata()})
+    assert fork_source_state(fork).anchor_is_terminal_agent_output
+    manager = OpenCodeSessionManager(SimpleNamespace(), "opencode")
+
+    def resolve():
+        return asyncio.run(
+            manager._resolve_running_fork_point(SimpleNamespace(protocol="v1"), "thread-source", str(tmp_path), fork)
+        )
+
+    assert resolve() == (True, None)
+    # Even after the poll disappears, the original claimed input is still the boundary.
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        for index, role in enumerate(["user", "assistant", "user"], start=4):
+            part = "prt_" + attempt.removeprefix("atm_") if index == 4 else f"part-{index}"
+            conn.execute("INSERT INTO message VALUES (?, ?)", (f"oc-msg-{index}", json.dumps({"role": role})))
+            conn.execute("INSERT INTO part VALUES (?, 'thread-source', ?, ?, '{}')", (part, f"oc-msg-{index}", index))
+    assert resolve() == (True, "oc-msg-4")
+
+
+@pytest.mark.parametrize("outcome", ["interrupted", "failed"])
+def test_opencode_v2_fork_keeps_settled_history_until_queued_input_lands(tmp_path, monkeypatch, outcome):
+    from types import SimpleNamespace
+
+    from modules.agents.opencode.session import OpenCodeSessionManager
+    from modules.agents.opencode.v2_client import OpenCodeForkBoundaryUnavailableError
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "vibe.sqlite"
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    scope = _source_scope(db, source)
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            messages_service.append(
+                conn, scope_id=scope, session_id=source, platform="avibe", author="user",
+                message_type="user", text="queued input",
+            )
+    finally:
+        engine.dispose()
+    native = tmp_path / "opencode" / "opencode.db"
+    native.parent.mkdir()
+    with sqlite3.connect(native) as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT)")
+        events = [
+            ("model-switched", {}),
+            ("user", {}),
+            ("assistant", {"time": {"completed": 1}, "finish": "stop"}),
+            ("user", {}),
+            ("idle", {"outcome": outcome}),
+        ]
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('thread-source', ?, ?, ?, ?)",
+            [(seq, f"msg_{seq}", kind, json.dumps(data)) for seq, (kind, data) in enumerate(events)],
+        )
+
+    result = reserve_forked_session(source_session_id=source, db_path=db)
+    fork = fork_metadata_from_session_metadata(_fork_metadata(db, result.session_id))
+    assert fork and fork["trim_latest_running_turn"]
+    assert fork == fork_metadata_from_request({"session_fork": result.fork.to_metadata()})
+    manager = OpenCodeSessionManager(SimpleNamespace(), "opencode")
+
+    def resolve():
+        return asyncio.run(
+            manager._resolve_running_fork_point(SimpleNamespace(protocol="v2"), "thread-source", str(tmp_path), fork)
+        )
+
+    # The native API excludes the boundary row. Keep the idle itself so a
+    # second fork from the child's first running turn still sees the prior turn.
+    assert resolve() == (True, None)
+    with sqlite3.connect(native) as conn:
+        conn.execute("INSERT INTO session_message VALUES ('thread-source', 5, 'msg_5', 'user', '{}')")
+    assert resolve() == (True, "msg_5")
+    with sqlite3.connect(native) as conn:
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('thread-source', ?, ?, ?, '{}')",
+            [(6, "msg_6", "assistant"), (7, "msg_7", "idle")],
+        )
+    # The queued follow-up can also finish before the child is first used.
+    assert resolve() == (True, "msg_5")
+    with sqlite3.connect(native) as conn:
+        conn.execute("DELETE FROM session_message WHERE id='msg_4'")
+    with pytest.raises(OpenCodeForkBoundaryUnavailableError):
+        resolve()
+
+
 def test_reserve_forked_opencode_running_fork_records_frozen_native_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -780,6 +1010,7 @@ def test_reserve_forked_session_clears_stale_fork_boundaries(
                         {
                             "created_via": "session_fork",
                             "fork_opencode_message_id": "stale-oc-msg",
+                            "fork_opencode_after_idle_id": "stale-idle",
                             "fork_opencode_fork_empty_history": True,
                             "fork_opencode_boundary_from_active_run": True,
                             "fork_source_context_seq": 7,
@@ -803,6 +1034,7 @@ def test_reserve_forked_session_clears_stale_fork_boundaries(
 
     metadata = json.loads(forked["metadata_json"])
     assert "fork_opencode_message_id" not in metadata
+    assert "fork_opencode_after_idle_id" not in metadata
     assert "fork_opencode_fork_empty_history" not in metadata
     assert "fork_opencode_boundary_from_active_run" not in metadata
     assert "fork_source_context_seq" not in metadata

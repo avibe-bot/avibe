@@ -275,6 +275,18 @@ class RuntimeDeliveryObservation:
     outage_route: tuple[str, str] | None = None
 
 
+def _is_watch_report_row(row: Mapping[str, Any]) -> bool:
+    if row["run_type"] != "watch":
+        return False
+    from storage.background import is_watch_failure_report
+
+    try:
+        metadata = json.loads(row["metadata_json"] or "{}")
+    except (ValueError, TypeError):
+        return False
+    return is_watch_failure_report("watch", metadata)
+
+
 def _start_replay_count(deliveries: list[dict[str, Any]]) -> int:
     counts: list[int] = []
     for delivery in deliveries:
@@ -2455,7 +2467,7 @@ class SessionTurnManager:
         ]
         if denied_remote:
             for delivery, reason in denied_remote:
-                cls._fail_denied_harness_reports(conn, delivery, reason)
+                cls._fail_unaccepted_reports(conn, delivery, reason)
                 if not cls._retire_delivery_not_written(
                     conn,
                     session_id,
@@ -2517,14 +2529,15 @@ class SessionTurnManager:
         return claimed
 
     @staticmethod
-    def _fail_denied_harness_reports(conn: Connection, delivery: dict[str, Any], reason: str) -> None:
-        """An access refusal is a failed failure-report handoff, not a user cancel.
+    def _fail_unaccepted_reports(
+        conn: Connection, delivery: dict[str, Any], reason: str, *, watch_only: bool = False,
+    ) -> None:
+        """A system refusal is a failed failure-report handoff, not a user cancel.
 
         Before retiring this exact Delivery, settle its report Runs in the same
         transaction. This preserves the owed notice without dispatching anything;
         the usual settlement predicate still honors a deliberate cancellation.
         """
-        from core.scheduled_tasks import is_watch_failure_report
         from storage.background import TEARDOWN_CONDEMNED_RUN_STATUSES, settle_agent_runs_for_turn_in_connection
 
         rows = conn.execute(
@@ -2534,15 +2547,10 @@ class SessionTurnManager:
         ).mappings()
         report_ids = []
         for row in rows:
-            if row["source_kind"] == "harness_failure_report" or row["run_type"] == "task_escalation":
+            if _is_watch_report_row(row) or (not watch_only and (
+                row["source_kind"] == "harness_failure_report" or row["run_type"] == "task_escalation"
+            )):
                 report_ids.append(row["id"])
-            elif row["run_type"] == "watch":
-                try:
-                    metadata = json.loads(row["metadata_json"] or "{}")
-                except (ValueError, TypeError):
-                    continue
-                if is_watch_failure_report("watch", metadata):
-                    report_ids.append(row["id"])
         if report_ids:
             settle_agent_runs_for_turn_in_connection(conn, report_ids, ok=False, error=reason)
 
@@ -2726,12 +2734,13 @@ class SessionTurnManager:
                 return True
         return False
 
-    @staticmethod
-    def _cancel_runs_for_retired_delivery(
-        conn: Connection,
-        delivery: dict[str, Any] | None,
+    @classmethod
+    def _settle_runs_for_retired_delivery(
+        cls, conn: Connection, delivery: dict[str, Any] | None, *, user_canceled: bool = False,
     ) -> list[str]:
-        """Make Delivery retirement and exact Run cancellation one transaction."""
+        """Settle in the retirement transaction. System retirement must not
+        erase a Watch report by stamping it as a user cancellation.
+        """
 
         if delivery is None or delivery.get("state") != "retired":
             return []
@@ -2739,6 +2748,8 @@ class SessionTurnManager:
             cancel_agent_runs_for_retired_deliveries_in_connection,
         )
 
+        if not user_canceled:
+            cls._fail_unaccepted_reports(conn, delivery, "watch_report_not_delivered", watch_only=True)
         return cancel_agent_runs_for_retired_deliveries_in_connection(
             conn,
             session_id=str(delivery["session_id"]),
@@ -2750,6 +2761,8 @@ class SessionTurnManager:
         cls,
         conn: Connection,
         delivery_id: str,
+        *,
+        user_canceled: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any] | None:
         delivery = delivery_store.record_definitive_attempt(
@@ -2757,7 +2770,7 @@ class SessionTurnManager:
             delivery_id,
             **kwargs,
         )
-        cls._cancel_runs_for_retired_delivery(conn, delivery)
+        cls._settle_runs_for_retired_delivery(conn, delivery, user_canceled=user_canceled)
         return delivery
 
     @classmethod
@@ -2841,7 +2854,7 @@ class SessionTurnManager:
             reason=reason,
         )
         if retired:
-            cls._cancel_runs_for_retired_delivery(
+            cls._settle_runs_for_retired_delivery(
                 conn,
                 delivery_store.get_delivery(conn, delivery_id),
             )
@@ -4863,6 +4876,7 @@ class SessionTurnManager:
                             expected_states=("interrupt_waiting",),
                             outcome="not_written",
                             next_state="retired",
+                            user_canceled=True,
                             receipt={"kind": "replacement_superseded_by_stop"},
                         )
                         if not terminalized.get("changed") or retired is None:
@@ -6687,6 +6701,7 @@ class SessionTurnManager:
                             retired = self._record_definitive_delivery_attempt(
                                 conn,
                                 str(initial["id"]),
+                                user_canceled=settled_by in (SETTLED_BY_STOPPED, SETTLED_BY_BACKEND_DISABLED),
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
                                 outcome="backend_refresh_failed",
@@ -6712,11 +6727,13 @@ class SessionTurnManager:
                             run_rows = list(
                                 conn.execute(
                                     select(
+                                        agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.metadata_json,
                                         agent_runs.c.status,
                                         agent_runs.c.cancel_requested,
                                     ).where(agent_runs.c.id.in_(run_ids))
                                 ).mappings()
                             )
+                        watch_reports = [row["id"] for row in run_rows if _is_watch_report_row(row)]
                         run_can_replay = len(run_rows) == len(run_ids) and all(
                             not bool(row["cancel_requested"])
                             and normalize_run_status(row["status"]) in {"queued", "running"}
@@ -6724,7 +6741,7 @@ class SessionTurnManager:
                         )
                         held_trial = any(delivery_store.no_automatic_unknown_start_replay(initial, turn_id) for initial in initial_batch)
                         replayed_unknown_start = bool(
-                            not held_trial
+                            not held_trial and not watch_reports
                             and session_status == "active"
                             and not turn.get("control_mode")
                             and run_can_replay
@@ -6772,7 +6789,7 @@ class SessionTurnManager:
                             retire_unwritten = str(initial["id"]) in forced_retire_ids
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
-                                self._fail_denied_harness_reports(conn, initial, reason)
+                                self._fail_unaccepted_reports(conn, initial, reason)
                             owned_run_terminal = False
                             run_ids = (
                                 []
@@ -6783,7 +6800,7 @@ class SessionTurnManager:
                                 run_rows = list(
                                     conn.execute(
                                         select(
-                                            agent_runs.c.status,
+                                            agent_runs.c.status, agent_runs.c.run_type, agent_runs.c.metadata_json,
                                             agent_runs.c.cancel_requested,
                                         ).where(
                                             agent_runs.c.id.in_(run_ids)
@@ -6799,12 +6816,18 @@ class SessionTurnManager:
                                         for row in run_rows
                                     )
                                 )
+                            # An automatic report has no person to press Retry.
+                            report_exhausted = bool(
+                                run_ids and receipt.get("requires_explicit_retry")
+                                and any(_is_watch_report_row(row) for row in run_rows)
+                            )
                             next_state = "queued"
-                            if retire_unwritten or session_status != "active" or owned_run_terminal:
+                            if retire_unwritten or session_status != "active" or owned_run_terminal or report_exhausted:
                                 next_state = "retired"
                             definitive = self._record_definitive_delivery_attempt(
                                 conn,
                                 str(initial["id"]),
+                                user_canceled=retire_unwritten and retire_unwritten_attempt_outcome == "canceled",
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
                                 outcome=(
@@ -9377,6 +9400,50 @@ class SessionTurnManager:
 
         return all_resolved
 
+    async def accepted_steer_attempt_ids_for_turn_async(
+        self,
+        turn_id: str,
+    ) -> list[str]:
+        """Return exact accepted steer attempt IDs belonging to one Turn, off-loop."""
+
+        if not turn_id:
+            return []
+
+        def _query() -> list[str]:
+            if not self._durable_schema_available():
+                return []
+            with self._sqlite_engine().connect() as conn:
+                rows = conn.execute(
+                    select(delivery_rows.c.delivery_history_json)
+                    .where(delivery_rows.c.turn_id == turn_id)
+                    .where(delivery_rows.c.turn_role == "steer")
+                ).all()
+            attempt_ids: list[str] = []
+            seen: set[str] = set()
+            for (raw_history,) in rows:
+                try:
+                    parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
+                except ValueError:
+                    parsed = {}
+                events = parsed.get("events") if isinstance(parsed, dict) else None
+                if not isinstance(events, list):
+                    continue
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    if (
+                        str(event.get("kind") or "") == "steer"
+                        and str(event.get("outcome") or "") == "accepted"
+                        and str(event.get("turn_id") or "") == turn_id
+                    ):
+                        aid = str(event.get("attempt_id") or "").strip()
+                        if aid and aid not in seen:
+                            seen.add(aid)
+                            attempt_ids.append(aid)
+            return attempt_ids
+
+        return await asyncio.to_thread(_query)
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 
@@ -9734,7 +9801,7 @@ class SessionTurnManager:
                             conn,
                             str(latest["id"]),
                         )
-                        self._cancel_runs_for_retired_delivery(conn, retired_delivery)
+                        self._settle_runs_for_retired_delivery(conn, retired_delivery)
                 else:
                     reservation = latest
             if retired:

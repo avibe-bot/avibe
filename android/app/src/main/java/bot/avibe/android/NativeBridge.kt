@@ -1,0 +1,200 @@
+package bot.avibe.android
+
+import android.os.Build
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.webkit.WebView
+import androidx.webkit.JavaScriptReplyProxy
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONException
+import org.json.JSONObject
+
+internal class NativeBridge(
+    private val webView: WebView,
+    private val instance: WebOrigin,
+    private val policy: NavigationPolicy,
+    private val canOpenExternal: () -> Boolean,
+    private val openExternal: (String) -> Boolean,
+    private val isForegroundInstance: () -> Boolean,
+    private val voice: VoiceCapture,
+    private val setUnreadCount: (Int) -> Unit,
+) {
+    private val capabilities = JSONObject().put("app", 1).put("haptics", 1).put("badge", 1).apply {
+        if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
+    }
+    private val metadata = JSONObject()
+        .put("contract", 1)
+        .put("platform", "android")
+        .put("shellVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        .put("capabilities", capabilities)
+    private var script: ScriptHandler? = null
+    private var replyToDocument: JavaScriptReplyProxy? = null
+    private var document = 0L
+    private var lastHaptic = -100L
+
+    fun install(): Boolean {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        ) return false
+
+        val source = webView.context.assets.open("native-bridge.js").bufferedReader().use { it.readText() }
+        val javascript = source
+            .replace("__AVIBE_ORIGIN__", JSONObject.quote(instance.url))
+            .replace("__AVIBE_METADATA__", metadata.toString())
+        val origins = setOf(instance.url)
+        WebViewCompat.addWebMessageListener(webView, PORT, origins) { view, message, origin, mainFrame, reply ->
+            if (view === webView && script != null) receive(message, origin.toString(), mainFrame, reply)
+        }
+        try {
+            script = WebViewCompat.addDocumentStartJavaScript(webView, javascript, origins)
+        } catch (_: UnsupportedOperationException) {
+            WebViewCompat.removeWebMessageListener(webView, PORT)
+            return false
+        }
+        return true
+    }
+
+    fun clearDocument() {
+        document++
+        replyToDocument = null
+    }
+
+    fun emit(event: String, payload: Any = JSONObject.NULL) {
+        replyToDocument?.postMessage(JSONObject().put("event", event).put("payload", payload).toString())
+    }
+
+    fun close() {
+        script?.remove()
+        if (script != null) WebViewCompat.removeWebMessageListener(webView, PORT)
+        script = null
+        clearDocument()
+    }
+
+    private fun receive(
+        message: WebMessageCompat,
+        origin: String,
+        mainFrame: Boolean,
+        reply: JavaScriptReplyProxy,
+    ) {
+        if (message.type != WebMessageCompat.TYPE_STRING) return
+        val data = message.data ?: return
+        if (data.length > 16_384) return
+        val request = try {
+            JSONObject(data)
+        } catch (_: JSONException) {
+            reply.postMessage(error("invalid_request", "Expected a JSON request object.").toString())
+            return
+        }
+        val id = (request.opt("id") as? String)?.takeIf { it.length in 1..32 }
+        if (!policy.allowsBridge(origin, mainFrame)) {
+            val denied = error("forbidden", "The sender is outside the selected instance main frame.")
+            reply.postMessage(denied.put("id", id).toString())
+            return
+        }
+        if (request.length() == 1 && request.opt("subscribe") == true) {
+            replyToDocument = reply
+            return
+        }
+        val method = request.opt("method") as? String
+        val params = request.optJSONObject("params")
+        if (id == null || method.isNullOrEmpty() || params == null) {
+            reply.postMessage(error("invalid_request", "Expected a method and a parameters object.").put("id", id).toString())
+            return
+        }
+        val sourceDocument = document
+        val send: (JSONObject) -> Unit = { response ->
+            if (script != null && sourceDocument == document) reply.postMessage(response.put("id", id).toString())
+        }
+        if (method == "voice.captureStart") {
+            val take = takeId(params)
+            when {
+                !capabilities.has("voiceCapture") -> send(unsupported())
+                !isForegroundInstance() -> send(inactive())
+                take == null -> send(error("invalid_argument", "Expected a take identifier."))
+                else -> voice.start(take) { result, reason ->
+                    send(if (result == null) error("failed", reason ?: "gone") else success(result))
+                }
+            }
+        } else {
+            send(answer(method, params))
+        }
+    }
+
+    private fun answer(method: String, params: JSONObject): JSONObject = when (method) {
+        "app.info" -> if (params.length() == 0) success(metadata)
+        else error("invalid_argument", "app.info takes no parameters.")
+        "app.openExternal" -> {
+            val url = params.opt("url") as? String
+            when {
+                params.length() != 1 || url == null || !isExternalAppUrl(url) ->
+                    error("invalid_argument", "Expected an HTTP, HTTPS, mailto, or tel URL.")
+                !canOpenExternal() -> error("forbidden", "The selected instance is not visible.")
+                else -> success(JSONObject().put("opened", openExternal(url)))
+            }
+        }
+        "badge.set" -> {
+            val count = parseUnreadCount(params.opt("count")).takeIf { params.length() == 1 }
+            when {
+                count == null -> error("invalid_argument", "Expected a numeric unread count.")
+                else -> { setUnreadCount(count); success() }
+            }
+        }
+        "haptics.impact", "haptics.notify", "haptics.selection" -> haptic(method, params)
+        "voice.permission", "voice.capturePrepare", "voice.captureStop" -> when {
+            !capabilities.has("voice") -> unsupported()
+            !isForegroundInstance() -> inactive()
+            method == "voice.captureStop" -> {
+                val take = takeId(params)
+                if (take == null) error("invalid_argument", "Expected a take identifier.")
+                else { voice.stop(take); success() }
+            }
+            params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
+            method == "voice.permission" -> success(JSONObject().put("state", voice.permission()))
+            else -> success()
+        }
+        else -> unsupported()
+    }
+
+    private fun haptic(method: String, params: JSONObject): JSONObject {
+        if (!isForegroundInstance()) return inactive()
+        val feedback = when (method) {
+            "haptics.selection" -> HapticFeedbackConstants.CLOCK_TICK.takeIf { params.length() == 0 }
+            "haptics.impact" -> when (params.opt("style").takeIf { params.length() == 1 }) {
+                "light", "soft" -> HapticFeedbackConstants.CLOCK_TICK
+                "medium" -> HapticFeedbackConstants.VIRTUAL_KEY
+                "heavy", "rigid" -> HapticFeedbackConstants.LONG_PRESS
+                else -> null
+            }
+            else -> when (params.opt("type").takeIf { params.length() == 1 }) {
+                "success" -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
+                "warning" -> HapticFeedbackConstants.LONG_PRESS
+                "error" -> if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
+                else -> null
+            }
+        } ?: return error("invalid_argument", "Invalid haptic parameters.")
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastHaptic >= 70) {
+            lastHaptic = now
+            webView.performHapticFeedback(feedback)
+        }
+        return success()
+    }
+
+    private fun takeId(params: JSONObject): String? = (params.opt("take") as? String)
+        ?.takeIf { params.length() == 1 && TAKE_ID.matches(it) }
+
+    private fun unsupported() = error("unsupported", "This native method is unavailable.")
+    private fun inactive() = error("forbidden", "The selected instance is not visible.")
+    private fun success(result: Any = JSONObject.NULL): JSONObject = JSONObject().put("ok", true).put("result", result)
+
+    private fun error(code: String, message: String): JSONObject = JSONObject().put("ok", false)
+        .put("error", JSONObject().put("code", code).put("message", message))
+
+    private companion object {
+        const val PORT = "avibeNativePort"
+        val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
+    }
+}

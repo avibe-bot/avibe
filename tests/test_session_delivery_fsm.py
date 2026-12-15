@@ -5083,6 +5083,74 @@ def test_second_unknown_start_retires_delivery_and_unblocks_fifo(managers, recov
     assert settlements == [([run_id], "no_terminal_result")]
 
 
+@pytest.mark.parametrize(('kind', 'recovery'), [
+    ('waiter_failure', 'restart'), ('failure_retry', 'restart'),
+    ('failure_retry', SETTLED_BY_BACKEND_REFRESH), ('failure_retry', SETTLED_BY_STOPPED),
+])
+def test_watch_notice_unknown_start_owes_one_fallback_without_replay(managers, kind, recovery):
+    """HFR-506: Automatic retirement is not an owner cancellation. An unknown write must not replay the prompt."""
+    first, restarted, engine, _, starts = managers
+
+    async def ambiguous(_sid, _ctx, text, **kwargs):
+        starts.append(text)
+        raise OSError('lost native receipt')
+
+    first._run = restarted._run = ambiguous
+    _insert_queued_delivery_with_run(engine, delivery_id='notice', text='owner notice',
+        now='2026-12-10T07:18:00Z', run_id='watch-report', run_status='running', trigger='watch')
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == 'watch-report').values(
+            run_type='watch', source_kind='watch', metadata_json=json.dumps({'watch_hook_outcome': kind}),
+        ))
+    asyncio.run(first.drain_delivery_queue('ses_fsm'))
+    restarted._active_identity = lambda *_args: None
+    if recovery == SETTLED_BY_STOPPED:
+        assert asyncio.run(restarted.cancel('ses_fsm'))['ok']
+    elif recovery == SETTLED_BY_BACKEND_REFRESH:
+        restarted.begin_backend_drain('codex')
+        assert asyncio.run(restarted.release_for_backend_refresh(
+            backend='codex', base_session_ids={'ses_fsm'}, settled_by=recovery,
+        )) == 1
+    for _ in range(2):
+        asyncio.run(restarted.recover_durable_delivery_state())
+    assert len(starts) == 1
+    assert _row(engine, 'notice')['state'] == 'retired'
+    with engine.connect() as conn:
+        report = conn.execute(select(agent_runs).where(agent_runs.c.id == 'watch-report')).mappings().one()
+        if recovery == SETTLED_BY_STOPPED:
+            assert report['status'] == 'canceled'
+            assert 'owed_failure_notice' not in json.loads(report['metadata_json'])
+            return
+        assert report['status'] == 'failed' and not report['cancel_requested']
+        assert json.loads(report['metadata_json'])['owed_failure_notice']['state'] == 'pending'
+
+
+@pytest.mark.parametrize('failure', ['invalid', 'archive', 'exhausted'])
+@pytest.mark.asyncio
+async def test_watch_report_unwritten_retires_with_one_obligation(managers, failure):
+    """The no-write budget belongs to an automatic report, not a user who can press Retry."""
+    manager, _, engine, _, starts = managers
+    _insert_queued_delivery_with_run(engine, delivery_id='notice', text='owner notice',
+        now='2026-12-10T07:18:00Z', run_id='watch-report', run_status='running', trigger='watch')
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == 'watch-report').values(
+            run_type='watch', source_kind='watch', metadata_json=json.dumps({'watch_hook_outcome': 'failure_retry'}),
+        ))
+    for attempt in range(3 if failure == 'exhausted' else 1):
+        await manager.drain_delivery_queue('ses_fsm')
+        assert len(starts) == attempt + 1
+        if failure == 'archive':
+            with engine.begin() as conn:
+                workbench_sessions_service.archive_session(conn, 'ses_fsm')
+        manager._settle_durable_prewrite_failure(starts[-1][0], outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+            failure_evidence={'retire_input': True} if failure == 'invalid' else None)
+    assert _row(engine, 'notice')['state'] == 'retired'
+    with engine.connect() as conn:
+        row = conn.execute(select(agent_runs).where(agent_runs.c.id == 'watch-report')).mappings().one()
+        assert row['status'] == 'failed' and not row['cancel_requested']
+        assert json.loads(row['metadata_json'])['owed_failure_notice']['state'] == 'pending'
+
+
 @pytest.mark.anyio
 async def test_exact_missing_start_attempt_requeues_only_its_own_delivery(managers) -> None:
     manager, _other, engine, _engine_b, _starts = managers
@@ -9475,7 +9543,8 @@ def test_archive_keeps_unknown_and_materializes_late_positive_evidence(managers)
     assert [text for _, text in starts] == ["may be written"]
 
 
-def test_definitive_steer_refusal_after_archive_retires_without_start(managers) -> None:
+@pytest.mark.parametrize('watch_report', [False, True])
+def test_definitive_steer_refusal_after_archive_retires_without_start(managers, watch_report) -> None:
     manager, _other, engine, _engine_b, starts = managers
     delivery_id = delivery_store.new_delivery_id()
     run_id = "run-archived-steer-refused"
@@ -9516,9 +9585,11 @@ def test_definitive_steer_refusal_after_archive_retires_without_start(managers) 
                     delivery_id=delivery_id,
                     created_at=now,
                     updated_at=now,
-                    metadata_json="{}",
+                    metadata_json=json.dumps({'watch_hook_outcome': 'failure_retry'}) if watch_report else '{}',
                 )
             )
+            if watch_report:
+                conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(run_type='watch'))
             workbench_sessions_service.archive_session(conn, "ses_fsm")
         release.set()
         return turn_id, await pending
@@ -9538,7 +9609,7 @@ def test_definitive_steer_refusal_after_archive_retires_without_start(managers) 
                 agent_runs.c.id == run_id
             )
         ).one()
-    assert run_row == ("canceled", 1)
+    assert run_row == (("failed", 0) if watch_report else ("canceled", 1))
 
 
 def test_archive_retires_unstarted_successor_without_creating_message(managers) -> None:

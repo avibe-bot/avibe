@@ -250,6 +250,31 @@ def test_save_provider_auth_replaces_oauth_auth_entry(fake_save_env) -> None:
     assert config["provider"]["openai"]["options"]["apiKey"] == "sk-openai"
 
 
+@pytest.mark.parametrize("failure", ["parse", "invalid_options", "write"])
+def test_failed_provider_replacement_preserves_native_login(fake_save_env, monkeypatch, failure) -> None:
+    from vibe import opencode_config
+
+    server, home = fake_save_env
+    login = {"openai": {"type": "oauth", "access_token": "fixture"}}
+    server._write_auth(login)
+    path = opencode_config.get_opencode_config_paths(home)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = {"parse": "{", "invalid_options": '{"provider":{"openai":{"options":[]}}}', "write": "{}"}[failure]
+    path.write_text(original, encoding="utf-8")
+    if failure == "write":
+        def fail_write(*_args):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(opencode_config, "_write_opencode_config", fail_write)
+
+    result = _save("openai", {"api_key": "replacement"})
+
+    assert result["ok"] is False
+    assert server._read_auth() == login
+    assert server.remove_calls == []
+    assert path.read_text(encoding="utf-8") == original
+
+
 def test_save_provider_auth_returns_refreshed_catalog_and_clears_options_cache(
     fake_save_env, monkeypatch
 ) -> None:
@@ -604,6 +629,55 @@ def test_save_custom_provider_persists_config_and_key(fake_save_env) -> None:
     assert "my-relay" in read_opencode_custom_providers(home=home)
     config = _read_opencode_config(home)
     assert config["provider"]["my-relay"]["options"]["apiKey"] == "sk-relay"
+
+
+@pytest.mark.parametrize("edit", ["replace", "write_error", "url_only"])
+def test_custom_provider_edit_publishes_one_consistent_pair(fake_save_env, monkeypatch, edit) -> None:
+    from vibe import opencode_config
+
+    _server, home = fake_save_env
+    old_url, new_url = "https://old.example/v1", "https://new.example/v1"
+    path = opencode_config.get_opencode_config_paths(home)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    blocks = [("provider", "options", "npm"), ("providers", "settings", "package")]
+    original = {
+        block: {"relay": {package: "@ai-sdk/anthropic", field: {"baseURL": old_url, "apiKey": "previous"}}}
+        for block, field, package in blocks
+    }
+    path.write_text(json.dumps(original), encoding="utf-8")
+    published, restarted = [], []
+    write = opencode_config._write_opencode_config
+
+    def observe_write(config, target):
+        if edit == "write_error" and config["providers"]["relay"]["settings"]["apiKey"] == "replacement":
+            raise OSError("disk full")
+        result = write(config, target)
+        published.append(_read_opencode_config(home))
+        return result
+
+    def restart(_backend):
+        restarted.append(_read_opencode_config(home))
+        return {"ok": True}
+
+    monkeypatch.setattr(opencode_config, "_write_opencode_config", observe_write)
+    monkeypatch.setattr(api, "restart_backend", restart)
+    payload = {"provider_id": "Relay", "name": "Relay", "adapter": "anthropic-compatible", "base_url": new_url}
+    if edit != "url_only":
+        payload["api_key"] = "replacement"
+    result = _save_custom(payload)
+
+    if edit == "write_error":
+        assert result["ok"] is False
+        assert _read_opencode_config(home) == original
+        assert published == restarted == []
+        return
+    assert result["ok"] is True
+    assert published == restarted == [_read_opencode_config(home)]
+    for block, field, _package in blocks:
+        assert published[0][block]["relay"][field] == {
+            "baseURL": new_url,
+            "apiKey": "previous" if edit == "url_only" else "replacement",
+        }
 
 
 def test_save_custom_provider_blocks_recovery_before_external_mutation(fake_save_env, monkeypatch) -> None:

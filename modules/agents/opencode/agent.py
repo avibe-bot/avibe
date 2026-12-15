@@ -127,6 +127,7 @@ from .v2_client import (
     OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
     OpenCodeV2ServerClient,
+    match_pending_inbox_item_id,
 )
 from .utils import resolve_opencode_model_id, resolve_opencode_reasoning_effort
 
@@ -3228,22 +3229,50 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 await self._remove_active_poll_off_loop(session_id)
                             continue
                         try:
+                            recheck_status = await server.get_session_status(
+                                poll_info.opencode_session_id,
+                                poll_info.working_path,
+                            )
+                        except Exception as err:
+                            logger.warning(
+                                "Deferring replacement OpenCode generation %s for %s because idle recheck failed: %s",
+                                server.generation_id,
+                                session_id,
+                                err,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        if recheck_status is not None and recheck_status.get("type") in {"busy", "retry"}:
+                            logger.info(
+                                "Deferring read-only settlement for %s because replacement generation %s became active",
+                                session_id,
+                                server.generation_id,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        try:
                             start_reconciled = await self._reconcile_readonly_start_acceptance(
                                 poll_info,
                                 logical_turn_id=logical_turn_id,
                                 start_attempt_id=start_attempt_id,
                                 start_attempt_found=start_attempt_found,
                             )
-                            steers_reconciled = (
-                                await self._reconcile_readonly_steer_attempts(
+                            if start_reconciled:
+                                (
+                                    steers_reconciled,
+                                    has_unanswered_inbox_steer,
+                                ) = await self._reconcile_readonly_steer_attempts(
                                     poll_info,
                                     server=server,
                                     messages=messages,
                                     logical_turn_id=logical_turn_id,
+                                    allow_v2_dead_generation_resolution=readonly_replacement,
                                 )
-                                if start_reconciled
-                                else False
-                            )
+                            else:
+                                steers_reconciled = False
+                                has_unanswered_inbox_steer = False
                         except Exception:
                             logger.exception(
                                 "Failed to reconcile durable start/steer receipts for Turn=%s before read-only settlement; preserving poll",
@@ -3256,7 +3285,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             await self._release_binding(binding)
                             self._polls_awaiting_restore.add(session_id)
                             continue
-                        if last_completed_is_terminal:
+                        if last_completed_is_terminal and not has_unanswered_inbox_steer:
                             logger.info(
                                 "Settling offline-completed OpenCode session %s read-only via replacement generation %s",
                                 session_id,
@@ -3287,6 +3316,32 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     await self._release_binding(binding)
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
+                                if (
+                                    last_assistant_error
+                                    and settled_status is not None
+                                    and settled_status[0] in {"starting", "active"}
+                                ):
+                                    fail_turn_async = getattr(
+                                        self.controller.session_turns,
+                                        "fail_restored_backend_turn_async",
+                                        None,
+                                    )
+                                    if callable(fail_turn_async):
+                                        try:
+                                            await fail_turn_async(
+                                                logical_turn_id,
+                                                backend="opencode",
+                                                reason="offline_backend_error",
+                                            )
+                                            settled_status = await self._read_durable_turn_status(logical_turn_id)
+                                        except Exception:
+                                            logger.exception(
+                                                "Failed to terminalize offline-errored OpenCode Turn=%s; preserving poll",
+                                                logical_turn_id,
+                                            )
+                                            await self._release_binding(binding)
+                                            self._polls_awaiting_restore.add(session_id)
+                                            continue
                                 if settled_status is not None and settled_status[0] in {"starting", "active"}:
                                     logger.warning(
                                         "Preserving OpenCode poll %s because durable Turn=%s remained %s after offline settlement",
@@ -3862,40 +3917,49 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         server: OpenCodeGeneration,
         messages: list[Dict[str, Any]],
         logical_turn_id: str,
-    ) -> bool:
-        """Reconcile unresolved steer receipts for a read-only restored Turn from native evidence."""
+        allow_v2_dead_generation_resolution: bool = False,
+    ) -> tuple[bool, bool]:
+        """Reconcile unresolved and accepted steer receipts for a read-only restored Turn.
+
+        Returns ``(all_reconciled, has_unanswered_inbox_steer)``.
+        """
 
         if not logical_turn_id:
-            return True
+            return True, False
         reconcile_steers = getattr(
             self.controller.session_turns,
             "reconcile_restored_steer_attempts_async",
             None,
         )
-        if not callable(reconcile_steers):
-            return True
+        accepted_ids_fn = getattr(
+            self.controller.session_turns,
+            "accepted_steer_attempt_ids_for_turn_async",
+            None,
+        )
+        if not callable(reconcile_steers) and not callable(accepted_ids_fn):
+            return True, False
 
-        async def _resolve_attempt(attempt_id: str) -> SteerResult:
+        is_v2_dead_idle = bool(
+            allow_v2_dead_generation_resolution
+            and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+        )
+        list_inbox = getattr(server, "list_pending_inbox_items", None)
+        cancel_inbox = getattr(server, "cancel_pending_inbox_item", None)
+        find_pending = getattr(server, "find_pending_attempt", None)
+
+        inbox_loaded = False
+        inbox_items: list[dict[str, Any]] | None = None
+        current_messages = messages
+        has_unanswered_inbox_steer = False
+        fresh_consumption_observed = False
+        baseline_stop_ids = set(poll_info.baseline_message_ids) or None
+
+        def _find_in_messages(
+            candidate_messages: list[Dict[str, Any]],
+            attempt_id: str,
+        ) -> Optional[str]:
             native_part_id = native_part_id_for_attempt(attempt_id)
-            find_pending = getattr(server, "find_pending_attempt", None)
-            if callable(find_pending):
-                try:
-                    pending_id = await find_pending(
-                        poll_info.opencode_session_id,
-                        poll_info.working_path,
-                        attempt_id,
-                    )
-                except Exception:
-                    pending_id = None
-                if pending_id:
-                    return steer_result(
-                        SteerOutcome.ACCEPTED,
-                        reason="native_attempt_inbox_found",
-                        backend=self.name,
-                        native_message_id=str(pending_id),
-                        native_part_id=native_part_id,
-                    )
-            for message in messages:
+            for message in candidate_messages:
                 info = message.get("info") if isinstance(message, dict) else None
                 parts = message.get("parts") if isinstance(message, dict) else None
                 if (
@@ -3908,27 +3972,204 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         for part in parts
                     )
                 ):
-                    return steer_result(
-                        SteerOutcome.ACCEPTED,
-                        reason="native_attempt_part_found",
-                        backend=self.name,
-                        native_message_id=str(info.get("id") or ""),
-                        native_part_id=native_part_id,
-                    )
+                    return str(info.get("id") or "")
+            return None
+
+        async def _ensure_inbox_and_fresh_messages() -> list[dict[str, Any]] | None:
+            """Read /inbox then /message once so negative evidence cannot miss consumption."""
+            nonlocal inbox_loaded, inbox_items, current_messages
+            if inbox_loaded:
+                return inbox_items
+            inbox_loaded = True
+            if not callable(list_inbox):
+                inbox_items = None
+                return None
+            try:
+                refreshed_inbox = await list_inbox(
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                )
+                refreshed_messages = await list_session_messages(
+                    server,
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                    stop_at_ids=baseline_stop_ids,
+                )
+            except Exception as err:
+                logger.warning(
+                    "Failed to read V2 pending inbox/history for %s during read-only reconciliation: %s",
+                    poll_info.opencode_session_id,
+                    err,
+                )
+                inbox_items = None
+                return None
+            inbox_items = refreshed_inbox
+            current_messages = refreshed_messages
+            return inbox_items
+
+        async def _cancel_and_verify_inbox_steer(
+            attempt_id: str,
+            pending_id: str,
+        ) -> tuple[str, Optional[str]]:
+            """Cancel one exact V2 inbox item and verify it is absent from inbox and messages."""
+            nonlocal inbox_items, current_messages
+            if not (callable(cancel_inbox) and callable(list_inbox)):
+                return "error", None
+            try:
+                await cancel_inbox(
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                    str(pending_id),
+                )
+                refreshed_inbox = await list_inbox(
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                )
+                refreshed_messages = await list_session_messages(
+                    server,
+                    poll_info.opencode_session_id,
+                    poll_info.working_path,
+                    stop_at_ids=baseline_stop_ids,
+                )
+            except Exception as err:
+                logger.warning(
+                    "Failed to cancel/verify V2 pending inbox steer %s for %s: %s",
+                    pending_id,
+                    poll_info.opencode_session_id,
+                    err,
+                )
+                return "error", None
+            inbox_items = refreshed_inbox
+            current_messages = refreshed_messages
+            consumed_after = _find_in_messages(current_messages, attempt_id)
+            if consumed_after is not None:
+                return "consumed", consumed_after
+            still_pending = match_pending_inbox_item_id(inbox_items, attempt_id)
+            if still_pending is not None:
+                return "still_pending", still_pending
+            return "cancelled", None
+
+        async def _resolve_attempt(attempt_id: str) -> SteerResult:
+            nonlocal has_unanswered_inbox_steer, fresh_consumption_observed
+            native_part_id = native_part_id_for_attempt(attempt_id)
+            consumed_msg_id = _find_in_messages(messages, attempt_id)
+            if consumed_msg_id is not None:
+                return steer_result(
+                    SteerOutcome.ACCEPTED,
+                    reason="native_attempt_part_found",
+                    backend=self.name,
+                    native_message_id=consumed_msg_id,
+                    native_part_id=native_part_id,
+                )
+            if not is_v2_dead_idle:
+                if callable(find_pending):
+                    try:
+                        pending_id = await find_pending(
+                            poll_info.opencode_session_id,
+                            poll_info.working_path,
+                            attempt_id,
+                        )
+                    except Exception:
+                        pending_id = None
+                    if pending_id:
+                        has_unanswered_inbox_steer = True
+                        return steer_result(
+                            SteerOutcome.ACCEPTED,
+                            reason="native_attempt_inbox_found",
+                            backend=self.name,
+                            native_message_id=str(pending_id),
+                            native_part_id=native_part_id,
+                        )
+                return steer_result(
+                    SteerOutcome.UNKNOWN,
+                    reason="untrusted_attempt_evidence",
+                    backend=self.name,
+                )
+
+            items = await _ensure_inbox_and_fresh_messages()
+            if items is None:
+                return steer_result(
+                    SteerOutcome.UNKNOWN,
+                    reason="untrusted_attempt_evidence",
+                    backend=self.name,
+                )
+            consumed_after = _find_in_messages(current_messages, attempt_id)
+            if consumed_after is not None:
+                fresh_consumption_observed = True
+                return steer_result(
+                    SteerOutcome.ACCEPTED,
+                    reason="native_attempt_part_found",
+                    backend=self.name,
+                    native_message_id=consumed_after,
+                    native_part_id=native_part_id,
+                )
+            pending_id = match_pending_inbox_item_id(items, attempt_id)
+            if pending_id is None:
+                return steer_result(
+                    SteerOutcome.NOT_ACTIVE,
+                    reason="dead_generation_attempt_not_written",
+                    backend=self.name,
+                )
+            outcome, detail = await _cancel_and_verify_inbox_steer(attempt_id, pending_id)
+            if outcome == "consumed":
+                fresh_consumption_observed = True
+                return steer_result(
+                    SteerOutcome.ACCEPTED,
+                    reason="native_attempt_part_found",
+                    backend=self.name,
+                    native_message_id=str(detail or ""),
+                    native_part_id=native_part_id,
+                )
+            if outcome == "cancelled":
+                return steer_result(
+                    SteerOutcome.NOT_ACTIVE,
+                    reason="dead_generation_inbox_cancelled",
+                    backend=self.name,
+                )
+            if outcome == "still_pending":
+                has_unanswered_inbox_steer = True
             return steer_result(
                 SteerOutcome.UNKNOWN,
-                reason="untrusted_attempt_evidence",
+                reason="inbox_cancel_verification_failed",
                 backend=self.name,
             )
 
-        workbench_session_id = self._workbench_session_id_for_poll(poll_info)
-        return bool(
-            await reconcile_steers(
-                workbench_session_id,
-                target_turn_id=logical_turn_id,
-                resolve_attempt=_resolve_attempt,
+        if callable(reconcile_steers):
+            workbench_session_id = self._workbench_session_id_for_poll(poll_info)
+            unresolved_ok = bool(
+                await reconcile_steers(
+                    workbench_session_id,
+                    target_turn_id=logical_turn_id,
+                    resolve_attempt=_resolve_attempt,
+                )
             )
-        )
+            if not unresolved_ok or fresh_consumption_observed:
+                return False, has_unanswered_inbox_steer
+
+        if is_v2_dead_idle and callable(accepted_ids_fn):
+            accepted_ids = await accepted_ids_fn(logical_turn_id)
+            unconsumed_accepted = [
+                aid for aid in accepted_ids if _find_in_messages(messages, aid) is None
+            ]
+            if unconsumed_accepted:
+                items = await _ensure_inbox_and_fresh_messages()
+                if items is None:
+                    return False, has_unanswered_inbox_steer
+                for accepted_aid in unconsumed_accepted:
+                    if _find_in_messages(current_messages, accepted_aid) is not None:
+                        fresh_consumption_observed = True
+                        continue
+                    has_unanswered_inbox_steer = True
+                    pending_id = match_pending_inbox_item_id(inbox_items or [], accepted_aid)
+                    if not pending_id:
+                        continue
+                    outcome, _ = await _cancel_and_verify_inbox_steer(accepted_aid, pending_id)
+                    if outcome != "cancelled":
+                        return False, True
+                if fresh_consumption_observed:
+                    return False, has_unanswered_inbox_steer
+
+        return True, has_unanswered_inbox_steer
 
     async def _reconcile_readonly_start_acceptance(
         self,

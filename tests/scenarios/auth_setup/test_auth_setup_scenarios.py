@@ -8262,7 +8262,17 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
         oauth_requests: list[tuple[str, dict]] = []
 
         async def handle_providers(_req):
-            return web.json_response({"data": []})
+            return web.json_response({"data": [{"id": "github-copilot", "integrationID": "github-copilot"}]})
+
+        async def handle_credentials(_req):
+            with sqlite3.connect(db_path) as con:
+                rows = con.execute("SELECT id, integration_id FROM credential WHERE active = 1").fetchall()
+            return web.json_response({"data": [{"id": cid, "integrationID": iid} for cid, iid in rows]})
+
+        async def remove_credential(req):
+            with sqlite3.connect(db_path) as con:
+                con.execute("DELETE FROM credential WHERE id = ?", (req.match_info["cid"],))
+            return web.Response(status=204)
 
         async def handle_config(_req):
             return web.json_response([])
@@ -8314,6 +8324,8 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
 
         app = web.Application()
         app.router.add_get("/api/provider", handle_providers)
+        app.router.add_get("/api/credential", handle_credentials)
+        app.router.add_delete("/api/credential/{cid}", remove_credential)
         app.router.add_get("/api/config", handle_config)
         app.router.add_get("/api/integration", handle_integrations)
         app.router.add_post("/api/integration/{iid}/connect/oauth", handle_oauth_start)
@@ -8357,6 +8369,8 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
                     "INSERT OR REPLACE INTO credential VALUES "
                     "('cred_gh_944', 'github-copilot', 1, 'github-copilot', 'device', '{\"type\":\"oauth\"}')"
                 )
+            monkeypatch.setattr(api, "detect_cli_async", AsyncMock(return_value={"version": "2.0.32"}))
+            monkeypatch.setattr(api, "_refresh_opencode_provider_catalog_async", AsyncMock(return_value={"ok": True}))
             monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
             monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
             save_res = await api.save_opencode_provider_auth_async(
@@ -8366,6 +8380,24 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
             saved_cfg = opencode_config.load_first_opencode_user_config().config
             assert saved_cfg["provider"]["openai"]["options"]["apiKey"] == "sk-synth-944"
             assert saved_cfg["provider"]["openai"]["options"]["baseURL"] == "https://relay.example/v1"
+
+            # AUTH-SETUP-944: a failed replacement must leave the active login usable for retry.
+            monkeypatch.setattr(
+                api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=v2_client, release=AsyncMock()))
+            )
+            replacement = {"api_key": "fixture-replacement"}
+            with patch.object(opencode_config, "_write_opencode_config", side_effect=OSError("disk full")):
+                failed = await api.save_opencode_provider_auth_async("github-copilot", replacement)
+            assert failed["ok"] is False
+            with sqlite3.connect(db_path) as con:
+                assert con.execute("SELECT active FROM credential WHERE id='cred_gh_944'").fetchone() == (1,)
+            assert await api._read_opencode_config_api_key("github-copilot") is None
+
+            retry = await api.save_opencode_provider_auth_async("github-copilot", replacement)
+            assert retry["ok"] is True
+            assert await api._read_opencode_config_api_key("github-copilot") == replacement["api_key"]
+            with sqlite3.connect(db_path) as con:
+                assert con.execute("SELECT id FROM credential WHERE id='cred_gh_944'").fetchone() is None
         finally:
             await v2_client.close_http_session()
             await runner_web.cleanup()

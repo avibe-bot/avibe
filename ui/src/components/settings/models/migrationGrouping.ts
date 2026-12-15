@@ -3,10 +3,8 @@
 // Extracted from `MigrationDialog` unchanged so setup's provider screen can ask
 // the same question the dialog asks — which backends may be taken over together,
 // and which rows a selection actually submits — without owning a second answer.
-// A group is the unit of consent, not a row: shared persisted assignments link
-// backends into one custody boundary. Rows the Hub cannot carry are not shown at
-// all — they stay native and never block their group — unless the backend's
-// native config cannot be parsed at all.
+// Shared assignments link backends. Individual OpenCode destinations require
+// their own consent within a group. Keyless destinations are informational.
 import type { TranslationKey } from '@/i18n/types';
 import type { AgentBackend, MigrationItem, MigrationScan, NativeCliBackend } from './types';
 import { NATIVE_SETUP_BACKENDS } from '@/lib/agentBackends';
@@ -104,15 +102,16 @@ export function groupMigrationCandidates(
   eligible: (item: MigrationItem) => boolean,
   takeable: (item: MigrationItem) => boolean = () => true,
 ): MigrationGroup[] {
-  // Only what the Hub can carry is a candidate. Everything else stays native,
-  // shadowed by the Hub launch, so offering it would only show what cannot move,
-  // except a config blocker, which holds its whole backend back.
+  // Keyless endpoint notices never count as importable rows or blockers.
   const carried = items.filter(isMigrationCandidate);
   const scope = scopedBackends(carried, eligible);
   const candidates = carried.filter((item) => scope.has(item.backend));
   const importableHere = (item: MigrationItem) => isImportable(item) && takeable(item);
   return BACKEND_ORDER.map((backend) => {
-    const rows = candidates.filter((item) => item.backend === backend);
+    const rows = items.filter((item) => item.backend === backend && (
+      (scope.has(backend) && isMigrationCandidate(item))
+      || (item.proposed_action === 'keep_native' && item.base_url && (scope.has(backend) || eligible(item)))
+    ));
     const importRows = rows.filter(importableHere);
     const required = requiredBackends(carried, [backend]);
     const linkedRows = candidates.filter((item) => required.has(item.backend));
@@ -120,7 +119,7 @@ export function groupMigrationCandidates(
     // A linked backend with nothing to carry can never join the batch, yet the
     // server still requires it: the shared credential it reads would be moved
     // out from under it. Its native rows explain why the group cannot move.
-    const stranded = [...required].filter((linked) => !carried.some((item) => item.backend === linked));
+    const stranded = [...required].filter((linked) => linked !== backend && !carried.some((item) => item.backend === linked));
     const blockedRows = [
       ...linkedRows.filter((item) => !importableHere(item)),
       ...items.filter((item) => stranded.includes(item.backend) && !isImportable(item)),
@@ -194,16 +193,17 @@ export const blockedReasonKey = (item: MigrationItem): TranslationKey => {
     : BLOCKED_REASON_FALLBACK_KEY;
 };
 
-/**
- * The rows a selection submits: every importable row of every selected backend.
- *
- * Unscoped on purpose, and safe because a backend reaches a selection only through
- * `groupSelectable` — whose group, by the rule above, has no linked row the scope
- * cannot take. The server enforces the same completeness from its side: a batch that
- * omits a row of a backend it is migrating is refused outright.
- */
+/** Seed only the regular rows. An optional-only group starts empty. */
+export const groupSelectedByDefault = (group: MigrationGroup): boolean => {
+  const required = group.linkedImportRows.filter((row) => !row.requires_confirmation);
+  return required.length > 0 && required.every((row) => row.selected);
+};
+
+/** A group toggle alone cannot add a destination awaiting its own consent. */
 export const appliableItems = (
   items: MigrationItem[],
   selected: ReadonlySet<AgentBackend>,
+  confirmed: ReadonlySet<string> = new Set(),
 ): MigrationItem[] =>
-  items.filter((item) => selected.has(item.backend) && isImportable(item));
+  items.filter((item) => selected.has(item.backend) && isImportable(item)
+    && (!item.requires_confirmation || confirmed.has(item.id)));

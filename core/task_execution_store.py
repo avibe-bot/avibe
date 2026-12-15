@@ -45,6 +45,7 @@ from storage.background import (
     SweptRun,
     TASK_FAILURE_OWNER_KEY,
     WATCH_HOOK_OUTCOME_METADATA_KEY,
+    WATCH_INFORMATIONAL_HOOKS,
     snapshot_task_failure_owner,
 )
 from storage.pagination import PageRequest, PageResult, page_sequence
@@ -913,7 +914,7 @@ class TaskExecutionStore:
                 continue
             if str(run.get("request_type") or run.get("run_type") or "") != "watch":
                 continue
-            if ((run.get("metadata") or {}).get(WATCH_HOOK_OUTCOME_METADATA_KEY)) == "retrying":
+            if (run.get("metadata") or {}).get(WATCH_HOOK_OUTCOME_METADATA_KEY) in WATCH_INFORMATIONAL_HOOKS:
                 continue
             status = _normalize_requested_run_status(run.get("status"))
             if status in {"queued", "running"}:

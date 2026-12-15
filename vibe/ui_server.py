@@ -3016,14 +3016,9 @@ def enforce_instance_role_capabilities():
             raise InstanceAuthorizationError(minimum_role)
         require_instance_role(context, minimum_role)
     except InstanceAuthorizationError:
-        return jsonify(
-            {
-                "ok": False,
-                "error": "instance_access_forbidden",
-                **({"code": "not_owner"} if _context_owner_path(request.path) else {}),
-                "required_role": minimum_role,
-            }
-        ), 403
+        if _context_owner_path(request.path):
+            return _editor_refusal("not_owner", error="instance_access_forbidden", required_role=minimum_role)
+        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": minimum_role}), 403
     return None
 
 
@@ -5730,6 +5725,40 @@ _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 
 
+# Fixed English guidance for Agents using the Web API. The UI localizes by code.
+_EDITOR_OFF = {
+    _EDIT_SETTING: "Context rewrite is off. It is turned on in Settings › Experimental › Context rewrite. "
+                   "Do not turn it on unless the user asked.",
+    _POINT_SETTING: "Restore points are off. They are turned on in Settings › Experimental › Restore points. "
+                    "Do not turn them on unless the user asked.",
+}
+_EDITOR_REFUSALS = {
+    "needs_restore_points": (
+        "Saving a rewrite needs Restore points on (Settings › Experimental › Restore points): it saves one first.",
+        _POINT_SETTING,
+    ),
+    "busy": (
+        "This conversation is running a Turn. Edits wait until it is idle; you cannot change the conversation "
+        "you are running in.", None,
+    ),
+    "stale_head": ("The conversation changed since you listed it. List it again and redo the change.", None),
+    "not_owner": ("Only the instance owner can do this.", None),
+}
+
+
+def _editor_refusal(code: str, *, setting: str | None = None, **fields):
+    status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
+    if code == "feature_off" and setting is not None:
+        message, switch = _EDITOR_OFF[setting], setting
+    else:
+        message, switch = _EDITOR_REFUSALS.get(code, (None, None))
+    if message:
+        fields["message"] = message
+    if switch:
+        fields["switch"] = switch.rsplit("/", 1)[-1]
+    return jsonify({"ok": False, "code": code, **fields}), status
+
+
 def _context_owner_path(path: str) -> bool:
     return path in {_POINT_SETTING, _EDIT_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
@@ -5748,10 +5777,7 @@ async def context_rewrite_api(starlette_request: FastAPIRequest):
         from storage import context_rewrite
         from vibe import internal_client
 
-        def refuse(code):
-            status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
-            return jsonify({"ok": False, "code": code}), status
-
+        refuse = functools.partial(_editor_refusal, setting=_EDIT_SETTING)
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.is_instance_owner:
             return refuse("not_owner")
@@ -5798,10 +5824,7 @@ async def restore_points_api(starlette_request: FastAPIRequest):
         from storage import restore_points
         from vibe import internal_client
 
-        def refuse(code):
-            status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
-            return jsonify({"ok": False, "code": code}), status
-
+        refuse = functools.partial(_editor_refusal, setting=_POINT_SETTING)
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.is_instance_owner:
             return refuse("not_owner")

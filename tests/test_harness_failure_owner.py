@@ -113,6 +113,37 @@ def test_deadline_action_reaches_only_its_owner_once_without_queueing(tmp_path, 
     assert is_failure_notice_run(report.source_kind, report.source_actor)
 
 
+@pytest.mark.parametrize('outcome', ['waiter_failure', 'failure_retry'])
+def test_watch_owner_report_restarts_before_admission_and_retries_fallback(tmp_path, outcome, monkeypatch):
+    """A crash before transfer keeps this exact hook; a failed fallback must survive the normal attempt cap."""
+    from core.failure_notices import MAX_ATTEMPTS
+    from core.task_execution_store import TaskExecutionStore
+
+    _migrated_state_db()
+    store, requests = _store(tmp_path)
+    _workbench_session('sesOwner', project='proj-owner')
+    _watch(store, 'monitor', session_id='sesOwner')
+    hook = requests.enqueue_hook_send(session_id='sesOwner', session_key='', session_policy='existing',
+        run_type='watch', definition_id='monitor', prompt='owner notice', metadata={'watch_hook_outcome': outcome})
+    assert requests.claim(hook.id) and requests.mark_execution_started(hook.id)
+    requests.recover_processing(interruption_error='interrupted', cancellation_error='canceled')
+    assert [r.id for r in requests.list_pending()] == [hook.id]
+    requests.complete(requests.claim(hook.id), ok=False, error='delivery_target_missing')
+    service = _drain_service(tmp_path, _live_turn_dispatcher()[0], store, requests)
+    monkeypatch.setattr(service, '_emit_failure_notice', AsyncMock(return_value=False))
+    store.update_owed_failure_notice(hook.id, attempts=MAX_ATTEMPTS - 1)
+    asyncio.run(service._drain_failure_notices())
+    assert store.owed_failure_notice(hook.id)['state'] == 'pending'
+    store.update_owed_failure_notice(hook.id, next_attempt_at=None)
+    service = _drain_service(tmp_path, _live_turn_dispatcher()[0], store, requests)
+    for _ in range(2):
+        asyncio.run(service._drain_failure_notices())
+    assert store.owed_failure_notice(hook.id)['ack_evidence'] == 'receipt'
+    [message] = _persisted_messages()
+    assert message['session_id'] == WORKSPACE_NOTICE_SESSION_ID
+    assert not requests.list_pending()
+
+
 def test_failure_after_the_agent_accepted_a_report_does_not_notify_workspace(tmp_path):
     from core.scheduled_tasks import TaskExecutionStore
     from storage import message_deliveries as deliveries

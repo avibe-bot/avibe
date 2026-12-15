@@ -526,6 +526,11 @@ WATCH_HOOK_OUTCOME_WAITER_FAILURE = "waiter_failure"
 WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR = "circuit_repair"
 #: A Watch that has kept retrying for long says so once (``core.watches``).
 WATCH_HOOK_OUTCOME_RETRYING = "retrying"
+# Like a waiting reminder this must not block the next event, but like a
+# retirement it belongs to the failure owner, never to the success target.
+WATCH_HOOK_OUTCOME_FAILURE_RETRY = "failure_retry"
+WATCH_INFORMATIONAL_HOOKS = (WATCH_HOOK_OUTCOME_RETRYING, WATCH_HOOK_OUTCOME_FAILURE_RETRY)
+WATCH_FAILURE_BACKOFF = "watch_failure_backoff"
 #: The armed episode (``watch_lifetime_started_at``) a Watch's retrying notice was
 #: sent for: once per activation, across supervisor restarts and store retries.
 WATCH_RETRY_NOTICE_ACTIVATION_METADATA_KEY = "watch_retry_notice_activation"
@@ -554,7 +559,7 @@ WATCH_TARGET_KIND_JOB = "job"
 def is_watch_failure_report(run_type: Any, metadata: Any) -> bool:
     return run_type == "watch" and isinstance(metadata, dict) and metadata.get(
         WATCH_HOOK_OUTCOME_METADATA_KEY
-    ) in (WATCH_HOOK_OUTCOME_WAITER_FAILURE, WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR)
+    ) in (WATCH_HOOK_OUTCOME_WAITER_FAILURE, WATCH_HOOK_OUTCOME_FAILURE_RETRY, WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR)
 
 
 def watch_job_target(metadata: Any) -> Optional[dict[str, Any]]:
@@ -621,7 +626,7 @@ def _not_a_retrying_notice():
     next report, read side or write side (#4015 review)."""
     return func.coalesce(
         func.json_extract(agent_runs.c.metadata_json, "$.watch_hook_outcome"), ""
-    ) != WATCH_HOOK_OUTCOME_RETRYING
+    ).not_in(WATCH_INFORMATIONAL_HOOKS)
 
 
 def watch_metadata_after_resume(
@@ -640,6 +645,7 @@ def watch_metadata_after_resume(
     updated = dict(metadata)
     updated.pop(WATCH_RECENT_EVENT_TIMESTAMPS_METADATA_KEY, None)
     updated.pop(WATCH_RETRYING_SINCE_METADATA_KEY, None)
+    updated.pop(WATCH_FAILURE_BACKOFF, None)
     updated[WATCH_LIFETIME_STARTED_AT_METADATA_KEY] = resumed_at
     incident = updated.get(WATCH_CIRCUIT_BREAKER_METADATA_KEY)
     if isinstance(incident, dict) and incident.get("status") == "tripped":
@@ -847,13 +853,27 @@ def _report_still_needs_handoff(session_id: str) -> Any:
     )
 
 
-def fail_unadmitted_reports_for_session_teardown(conn: Any, session_id: str, *, now: str) -> None:
-    """A removed owner cannot accept these reports. Leave one notice on the report
-    itself before teardown blanket-cancels the Session's remaining work. Neither an
-    explicit cancellation nor a potentially accepted native submission is a refusal.
+def fail_unadmitted_reports_for_session_teardown(conn: Any, session_id: str, *, now: str) -> list[str]:
+    """Fail unadmitted reports and return Watch handoffs still owned by a Turn.
+
+    Teardown bars new admissions. For an in-flight Watch report only the exact
+    receipt can decide acceptance vs. fallback; don't turn archive into a user
+    cancellation before it arrives. Never exempt an existing cancel request.
     Both teardown callers already hold the SQLite writer.
     """
+    from storage.delivery_states import DELIVERY_STATE_MATRIX
+
     bg = _background()
+    unresolved = tuple(s for s, policy in DELIVERY_STATE_MATRIX.items() if policy.run_cancel == "turn_owner")
+    in_flight = conn.execute(
+        select(agent_runs.c.id, agent_runs.c.metadata_json)
+        .join(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)
+        .where(agent_runs.c.session_id == session_id, message_deliveries.c.session_id == session_id,
+               agent_runs.c.run_type == "watch", agent_runs.c.status.in_(bg.TEARDOWN_CONDEMNED_RUN_STATUSES),
+               func.coalesce(agent_runs.c.cancel_requested, 0) == 0, message_deliveries.c.state.in_(unresolved))
+    ).mappings()
+    turn_owned = [row["id"] for row in in_flight
+                  if is_watch_failure_report("watch", _decoded_failure_notice_metadata(row["metadata_json"]))]
     rows = conn.execute(
         select(agent_runs.c.id, agent_runs.c.run_type, agent_runs.c.source_kind,
                agent_runs.c.parent_run_id, agent_runs.c.metadata_json)
@@ -876,6 +896,7 @@ def fail_unadmitted_reports_for_session_teardown(conn: Any, session_id: str, *, 
         failed.append(row["id"])
     if failed:
         bg._defer_run_ids_updated_from_connection(conn, failed)
+    return turn_owned
 
 
 def rearm_notices_for_escalations_canceled_with_session(

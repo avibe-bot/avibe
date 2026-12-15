@@ -2471,18 +2471,20 @@ def archive_session(
             rearm_notices_for_escalations_canceled_with_session,
         )
 
-        fail_unadmitted_reports_for_session_teardown(conn, session_id, now=now)
+        turn_owned = fail_unadmitted_reports_for_session_teardown(conn, session_id, now=now)
         rearm_notices_for_escalations_canceled_with_session(conn, session_id, now=now)
         conn.execute(
             update(agent_runs)
             .where(agent_runs.c.session_id == session_id)
             .where(agent_runs.c.status.in_(_ACTIVE_RUN_STATUSES))
+            .where(agent_runs.c.id.not_in(turn_owned))
             .values(cancel_requested=1, cancel_requested_at=now, updated_at=now)
         )
         conn.execute(
             update(agent_runs)
             .where(agent_runs.c.session_id == session_id)
             .where(agent_runs.c.status.in_(_PENDING_RUN_STATUSES))
+            .where(agent_runs.c.id.not_in(turn_owned))
             .values(status="canceled", completed_at=now)
         )
 

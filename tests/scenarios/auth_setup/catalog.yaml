@@ -1868,7 +1868,7 @@ scenarios:
     backend: opencode
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_opencode_v2_oauth_attempt_completion_cancellation_and_readback
   - id: AUTH-SETUP-944
-    name: OpenCode V2 Web OAuth forwards declared prompt answers and scoped V2 credentials allow unrelated offline API key saves
+    name: OpenCode V2 forwards OAuth answers, supports unrelated offline saves and preserves the login until a replacement key is saved
     status: covered
     kind: happy_path
     layer: scenario

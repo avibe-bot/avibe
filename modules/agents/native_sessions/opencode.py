@@ -5,6 +5,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .base import (
     NativeSessionProvider,
@@ -15,6 +16,9 @@ from .base import (
     parse_json_blob,
 )
 from .types import BackendSessionTitle, NativeResumeSession
+
+if TYPE_CHECKING:
+    from config.v2_sessions import ActivePollInfo
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,20 @@ class OpenCodeForkPoint:
     available: bool
     message_id: str | None = None
     empty_history: bool = False
+    after_idle_id: str | None = None
+
+
+def _v1_step_spans_input(message: dict, input_time: object) -> bool:
+    if message.get("role") != "assistant":
+        return False
+    timing = message.get("time") or {}
+    created = timing.get("created")
+    if not isinstance(created, (int, float)) or not isinstance(input_time, (int, float)) or created > input_time:
+        return False
+    completed = timing.get("completed")
+    if completed is None:
+        return not message.get("finish")
+    return isinstance(completed, (int, float)) and completed > input_time
 
 
 class OpenCodeNativeSessionProvider(NativeSessionProvider):
@@ -229,7 +247,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             """
             SELECT seq, id, type, data
             FROM session_message
-            WHERE session_id = ? AND type IN ('user', 'assistant')
+            WHERE session_id = ? AND type IN ('user', 'assistant', 'idle')
             ORDER BY seq DESC
             LIMIT 1
             """,
@@ -237,43 +255,44 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         ).fetchone()
         if last_row is None:
             return OpenCodeForkPoint(available=False)
-        last_seq, raw_last_id, raw_last_type, last_blob = last_row
-        last_message_id = str(raw_last_id or "").strip()
-        last_type = str(raw_last_type or "").strip()
-        if last_type == "user":
-            if not last_message_id:
-                return OpenCodeForkPoint(available=False)
-            user_seq, user_id = last_seq, last_message_id
-        elif last_type == "assistant":
+        last_seq, last_id, last_type, last_blob = last_row
+        if last_type == "idle":
+            # Preserve the idle itself. A child may be forked again during
+            # its first turn, when this is still its last settled marker.
+            return OpenCodeForkPoint(available=bool(last_id), after_idle_id=last_id)
+        if last_type == "assistant" and not include_completed_assistant_tail:
             last_data = parse_json_blob(last_blob)
-            time_info = last_data.get("time") or {}
-            finish_reason = last_data.get("finish")
-            if (
-                time_info.get("completed")
-                and finish_reason != "tool-calls"
-                and not include_completed_assistant_tail
-            ):
+            if (last_data.get("time") or {}).get("completed") and last_data.get("finish") != "tool-calls":
                 return OpenCodeForkPoint(available=False)
+
+        # A steer adds another user row, even after a completed assistant step.
+        # Idle ends the whole turn. Before the first idle, Avibe selects a model
+        # before sending the prompt. Older imported transcripts can lack both
+        # markers; keep their latest-user cut instead of losing prior history.
+        marker = None
+        for kind in ("idle", "model-switched"):
+            marker = conn.execute(
+                "SELECT seq FROM session_message WHERE session_id = ? AND type = ? AND seq < ? "
+                "ORDER BY seq DESC LIMIT 1",
+                (native_session_id, kind, last_seq),
+            ).fetchone()
+            if marker:
+                break
+        if marker:
             user_row = conn.execute(
-                """
-                SELECT seq, id
-                FROM session_message
-                WHERE session_id = ?
-                  AND type = 'user'
-                  AND seq < ?
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
+                "SELECT seq, id FROM session_message WHERE session_id = ? AND type = 'user' "
+                "AND seq > ? AND seq <= ? ORDER BY seq LIMIT 1",
+                (native_session_id, marker[0], last_seq),
+            ).fetchone()
+        else:
+            user_row = conn.execute(
+                "SELECT seq, id FROM session_message WHERE session_id = ? AND type = 'user' "
+                "AND seq <= ? ORDER BY seq DESC LIMIT 1",
                 (native_session_id, last_seq),
             ).fetchone()
-            if user_row is None:
-                return OpenCodeForkPoint(available=False)
-            user_seq, raw_user_id = user_row
-            user_id = str(raw_user_id or "").strip()
-            if not user_id:
-                return OpenCodeForkPoint(available=False)
-        else:
+        if not user_row or not str(user_row[1] or "").strip():
             return OpenCodeForkPoint(available=False)
+        user_seq, user_id = user_row
 
         prior_row = conn.execute(
             """
@@ -291,13 +310,67 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             return OpenCodeForkPoint(available=True, message_id=None, empty_history=True)
         return OpenCodeForkPoint(available=True, message_id=user_id, empty_history=False)
 
+    def fork_point_after_idle(self, native_session_id: str, idle_id: str) -> OpenCodeForkPoint:
+        """Translate an inclusive reservation to the V2 API's exclusive before ID."""
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT (
+                        SELECT next.id FROM session_message AS next
+                        WHERE next.session_id = idle.session_id AND next.seq > idle.seq
+                        ORDER BY next.seq LIMIT 1
+                    )
+                    FROM session_message AS idle
+                    WHERE idle.session_id = ? AND idle.id = ? AND idle.type = 'idle'
+                    """,
+                    (native_session_id, idle_id),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            logger.warning("Failed to resolve OpenCode fork after idle for %s: %s", native_session_id, exc)
+            return OpenCodeForkPoint(available=False)
+        # A missing anchor is not permission to copy a newer tip.
+        if row is None:
+            return OpenCodeForkPoint(available=False)
+        return OpenCodeForkPoint(available=True, message_id=row[0])
+
     @staticmethod
     def _v1_running_fork_point(
         conn: sqlite3.Connection,
         native_session_id: str,
         *,
         include_completed_assistant_tail: bool,
+        start_attempt_id: str | None = None,
+        poll: ActivePollInfo | None = None,
     ) -> OpenCodeForkPoint:
+        # V1 has no idle marker. A durable Turn can span a completed answer
+        # and a steer, so prefer its original prompt's exact native part.
+        if poll:
+            poll_attempt = poll.processing_indicator.get("delivery_start_attempt_id")
+            if start_attempt_id and poll_attempt and start_attempt_id != poll_attempt:
+                poll = None  # A later Turn cannot supply the reserved Turn's baseline.
+            else:
+                start_attempt_id = start_attempt_id or poll_attempt
+        if start_attempt_id:
+            from modules.agents.opencode.server import native_part_id_for_attempt
+
+            try:
+                part_id = native_part_id_for_attempt(start_attempt_id)
+            except ValueError:
+                pass  # Older attempts may lack a canonical native identity.
+            else:
+                row = conn.execute(
+                    "SELECT m.id, m.data FROM part p JOIN message m ON m.id = p.message_id "
+                    "WHERE p.id = ? AND p.session_id = ?",
+                    (part_id, native_session_id),
+                ).fetchone()
+                if row and row[0] and parse_json_blob(row[1]).get("role") == "user":
+                    return OpenCodeForkPoint(available=True, message_id=row[0])
+            if poll is None:
+                # A claim alone is not evidence that the last native user
+                # belongs to it. Preserve the previous interrupted turn.
+                return OpenCodeForkPoint(available=False)
+
         cursor = conn.execute(
             """
             SELECT m.id, m.data, MIN(p.time_created) AS first_seen
@@ -309,32 +382,49 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             """,
             (native_session_id,),
         )
+        if poll is not None:
+            # During an upgrade the last completed checkpoint can still be
+            # V1 while the poll only contains the tail of V2 history. Nothing
+            # before a known prior row is part of this prompt.
+            prior_ids = set(poll.baseline_message_ids)
+            start_ms = int(poll.started_at * 1000)
+            found_baseline = start_ms > 0
+            first_user = None
+            for message_id, blob, first_seen in cursor:
+                if message_id in prior_ids or first_seen < start_ms:
+                    found_baseline = True
+                    first_user = None
+                elif found_baseline and first_user is None and parse_json_blob(blob).get("role") == "user":
+                    first_user = message_id
+            return OpenCodeForkPoint(available=bool(first_user), message_id=first_user)
+
         messages = [
             (str(message_id or "").strip(), parse_json_blob(message_blob))
-            for message_id, message_blob, _first_seen in cursor.fetchall()
+            for message_id, message_blob, _first_seen in cursor
         ]
         if not messages:
             return OpenCodeForkPoint(available=False)
-        last_message_id, last_message = messages[-1]
-        last_role = last_message.get("role")
-        if last_role == "user":
-            if last_message_id:
-                return OpenCodeForkPoint(available=True, message_id=last_message_id)
-            return OpenCodeForkPoint(available=False)
-        if last_role == "assistant":
-            time_info = last_message.get("time") or {}
-            finish_reason = last_message.get("finish")
+        last_message = messages[-1][1]
+        if last_message.get("role") == "assistant":
             if (
-                time_info.get("completed")
-                and finish_reason != "tool-calls"
+                (last_message.get("time") or {}).get("completed")
+                and last_message.get("finish") != "tool-calls"
                 and not include_completed_assistant_tail
             ):
                 return OpenCodeForkPoint(available=False)
-            for message_id, message in reversed(messages[:-1]):
-                if message.get("role") == "user":
-                    if message_id:
-                        return OpenCodeForkPoint(available=True, message_id=message_id)
-                    return OpenCodeForkPoint(available=False)
+        elif last_message.get("role") != "user":
+            return OpenCodeForkPoint(available=False)
+
+        # Without a saved start, only overlapping output proves a steer.
+        # Consecutive inputs or a stopped tool step can span separate turns.
+        for index in range(len(messages) - 1, -1, -1):
+            message_id, message = messages[index]
+            if message.get("role") != "user":
+                continue
+            input_time = (message.get("time") or {}).get("created")
+            if index and _v1_step_spans_input(messages[index - 1][1], input_time):
+                continue
+            return OpenCodeForkPoint(available=bool(message_id), message_id=message_id or None)
         return OpenCodeForkPoint(available=False)
 
     def running_fork_point_before_latest_user(
@@ -343,6 +433,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         *,
         include_completed_assistant_tail: bool = False,
         protocol: str | None = None,
+        start_attempt_id: str | None = None,
+        poll: ActivePollInfo | None = None,
         busy_timeout_ms: int | None = None,
         raise_on_busy: bool = False,
     ) -> OpenCodeForkPoint:
@@ -372,6 +464,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                     return self._v1_running_fork_point(
                         conn,
                         native_session_id,
+                        start_attempt_id=start_attempt_id,
+                        poll=poll,
                         include_completed_assistant_tail=include_completed_assistant_tail,
                     )
                 if has_v2:
@@ -389,6 +483,8 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                     return self._v1_running_fork_point(
                         conn,
                         native_session_id,
+                        start_attempt_id=start_attempt_id,
+                        poll=poll,
                         include_completed_assistant_tail=include_completed_assistant_tail,
                     )
         except sqlite3.OperationalError as exc:
