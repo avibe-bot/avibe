@@ -1028,14 +1028,15 @@ def _normalize_reasoning_variants(
     *,
     provider_id: str,
     provider_config: Dict[str, Any],
-    v2_model_id: str | None,
+    model_id: str,
+    v2: bool,
 ) -> Dict[str, Dict[str, Any]]:
     if reasoning_efforts is None:
         return {}
     if not isinstance(reasoning_efforts, list):
         raise ValueError("reasoning_efforts must be a list")
     variants: Dict[str, Dict[str, Any]] = {}
-    uses_anthropic_thinking = _provider_uses_anthropic_thinking(provider_id, provider_config, v2=v2_model_id is not None)
+    uses_anthropic_thinking = _provider_uses_anthropic_thinking(provider_id, provider_config, v2=v2)
     for raw in reasoning_efforts:
         if not isinstance(raw, str):
             raise ValueError("reasoning_efforts entries must be strings")
@@ -1048,13 +1049,11 @@ def _normalize_reasoning_variants(
             variants[effort] = {"reasoningEffort": effort}
         elif effort == _NO_REASONING_VARIANT:
             variants[effort] = {"thinking": {"type": "disabled"}}
-        elif v2_model_id is None:
-            variants[effort] = {"thinking": {"type": "enabled", "effort": effort}}
         else:
-            # OpenCode 2.x rejects enabled thinking without a budget before sending the request.
+            # Without a budget, 1.x defaults to 1024 tokens and 2.x rejects enabled thinking.
             from core.agent_core.ai.claude_thinking import legacy_thinking_budget, uses_adaptive_thinking
 
-            if uses_adaptive_thinking(v2_model_id):
+            if uses_adaptive_thinking(model_id):
                 variants[effort] = {"thinking": {"type": "adaptive"}, "effort": "low" if effort == "minimal" else effort}
             else:
                 variants[effort] = {"thinking": {"type": "enabled", "budgetTokens": legacy_thinking_budget(effort)}}
@@ -1253,7 +1252,8 @@ def upsert_opencode_provider_model(
             reasoning_efforts,
             provider_id=provider_id,
             provider_config=provider_config,
-            v2_model_id=model_id if block_key == "providers" else None,
+            model_id=model_id,
+            v2=block_key == "providers",
         )
         models = provider_config.setdefault("models", {})
         if not isinstance(models, dict):
