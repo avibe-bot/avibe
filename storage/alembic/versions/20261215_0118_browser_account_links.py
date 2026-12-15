@@ -17,6 +17,7 @@ def upgrade() -> None:
         sa.Column("link_epoch", sa.String(), primary_key=True),
         sa.Column("binding_id", sa.String(), nullable=False),
         sa.Column("account_session_id", sa.String(), nullable=False),
+        if_not_exists=True,
     )
 
 

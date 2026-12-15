@@ -257,6 +257,8 @@ def account_socket(link_assertion, monkeypatch):
     cloud = registration.config.remote_access.vibe_cloud
     monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
     monkeypatch.setattr(devices, "live_owner", lambda _: {"id": cloud.instance_id, "owner_subject": "owner"})
+    # App lifecycle callbacks can enqueue status reporting through a separate transport.
+    monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
     ensure_sqlite_state()
     state = SimpleNamespace(outcome=None, calls=[], authorization_reads=0, refresh_gate=None)
 
