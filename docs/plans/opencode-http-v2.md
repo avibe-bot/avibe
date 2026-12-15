@@ -32,11 +32,11 @@ both live and restored polling.
 
 OpenCode owns the [native migration](https://opencode.ai/docs/migrate-v1/) of
 configuration, logins and history. Wait for it within the startup budget.
-[Session continuity](../../modules/agents/opencode/session.py) checks the
-native ID and durable message checkpoint before continuation, fork or recovery.
-Preserve inaccessible or stale history and explain how to reopen it. A V1
-copy can contain the same Session ID while missing later V2 replies. There is
-no downgrade synchronization, automatic history merge or silent fresh start.
+[Session continuity](../../modules/agents/opencode/session.py) persists a
+lightweight `opencode_v2_touched` marker before a session's first V2 write (also
+recognizing legacy `opencode_continuity.protocol == "v2"` markers and active V2
+polls) and refuses downgrading a 2.x-touched session back to OpenCode 1.x. There
+is no downgrade synchronization, automatic history merge or silent fresh start.
 
 [Model Hub import](../../core/handlers/model_hub/migration.py) requires separate
 user consent. Native migration grants no permission to import a provider into
@@ -133,59 +133,31 @@ the repaired session. See [native history reads](../../modules/agents/native_ses
 ## Turn recovery and Stop
 
 [The agent](../../modules/agents/opencode/agent.py) persists poll ownership,
-attempt and baseline before sending. Keep the baseline separate from the
-latest continuity checkpoint. Await SQLite work off the controller loop and
-finish outstanding writes before releasing ownership. The
+attempt and baseline before sending, and marks `opencode_v2_touched` before a
+session's first V2 write. Await SQLite work off the controller loop and finish
+outstanding writes before releasing ownership. The
 [poller](../../modules/agents/opencode/poll_loop.py) distinguishes input
 acceptance, a terminal answer and delivery.
 
-- Reattach to owned live work. After a lost steer acknowledgement, check the
-  relevant V2 inbox and fresh history before closing on an earlier answer.
-  Discard reads overtaken by another steer. Keep network reads outside the
-  poll state lock and bound reconciliation failures.
-- After process loss, use an idle replacement for read-only settlement.
-  Check complete history and inbox evidence. Deliver a completed result once,
-  report interrupted work without replay, and return proven unwritten input
-  to existing delivery handling. Preserve uncertain attempts. Record inbox
-  cancellation intent before deletion and recheck for consumption afterward.
+- Reattach to owned live work when the original OpenCode generation survives
+  with the same protocol. After a lost steer acknowledgement, check the relevant
+  V2 inbox and fresh history before closing on an earlier answer. Discard reads
+  overtaken by another steer. Keep network reads outside the poll state lock and
+  bound reconciliation failures.
+- After process loss or a protocol switch (for example, an in-flight V1 turn
+  across a 1.x to 2.x upgrade), align with Claude Code and Codex. Check
+  downgrade refusal first. Before retiring a legacy V2 active poll, persist
+  `opencode_v2_touched`. Skip already-terminal turns without emitting a second
+  notice. On V2, cancel only this turn's pending `/inbox` items (initial start
+  plus pending and accepted steers) and confirm zero residual items for this
+  turn while leaving unrelated items untouched; defer on transport failure.
+  Once clean, fail the durable Turn via `fail_restored_backend_turn_async`
+  (retiring unresolved steers as unconfirmed with original text and attachments
+  preserved, no automatic replay), emit one interruption notice via
+  `_report_interrupted_turn`, remove the poll and admit the next input.
 - Serialize Stop with dispatch. Confirm native interruption before reporting
   success. Keep monitoring a refused stop and preserve natural completion.
   Recheck ownership before retrying failed poll cleanup so a successor survives.
-
-### One-way upgrade recovery by attempt
-
-Use one durable attempt per native batch. On verified 1.19.6, send the
-message and text part IDs in one request and record the intended format
-before dispatch. Keep older, unknown and V2 payloads unchanged. A snapshot
-records intent only. An inbox receipt proves acceptance, never completion.
-
-Match only unique user identities in the same directory and native session
-after the saved boundary. Recover old part-only IDs through indexed, read-only
-lookups on a worker including committed WAL data. Never reconstruct attachments
-or infer identity from rendered text, line endings or handoff markers.
-Require complete migration, inbox and history, idle replacement and unchanged
-ownership before settling. An absent mapping alone cannot prove non-delivery.
-Retry transient failures. When evidence is permanently missing or conflicting,
-retain the original input and unknown outcome, deliver one notice and release
-the turn without automatic replay.
-
-After restart, expose unconfirmed typed steers with their text and files in
-the existing queue. They can be dismissed or explicitly resent without
-blocking later inputs. Preserve the original reply when an accepted V1
-follow-up has no publication evidence. Settle the reply before attempting a
-best-effort warning. A refused warning cannot block later messages. If the
-status read after the reply fails, attempt the warning before deferring cleanup.
-The retry may find a terminal turn and only remove its poll. Web notifications
-require a saved message for acknowledgement. The local ID still identifies the
-stream. On IM, a platform ID remains sufficient if the local mirror fails.
-A failed baseline permits requeue only after a dead writer, idle replacement,
-complete empty history and inbox, and a fresh check of ownership and receipts.
-The restart sweep’s placeholder carries no native evidence. A failed status
-read defers only that poll and lets the rest of the batch proceed.
-
-Exercise zero, one and two identical inputs, merged batches, missing tables,
-locks, lost receipts, interrupted streams, repeated restore and successor
-ownership. Count model calls and visible replies and verify the next turn.
 
 ## Acceptance and limits
 

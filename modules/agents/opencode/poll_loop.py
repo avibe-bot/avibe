@@ -24,7 +24,6 @@ from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
 from .server import OpenCodeGeneration, list_session_messages
-from .session import newest_native_message_id
 
 logger = logging.getLogger(__name__)
 
@@ -445,37 +444,6 @@ class OpenCodePollLoop:
                 return text
         return None
 
-    async def _observe_native_continuity_evidence(
-        self,
-        *,
-        agent_session_id: Optional[str],
-        native_session_id: str,
-        server: OpenCodeGeneration,
-        messages: list[dict[str, Any]],
-        baseline_message_ids: set[str],
-        last_recorded_id: Optional[str],
-    ) -> Optional[str]:
-        """Persist continuity as soon as any real native message of this turn is observed."""
-        record_checkpoint = getattr(self._agent, "_record_continuity_checkpoint", None)
-        if not callable(record_checkpoint):
-            return last_recorded_id
-        native_id = newest_native_message_id(messages, baseline_message_ids)
-        if not native_id or native_id == last_recorded_id:
-            return last_recorded_id
-        result = record_checkpoint(agent_session_id or None, native_session_id, server, native_id)
-        if inspect.isawaitable(result):
-            await result
-        return native_id
-
-    def _poll_agent_session_id(self, request: AgentRequest) -> Optional[str]:
-        session_mgr = getattr(self._agent, "_session_manager", None)
-        getter = getattr(session_mgr, "get_agent_session_id", None)
-        return (
-            (getter(request.base_session_id) if callable(getter) else None)
-            or str((request.context.platform_specific or {}).get("agent_session_id") or "")
-            or None
-        )
-
     async def _settle_final_text(
         self,
         context: MessageContext,
@@ -598,7 +566,6 @@ class OpenCodePollLoop:
             return self._agent._to_relative_path(path, request.working_path)
 
         poll_iter = 0
-        last_checkpoint_id: Optional[str] = None
         while True:
             poll_iter += 1
             try:
@@ -609,14 +576,6 @@ class OpenCodePollLoop:
                     stop_at_ids=baseline_message_ids or None,
                 )
                 poll_failures = 0
-                last_checkpoint_id = await self._observe_native_continuity_evidence(
-                    agent_session_id=self._poll_agent_session_id(request),
-                    native_session_id=session_id,
-                    server=server,
-                    messages=messages,
-                    baseline_message_ids=baseline_message_ids,
-                    last_recorded_id=last_checkpoint_id,
-                )
                 if poll_iter % 5 == 0:
                     last_info = messages[-1].get("info", {}) if messages else {}
                     logger.info(
@@ -840,7 +799,6 @@ class OpenCodePollLoop:
         try:
             poll_iter = 0
             poll_failures = 0
-            last_checkpoint_id: Optional[str] = None
             while True:
                 poll_iter += 1
                 try:
@@ -851,14 +809,6 @@ class OpenCodePollLoop:
                         stop_at_ids=baseline_message_ids or None,
                     )
                     poll_failures = 0
-                    last_checkpoint_id = await self._observe_native_continuity_evidence(
-                        agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
-                        native_session_id=session_id,
-                        server=server,
-                        messages=messages,
-                        baseline_message_ids=baseline_message_ids,
-                        last_recorded_id=last_checkpoint_id,
-                    )
                     if poll_iter % 5 == 0:
                         last_info = messages[-1].get("info", {}) if messages else {}
                         logger.info(
@@ -1152,106 +1102,5 @@ class OpenCodePollLoop:
                 output=result_output,
             )
 
-        await self.remove_restored_ack(poll_info)
-        return True
-
-    async def settle_restored_readonly_completed(
-        self,
-        poll_info,
-        server: OpenCodeGeneration,
-        messages: list[Dict[str, Any]],
-    ) -> bool:
-        """Deliver an offline-completed turn once from read-only snapshot evidence."""
-
-        session_id = poll_info.opencode_session_id
-        restored_request = self._build_restored_ack_request(poll_info)
-        context = restored_request.context
-        processing_snapshot = (
-            poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
-        )
-        bind_persisted_launch(context, processing_snapshot.get("model_hub_launch"))
-
-        baseline_message_ids = set(poll_info.baseline_message_ids)
-        emitted_assistant_messages = set(poll_info.emitted_assistant_messages)
-        started_at = time.monotonic()
-
-        await self._observe_native_continuity_evidence(
-            agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
-            native_session_id=session_id,
-            server=server,
-            messages=messages,
-            baseline_message_ids=baseline_message_ids,
-            last_recorded_id=None,
-        )
-
-        last_message = _settlement_assistant_message(
-            messages,
-            baseline_message_ids,
-            native_live=False,
-        )
-        return await self._settle_restored_terminal_message(
-            poll_info,
-            restored_request,
-            context,
-            messages,
-            baseline_message_ids,
-            last_message,
-            emitted_assistant_messages,
-            started_at=started_at,
-        )
-
-    async def settle_restored_readonly_interrupted(
-        self,
-        poll_info,
-        server: OpenCodeGeneration,
-        messages: list[Dict[str, Any]],
-        *,
-        error_text: str,
-        display_text: str,
-    ) -> bool:
-        """Settle an interrupted turn from read-only snapshot evidence without replaying."""
-
-        session_id = poll_info.opencode_session_id
-        restored_request = self._build_restored_ack_request(poll_info)
-        context = restored_request.context
-        processing_snapshot = (
-            poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
-        )
-        bind_persisted_launch(context, processing_snapshot.get("model_hub_launch"))
-
-        baseline_message_ids = set(poll_info.baseline_message_ids)
-        await self._observe_native_continuity_evidence(
-            agent_session_id=restored_agent_session_id_from_poll_info(poll_info),
-            native_session_id=session_id,
-            server=server,
-            messages=messages,
-            baseline_message_ids=baseline_message_ids,
-            last_recorded_id=None,
-        )
-
-        steering_snapshot = processing_snapshot.get("opencode_native_steering")
-        logical_turn_id = (
-            str(steering_snapshot.get("logical_turn_id") or "").strip()
-            if isinstance(steering_snapshot, dict)
-            else ""
-        )
-        start_attempt_id = str(processing_snapshot.get("delivery_start_attempt_id") or "").strip()
-        lost_generation_id = str(processing_snapshot.get("opencode_generation_id") or "").strip()
-        scope_id = logical_turn_id or start_attempt_id or lost_generation_id
-        failure_id = (
-            f"lost-generation:{session_id}:{scope_id}"
-            if scope_id
-            else f"lost-generation:{session_id}"
-        )
-
-        await emit_backend_failure(
-            self._agent.controller,
-            context,
-            "opencode",
-            error_text,
-            display_text=display_text,
-            request=restored_request,
-            failure_id=failure_id,
-        )
         await self.remove_restored_ack(poll_info)
         return True

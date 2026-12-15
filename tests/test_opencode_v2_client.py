@@ -26,10 +26,11 @@ from modules.agents.opencode import server as oc_server
 from modules.agents.opencode.agent import OpenCodeAgent
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
 from modules.agents.opencode.session import (
+    OPENCODE_CONTINUITY_MARKER,
     OpenCodeSessionManager,
-    read_continuity_checkpoint,
-    verify_session_continuity,
-    write_continuity_checkpoint,
+    is_session_v2_touched,
+    mark_session_v2_touched,
+    verify_session_not_downgraded,
 )
 from modules.agents.opencode.v2_client import (
     PROTOCOL_V1,
@@ -170,19 +171,6 @@ def _make_poll_agent(sessions, *, on_record=None):
             self.controller = controller
             self._session_manager = SimpleNamespace(get_agent_session_id=lambda _b: "ses_wb")
             self.sessions = sessions
-
-        async def _record_continuity_checkpoint(self, agent_session_id, native_session_id, server, message_id):
-            if on_record is not None:
-                on_record(agent_session_id, native_session_id, server, message_id)
-            else:
-                await asyncio.to_thread(
-                    write_continuity_checkpoint,
-                    self.sessions,
-                    agent_session_id,
-                    native_session_id,
-                    protocol=getattr(server, "protocol", PROTOCOL_V1),
-                    last_completed_message_id=message_id,
-                )
 
         async def _record_model_hub_failure(self, *_a, **_k):
             return None
@@ -679,42 +667,32 @@ def test_v2_oauth_attempt_id_and_credential_removal_ownership():
     asyncio.run(scenario())
 
 
-def test_continuity_guard_prevents_v2_to_v1_downgrade_and_stale_v1_overwrite():
-    """Contract: V2 checkpoint rejects V1 downgrade when V2 message is absent, and late V1 completion cannot overwrite V2 checkpoint.
-    Regression: Downgrading OpenCode silently loses V2 turns or late V1 writer corrupts continuity state.
-    Gap: Master had no cross-version continuity checkpoint.
-    """
+def test_v2_touched_guard_prevents_v2_to_v1_downgrade_and_recognizes_legacy_marker():
     sessions, _ = _make_marker_sessions()
 
-    write_continuity_checkpoint(
-        sessions, "ses_avibe", "oc_1", protocol=PROTOCOL_V2, last_completed_message_id="msg_v2_b"
-    )
-    # Late V1 writer must NOT downgrade V2 checkpoint.
-    write_continuity_checkpoint(
-        sessions, "ses_avibe", "oc_1", protocol=PROTOCOL_V1, last_completed_message_id="msg_v1_a"
-    )
-    cp = read_continuity_checkpoint(sessions, "ses_avibe", "oc_1")
-    assert cp is not None
-    assert cp["protocol"] == PROTOCOL_V2
-    assert cp["last_completed_message_id"] == "msg_v2_b"
+    mark_session_v2_touched(sessions, "ses_avibe", "oc_1")
+    assert is_session_v2_touched(sessions, "ses_avibe", "oc_1") is True
+    assert is_session_v2_touched(sessions, "ses_avibe", "oc_other") is False
 
-    # Resuming on V1 where msg_v2_b is missing raises downgrade error!
     v1_server = SimpleNamespace(protocol=PROTOCOL_V1)
     with pytest.raises(OpenCodeHistoryContinuityError) as exc_info:
-        verify_session_continuity(
-            sessions, "ses_avibe", "oc_1", v1_server, [{"info": {"id": "msg_v1_a", "role": "assistant"}}]
-        )
+        verify_session_not_downgraded(sessions, "ses_avibe", "oc_1", v1_server)
     assert exc_info.value.reason == "downgrade"
 
-    # Resuming on V2 with msg_v2_b present succeeds!
     v2_server = SimpleNamespace(protocol=PROTOCOL_V2)
-    verify_session_continuity(
-        sessions,
-        "ses_avibe",
-        "oc_1",
-        v2_server,
-        [{"info": {"id": "msg_v1_a", "role": "assistant"}}, {"info": {"id": "msg_v2_b", "role": "assistant"}}],
+    verify_session_not_downgraded(sessions, "ses_avibe", "oc_1", v2_server)
+
+    sessions.set_agent_session_runtime_marker(
+        "ses_legacy",
+        backend="opencode",
+        native_session_id="oc_legacy",
+        key=OPENCODE_CONTINUITY_MARKER,
+        value={"native_session_id": "oc_legacy", "protocol": PROTOCOL_V2, "last_completed_message_id": "msg_old"},
     )
+    assert is_session_v2_touched(sessions, "ses_legacy", "oc_legacy") is True
+    with pytest.raises(OpenCodeHistoryContinuityError) as exc_legacy:
+        verify_session_not_downgraded(sessions, "ses_legacy", "oc_legacy", v1_server)
+    assert exc_legacy.value.reason == "downgrade"
 
 
 @pytest.mark.parametrize("first_turn", [False, True])
@@ -978,19 +956,9 @@ def test_v2_config_layers_merge_for_default_config_and_direct_picker():
     assert len(merged["policies"]) == 2
 
 
-def test_native_fork_verifies_source_continuity_before_calling_fork_session():
-    """Contract: Forking a session whose source has V2 continuity evidence on a downgraded V1 server fails loud before fork_session.
-    Regression: get_or_create_session_id called fork_session without verifying source continuity, silently copying stale V1 history.
-    Gap: Existing fork tests only exercised same-version forks without a saved V2 continuity checkpoint.
-    """
+def test_native_fork_verifies_source_not_downgraded_before_calling_fork_session():
     sessions, _ = _make_marker_sessions()
-    write_continuity_checkpoint(
-        sessions,
-        "ses_src",
-        "oc_src",
-        protocol=PROTOCOL_V2,
-        last_completed_message_id="msg_v2_only",
-    )
+    mark_session_v2_touched(sessions, "ses_src", "oc_src")
     mgr = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
 
     fork_calls: list[tuple] = []
@@ -1032,49 +1000,6 @@ def test_native_fork_verifies_source_continuity_before_calling_fork_session():
     assert exc_info.value.reason == "downgrade"
     assert fork_calls == []
     assert create_calls == []
-
-
-def test_failed_native_turn_persists_continuity_checkpoint(monkeypatch):
-    """Contract: A failed terminal native turn records continuity evidence before returning so a later downgrade cannot match an older V1 ID.
-    Regression: run_prompt_poll returned early in the msg_error branch without calling _record_continuity_checkpoint.
-    Gap: Existing continuity tests only covered successful terminal turns.
-    """
-    recorded: list[tuple] = []
-    sessions, _ = _make_marker_sessions()
-
-    class _FakeV2Server:
-        protocol = PROTOCOL_V2
-
-        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-            return [
-                {
-                    "info": {
-                        "id": "msg_v2_failed",
-                        "role": "assistant",
-                        "time": {"created": 1000, "completed": 2000},
-                        "error": {"name": "APIError", "data": {"message": "upstream boom"}},
-                    },
-                    "parts": [],
-                }
-            ]
-
-    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_backend_failure", AsyncMock())
-
-    loop = OpenCodePollLoop(
-        _make_poll_agent(sessions, on_record=lambda sid, oid, srv, mid: recorded.append((sid, oid, srv.protocol, mid)))
-    )
-    final_text, should_emit = asyncio.run(
-        loop.run_prompt_poll(
-            request=_make_wb_request("run tool"),
-            server=_FakeV2Server(),
-            session_id="oc_1",
-            baseline_message_ids={"msg_v1_old"},
-            model_dict=None,
-            reasoning_effort=None,
-        )
-    )
-    assert (final_text, should_emit) == (None, False)
-    assert recorded == [("ses_wb", "oc_1", PROTOCOL_V2, "msg_v2_failed")]
 
 
 def test_v2_plugin_rejects_expired_direct_and_inherited_caller_bindings(tmp_path):
@@ -1357,73 +1282,6 @@ def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_setting
     assert set(read_opencode_custom_providers(home=fake_home)) == {"my-custom-v2"}
 
 
-def test_synthetic_reconciliation_failure_never_overwrites_continuity_checkpoint(monkeypatch):
-    """Contract: Continuity checkpoints persist only real native OpenCode message IDs and retain earlier valid evidence on synthetic reconciliation failures.
-    Regression: Failed terminal turns persisted fabricated `avibe-status-reconciliation:<sid>` IDs, permanently breaking subsequent continuation/fork verification.
-    Gap: Existing failed-turn tests only used real native message IDs.
-    """
-    sessions, _ = _make_marker_sessions()
-
-    write_continuity_checkpoint(
-        sessions, "ses_wb", "oc_1", protocol=PROTOCOL_V2, last_completed_message_id="msg_v2_valid_prev"
-    )
-    # Direct write of synthetic ID is rejected, retaining earlier valid checkpoint
-    write_continuity_checkpoint(
-        sessions, "ses_wb", "oc_1", protocol=PROTOCOL_V2, last_completed_message_id="avibe-status-reconciliation:oc_1"
-    )
-    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_valid_prev"
-
-    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_backend_failure", AsyncMock())
-    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_output", AsyncMock())
-
-    class _SynthServer:
-        protocol = PROTOCOL_V2
-
-        def __init__(self, msgs):
-            self.msgs = msgs
-
-        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-            return list(self.msgs)
-
-    synth_error = {
-        "info": {
-            "id": "avibe-status-reconciliation:oc_1",
-            "role": "assistant",
-            "time": {"created": 2000, "completed": 2000},
-            "error": {"name": "Error", "data": {"message": "status lost"}},
-        },
-        "parts": [],
-    }
-    loop = OpenCodePollLoop(_make_poll_agent(sessions))
-
-    # Case 1 (live): only baseline + synthetic error -> retains earlier valid checkpoint
-    asyncio.run(
-        loop.run_prompt_poll(
-            request=_make_wb_request(),
-            server=_SynthServer([{"info": {"id": "msg_v2_valid_prev", "role": "assistant"}, "parts": []}, synth_error]),
-            session_id="oc_1",
-            baseline_message_ids={"msg_v2_valid_prev"},
-            model_dict=None,
-            reasoning_effort=None,
-        )
-    )
-    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_valid_prev"
-
-    # Case 2 (restored): post-baseline native user message + synthetic error -> persists real native message ID, not synthetic
-    poll = _make_wb_poll("oc_1", baseline_message_ids=["msg_v2_valid_prev"])
-    asyncio.run(
-        loop.run_restored_poll_loop(
-            poll,
-            _SynthServer([
-                {"info": {"id": "msg_v2_valid_prev", "role": "assistant"}, "parts": []},
-                {"info": {"id": "msg_v2_real_turn", "role": "user"}, "parts": [{"type": "text", "text": "run"}]},
-                synth_error,
-            ]),
-        )
-    )
-    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_real_turn"
-
-
 @pytest.mark.parametrize("variant", ["v1_only", "v2_only", "mixed"])
 async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespaces(tmp_path, monkeypatch, variant):
     """Contract: Upsert/delete helpers update and delete across V1, V2-only, and mixed V1+V2 namespaces with consistent effective readback and no stale secret resurrection.
@@ -1521,130 +1379,6 @@ def test_normalize_v2_error_populates_data_message_with_redaction():
     assert err_structured["data"]["statusCode"] == 429
     assert err_structured["data"]["isRetryable"] is True
     assert err_structured["data"]["message"] == "top msg"
-
-
-def test_stopped_v2_turn_persists_continuity_evidence_across_mid_poll_pre_poll_and_restored_stop(monkeypatch):
-    """Contract: Real native messages observed during polling or captured on explicit stop (mid-poll, pre-poll, restored) persist V2 continuity evidence before retiring the poll, while pre-write cancellation preserves any prior V1 checkpoint.
-    Regression: Explicit /stop cancelled the poll and retired active_poll without writing a V2 continuity checkpoint, allowing a later V2->V1 downgrade to match an older V1 checkpoint.
-    Gap: Existing continuity tests only covered completed and failed poll outcomes, not mid-poll or pre-poll /stop.
-    """
-    polls: dict[str, ActivePollInfo] = {}
-    sessions, _ = _make_marker_sessions(polls)
-
-    # Seed an older V1 checkpoint on oc_1.
-    write_continuity_checkpoint(
-        sessions, "ses_wb", "oc_1", protocol=PROTOCOL_V1, last_completed_message_id="msg_v1_old"
-    )
-
-    # 1) Mid-poll stop: poll iter 1 observes an in-progress V2 user/tool message, then cancels before settling.
-    polled = asyncio.Event()
-
-    class _MidPollV2Server:
-        protocol = PROTOCOL_V2
-
-        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-            polled.set()
-            return [
-                {"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []},
-                {"info": {"id": "msg_v2_mid", "role": "user"}, "parts": [{"type": "text", "text": "go"}]},
-            ]
-
-    async def _run_mid_poll_stop():
-        loop = OpenCodePollLoop(_make_poll_agent(sessions))
-        task = asyncio.create_task(
-            loop.run_prompt_poll(
-                request=_make_wb_request("go"),
-                server=_MidPollV2Server(),
-                session_id="oc_1",
-                baseline_message_ids={"msg_v1_old"},
-                model_dict=None,
-                reasoning_effort=None,
-            )
-        )
-        await asyncio.wait_for(polled.wait(), timeout=2.0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(_run_mid_poll_stop())
-    cp = read_continuity_checkpoint(sessions, "ses_wb", "oc_1")
-    assert cp is not None and cp["protocol"] == PROTOCOL_V2 and cp["last_completed_message_id"] == "msg_v2_mid"
-    with pytest.raises(OpenCodeHistoryContinuityError):
-        verify_session_continuity(
-            sessions,
-            "ses_wb",
-            "oc_1",
-            SimpleNamespace(protocol=PROTOCOL_V1),
-            [{"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []}],
-        )
-
-    # Neither the pre-stop snapshot nor retention check should enumerate other sessions.
-    sessions.get_all_active_polls = lambda: pytest.fail("Stop enumerated all active polls")
-    # 2) Explicit /stop BEFORE first poll and restored /stop via handle_stop capture V2 evidence before retiring poll.
-    monkeypatch.setattr("modules.agents.opencode.agent.emit_output", AsyncMock())
-
-    for case_name, target_oc_id, new_msg_id, is_restored, has_poll in (
-        ("pre_poll_live_stop", "oc_pre", "msg_v2_pre_poll", False, True),
-        ("restored_stop", "oc_restored", "msg_v2_restored", True, True),
-        ("pre_write_no_poll", "oc_prewrite", "msg_v1_old", False, False),
-    ):
-        write_continuity_checkpoint(
-            sessions, "ses_wb", target_oc_id, protocol=PROTOCOL_V1, last_completed_message_id="msg_v1_old"
-        )
-        polls.clear()
-        if has_poll:
-            polls[target_oc_id] = _make_wb_poll(target_oc_id, baseline_message_ids=["msg_v1_old"])
-
-        aborted: list[str] = []
-
-        class _StopV2Server:
-            protocol = PROTOCOL_V2
-
-            async def abort_session(self, sid, directory):
-                aborted.append(sid)
-                return True
-
-            async def mark_run_inactive(self, sid):
-                return None
-
-            async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-                msgs = [{"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []}]
-                if new_msg_id != "msg_v1_old":
-                    msgs.append({"info": {"id": new_msg_id, "role": "user"}, "parts": [{"type": "text", "text": "x"}]})
-                return msgs
-
-        agent = OpenCodeAgent.__new__(OpenCodeAgent)
-        agent.name = "opencode"
-        agent.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
-        agent.sessions = sessions
-        agent._user_stopped_sessions = set()
-        agent._steering_states = {}
-        agent._session_generations = {"ses_wb": _StopV2Server()}
-        agent._schedule_reap = lambda: None
-        lock = asyncio.Lock()
-        agent._session_manager = SimpleNamespace(
-            get_session_lock=lambda _b: lock,
-            get_request_session=lambda _b: (target_oc_id, "/tmp/work", "avibe::ses_wb"),
-            get_agent_session_id=lambda _b: (None if is_restored else "ses_wb"),
-        )
-
-        async def _run_stop_case():
-            task = asyncio.create_task(asyncio.Event().wait())
-            agent._active_requests = {"ses_wb": task}
-            req = _make_wb_request("/stop", platform_specific={} if is_restored else {"agent_session_id": "ses_wb"})
-            assert await agent.handle_stop(req) is True, case_name
-
-        asyncio.run(_run_stop_case())
-        assert aborted == [target_oc_id], case_name
-        cp_after = read_continuity_checkpoint(sessions, "ses_wb", target_oc_id)
-        if has_poll:
-            assert cp_after["protocol"] == PROTOCOL_V2, case_name
-            assert cp_after["last_completed_message_id"] == new_msg_id, case_name
-            assert target_oc_id not in polls, case_name
-        else:
-            # Cancelled before add_active_poll: must NOT fabricate a V2 checkpoint from old V1 messages.
-            assert cp_after["protocol"] == PROTOCOL_V1, case_name
-            assert cp_after["last_completed_message_id"] == "msg_v1_old", case_name
 
 
 def test_v2_list_variants_normalize_across_user_overlay_picker_and_settings(tmp_path, monkeypatch):
@@ -1951,6 +1685,7 @@ def test_restore_active_polls_delivers_completed_v2_turn_with_moved_checkpoint_a
                         "channel_id": "c1",
                         "user_id": "u1",
                         "opencode_generation_id": "ocg_test",
+                        "opencode_protocol": PROTOCOL_V2,
                         "delivery_start_attempt_id": attempt_id,
                     },
                 )
@@ -1959,9 +1694,7 @@ def test_restore_active_polls_delivers_completed_v2_turn_with_moved_checkpoint_a
                 not_written_calls: list[tuple] = []
                 delivered: list[str] = []
                 sessions, _ = _make_marker_sessions(polls, on_remove=removed.append)
-                write_continuity_checkpoint(
-                    sessions, "ses_wb", "oc_restore", protocol=PROTOCOL_V2, last_completed_message_id=checkpoint_id
-                )
+                mark_session_v2_touched(sessions, "ses_wb", "oc_restore")
 
                 from core.processing_indicator import ProcessingIndicatorService
 
@@ -2560,118 +2293,6 @@ def test_opencode_migration_inventories_v2_static_provider_keys_and_headers(tmp_
     assert "apiKey" not in (after["providers"]["openai"].get("settings") or {})
     assert "baseURL" not in (after["providers"]["openai"].get("settings") or {})
     assert after["providers"]["custom-hdr"]["settings"]["apiKey"] == "sk-v2-hdr-fixture-5678"
-
-
-def test_continuity_checkpoint_persistence_runs_off_loop_across_poll_and_stop(tmp_path):
-    """Contract: Continuity checkpoint persistence from poll observation and stop capture runs awaited off the
-    controller event loop (no SQLite lock stalls, preserved write ordering, both V1 and V2).
-
-    Regression: Synchronous write_continuity_checkpoint inside _record_continuity_checkpoint stalled unrelated
-    coroutines on the controller loop for the entire SQLite write-lock wait.
-    Gap: Existing continuity tests used in-memory stubs that never contended on SQLite or checked loop thread identity.
-    """
-    import sqlite3
-    import threading
-    import time
-
-    from modules.agents.opencode.agent import OpenCodeAgent
-    from modules.agents.opencode.poll_loop import OpenCodePollLoop
-    from storage.agent_session_rows import encode_session_value
-    from storage.sessions_service import SQLiteSessionsService
-
-    db_path = tmp_path / "contended.sqlite"
-    svc = SQLiteSessionsService(db_path)
-    with sqlite3.connect(db_path) as conn:
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_sessions)") if (r[3] and r[4] is None) or r[1] == "id"]
-        vals = {
-            "id": "ses_loop",
-            "agent_backend": "opencode",
-            "native_session_id": encode_session_value("oc_loop"),
-            "metadata_json": "{}",
-            "status": "active",
-        }
-        conn.execute(
-            f"INSERT INTO agent_sessions({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
-            [vals.get(k, "x") for k in cols],
-        )
-
-    agent = SimpleNamespace(sessions=svc, name="opencode")
-    agent._record_continuity_checkpoint = OpenCodeAgent._record_continuity_checkpoint.__get__(agent)
-    agent._capture_stopped_turn_continuity_evidence = OpenCodeAgent._capture_stopped_turn_continuity_evidence.__get__(agent)
-    poll = OpenCodePollLoop(agent)
-
-    async def _run():
-        # Hold SQLite BEGIN IMMEDIATE on a background thread for 0.35s while observing continuity on the loop.
-        held = threading.Event()
-        release = threading.Event()
-
-        def _hold_write_lock():
-            with sqlite3.connect(db_path) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                held.set()
-                release.wait(2.0)
-
-        holder = threading.Thread(target=_hold_write_lock)
-        holder.start()
-        await asyncio.to_thread(held.wait, 2.0)
-
-        gaps: list[float] = []
-
-        async def _heartbeat():
-            while True:
-                t0 = time.monotonic()
-                await asyncio.sleep(0.01)
-                gaps.append(time.monotonic() - t0)
-
-        hb = asyncio.create_task(_heartbeat())
-        try:
-            async def _release_soon():
-                await asyncio.sleep(0.25)
-                release.set()
-
-            releaser = asyncio.create_task(_release_soon())
-            recorded = await poll._observe_native_continuity_evidence(
-                agent_session_id="ses_loop",
-                native_session_id="oc_loop",
-                server=SimpleNamespace(protocol=PROTOCOL_V1),
-                messages=[{"info": {"id": "msg_v1_first", "role": "assistant"}}],
-                baseline_message_ids=set(),
-                last_recorded_id=None,
-            )
-            await releaser
-        finally:
-            release.set()
-            hb.cancel()
-            await asyncio.gather(hb, return_exceptions=True)
-            await asyncio.to_thread(holder.join)
-
-        assert recorded == "msg_v1_first"
-        # Heartbeat must not stall for the 250ms SQLite lock wait.
-        assert gaps and max(gaps) < 0.15
-        cp1 = read_continuity_checkpoint(svc, "ses_loop", "oc_loop")
-        assert cp1 is not None and cp1["last_completed_message_id"] == "msg_v1_first"
-
-        # Stop path on V2 also awaits off-loop persistence in strict order, advancing over V1.
-        class _StopV2Server:
-            protocol = PROTOCOL_V2
-
-            async def list_messages(self, _sid, _dir, **_kw):
-                return [{"info": {"id": "msg_v2_stop", "role": "user"}}]
-
-        await agent._capture_stopped_turn_continuity_evidence(
-            agent_session_id="ses_loop",
-            native_session_id="oc_loop",
-            directory="/tmp",
-            server=_StopV2Server(),
-            baseline_message_ids={"msg_v1_first"},
-        )
-        cp2 = read_continuity_checkpoint(svc, "ses_loop", "oc_loop")
-        assert cp2 is not None
-        assert cp2["protocol"] == PROTOCOL_V2
-        assert cp2["last_completed_message_id"] == "msg_v2_stop"
-        assert cp2["turn_seq"] == 2
-
-    asyncio.run(_run())
 
 
 def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tree(monkeypatch):
