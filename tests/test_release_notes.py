@@ -110,6 +110,9 @@ def rehearsal_repo(release_tree, monkeypatch):
 
 def rehearsal_args(monkeypatch, repo, notes_range):
     git, candidate = repo
+    runner_temp = Path.cwd() / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
     for name in ("NOTES_REHEARSAL_OUT", "GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_REF_TYPE", "TAG"):
         monkeypatch.delenv(name, raising=False)
     for name, value in {
@@ -145,6 +148,7 @@ def test_rehearsal_reads_exact_local_range_and_keeps_summary_metrics_only(
     assert re.fullmatch(r"Characters out: [1-9][0-9]*", fields[4])
     assert re.fullmatch(r"Seconds: [0-9]+\.[0-9]+", fields[5])
     assert len(fields) == 6 and len(calls) == parts + 1
+    assert not (tmp_path / "runner-temp/rehearsal-notes.txt").exists()
     system = json.loads(calls[-1].data)["messages"][0]["content"]
     assert "Teammate/队友" in system and "Cocoon/茧房" in system
     if tip != "HEAD":
@@ -174,6 +178,12 @@ def test_actions_rehearsal_fences_notes_after_counts_and_bounds_summary(
     text = summary.read_text(encoding="utf-8")
     counts, preview = text.split("\n<details>", 1)
     assert counts.startswith("Earlier step text\nCommits: 1\n") and "Seconds: " in counts
+    artifact = Path("runner-temp/rehearsal-notes.txt").read_bytes().decode("utf-8")
+    metrics, full_body = artifact.split("\n\n", 1)
+    assert metrics + "\n" == counts.removeprefix("Earlier step text\n")
+    assert full_body.startswith("English\n::warning::x\n```\n</details>\r::set-output name=x::y\n")
+    assert "\n---\n\n中文" + ("\n" + padding.rstrip() if padding else "") + "\n\n**Full Changelog**" in full_body
+    assert full_body.count("**Full Changelog**") == 2 and f"Characters out: {len(full_body)}\n" in counts
     opening, content, closing = preview.split("\n\n", 2)
     assert "<summary>" in opening and closing.startswith("</details>")
     fence, *lines, end = content.splitlines()
@@ -184,6 +194,24 @@ def test_actions_rehearsal_fences_notes_after_counts_and_bounds_summary(
     assert ("truncated" in closing) == bool(padding)
     if not padding:
         assert content.count("**Full Changelog**") == 2
+
+
+@pytest.mark.parametrize("temp", [None, "", "runner-temp", "missing", "existing", "symlink"])
+def test_actions_rehearsal_requires_fresh_runner_artifact_before_inference(monkeypatch, fake_api, rehearsal_repo, temp):
+    rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    artifact = Path("runner-temp/rehearsal-notes.txt")
+    if temp is None:
+        monkeypatch.delenv("RUNNER_TEMP")
+    elif temp == "existing":
+        artifact.write_text("keep")
+    elif temp == "symlink":
+        artifact.symlink_to("other.txt")
+    else:
+        monkeypatch.setenv("RUNNER_TEMP", temp)
+    calls = fake_api(lambda _: pytest.fail("Refuse before inference"))
+    assert notes.main() == 1 and not calls
+    assert not Path("rehearsal-notes.txt").exists() and not Path("summary.md").exists()
 
 
 def test_nearly_full_summary_never_cuts_a_line_prefix_or_fence():
@@ -265,8 +293,9 @@ def test_406_commits_are_all_sent_and_accounted_for_before_bilingual_merge(fake_
     calls = fake_api(fake_notes(commits))
     preview = tmp_path / "preview.md"
     summary = tmp_path / "summary.md"
-    result = generate(commits, NOTES_REHEARSAL_OUT=str(preview), GITHUB_ACTIONS="true", GITHUB_STEP_SUMMARY=str(summary))
-    assert not preview.exists() and not summary.exists()
+    result = generate(commits, NOTES_REHEARSAL_OUT=str(preview), GITHUB_ACTIONS="true", GITHUB_STEP_SUMMARY=str(summary),
+                      RUNNER_TEMP=str(tmp_path))
+    assert not preview.exists() and not summary.exists() and not (tmp_path / "rehearsal-notes.txt").exists()
     assert len(calls) > 2
     url = "https://github.com/avibe-bot/avibe/compare/v3.2.12...v3.2.13"
     assert result == (
@@ -506,6 +535,7 @@ def test_rehearsal_two_bad_answers_expose_only_closed_part_facts(
     )
     assert err == f"::error::Release notes rehearsal failed: {facts}\n"
     assert (tmp_path / "summary.md").read_text() == f"Release notes rehearsal failed: {facts}\n"
+    assert not (tmp_path / "runner-temp/rehearsal-notes.txt").exists()
     assert not (tmp_path / "release.md").exists()
 
 
