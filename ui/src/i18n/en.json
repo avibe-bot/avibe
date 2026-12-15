@@ -3677,12 +3677,6 @@
     "experimental": {
       "subtitle": "These features are on trial and may change between versions.",
       "loadFailed": "Could not load the information cocoon. Try again.",
-      "botReplies": {
-        "title": "Bots reply while working",
-        "description": "A Bot can answer you while it works, then carry on. Applies to every Bot.",
-        "loadFailed": "Could not load Bots reply while working. Try again.",
-        "saveFailed": "Couldn't save Bots reply while working. Try again."
-      },
       "restorePoints": {
         "title": "Restore points",
         "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",
@@ -6913,7 +6907,6 @@
     "unreadJumpChipCapped": "99+ new messages",
     "streaming": "Streaming",
     "thinking": "Thinking…",
-    "midTurnReplyTag": "mid-task reply",
     "modelRecovery": {
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
       "waiting": "Waiting to retry…",
