@@ -1192,3 +1192,130 @@ def test_restore_points_fenced_rejects_committed_starting_turn_before_in_flight_
     assert op_called is False
     assert loop_writers._totals == {}, f"Unexpected loop writes during restore_points check: {loop_writers._totals}"
 
+
+def test_recovery_observation_and_start_persisted_turn_join_inflight_admission_before_launch(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """Codex P2: recover_runtime_delivery_observation and _start_persisted_turn must join
+    _inflight_admissions and revalidate the persisted Turn before launching native work,
+    so a mid-commit generation retirement that compensates the Turn back to queued can
+    never race a recovery launch."""
+    from core.session_turns import RuntimeDeliveryObservation
+
+    tmp_path, engine = isolated_admit_census
+    session_id = "ses_recover_fence"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+
+    launched: list[str] = []
+
+    async def _forbid_run(_sid, _ctx, _text, **kwargs):
+        launched.append(str(kwargs.get("logical_turn_id") or ""))
+
+    monkeypatch.setattr(manager, "_run", _forbid_run)
+
+    # Pause right inside _compensate_retired_start_claim AFTER the starting Turn committed
+    # (so recovery can observe the committed starting Turn while _inflight_admissions is live).
+    tx_committed_turn_id: list[str] = []
+    comp_entered = threading.Event()
+    allow_comp = threading.Event()
+    real_compensate = manager._compensate_retired_start_claim
+
+    def _paused_compensate(turn_id: str) -> None:
+        tx_committed_turn_id.append(turn_id)
+        comp_entered.set()
+        assert allow_comp.wait(timeout=2.0)
+        real_compensate(turn_id)
+
+    monkeypatch.setattr(manager, "_compensate_retired_start_claim", _paused_compensate)
+
+    real_claim = manager._claim_start_batch
+    claim_done = threading.Event()
+    allow_confirm = threading.Event()
+
+    def _pause_before_confirm(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        claim_done.set()
+        assert allow_confirm.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _pause_before_confirm)
+
+    loop_writers._totals.clear()
+
+    async def _exercise():
+        admit_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id=session_id, priority="p1", content="recover race"),
+                context=_context(session_id, backend="codex"),
+            )
+        )
+        await asyncio.to_thread(claim_done.wait, 2.0)
+        # Retire the generation while the claim write is in flight, then let commit land
+        # and pause right before compensation writes.
+        assert registry.retire_if_current(identity, lambda: True) is True
+        allow_confirm.set()
+        await asyncio.to_thread(comp_entered.wait, 2.0)
+
+        committed_turn_id = tx_committed_turn_id[0]
+        with engine.connect() as conn:
+            turn_row = delivery_store.get_turn(conn, committed_turn_id)
+            delivery_row = (
+                delivery_store.get_delivery(conn, str(turn_row["initial_delivery_id"]))
+                if turn_row is not None
+                else None
+            )
+        assert turn_row is not None and turn_row["state"] == "starting"
+        assert delivery_row is not None and delivery_row["state"] == "claimed"
+
+        observation = RuntimeDeliveryObservation(
+            kind="starting_turn",
+            session_id=session_id,
+            delivery_id=str(delivery_row["id"]),
+            delivery_state=str(delivery_row["state"]),
+            delivery_version=int(delivery_row["version"]),
+            delivery_attempt_id=delivery_row.get("attempt_id"),
+            delivery_target_turn_id=delivery_row.get("current_target_turn_id"),
+            delivery_expected_native_turn_id=delivery_row.get("expected_native_turn_id"),
+            turn_id=committed_turn_id,
+            turn_state="starting",
+            turn_version=int(turn_row["version"]),
+            start_attempt_id=str(turn_row["start_attempt_id"]),
+            native_turn_id=turn_row.get("native_turn_id"),
+        )
+        recover_task = asyncio.create_task(manager.recover_runtime_delivery_observation(observation))
+        direct_start_task = asyncio.create_task(
+            manager._start_persisted_turn(
+                committed_turn_id,
+                expected_start_attempt_id=str(turn_row["start_attempt_id"]),
+                read_owner_off_loop=True,
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not recover_task.done(), "recover_runtime_delivery_observation must wait on _inflight_admissions"
+        assert not direct_start_task.done(), "_start_persisted_turn must wait on _inflight_admissions"
+
+        allow_comp.set()
+        admit_res, recover_res, direct_res = await asyncio.wait_for(
+            asyncio.gather(admit_task, recover_task, direct_start_task),
+            timeout=2.0,
+        )
+        return admit_res, recover_res, direct_res
+
+    admit_res, recover_res, direct_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during recovery fence race: {loop_writers._totals}"
+    assert admit_res.state == "queued" and admit_res.turn_id is None
+    assert recover_res is False
+    assert direct_res is False
+    assert launched == []
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, session_id) is None
+        head = delivery_store.ordering_head(conn, session_id)
+    assert head is not None and head["state"] == "queued"
+
+

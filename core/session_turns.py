@@ -5974,7 +5974,19 @@ class SessionTurnManager:
         if owner is None:
             return False
         turn, deliveries = owner
-        if str(turn["session_id"]) in self._resetting_conversations or self._defer_for_pending_terminal(str(turn["session_id"])):
+        session_id = str(turn["session_id"])
+        if session_id in getattr(self, "_inflight_admissions", {}):
+            await self._join_session_delivery_admission(session_id)
+            owner = await self._run_off_loop(read) if read_owner_off_loop else read()
+            if owner is None:
+                return False
+            turn, deliveries = owner
+            session_id = str(turn["session_id"])
+        if (
+            getattr(self, "_shutting_down", False)
+            or session_id in self._resetting_conversations
+            or self._defer_for_pending_terminal(session_id)
+        ):
             return False
         backend = str(turn.get("backend") or "").strip()
         if backend in self._draining_backends:
@@ -10124,6 +10136,7 @@ class SessionTurnManager:
     ) -> bool:
         """Re-enter only the exact owner seen by a bounded lane scan."""
 
+        await self._join_session_delivery_admission(observation.session_id)
         delivery, turn, predecessor = self._runtime_observation_is_current(observation)
         if observation.delivery_id and delivery is None:
             return False
