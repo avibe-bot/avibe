@@ -2522,7 +2522,7 @@ async def apply_native_migration(
                     project_roots=host.migration_project_roots(),
                     clean_native_stores=(host.migration_journal.completed() or {}).get("clean_native_stores"),
                 )
-                if item.kind != "oauth_native" and item.required_import
+                if item.kind != "oauth_native" and item.proposed_action == "import"
                 and item.id not in {row.id for row in available}
             ]
             scope = set(backends)
@@ -2661,7 +2661,7 @@ async def apply_native_migration(
                     retained_keys = tuple(
                         item for item in unfiltered
                         if item.backend in backends and item.id not in shown
-                        and item.kind != "oauth_native" and item.required_import and item.secret
+                        and item.kind != "oauth_native" and item.proposed_action == "import" and item.secret
                     )
                 record = await _prepare_takeover(
                     host, previous, selected, mask_credential=mask_credential,

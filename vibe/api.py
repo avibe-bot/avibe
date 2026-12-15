@@ -18377,7 +18377,11 @@ async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
     except OpenCodeSharedIntegrationError as exc:
         return {"ok": False, "shared_integration": True, "message": str(exc)}
     except OpenCodeV2CredentialReadError as exc:
-        return {"ok": False, "message": str(exc)}
+        logger.warning("OpenCode auth removal read failed for %s: %s", provider_id, exc)
+        return {
+            "ok": False,
+            "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
+        }
     finally:
         await lease.release()
     return {"ok": True, "removed": removed is not False}
@@ -18499,7 +18503,14 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             )
             removed_auth = True
     except Exception as exc:
+        from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError
+
         logger.warning("OpenCode delete-auth failed for %s: %s", provider_id, exc, exc_info=True)
+        if isinstance(exc, OpenCodeV2CredentialReadError):
+            return {
+                "ok": False,
+                "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
+            }
         return {"ok": False, "message": str(exc)}
 
     # Revalidate the saved default. Best-effort: a V2Config write
