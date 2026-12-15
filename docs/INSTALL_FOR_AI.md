@@ -150,7 +150,7 @@ If the user wants to open the local Web UI from a phone, tablet, or remote machi
 vibe remote
 ```
 
-This guides the user through avibe.bot sign-in, pairing, and a secure tunnel. Use this for Web UI access, not for exposing the agent runtime directly.
+This guides the user through avibe.bot sign-in, binding, and a secure tunnel. Use this for Web UI access, not for exposing the agent runtime directly.
 
 ## Step 6: Smoke Test
 

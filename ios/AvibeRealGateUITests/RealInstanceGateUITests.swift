@@ -826,7 +826,7 @@ class RealGateUITestCase: XCTestCase {
 
                 if Date().timeIntervalSince(lastRefreshAt) >= 6 {
                     let refreshButton = webView.buttons["Refresh instances"].firstMatch
-                    let pairedRefresh = webView.buttons["I have paired · Refresh"].firstMatch
+                    let pairedRefresh = webView.buttons["Done · Refresh"].firstMatch
                     if refreshButton.exists && refreshButton.isHittable {
                         refreshButton.tap()
                         lastRefreshAt = Date()
