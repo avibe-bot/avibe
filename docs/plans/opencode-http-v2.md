@@ -51,8 +51,10 @@ including when clearing a previous effort on a reused Session.
   Commit replacement settings before retiring an old login. Surface partial
   cleanup and refuse conflicting destination and credential changes. Restore
   the pre-upgrade (`b3d167deb`) Hub test notice and link and ordinary save
-  feedback for both built-in and custom providers. Keep existing backend
-  responses, authentication safeguards and support for both CLI versions.
+  feedback for both built-in and custom providers. Drop the special login
+  removal success message and Hub-owned probe detail. Preserve ownership
+  errors, reauthentication routing, failure details, restart and catalog
+  results, and authentication safeguards for both CLI versions.
 - **Migration.** Restore the same grouped consent in setup cards and Settings.
   Both submit every importable row of each selected group. Offer a single
   eligible V1 or V2 grant by default. Coalesce exact matches by provider,
@@ -60,6 +62,11 @@ including when clearing a previous effort on a reused Session.
   a provider disagree, keep them native and preserve their keys, addresses
   and references even when cleaning an independent import. A keyless V2 URL
   cannot borrow V1 auth. Reject hidden or stale IDs and incomplete groups.
+  Keep destinations and section provenance internal. Validate real targets
+  and reject embedded credentials without generating URL previews. Omit
+  row-level confirmation and preview metadata from scans, including pending
+  `gh-v3.2.13rc13` journals. Project those records without rewriting them.
+  Conflicts carry no endpoint note when a shared assignment blocks a group.
   Verify both surfaces and scan/apply with and without cleanup (MH-MIG-003,
   MH-MIG-004, MH-MIG-005). This standalone restoration supersedes the UI
   changes in #5498 and #5531. Runtime and config behavior stay unchanged.
@@ -87,8 +94,8 @@ file hashes, effective logins (including NULL and zero flags), wire destinations
 credentials and variants with both CLIs on loopback. Preserve JSONC handling,
 failed-write and restart outcomes, and shared ownership. Separately check the
 [post-merge review](https://github.com/avibe-bot/avibe/pull/5531#issuecomment-7727648331).
-Preserve the backend removal signal on explicit replacement and mask short
-credentials embedded in review hosts without changing unrelated routes.
+Verify that explicit replacement still retires the old login after persistence
+and that public scans disclose no destination or embedded credential.
 
 [URL-only edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7729054561)
 must preserve a distinct V1 sign-in. A real 1.19.6 server used the config key
