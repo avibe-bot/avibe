@@ -1504,7 +1504,11 @@ def test_failed_compensation_write_on_idle_cleanup_recovers_immediately_on_fresh
         release.set()
         return await asyncio.wait_for(admit_task, timeout=2.0)
 
+    loop_writers._totals.clear()
     admit_res = asyncio.run(_exercise())
+    assert loop_writers._totals == {}, (
+        f"Unexpected loop writes during failed-comp idle recovery ({mode}): {loop_writers._totals}"
+    )
     assert admit_res.state == "claimed"
     assert admit_res.turn_id is not None
     assert started_turns == [admit_res.turn_id]
@@ -1519,7 +1523,7 @@ def test_idle_cleanup_race_compensates_and_immediately_wakes_on_fresh_generation
 ) -> None:
     """When a human send or Send Now races runtime idle cleanup (the only fence is the
     retired generation, and cleanup evicts it), compensation releases the retired Turn
-    and drain_delivery_queue immediately launches a fresh Turn without staying stuck queued."""
+    and the off-loop wake immediately launches a fresh Turn with zero controller-loop writes."""
     tmp_path, engine = isolated_admit_census
     session_id = f"ses_idle_wake_{mode}"
     _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
@@ -1599,8 +1603,12 @@ def test_idle_cleanup_race_compensates_and_immediately_wakes_on_fresh_generation
         release.set()
         return await asyncio.wait_for(admit_task, timeout=2.0)
 
+    loop_writers._totals.clear()
     admit_res = asyncio.run(_exercise())
 
+    assert loop_writers._totals == {}, (
+        f"Unexpected loop writes during idle cleanup wake ({mode}): {loop_writers._totals}"
+    )
     assert len(claimed_turn_ids) == 2
     retired_turn_id, fresh_turn_id = claimed_turn_ids
     assert retired_turn_id != fresh_turn_id

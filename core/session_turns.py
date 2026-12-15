@@ -2450,6 +2450,191 @@ class SessionTurnManager:
             return False
         return bool(fresh_owner.admitted)
 
+    async def _wake_retired_generation_delivery_off_loop(
+        self,
+        session_id: str,
+        backend: str,
+        *,
+        shutdown_fenced: bool = False,
+        expected_head_id: str | None = None,
+        expected_head_version: int | None = None,
+    ) -> bool:
+        """Re-claim and start a freshly requeued FIFO head without blocking the controller loop."""
+        from core.runtime_work import answer_caught_cancellation, land_step, rearm_caught_cancellation
+
+        await self._join_session_native_start(session_id)
+        if self._defer_for_pending_terminal(session_id):
+            return False
+        if shutdown_fenced or getattr(self, "_shutting_down", False):
+            return False
+        if backend in self._draining_backends:
+            self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+            return False
+        if session_id in self._resetting_conversations:
+            return False
+
+        wake_turn_id: str | None = None
+        wake_comp_failed = False
+        cancelled = False
+        effective_backend = backend
+
+        async with self._session_delivery_lock(session_id):
+            inflight_map = getattr(self, "_inflight_admissions", None)
+            if inflight_map is None:
+                inflight_map = {}
+                self._inflight_admissions = inflight_map
+            inflight = _InFlightAdmission(
+                session_id=session_id,
+                task=asyncio.current_task(),
+                shutdown_fenced=bool(shutdown_fenced or getattr(self, "_shutting_down", False)),
+            )
+            inflight_map[session_id] = inflight
+            try:
+                if self._defer_for_pending_terminal(session_id):
+                    return False
+                if backend in self._draining_backends:
+                    self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+                    return False
+                if (
+                    session_id in self._resetting_conversations
+                    or getattr(self, "_shutting_down", False)
+                    or inflight.shutdown_fenced
+                ):
+                    return False
+                start_owner, activation_registry = await self._resolve_off_loop_start_owner(
+                    session_id,
+                    backend,
+                )
+                effective_backend = start_owner.backend or backend
+                if backend in self._draining_backends or effective_backend in self._draining_backends:
+                    for drain_backend in {backend, effective_backend}:
+                        if drain_backend in self._draining_backends:
+                            self._deferred_restart_sessions.setdefault(drain_backend, set()).add(session_id)
+                    return False
+                if (
+                    not start_owner.admitted
+                    or session_id in self._resetting_conversations
+                    or getattr(self, "_shutting_down", False)
+                    or inflight.shutdown_fenced
+                ):
+                    return False
+
+                def _wake_tx() -> tuple[str | None, bool]:
+                    owner = start_owner
+                    if (
+                        session_id in self._resetting_conversations
+                        or backend in self._draining_backends
+                        or effective_backend in self._draining_backends
+                        or getattr(self, "_shutting_down", False)
+                        or inflight.shutdown_fenced
+                        or (
+                            activation_registry is not None
+                            and owner.identity is not None
+                            and not activation_registry.is_current(owner.identity)
+                        )
+                    ):
+                        return None, False
+                    with self._sqlite_engine().connect() as conn:
+                        head = (
+                            delivery_store.claimable_fifo_head(conn, session_id)
+                            if delivery_store.active_turn(conn, session_id) is None
+                            else None
+                        )
+                        claimable = head is not None and not delivery_store.requires_explicit_start_retry(head)
+                    if not claimable:
+                        return None, False
+                    tx_turn_id: str | None = None
+                    with self._sqlite_engine().begin() as conn:
+                        reserve_write_lock(conn)
+                        locked_head = delivery_store.claimable_fifo_head(conn, session_id)
+                        if locked_head is None or delivery_store.requires_explicit_start_retry(locked_head):
+                            return None, False
+                        tx_turn_id = self._claim_fifo_batch_in_transaction(
+                            conn,
+                            owner=owner,
+                            session_id=session_id,
+                            backend=effective_backend,
+                            expected_head_id=expected_head_id,
+                            expected_head_version=expected_head_version,
+                        )
+                    if tx_turn_id:
+                        fenced_during_commit, _ = self._admission_fence_state(
+                            session_id,
+                            effective_backend,
+                            inflight,
+                            activation_registry,
+                            owner.identity,
+                        )
+                        if fenced_during_commit or backend in self._draining_backends:
+                            if self._compensate_retired_start_claim(tx_turn_id):
+                                return None, False
+                            return tx_turn_id, True
+                    return tx_turn_id, False
+
+                step, cancelled = await land_step(self._run_off_loop(_wake_tx))
+                if cancelled and (step.cancelled() or step.exception() is not None):
+                    answer_caught_cancellation(step)
+                wake_turn_id, wake_comp_failed = step.result()
+                if wake_turn_id and not wake_comp_failed:
+                    fenced_after_step, _ = self._admission_fence_state(
+                        session_id,
+                        effective_backend,
+                        inflight,
+                        activation_registry,
+                        start_owner.identity,
+                    )
+                    if fenced_after_step or backend in self._draining_backends:
+                        comp_step, comp_cancelled = await land_step(
+                            self._run_off_loop(partial(self._compensate_retired_start_claim, wake_turn_id))
+                        )
+                        cancelled = cancelled or comp_cancelled
+                        if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
+                            answer_caught_cancellation(comp_step)
+                        if comp_step.result():
+                            wake_turn_id = None
+                        else:
+                            wake_comp_failed = True
+            finally:
+                if inflight_map.get(session_id) is inflight:
+                    inflight_map.pop(session_id, None)
+                inflight.done.set()
+
+        for drain_backend in {backend, effective_backend}:
+            if drain_backend in self._draining_backends:
+                self._deferred_restart_sessions.setdefault(drain_backend, set()).add(session_id)
+        if cancelled:
+            rearm_caught_cancellation()
+        if wake_comp_failed or not wake_turn_id:
+            return False
+        return await self._start_persisted_turn(wake_turn_id, read_owner_off_loop=True)
+
+    async def _recover_uncompensated_retired_generation_start(
+        self,
+        session_id: str,
+        backend: str,
+        inflight: _InFlightAdmission,
+    ) -> bool:
+        """Recover a surviving starting Turn (or requeued head) off-loop once a fresh generation is admitted."""
+        if not await self._can_wake_retired_generation_start(session_id, backend, inflight):
+            return False
+
+        def _read_active_turn() -> dict[str, Any] | None:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.active_turn(conn, session_id)
+
+        owner = await self._run_off_loop(_read_active_turn)
+        if inflight.shutdown_fenced or getattr(self, "_shutting_down", False):
+            return False
+        if owner is None:
+            return await self._wake_retired_generation_delivery_off_loop(
+                session_id,
+                backend,
+                shutdown_fenced=inflight.shutdown_fenced,
+            )
+        if owner["state"] == "starting":
+            return await self._start_persisted_turn(str(owner["id"]), read_owner_off_loop=True)
+        return False
+
     def _compensate_retired_start_claim(self, turn_id: str) -> bool:
         """Undo a starting Turn whose observed runtime generation retired during commit.
 
@@ -4154,12 +4339,11 @@ class SessionTurnManager:
                     delivery_turn_id,
                     reason=retry_denial,
                 )
-            if comp_outcome.retired_generation_only and await self._can_wake_retired_generation_start(
+            if comp_outcome.retired_generation_only and await self._recover_uncompensated_retired_generation_start(
                 request.session_id,
                 backend,
                 inflight,
             ):
-                await self._resume_durable_session(request.session_id)
                 return await self._run_off_loop(
                     partial(
                         self._committed_delivery_result,
@@ -4180,20 +4364,19 @@ class SessionTurnManager:
                 not cancelled
                 and comp_outcome.retired_generation_only
                 and not request.admission_only
-                and await self._can_wake_retired_generation_start(
+                and await self._wake_retired_generation_delivery_off_loop(
                     request.session_id,
                     backend,
-                    inflight,
+                    shutdown_fenced=inflight.shutdown_fenced,
                 )
             ):
-                if await self.drain_delivery_queue(request.session_id):
-                    return await self._run_off_loop(
-                        partial(
-                            self._committed_delivery_result,
-                            str(delivery["id"]),
-                            reason=retry_denial,
-                        )
+                return await self._run_off_loop(
+                    partial(
+                        self._committed_delivery_result,
+                        str(delivery["id"]),
+                        reason=retry_denial,
                     )
+                )
             self._publish_queue_update(request.session_id)
             if cancelled:
                 rearm_caught_cancellation()
@@ -4551,12 +4734,11 @@ class SessionTurnManager:
                     str(delivery["state"]),
                     turn_id,
                 )
-            if comp_outcome.retired_generation_only and await self._can_wake_retired_generation_start(
+            if comp_outcome.retired_generation_only and await self._recover_uncompensated_retired_generation_start(
                 request.session_id,
                 backend,
                 inflight,
             ):
-                await self._resume_durable_session(request.session_id)
                 return await self._run_off_loop(
                     partial(
                         self._committed_delivery_result,
@@ -4574,19 +4756,18 @@ class SessionTurnManager:
             if (
                 not cancelled
                 and comp_outcome.retired_generation_only
-                and await self._can_wake_retired_generation_start(
+                and await self._wake_retired_generation_delivery_off_loop(
                     request.session_id,
                     backend,
-                    inflight,
+                    shutdown_fenced=inflight.shutdown_fenced,
                 )
             ):
-                if await self.drain_delivery_queue(request.session_id):
-                    return await self._run_off_loop(
-                        partial(
-                            self._committed_delivery_result,
-                            str(delivery["id"]),
-                        )
+                return await self._run_off_loop(
+                    partial(
+                        self._committed_delivery_result,
+                        str(delivery["id"]),
                     )
+                )
             self._publish_queue_update(request.session_id)
             if cancelled:
                 rearm_caught_cancellation()
@@ -5034,12 +5215,11 @@ class SessionTurnManager:
                     str(leader["state"]),
                     turn_id,
                 )
-            if comp_outcome.retired_generation_only and await self._can_wake_retired_generation_start(
+            if comp_outcome.retired_generation_only and await self._recover_uncompensated_retired_generation_start(
                 session_id,
                 backend,
                 inflight,
             ):
-                await self._resume_durable_session(session_id)
                 return await self._run_off_loop(
                     partial(
                         self._committed_delivery_result,
@@ -5057,26 +5237,21 @@ class SessionTurnManager:
             if (
                 not cancelled
                 and comp_outcome.retired_generation_only
-                and await self._can_wake_retired_generation_start(
+                and comp_outcome.reloaded_head_version is not None
+                and await self._wake_retired_generation_delivery_off_loop(
                     session_id,
                     backend,
-                    inflight,
+                    shutdown_fenced=inflight.shutdown_fenced,
+                    expected_head_id=delivery_id,
+                    expected_head_version=comp_outcome.reloaded_head_version,
                 )
             ):
-                if (
-                    comp_outcome.reloaded_head_version is not None
-                    and await self.drain_delivery_queue(
-                        session_id,
-                        expected_head_id=delivery_id,
-                        expected_head_version=comp_outcome.reloaded_head_version,
+                return await self._run_off_loop(
+                    partial(
+                        self._committed_delivery_result,
+                        delivery_id,
                     )
-                ):
-                    return await self._run_off_loop(
-                        partial(
-                            self._committed_delivery_result,
-                            delivery_id,
-                        )
-                    )
+                )
             self._publish_queue_update(session_id)
             if cancelled:
                 rearm_caught_cancellation()
