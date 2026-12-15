@@ -3991,17 +3991,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 poll_info.reasoning_effort,
                             )
                         )
+                        failure_scope = nullcontext()
                         if identity_unknown:
+                            from core.session_turns import restored_turn_failure
+
                             lang = getattr(getattr(self.controller, "config", None), "language", "en")
                             interrupted_message = i18n_t("error.opencodeIdentityUnknown", lang)
+                            failure_scope = restored_turn_failure(logical_turn_id, "opencode_identity_unknown")
                         try:
-                            await self._poll_loop.settle_restored_readonly_interrupted(
-                                poll_info,
-                                server,
-                                messages,
-                                error_text="NativeSessionEndedBeforeResult - original OpenCode process exited before completion",
-                                display_text=interrupted_message,
-                            )
+                            with failure_scope:
+                                await self._poll_loop.settle_restored_readonly_interrupted(
+                                    poll_info,
+                                    server,
+                                    messages,
+                                    error_text=(
+                                        "OpenCode input identity could not be verified"
+                                        if identity_unknown else
+                                        "NativeSessionEndedBeforeResult - original OpenCode process exited before completion"
+                                    ),
+                                    display_text=interrupted_message,
+                                )
                         except Exception:
                             logger.exception(
                                 "Failed to settle interrupted OpenCode session %s; preserving poll for retry",

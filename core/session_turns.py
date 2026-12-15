@@ -23,6 +23,7 @@ import time
 import uuid
 import weakref
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -200,6 +201,18 @@ SCHEDULED_QUEUE_FULL_DETAIL_LIMIT = 3
 _SHOW_CHECKPOINT_DEFERRED_START_KEY = "_avibe_show_git_deferred_start"
 _SHOW_CHECKPOINT_TERMINAL_PENDING_KEY = "_avibe_show_git_terminal_pending"
 _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
+_restore_failure: ContextVar[tuple[str, str] | None] = ContextVar("restore_failure", default=None)
+
+
+@contextmanager
+def restored_turn_failure(turn_id: str, reason: str) -> Iterator[None]:
+    """Carry restore evidence into the dispatcher's first terminal write for this Turn."""
+    token = _restore_failure.set((turn_id, reason))
+    try:
+        yield
+    finally:
+        _restore_failure.reset(token)
+
 
 # The platform_specific keys the FLUSH rebuilds fresh from the session row (avibe
 # routing). Everything ELSE the scheduled context carries is delivery / attribution
@@ -6700,7 +6713,7 @@ class SessionTurnManager:
                 )
                 identity_unknown = (evidence or {}).get("reason") == "opencode_identity_unknown"
                 abandoned_start = bool(
-                    abandon_unaccepted_start
+                    (abandon_unaccepted_start or identity_unknown)
                     # A disable cancels an unresolved start; a refresh fails it.
                     and outcome in {"failed", "canceled"}
                     and initial_batch
@@ -12157,6 +12170,9 @@ class SessionTurnManager:
             (getattr(context, "platform_specific", None) or {}).get("turn_token")
             or ""
         ).strip()
+        failure = _restore_failure.get()
+        if is_error and failure and failure[0] == logical_turn_id:
+            terminal_evidence = {**(terminal_evidence or {}), "reason": failure[1]}
         if logical_turn_id:
             current = self.in_flight.get(session_id)
             if current is not None and current.logical_turn_id == logical_turn_id:

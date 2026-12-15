@@ -3866,7 +3866,7 @@ def test_legacy_lookup_reads_wal_by_primary_key_in_the_requested_session(tmp_pat
 
 @pytest.mark.parametrize(
     "case",
-    ["unwritten_suffix", "unwritten_repeated", "consumed_repeated", "ambiguous_extra_user",
+    ["unwritten_suffix", "unwritten_repeated", "consumed_repeated", "ambiguous_extra_user", "accepted_unknown",
      "missing_table", "missing_db", "locked", "stable", "only_second", "both", "neither", "conflict", "duplicate", "baseline", "missing_boundary"],
 )
 def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guard(
@@ -3962,7 +3962,7 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
     ]
     if case == "consumed_repeated":
         rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "不要继续"})
-    elif case == "ambiguous_extra_user":
+    elif case in {"ambiguous_extra_user", "accepted_unknown"}:
         rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "其他内容"})
     rows_desc.append({"id": "first", "type": "user", "time": {"created": 2000}, "text": "不要继续"})
 
@@ -4028,6 +4028,31 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
 
             h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
 
+            if case == "accepted_unknown":
+                assert await h.agent._reconcile_readonly_start_acceptance(
+                    poll, logical_turn_id=turn_id, start_attempt_id=ATTEMPT_ID, start_attempt_found=True,
+                )
+            # The real failure emitter ends the Turn before restore's fallback
+            # terminal write. A mocked emitter misses the stranded FIFO fence.
+            from core.backend_failure import emit_backend_failure
+
+            monkeypatch.setattr(poll_loop_mod, "emit_backend_failure", emit_backend_failure)
+
+            async def dispatch(ctx, kind, text, **options):
+                if kind == "notify":
+                    h.failures_emitted.append((text, options))
+                    return "notice"
+                assert kind == "result" and options["is_error"]
+                session_turns.on_terminal_result(
+                    ctx, is_error=True, terminal_evidence={
+                        "terminal_error": options["terminal_error"],
+                        "output_provenance": options["output"].provenance(ctx),
+                    },
+                )
+                session_turns.on_terminal_delivery_complete(ctx)
+
+            h.agent.controller.emit_agent_message = dispatch
+
             if case == "locked":
                 lock = sqlite3.connect(db)
                 try:
@@ -4065,15 +4090,19 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
                 assert h.removed == [oc_sid]
                 assert not h.results_emitted
                 assert len(h.failures_emitted) == 1
-                assert "wasn’t resent automatically" in h.failures_emitted[0][1]["display_text"]
+                notice, options = h.failures_emitted[0]
+                assert "wasn’t resent automatically" in notice
+                assert options["output"].idempotency_key == f"backend-failure:lost-generation:{oc_sid}:{turn_id}"
                 with engine.connect() as conn:
                     assert delivery_store.active_turn(conn, session_id) is None
                     initial = delivery_store.get_delivery(conn, f"del_init_cv_{case}")
-                    assert initial["state"] == "retired"
-                    assert "unknown" in initial["delivery_history_json"]
+                    if case == "accepted_unknown":
+                        assert initial["state"] == "accepted"
+                    else:
+                        assert initial["state"] == "retired"
+                        assert "unknown" in initial["delivery_history_json"]
                 assert await h.agent.restore_active_polls() == 0
                 assert len(h.failures_emitted) == 1
-                assert h.failures_emitted[0][1]["failure_id"] == f"lost-generation:{oc_sid}:{turn_id}"
                 if case == "missing_db":
                     # Simulate restart after durable settlement but before poll deletion.
                     restarted = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
