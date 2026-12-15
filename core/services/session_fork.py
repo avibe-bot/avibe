@@ -12,7 +12,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 from config import paths
 from modules.agents.catalog import AGENT_BACKENDS
@@ -23,6 +23,9 @@ from vibe.authorization import (
 from vibe.i18n import t
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES, is_input_turn
 from vibe.message_types import activity_role_for, spec_for, types_with
+
+if TYPE_CHECKING:
+    from modules.agents.native_sessions.opencode import OpenCodeForkPoint
 
 TRIM_LATEST_RUNNING_TURN_BACKENDS = {"codex", "opencode"}
 # Turn settlement is read from ``session_turns`` below, so a reply-less completion
@@ -98,6 +101,7 @@ class SessionForkSpec:
     opencode_fork_message_id: Optional[str] = None
     opencode_fork_empty_history: bool = False
     opencode_boundary_from_active_run: bool = False
+    opencode_fork_after_idle_id: Optional[str] = None
 
     def to_metadata(self) -> dict[str, Any]:
         metadata = {
@@ -115,6 +119,8 @@ class SessionForkSpec:
             metadata["antigravity_message_id"] = self.antigravity_message_id
         if self.opencode_fork_message_id:
             metadata["opencode_fork_message_id"] = self.opencode_fork_message_id
+        if self.opencode_fork_after_idle_id:
+            metadata["opencode_fork_after_idle_id"] = self.opencode_fork_after_idle_id
         if self.opencode_fork_empty_history:
             metadata["opencode_fork_empty_history"] = True
         if self.opencode_boundary_from_active_run:
@@ -304,6 +310,7 @@ def reserve_forked_session(
                 effective_trim_latest_running_turn and native_turn_started
             )
             opencode_fork_message_id: Optional[str] = None
+            opencode_fork_after_idle_id = None
             opencode_fork_empty_history = False
             opencode_boundary_from_active_run = False
             if effective_trim_latest_running_turn and source_backend == "opencode":
@@ -319,15 +326,24 @@ def reserve_forked_session(
                     and str(continuity.get("native_session_id") or "").strip() == source_native
                     else None
                 )
+                baseline = (
+                    _opencode_poll_baseline(conn, source_native) if source_opencode_protocol != "v2" else None
+                )
                 fork_point = _opencode_running_fork_point(
                     source_native,
+                    poll_baseline=baseline,
                     protocol=source_opencode_protocol,
                     start_attempt_id=source_anchor.start_attempt_id,
                 )
-                if fork_point is not None:
-                    opencode_fork_message_id, opencode_fork_empty_history = fork_point
+                if fork_point.after_idle_id:
+                    opencode_fork_after_idle_id = fork_point.after_idle_id
+                elif fork_point.available:
+                    opencode_fork_message_id = fork_point.message_id
+                    opencode_fork_empty_history = fork_point.empty_history
                     opencode_boundary_from_active_run = bool(
-                        source_has_active_run and not source_anchor.is_running_input_turn
+                        source_anchor.running_turn
+                        or baseline is not None
+                        or (source_has_active_run and not source_anchor.is_running_input_turn)
                     )
                     effective_native_turn_started = True
             source_message_id = source_anchor.message_id
@@ -419,6 +435,7 @@ def reserve_forked_session(
             if antigravity_message_id:
                 metadata["fork_antigravity_message_id"] = antigravity_message_id
             metadata.pop("fork_opencode_message_id", None)
+            metadata.pop("fork_opencode_after_idle_id", None)
             metadata.pop("fork_opencode_fork_empty_history", None)
             metadata.pop("fork_opencode_boundary_from_active_run", None)
             metadata.pop("opencode_continuity", None)
@@ -457,6 +474,8 @@ def reserve_forked_session(
                     raise SessionForkError(str(exc), code=f"session_fork_point_{exc.code}") from exc
             if opencode_fork_message_id:
                 metadata["fork_opencode_message_id"] = opencode_fork_message_id
+            if opencode_fork_after_idle_id:
+                metadata["fork_opencode_after_idle_id"] = opencode_fork_after_idle_id
             if opencode_fork_empty_history:
                 metadata["fork_opencode_fork_empty_history"] = True
             if opencode_boundary_from_active_run:
@@ -538,6 +557,7 @@ def reserve_forked_session(
             native_turn_started=effective_native_turn_started,
             antigravity_message_id=antigravity_message_id,
             opencode_fork_message_id=opencode_fork_message_id,
+            opencode_fork_after_idle_id=opencode_fork_after_idle_id,
             opencode_fork_empty_history=opencode_fork_empty_history,
             opencode_boundary_from_active_run=opencode_boundary_from_active_run,
         )
@@ -581,6 +601,8 @@ def fork_metadata_from_request(metadata: dict[str, Any] | None) -> dict[str, Any
     opencode_message = _clean_optional(fork.get("opencode_fork_message_id"))
     if opencode_message:
         result["opencode_fork_message_id"] = opencode_message
+    if idle_id := _clean_optional(fork.get("opencode_fork_after_idle_id")):
+        result["opencode_fork_after_idle_id"] = idle_id
     if bool(fork.get("opencode_fork_empty_history")):
         result["opencode_fork_empty_history"] = True
     if bool(fork.get("opencode_boundary_from_active_run")):
@@ -615,6 +637,8 @@ def fork_metadata_from_session_metadata(metadata: dict[str, Any] | None) -> dict
     opencode_message = _clean_optional(metadata.get("fork_opencode_message_id"))
     if opencode_message:
         result["opencode_fork_message_id"] = opencode_message
+    if idle_id := _clean_optional(metadata.get("fork_opencode_after_idle_id")):
+        result["opencode_fork_after_idle_id"] = idle_id
     if bool(metadata.get("fork_opencode_fork_empty_history")):
         result["opencode_fork_empty_history"] = True
     if bool(metadata.get("fork_opencode_boundary_from_active_run")):
@@ -1274,6 +1298,7 @@ def _latest_source_message_anchor(conn: Any, source_session_id: str) -> SourceMe
         and active_initial["delivery_state"] == "claimed"
     )
 
+    start_attempt_id = active_initial["start_attempt_id"] if pre_materialized_start else None
     row = conn.execute(
         select(messages.c.id, messages.c.author, messages.c.type, messages.c.created_at)
         .where(
@@ -1284,7 +1309,7 @@ def _latest_source_message_anchor(conn: Any, source_session_id: str) -> SourceMe
         .limit(1)
     ).mappings().first()
     if row is None:
-        return SourceMessageAnchor(running_turn=pre_materialized_start)
+        return SourceMessageAnchor(running_turn=pre_materialized_start, start_attempt_id=start_attempt_id)
     latest_turn = conn.execute(
         select(
             session_turns.c.state,
@@ -1347,12 +1372,14 @@ def _latest_source_message_anchor(conn: Any, source_session_id: str) -> SourceMe
                 "error" if latest_terminal[1] == "failed" else "result"
             ),
             running_turn=pre_materialized_start,
+            start_attempt_id=start_attempt_id,
         )
     return SourceMessageAnchor(
         message_id=str(row["id"]) if row["id"] else None,
         author=str(row["author"] or "").strip() or None,
         message_type=str(row["type"] or "").strip() or None,
         running_turn=pre_materialized_start,
+        start_attempt_id=start_attempt_id,
     )
 
 
@@ -1375,22 +1402,45 @@ def _source_has_active_agent_run(conn: Any, source_session_id: str) -> bool:
     )
 
 
+def _opencode_poll_baseline(conn: Any, native_session_id: str) -> tuple[set[str], int] | None:
+    """Return the pre-prompt IDs and the earliest possible native start in milliseconds."""
+    from sqlalchemy import select
+
+    from storage.models import runtime_records
+
+    payload = conn.execute(
+        select(runtime_records.c.payload_json).where(
+            runtime_records.c.record_type == "active_poll",
+            runtime_records.c.record_key == native_session_id,
+        )
+    ).scalar_one_or_none()
+    poll = _load_metadata(payload)
+    ids = poll.get("baseline_message_ids")
+    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+        return None
+    started = poll.get("started_at")
+    start_ms = int(started * 1000) if isinstance(started, (int, float)) and started > 0 else 0
+    return (set(ids), start_ms) if ids or start_ms else None
+
+
 def _opencode_running_fork_point(
     source_native_session_id: str,
     *,
     protocol: Optional[str] = None,
     start_attempt_id: Optional[str] = None,
-) -> Optional[tuple[Optional[str], bool]]:
+    poll_baseline: tuple[set[str], int] | None = None,
+) -> OpenCodeForkPoint:
     from modules.agents.native_sessions.opencode import (
         OpenCodeNativeSessionProvider,
         OpenCodeNativeStoreBusyError,
     )
 
     try:
-        point = OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
+        return OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
             source_native_session_id,
             protocol=protocol,
             start_attempt_id=start_attempt_id,
+            poll_baseline=poll_baseline,
             busy_timeout_ms=0,
             raise_on_busy=True,
         )
@@ -1399,10 +1449,6 @@ def _opencode_running_fork_point(
             "OpenCode session history is temporarily busy; retry fork in a moment",
             code="session_fork_native_busy",
         ) from exc
-    # A settled tip has no running input to freeze. Recheck it on first use.
-    if not point.available or (not point.message_id and not point.empty_history):
-        return None
-    return point.message_id, point.empty_history
 
 
 def _fork_session_anchor(value: Any, *, source_session_id: str, now: str) -> Optional[str]:

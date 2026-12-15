@@ -229,6 +229,16 @@ class OpenCodeSessionManager:
             return True, None
         if bool(fork.get("opencode_fork_empty_history")):
             return False, None
+        idle_id = str(fork.get("opencode_fork_after_idle_id") or "").strip()
+        if idle_id:
+            if getattr(server, "protocol", PROTOCOL_V1) != PROTOCOL_V2:
+                raise OpenCodeForkBoundaryUnavailableError(source_session_id)
+            point = await asyncio.to_thread(
+                OpenCodeNativeSessionProvider().fork_point_after_idle, source_session_id, idle_id
+            )
+            if not point.available:
+                raise OpenCodeForkBoundaryUnavailableError(source_session_id)
+            return True, point.message_id
         message_id = str(fork.get("opencode_fork_message_id") or "").strip()
         if message_id:
             if bool(fork.get("opencode_boundary_from_active_run")):
@@ -382,6 +392,8 @@ class OpenCodeSessionManager:
             return session_id
 
         runtime_version = await server.get_version()
+        if not runtime_version and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V1:
+            runtime_version = getattr(server, "binary_version", None)
         if not _uses_legacy_message_ordering(runtime_version):
             logger.info(
                 "No legacy message ordering confirmed for OpenCode %s; leaving session %s unchanged",

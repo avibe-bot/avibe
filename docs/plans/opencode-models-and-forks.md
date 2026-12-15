@@ -24,20 +24,28 @@ A queued OpenCode run can follow a settled steered turn before its own input
 reaches the native session. A failed version read could also trigger a legacy
 history repair and replace a healthy session.
 
-- [x] At V2 reservation, leave a trailing idle intact. Recheck the tip on first
-  use so an arriving input is excluded. Keep the error for an unknown boundary.
-- [x] On V1, use the active Turn's original delivery attempt to find its native
-  part in the source session. Without this anchor, group consecutive inputs,
-  tool steps and overlapping assistant output. Preserve a completed answer when
-  native timing cannot distinguish a later steer from a new turn.
-- [x] Only repair wrapped message ordering for a known runtime older than
-  1.18.15. Check unknown and modern versions alongside the legacy repair test.
-- [x] Exercise reservation through first use with constructed interrupted and
-  failed V2 histories, and check V1 steers against OpenCode 1.19.6. The exact
-  V2 missing-assistant sequence is synthetic. In loopback interrupt and failure
-  runs, 2.0.32 wrote another assistant row before idle.
+- [x] Save the ID of the last V2 idle when a run is queued. On first use,
+  pass the next row as the exclusive native fork boundary. This keeps idle in
+  the child, including when that child is forked again during its first turn.
+  If there is no successor, the settled tip is still current. A missing saved
+  idle fails the fork. The optional ID travels through existing request and
+  session metadata. Older reservations retain their existing behavior.
+- [x] On V1, follow the active Turn's original attempt even before its message
+  is materialized. For IM or a missing part, use the active poll's pre-prompt
+  message IDs. When a snapshot is empty, exclude history older than the poll.
+  Without either source, preserve earlier inputs and completed replies unless
+  the assistant output overlaps the next input.
+- [x] Repair wrapped message ordering only for a known runtime older than
+  1.18.15. If V1 health omits its version, use the serving generation's binary
+  version. A missing V2 version never triggers legacy repair.
+- [x] Check interrupted and failed V2 histories through reservation, a later
+  completed turn and first use. The exact missing-assistant sequence is
+  synthetic. Real 2.0.32 interrupt and failure runs wrote an assistant before
+  idle. Check repeated forks on 2.0.32 and ordinary and streaming steers on
+  1.19.6 using isolated loopback upstreams.
 
 See the [original report](https://github.com/avibe-bot/avibe/pull/5488#issuecomment-7720912514),
 [fork follow-up](https://github.com/avibe-bot/avibe/pull/5488#issuecomment-7721493553),
-[version probe item 5](https://github.com/avibe-bot/avibe/pull/5452#issuecomment-7721490293)
-and [mixed settings report](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7721937645).
+[version probe item 5](https://github.com/avibe-bot/avibe/pull/5452#issuecomment-7721490293),
+[mixed settings report](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7721937645)
+and [version and fork review](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7722272002).

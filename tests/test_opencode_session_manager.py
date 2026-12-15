@@ -95,13 +95,15 @@ def test_opencode_message_order_repair_ignores_monotonic_history() -> None:
     assert requires_message_order_repair(messages, now_ms=0x10000) is False
 
 
-def test_opencode_message_order_repair_forks_and_rebinds_full_history() -> None:
+@pytest.mark.parametrize(("health", "binary"), [("1.18.5", None), (None, "1.18.14")])
+def test_opencode_message_order_repair_forks_and_rebinds_full_history(health, binary) -> None:
     sessions = SimpleNamespace(
         replace_agent_session_native=Mock(return_value="sesk8m4q2p7x"),
     )
     manager = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
     server = SimpleNamespace(
-        get_version=AsyncMock(return_value="1.18.5"),
+        get_version=AsyncMock(return_value=health),
+        binary_version=binary,
         fork_session=AsyncMock(return_value={"id": "oc-reindexed"}),
     )
     request = _request()
@@ -133,12 +135,25 @@ def test_opencode_message_order_repair_forks_and_rebinds_full_history() -> None:
     assert request.context.platform_specific["agent_session_target"]["native_session_id"] == "oc-reindexed"
 
 
-@pytest.mark.parametrize("version", ["1.18.15", "1.19.6", "2.0.32", None, "unknown"])
-def test_opencode_message_order_repair_requires_known_legacy_runtime(version) -> None:
+@pytest.mark.parametrize(
+    ("version", "binary", "protocol"),
+    [
+        ("1.18.15", "1.18.14", "v1"),
+        ("1.19.6", None, "v1"),
+        ("2.0.32", None, "v2"),
+        (None, "1.18.15", "v1"),
+        (None, None, "v1"),
+        ("unknown", None, "v1"),
+        (None, "2.0.32", "v2"),
+    ],
+)
+def test_opencode_message_order_repair_requires_known_legacy_runtime(version, binary, protocol) -> None:
     sessions = SimpleNamespace(replace_agent_session_native=Mock())
     manager = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
     server = SimpleNamespace(
         get_version=AsyncMock(return_value=version),
+        binary_version=binary,
+        protocol=protocol,
         fork_session=AsyncMock(side_effect=AssertionError("unexpected native repair fork")),
     )
     request = _request()
@@ -539,15 +554,15 @@ def test_opencode_running_fork_without_persisted_point_rechecks_native_boundary(
 
 
 @pytest.mark.parametrize(
-    "step",
+    ("step", "boundary"),
     [
-        None,
-        {"finish": "tool-calls", "time": {"completed": 4}},
-        {"time": {"created": 4}},
-        {"finish": "stop", "time": {"created": 4, "completed": 6}},
+        (None, "oc-msg-4"),
+        ({"finish": "tool-calls", "time": {"completed": 4}}, "oc-msg-5"),
+        ({"time": {"created": 4}}, "oc-msg-3"),
+        ({"finish": "stop", "time": {"created": 4, "completed": 6}}, "oc-msg-3"),
     ],
 )
-def test_v1_running_fork_rechecks_before_steers_without_a_saved_boundary(tmp_path, monkeypatch, step):
+def test_v1_fork_without_a_saved_boundary_only_groups_overlapping_output(tmp_path, monkeypatch, step, boundary):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     roles = ["user", "assistant", "user", *(["assistant"] if step else []), "user", "assistant"]
     _seed_opencode_messages(tmp_path, "oc-source", roles)
@@ -567,7 +582,7 @@ def test_v1_running_fork_rechecks_before_steers_without_a_saved_boundary(tmp_pat
             SimpleNamespace(protocol="v1"), "oc-source", "/repo", {"trim_latest_running_turn": True},
         )
     )
-    assert decision == (True, "oc-msg-3")
+    assert decision == (True, boundary)
 
 
 def test_opencode_tool_call_turn_without_persisted_point_rechecks_native_boundary(
