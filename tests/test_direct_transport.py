@@ -482,7 +482,7 @@ async def test_admission_notices_follow_rendezvous_admissions(sidecar):
 async def test_stream_log_budget_pairs_and_summarizes_across_windows(caplog):
     from vibe.direct_transport import _StreamLogBudget
 
-    caplog.set_level(logging.INFO, logger="vibe.direct_transport")
+    caplog.set_level(logging.DEBUG, logger="vibe.direct_transport")
     budget = _StreamLogBudget()
     decisions = [budget.open(i) for i in range(1, 24)]
     assert decisions == [True] * 20 + [False] * 3
@@ -551,7 +551,7 @@ async def test_path_budget_reserves_terminal_ipv6_evidence(caplog):
     supervisor = DirectTransportSupervisor("unused", RecordingIngress(), RecordingRendezvous())
     supervisor._endpoint_id = ENDPOINT_ONE
     supervisor._path_reports = True
-    caplog.set_level(logging.INFO, logger="vibe.direct_transport")
+    caplog.set_level(logging.DEBUG, logger="vibe.direct_transport")
     rows = [dict.fromkeys(("open", "rx_bytes", "tx_bytes", "challenge_tx", "challenge_rx", "response_tx", "response_rx"), 0) for _ in range(4)]
     msg = dict(type="path_report", ordinal=1, phase="open", selected="relay", partial=False, families=rows)
     supervisor._handle_path_report(msg)
@@ -580,7 +580,7 @@ async def test_valid_header_reaches_ingress_with_endpoint_label(sidecar, caplog)
     os.environ.update(env)
     supervisor = DirectTransportSupervisor(str(path), ingress, RecordingRendezvous())
     try:
-        caplog.set_level(logging.INFO, logger="vibe.direct_transport")
+        caplog.set_level(logging.DEBUG, logger="vibe.direct_transport")
         await supervisor.start()
         await asyncio.wait_for(ingress.started.wait(), timeout=5)
         assert ingress.calls == [(PEER, b"payload")]

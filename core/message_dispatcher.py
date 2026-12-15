@@ -4375,7 +4375,7 @@ class ConsolidatedMessageDispatcher:
                     self._get_platform(target_context),
                 )
             elif decision.reason == "hidden":
-                logger.info(
+                logger.debug(
                     "Skipping %s message for settings %s (hidden); chars=%d",
                     canonical_type,
                     settings_key,
