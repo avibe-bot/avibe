@@ -133,12 +133,13 @@ def test_opencode_message_order_repair_forks_and_rebinds_full_history() -> None:
     assert request.context.platform_specific["agent_session_target"]["native_session_id"] == "oc-reindexed"
 
 
-def test_opencode_message_order_repair_skips_fixed_runtime() -> None:
+@pytest.mark.parametrize("version", ["1.18.15", "1.19.6", "2.0.32", None, "unknown"])
+def test_opencode_message_order_repair_requires_known_legacy_runtime(version) -> None:
     sessions = SimpleNamespace(replace_agent_session_native=Mock())
     manager = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
     server = SimpleNamespace(
-        get_version=AsyncMock(return_value="1.18.15"),
-        fork_session=AsyncMock(),
+        get_version=AsyncMock(return_value=version),
+        fork_session=AsyncMock(side_effect=AssertionError("unexpected native repair fork")),
     )
     request = _request()
     messages = [
@@ -535,6 +536,38 @@ def test_opencode_running_fork_without_persisted_point_rechecks_native_boundary(
     server.list_messages.assert_not_awaited()
     server.fork_session.assert_awaited_once_with("oc-source", directory="/repo", message_id="oc-msg-3")
     server.create_session.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        None,
+        {"finish": "tool-calls", "time": {"completed": 4}},
+        {"time": {"created": 4}},
+        {"finish": "stop", "time": {"created": 4, "completed": 6}},
+    ],
+)
+def test_v1_running_fork_rechecks_before_steers_without_a_saved_boundary(tmp_path, monkeypatch, step):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    roles = ["user", "assistant", "user", *(["assistant"] if step else []), "user", "assistant"]
+    _seed_opencode_messages(tmp_path, "oc-source", roles)
+    if step:
+        with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+            conn.execute(
+                "UPDATE message SET data=? WHERE id='oc-msg-4'",
+                (json.dumps({"role": "assistant", **step}),),
+            )
+            conn.execute(
+                "UPDATE message SET data=? WHERE id='oc-msg-5'",
+                (json.dumps({"role": "user", "time": {"created": 5}}),),
+            )
+    manager = OpenCodeSessionManager(SimpleNamespace(), "opencode")
+    decision = asyncio.run(
+        manager._resolve_running_fork_point(
+            SimpleNamespace(protocol="v1"), "oc-source", "/repo", {"trim_latest_running_turn": True},
+        )
+    )
+    assert decision == (True, "oc-msg-3")
 
 
 def test_opencode_tool_call_turn_without_persisted_point_rechecks_native_boundary(

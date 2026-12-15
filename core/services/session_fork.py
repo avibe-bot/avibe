@@ -157,6 +157,7 @@ class SourceMessageAnchor:
     author: Optional[str] = None
     message_type: Optional[str] = None
     running_turn: bool = False
+    start_attempt_id: Optional[str] = None
 
     @property
     def is_running_input_turn(self) -> bool:
@@ -321,6 +322,7 @@ def reserve_forked_session(
                 fork_point = _opencode_running_fork_point(
                     source_native,
                     protocol=source_opencode_protocol,
+                    start_attempt_id=source_anchor.start_attempt_id,
                 )
                 if fork_point is not None:
                     opencode_fork_message_id, opencode_fork_empty_history = fork_point
@@ -1242,6 +1244,7 @@ def _latest_source_message_anchor(conn: Any, source_session_id: str) -> SourceMe
             messages.c.author,
             messages.c.type,
             message_deliveries.c.state.label("delivery_state"),
+            session_turns.c.start_attempt_id,
         )
         .select_from(
             session_turns.join(
@@ -1264,6 +1267,7 @@ def _latest_source_message_anchor(conn: Any, source_session_id: str) -> SourceMe
             message_id=str(active_initial["id"]),
             author=str(active_initial["author"] or "").strip() or None,
             message_type=str(active_initial["type"] or "").strip() or None,
+            start_attempt_id=active_initial["start_attempt_id"],
         )
     pre_materialized_start = bool(
         active_initial is not None
@@ -1375,6 +1379,7 @@ def _opencode_running_fork_point(
     source_native_session_id: str,
     *,
     protocol: Optional[str] = None,
+    start_attempt_id: Optional[str] = None,
 ) -> Optional[tuple[Optional[str], bool]]:
     from modules.agents.native_sessions.opencode import (
         OpenCodeNativeSessionProvider,
@@ -1385,6 +1390,7 @@ def _opencode_running_fork_point(
         point = OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
             source_native_session_id,
             protocol=protocol,
+            start_attempt_id=start_attempt_id,
             busy_timeout_ms=0,
             raise_on_busy=True,
         )
@@ -1393,7 +1399,8 @@ def _opencode_running_fork_point(
             "OpenCode session history is temporarily busy; retry fork in a moment",
             code="session_fork_native_busy",
         ) from exc
-    if not point.available:
+    # A settled tip has no running input to freeze. Recheck it on first use.
+    if not point.available or (not point.message_id and not point.empty_history):
         return None
     return point.message_id, point.empty_history
 

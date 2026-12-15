@@ -77,7 +77,7 @@ def _message_created_at(message: Dict[str, Any]) -> Optional[float]:
 def _uses_legacy_message_ordering(version: Optional[str]) -> bool:
     match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(version or "").strip())
     if not match:
-        return True
+        return False
     parsed = tuple(int(part) for part in match.groups())
     return parsed < _OPENCODE_TIME_ORDERED_MESSAGES_VERSION
 
@@ -384,7 +384,7 @@ class OpenCodeSessionManager:
         runtime_version = await server.get_version()
         if not _uses_legacy_message_ordering(runtime_version):
             logger.info(
-                "OpenCode %s already uses time-ordered messages; leaving session %s unchanged",
+                "No legacy message ordering confirmed for OpenCode %s; leaving session %s unchanged",
                 runtime_version,
                 session_id,
             )
