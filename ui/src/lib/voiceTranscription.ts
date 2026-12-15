@@ -98,8 +98,6 @@ export type VoiceTranscriptionDependencies = {
   localFetch?: VoiceFetch;
   signal?: AbortSignal;
   timeoutMs?: number;
-  /** Delay before a slow cloud dictation upload is hedged with the local relay in parallel. */
-  cloudHedgeDelayMs?: number;
   durationMs?: number;
   attemptCount?: number;
   dictationId?: string;
@@ -617,8 +615,7 @@ const requestVoiceServer = async (
   // hedge delay) can also use the local relay, a different network path. Repeating a dictation
   // request is safe: segments are recognized statelessly and the final one only joins receipts.
   // A timeout or an authoritative HTTP answer from the cloud is final here.
-  const hedgeDelayMs = dependencies.cloudHedgeDelayMs
-    ?? voiceDictationCloudHedgeDelayMs(blob?.size ?? 0, metadata.final);
+  const hedgeDelayMs = voiceDictationCloudHedgeDelayMs(blob?.size ?? 0, metadata.final);
   const shouldArmHedge = (
     Number.isFinite(hedgeDelayMs)
     && hedgeDelayMs > 0

@@ -979,6 +979,8 @@ describe('voice transcription', () => {
       }
     });
 
+    const finalHedgeDelayMs = voiceDictationCloudHedgeDelayMs(audioBlob().size, true);
+
     it('never calls localFetch when cloud responds before the hedge delay', async () => {
       vi.useFakeTimers();
       try {
@@ -991,16 +993,14 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
 
-        await vi.advanceTimersByTimeAsync(200);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs - 1);
         cloud.resolve(Response.json({ text: 'fast cloud', cleanup: 'success' }));
 
         await expect(task).resolves.toEqual({ text: 'fast cloud', cleanup: 'success' });
-        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         expect(localFetch).not.toHaveBeenCalled();
         expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
           expect.objectContaining({
@@ -1026,12 +1026,10 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
 
-        await vi.advanceTimersByTimeAsync(499);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs - 1);
         expect(local.fetchFn).not.toHaveBeenCalled();
 
         await vi.advanceTimersByTimeAsync(1);
@@ -1081,12 +1079,10 @@ describe('voice transcription', () => {
           cloudFetch,
           localFetch,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await expect(task).resolves.toEqual({ text: 'refreshed hedge win', cleanup: 'success' });
         expect(cloudSignal?.aborted).toBe(true);
         expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
@@ -1126,12 +1122,10 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         cloud.resolve(Response.json({ text: 'slow cloud win', cleanup: 'success' }));
@@ -1167,12 +1161,10 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         local.reject(new TypeError('Local relay unreachable'));
@@ -1216,13 +1208,11 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
         const assertion = expect(task).rejects.toMatchObject({ code: 'failed', status: 502 });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         local.resolve(Response.json({ error: 'transcription_failed' }, { status: 502 }));
@@ -1261,12 +1251,10 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         cloud.reject(new TypeError('Load failed'));
@@ -1313,13 +1301,11 @@ describe('voice transcription', () => {
             cloudFetch: cloud.fetchFn,
             localFetch: local.fetchFn,
             telemetry,
-            cloudHedgeDelayMs: 500,
-            timeoutMs: 5_000,
             retryDelaysMs: [],
           });
           const assertion = expect(task).rejects.toMatchObject({ code: expectedCode, status });
 
-          await vi.advanceTimersByTimeAsync(500);
+          await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
           await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
           cloud.resolve(Response.json({ error: upstreamCode }, { status }));
@@ -1354,7 +1340,7 @@ describe('voice transcription', () => {
         'refresh',
       ],
     ] as const)(
-      'falls back immediately on pre-hedge %s without waiting for cloudHedgeDelayMs',
+      'falls back immediately on pre-hedge %s without waiting for the hedge delay',
       async (_label, createError, expectedStage) => {
         vi.useFakeTimers();
         try {
@@ -1367,14 +1353,12 @@ describe('voice transcription', () => {
             cloudFetch,
             localFetch,
             telemetry,
-            cloudHedgeDelayMs: 10_000,
-            timeoutMs: 30_000,
             retryDelaysMs: [],
           });
 
           // Resolves without advancing timers at all.
           await expect(task).resolves.toEqual({ text: 'immediate local', cleanup: 'success' });
-          await vi.advanceTimersByTimeAsync(15_000);
+          await vi.advanceTimersByTimeAsync(finalHedgeDelayMs + 5_000);
           expect(localFetch).toHaveBeenCalledTimes(1);
           expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
             expect.objectContaining({
@@ -1408,13 +1392,11 @@ describe('voice transcription', () => {
           localFetch: local.fetchFn,
           signal: controller.signal,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 5_000,
           retryDelaysMs: [],
         });
         const assertion = expect(task).rejects.toMatchObject({ code: 'cancelled' });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         controller.abort();
@@ -1451,13 +1433,12 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 1_500,
+          timeoutMs: finalHedgeDelayMs + 1_000,
           retryDelaysMs: [],
         });
         const assertion = expect(task).rejects.toMatchObject({ code: 'timeout' });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         await vi.advanceTimersByTimeAsync(1_000);
@@ -1494,13 +1475,12 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch: local.fetchFn,
           telemetry,
-          cloudHedgeDelayMs: 500,
-          timeoutMs: 1_500,
+          timeoutMs: finalHedgeDelayMs + 1_000,
           retryDelaysMs: [],
         });
         const assertion = expect(task).rejects.toMatchObject({ code: 'timeout' });
 
-        await vi.advanceTimersByTimeAsync(500);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
         await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
 
         local.reject(new TypeError('Local relay unreachable'));
@@ -1532,7 +1512,7 @@ describe('voice transcription', () => {
       }
     });
 
-    it('never arms hedge fallback on legacy transcribeVoiceBlob even with a tiny cloudHedgeDelayMs', async () => {
+    it('never arms hedge fallback on legacy transcribeVoiceBlob even past the dictation hedge delay', async () => {
       vi.useFakeTimers();
       try {
         const cloud = createDeferredFetch();
@@ -1543,11 +1523,9 @@ describe('voice transcription', () => {
           cloudFetch: cloud.fetchFn,
           localFetch,
           telemetry,
-          cloudHedgeDelayMs: 10,
-          timeoutMs: 500,
         });
 
-        await vi.advanceTimersByTimeAsync(200);
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs + 5_000);
         expect(localFetch).not.toHaveBeenCalled();
 
         cloud.resolve(Response.json({ text: 'legacy cloud', cleanup: 'success' }));
