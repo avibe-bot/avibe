@@ -825,3 +825,370 @@ def test_concurrent_admit_p3_with_live_activation_preserves_fifo_and_zero_loop_w
     with engine.connect() as conn:
         fifo_prefix = delivery_store.claimable_fifo_prefix(conn, "ses_p3_fifo")
     assert len(fifo_prefix) == 3
+
+
+def test_shutdown_fences_lock_queued_and_newly_arriving_admissions(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """P1-1: release_for_service_shutdown sets manager-level _shutting_down so admissions
+    already queued on _session_delivery_lock or arriving after shutdown begins never start a Turn."""
+    tmp_path, engine = isolated_admit_census
+    session_id = "ses_shut_queued"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+    paused_once = False
+
+    def _paused_claim(*args, **kwargs):
+        nonlocal paused_once
+        result = real_claim(*args, **kwargs)
+        if not paused_once:
+            paused_once = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    loop_writers._totals.clear()
+
+    async def _exercise():
+        t_first = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id=session_id, priority="p1", content="first in flight"),
+                context=_context(session_id, backend="codex"),
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        # Second admission is waiting on _session_delivery_lock (not yet in _inflight_admissions).
+        t_queued = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id=session_id, priority="p1", content="queued on lock"),
+                context=_context(session_id, backend="codex"),
+            )
+        )
+        await asyncio.sleep(0.02)
+
+        shutdown_task = asyncio.create_task(manager.release_for_service_shutdown())
+        await asyncio.sleep(0.02)
+        assert manager._shutting_down is True
+        assert not shutdown_task.done()
+
+        release.set()
+        res_first, res_queued, released = await asyncio.wait_for(
+            asyncio.gather(t_first, t_queued, shutdown_task),
+            timeout=2.0,
+        )
+
+        # A third admission arriving after shutdown also stays queued and starts nothing.
+        res_after = await manager.deliver(
+            DeliveryRequest(session_id=session_id, priority="p3", content="after shutdown"),
+            context=_context(session_id, backend="codex"),
+        )
+        return res_first, res_queued, res_after, released
+
+    res_first, res_queued, res_after, released = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during shutdown lock-queue race: {loop_writers._totals}"
+    assert released == 0
+    assert started_turns == []
+    assert res_first.state == "queued" and res_first.turn_id is None
+    assert res_queued.state == "queued" and res_queued.turn_id is None
+    assert res_after.state == "queued" and res_after.turn_id is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, session_id) is None
+
+
+def test_admit_p0_joins_inflight_offloop_admission(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """P1-2: _admit_p0 joins an in-flight off-loop admission before taking its writer lock so
+    P0 Replace/Stop observes the committed start Turn instead of racing it."""
+    tmp_path, engine = isolated_admit_census
+    session_id = "ses_p0_join"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        p1_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id=session_id, priority="p1", content="initial p1"),
+                context=_context(session_id, backend="codex"),
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        p0_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id=session_id, priority="p0", content="urgent replace"),
+                context=_context(session_id, backend="codex"),
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not p0_task.done(), "_admit_p0 must wait for in-flight off-loop admission"
+
+        release.set()
+        return await asyncio.wait_for(asyncio.gather(p1_task, p0_task), timeout=2.0)
+
+    p1_res, p0_res = asyncio.run(_exercise())
+
+    assert p1_res.turn_id is not None
+    assert p0_res.state in {"claimed", "interrupt_waiting"}
+    # If P0 cancelled the pre-write starting turn cleanly, P0 owns the active turn;
+    # no stranded waiting successor without an active owner.
+    with engine.connect() as conn:
+        active = delivery_store.active_turn(conn, session_id)
+    assert active is not None
+
+
+@pytest.mark.parametrize("mode", ["p1", "promote_fifo"])
+def test_backend_drain_fences_and_compensates_admit_p1_and_promote_fifo(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """P1-3: backend drain prevents _admit_p1 and _promote_fifo_head from leaving an unstarted
+    Turn in state='starting' (where release_for_backend_refresh would retire the user input),
+    compensates mid-commit claims back to queued, and records _deferred_restart_sessions."""
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_drain_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for drain race",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    loop_writers._totals.clear()
+
+    async def _exercise():
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="drain race p1")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        manager.begin_backend_drain("codex")
+        release.set()
+        first_res = await asyncio.wait_for(admit_task, timeout=2.0)
+
+        # Follow-up admission while already draining must also stay queued without starting.
+        second_res = await manager.deliver(
+            DeliveryRequest(session_id=session_id, priority="p1", content="already draining"),
+            context=_context(session_id, backend="codex"),
+        )
+        return first_res, second_res
+
+    first_res, second_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during drain race ({mode}): {loop_writers._totals}"
+    assert started_turns == []
+    assert session_id in manager._deferred_restart_sessions.get("codex", set())
+    if mode == "promote_fifo":
+        assert first_res.state == "refused" and first_res.reason == "claim_lost"
+    else:
+        assert first_res.state == "queued" and first_res.turn_id is None
+    assert second_res.state == "queued" and second_res.turn_id is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, session_id) is None
+        head = delivery_store.ordering_head(conn, session_id)
+    assert head is not None and head["state"] == "queued"
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_post_compensation_publishes_queue_update(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """P2-1: when a mid-commit fence compensates a newly claimed Turn back to queued,
+    the controller loop publishes queue.updated so queued work is visible immediately."""
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_qpub_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for publish wake",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise() -> None:
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="wake p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="wake p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        assert registry.retire_if_current(identity, lambda: True) is True
+        release.set()
+        await asyncio.wait_for(admit_task, timeout=2.0)
+
+    asyncio.run(_exercise())
+
+    assert ("queue.updated", {"session_id": session_id}) in published
+
+
+def test_restore_points_fenced_rejects_committed_starting_turn_before_in_flight_registration(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """P2-2: restore_points._fenced fails closed with PointError('busy') when a durable
+    starting Turn is already committed in SQLite even before manager.in_flight[sid] is registered."""
+    from contextlib import asynccontextmanager
+
+    from core.handlers import restore_points
+
+    tmp_path, engine = isolated_admit_census
+    session_id = "ses_rp_window"
+    _seed_session(engine, session_id, backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="vibey", with_activation=False)
+
+    # Simulate _start_persisted_turn pausing before registering manager.in_flight[session_id].
+    async def _pause_before_in_flight(_turn_id: str, *, context=None, **_kwargs) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _pause_before_in_flight)
+
+    @asynccontextmanager
+    async def _held(_sid: str, *, wait: bool = False):
+        yield object()
+
+    fake_adapter = SimpleNamespace(_held=_held)
+    op_called = False
+
+    def _forbidden_op():
+        nonlocal op_called
+        op_called = True
+        return {}
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> None:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id=session_id, priority="p1", content="committed starting"),
+            context=_context(session_id, backend="vibey"),
+        )
+        assert admitted.state == "claimed" and admitted.turn_id
+        assert session_id not in manager.in_flight
+        assert session_id not in manager._inflight_admissions
+
+        with pytest.raises(restore_points.PointError, match="busy"):
+            await restore_points._fenced(manager, fake_adapter, session_id, _forbidden_op)
+
+    asyncio.run(_exercise())
+
+    assert op_called is False
+    assert loop_writers._totals == {}, f"Unexpected loop writes during restore_points check: {loop_writers._totals}"
+

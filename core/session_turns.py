@@ -819,6 +819,7 @@ class SessionTurnManager:
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
+        self._shutting_down: bool = False
         self._native_terminal_tasks: set[asyncio.Task[None]] = set()
         self._pending_native_starts: dict[str, _PendingNativeStart] = {}
         self._delivery_admission_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -995,6 +996,8 @@ class SessionTurnManager:
             await inflight.done.wait()
 
     async def _join_all_delivery_admissions(self, *, fence_shutdown: bool = False) -> None:
+        if fence_shutdown:
+            self._shutting_down = True
         seen: set[int] = set()
         current_task = asyncio.current_task()
         while True:
@@ -1012,6 +1015,16 @@ class SessionTurnManager:
                 if fence_shutdown:
                     entry.shutdown_fenced = True
             await asyncio.gather(*(entry.done.wait() for entry in entries))
+
+    async def _has_active_durable_turn_async(self, session_id: str) -> bool:
+        if not self._durable_schema_available():
+            return False
+
+        def _check() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.active_turn(conn, session_id) is not None
+
+        return bool(await self._run_off_loop(_check))
 
     def _session_lifecycle_state(
         self,
@@ -3751,6 +3764,7 @@ class SessionTurnManager:
         retry_denial: str | None = None
         delivery: dict[str, Any]
         cancelled = False
+        compensated_claim = False
 
         async with self._session_delivery_lock(request.session_id):
             inflight_map = getattr(self, "_inflight_admissions", None)
@@ -3760,6 +3774,7 @@ class SessionTurnManager:
             inflight = _InFlightAdmission(
                 session_id=request.session_id,
                 task=asyncio.current_task(),
+                shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
             )
             inflight_map[request.session_id] = inflight
             try:
@@ -3777,11 +3792,13 @@ class SessionTurnManager:
                     str | None,
                     bool,
                     str | None,
+                    bool,
                 ]:
                     owner = start_owner
                     if (
                         request.session_id in self._resetting_conversations
                         or backend in self._draining_backends
+                        or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                         or (
                             activation_registry is not None
@@ -3794,6 +3811,7 @@ class SessionTurnManager:
                     tx_delivery_turn_id: str | None = None
                     use_caller_context = False
                     tx_retry_denial: str | None = None
+                    tx_compensated = False
                     with self._sqlite_engine().begin() as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
@@ -3812,7 +3830,7 @@ class SessionTurnManager:
                                     str(existing["id"]),
                                     reason="session_archived",
                                 )
-                                return DeliveryResult(str(existing["id"]), None, "retired"), None, None, None, False, None
+                                return DeliveryResult(str(existing["id"]), None, "retired"), None, None, None, False, None, False
                             raise ValueError("Session is archived")
                         tx_delivery = self._insert_delivery(
                             conn,
@@ -3844,6 +3862,7 @@ class SessionTurnManager:
                                 None,
                                 False,
                                 None,
+                                False,
                             )
                         if tx_delivery["state"] not in {"queued", "reserved"}:
                             return (
@@ -3863,6 +3882,7 @@ class SessionTurnManager:
                                 None,
                                 False,
                                 None,
+                                False,
                             )
                         from core.backend_failure_retry import admission_denial
 
@@ -3902,6 +3922,7 @@ class SessionTurnManager:
                             and backend not in self._draining_backends
                             and not request.admission_only
                             and request.session_id not in self._resetting_conversations
+                            and not getattr(self, "_shutting_down", False)
                             and not inflight.shutdown_fenced
                         ):
                             queued_payloads = delivery_store.claimable_fifo_prefix(
@@ -3950,6 +3971,7 @@ class SessionTurnManager:
                         and (
                             backend in self._draining_backends
                             or request.session_id in self._resetting_conversations
+                            or getattr(self, "_shutting_down", False)
                             or inflight.shutdown_fenced
                             or (
                                 activation_registry is not None
@@ -3963,6 +3985,7 @@ class SessionTurnManager:
                         tx_turn_id = None
                         tx_delivery_turn_id = None
                         use_caller_context = False
+                        tx_compensated = True
                         with self._sqlite_engine().connect() as conn:
                             tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
                     return (
@@ -3972,6 +3995,7 @@ class SessionTurnManager:
                         tx_delivery_turn_id,
                         use_caller_context,
                         tx_retry_denial,
+                        tx_compensated,
                     )
 
                 step, cancelled = await land_step(self._run_off_loop(_admit_p3_tx))
@@ -3984,12 +4008,14 @@ class SessionTurnManager:
                     delivery_turn_id,
                     use_caller_context,
                     retry_denial,
+                    compensated_claim,
                 ) = step.result()
                 if (
                     turn_id
                     and (
                         backend in self._draining_backends
                         or request.session_id in self._resetting_conversations
+                        or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                         or (
                             activation_registry is not None
@@ -4014,6 +4040,7 @@ class SessionTurnManager:
                     turn_id = None
                     delivery_turn_id = None
                     use_caller_context = False
+                    compensated_claim = True
                     if reloaded is not None:
                         committed_delivery = reloaded
                 if use_caller_context:
@@ -4027,6 +4054,8 @@ class SessionTurnManager:
             self._deferred_restart_sessions.setdefault(backend, set()).add(
                 request.session_id
             )
+        if compensated_claim:
+            self._publish_queue_update(request.session_id)
         if early_result is not None:
             if cancelled:
                 rearm_caught_cancellation()
@@ -4073,6 +4102,7 @@ class SessionTurnManager:
         steer_backend = backend
         delivery: dict[str, Any]
         cancelled = False
+        compensated_claim = False
 
         async with self._session_delivery_lock(request.session_id):
             inflight_map = getattr(self, "_inflight_admissions", None)
@@ -4082,6 +4112,7 @@ class SessionTurnManager:
             inflight = _InFlightAdmission(
                 session_id=request.session_id,
                 task=asyncio.current_task(),
+                shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
             )
             inflight_map[request.session_id] = inflight
             try:
@@ -4093,7 +4124,12 @@ class SessionTurnManager:
                         backend,
                     )
                 )
-                if request.session_id in self._resetting_conversations:
+                if (
+                    request.session_id in self._resetting_conversations
+                    or backend in self._draining_backends
+                    or getattr(self, "_shutting_down", False)
+                    or inflight.shutdown_fenced
+                ):
                     start_owner = replace(start_owner, admitted=False)
 
                 def _admit_p1_tx() -> tuple[
@@ -4103,10 +4139,13 @@ class SessionTurnManager:
                     str | None,
                     str | None,
                     str,
+                    bool,
                 ]:
                     owner = start_owner
                     if (
                         request.session_id in self._resetting_conversations
+                        or backend in self._draining_backends
+                        or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                         or (
                             activation_registry is not None
@@ -4120,6 +4159,7 @@ class SessionTurnManager:
                     tx_turn_id: str | None = None
                     tx_steer_backend = backend
                     claimed_new_turn = False
+                    tx_compensated = False
                     with self._sqlite_engine().begin() as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
@@ -4145,6 +4185,7 @@ class SessionTurnManager:
                                     None,
                                     None,
                                     tx_steer_backend,
+                                    False,
                                 )
                             raise ValueError("Session is archived")
                         current = delivery_store.active_turn(conn, request.session_id)
@@ -4167,6 +4208,7 @@ class SessionTurnManager:
                                 None,
                                 None,
                                 tx_steer_backend,
+                                False,
                             )
                         same_active = bool(
                             current is not None
@@ -4255,6 +4297,8 @@ class SessionTurnManager:
                         and tx_turn_id
                         and (
                             request.session_id in self._resetting_conversations
+                            or backend in self._draining_backends
+                            or getattr(self, "_shutting_down", False)
                             or inflight.shutdown_fenced
                             or (
                                 activation_registry is not None
@@ -4266,6 +4310,7 @@ class SessionTurnManager:
                     if fenced_p1_start and tx_turn_id:
                         self._compensate_retired_start_claim(tx_turn_id)
                         tx_turn_id = None
+                        tx_compensated = True
                         with self._sqlite_engine().connect() as conn:
                             tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
                     return (
@@ -4275,6 +4320,7 @@ class SessionTurnManager:
                         tx_attempt_id,
                         tx_native_id,
                         tx_steer_backend,
+                        tx_compensated,
                     )
 
                 step, cancelled = await land_step(self._run_off_loop(_admit_p1_tx))
@@ -4287,6 +4333,7 @@ class SessionTurnManager:
                     attempt_id,
                     native_id,
                     steer_backend,
+                    compensated_claim,
                 ) = step.result()
                 if (
                     committed_delivery is not None
@@ -4294,6 +4341,8 @@ class SessionTurnManager:
                     and turn_id
                     and (
                         request.session_id in self._resetting_conversations
+                        or backend in self._draining_backends
+                        or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                         or (
                             activation_registry is not None
@@ -4316,12 +4365,20 @@ class SessionTurnManager:
                         answer_caught_cancellation(comp_step)
                     reloaded = comp_step.result()
                     turn_id = None
+                    compensated_claim = True
                     if reloaded is not None:
                         committed_delivery = reloaded
             finally:
                 if inflight_map.get(request.session_id) is inflight:
                     inflight_map.pop(request.session_id, None)
                 inflight.done.set()
+
+        if backend in self._draining_backends:
+            self._deferred_restart_sessions.setdefault(backend, set()).add(
+                request.session_id
+            )
+        if compensated_claim:
+            self._publish_queue_update(request.session_id)
 
         if early_result is not None:
             if cancelled:
@@ -4366,6 +4423,7 @@ class SessionTurnManager:
         steer_backend = backend
         claimed_rows: list[dict[str, Any]] = []
         cancelled = False
+        compensated_claim = False
 
         async with self._session_delivery_lock(session_id):
             inflight_map = getattr(self, "_inflight_admissions", None)
@@ -4375,6 +4433,7 @@ class SessionTurnManager:
             inflight = _InFlightAdmission(
                 session_id=session_id,
                 task=asyncio.current_task(),
+                shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
             )
             inflight_map[session_id] = inflight
             try:
@@ -4415,7 +4474,12 @@ class SessionTurnManager:
                     session_id,
                     backend,
                 )
-                if session_id in self._resetting_conversations:
+                if (
+                    session_id in self._resetting_conversations
+                    or backend in self._draining_backends
+                    or getattr(self, "_shutting_down", False)
+                    or inflight.shutdown_fenced
+                ):
                     start_owner = replace(start_owner, admitted=False)
 
                 def _promote_fifo_head_tx() -> tuple[
@@ -4426,10 +4490,13 @@ class SessionTurnManager:
                     str | None,
                     str,
                     bool,
+                    bool,
                 ]:
                     owner = start_owner
                     if (
                         session_id in self._resetting_conversations
+                        or backend in self._draining_backends
+                        or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                         or (
                             activation_registry is not None
@@ -4458,6 +4525,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
+                                False,
                             )
                         current_head = delivery_store.ordering_head(conn, session_id)
                         if (
@@ -4481,6 +4549,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
+                                False,
                             )
                         if current_head["state"] != "queued":
                             return (
@@ -4490,6 +4559,7 @@ class SessionTurnManager:
                                 None,
                                 None,
                                 tx_steer_backend,
+                                False,
                                 False,
                             )
                         current_segment_payloads = _collect_delivery_segment(
@@ -4504,6 +4574,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
+                                False,
                             )
                         segment = [
                             delivery_store.get_delivery(conn, candidate_id)
@@ -4517,6 +4588,7 @@ class SessionTurnManager:
                                 None,
                                 None,
                                 tx_steer_backend,
+                                False,
                                 False,
                             )
                         delivery_rows = [row for row in segment if row is not None]
@@ -4550,6 +4622,7 @@ class SessionTurnManager:
                                         None,
                                         None,
                                         tx_steer_backend,
+                                        False,
                                         False,
                                     )
                             else:
@@ -4596,6 +4669,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
+                                False,
                             )
                         if not tx_claimed_rows:
                             return (
@@ -4606,12 +4680,15 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
+                                False,
                             )
                     fenced_promote_start = bool(
                         claimed_new_turn
                         and tx_turn_id
                         and (
                             session_id in self._resetting_conversations
+                            or backend in self._draining_backends
+                            or getattr(self, "_shutting_down", False)
                             or inflight.shutdown_fenced
                             or (
                                 activation_registry is not None
@@ -4630,6 +4707,7 @@ class SessionTurnManager:
                             None,
                             tx_steer_backend,
                             False,
+                            True,
                         )
                     return (
                         None,
@@ -4639,6 +4717,7 @@ class SessionTurnManager:
                         tx_native_id,
                         tx_steer_backend,
                         claimed_new_turn,
+                        False,
                     )
 
                 step, cancelled = await land_step(self._run_off_loop(_promote_fifo_head_tx))
@@ -4652,6 +4731,7 @@ class SessionTurnManager:
                     native_id,
                     steer_backend,
                     claimed_new_turn,
+                    compensated_claim,
                 ) = step.result()
                 if (
                     early_result is None
@@ -4659,6 +4739,8 @@ class SessionTurnManager:
                     and turn_id
                     and (
                         session_id in self._resetting_conversations
+                        or backend in self._draining_backends
+                        or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                         or (
                             activation_registry is not None
@@ -4676,11 +4758,17 @@ class SessionTurnManager:
                     comp_step.result()
                     turn_id = None
                     claimed_rows = []
+                    compensated_claim = True
                     early_result = DeliveryResult(delivery_id, None, "refused", reason="claim_lost")
             finally:
                 if inflight_map.get(session_id) is inflight:
                     inflight_map.pop(session_id, None)
                 inflight.done.set()
+
+        if backend in self._draining_backends:
+            self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+        if compensated_claim:
+            self._publish_queue_update(session_id)
 
         if early_result is not None:
             if cancelled:
@@ -5097,6 +5185,7 @@ class SessionTurnManager:
         backend: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        await self._join_session_delivery_admission(request.session_id)
         delivery_id: str | None = None
         successor_id: str | None = None
         interrupt_target_id: str | None = None
@@ -12533,6 +12622,7 @@ class SessionTurnManager:
         from the continued work (``docs/plans/vibey-restart-auto-resume.md``).
         """
 
+        self._shutting_down = True
         if not self._durable_schema_available():
             return 0
         await self._join_all_delivery_admissions(fence_shutdown=True)

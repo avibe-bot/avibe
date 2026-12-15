@@ -195,6 +195,9 @@ async def _fenced(manager, adapter, sid, operation, *, returning=False):
             await join_admission(sid)
         if sid in manager.in_flight or manager._pending_terminal_for_session(sid):
             raise PointError("busy")
+        has_durable_active = getattr(manager, "_has_active_durable_turn_async", None)
+        if callable(has_durable_active) and await has_durable_active(sid):
+            raise PointError("busy")
         async with adapter._held(sid, wait=False) as runtime:
             if runtime is None:
                 raise PointError("busy")
