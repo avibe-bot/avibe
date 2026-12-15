@@ -328,25 +328,37 @@ try {
         $targetDir = Join-Path $sourceWork 'target'
     }
     $artifacts = @{}
-    foreach ($package in $packages) {
-        $rows = Invoke-CargoJson $workspace @('test', '--locked', '-p', $package, '--lib', '--no-run', '--message-format=json') ('build-' + ($package -replace '-', '_')) $targetDir -DeterministicTestProfile:$usingExternalTargetDir
-        $targetName = $package -replace '-', '_'
-        $artifactRows = @($rows | Where-Object { $_.reason -eq 'compiler-artifact' })
-        $paths = @($artifactRows | ForEach-Object {
-            $row = $_
-            $hasTarget = $null -ne $row.PSObject.Properties['target']
-            $hasProfile = $null -ne $row.PSObject.Properties['profile']
-            $hasExecutable = $null -ne $row.PSObject.Properties['executable']
-            if (-not ($hasTarget -and $hasProfile -and $hasExecutable)) { return }
-            if ($row.target.name -eq $targetName -and
-                $row.profile.test -eq $true -and
-                $row.executable -and
-                @($row.target.kind) -contains 'lib') {
-                [string]$row.executable
-            }
-        } | Select-Object -Unique)
-        if ($paths.Count -ne 1) { throw "Expected exactly one current $package test executable from cargo messages; found $($paths.Count)." }
-        $artifacts[$package] = (Resolve-Path -LiteralPath $paths[0]).Path
+    if ($packages.Count -gt 0) {
+        $cargoArgs = [System.Collections.Generic.List[string]]::new()
+        $cargoArgs.Add('test')
+        $cargoArgs.Add('--locked')
+        foreach ($package in $packages) {
+            $cargoArgs.Add('-p')
+            $cargoArgs.Add($package)
+        }
+        $cargoArgs.Add('--lib')
+        $cargoArgs.Add('--no-run')
+        $cargoArgs.Add('--message-format=json')
+        $rows = Invoke-CargoJson $workspace ($cargoArgs.ToArray()) 'build-security-tests' $targetDir -DeterministicTestProfile:$usingExternalTargetDir
+        $artifactRows = @($rows | Where-Object { $null -ne $_.PSObject.Properties['reason'] -and $_.reason -eq 'compiler-artifact' })
+        foreach ($package in $packages) {
+            $targetName = $package -replace '-', '_'
+            $paths = @($artifactRows | ForEach-Object {
+                $row = $_
+                $hasTarget = $null -ne $row.PSObject.Properties['target']
+                $hasProfile = $null -ne $row.PSObject.Properties['profile']
+                $hasExecutable = $null -ne $row.PSObject.Properties['executable']
+                if (-not ($hasTarget -and $hasProfile -and $hasExecutable)) { return }
+                if ($row.target.name -eq $targetName -and
+                    $row.profile.test -eq $true -and
+                    $row.executable -and
+                    @($row.target.kind) -contains 'lib') {
+                    [string]$row.executable
+                }
+            } | Select-Object -Unique)
+            if ($paths.Count -ne 1) { throw "Expected exactly one current $package test executable from cargo messages; found $($paths.Count)." }
+            $artifacts[$package] = (Resolve-Path -LiteralPath $paths[0]).Path
+        }
     }
 
     $name = 'avibedrv' + [guid]::NewGuid().ToString('N').Substring(0, 10)
