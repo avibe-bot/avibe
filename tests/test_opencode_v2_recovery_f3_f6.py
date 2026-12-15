@@ -5053,7 +5053,7 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
 @pytest.mark.parametrize(
     ("protocol", "steer_mode"),
     [(protocol, mode) for protocol in (PROTOCOL_V1, PROTOCOL_V2)
-     for mode in ("timed_out_ack", "accepted_steer", "late_publish", "second_idle", "unwritten")]
+     for mode in ("timed_out_ack", "accepted_steer", "late_publish", "second_idle", "busy_again", "unwritten")]
     + [(PROTOCOL_V2, "inbox"), (PROTOCOL_V2, "inbox_error"), (PROTOCOL_V2, "inbox_recovers"), (PROTOCOL_V2, "consuming")],
 )
 def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_timeout(
@@ -5150,6 +5150,11 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                     assert not state.lock.locked()
                 if steer_written:
                     post_write_status_reads += 1
+                if steer_mode == "busy_again" and post_write_status_reads == 2:
+                    # The follow-up has started, but history still ends in the primary reply.
+                    return {"type": "busy"}
+                if steer_mode == "busy_again" and post_write_status_reads == 3:
+                    published = True
                 if steer_written and steer_mode == "second_idle" and post_write_status_reads == 2:
                     published = True
                 if steer_written and steer_mode == "late_publish":

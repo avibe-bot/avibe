@@ -2096,7 +2096,9 @@ async def test_opencode_ambiguous_write_reconciles_unchanged_messages_when_idle(
                 "parts": [{"type": "text", "text": "done"}],
             }
         ],
-        status_responses=[{"type": "busy"}, {"type": "idle"}],
+        # Busy at admission, then consistently idle through the lost-ACK recheck.
+        status_responses=[{"type": "busy"}],
+        status={"type": "idle"},
     )
     agent = _opencode_agent(primary, gate_task, server)
     controller = _controller_with_active_gate(agent, primary, gate_task)
