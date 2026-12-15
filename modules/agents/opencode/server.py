@@ -1176,12 +1176,14 @@ class OpenCodeServerClient:
                     error_text = await resp.text()
                     raise RuntimeError(f"Failed to set OpenCode auth: {resp.status} {error_text}")
 
-    async def remove_provider_auth(self, provider_id: str) -> None:
+    async def remove_provider_auth(self, provider_id: str) -> bool:
         """Drop a provider's stored credentials via OpenCode's auth endpoint.
 
         Used by the Settings UI's "Remove key" action. OpenCode treats 404
         as already-removed, which we silently accept so the UI can issue
-        DELETE optimistically without first checking presence.
+        DELETE optimistically without first checking presence. Returns True
+        when a stored credential was actually removed (200/204) and False
+        when nothing was present (404).
         """
 
         async with self._request_scope():
@@ -1189,8 +1191,10 @@ class OpenCodeServerClient:
             async with session.delete(
                 f"{self.base_url}/auth/{provider_id}",
             ) as resp:
-                if resp.status in (200, 204, 404):
-                    return
+                if resp.status in (200, 204):
+                    return True
+                if resp.status == 404:
+                    return False
                 error_text = await resp.text()
                 raise RuntimeError(
                     f"Failed to remove OpenCode auth for {provider_id}: {resp.status} {error_text}"

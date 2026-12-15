@@ -17968,12 +17968,16 @@ async def save_opencode_custom_provider_async(payload: dict) -> dict:
         provider_id,
         require_models=False,
     )
-    return {
-        "ok": True,
-        "provider_id": provider_id,
-        "restart": restart,
-        "catalog_refresh": catalog_refresh,
-    }
+    return _attach_opencode_replaced_sign_in_notice(
+        {
+            "ok": True,
+            "provider_id": provider_id,
+            "restart": restart,
+            "catalog_refresh": catalog_refresh,
+        },
+        earlier_sign_in_removed=result.get("earlier_sign_in_removed") is True,
+        restart=restart,
+    )
 
 
 def save_opencode_custom_provider(payload: dict) -> dict:
@@ -18013,13 +18017,10 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             read_opencode_provider_auth_entries,
             logger_instance=logger,
         )
-        opencode_cfg = getattr(getattr(await asyncio.to_thread(load_config), "agents", None), "opencode", None)
-        opencode_enabled = bool(getattr(opencode_cfg, "enabled", False))
         has_v2_creds = await asyncio.to_thread(
             _has_active_v2_opencode_credential,
             pid,
             include_any_active=True,
-            skip_if_user_configured=not opencode_enabled,
             strict=True,
         )
         if pid in auth_entries or has_v2_creds:
@@ -18239,16 +18240,13 @@ def _has_active_v2_opencode_credential(
     provider_id: str,
     *,
     include_any_active: bool = False,
-    skip_if_user_configured: bool = False,
     strict: bool = False,
 ) -> bool:
     """Return True if OpenCode V2 SQLite may hold an active credential for ``provider_id``.
 
     When ``include_any_active`` is True (used when deleting a provider that has no
-    local ``opencode.json`` key), an active V2 credential triggers a live lookup
-    unless ``skip_if_user_configured`` is True (offline/disabled backend) and
-    ``provider_id`` is explicitly declared in user ``opencode.json`` without a
-    matching active integration ID.
+    local ``opencode.json`` key), any active V2 credential triggers a live lookup
+    so disabled or runtime-only aliases (including reserved IDs) fail closed.
     """
     from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
     from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
@@ -18265,13 +18263,11 @@ def _has_active_v2_opencode_credential(
     if not active_ids:
         return False
     target_ids = {pid}
-    configured_in_user_config = False
     try:
         probe = load_first_opencode_user_config(logger_instance=logger)
         if probe is not None and isinstance(probe.config, dict):
             provider_cfg = iter_opencode_config_providers(probe.config).get(pid)
             if isinstance(provider_cfg, dict):
-                configured_in_user_config = True
                 declared = str(provider_cfg.get("integrationID") or "").strip()
                 if declared:
                     target_ids.add(declared)
@@ -18357,12 +18353,30 @@ def _has_active_v2_opencode_credential(
     if target_ids & active_ids:
         return True
     if not include_any_active:
-        return False
-    if unreadable_project_config:
-        return True
-    from vibe.opencode_config import is_reserved_opencode_provider_id
+        return unreadable_project_config and strict
+    return True
 
-    return not (skip_if_user_configured and configured_in_user_config and is_reserved_opencode_provider_id(pid))
+
+def _attach_opencode_replaced_sign_in_notice(
+    response: dict,
+    *,
+    earlier_sign_in_removed: bool,
+    restart: Any,
+) -> dict:
+    if (
+        earlier_sign_in_removed
+        and isinstance(restart, dict)
+        and restart.get("ok") is True
+        and not restart.get("apply_on_next_start")
+    ):
+        response["earlier_sign_in_removed"] = True
+        response["message"] = backend_t(
+            "command.setup.opencodeKeyReplacedSignInRemoved",
+            _configured_backend_language(),
+        )
+    else:
+        response.pop("earlier_sign_in_removed", None)
+    return response
 
 
 async def _opencode_cli_major_version_async() -> int | None:
@@ -18417,6 +18431,7 @@ async def _save_opencode_provider_auth_async(
 
     config_key = config_api_key or api_key
     needs_native_cleanup = False
+    is_same_v1_migrated_key = False
     lease = None
     try:
         if config_key:
@@ -18443,6 +18458,14 @@ async def _save_opencode_provider_auth_async(
             if major != 2 and not needs_native_cleanup:
                 auth_entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
                 needs_native_cleanup = provider_id in auth_entries
+                if needs_native_cleanup:
+                    existing_entry = auth_entries.get(provider_id)
+                    if (
+                        isinstance(existing_entry, dict)
+                        and existing_entry.get("type") == "api"
+                        and existing_entry.get("key") == config_key
+                    ):
+                        is_same_v1_migrated_key = True
 
         if custom_provider is not None:
             error = await _validate_opencode_custom_provider_catalog(provider_id, custom_provider[0])
@@ -18490,9 +18513,11 @@ async def _save_opencode_provider_auth_async(
             logger.warning("OpenCode provider settings persist failed for %s: %s", provider_id, exc)
             return {"ok": False, "message": f"Provider settings persistence failed: {exc}"}
 
+        earlier_sign_in_removed = False
         if lease is not None:
             try:
-                await lease.server.remove_provider_auth(provider_id)
+                removed = await lease.server.remove_provider_auth(provider_id)
+                earlier_sign_in_removed = removed is True and not is_same_v1_migrated_key
             except OpenCodeSharedIntegrationError:
                 # The alias has its own static key. Keep its siblings signed in.
                 pass
@@ -18504,6 +18529,8 @@ async def _save_opencode_provider_auth_async(
                     "ok": False,
                     "message": backend_t("command.setup.opencodeCleanupFailed", _configured_backend_language()),
                 }
+        if earlier_sign_in_removed:
+            return {"ok": True, "earlier_sign_in_removed": True}
         return {"ok": True}
     finally:
         if lease is not None:
@@ -18648,7 +18675,11 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
         logger.warning("OpenCode auto-restart after save failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}
     result["catalog_refresh"] = await _refresh_opencode_provider_catalog_async(pid)
-    return result
+    return _attach_opencode_replaced_sign_in_notice(
+        result,
+        earlier_sign_in_removed=bool(api_key) and result.get("earlier_sign_in_removed") is True,
+        restart=result.get("restart"),
+    )
 
 
 async def _has_live_v2_alias_credential_async(provider_id: str) -> bool:
@@ -18783,13 +18814,10 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         has_config_key = pid in config_api_key_provider_ids
         result: dict = {"ok": True}
         removed_auth = False
-        opencode_cfg = getattr(getattr(await asyncio.to_thread(load_config), "agents", None), "opencode", None)
-        opencode_enabled = bool(getattr(opencode_cfg, "enabled", False))
         has_v2_creds = await asyncio.to_thread(
             _has_active_v2_opencode_credential,
             pid,
             include_any_active=not has_config_key,
-            skip_if_user_configured=not opencode_enabled,
             strict=True,
         )
         if pid in auth_entries or has_v2_creds:

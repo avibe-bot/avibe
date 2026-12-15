@@ -1110,6 +1110,7 @@
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeProviderTestRequiresDirect": "OpenCode is currently routed through Model Hub. Switch OpenCode to Direct mode to test a native provider connection.",
       "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new base URL and API key together.",
+      "opencodeKeyReplacedSignInRemoved": "API key saved. This provider's earlier sign-in was removed.",
       "opencodeCleanupFailed": "OpenCode saved the new settings but could not confirm removal of the previous login. Check the provider before retrying.",
       "opencodeDisabled": "OpenCode is disabled in your settings.",
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",

@@ -1072,13 +1072,10 @@ def _opencode_plaintext_key(value: object) -> Optional[str]:
 _SECRET_HEADER_KEYWORDS = (
     "auth", "key", "token", "secret", "cookie", "credential", "password", "access", "bearer",
 )
-_SAFE_VENDOR_HEADER_VALUES = frozenset({
-    "openai", "anthropic", "google", "gemini", "deepseek", "openrouter",
-}) | frozenset(MODEL_HUB_NATIVE_BACKENDS)
 
 
 def _collect_opencode_config_secrets(*blocks: dict) -> tuple[set[str], set[str]]:
-    """Collect plaintext API keys/auth headers (for blocking) and other header tokens (for host masking)."""
+    """Collect plaintext API keys/auth headers (for blocking) and other header tokens (for host/path masking)."""
     secrets: set[str] = set()
     host_tokens: set[str] = set()
     for block in blocks:
@@ -1107,19 +1104,20 @@ def _collect_opencode_config_secrets(*blocks: dict) -> tuple[set[str], set[str]]
                         continue
                     parts = stripped.split()
                     tail = parts[-1] if len(parts) >= 2 and parts[-1] else None
-                    is_secret_header = any(kw in hname.lower() for kw in _SECRET_HEADER_KEYWORDS)
+                    lower_name = hname.lower()
+                    is_secret_header = any(kw in lower_name for kw in _SECRET_HEADER_KEYWORDS)
                     if is_secret_header or contains_credential_material(stripped):
                         secrets.add(stripped)
                         if tail:
                             secrets.add(tail)
                     else:
                         for candidate in (stripped, tail):
-                            if (
-                                candidate
-                                and len(candidate) > 4
-                                and candidate.lower() not in _SAFE_VENDOR_HEADER_VALUES
-                            ):
-                                host_tokens.add(candidate.lower())
+                            if not candidate:
+                                continue
+                            cand_lower = candidate.lower()
+                            if lower_name == "x-provider" and cand_lower in _SAFE_REVIEW_URL_SEGMENTS:
+                                continue
+                            host_tokens.add(cand_lower)
     return secrets, host_tokens
 
 
@@ -1131,6 +1129,14 @@ _SAFE_REVIEW_URL_SEGMENTS = frozenset({
 })
 
 
+def _label_matches_token(label_lower: str, token_lower: str) -> bool:
+    if label_lower == token_lower:
+        return True
+    if len(token_lower) >= 3 and token_lower in label_lower:
+        return True
+    return token_lower in re.split(r"[-_]", label_lower)
+
+
 def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None = None) -> str:
     """Keep origin and known safe API route components in public review URLs; mask secret host labels and unknown path segments."""
     if not url:
@@ -1139,30 +1145,76 @@ def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None 
     netloc = parsed.netloc
     changed = False
     if blocked_host_tokens and parsed.hostname:
+        host_lower = parsed.hostname.lower()
         labels = parsed.hostname.split(".")
-        if len(labels) >= 3:
-            masked_labels = list(labels)
-            for idx in range(len(labels) - 2):
-                lbl = labels[idx].lower()
-                if lbl in blocked_host_tokens or any(tok in lbl for tok in blocked_host_tokens):
-                    masked_labels[idx] = "***"
-                    changed = True
-            if changed:
-                masked_host = ".".join(masked_labels)
-                netloc = f"{masked_host}:{parsed.port}" if parsed.port else masked_host
+        lower_labels = [lbl.lower() for lbl in labels]
+        masked_labels = list(labels)
+        label_spans: list[tuple[int, int]] = []
+        pos = 0
+        for lbl in lower_labels:
+            label_spans.append((pos, pos + len(lbl)))
+            pos += len(lbl) + 1
+        for tok in blocked_host_tokens:
+            if not tok:
+                continue
+            if "." in tok:
+                start = 0
+                while True:
+                    found = host_lower.find(tok, start)
+                    if found == -1:
+                        break
+                    end = found + len(tok)
+                    for idx, (l_start, l_end) in enumerate(label_spans):
+                        if l_start < end and l_end > found:
+                            masked_labels[idx] = "***"
+                            changed = True
+                    start = found + 1
+            else:
+                for idx, lbl in enumerate(lower_labels):
+                    if _label_matches_token(lbl, tok):
+                        masked_labels[idx] = "***"
+                        changed = True
+        if changed:
+            masked_host = ".".join(masked_labels)
+            netloc = f"{masked_host}:{parsed.port}" if parsed.port else masked_host
     path = parsed.path
     if path and path != "/":
         segments = path.split("/")
         for idx, seg in enumerate(segments):
             if not seg:
                 continue
-            if unquote(seg).lower() not in _SAFE_REVIEW_URL_SEGMENTS:
+            lower_seg = unquote(seg).lower()
+            if lower_seg not in _SAFE_REVIEW_URL_SEGMENTS or (
+                blocked_host_tokens and lower_seg in blocked_host_tokens
+            ):
                 segments[idx] = "***"
                 changed = True
         path = "/".join(segments)
     if not changed:
         return url
     return urlunsplit((parsed.scheme, netloc, path, "", ""))
+
+
+def _destination_contains_secret(decoded: str, secrets: set[str]) -> bool:
+    if not decoded or not secrets:
+        return False
+    parsed = urlsplit(decoded)
+    host_lower = (parsed.hostname or "").lower()
+    host_labels = host_lower.split(".") if host_lower else []
+    path_segments = [seg for seg in parsed.path.split("/") if seg]
+    for secret in secrets:
+        if not secret:
+            continue
+        secret_lower = secret.lower()
+        if "." in secret_lower and host_lower and secret_lower in host_lower:
+            return True
+        if len(secret) > 4:
+            if secret in decoded:
+                return True
+        else:
+            if secret in path_segments or any(_label_matches_token(lbl, secret_lower) for lbl in host_labels):
+                return True
+    return False
 
 
 def _review_opencode_destinations(
@@ -1187,13 +1239,11 @@ def _review_opencode_destinations(
             continue
         try:
             # The public projection omits query values. Also reject a known
-            # native credential embedded in an otherwise valid URL path.
+            # native credential embedded in an otherwise valid URL path or host.
             url = normalize_model_hub_base_url(item.base_url)
             destination = (url or "").partition("?")[0]
             decoded = unquote(destination)
-            if contains_credential_material(decoded) or any(
-                secret in decoded if len(secret) > 4 else secret in decoded.split("/") for secret in secrets
-            ):
+            if contains_credential_material(decoded) or _destination_contains_secret(decoded, secrets):
                 raise ValueError
             display_destination = _mask_review_url_path_tokens(destination, blocked_host_tokens)
         except ValueError:
