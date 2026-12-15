@@ -1073,8 +1073,8 @@ _SECRET_HEADER_KEYWORDS = (
     "auth", "key", "token", "secret", "cookie", "credential", "password", "access", "bearer",
 )
 _SAFE_VENDOR_HEADER_VALUES = frozenset({
-    "openai", "anthropic", "google", "gemini", "deepseek", "openrouter", "claude", "codex", "opencode",
-})
+    "openai", "anthropic", "google", "gemini", "deepseek", "openrouter",
+}) | frozenset(MODEL_HUB_NATIVE_BACKENDS)
 
 
 def _collect_opencode_config_secrets(*blocks: dict) -> tuple[set[str], set[str]]:
