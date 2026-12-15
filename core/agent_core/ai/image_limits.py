@@ -45,6 +45,7 @@ _LOSSY_QUALITY = 90
 _LOSSLESS_WEBP_METHOD = 4
 _LOSSLESS_WEBP_MAX_RATIO = 0.90
 _LOSSLESS_WEBP_MODES = frozenset({"1", "L", "LA", "P", "PA", "RGB", "RGBA"})
+_IMAGE_DECODE_ERRORS = (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError)
 
 
 class LoadedImage(NamedTuple):
@@ -63,7 +64,7 @@ def fit_image(raw: bytes, mime_type: str) -> LoadedImage:
         image = Image.open(io.BytesIO(raw))
     except Image.DecompressionBombError:
         return LoadedImage(None, mime_type, _omitted_note(None))
-    except (UnidentifiedImageError, OSError, ValueError):
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError):
         return LoadedImage(_base64(raw), mime_type)
     with image:
         width, height = image.size
@@ -92,7 +93,7 @@ def fit_image(raw: bytes, mime_type: str) -> LoadedImage:
                 return fitted
             try:
                 fitted = _downscale(image)
-            except (OSError, ValueError, Image.DecompressionBombError):
+            except _IMAGE_DECODE_ERRORS:
                 fitted = None  # an image that does not decode cannot be sent at its size either: it is left out
             if fitted is None:
                 fitted = LoadedImage(None, mime_type, _omitted_note((width, height)))
@@ -105,12 +106,20 @@ def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str) -> bool:
         return False
     if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
         return False
+    if _png_bit_depth(raw) == 16:
+        return False
     if getattr(image, "n_frames", 1) > 1:
         return False
     if image.mode not in _LOSSLESS_WEBP_MODES:
         return False
     width, height = image.size
     return width * height <= MAX_DECODE_PIXELS
+
+
+def _png_bit_depth(raw: bytes) -> Optional[int]:
+    if len(raw) >= 25 and raw[12:16] == b"IHDR":
+        return raw[24]
+    return None
 
 
 def _optimize_png(image: Image.Image, raw: bytes) -> tuple[bool, Optional[LoadedImage]]:
@@ -122,18 +131,21 @@ def _optimize_png(image: Image.Image, raw: bytes) -> tuple[bool, Optional[Loaded
 
     try:
         orientation = image.getexif().get(ExifTags.Base.Orientation)
-    except (OSError, ValueError):
+    except _IMAGE_DECODE_ERRORS:
         return False, None
     if orientation not in (None, 1):
         return True, None
-    raw_icc = image.info.get("icc_profile")
-    icc_profile = raw_icc if isinstance(raw_icc, bytes) and raw_icc else None
-    webp_bytes = _encode_lossless_webp(image, icc_profile=icc_profile)
+    webp_bytes = _encode_lossless_webp(image, icc_profile=_icc_profile(image))
     if webp_bytes is None:
         return False, None
     if len(webp_bytes) <= int(len(raw) * _LOSSLESS_WEBP_MAX_RATIO):
         return True, LoadedImage(_base64(webp_bytes), "image/webp")
     return True, None
+
+
+def _icc_profile(image: Image.Image) -> Optional[bytes]:
+    raw_icc = image.info.get("icc_profile")
+    return raw_icc if isinstance(raw_icc, bytes) and raw_icc else None
 
 
 def _encode_lossless_webp(image: Image.Image, *, icc_profile: Optional[bytes] = None) -> Optional[bytes]:
@@ -157,7 +169,7 @@ def _encode_lossless_webp(image: Image.Image, *, icc_profile: Optional[bytes] = 
             kwargs["icc_profile"] = icc_profile
         target.save(out, "WEBP", **kwargs)
         return out.getvalue()
-    except (OSError, ValueError, Image.DecompressionBombError):
+    except _IMAGE_DECODE_ERRORS:
         return None
     finally:
         if converted is not None:
@@ -172,6 +184,7 @@ def _downscale(image: Image.Image) -> Optional[LoadedImage]:
     and orientation is applied to the reduced image in place."""
 
     source_format, frames = image.format, getattr(image, "n_frames", 1)
+    icc_profile = _icc_profile(image)
     width, height = image.size
     image.draft(None, (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
     if image.size[0] * image.size[1] > MAX_DECODE_PIXELS:
@@ -194,9 +207,12 @@ def _downscale(image: Image.Image) -> Optional[LoadedImage]:
         encoded, mime_type = out.getvalue(), "image/webp"
     else:
         png_out = io.BytesIO()
-        image.save(png_out, "PNG")
+        if icc_profile is not None:
+            image.save(png_out, "PNG", icc_profile=icc_profile)
+        else:
+            image.save(png_out, "PNG")
         png_bytes = png_out.getvalue()
-        webp_bytes = _encode_lossless_webp(image)
+        webp_bytes = _encode_lossless_webp(image, icc_profile=icc_profile)
         if webp_bytes is not None and len(webp_bytes) < len(png_bytes):
             encoded, mime_type = webp_bytes, "image/webp"
         else:

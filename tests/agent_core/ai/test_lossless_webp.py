@@ -6,6 +6,8 @@ import base64
 import hashlib
 import io
 import random
+import struct
+import zlib
 from typing import Any, Iterator
 
 import pytest
@@ -97,11 +99,51 @@ def _ui_png(
             save_kwargs["transparency"] = 245
     elif mode == "LA":
         image = canvas.convert("LA")
+    elif mode == "1":
+        image = canvas.convert("L").convert("1")
+        if with_transparency:
+            save_kwargs["transparency"] = 0
     else:
         raise ValueError(f"unsupported mode {mode}")
     out = io.BytesIO()
     image.save(out, "PNG", **save_kwargs)
     return out.getvalue()
+
+
+def _inject_png_chunk(png_bytes: bytes, chunk_type: bytes, data: bytes, *, before_idat: bool) -> bytes:
+    chunk = (
+        struct.pack(">I", len(data))
+        + chunk_type
+        + data
+        + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
+    )
+    marker = b"IDAT" if before_idat else b"IEND"
+    pos = png_bytes.index(marker) - 4
+    return png_bytes[:pos] + chunk + png_bytes[pos:]
+
+
+def _png_16bit_rgb(size: tuple[int, int] = (256, 256)) -> bytes:
+    """Minimal valid 16-bit-per-channel RGB PNG (IHDR bit depth 16, color type 2)."""
+
+    width, height = size
+    rng = random.Random(20261215)
+    scanlines = bytearray()
+    row_bytes = width * 3 * 2
+    for _ in range(height):
+        scanlines.append(0)  # filter type 0 (None)
+        scanlines.extend(rng.randbytes(row_bytes))
+
+    def _chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 16, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(scanlines))
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 def _noise_png(size: tuple[int, int] = (240, 240)) -> bytes:
@@ -205,11 +247,14 @@ async def test_within_limit_ui_png_transcodes_to_lossless_webp_across_all_protoc
         pytest.param("P", False, id="palette"),
         pytest.param("P", True, id="palette-trns"),
         pytest.param("L", False, id="grayscale"),
+        pytest.param("L", True, id="grayscale-trns"),
         pytest.param("LA", False, id="grayscale-alpha"),
+        pytest.param("1", False, id="1bit"),
+        pytest.param("1", True, id="1bit-trns"),
     ],
 )
 def test_png_modes_round_trip_pixel_identical_in_lossless_webp(mode: str, with_transparency: bool) -> None:
-    size = (1600, 1200) if mode == "P" else (1280, 960)
+    size = (1600, 1200) if mode in ("P", "1") else (1280, 960)
     raw = _ui_png(mode, size=size, with_transparency=with_transparency)
     assert len(raw) >= LOSSLESS_WEBP_MIN_BYTES
 
@@ -225,9 +270,16 @@ def test_png_modes_round_trip_pixel_identical_in_lossless_webp(mode: str, with_t
         assert orig.convert("RGBA").tobytes() == decoded.convert("RGBA").tobytes()
 
 
-def test_within_limit_png_preserves_icc_profile() -> None:
+@pytest.mark.parametrize(
+    "size",
+    [
+        pytest.param((1280, 960), id="within-limit"),
+        pytest.param((1400, 2800), id="downscaled"),
+    ],
+)
+def test_png_lossless_webp_preserves_icc_profile(size: tuple[int, int]) -> None:
     icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    raw = _ui_png("RGB", size=(1280, 960), icc_profile=icc)
+    raw = _ui_png("RGB", size=size, icc_profile=icc)
     assert len(raw) >= LOSSLESS_WEBP_MIN_BYTES
 
     loaded = fit_image(raw, "image/png")
@@ -235,6 +287,7 @@ def test_within_limit_png_preserves_icc_profile() -> None:
     assert loaded.mime_type == "image/webp"
     assert loaded.data is not None
     with Image.open(io.BytesIO(base64.b64decode(loaded.data))) as decoded:
+        assert decoded.format == "WEBP"
         assert decoded.info.get("icc_profile") == icc
 
 
@@ -351,17 +404,45 @@ def test_within_limit_png_with_exif_orientation_stays_verbatim() -> None:
     assert loaded == LoadedImage(base64.b64encode(raw).decode("ascii"), "image/png", None)
 
 
-def test_within_limit_16bit_png_stays_verbatim() -> None:
+def test_within_limit_16bit_png_stays_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_encode(*_args: Any, **_kwargs: Any) -> bytes | None:
+        raise AssertionError("16-bit PNG must bypass lossless WebP encoding")
+
+    monkeypatch.setattr(image_limits, "_encode_lossless_webp", fail_encode)
+
     rng = random.Random(20261215)
     image = Image.frombytes("I;16", (256, 256), rng.randbytes(256 * 256 * 2))
     out = io.BytesIO()
     image.save(out, "PNG")
-    raw = out.getvalue()
-    assert len(raw) >= LOSSLESS_WEBP_MIN_BYTES
+    raw_gray16 = out.getvalue()
+    assert len(raw_gray16) >= LOSSLESS_WEBP_MIN_BYTES
+    assert fit_image(raw_gray16, "image/png") == LoadedImage(
+        base64.b64encode(raw_gray16).decode("ascii"), "image/png", None
+    )
 
-    loaded = fit_image(raw, "image/png")
+    raw_rgb16 = _png_16bit_rgb((160, 160))
+    assert len(raw_rgb16) >= LOSSLESS_WEBP_MIN_BYTES
+    assert fit_image(raw_rgb16, "image/png") == LoadedImage(
+        base64.b64encode(raw_rgb16).decode("ascii"), "image/png", None
+    )
 
-    assert loaded == LoadedImage(base64.b64encode(raw).decode("ascii"), "image/png", None)
+
+@pytest.mark.parametrize("before_idat", [pytest.param(True, id="pre-idat"), pytest.param(False, id="post-idat")])
+def test_malformed_exif_chunk_falls_back_cleanly(before_idat: bool) -> None:
+    within_raw = _inject_png_chunk(_ui_png("RGB", size=(1280, 960)), b"eXIf", b"not-a-tiff-header", before_idat=before_idat)
+    assert len(within_raw) >= LOSSLESS_WEBP_MIN_BYTES
+    assert fit_image(within_raw, "image/png") == LoadedImage(
+        base64.b64encode(within_raw).decode("ascii"), "image/png", None
+    )
+
+    oversized_raw = _inject_png_chunk(
+        _ui_png("RGB", size=(1200, 2400)), b"eXIf", b"not-a-tiff-header", before_idat=before_idat
+    )
+    assert fit_image(oversized_raw, "image/png") == LoadedImage(
+        None,
+        "image/png",
+        "[Image omitted: 1200x2400 is too large to downscale to 2000x2000 for this request.]",
+    )
 
 
 def test_cache_hit_returns_identical_bytes_without_reencoding(monkeypatch: pytest.MonkeyPatch) -> None:
