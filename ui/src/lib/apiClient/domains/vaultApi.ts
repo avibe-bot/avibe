@@ -12,9 +12,9 @@ import type {
   StandardUpgradeSealedItem,
 } from '../../vaultStandardUpgradeWire';
 import { ApiError, type ApiTransport } from '../transport';
+import { createInitialVaultApi } from './initialCoreApi';
 import type {
   AvaultAuthorizationStatus,
-  PendingDeviceRequest,
   SigningAddresses,
   SystemCredentialsHealth,
   VaultAccessFulfillmentPayload,
@@ -51,6 +51,7 @@ export function createVaultApi(transport: ApiTransport) {
   } = transport;
 
   return {
+    ...createInitialVaultApi(transport),
     getVaultVmk: (): Promise<VaultVmkResult> =>
       getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false }),
     listVaultSecrets: (
@@ -431,22 +432,6 @@ export function createVaultApi(transport: ApiTransport) {
         handleError: false,
         signal: opts?.signal,
       }),
-    getVaultRequests: (
-      params?: { status?: string; type?: string; limit?: number; session?: string },
-      opts?: { handleError?: boolean },
-    ): Promise<{ ok: boolean; requests: VaultRequest[] }> => {
-      const search = new URLSearchParams();
-      if (params?.status) search.set('status', params.status);
-      if (params?.type) search.set('type', params.type);
-      if (params?.limit) search.set('limit', String(params.limit));
-      if (params?.session) search.set('session', params.session);
-      const qs = search.toString();
-      return getCachedJson(qs ? `/api/vault/requests?${qs}` : '/api/vault/requests', 1500, opts);
-    },
-    getPendingDeviceRequests: (
-      opts?: { handleError?: boolean },
-    ): Promise<{ requests: PendingDeviceRequest[] }> =>
-      getCachedJson('/api/devices/requests/pending', 1500, opts),
     denyVaultRequest: (
       requestId: string,
     ): Promise<{ ok: boolean; request?: VaultRequest; code?: string; message?: string }> =>

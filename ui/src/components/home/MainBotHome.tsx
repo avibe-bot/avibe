@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { Suspense, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ChevronRight } from 'lucide-react';
@@ -14,14 +14,15 @@ import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
 import { sortProjectsByRecent } from '../../lib/projectOrder';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
+import { LazyHomeGuide } from '../../routePages';
 import { MODEL_HUB_SETTINGS_PATH } from '../settings/models/modelHubRoutes';
 import { Button } from '../ui/button';
+import { ErrorBoundary } from '../ui/error-boundary';
 import { AgentRoutePicker } from '../workbench/AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../workbench/Composer';
 import { HomeAsks } from './HomeAsks';
 import { useHomeAsks } from './homeCopy';
 import { HomeGreeting } from './HomeGreeting';
-import { HomeGuide } from './HomeGuide';
 import { HomeLayout } from './HomeLayout';
 import { useMainBotRoute, useNoModel } from './useMainBot';
 
@@ -196,7 +197,11 @@ export function MainBotHome() {
   return (
     <HomeLayout>
       <HomeGreeting bot={mainBot} name={name} introduce={noModel} />
-      <HomeGuide owner noModel={noModel} name={name} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
+      <ErrorBoundary variant="inline" onError={LazyHomeGuide.reset} fallback={() => null}>
+        <Suspense fallback={null}>
+          <LazyHomeGuide owner noModel={noModel} name={name} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
+        </Suspense>
+      </ErrorBoundary>
       <HomeAsks asks={asks} quiet={noModel} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
       <div className="flex flex-col gap-2">
         <Composer

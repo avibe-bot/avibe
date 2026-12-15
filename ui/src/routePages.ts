@@ -27,6 +27,18 @@ import { LazyBotHoldActiveLayer } from './components/workbench/bots/BotHold';
 import { VoiceRuntimePrefetch } from './lib/voiceRuntimeLoader';
 import { withCopy } from './i18n/surfaceCopy';
 
+const DeferredApiDomainsPrefetch = {
+  preload: () => Promise.all([
+    import('./lib/apiClient/domains/settingsApi'),
+    import('./lib/apiClient/domains/systemApi'),
+    import('./lib/apiClient/domains/showPagesApi'),
+    import('./lib/apiClient/domains/modelsApi'),
+    import('./lib/apiClient/domains/botsAgentsApi'),
+    import('./lib/apiClient/domains/vaultApi'),
+    import('./lib/apiClient/domains/harnessApi'),
+  ]),
+};
+
 // Desktop-only sidebar shell components and closed-by-default mobile overlays stay off
 // the phone's first-load entry (docs/plans/web-ui-first-load.md). On desktop viewports,
 // index.html and preloadInitialRoute() start downloading the sidebar alongside the entry.
@@ -56,6 +68,9 @@ export const LazyAccessBlocked = preloadableLazy(() =>
 );
 export const LazyMemberHome = preloadableLazy(() =>
   import('./components/home/MemberHome').then((m) => m.MemberHome),
+);
+export const LazyHomeGuide = preloadableLazy(() =>
+  import('./components/home/HomeGuide').then((m) => m.HomeGuide),
 );
 export const LazyMobileDockDrawer = preloadableLazy(() => import('./components/apps/MobileDockDrawer').then((m) => m.MobileDockDrawer));
 
@@ -147,6 +162,7 @@ export function preloadInitialRoute(): void {
     pathname = readLastPwaPath() ?? pathname;
   }
   pageForPath(pathname)?.preload().catch(ignore);
+  if (pathname === '/') LazyHomeGuide.preload().catch(ignore);
   if (isDesktopViewport()) {
     LazyWorkbenchSidebar.preload().catch(ignore);
     LazySidebarResizer.preload().catch(ignore);
@@ -165,6 +181,7 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
+  LazyHomeGuide,
   LazyAgentRoutePickerMenu,
   VoiceRuntimePrefetch,
   LazyMainBotHoldActiveOverlay,
@@ -182,6 +199,7 @@ const PREFETCH_ORDER = [
   SettingsLayout,
   StandaloneAppRoute,
   LazyMobileDockDrawer,
+  DeferredApiDomainsPrefetch,
 ];
 
 // What is left to fetch, kept across starts: a shell that mounts again (React's

@@ -10,7 +10,6 @@ import { isNativeShell } from '../../lib/native';
 import { getEnabledPlatforms } from '../../lib/platforms';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
-import { enableWebPush, readWebPushDeviceState } from '../../lib/webPush';
 import { readComputerUseStatus } from '../workbench/computerUseStatus';
 import type { ComputerUseHost } from '../workbench/computerUseStatusCopy';
 
@@ -69,7 +68,12 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
 
   const read = useCallback(() => {
     const learn = (patch: Partial<Facts>) => setFacts((current) => ({ ...current, ...patch }));
-    if (canPush) void readWebPushDeviceState(api).then((notifications) => learn({ notifications }));
+    if (canPush) {
+      void import('../../lib/webPush')
+        .then((mod) => mod.readWebPushDeviceState(api))
+        .then((notifications) => learn({ notifications }))
+        .catch(() => undefined);
+    }
     if (!owner) return;
     if (isDesktopShell()) {
       void readComputerUseStatus().then((read) => {
@@ -100,17 +104,24 @@ export function useSetupGaps({ owner, noModel }: { owner: boolean; noModel: bool
 
   const enableNotifications = useCallback(async () => {
     if (!canPush) return;
+    let webPush: typeof import('../../lib/webPush');
+    try {
+      webPush = await import('../../lib/webPush');
+    } catch {
+      showToast(t('workbench.inbox.notifications.enableFailed'), 'error');
+      return;
+    }
     let failed = false;
     let refused = false;
     try {
-      await enableWebPush(api);
+      await webPush.enableWebPush(api);
     } catch (error) {
       // The browser's prompt was refused or failed; the read below says where it stands.
       failed = true;
       refused = (error instanceof Error && error.message === 'permission_denied')
         || (typeof Notification !== 'undefined' && Notification.permission === 'denied');
     }
-    const notifications = await readWebPushDeviceState(api);
+    const notifications = await webPush.readWebPushDeviceState(api);
     setFacts((current) => ({ ...current, notifications }));
     // Not on, and not by the person's choice: say so. A read that fails too (`unavailable`) drops
     // the item from the list, which would otherwise look like success.
