@@ -282,7 +282,7 @@ def test_authenticated_use_refreshes_an_eligible_link(browser):
                    .values(last_seen=start - registry.IDLE + 30))
     protocols = _protocols(browser)
     with browser.engine.connect() as db:
-        row = registry.known_device(db, browser.raw, start, expected_kind="browser_extension")
+        row = registry.known_device(db, browser.raw, int(time.time()), expected_kind="browser_extension")
         assert row["last_seen"] >= start
     with _connect(browser, protocols=protocols) as ws:
         ws.receive_json()

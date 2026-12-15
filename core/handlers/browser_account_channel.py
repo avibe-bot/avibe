@@ -1,0 +1,93 @@
+"""Controller-owned admission and revocation for the account-linked browser."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+
+from core import device_channel_release
+from core.browser_tab_holds import BrowserLink
+from core.handlers import devices
+from core.handlers.browser_channel import Admission, _touch_link
+from core.mobile_health_contract import MobileError
+from storage import browser_account_links, device_channel_registry as registry
+from vibe.authorization import AuthorizationContext
+from vibe.browser_account_authority import check_browser_account
+from vibe.browser_channel_identity import (
+    RegisteredBrowserIdentity,
+    credential_digest,
+    require_current_registration,
+    verify_browser_link_assertion,
+)
+
+
+@dataclass(frozen=True)
+class BrowserAccountAdmission:
+    admission: Admission
+    authority: AuthorizationContext
+    account_session_id: str
+
+
+def install_browser_link(
+    registration: RegisteredBrowserIdentity, assertion: str, challenge: str, credential: str,
+) -> None:
+    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        raise MobileError("not_found", 404)
+    proof = verify_browser_link_assertion(
+        registration, assertion, challenge=challenge, digest=credential_digest(credential),
+    )
+    require_current_registration(registration)
+    observation = devices._live_observation()
+    check_browser_account(
+        registration.config, subject=proof.subject, account_session_id=proof.account_session_id,
+        binding_id=proof.binding_id,
+    )
+    with devices._observed_transaction(observation) as (db, owner, now, _):
+        require_current_registration(registration)
+        evidence = browser_account_links.BrowserInstallation(
+            proof.subject, proof.instance_id, proof.binding_id, proof.account_session_id,
+            proof.credential_digest, proof.expires_at,
+        )
+        browser_account_links.install(db, owner, evidence, now)
+
+
+def authenticate_browser_link(registration: RegisteredBrowserIdentity, credential: str) -> BrowserAccountAdmission:
+    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        raise MobileError("not_found", 404)
+    digest = credential_digest(credential)
+    require_current_registration(registration)
+    observation = devices._live_observation()
+    with devices._observed_transaction(observation) as (db, owner, now, _):
+        require_current_registration(registration)
+        row, account_session_id = browser_account_links.known(db, owner, digest, registration.binding_id, now)
+        admission = Admission(owner, BrowserLink(row["subject"], row["device_id"], row["epoch"], 1), row["credential_hash"])
+    try:
+        authority = check_browser_account(
+            registration.config, subject=admission.link.account_id, account_session_id=account_session_id,
+            binding_id=registration.binding_id,
+        )
+    except MobileError as error:
+        if error.code == "invalid_link":
+            revoke_browser_link(admission)
+        raise
+    with devices._observed_transaction(observation) as (db, owner, now, _):
+        require_current_registration(registration)
+        current, current_session = browser_account_links.known(db, owner, digest, registration.binding_id, now)
+        if current["epoch"] != admission.link.link_epoch or current_session != account_session_id:
+            raise MobileError("invalid_link", 403)
+        _touch_link(db, admission, now)
+    return BrowserAccountAdmission(admission, authority, account_session_id)
+
+
+def revoke_browser_link(admission: Admission) -> None:
+    owner, link = admission.owner, admission.link
+    with devices._scope_write(admission.scope) as db:
+        links = registry.links
+        registry.revoke(
+            db,
+            registry.scoped(links, owner, link.device_id, link_subject=link.account_id)
+            & (links.c.pairing_epoch == owner.pairing_epoch)
+            & (links.c.epoch == link.link_epoch)
+            & (links.c.credential_hash == admission.credential_hash),
+            int(time.time()),
+        )

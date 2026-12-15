@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from dataclasses import replace
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from sqlalchemy import func, select
+
+from core.mobile_health_contract import MobileError
+from storage import browser_account_links, device_channel_registry as registry, migrations
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.models import remote_device_sessions
+from vibe.browser_channel_identity import credential_digest
+
+OWNER = registry.Owner("pairing", "instance", "owner", "pairing-epoch")
+CREDENTIAL = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+NOW = 1_800_000_000
+
+
+@pytest.fixture
+def evidence():
+    ensure_sqlite_state()
+    return browser_account_links.BrowserInstallation(
+        subject="shared-account", instance_id=OWNER.instance, binding_id="cloud-binding",
+        account_session_id=str(uuid4()), credential_digest=credential_digest(CREDENTIAL), expires_at=NOW + 60,
+    )
+
+
+def test_link_keeps_raw_digest_and_uses_no_web_session(evidence):
+    with registry.settings_writer() as conn:
+        epoch = browser_account_links.install(conn, OWNER, evidence, NOW)
+    with get_cached_sqlite_engine().connect() as conn:
+        row, session_id = browser_account_links.known(
+            conn, OWNER, evidence.credential_digest, evidence.binding_id, NOW,
+        )
+        assert row["epoch"] == epoch
+        assert row["subject"] == "shared-account"
+        assert row["credential_hash"] == hashlib.sha256(bytes(32)).hexdigest()
+        assert session_id == evidence.account_session_id
+        assert conn.scalar(select(func.count()).select_from(remote_device_sessions)) == 0
+        with pytest.raises(MobileError, match="unknown_credential"):
+            registry.known_device(conn, CREDENTIAL, NOW, expected_kind="browser_extension")
+        with pytest.raises(MobileError, match="instance_not_eligible"):
+            browser_account_links.known(conn, OWNER, evidence.credential_digest, "previous-binding", NOW)
+
+
+def test_rollback_does_not_spend_digest_but_replay_cannot_install_twice(evidence):
+    with pytest.raises(RuntimeError, match="abort issuance"), registry.settings_writer() as conn:
+        browser_account_links.install(conn, OWNER, evidence, NOW)
+        raise RuntimeError("abort issuance")
+    with registry.settings_writer() as conn:
+        browser_account_links.install(conn, OWNER, evidence, NOW)
+    with pytest.raises(MobileError, match="credential_reused"), registry.settings_writer() as conn:
+        browser_account_links.install(conn, OWNER, evidence, NOW)
+
+
+def test_registry_sign_out_retires_browser_account_link(evidence):
+    with registry.settings_writer() as conn:
+        browser_account_links.install(conn, OWNER, evidence, NOW)
+        row, _ = browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, NOW)
+        registry.end_signed_scope(
+            conn, OWNER.binding, evidence.subject, owner=False, caller=None,
+            device_id=row["device_id"], keeper_device=None, now=NOW + 1,
+        )
+    with get_cached_sqlite_engine().connect() as conn:
+        with pytest.raises(MobileError, match="link_revoked"):
+            browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, NOW + 1)
+
+
+def test_stale_assertion_does_not_reserve_credential(evidence):
+    with pytest.raises(MobileError, match="instance_not_eligible"), registry.settings_writer() as conn:
+        browser_account_links.install(conn, OWNER, replace(evidence, expires_at=NOW), NOW)
+    with registry.settings_writer() as conn:
+        assert browser_account_links.install(conn, OWNER, evidence, NOW)
+
+
+def test_browser_account_migration_round_trip_leaves_existing_registry_data(tmp_path):
+    path = tmp_path / "browser-migration.sqlite"
+    parent, revision = "20261214_0117", "20261215_0118"
+    migrations.run_migrations(path, revision=parent)
+    with sqlite3.connect(path) as conn:
+        conn.execute("insert into device_channel_digests (digest, state) values ('existing-link', 'installed')")
+
+    migrations.run_migrations(path, revision=revision)
+    with sqlite3.connect(path) as conn:
+        conn.execute("insert into browser_account_links values ('epoch', 'binding', 'account-session')")
+
+    command.downgrade(migrations.alembic_config(path), parent)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("select digest, state from device_channel_digests").fetchall() == [
+            ("existing-link", "installed"),
+        ]
+        assert conn.execute("select name from sqlite_master where name = 'browser_account_links'").fetchone() is None
