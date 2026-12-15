@@ -1224,7 +1224,7 @@ def _opencode_items(
         auth_entries,
         config_secrets,
     ))
-    from modules.agents.opencode.v2_client import (
+    from modules.agents.opencode.credentials import (
         OpenCodeV2CredentialReadError,
         read_v2_credential_metadata_sync,
     )

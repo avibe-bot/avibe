@@ -30,11 +30,13 @@ from vibe.opencode_config import get_opencode_auth_path, parse_jsonc_object
 
 from .caller_context import PLUGIN_FILENAME, PLUGIN_SOURCE
 from .client_manager import _binary_identity, _digest
+from .credentials import (
+    OpenCodeV2CredentialReadError,
+    read_v2_credential_metadata_sync,
+)
 from .server import generation_records_dir
 from .v2_client import (
     PROTOCOL_V2,
-    OpenCodeV2CredentialReadError,
-    read_v2_credential_metadata_sync,
     v2_generation_plugin_dir,
 )
 
