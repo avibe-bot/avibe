@@ -67,6 +67,7 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
     (repo / "desktop/cua-driver/sources.json").write_text("{}", encoding="utf-8")
     (patches_dir / "0001-macos-raw-single-click.patch").write_text("patch1\n", encoding="utf-8")
     (patches_dir / "0002-windows-security-boundary.patch").write_text("patch2\n", encoding="utf-8")
+    (patches_dir / "test-literal-report.patch").write_text("fixture patch\n", encoding="utf-8")
 
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir()
