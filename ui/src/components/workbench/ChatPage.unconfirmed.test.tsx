@@ -1,0 +1,351 @@
+/** @vitest-environment jsdom */
+import 'fake-indexeddb/auto';
+import './ChatPage.duplicateKeyGuard';
+
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+
+import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { ComposerProps } from './Composer';
+import type { Bot } from '../../lib/bots';
+import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
+
+// A typed message whose delivery stayed unconfirmed after its Turn ended is kept as one row
+// (ui/design: chat/queue-unconfirmed): Send again sends it as a new message and then removes the
+// row, Remove drops it, and it is never counted as queued nor sent by Avibe itself.
+
+const mocks = vi.hoisted(() => ({
+  api: {
+    cancelSession: vi.fn(),
+    connectWorkbenchEvents: vi.fn(),
+    getCachedSessionDraft: vi.fn(),
+    getSession: vi.fn(),
+    getSessionActivity: vi.fn(),
+    getSessionActivityGroup: vi.fn(),
+    getSessionBootstrap: vi.fn(),
+    getTurnState: vi.fn(),
+    getWorkbenchPrefs: vi.fn(),
+    listSessionMessages: vi.fn(),
+    listSessionQueue: vi.fn(),
+    waitForAgentActivityConfigMutations: vi.fn(),
+    onSessionArchived: vi.fn(),
+    probeShowPageAccess: vi.fn(),
+    recoverSessionDraftAfterRejectedSend: vi.fn(),
+    sendQueuedNow: vi.fn(),
+    removeQueuedMessage: vi.fn(),
+    reconcileSessionDraftAfterSend: vi.fn(),
+    convergeSessionArchived: vi.fn(),
+    cacheSessionDraft: vi.fn(),
+    setSessionDraft: vi.fn(),
+  },
+  apiFetch: vi.fn(),
+  capabilities: {
+    can_chat: true,
+    can_manage_instance: false,
+    can_use_show_pages: true,
+    can_use_system: false,
+    can_use_vault_secrets: false,
+  },
+  composerMounts: 0,
+  sessionActionsWritable: [] as boolean[],
+  routePicker: null as null | { onChange: (changes: Record<string, unknown>) => void },
+  events: null as null | {
+    onConnected: () => void;
+    onMessageNew: (message: WorkbenchMessage) => void;
+    onMessageUpdated: (message: WorkbenchMessage) => void;
+    onQueueUpdated: (data: { session_id: string }) => void;
+    onConnected: () => void;
+  },
+  composer: null as ComposerProps | null,
+  bot: null as Bot | null,
+  inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+vi.mock('../../lib/apiFetch', () => ({
+  apiFetch: (...args: unknown[]) => mocks.apiFetch(...args),
+}));
+
+vi.mock('../../context/ApiContext', () => ({
+  useApi: () => mocks.api,
+}));
+
+vi.mock('../../context/ToastContext', () => ({
+  useToast: () => ({ showToast: vi.fn() }),
+}));
+
+vi.mock('../../context/WorkbenchInboxContext', () => ({
+  useWorkbenchInbox: () => mocks.inbox,
+}));
+
+vi.mock('../../context/InstanceAuthorizationContext', () => ({
+  useInstanceAuthorization: () => ({ capabilities: mocks.capabilities }),
+}));
+
+vi.mock('../../context/ComposerBridgeContext', () => ({
+  useRegisterComposerTarget: vi.fn(),
+}));
+
+vi.mock('../../context/WindowManagerContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../context/WindowManagerContext')>()),
+  useWindowManager: () => ({ focusedId: null, focusCanvas: vi.fn() }),
+}));
+
+vi.mock('../../context/BotsContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../context/BotsContext')>();
+  return {
+    ...actual,
+    useBots: () => ({
+      ...actual.useBots(),
+      enabled: true,
+      loaded: true,
+      listed: true,
+      bots: mocks.bot ? [mocks.bot] : [],
+      botForSession: (id: string | null | undefined) => (mocks.bot && id === mocks.bot.session_id ? mocks.bot : undefined),
+    }),
+  };
+});
+
+vi.mock('../../lib/useIsDesktop', () => ({
+  isDesktopViewport: () => false,
+  useIsDesktop: () => false,
+}));
+
+vi.mock('../../lib/useIosKeyboardInset', () => ({
+  useIosKeyboardInset: vi.fn(),
+}));
+
+vi.mock('../../lib/useFileDrop', () => ({
+  useFileDrop: () => ({ dragging: false, handlers: {} }),
+}));
+
+vi.mock('../../lib/usePendingVaultRequests', () => ({
+  usePendingVaultRequests: () => ({ requests: [], refresh: vi.fn() }),
+}));
+
+// The session actions menu lists what the page says is writable.
+vi.mock('./useSessionActions', () => ({
+  useSessionActions: ({ writable }: { writable: boolean }) => (mocks.sessionActionsWritable.push(writable), {
+    actions: writable ? [{ id: 'pin', group: 'organize', label: 'pin', onSelect: () => {} }] : [],
+    archiveDialog: null,
+    requestArchive: () => {},
+    canArchive: false,
+  }),
+}));
+
+vi.mock('./ShowPageLaunchControl', () => ({
+  ShowPageLaunchControl: () => <button type="button" data-testid="show-page-launch">show page</button>,
+}));
+
+vi.mock('./AgentRoutePicker', () => ({
+  AgentRoutePicker: (props: {
+    value: { agent_name: string | null; model: string | null };
+    agents: Array<{ name: string }>;
+    disabled?: boolean;
+    onChange: (changes: Record<string, unknown>) => void;
+  }) => {
+    mocks.routePicker = props;
+    return (
+      <div
+        data-testid="route-picker"
+        data-route={`${props.value.agent_name}/${props.value.model}`}
+        data-agents={props.agents.map((choice) => choice.name).join(',')}
+        data-disabled={String(Boolean(props.disabled))}
+      />
+    );
+  },
+}));
+
+vi.mock('./useShowPageAnnotation', () => ({
+  useShowPageAnnotation: () => ({
+    state: { enabled: false, mode: 'smart' },
+    setIframe: vi.fn(),
+    handleIframeLoad: vi.fn(),
+    handleShortcutKeyDown: vi.fn(),
+    enable: vi.fn(),
+    disable: vi.fn(),
+    setMode: vi.fn(),
+  }),
+}));
+
+// The real composer is covered on its own (Composer.draftReseed.test.tsx); here it
+// records how often it mounted, which draft it was handed, and renders the
+// actions row (the route picker) the page gives it.
+vi.mock('./Composer', async () => {
+  const { useState } = await import('react');
+  return {
+    Composer: (props: ComposerProps) => {
+      mocks.composer = props;
+      const [instance] = useState(() => {
+        mocks.composerMounts += 1;
+        return mocks.composerMounts;
+      });
+      return (
+        <div
+          data-testid="composer"
+          data-disabled={String(Boolean(props.disabled))}
+          data-instance={instance}
+          data-draft={props.initialDraft ?? ''}
+        >
+          <textarea aria-label="draft" />
+          {props.actions}
+        </div>
+      );
+    },
+  };
+});
+
+import { ChatPage } from './ChatPage';
+
+const SESSION = 'ses_unc';
+const idle: SessionRuntimeState = {
+  in_flight: false,
+  foreground: 'idle',
+  native_turn_started: false,
+  pending_input_count: 0,
+  background_activities: [],
+  pending_activity_output_count: 0,
+  connection: 'connected',
+};
+const row = (id: string, over: Partial<WorkbenchMessage> = {}) => ({
+  id, scope_id: null, session_id: SESSION, platform: 'avibe', author: 'user', type: 'user', source: 'user',
+  author_id: null, author_name: null, native_message_id: null, parent_native_message_id: null, state: 'queued',
+  text: 'also add the concurrency limits', content: {}, metadata: {}, created_at: '2026-11-01T08:00:01Z',
+  updated_at: '2026-11-01T08:00:01Z', delivered_at: null, read_at: null, ...over,
+} as WorkbenchMessage);
+const unconfirmed = (over: Partial<WorkbenchMessage> = {}) => row('u1', { state: 'retired', unconfirmed: true, ...over });
+const files = [{ token: 'tok1', name: 'limits.png', mime: 'image/png', size: 12, kind: 'image', url: '/api/media/tok1', width: 4, height: 3 }];
+
+const mount = (queue: WorkbenchMessage[]) => {
+  mocks.api.getSessionBootstrap.mockResolvedValue({
+    session: { id: SESSION, title: 'Research', status: 'active', agent_name: 'vibey', agent_backend: 'vibey' } as WorkbenchSession,
+    capabilities: { can_chat: true },
+    agents: [{ id: 'agent-vibey', name: 'vibey', backend: 'vibey', model: 'm' } as VibeAgentBrief],
+    default_agent_name: 'vibey',
+    config: { ui: {} },
+    messages: [],
+    next_after_id: null,
+    next_before_id: null,
+    turn_state: idle,
+    queued: queue,
+    draft: { text: '', updated_at: null },
+  });
+  mocks.api.listSessionQueue.mockResolvedValue({ queued: queue });
+  return render(
+    <MemoryRouter initialEntries={[`/chat/${SESSION}`]}>
+      <Routes>
+        <Route path="/chat/:sessionId" element={<ChatPage />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+};
+
+beforeEach(() => {
+  for (const name of ['ResizeObserver', 'IntersectionObserver']) {
+    vi.stubGlobal(name, class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+  }
+  vi.clearAllMocks();
+  setLocalSnapshotPrincipal('local');
+  mocks.inbox = { unreadBySession: {}, markRead: vi.fn(async () => true) };
+  mocks.api.connectWorkbenchEvents.mockImplementation((events) => {
+    mocks.events = events;
+    return () => {};
+  });
+  mocks.api.getCachedSessionDraft.mockReturnValue(null);
+  mocks.api.getSession.mockReturnValue(new Promise(() => {}));
+  mocks.api.getSessionActivity.mockResolvedValue({ groups: [] });
+  mocks.api.getTurnState.mockResolvedValue(idle);
+  mocks.api.getWorkbenchPrefs.mockResolvedValue({});
+  mocks.api.listSessionMessages.mockReturnValue(new Promise(() => {}));
+  mocks.api.waitForAgentActivityConfigMutations.mockResolvedValue(undefined);
+  mocks.api.onSessionArchived.mockReturnValue(() => {});
+  mocks.api.probeShowPageAccess.mockReturnValue(new Promise(() => {}));
+  mocks.api.removeQueuedMessage.mockResolvedValue({ removed: true });
+  mocks.apiFetch.mockReturnValue(new Promise(() => {}));
+});
+
+afterEach(async () => {
+  cleanup();
+  vi.unstubAllGlobals();
+  setLocalSnapshotPrincipal(null);
+  await clearLocalSnapshots();
+});
+
+const sendsAgain = () => screen.getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ });
+
+describe('an unconfirmed typed message', () => {
+  it('is one row with its words, the status and two actions, apart from the queue', async () => {
+    mount([unconfirmed({ content: { attachments: files } })]);
+
+    await screen.findByText('also add the concurrency limits');
+    expect(screen.getByText('chat.queue.unconfirmed.status')).toBeTruthy();
+    expect(sendsAgain()).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' })).toBeTruthy();
+    // It holds nothing back, so the queue strip (its header and Send now) is not drawn for it.
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
+  });
+
+  it('leaves the queue proper as it is when a queued message sits beside it', async () => {
+    mount([row('q1', { text: 'next step' }), unconfirmed()]);
+
+    await screen.findByText('next step');
+    expect(screen.getByText('also add the concurrency limits')).toBeTruthy();
+    expect(document.querySelectorAll('[data-queue-row]').length).toBe(1);
+    expect(document.querySelectorAll('[data-unconfirmed-row]').length).toBe(1);
+  });
+
+  it('is removed without a confirm and nothing is sent', async () => {
+    mount([unconfirmed()]);
+
+    await screen.findByText('also add the concurrency limits');
+    await act(async () => screen.getByRole('button', { name: 'chat.queue.unconfirmed.remove' }).click());
+
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(mocks.apiFetch).not.toHaveBeenCalled();
+    expect(screen.queryByText('also add the concurrency limits')).toBeNull();
+  });
+
+  it('is sent again as an ordinary new message, with its files, and only then removed', async () => {
+    let answer: (value: unknown) => void = () => {};
+    mocks.apiFetch.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    mount([unconfirmed({ content: { attachments: files } })]);
+
+    await screen.findByText('also add the concurrency limits');
+    await act(async () => sendsAgain().click());
+
+    // The row is gone at once; the server's row stays until the new message is taken.
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mocks.apiFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`/api/sessions/${SESSION}/messages`);
+    const body = JSON.parse(String(init.body));
+    expect(body.text).toBe('also add the concurrency limits');
+    expect(body.content.attachments).toEqual([
+      expect.objectContaining({ token: 'tok1', name: 'limits.png', mime: 'image/png', kind: 'image', url: '/api/media/tok1' }),
+    ]);
+
+    await act(async () => answer({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) }));
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+  });
+
+  it('stays when the new message could not be sent', async () => {
+    mocks.apiFetch.mockResolvedValue({ ok: false, status: 500, json: async () => ({ error: 'boom' }) });
+    mount([unconfirmed()]);
+
+    await screen.findByText('also add the concurrency limits');
+    await act(async () => sendsAgain().click());
+
+    expect(mocks.api.removeQueuedMessage).not.toHaveBeenCalled();
+    expect(await screen.findByText('also add the concurrency limits')).toBeTruthy();
+  });
+});

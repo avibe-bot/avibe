@@ -90,6 +90,8 @@ import { errorMessage } from '@/lib/errorMessage';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueueAndActivity';
+import { UnconfirmedRows } from './ChatUnconfirmedRows';
+import { isUnconfirmedRow, resendParts } from '../../lib/unconfirmedRow';
 import { ChatHeaderBar, ChatRoutePicker, Compose, type TitleFieldHandle } from './ChatHeaderAndCompose';
 import { MAX_RETAINED_MESSAGES, OLDER_PAGE_SIZE, Transcript } from './ChatTranscript';
 import { ChatMissing, MessageRow, ThinkingBubble, type MessageRowProps } from './ChatMessageRow';
@@ -1100,6 +1102,10 @@ export const ChatPage: React.FC = () => {
   // Send-while-busy queue (messages sent while a turn runs, shown above the
   // composer) + the loaded draft to seed the composer with.
   const [queue, setQueue] = useState<WorkbenchMessage[]>([]);
+  // What the server holds apart from the queue proper: typed messages whose delivery stayed
+  // unconfirmed after their Turn ended. They hold nothing back, so nothing below treats them as queued.
+  const heldQueue = useMemo(() => queue.filter((row) => !isUnconfirmedRow(row)), [queue]);
+  const unconfirmedRows = useMemo(() => queue.filter(isUnconfirmedRow), [queue]);
   const [sendingQueueNow, setSendingQueueNow] = useState(false);
   // Each send-now invocation owns its completion state. A request can survive
   // navigation away and back to the same session, so the session id alone is
@@ -1263,7 +1269,7 @@ export const ChatPage: React.FC = () => {
     add: addPendingSend,
     move: movePendingSend,
     settle: settlePendingSend,
-  } = usePendingSends(sessionId, messages, queue, { steeringInTranscript: botConversation });
+  } = usePendingSends(sessionId, messages, heldQueue, { steeringInTranscript: botConversation });
   const [sentRowFollow, setSentRowFollow] = useState(0);
   // Sends the server queued, by client id. Each keeps its pending row until its
   // message is shown elsewhere: in the queue strip (a queue read begun after it
@@ -2765,11 +2771,11 @@ export const ChatPage: React.FC = () => {
 
   useEffect(() => {
     setRuntimeState((current) => (
-      current.pending_input_count === queue.length
+      current.pending_input_count === heldQueue.length
         ? current
-        : { ...current, pending_input_count: queue.length }
+        : { ...current, pending_input_count: heldQueue.length }
     ));
-  }, [queue.length]);
+  }, [heldQueue.length]);
 
   // Returning to visible after being hidden invalidates the idle-reconcile
   // dedup marker so the next reconciliation read re-verifies durable activity
@@ -3401,6 +3407,29 @@ export const ChatPage: React.FC = () => {
     [api, sessionId, refreshQueue],
   );
 
+  // Send again, on an unconfirmed typed message: its words and files go out as an ordinary new
+  // message (queued or steered by the Session's usual rules), and only once the server has taken
+  // that one does the old row go. A failed send keeps the row, so the words are never in neither.
+  const sendUnconfirmedAgain = useCallback(
+    async (item: WorkbenchMessage) => {
+      const sid = sessionId;
+      if (!sid) return;
+      const { text, attachments, references } = resendParts(item);
+      setQueue((prev) => prev.filter((m) => m.id !== item.id));
+      const sent = await sendMessage(text, attachments, undefined, references);
+      if (sent === false) {
+        if (sessionIdRef.current === sid) void refreshQueue();
+        return;
+      }
+      try {
+        await api.removeQueuedMessage(sid, item.id);
+      } catch {
+        if (sessionIdRef.current === sid) void refreshQueue();
+      }
+    },
+    [api, sessionId, sendMessage, refreshQueue],
+  );
+
   // Pull a queued message back into the composer (to edit / resend) and drop it
   // from the queue. Delete server-side FIRST and only append the text once the
   // row is actually gone — otherwise a failed delete would leave the message
@@ -3435,7 +3464,7 @@ export const ChatPage: React.FC = () => {
     // Promote the exact FIFO head: steer the current turn without interrupting
     // it, or start a new turn if idle. Only a compatible prefix may be claimed.
     const sid = sessionId;
-    if (!sid || queue.length === 0 || sendingQueueNow || isQueueDeliveryFenced(queue[0])) return;
+    if (!sid || heldQueue.length === 0 || sendingQueueNow || isQueueDeliveryFenced(heldQueue[0])) return;
     // Sending ends the typing on a phone: the soft keyboard closes, as after Send.
     dismissSoftKeyboard();
     const requestGeneration = ++queueSendGenerationRef.current;
@@ -3446,7 +3475,7 @@ export const ChatPage: React.FC = () => {
     // failed or ambiguous request never hides work the user may need to retry.
     setSendingQueueNow(true);
     setError(null);
-    const messageId = queue[0].id;
+    const messageId = heldQueue[0].id;
     // Reflect admission immediately, but only undo this optimistic working
     // state if no newer authoritative Turn event has arrived in the meantime.
     markWorking();
@@ -3514,7 +3543,7 @@ export const ChatPage: React.FC = () => {
         setSendingQueueNow(false);
       }
     }
-  }, [api, sessionId, queue, sendingQueueNow, t, refreshQueue, markWorking, botForSession, botDisplayName]);
+  }, [api, sessionId, heldQueue, sendingQueueNow, t, refreshQueue, markWorking, botForSession, botDisplayName]);
 
   useEffect(() => {
     refresh();
@@ -4637,6 +4666,7 @@ export const ChatPage: React.FC = () => {
             holding pre-archive rows, and every button here writes: Send now POSTs
             the flush, Recall appends into the disabled composer. */}
         {writable && <PendingSendLine rows={undecidedSendRows} />}
+        {writable && <UnconfirmedRows rows={unconfirmedRows} onSendAgain={sendUnconfirmedAgain} onRemove={removeQueued} />}
         {writable && (
           <QueueStrip
             queue={queueRows}

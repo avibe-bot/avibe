@@ -7405,6 +7405,11 @@
       "sendReconciling": "暂时无法确认这条消息是否发送成功。消息已保留，系统不会重复发送；请刷新页面查看最新状态。",
       "recall": "撤回到输入框",
       "remove": "移出队列",
+      "unconfirmed": {
+        "status": "未确认送达",
+        "sendAgain": "再发一次",
+        "remove": "删除"
+      },
       "attachments": {
         "untitled": "附件",
         "previewUnavailable": "预览不可用",

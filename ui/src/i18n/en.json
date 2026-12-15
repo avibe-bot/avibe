@@ -7405,6 +7405,11 @@
       "sendReconciling": "We couldn't confirm whether this message was sent. It is kept here, and Avibe won't send it again. Refresh to check the latest status.",
       "recall": "Recall to input",
       "remove": "Remove from queue",
+      "unconfirmed": {
+        "status": "Delivery not confirmed",
+        "sendAgain": "Send again",
+        "remove": "Remove"
+      },
       "attachments": {
         "untitled": "Attachment",
         "previewUnavailable": "Preview unavailable",
