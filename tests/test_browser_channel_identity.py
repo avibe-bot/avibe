@@ -900,6 +900,31 @@ def test_review_reply_in_refresh_window_resumes_and_browser_ops_stay_refused(
                 assert (revoked_at is not None) == (outcome[0] == 403)
 
 
+def test_handover_click_succeeds_three_seconds_into_account_refresh(account_socket):
+    state = account_socket
+    state.refresh_gate = threading.Event()
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        try:
+            assert client.receive() == {"type": "ready"}
+            caller = _account_caller(state)
+            with settings_writer() as db:
+                _create_session(db, caller.session_id)
+            created = _request_handover(state, caller)
+            offer = client.receive()
+            assert offer["request_id"] == created["request_id"]
+            assert state.refresh_started.wait(12)
+            # Click while the request is still in flight, just before a
+            # three-second response would arrive.
+            time.sleep(3)
+            assert _click_offer(client, offer)["code"] == "accepted"
+        finally:
+            state.refresh_gate.set()
+
+
 @pytest.mark.parametrize("slow_denial", [False, True], ids=["read-timeout", "slow-denial"])
 def test_real_refresh_timeout_detaches_hold_and_keeps_link(account_socket, monkeypatch, slow_denial):
     state = account_socket

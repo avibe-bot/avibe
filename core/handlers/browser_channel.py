@@ -29,7 +29,7 @@ from vibe.remote_access import accepted_link_account_context
 REQUEST_TTL = 5 * 60
 USER_REPLY_TTL = 30 * 60
 REPLY_RECHECK_SECONDS = 60
-ACCOUNT_RECHECK_LEAD = 2
+ACCOUNT_RECHECK_LEAD = 6
 ACCOUNT_REFRESH_TIMEOUT = 5.0
 # Ambiguous steers can survive recovery indefinitely and cannot be withdrawn.
 _FORWARD_DELIVERY_STATES = ("queued", "reserved", "pending_steer", "steering", "claimed", "interrupt_waiting")
