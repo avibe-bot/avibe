@@ -6704,6 +6704,7 @@ def _insert_queued_delivery_with_run(
     run_id: str | None = None,
     run_status: str = "queued",
     cancel_requested: int = 0,
+    trigger: str | None = None,
 ) -> None:
     with engine.begin() as conn:
         delivery_store.insert_delivery(
@@ -6716,8 +6717,11 @@ def _insert_queued_delivery_with_run(
                 scope_id=None,
                 session_id="ses_fsm",
                 platform="avibe",
-                author="user",
-                source="user",
+                author="harness" if trigger else "user",
+                source="harness" if trigger else "user",
+                metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
+                    "task_trigger_kind": trigger, "task_execution_id": run_id,
+                }}} if trigger else {},
                 text=text,
             ),
             dispatch_text=text,
@@ -7345,9 +7349,9 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
             ))
         assert asyncio.run(first.terminalize_turn(turn))
     _insert_queued_delivery_with_run(engine, delivery_id="assignment~carry", text="assignment",
-                                     now="2020-01-02T01:00:00Z", run_id="assignment")
+                                     now="2020-01-02T01:00:00Z", run_id="assignment", trigger="agent_run")
     _insert_queued_delivery_with_run(engine, delivery_id="task", text="check status",
-                                     now="2020-01-04T00:30:00Z", run_id="scheduled", run_status="running")
+                                     now="2020-01-04T00:30:00Z", run_id="scheduled", run_status="running", trigger="scheduled")
     with engine.begin() as conn:
         conn.execute(update(message_deliveries).where(message_deliveries.c.id == "assignment~carry").values(
             delivery_history_json=json.dumps({"events": [{"kind": "turn_carry", "reason": "failed"}]}),
@@ -7363,6 +7367,14 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     assert not asyncio.run(restarted.recover_runtime_delivery_observation(obs))
     with engine.begin() as conn:
         conn.execute(update(session_turns).values(terminal_at="2020-01-03T01:00:10Z"))
+    hints = []
+    capture = restarted._run
+
+    async def record_header(session_id, context, text, **kwargs):
+        hints.extend(context.platform_specific.get("harness_hints") or [])
+        await capture(session_id, context, text, **kwargs)
+
+    restarted._run = record_header
     starts.clear()
     asyncio.run(restarted.recover_durable_delivery_state("ses_fsm", service_restart=True))
     assert [_row(engine, item)["state"] for item in ids] == ["retired", "retired"]
@@ -7374,9 +7386,14 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
             assert row["status"] == "failed"
             assert json.loads(row["metadata_json"])["owed_failure_notice"]["state"] == "pending"
     assert len(starts) == 1 and "assignment" in starts[0][1] and "check status" not in starts[0][1]
-    assert asyncio.run(restarted.terminalize_turn(starts[0][0]))
+    carry_id = starts[0][0]
+    ctx = _context()
+    ctx.platform_specific.update(turn_token=carry_id, agent_runtime_turn_token=f"runtime-{carry_id}")
+    restarted._active_identity = lambda _b, _s, logical: (logical, f"native-{logical}")
+    restarted.on_native_start(ctx, backend="codex", runtime_key="carry-key", runtime_turn_id=f"runtime-{carry_id}")
+    assert asyncio.run(restarted.terminalize_turn(carry_id))
     assert len(starts) == 2 and "check status" in starts[1][1]
-    assert "Scheduled for 2020-01-04T08:30:00+08:00; delivered " in starts[1][1]
+    assert any("Scheduled for 2020-01-04T08:30:00+08:00; delivered " in hint for hint in hints)
     assert all("watch" not in text for _, text in starts)
 
 
@@ -7391,7 +7408,7 @@ def test_idle_task_deadline_with_unresolved_typed_fence(managers) -> None:
         session_id="ses_fsm", priority="p1", content="typed",
     ), context=_context()))
     _insert_queued_delivery_with_run(engine, delivery_id="later", text="queued task", now="2100-01-01T12:00:00Z",
-                                     run_id="task", run_status="running")
+                                     run_id="task", run_status="running", trigger="scheduled")
     with engine.begin() as conn:
         conn.execute(update(agent_runs).where(agent_runs.c.id == "task").values(
             run_type="scheduled", source_kind="scheduler",

@@ -3121,6 +3121,10 @@ class SessionTurnManager:
                         ),
                     }
                 harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
+            if run_ids and any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
+                from storage.harness_delivery import late_task_hints
+
+                harness_hints.extend(late_task_hints(conn, run_ids))
             # Carried inputs say so first, in the same Harness lines (approved copy).
             carry_line = delivery_store.turn_carry_line(payloads)
             if carry_line:
@@ -8755,6 +8759,9 @@ class SessionTurnManager:
                 == SteerOutcome.UNKNOWN.value
                 and delivery["state"] == "reconciling_steer"
             ):
+                if await self._end_unknown_steer(delivery):
+                    await self.drain_delivery_queue(observation.session_id)
+                    return True
                 return False
             result = await self._finish_steer(
                 str(delivery["id"]),
@@ -9176,10 +9183,25 @@ class SessionTurnManager:
             )
         return True
 
+    async def _end_unknown_steer(self, attempt: dict[str, Any], *, lost_runtime: bool = False) -> bool:
+        from storage.harness_delivery import retire_unknown_steer
+
+        changed = await self._run_off_loop(partial(
+            retire_unknown_steer, self._sqlite_engine(), attempt, lost_runtime=lost_runtime,
+        ))
+        if changed:
+            service = getattr(self.controller, "scheduled_task_service", None)
+            if service is not None:
+                from core.runtime_work import RuntimeWorkLane
+
+                service._wake_runtime_work(RuntimeWorkLane.RUN_CALLBACKS, RuntimeWorkLane.FAILURE_NOTICES)
+        return changed
+
     async def _recover_steer_attempts(
         self,
         session_id: str | None,
         *,
+        service_restart: bool = False,
         target_turn_id: str | None = None,
     ) -> list[str]:
         """Settle steer attempts a dead process left unresolved; the Sessions it changed.
@@ -9251,6 +9273,9 @@ class SessionTurnManager:
                 str(getattr(outcome, "value", outcome)) == SteerOutcome.UNKNOWN.value
                 and attempt["state"] == "reconciling_steer"
             ):
+                missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
+                if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
+                    recovered.append(str(attempt["session_id"]))
                 continue
             result = await self._finish_steer(
                 str(attempt["id"]),
@@ -9663,7 +9688,7 @@ class SessionTurnManager:
             if retry_turn_id:
                 await self._start_persisted_turn(retry_turn_id)
 
-        recovered.extend(await self._recover_steer_attempts(session_id))
+        recovered.extend(await self._recover_steer_attempts(session_id, service_restart=service_restart))
 
         for target_session, turn_id in pending_interrupts:
             await self._run_pending_interrupt(target_session, turn_id)

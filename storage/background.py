@@ -1977,6 +1977,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
         track_changes: bool = True, present_harness_agents: bool = False,
     ):
+        self._delivery_recovery_started = datetime.now(timezone.utc)
         self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
         self.db_path = db_path or paths.get_sqlite_state_path()
@@ -6381,8 +6382,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
     ) -> list[SweptRun]:
         """Terminalize runs that provably have nothing left to settle them.
 
-        Two evidence-based classes remain. Each is disabled by passing ``0``
-        for its window:
+        A scheduled input still waiting on an idle Session has its own bounded
+        Delivery claim below. For other Runs two evidence-based classes remain,
+        each disabled by passing ``0`` for its window:
 
         - ``orphaned``: a ``running`` agent run with no live owner, older than
           ``orphan_grace_seconds``. The grace period is what keeps a run that is
@@ -6393,7 +6395,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
           caller still cannot deliver. The reason is read off the row, never
           re-derived, so a run deferred for capacity or a session lock — both of which
           are progress — is never swept.
-        ``owned_run_ids`` exempts a row from every class. It includes both live
+        ``owned_run_ids`` exempts a row from these two classes. It includes both live
         process work and Runs linked to unresolved durable Deliveries.
 
         ``deliverable_run_ids`` is the same contract for the transport class, and it is
@@ -6439,6 +6441,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 ).mappings()
             )
 
+        from storage.harness_delivery import TASK_IDLE_LIMIT, TASK_NOT_STARTED, expire_idle_task
+
         candidates: list[tuple[dict[str, Any], str]] = []
         recovered_ids: set[str] = set()
         for row in rows:
@@ -6450,8 +6454,13 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             metadata = metadata if isinstance(metadata, dict) else {}
             status = normalize_run_status(row["status"])
             run_id = str(row["id"])
+            if (status == "running" and row["run_type"] == "scheduled" and row["source_kind"] == "scheduler"
+                    and row["delivery_id"] and now_dt - self._delivery_recovery_started >= TASK_IDLE_LIMIT
+                    and _older_than(row["created_at"], int(TASK_IDLE_LIMIT.total_seconds()))):
+                # The Delivery is an owner, but only a live Turn excuses indefinite waiting.
+                candidates.append((dict(row), TASK_NOT_STARTED))
+                continue
             if run_id in owned_run_ids:
-                # A live owner outranks every TTL, whatever the row's status. This is
                 # A durable Delivery or Turn owns this run across process loss.
                 continue
             reason: Optional[str] = None
@@ -6503,13 +6512,18 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         swept: list[SweptRun] = []
         for row, reason in candidates:
             run_id = str(row["id"])
-            written = self.settle_run_terminal(
-                run_id,
-                terminal_status="failed",
-                error=error_texts.get(reason),
-                metadata={"interrupt_reason": reason},
-                updated_at=now_iso,
-            )
+            if reason == TASK_NOT_STARTED:
+                if not expire_idle_task(self.engine, row, now_dt):
+                    continue
+                written = "failed"
+            else:
+                written = self.settle_run_terminal(
+                    run_id,
+                    terminal_status="failed",
+                    error=error_texts.get(reason),
+                    metadata={"interrupt_reason": reason},
+                    updated_at=now_iso,
+                )
             if written is None:
                 # Settled by someone else in the meantime — nothing to report.
                 continue

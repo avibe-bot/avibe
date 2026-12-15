@@ -596,6 +596,16 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
         return True
 
 
+def _delivery_action(run: dict[str, Any]) -> dict[str, Any]:
+    from storage.harness_delivery import STEER_UNCONFIRMED, TASK_NOT_STARTED
+
+    action = (run.get("metadata") or {}).get("delivery_failure")
+    if (isinstance(action, dict) and action.get("reason") in (STEER_UNCONFIRMED, TASK_NOT_STARTED)
+            and action.get("reason") == run.get("error") and action.get("sent_time")):
+        return action
+    return {}
+
+
 class ScheduledTaskService:
     """Controller-owned runtime that executes persisted scheduled tasks."""
 
@@ -3182,7 +3192,8 @@ class ScheduledTaskService:
         # The command stamp already chose whether to report this fire. A generic
         # failure streak would suppress distinct repeat incidents and explicit
         # per-fire reports, including a failed escalation's own fallback.
-        streak_definition_id = None if policy in {"agent", "auto"} or run_type == "task_escalation" else definition_id
+        action = _delivery_action(run)
+        streak_definition_id = None if action or policy in {"agent", "auto"} or run_type == "task_escalation" else definition_id
         if streak_definition_id and not failure_notices.bypasses_suppression(notice):
             earlier_unsettled = await self._run_runtime_sync(
                 store.earliest_unsettled_run_before,
@@ -3560,16 +3571,19 @@ class ScheduledTaskService:
                 except UnresolvableSessionTarget:
                     target = None
                 if target:
+                    action = _delivery_action(run)
+                    body = await self._store_step(self._definition_action_body if action else self._failure_notice_body,
+                                                  run, notice)
                     accepted = await self._store_step(
                         self.request_store.enqueue_agent_run,
                         session_id=owner, session_key=target.session_key.to_key(), session_policy="existing",
                         agent_name=target.agent_name, agent_id=target.agent_id,
                         source_kind="harness_failure_report", parent_run_id=str(run["id"]), run_id=report_id,
                         metadata={RESOURCE_USER_CONTEXT_METADATA_KEY: auth} if auth is not None else {},
-                        delivery_intent=AGENT_RUN_DELIVERY_QUEUE,
+                        source_actor="delivery_action" if action else None,
+                        delivery_intent=AGENT_RUN_DELIVERY_STEER if action else AGENT_RUN_DELIVERY_QUEUE,
                         message=(f"Handle this {'Watch' if kind.startswith('watch') else 'Task'} failure. "
-                                 "Involve the user only if you need their decision or permission.\n\n"
-                                 + await self._store_step(self._failure_notice_body, run, notice)),
+                                 "Involve the user only if you need their decision or permission.\n\n" + body),
                     )
             if accepted:
                 evidence.accepted_run_id = report_id
@@ -4226,6 +4240,32 @@ class ScheduledTaskService:
         if link:
             lines.append(self._t("harness.notice.originLink", url=link))
         return lines
+
+    def _definition_action_body(self, run: dict[str, Any], notice: dict[str, Any]) -> str:
+        from storage.harness_delivery import STEER_UNCONFIRMED, TASK_IDLE_LIMIT, due_time
+
+        definition_id = run.get("task_id") or run.get("definition_id")
+        name, _ = self._definition_display_fields(definition_id)
+        name = name or definition_id or run["id"]
+        action = _delivery_action(run)
+        if action["reason"] == STEER_UNCONFIRMED:
+            kind = "Watch" if run.get("run_type") == "watch" else "Task"
+            return (f"An input for this Session from {kind} {name} at {action['sent_time']} could not be confirmed "
+                    "as delivered: Avibe cannot tell whether you saw it before that Turn ended, and did not send it "
+                    "again. Its text is below; act on it only if you have not already.\n\n"
+                    + str(run.get("message") or run.get("prompt") or ""))
+        metadata = run.get("metadata") or {}
+        due = due_time(metadata, run["created_at"])
+        bound = int(TASK_IDLE_LIMIT.total_seconds() // 60)
+        body = (f'Task "{name}" was due at {due.isoformat()} and did not start within {bound} minutes, '
+                'although this Session was idle. It was not run and will not start later. Do it now if it still applies.')
+        task = self.store.get_task(definition_id) if definition_id else None
+        if task and task.schedule_type == "cron" and not task_schedule_generation(metadata):
+            next_time = compute_next_run_at(enabled=task.enabled, schedule_type=task.schedule_type,
+                                            cron=task.cron, run_at=task.run_at, timezone_name=task.timezone)
+            if next_time:
+                body += f" Its next run is at {next_time}."
+        return body
 
     def _failure_notice_body(self, run: dict[str, Any], notice: dict[str, Any]) -> str:
         """Actionable copy: what failed, why, its state, and how to re-run.
@@ -4968,6 +5008,11 @@ class ScheduledTaskService:
         A run interrupted from outside (a restart, an upstream outage that settled it) often records no error
         text of its own, so its interruption reason is named instead.
         """
+        if (action := _delivery_action(run)) and status == "failed":
+            return (f"Your message to {run['session_id']} at {action['sent_time']} could not be confirmed as "
+                    "delivered: Avibe cannot tell whether it reached the model before that Turn ended, and did not "
+                    "send it again. Its text is below; resend it if it still matters.\n\n"
+                    + str(run.get("message") or run.get("prompt") or ""))
         text = self._fallback_callback_result(run, status=status)
         metadata = run.get("metadata") if isinstance(run.get("metadata"), Mapping) else {}
         reason = str(metadata.get("interrupt_reason") or "").strip()

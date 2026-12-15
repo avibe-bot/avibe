@@ -1,0 +1,143 @@
+"""Deadlines for Harness inputs whose Delivery never acquired a Turn."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.engine import Connection, Engine
+
+from storage import message_deliveries as deliveries
+from storage.agent_session_rows import reserve_write_lock
+from storage.background_turn_runs import (
+    _defer_queue_updated_from_connection,
+    run_update_event_transaction,
+    settle_agent_runs_for_turn_in_connection,
+)
+from storage.models import agent_runs, session_turns
+
+STEER_GRACE = timedelta(minutes=1)
+TASK_IDLE_LIMIT = timedelta(minutes=5)
+STEER_UNCONFIRMED = "steer_unconfirmed"
+TASK_NOT_STARTED = "scheduled_input_expired"
+
+
+def _fail(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: str) -> None:
+    # No synthetic Turn or negative receipt. Retain the original unknown in
+    # history, and make its action notice durable in the very same commit.
+    if not deliveries.record_definitive_attempt(
+        conn, row["id"], expected_version=row["version"], expected_states=(row["state"],),
+        outcome=reason, next_state="retired",
+    ):
+        raise RuntimeError("Harness retirement lost its Delivery")
+    settle_agent_runs_for_turn_in_connection(
+        conn, run_ids, ok=False, error=reason,
+        delivery_failure={"reason": reason, "sent_time": row["current_attempt_opened_at"] or row["submitted_at"]},
+    )
+    _defer_queue_updated_from_connection(conn, row["session_id"])
+
+
+def retire_unknown_steer(engine: Engine, observed: dict[str, Any], *, lost_runtime: bool) -> bool:
+    """Only after one last UNKNOWN read of this exact attempt. Never split a batch."""
+    from storage.background import _parse_iso_instant
+
+    def eligible(conn: Connection) -> list[tuple[dict[str, Any], list[str]]]:
+        turn = deliveries.get_turn(conn, observed["current_target_turn_id"])
+        if not turn or turn["state"] != "terminal" or turn["session_id"] != observed["session_id"]:
+            return []
+        ended = _parse_iso_instant(turn["terminal_at"])
+        if not (lost_runtime and turn["backend"] == "antigravity") and (
+            not ended or datetime.now(timezone.utc) - ended < STEER_GRACE
+        ):
+            return []
+        batch = deliveries.attempt_deliveries(conn, observed["current_attempt_id"])
+        if not any(r["id"] == observed["id"] and r["version"] == observed["version"] for r in batch):
+            return []
+        result = []
+        for row in batch:
+            if (row["state"] != "reconciling_steer" or row["current_receipt_outcome"] != "unknown"
+                    or row["current_target_turn_id"] != turn["id"] or row["session_id"] != turn["session_id"]
+                    or deliveries.delivery_payload(row).get("source") != "harness"):
+                return []
+            runs = deliveries.agent_run_ids_for_delivery(conn, row)
+            if not runs:
+                return []
+            result.append((row, runs))
+        return result
+
+    with engine.connect() as conn:
+        if not eligible(conn):
+            return False
+    with run_update_event_transaction(engine) as conn:
+        reserve_write_lock(conn)
+        rows = eligible(conn)
+        for row, runs in rows:
+            _fail(conn, row, runs, STEER_UNCONFIRMED)
+        return bool(rows)
+
+
+def expire_idle_task(engine: Engine, run: Any, now: datetime) -> bool:
+    """Check again under the same writer as Turn claims; a concurrent claim wins."""
+    from storage.background import _parse_iso_instant
+
+    cutoff = now - TASK_IDLE_LIMIT
+    session_id = run["session_id"]
+
+    def candidate(conn: Connection) -> dict[str, Any] | None:
+        row = deliveries.get_delivery(conn, run["delivery_id"])
+        if (not row or row["session_id"] != session_id or row["turn_id"]
+                or row["state"] not in {"queued", "reserved", "pending_steer"}
+                or (_parse_iso_instant(row["submitted_at"]) or now) > cutoff
+                or deliveries.turn_carry(row) or deliveries.requires_explicit_start_retry(row)
+                or deliveries.delivery_payload(row).get("source") != "harness"
+                or deliveries.active_turn(conn, session_id)):
+            return None
+        last = conn.execute(select(session_turns.c.terminal_at).where(
+            session_turns.c.session_id == session_id,
+        ).order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc()).limit(1)).scalar()
+        if last and (_parse_iso_instant(last) or now) > cutoff:
+            return None
+        return row
+
+    with engine.connect() as conn:
+        if not candidate(conn):
+            return False
+    with run_update_event_transaction(engine) as conn:
+        reserve_write_lock(conn)
+        row = candidate(conn)
+        if not row or not conn.execute(select(agent_runs.c.id).where(
+            agent_runs.c.id == run["id"], agent_runs.c.delivery_id == row["id"],
+            agent_runs.c.status == "running", agent_runs.c.updated_at == run["updated_at"],
+            agent_runs.c.cancel_requested == 0,
+        )).first():
+            return False
+        _fail(conn, row, [run["id"]], TASK_NOT_STARTED)
+        return True
+
+
+def due_time(metadata: dict[str, Any], created_at: str) -> datetime:
+    from storage.background import resolve_run_at, task_schedule_generation
+
+    generation = task_schedule_generation(metadata)
+    if generation:
+        return resolve_run_at(generation["run_at"], generation["timezone"])
+    return datetime.fromisoformat(created_at).replace(second=0, microsecond=0)
+
+
+def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:
+    now = datetime.now(timezone.utc)
+    result = []
+    for metadata, created_at in conn.execute(select(agent_runs.c.metadata_json, agent_runs.c.created_at).where(
+        agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled", agent_runs.c.source_kind == "scheduler",
+    ).order_by(agent_runs.c.created_at, agent_runs.c.id)):
+        try:
+            due = due_time(json.loads(metadata), created_at)
+            delay = now - due
+        except (ValueError, TypeError, KeyError):
+            # A missing/legacy timestamp must never prevent dispatch.
+            continue
+        if delay > TASK_IDLE_LIMIT:
+            result.append(f"Scheduled for {due.isoformat()}; delivered {int(delay.total_seconds() // 60)} minutes late: "
+                          "check that it still applies before acting.")
+    return result

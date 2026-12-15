@@ -268,7 +268,8 @@ def _cancel_aware_terminal_status(
 
 
 def _turn_participant_terminal_write(
-    conn: Any, row: Any, *, run_id: str, ok: bool, error: Optional[str], now: str
+    conn: Any, row: Any, *, run_id: str, ok: bool, error: Optional[str], now: str,
+    delivery_failure: Optional[dict[str, Any]] = None,
 ) -> Optional[tuple[dict[str, Any], list[Any]]]:
     """Build one Turn participant's guarded terminal write.
 
@@ -316,6 +317,7 @@ def _turn_participant_terminal_write(
         source_kind=row["source_kind"],
         parent_run_id=row["parent_run_id"],
         row_metadata_json=row["metadata_json"],
+        extra_metadata={"delivery_failure": delivery_failure} if delivery_failure and values["status"] == "failed" else None,
         now=now,
     )
     return values, predicates
@@ -328,6 +330,7 @@ def settle_agent_runs_for_turn_in_connection(
     ok: bool,
     error: Optional[str] = None,
     completed_at: Optional[str] = None,
+    delivery_failure: Optional[dict[str, Any]] = None,
 ) -> list[str]:
     bg = _background()
     normalized_run_ids: list[str] = []
@@ -360,7 +363,7 @@ def settle_agent_runs_for_turn_in_connection(
             if row is None:
                 break
             plan = _turn_participant_terminal_write(
-                conn, row, run_id=run_id, ok=ok, error=error, now=now
+                conn, row, run_id=run_id, ok=ok, error=error, now=now, delivery_failure=delivery_failure
             )
             if plan is None:
                 break
