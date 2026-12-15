@@ -489,14 +489,11 @@ def test_mixed_url_only_clear_checks_hidden_v1_address_before_alias_lookup(fake_
     }), encoding="utf-8")
     before = path.read_bytes()
     monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
-    alias = AsyncMock(return_value=True)
-    monkeypatch.setattr(api, "_has_live_v2_alias_credential_async", alias)
 
     result = _save("deepseek", {"base_url": None})
 
     assert not result["ok"] and "conflicting settings" in result["message"]
     assert path.read_bytes() == before
-    alias.assert_not_awaited()
 
 
 def test_base_url_only_save_accepts_keyless_custom_provider(fake_save_env) -> None:

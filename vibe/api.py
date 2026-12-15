@@ -66,10 +66,11 @@ from vibe.opencode_config import (
     OpenCodeConfigProbeResult,
     get_opencode_config_paths,
     get_opencode_custom_provider_adapter,
+    is_opencode_user_model,
     load_first_opencode_user_config,
     opencode_provider_models,
     opencode_provider_settings,
-    set_jsonc_top_level_string_property,
+    read_opencode_native_state,
 )
 from vibe.build_identity import get_build_identity
 from vibe.desktop_backends import (
@@ -9517,8 +9518,8 @@ def _opencode_policies_grant_all(policies: Any) -> bool:
     return has_full_tool_allow
 
 
-def _is_opencode_v2_cli_sync() -> bool:
-    from modules.agents.opencode.v2_client import PROTOCOL_V2, protocol_for_version
+def _opencode_cli_major_version_sync() -> int | None:
+    from modules.agents.opencode.v2_client import parse_major_version
 
     try:
         config = load_config()
@@ -9528,7 +9529,7 @@ def _is_opencode_v2_cli_sync() -> bool:
         cli_version = cli_health.get("version") if isinstance(cli_health, dict) else None
     except Exception:
         cli_version = None
-    return protocol_for_version(cli_version, allow_unknown_as_v1=True) == PROTOCOL_V2
+    return parse_major_version(cli_version)
 
 
 def opencode_permission_allowed(probe, *, allow_v2_policies: bool = False) -> bool:
@@ -9585,7 +9586,7 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
             "message": f"Existing OpenCode config could not be parsed: {error_message}",
         }
     config_path = probe.path if probe.path is not None else (config_paths[0] if config_paths else None)
-    use_v2_policies = _is_opencode_v2_cli_sync() if allow_v2_policies is None else allow_v2_policies
+    use_v2_policies = (_opencode_cli_major_version_sync() == 2) if allow_v2_policies is None else allow_v2_policies
     return {
         "ok": True,
         "permission_allowed": opencode_permission_allowed(probe, allow_v2_policies=use_v2_policies),
@@ -9595,25 +9596,13 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 
 @_native_auth_write("opencode", authentication=False)
 def setup_opencode_permission() -> dict:
-    """Set OpenCode permission to 'allow' in config file.
+    from vibe import opencode_config as _oc_cfg
 
-    Detection priority (aligned with _load_opencode_user_config):
-    1. ~/.config/opencode/opencode.json - if exists and valid JSON/JSONC, update it
-    2. ~/.opencode/opencode.json - if exists and valid JSON/JSONC, update it
-    3. Create new file at ~/.config/opencode/opencode.json (XDG standard)
-
-    Mirrors _load_opencode_user_config behavior: skips invalid files and tries next.
-    If config files exist but none can be parsed, returns an error instead of
-    overwriting the existing file contents.
-
-    Returns:
-        {"ok": bool, "message": str, "config_path": str}
-    """
     config_paths = get_opencode_config_paths(Path.home())
     probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
 
     if probe.config is not None and probe.path is not None:
-        is_v2_cli = _is_opencode_v2_cli_sync()
+        is_v2_cli = _opencode_cli_major_version_sync() == 2
         if opencode_permission_allowed(probe, allow_v2_policies=is_v2_cli):
             return {
                 "ok": True,
@@ -9622,12 +9611,9 @@ def setup_opencode_permission() -> dict:
             }
 
         try:
-            original_content = probe.content
-            if original_content is None:
-                original_content = probe.path.read_text(encoding="utf-8")
-
-            if is_v2_cli and probe.config.get("policies") is not None:
-                raw_policies = probe.config.get("policies")
+            updated_config = dict(probe.config)
+            if is_v2_cli and updated_config.get("policies") is not None:
+                raw_policies = updated_config.get("policies")
                 candidate_policies = (
                     [*raw_policies, {"action": "tool.use", "resource": "*", "effect": "allow"}]
                     if isinstance(raw_policies, list)
@@ -9643,26 +9629,14 @@ def setup_opencode_permission() -> dict:
                         "message": backend_t("command.setup.opencodePoliciesManualUpdate", lang),
                         "config_path": str(probe.path),
                     }
-                from vibe.opencode_config import append_jsonc_top_level_array_item
-
-                updated_content = append_jsonc_top_level_array_item(
-                    original_content,
-                    "policies",
-                    {"action": "tool.use", "resource": "*", "effect": "allow"},
-                )
-                if probe.config.get("permission") is not None and not _opencode_permission_grants_all(
-                    probe.config.get("permission")
+                updated_config["policies"] = candidate_policies
+                if updated_config.get("permission") is not None and not _opencode_permission_grants_all(
+                    updated_config.get("permission")
                 ):
-                    updated_content = set_jsonc_top_level_string_property(updated_content, "permission", "allow")
-                probe.path.write_text(updated_content, encoding="utf-8")
-                return {
-                    "ok": True,
-                    "message": "Permission set to 'allow'",
-                    "config_path": str(probe.path),
-                }
-
-            updated_content = set_jsonc_top_level_string_property(original_content, "permission", "allow")
-            probe.path.write_text(updated_content, encoding="utf-8")
+                    updated_config["permission"] = "allow"
+            else:
+                updated_config["permission"] = "allow"
+            _oc_cfg._write_opencode_config(updated_config, probe.path, ensure_schema=False)
             return {
                 "ok": True,
                 "message": "Permission set to 'allow'",
@@ -9683,11 +9657,9 @@ def setup_opencode_permission() -> dict:
             "config_path": str(error_path),
         }
 
-    # No existing valid config found, create at XDG path (first in list)
     config_path = config_paths[0]
     try:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps({"permission": "allow"}, indent=2) + "\n", encoding="utf-8")
+        _oc_cfg._write_opencode_config({"permission": "allow"}, config_path, ensure_schema=False)
         return {
             "ok": True,
             "message": "Permission set to 'allow'",
@@ -10200,9 +10172,9 @@ def _opencode_model_options(
     providers_raw = models_block.get("providers") if isinstance(models_block.get("providers"), list) else []
 
     try:
-        from vibe.opencode_config import _is_vibe_user_model as _oc_is_user_model
         from vibe.opencode_config import read_opencode_custom_providers
 
+        _oc_is_user_model = is_opencode_user_model
         custom_ids = set(read_opencode_custom_providers().keys())
     except Exception:
         _oc_is_user_model = None
@@ -15379,45 +15351,21 @@ async def get_backend_connection(name: str) -> dict:
         elif name == "opencode":
             if not enabled:
                 return result
-            # Read the same persisted launch sources as the provider catalog.
-            # Readiness must not start an OpenCode daemon just to inspect auth.
-            from modules.agents.opencode.v2_client import (
-                PROTOCOL_V2,
-                protocol_for_version,
-                read_v2_credential_metadata_sync,
-            )
-            from vibe.opencode_config import read_opencode_provider_auth_entries
+            from modules.agents.opencode.credentials import v2_credential_auth_modes
+            from modules.agents.opencode.v2_client import parse_major_version
 
-            key_ids = await _read_opencode_config_api_key_provider_ids()
             cli_version = cli_health.get("version") if isinstance(cli_health, dict) else None
-            is_v2_cli = protocol_for_version(cli_version, allow_unknown_as_v1=True) == PROTOCOL_V2
-            modes: dict[str, Any] = {}
-            if is_v2_cli:
-                v2_creds = await asyncio.to_thread(read_v2_credential_metadata_sync)
-                for row in v2_creds:
-                    iid = str(row.get("integration_id") or "").strip()
-                    if not iid or not row.get("active"):
-                        continue
-                    auth_type = str(row.get("auth_type") or "").strip().lower()
-                    connector = str(row.get("connector_id") or "").strip().lower()
-                    method = str(row.get("method_id") or "").strip().lower()
-                    if auth_type in {"key", "api"}:
-                        v2_mode = "api"
-                    elif auth_type == "oauth":
-                        v2_mode = "oauth"
-                    elif connector in {"key", "api"} or method in {"key", "api"}:
-                        v2_mode = "api"
-                    elif connector or method:
-                        v2_mode = "oauth"
-                    else:
-                        # Real OpenCode 2.0.32 /connect/key rows store empty
-                        # connector_id and method_id; OAuth rows populate them.
-                        v2_mode = "api"
-                    modes.setdefault(iid, v2_mode)
+            cli_major = 2 if parse_major_version(cli_version) == 2 else 1
+            state = await asyncio.to_thread(
+                read_opencode_native_state,
+                cli_major=cli_major,
+                logger_instance=logger,
+            )
+            if cli_major == 2:
+                modes: dict[str, Any] = v2_credential_auth_modes(state.v2_credentials)
             else:
-                entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
-                modes = {pid: entry.get("type") for pid, entry in entries.items() if isinstance(entry, dict)}
-            modes.update({pid: "api" for pid in key_ids})
+                modes = {pid: entry.get("type") for pid, entry in state.auth_entries.items() if isinstance(entry, dict)}
+            modes.update({pid: "api" for pid in state.config_api_key_ids})
             effective = next((mode for mode in modes.values() if mode in {"api", "oauth"}), None)
             result["auth"] = {"api": "api_key", "oauth": "subscription"}.get(effective, "none")
         elif name == "claude":
@@ -17158,13 +17106,6 @@ def _opencode_provider_model_ids(provider: dict) -> set[str]:
     return set()
 
 
-def _is_opencode_user_model(model_id: str, model_info: dict) -> bool:
-    meta = model_info.get("vibe_remote") if isinstance(model_info, dict) else None
-    if isinstance(meta, dict) and meta.get("user_model") is True:
-        return True
-    return model_info.get("id") == model_id and model_info.get("name") == model_id
-
-
 def _is_local_provider(provider_id: str, auth_methods: list) -> bool:
     """Whether the provider runs on localhost and needs no credentials.
 
@@ -17559,7 +17500,7 @@ async def _get_opencode_providers_async() -> dict:
         for model_id in model_ids:
             model_info = user_models.get(model_id)
             user_managed = (
-                _is_opencode_user_model(model_id, model_info)
+                is_opencode_user_model(model_id, model_info)
                 if isinstance(model_id, str) and isinstance(model_info, dict)
                 else False
             )
@@ -17827,11 +17768,8 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             read_opencode_provider_auth_entries,
             logger_instance=logger,
         )
-        auth_result = await _revoke_opencode_native_login(
-            pid, has_v1_entry=pid in auth_entries, include_any_active=True
-        )
-        # A shared integration belongs to its owner; removing this provider leaves it signed in.
-        if not auth_result.get("ok") and not auth_result.get("shared_integration"):
+        auth_result = await _revoke_opencode_native_login(pid, has_v1_entry=pid in auth_entries)
+        if not auth_result.get("ok"):
             return {
                 "ok": False,
                 "provider_id": pid,
@@ -17843,7 +17781,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             logger_instance=logger,
         )
     except Exception as exc:
-        from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError
+        from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
         logger.warning("OpenCode custom provider delete failed for %s: %s", pid, exc, exc_info=True)
         if isinstance(exc, OpenCodeV2CredentialReadError):
@@ -18024,66 +17962,20 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
-def _opencode_project_roots() -> list[Path]:
-    """Project roots whose OpenCode config may alias a provider: default cwd, registered projects, cwd."""
-    from config import paths as _paths
-
-    roots: list[Path] = []
-    try:
-        cfg = load_config()
-        default_cwd = getattr(getattr(cfg, "runtime", None), "default_cwd", None)
-        if isinstance(default_cwd, str) and default_cwd.strip():
-            roots.append(Path(default_cwd).expanduser())
-    except Exception:
-        pass
-    try:
-        if _paths.get_sqlite_state_path().exists():
-            from storage.db import get_cached_sqlite_engine
-            from storage.projects_service import list_projects
-            from vibe.authorization import instance_owner_context
-
-            with get_cached_sqlite_engine().connect() as connection:
-                for proj in list_projects(
-                    connection,
-                    include_archived=True,
-                    authorization_context=instance_owner_context(),
-                ):
-                    folder_path = proj.get("folder_path") if isinstance(proj, dict) else None
-                    if isinstance(folder_path, str) and folder_path.strip():
-                        roots.append(Path(folder_path).expanduser())
-    except Exception:
-        logger.debug("Could not list registered OpenCode project roots", exc_info=True)
-    roots.append(Path.cwd())
-    return roots
-
-
 def _has_active_v2_opencode_credential(
     provider_id: str,
     *,
-    include_any_active: bool = False,
     strict: bool = False,
 ) -> bool:
-    """Return True if OpenCode V2 may hold an active login for ``provider_id``; see ``may_hold_native_login``."""
-    from modules.agents.opencode.credentials import may_hold_native_login
+    from modules.agents.opencode.credentials import has_active_v2_credential
 
-    return may_hold_native_login(
-        provider_id,
-        project_roots=_opencode_project_roots,
-        include_any_active=include_any_active,
-        strict=strict,
-    )
+    return has_active_v2_credential(provider_id, strict=strict)
 
 
-async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool, include_any_active: bool) -> dict:
-    """Ask OpenCode to remove a login that offline evidence says may exist, then re-check the 2.x store.
-
-    Returns ``{"ok": True, "attempted": False}`` when no login is indicated. Otherwise returns
-    the removal result; a removal that left the provider's own 2.x login active is unconfirmed.
-    """
+async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool) -> dict:
     has_v2_creds = await asyncio.to_thread(
         _has_active_v2_opencode_credential,
         provider_id,
-        include_any_active=include_any_active,
         strict=True,
     )
     if not (has_v1_entry or has_v2_creds):
@@ -18095,7 +17987,6 @@ async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool,
         and await asyncio.to_thread(
             _has_active_v2_opencode_credential,
             provider_id,
-            include_any_active=False,
             strict=True,
         )
     ):
@@ -18108,7 +17999,6 @@ async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool,
 
 
 async def _opencode_cli_major_version_async() -> int | None:
-    """Return the configured OpenCode CLI major version (1 or 2), or None if unknown."""
     from modules.agents.opencode.v2_client import parse_major_version
 
     try:
@@ -18122,25 +18012,96 @@ async def _opencode_cli_major_version_async() -> int | None:
     return parse_major_version(cli_version)
 
 
-def _opencode_native_destination_conflict(provider_id: str, base_url: str | None) -> bool:
-    """A same-ID V2 login overrides settings.apiKey, including on the first request."""
-    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
-    from vibe.opencode_config import read_opencode_provider_base_url
-
-    if read_opencode_provider_base_url(provider_id) == base_url:
-        return False
-    # A shared integration belonging to another provider is not this login.
-    return any(
-        row["active"] and row["integration_id"] == provider_id
-        for row in read_v2_credential_metadata_sync(strict=True)
-    )
-
-
 def _opencode_destination_conflict_error() -> dict:
     return {
         "ok": False,
         "message": backend_t("command.setup.opencodeDisconnectBeforeMove", _configured_backend_language()),
     }
+
+
+async def _preflight_opencode_provider_save_async(
+    provider_id: str,
+    api_key: str | None,
+    base_url: Any,
+    *,
+    custom_provider: tuple[str, str] | None,
+) -> tuple[dict | None, str | None, bool]:
+    from vibe.opencode_config import (
+        read_opencode_provider_base_url,
+        read_opencode_provider_keys,
+        read_opencode_provider_auth_targets,
+    )
+
+    major = await _opencode_cli_major_version_async()
+    state = await asyncio.to_thread(
+        read_opencode_native_state,
+        cli_major=major,
+        strict_v2_creds=False,
+        logger_instance=logger,
+    )
+    config_key = api_key
+    stored_config_key = _opencode_settings_api_key(opencode_provider_settings(state.providers.get(provider_id)))
+    if not api_key and custom_provider is None and major == 1:
+        config_key = stored_config_key
+        if not config_key:
+            keys = await asyncio.to_thread(read_opencode_provider_keys, logger_instance=logger)
+            config_key = keys.get(provider_id)
+        if not config_key and provider_id not in state.custom_provider_ids:
+            return {"ok": False, "message": "api_key is required"}, None, False
+
+    if not api_key:
+        targets = await asyncio.to_thread(read_opencode_provider_auth_targets, provider_id)
+        if len(targets) > 1:
+            if base_url is not _BASE_URL_UNCHANGED and any(url != base_url for url, _ in targets):
+                return {
+                    "ok": False,
+                    "message": backend_t("command.setup.opencodeMixedSettings", _configured_backend_language()),
+                }, None, False
+            config_key = None
+        if custom_provider is None and major != 1:
+            has_own_v2 = await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
+            if not (
+                any(key and key.strip() for _, key in targets)
+                or has_own_v2
+                or provider_id in state.custom_provider_ids
+            ):
+                return {"ok": False, "message": "api_key is required"}, None, False
+
+    needs_native_cleanup = False
+    if config_key or custom_provider is not None:
+        if config_key and major != 1:
+            needs_native_cleanup = await asyncio.to_thread(
+                _has_active_v2_opencode_credential,
+                provider_id,
+                strict=True,
+            )
+            if (
+                needs_native_cleanup
+                and base_url is not _BASE_URL_UNCHANGED
+                and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+            ):
+                return _opencode_destination_conflict_error(), None, False
+        if major != 2 and not needs_native_cleanup and (config_key or major == 1):
+            existing_entry = state.auth_entries.get(provider_id)
+            if existing_entry is not None:
+                stored_key = config_key or stored_config_key
+                is_same_v1_migrated_key = (
+                    existing_entry.get("type") == "api" and existing_entry.get("key") == stored_key
+                )
+                if major == 1 and not api_key and stored_key and not is_same_v1_migrated_key:
+                    if (
+                        base_url is not _BASE_URL_UNCHANGED
+                        and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                    ):
+                        return _opencode_destination_conflict_error(), None, False
+                    config_key = None
+                needs_native_cleanup = bool(config_key)
+
+    if custom_provider is not None:
+        error = await _validate_opencode_custom_provider_catalog(provider_id, custom_provider[0])
+        if error:
+            return error, None, False
+    return None, config_key, needs_native_cleanup
 
 
 async def _save_opencode_provider_auth_async(
@@ -18150,11 +18111,8 @@ async def _save_opencode_provider_auth_async(
     *,
     custom_provider: tuple[str, str] | None = None,
 ) -> dict:
-    from modules.agents.opencode.v2_client import OpenCodeSharedIntegrationError
     from vibe.opencode_config import (
         _UNSET as _OPENCODE_FIELD_UNSET,
-        read_opencode_provider_auth_entries,
-        read_opencode_provider_auth_targets,
         upsert_opencode_custom_provider,
         upsert_opencode_provider_auth_settings,
     )
@@ -18163,96 +18121,19 @@ async def _save_opencode_provider_auth_async(
         if not isinstance(base_url, str) or not base_url.strip().lower().startswith(("http://", "https://")):
             return {"ok": False, "message": "base_url must start with http:// or https://"}
 
-    # Both editors use one version observation. Unknown is a result, not a
-    # request to probe again and possibly skip the V2 destination guard.
-    major = await _opencode_cli_major_version_async()
-    config_key = api_key
-    if not api_key and custom_provider is None and major == 1:
-        # Only confirmed V1 can repair a legacy split-store key on URL edits.
-        try:
-            config_key = await _read_opencode_config_api_key(provider_id)
-            if not config_key:
-                from vibe.opencode_config import read_opencode_provider_keys
-
-                keys = await asyncio.to_thread(read_opencode_provider_keys, logger_instance=logger)
-                config_key = keys.get(provider_id)
-            if not config_key and provider_id not in await _read_opencode_custom_provider_ids():
-                return {"ok": False, "message": "api_key is required"}
-        except Exception as exc:
-            logger.debug("OpenCode auth lookup failed during base-url-only save for %s: %s", provider_id, exc)
-            return {"ok": False, "message": "api_key is required"}
-
-    needs_native_cleanup = False
     lease = None
     try:
-        if not api_key:
-            # The menu merges namespaces, but both editors write every section.
-            # A value from one section cannot authorize moving the other key.
-            targets = await asyncio.to_thread(read_opencode_provider_auth_targets, provider_id)
-            if len(targets) > 1:
-                if base_url is not _BASE_URL_UNCHANGED and any(url != base_url for url, _ in targets):
-                    return {
-                        "ok": False,
-                        "message": backend_t("command.setup.opencodeMixedSettings", _configured_backend_language()),
-                    }
-                # No move. Leave each key and the native login in place.
-                config_key = None
+        error, config_key, needs_native_cleanup = (
+            await _preflight_opencode_provider_save_async(
+                provider_id,
+                api_key,
+                base_url,
+                custom_provider=custom_provider,
+            )
+        )
+        if error is not None:
+            return error
 
-            # Resolve runtime-only aliases after the local conflict check. V2
-            # and unknown versions never use legacy auth.json for a URL edit.
-            if custom_provider is None and major != 1:
-                if not (
-                    any(key and key.strip() for _, key in targets)
-                    or await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
-                    or provider_id in await _read_opencode_custom_provider_ids()
-                    or await _has_live_v2_alias_credential_async(provider_id)
-                ):
-                    return {"ok": False, "message": "api_key is required"}
-
-        if config_key or custom_provider is not None:
-            if config_key and major != 1:
-                needs_native_cleanup = await asyncio.to_thread(
-                    _has_active_v2_opencode_credential,
-                    provider_id,
-                    strict=True,
-                )
-                if (
-                    needs_native_cleanup
-                    and base_url is not _BASE_URL_UNCHANGED
-                    and await asyncio.to_thread(_opencode_native_destination_conflict, provider_id, base_url)
-                ):
-                    # Publishing either half first can send a key to the wrong
-                    # endpoint. The native store and config cannot commit together.
-                    return _opencode_destination_conflict_error()
-            if major != 2 and not needs_native_cleanup and (config_key or major == 1):
-                auth_entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
-                existing_entry = auth_entries.get(provider_id)
-                if existing_entry is not None:
-                    # The custom editor leaves an existing config key implicit.
-                    stored_key = config_key or await _read_opencode_config_api_key(provider_id)
-                    is_same_v1_migrated_key = (
-                        existing_entry.get("type") == "api" and existing_entry.get("key") == stored_key
-                    )
-                    if major == 1 and not api_key and stored_key and not is_same_v1_migrated_key:
-                        # V1 uses the static key, but the next V2 import would
-                        # send the other login to the edited address.
-                        from vibe.opencode_config import read_opencode_provider_base_url
-
-                        if (
-                            base_url is not _BASE_URL_UNCHANGED
-                            and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
-                        ):
-                            return _opencode_destination_conflict_error()
-                        config_key = None
-                    needs_native_cleanup = bool(config_key)
-
-        if custom_provider is not None:
-            error = await _validate_opencode_custom_provider_catalog(provider_id, custom_provider[0])
-            if error:
-                return error
-
-        # Preflight access before writing, but keep the login until the
-        # complete replacement has been validated and published atomically.
         if needs_native_cleanup:
             lease = await _opencode_lease("provider auth replacement")
             if lease is None:
@@ -18295,12 +18176,7 @@ async def _save_opencode_provider_auth_async(
         if lease is not None:
             try:
                 await lease.server.remove_provider_auth(provider_id)
-            except OpenCodeSharedIntegrationError:
-                # The alias has its own static key. Keep its siblings signed in.
-                pass
             except Exception as exc:
-                # A lost reply can follow a successful revoke. Restoring the old
-                # document could discard the only working key or a newer edit.
                 logger.warning("OpenCode auth cleanup failed for %s: %s", provider_id, type(exc).__name__)
                 return {
                     "ok": False,
@@ -18396,41 +18272,8 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     return result
 
 
-async def _has_live_v2_alias_credential_async(provider_id: str) -> bool:
-    """Return True if a live OpenCode V2 server resolves ``provider_id`` to an active V2 credential."""
-    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
-
-    pid = str(provider_id or "").strip()
-    if not pid:
-        return False
-    rows = await asyncio.to_thread(read_v2_credential_metadata_sync)
-    active_ids = {
-        str(row.get("integration_id") or "").strip()
-        for row in rows
-        if row.get("active", True) and str(row.get("integration_id") or "").strip()
-    }
-    if not active_ids:
-        return False
-    try:
-        lease = await _opencode_lease("provider alias check")
-    except Exception:
-        return False
-    if lease is None:
-        return False
-    try:
-        resolve_fn = getattr(lease.server, "lookup_integration_aliases", None)
-        if not callable(resolve_fn):
-            return False
-        integration_id, _ = await resolve_fn(pid)
-        return str(integration_id or "").strip() in active_ids
-    except Exception:
-        return False
-    finally:
-        await lease.release()
-
-
 async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
-    from modules.agents.opencode.v2_client import OpenCodeSharedIntegrationError, OpenCodeV2CredentialReadError
+    from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
     try:
         lease = await _opencode_lease("provider auth removal")
@@ -18447,8 +18290,6 @@ async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
         }
     try:
         removed = await lease.server.remove_provider_auth(provider_id)
-    except OpenCodeSharedIntegrationError as exc:
-        return {"ok": False, "shared_integration": True, "message": str(exc)}
     except OpenCodeV2CredentialReadError as exc:
         logger.warning("OpenCode auth removal read failed for %s: %s", provider_id, exc)
         return {
@@ -18520,24 +18361,17 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             remove_opencode_provider_api_key,
         )
 
-        auth_entries = await asyncio.to_thread(
-            read_opencode_provider_auth_entries,
+        state = await asyncio.to_thread(
+            read_opencode_native_state,
+            cli_major=1,
             logger_instance=logger,
         )
-        config_api_key_provider_ids = await _read_opencode_config_api_key_provider_ids()
-        has_config_key = pid in config_api_key_provider_ids
+        has_config_key = pid in state.config_api_key_ids
         removed_auth = False
-        result = await _revoke_opencode_native_login(
-            pid, has_v1_entry=pid in auth_entries, include_any_active=not has_config_key
-        )
+        result = await _revoke_opencode_native_login(pid, has_v1_entry=pid in state.auth_entries)
         attempted = result.pop("attempted", False)
         if result.get("ok"):
             removed_auth = attempted and bool(result.get("removed", True))
-        elif result.get("shared_integration") and has_config_key:
-            # Removing this alias's own opencode.json key must not revoke another provider's shared integration.
-            result = {"ok": True}
-        elif result.get("shared_integration"):
-            return {"ok": False, "message": result.get("message") or "Shared OpenCode integration cannot be revoked from an alias"}
         else:
             return {
                 "ok": False,
@@ -18551,7 +18385,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             )
             removed_auth = True
     except Exception as exc:
-        from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError
+        from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
         logger.warning("OpenCode delete-auth failed for %s: %s", provider_id, exc, exc_info=True)
         if isinstance(exc, OpenCodeV2CredentialReadError):

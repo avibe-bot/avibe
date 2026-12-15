@@ -80,6 +80,54 @@ class OpenCodeConfigProbeResult:
         return iter_opencode_config_providers(self.config)
 
 
+@dataclass(frozen=True)
+class OpenCodeNativeState:
+    probe: OpenCodeConfigProbeResult
+    providers: Dict[str, Dict[str, Any]]
+    config_api_key_ids: set[str]
+    custom_provider_ids: set[str]
+    auth_entries: Dict[str, Dict[str, Any]]
+    v2_credentials: list[Dict[str, Any]]
+
+
+def read_opencode_native_state(
+    *,
+    home: Path | None = None,
+    cli_major: int | None = None,
+    strict_v2_creds: bool = False,
+    logger_instance: Optional[logging.Logger] = None,
+) -> OpenCodeNativeState:
+    active_logger = logger_instance or logger
+    probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
+    providers = probe.providers
+    config_api_key_ids: set[str] = set()
+    custom_provider_ids: set[str] = set()
+    for pid, provider in providers.items():
+        settings = opencode_provider_settings(provider)
+        key = settings.get("apiKey")
+        if isinstance(key, str) and key.strip():
+            config_api_key_ids.add(pid)
+        if get_opencode_custom_provider_adapter(pid, provider) is not None:
+            custom_provider_ids.add(pid)
+    auth_entries: Dict[str, Dict[str, Any]] = {}
+    v2_credentials: list[Dict[str, Any]] = []
+    if cli_major != 2:
+        auth_entries = read_opencode_provider_auth_entries(home=home, logger_instance=active_logger)
+    if cli_major != 1:
+        from modules.agents.opencode.credentials import read_v2_credential_metadata_sync
+
+        db_path = get_opencode_auth_path(home).parent / "opencode.db" if home is not None else None
+        v2_credentials = read_v2_credential_metadata_sync(db_path=db_path, strict=strict_v2_creds)
+    return OpenCodeNativeState(
+        probe=probe,
+        providers=providers,
+        config_api_key_ids=config_api_key_ids,
+        custom_provider_ids=custom_provider_ids,
+        auth_entries=auth_entries,
+        v2_credentials=v2_credentials,
+    )
+
+
 class OpenCodeRuntimeConfigInvalidError(RuntimeError):
     """The inherited OpenCode runtime override cannot be safely managed."""
 
@@ -625,132 +673,6 @@ def _indent_unit(source: str, start: int, end: int) -> str | None:
     return None
 
 
-def set_jsonc_top_level_string_property(source: str, key: str, value: str) -> str:
-    parse_jsonc_object(source)
-
-    root_start, root_end, properties = _scan_jsonc_top_level_properties(source)
-    serialized_value = json.dumps(value)
-
-    matching_property = next((prop for prop in reversed(properties) if prop.key == key), None)
-    if matching_property is not None:
-        return (
-            source[: matching_property.value_start]
-            + serialized_value
-            + source[matching_property.value_end :]
-        )
-
-    newline = _detect_newline(source)
-    root_line_start = _line_start(source, root_start)
-    closing_line_start = _line_start(source, root_end)
-    root_indent = _indent_slice(source, root_line_start, root_start)
-    first_property_indent = None
-    if properties:
-        first_property = properties[0]
-        first_property_line_start = _line_start(source, first_property.key_start)
-        candidate_indent = _indent_slice(source, first_property_line_start, first_property.key_start)
-        if candidate_indent.strip() == "":
-            first_property_indent = candidate_indent
-
-    child_indent = first_property_indent or (root_indent + "  ")
-    property_text = f'{json.dumps(key)}: {serialized_value}'
-    has_multiline_layout = "\n" in source[root_start:root_end]
-    closing_brace_on_own_line = source[closing_line_start:root_end].strip() == ""
-
-    if not properties:
-        if has_multiline_layout:
-            insertion = f"{child_indent}{property_text}{newline}"
-            return source[:closing_line_start] + insertion + source[closing_line_start:]
-        return source[: root_start + 1] + property_text + source[root_end:]
-
-    last_property = properties[-1]
-    updated_source = source
-    trailing_comma = last_property.delimiter == ","
-
-    if not has_multiline_layout:
-        insertion_point = root_end
-        if not trailing_comma:
-            updated_source = updated_source[: last_property.value_end] + "," + updated_source[last_property.value_end :]
-            insertion_point += 1
-        prefix = " " if updated_source[insertion_point - 1] not in "{[ \t\r\n" else ""
-        suffix = "," if trailing_comma else ""
-        return updated_source[:insertion_point] + f"{prefix}{property_text}{suffix}" + updated_source[insertion_point:]
-
-    insertion_point = closing_line_start
-    if not trailing_comma:
-        updated_source = updated_source[: last_property.value_end] + "," + updated_source[last_property.value_end :]
-        if insertion_point > last_property.value_end:
-            insertion_point += 1
-
-    if has_multiline_layout and closing_brace_on_own_line:
-        suffix = "," if trailing_comma else ""
-        insertion = f"{child_indent}{property_text}{suffix}{newline}"
-        return updated_source[:insertion_point] + insertion + updated_source[insertion_point:]
-
-    if has_multiline_layout:
-        insertion_point = root_end
-        if not trailing_comma:
-            insertion_point += 1
-        suffix = "," if trailing_comma else ""
-        insertion = f"{newline}{child_indent}{property_text}{suffix}{newline}{root_indent}"
-        return updated_source[:insertion_point] + insertion + updated_source[insertion_point:]
-
-
-def append_jsonc_top_level_array_item(source: str, key: str, item: Any) -> str:
-    """Append ``item`` to top-level JSONC array ``key`` without disturbing existing items or comments."""
-    parse_jsonc_object(source)
-    _root_start, _root_end, properties = _scan_jsonc_top_level_properties(source)
-    matching = next((prop for prop in reversed(properties) if prop.key == key), None)
-    if matching is None or source[matching.value_start] != "[":
-        raise ValueError(f"{key} is not an array")
-    array_start = matching.value_start
-    array_end = matching.value_end - 1
-    if array_end <= array_start or source[array_end] != "]":
-        raise ValueError(f"{key} is not an array")
-
-    i = _skip_jsonc_whitespace_and_comments(source, array_start + 1)
-    last_item_end: int | None = None
-    has_trailing_comma = False
-    while i < array_end:
-        item_end = _consume_jsonc_value(source, i)
-        last_item_end = item_end
-        delim_idx = _skip_jsonc_whitespace_and_comments(source, item_end)
-        if delim_idx >= array_end:
-            has_trailing_comma = False
-            break
-        if source[delim_idx] == ",":
-            has_trailing_comma = True
-            i = _skip_jsonc_whitespace_and_comments(source, delim_idx + 1)
-            continue
-        raise ValueError(f"unexpected token in array '{key}'")
-
-    serialized = json.dumps(item)
-    has_multiline = "\n" in source[array_start : array_end + 1]
-    newline = _detect_newline(source)
-    if last_item_end is None:
-        if has_multiline:
-            closing_line_start = _line_start(source, array_end)
-            closing_indent = _indent_slice(source, closing_line_start, array_end)
-            clean_closing = closing_indent if closing_indent.strip() == "" else ""
-            item_indent = clean_closing + "  "
-            prefix = "" if source[closing_line_start:array_end].strip() == "" else newline
-            return source[:array_end] + f"{prefix}{item_indent}{serialized}{newline}{clean_closing}" + source[array_end:]
-        return source[:array_end] + serialized + source[array_end:]
-
-    updated = source
-    insert_at = array_end
-    if not has_trailing_comma:
-        updated = updated[:last_item_end] + "," + updated[last_item_end:]
-        insert_at += 1
-    if has_multiline:
-        closing_line_start = _line_start(updated, insert_at)
-        closing_indent = _indent_slice(updated, closing_line_start, insert_at)
-        clean_closing = closing_indent if closing_indent.strip() == "" else ""
-        item_indent = clean_closing + "  "
-        prefix = "" if updated[closing_line_start:insert_at].strip() == "" else newline
-        return updated[:insert_at] + f"{prefix}{item_indent}{serialized}{newline}{clean_closing}" + updated[insert_at:]
-    return updated[:insert_at] + f" {serialized}" + updated[insert_at:]
-
-
 def remove_jsonc_member(source: str, parent_key: str | tuple[str, ...], key: str) -> str:
     """Drop ``parent_key.key`` from the text, leaving every other byte in place."""
 
@@ -898,10 +820,10 @@ def _provider_write_targets(
     return [("provider", "options", _get_provider_config(config, provider_id, block_key="provider"))]
 
 
-def _write_opencode_config(config: Dict[str, Any], target_path: Path) -> Path:
+def _write_opencode_config(config: Dict[str, Any], target_path: Path, *, ensure_schema: bool = True) -> Path:
     from config.atomic_io import write_atomic
 
-    if "$schema" not in config:
+    if ensure_schema and "$schema" not in config:
         config["$schema"] = "https://opencode.ai/config.json"
     write_atomic(
         target_path,
@@ -1178,13 +1100,10 @@ def opencode_provider_models(provider_config: Dict[str, Any]) -> Dict[str, Dict[
     }
 
 
-def _is_vibe_user_model(model_id: str, model_info: Dict[str, Any]) -> bool:
+def is_opencode_user_model(model_id: str, model_info: Dict[str, Any]) -> bool:
     meta = model_info.get(_CUSTOM_PROVIDER_META_KEY)
     if isinstance(meta, dict) and meta.get("user_model") is True:
         return True
-    # Backward compatibility for user models written earlier in this PR before
-    # the explicit marker existed. Normal built-in overrides usually set only
-    # options/variants; Vibe-created rows carried their own id/name.
     return (
         model_info.get("id") == model_id or model_info.get("modelID") == model_id
     ) and model_info.get("name") == model_id
@@ -1208,7 +1127,7 @@ def read_opencode_provider_user_models(
     probe = load_first_opencode_user_config(home=home, logger_instance=active_logger)
     return {
         mid: model for mid, model in opencode_provider_models(probe.providers.get(provider_id, {})).items()
-        if _is_vibe_user_model(mid, model)
+        if is_opencode_user_model(mid, model)
     }
 
 

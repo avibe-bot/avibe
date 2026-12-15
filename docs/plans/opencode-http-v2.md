@@ -46,16 +46,20 @@ including when clearing a previous effort on a reused Session.
 - **Direct.** Reconcile provider, integration and connection data. Exclude
   internal Hub providers and distinguish public access from an authenticated
   login. Check [picker inventory](../../modules/agents/opencode/picker_inventory.py)
-  against the actual project. Preserve aliases and shared logins, forward
-  declared OAuth answers and scope credential changes to the intended provider.
-  Commit replacement settings before retiring an old login. Surface partial
-  cleanup and refuse conflicting destination and credential changes. Restore
-  the pre-upgrade (`b3d167deb`) Hub test notice and link and ordinary save
-  feedback for both built-in and custom providers. Drop the special login
-  removal success message and Hub-owned probe detail. Preserve ownership
-  errors, reauthentication routing, failure details, restart and catalog
-  results, and authentication safeguards for both CLI versions. Warn when a
-  custom provider save succeeds but refresh fails or waits for the next start.
+  against the actual project. Scope native login cleanup strictly to exact-ID
+  credentials (`cred.integration_id == provider_id`) with one final strict
+  [credential metadata](../../modules/agents/opencode/credentials.py) post-check;
+  disconnecting an alias removes only its own config and leaves another
+  provider's login untouched. Forward declared OAuth answers, commit
+  replacement settings before retiring an old same-ID login, surface partial
+  cleanup, and refuse conflicting destination and credential changes in the
+  shared preflight. Restore the pre-upgrade (`b3d167deb`) Hub test notice and
+  link and ordinary save feedback for both built-in and custom providers. Drop
+  the special login removal success message and Hub-owned probe detail. Preserve
+  ownership errors, reauthentication routing, failure details, restart and
+  catalog results, and authentication safeguards for both CLI versions. Warn
+  when a custom provider save succeeds but refresh fails or waits for the next
+  start.
 - **Migration.** Restore the same grouped consent in setup cards and Settings.
   Both submit every importable row of each selected group. Offer a single
   eligible V1 or V2 grant by default. Coalesce exact matches by provider,
@@ -81,21 +85,21 @@ including when clearing a previous effort on a reused Session.
   route must never fall back to Direct.
 
 **Configuration upgrade contract.** OpenCode 2.0.32 reads 1.19.6 config and
-imports legacy logins once. Leave both files in place. In Direct mode, derive
-configured IDs, custom providers and model overrides from one read per menu
-request. Share the same provider and variant parsing with Settings. Remove
-repeated reads and filtering because they can combine different revisions.
-Keep namespace-specific writes, strict picker checks and native alias resolution.
-Hub import must inspect both original sections separately to bind each key,
+imports legacy logins once. Leave both files in place. In Direct mode, read
+config sections, custom providers, API keys, and V1/V2 credential metadata via
+one shared `read_opencode_native_state` snapshot (`vibe/opencode_config.py`)
+backed by `modules/agents/opencode/credentials.py`, without offline
+cross-project alias scanning. Keep namespace-specific writes and strict picker
+checks. Hub import inspects both original sections separately to bind each key,
 destination and cleanup to the consented group. Never use the merged menu view
 to migrate a login or choose a Hub destination.
 
 Verify both JSON orders, V1-only, V2-only, unknown and offline cases. Compare
 file hashes, effective logins (including NULL and zero flags), wire destinations,
-credentials and variants with both CLIs on loopback. Preserve JSONC handling,
-failed-write and restart outcomes, and shared ownership. Separately check the
-[post-merge review](https://github.com/avibe-bot/avibe/pull/5531#issuecomment-7727648331).
-Verify that explicit replacement still retires the old login after persistence
+credentials and variants with both CLIs on loopback. Route permission updates
+through atomic full-JSON `_write_opencode_config` (refusing malformed existing
+configs), while keeping targeted JSONC member helpers for MCP hub edits. Verify
+that explicit replacement still retires the old same-ID login after persistence
 and that public scans disclose no destination or embedded credential.
 
 [URL-only edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7729054561)
