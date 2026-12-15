@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import logging
 import secrets
@@ -23,11 +23,13 @@ from storage import browser_handover as store, device_channel_registry as regist
 from storage import message_deliveries as deliveries
 from storage.models import message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
+from vibe.authorization import AuthorizationContext
 from vibe.remote_access import accepted_link_account_context
 
 REQUEST_TTL = 5 * 60
 USER_REPLY_TTL = 30 * 60
 REPLY_RECHECK_SECONDS = 60
+ACCOUNT_RECHECK_LEAD = 2
 # Ambiguous steers can survive recovery indefinitely and cannot be withdrawn.
 _FORWARD_DELIVERY_STATES = ("queued", "reserved", "pending_steer", "steering", "claimed", "interrupt_waiting")
 logger = logging.getLogger(__name__)
@@ -41,10 +43,20 @@ class ReplyWait:
 
 
 @dataclass(frozen=True)
+class AccountGrant:
+    binding_id: str
+    key_version: int
+    session_id: str
+    authority: AuthorizationContext
+    expires_at: float
+
+
+@dataclass(frozen=True)
 class Admission:
     owner: registry.Owner
     link: BrowserLink
     credential_hash: str = field(repr=False)
+    account: AccountGrant | None = field(default=None, compare=False, repr=False)
 
     @property
     def scope(self):
@@ -63,6 +75,7 @@ class Connection:
     wait_task: asyncio.Task[None] | None = None
     dropped: int = 0
     closed: asyncio.Event = field(default_factory=asyncio.Event)
+    terminal_code: str | None = None
 
 
 class BrowserChannel:
@@ -79,6 +92,9 @@ class BrowserChannel:
 
     async def issue_ticket(self, credential: str) -> str:
         admission = await asyncio.to_thread(_admit_bearer, credential)
+        return await self.issue_admission_ticket(admission)
+
+    async def issue_admission_ticket(self, admission: Admission) -> str:
         async with self._lock:
             now = time.monotonic()
             # Each link has at most one live offer. Remove expired offers as new ones arrive.
@@ -89,6 +105,56 @@ class BrowserChannel:
             ticket = secrets.token_urlsafe(32)
             self._tickets[registry.digest(ticket)] = (now + TICKET_TTL, admission)
             return ticket
+
+    async def supervise_account(self, connection: Connection) -> None:
+        from core.handlers.browser_account_channel import refresh_browser_account
+
+        while (grant := connection.admission.account) is not None:
+            await asyncio.sleep(max(0, grant.expires_at - time.monotonic() - ACCOUNT_RECHECK_LEAD))
+            if connection.closed.is_set():
+                return
+            checked_at = time.monotonic()
+            try:
+                authority = await asyncio.to_thread(
+                    refresh_browser_account, connection.admission, grant.binding_id, grant.key_version, grant.session_id,
+                )
+                await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
+            except Exception as error:
+                # Do not expose an authority response or bearer in a log.
+                connection.terminal_code = ("invalid_link" if isinstance(error, MobileError)
+                                            and error.code == "invalid_link" else "authorization_unavailable")
+                await self.detach(connection)
+                return
+            async with self._lock:
+                if self._connections.get(connection.id) is not connection:
+                    return
+                connection.admission = replace(
+                    connection.admission, account=replace(grant, authority=authority, expires_at=checked_at + 10),
+                )
+
+    async def revoke_account(self, connection_id: str) -> None:
+        from core.handlers.browser_account_channel import revoke_browser_link
+
+        async with self._lock:
+            connection = self._connections.get(connection_id)
+            if connection is None or connection.admission.account is None:
+                raise MobileError("invalid_link", 403)
+            await _write(revoke_browser_link, connection.admission)
+            # The stream sends its encrypted acknowledgement and then detaches.
+            # The revoked registry row already stops new handovers and clicks.
+            if connection.hold is not None:
+                link = connection.admission.link
+                self.holds.end_device(
+                    connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch, reason="device_removed",
+                )
+
+    async def take_back(self, connection_id: str, hold_id: str, reason: str) -> None:
+        async with self._lock:
+            connection = self._connections.get(connection_id)
+            if connection is None or connection.hold is None or connection.hold.id != hold_id:
+                return
+            link = connection.admission.link
+            self.holds.end_device(hold_id, device_id=link.device_id, link_epoch=link.link_epoch, reason=reason)
 
     async def attach(self, ticket: str) -> Connection:
         async with self._lock:
@@ -479,7 +545,10 @@ def _touch_link(db, admission, now):
     ).values(last_seen=now))
 
 
-def _link_change(db, admission, config, now):
+def _link_change(db, admission, config, now, *, allow_expired_account=False):
+    if (admission.account is not None and not allow_expired_account
+            and time.monotonic() >= admission.account.expires_at):
+        return "account_changed"
     try:
         scope = devices._scope(config)
     except MobileError:
@@ -500,9 +569,9 @@ def _link_change(db, admission, config, now):
     return None
 
 
-def _require_connection(admission):
+def _require_connection(admission, *, allow_expired_account=False):
     with devices._preflight_read() as db:
-        if code := _link_change(db, admission, V2Config.load(), int(time.time())):
+        if code := _link_change(db, admission, V2Config.load(), int(time.time()), allow_expired_account=allow_expired_account):
             raise MobileError(code, 403)
 
 
@@ -520,7 +589,8 @@ def _chat_title(db, admission, config, session_id):
     ready = instance_binding_generation(instance_id=instance, instance_kind=kind, conn=db) is not None
     account = load_scoped_in_transaction(db, instance_id=instance, subject=admission.link.account_id,
                                          scope_kind="instance", scope_ref=instance)
-    authority = accepted_link_account_context(config, account, binding_gate=ready)
+    authority = (admission.account.authority if admission.account is not None and ready
+                 else accepted_link_account_context(config, account, binding_gate=ready))
     if authority is None or not authority.can_read_instance:
         return None
     try:
@@ -537,9 +607,14 @@ def _store_offer(admission, caller, values):
         if caller.is_remote and (not caller.resource_user_context or
                                  caller.resource_user_context.get("sub") != admission.link.account_id):
             raise MobileError("account_changed", 403)
+        if admission.account is not None and config.remote_access.vibe_cloud.instance_kind == "organization":
+            context = caller.resource_user_context or {}
+            if (context.get("sub") != admission.link.account_id
+                    or context.get("vibe_instance_id") != admission.owner.instance):
+                raise MobileError("account_changed", 403)
         if not _active_session(db, caller.session_id):
             raise MobileError("target_changed", 409)
-        name = config.remote_access.vibe_cloud.instance_name or admission.owner.instance
+        name = admission.owner.instance_name or admission.owner.instance
         store.create(db, {**values, "instance_name": name, "chat_title": _chat_title(db, admission, config, caller.session_id)})
 
 

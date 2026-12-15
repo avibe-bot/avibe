@@ -36,6 +36,7 @@ class Owner:
     subject: str
     pairing_epoch: str
     email: str = field(default='', compare=False, repr=False)
+    instance_name: str = field(default='', compare=False)
 
 
 def reserve_observation(conn, binding, instance):

@@ -1018,10 +1018,10 @@ def add_device_parser(subparsers) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe device --help",
     )
-    from core.device_channel_release import SHIPS_BROWSER_CONNECTION
+    from core.device_channel_release import browser_channel_enabled
 
     names = ("list", *(capability.name for capability in CAPABILITIES), "request")
-    if SHIPS_BROWSER_CONNECTION:
+    if browser_channel_enabled():
         names += ("tab",)
     commands = root.add_subparsers(dest="device_command", metavar="{" + ",".join(names) + "}")
     commands.required = True
@@ -1049,7 +1049,7 @@ def add_device_parser(subparsers) -> None:
         verbs.required = True
         capability.add_verbs(verbs)
 
-    if SHIPS_BROWSER_CONNECTION:
+    if browser_channel_enabled():
         tab = commands.add_parser("tab", help="Request or manage a browser tab handover")
         actions = tab.add_subparsers(dest="device_verb", required=True)
         for verb, target, help_text in (

@@ -256,7 +256,10 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
-    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        from vibe.ui_browser_account_channel import register_browser_account_channel
+        register_browser_account_channel(app)
+    elif device_channel_release.SHIPS_BROWSER_CONNECTION:
         from vibe.ui_browser_channel_routes import register_browser_channel_routes
         register_browser_channel_routes(app)
 register_mobile_routes(app)
@@ -2696,7 +2699,9 @@ def enforce_remote_access_cookie():
         from vibe.ui_browser_channel_routes import TICKET_ROUTE
         route = (request.method, request.path)
         channel_route = route in CHANNEL_NATIVE_ROUTES or (
-            device_channel_release.SHIPS_BROWSER_CONNECTION and route == TICKET_ROUTE
+            device_channel_release.SHIPS_BROWSER_CONNECTION
+            and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+            and route == TICKET_ROUTE
         )
     if channel_route or is_device_route(request.method, request.path):
         if channel_route:

@@ -15,7 +15,6 @@ from vibe.authorization import AuthorizationContext
 from vibe.browser_account_authority import check_browser_account
 from vibe.browser_channel_identity import (
     RegisteredBrowserIdentity,
-    credential_digest,
     require_current_registration,
     verify_browser_link_assertion,
 )
@@ -28,13 +27,34 @@ class BrowserAccountAdmission:
     account_session_id: str
 
 
+def refresh_browser_account(
+    admission: Admission, binding_id: str, key_version: int, account_session_id: str,
+) -> AuthorizationContext:
+    from vibe.browser_channel_identity import load_registered_browser_identity
+
+    registration = load_registered_browser_identity()
+    if registration.binding_id != binding_id:
+        raise MobileError("invalid_link", 403)
+    if registration.key_version != key_version:
+        raise MobileError("authorization_unavailable", 503)
+    try:
+        return check_browser_account(
+            registration.config, subject=admission.link.account_id,
+            account_session_id=account_session_id, binding_id=binding_id,
+        )
+    except MobileError as error:
+        if error.code == "invalid_link":
+            revoke_browser_link(admission)
+        raise
+
+
 def install_browser_link(
-    registration: RegisteredBrowserIdentity, assertion: str, challenge: str, credential: str,
+    registration: RegisteredBrowserIdentity, assertion: str, challenge: str, digest: str,
 ) -> None:
     if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
         raise MobileError("not_found", 404)
     proof = verify_browser_link_assertion(
-        registration, assertion, challenge=challenge, digest=credential_digest(credential),
+        registration, assertion, challenge=challenge, digest=digest,
     )
     require_current_registration(registration)
     observation = devices._live_observation()
@@ -51,10 +71,9 @@ def install_browser_link(
         browser_account_links.install(db, owner, evidence, now)
 
 
-def authenticate_browser_link(registration: RegisteredBrowserIdentity, credential: str) -> BrowserAccountAdmission:
+def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: str) -> BrowserAccountAdmission:
     if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
         raise MobileError("not_found", 404)
-    digest = credential_digest(credential)
     require_current_registration(registration)
     observation = devices._live_observation()
     with devices._observed_transaction(observation) as (db, owner, now, _):

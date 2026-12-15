@@ -77,7 +77,10 @@ def _live_observation():
     observed = live_owner(config)
     if not observed.get('owner_subject') or observed['id'] != expected[0]:
         raise MobileError('instance_not_eligible', 403)
-    owner = registry.Owner(expected[1], expected[0], observed['owner_subject'], expected[2], observed.get('owner') or '')
+    owner = registry.Owner(
+        expected[1], expected[0], observed['owner_subject'], expected[2],
+        observed.get('owner') or '', observed.get('name') or '',
+    )
     # Commit the transition separately: refusing the operation must never roll it back.
     with _scope_write(expected) as db:
         accepted = registry.observe(db, owner, ticket, int(time.time()))
@@ -275,7 +278,7 @@ def redeem_link(data, prior, *, open_source=None):
         object_fields(data, {'code', 'device_kind', 'credential_digest'})
         if data['device_kind'] != BROWSER_DEVICE_KIND:
             raise MobileError('invalid_payload')
-        if not device_channel_release.SHIPS_BROWSER_CONNECTION:
+        if not device_channel_release.SHIPS_BROWSER_CONNECTION or device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
             raise MobileError('not_found', 404)
         options = {'device_kind': BROWSER_DEVICE_KIND, 'digest_only': True}
         with _preflight_read() as db:

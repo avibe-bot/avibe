@@ -7,3 +7,7 @@ SHIPS_BROWSER_CONNECTION = False
 
 # Enable the account-linked encrypted channel only after coordinated cutover.
 SHIPS_BROWSER_ACCOUNT_CHANNEL = False
+
+
+def browser_channel_enabled() -> bool:
+    return SHIPS_BROWSER_CONNECTION or SHIPS_BROWSER_ACCOUNT_CHANNEL

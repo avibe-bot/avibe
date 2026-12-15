@@ -96,40 +96,47 @@ def require_current_registration(registration: RegisteredBrowserIdentity) -> Non
         raise _state_unavailable()
 
 
-def _load_or_create_key(epoch: str) -> tuple[X25519PrivateKey, int]:
-    """Called with the config lock held so startup and pairing cannot race."""
-    path = get_state_dir() / "browser-channel-key.json"
+def _key_path():
+    return get_state_dir() / "browser-channel-key.json"
+
+
+def _read_key() -> dict | None:
+    path = _key_path()
     try:
         info = path.lstat()
     except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
-            raise ValueError("Invalid browser key file")
-        with open_snapshot(path) as handle:
-            encoded = handle.read(1025)
-        if len(encoded) > 1024:
-            raise ValueError("Invalid browser key file")
-        saved = json.loads(encoded)
-        if (
-            not isinstance(saved, dict)
-            or not isinstance(saved.get("pairing_epoch"), str)
-            or not _PAIRING_EPOCH.fullmatch(saved["pairing_epoch"])
-            or type(saved.get("key_version")) is not int
-            or not 1 <= saved["key_version"] <= _MAX_KEY_VERSION
-        ):
-            raise ValueError("Invalid browser key file")
-        private_key = X25519PrivateKey.from_private_bytes(_decode_32_bytes(saved.get("private_key")))
-        if saved["pairing_epoch"] == epoch:
-            return private_key, saved["key_version"]
+        return None
+    if not stat.S_ISREG(info.st_mode) or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600):
+        raise ValueError("Invalid browser key file")
+    with open_snapshot(path) as handle:
+        encoded = handle.read(4097)
+    if len(encoded) > 4096:
+        raise ValueError("Invalid browser key file")
+    saved = json.loads(encoded)
+    if (
+        not isinstance(saved, dict)
+        or not isinstance(saved.get("pairing_epoch"), str)
+        or not _PAIRING_EPOCH.fullmatch(saved["pairing_epoch"])
+        or type(saved.get("key_version")) is not int
+        or not 1 <= saved["key_version"] <= _MAX_KEY_VERSION
+    ):
+        raise ValueError("Invalid browser key file")
+    _decode_32_bytes(saved.get("private_key"))
+    return saved
 
-    private_key = X25519PrivateKey.generate()
-    write_atomic(path, json.dumps({
-        "pairing_epoch": epoch,
-        "private_key": _b64url(private_key.private_bytes_raw()),
-        "key_version": 1,
-    }))
-    return private_key, 1
+
+def load_registered_browser_identity() -> RegisteredBrowserIdentity:
+    """Read a previously published registration without calling the account service."""
+    try:
+        config = V2Config.load()
+        scope = _scope(config)
+        saved = _read_key()
+        if not saved or saved.get("scope") != list(scope) or not saved.get("binding_id"):
+            raise _state_unavailable()
+        private_key = X25519PrivateKey.from_private_bytes(_decode_32_bytes(saved["private_key"]))
+        return RegisteredBrowserIdentity(config, private_key, saved["binding_id"], saved["key_version"])
+    except (ValueError, OSError):
+        raise _state_unavailable() from None
 
 
 def register_browser_identity() -> RegisteredBrowserIdentity:
@@ -142,7 +149,16 @@ def register_browser_identity() -> RegisteredBrowserIdentity:
         with config_file_lock():
             config = V2Config.load()
             expected = _scope(config)
-            private_key, version = _load_or_create_key(expected[0])
+            saved = _read_key()
+            if not saved or saved["pairing_epoch"] != expected[0]:
+                saved = {
+                    "pairing_epoch": expected[0],
+                    "private_key": _b64url(X25519PrivateKey.generate().private_bytes_raw()),
+                    "key_version": 1,
+                }
+                write_atomic(_key_path(), json.dumps(saved))
+            private_key = X25519PrivateKey.from_private_bytes(_decode_32_bytes(saved["private_key"]))
+            version = saved["key_version"]
         receipt = _device_json_request(
             config, "PUT", "browser-channel-key",
             {"public_key": _b64url(private_key.public_key().public_bytes_raw()), "key_version": version},
@@ -152,6 +168,7 @@ def register_browser_identity() -> RegisteredBrowserIdentity:
         if (
             not isinstance(binding_id, str)
             or not binding_id
+            or len(binding_id) > 256
             or type(receipt.get("key_version")) is not int
             or receipt["key_version"] != version
         ):
@@ -160,6 +177,12 @@ def register_browser_identity() -> RegisteredBrowserIdentity:
         with config_file_lock():
             if _scope(V2Config.load()) != expected:
                 raise _state_unavailable()
+            current = _read_key()
+            if not current or current["private_key"] != saved["private_key"] or current["key_version"] != version:
+                raise _state_unavailable()
+            registration = {**saved, "scope": list(expected), "binding_id": binding_id}
+            if current != registration:
+                write_atomic(_key_path(), json.dumps(registration))
     except (OSError, ValueError, RuntimeError, BackendRequestError):
         raise _state_unavailable() from None
     return RegisteredBrowserIdentity(config, private_key, binding_id, version)
