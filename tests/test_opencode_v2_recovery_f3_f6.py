@@ -25,7 +25,11 @@ from modules.agents.opencode.agent import (
 from modules.agents.opencode.message_processor import OpenCodeMessageProcessorMixin
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
 from modules.agents.opencode.server import PROTOCOL_V1
-from modules.agents.opencode.session import read_continuity_checkpoint, write_continuity_checkpoint
+from modules.agents.opencode.session import (
+    OPENCODE_CONTINUITY_MARKER,
+    is_session_v2_touched,
+    mark_session_v2_touched,
+)
 from modules.agents.opencode.v2_client import (
     PROTOCOL_V2,
     OpenCodeV2ServerClient,
@@ -203,10 +207,7 @@ def _build_restore_harness(
         session_turns=SimpleNamespace(
             read_turn_status_async=AsyncMock(return_value=None),
             schedule_native_start=lambda *a, **k: None,
-            reconcile_restored_steer_attempts_async=AsyncMock(return_value=True),
-            accepted_steer_attempt_ids_for_turn_async=AsyncMock(return_value=set()),
-            has_pending_inbox_cancellation_async=AsyncMock(return_value=False),
-            record_accepted_steer_inbox_cancellation_async=AsyncMock(return_value=None),
+            turn_inbox_attempt_ids_async=AsyncMock(return_value=set()),
             restore_running=lambda sid: restore_running_calls.append(sid),
             fail_restored_backend_turn=lambda *a, **k: fail_turn_calls.append((a, k)) or True,
             fail_restored_backend_turn_async=AsyncMock(
@@ -253,11 +254,9 @@ def _build_restore_harness(
 
     monkeypatch.setattr(agent_mod, "bind_caller_context_session", lambda *_a, **_k: True)
     monkeypatch.setattr(agent_mod, "unbind_caller_context_session", lambda *_a, **_k: True)
-    monkeypatch.setattr(
-        poll_loop_mod,
-        "emit_backend_failure",
-        AsyncMock(side_effect=lambda *a, **k: failures_emitted.append((a, k))),
-    )
+    fail_mock = AsyncMock(side_effect=lambda *a, **k: failures_emitted.append((a, k)))
+    monkeypatch.setattr(poll_loop_mod, "emit_backend_failure", fail_mock)
+    monkeypatch.setattr(agent_mod, "emit_backend_failure", fail_mock)
     monkeypatch.setattr(
         poll_loop_mod,
         "emit_output",
@@ -452,2358 +451,352 @@ def _seed_durable_turn_with_steer(
             assert accepted_rows and accepted_rows[0]["state"] == "accepted"
 
 
-def _legacy_attempts(monkeypatch, tmp_path, sid, mapping, directory="/tmp/work"):
-    """Build the retained V1 tables independently of V2 HTTP history."""
-    import sqlite3
-    from contextlib import closing
-
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    db = tmp_path / "opencode" / "opencode.db"
-    db.parent.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(db)) as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS session(id TEXT PRIMARY KEY, directory TEXT);
-            CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
-            CREATE TABLE IF NOT EXISTS part(id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT);
-        """)
-        conn.execute("INSERT INTO session VALUES (?,?)", (sid, directory))
-        for attempt, mid in mapping.items():
-            conn.execute("INSERT INTO message VALUES (?,?,?)", (mid, sid, '{"role":"user"}'))
-            conn.execute("INSERT INTO part VALUES (?,?,?)", ("prt_" + attempt[4:], sid, mid))
-        conn.commit()
-    return db
-
-
-# Restart ownership and offline results
-
-
-@pytest.mark.parametrize("reader", [PROTOCOL_V1, PROTOCOL_V2])
-async def test_adopted_legacy_poll_does_not_replay_or_claim_another_turn(monkeypatch, reader):
-    """An unmarked poll must not claim another attempt's answer or block its rightful owner."""
+@pytest.mark.parametrize("protocol", [PROTOCOL_V1, PROTOCOL_V2])
+async def test_live_same_protocol_restore_reattaches_and_delivers(monkeypatch, protocol):
     sid, owner = "oc_done", "ocg_original"
-    legacy = _make_poll(
-        opencode_session_id=sid, generation_id=owner, baseline_message_ids=["msg_prev"],
-        attempt_id=None, logical_turn_id="turn_legacy",
+    poll = _make_poll(
+        opencode_session_id=sid,
+        generation_id=owner,
+        baseline_message_ids=["msg_prev"],
+        attempt_id=ATTEMPT_ID,
+        logical_turn_id="turn_live",
     )
-    async with _completed_session(reader, reader, owner, ATTEMPT_MSG_ID) as client:
+    poll.processing_indicator["opencode_protocol"] = protocol
+    async with _completed_session(protocol, protocol, owner, ATTEMPT_MSG_ID) as client:
         client.active_run_sessions.add(sid)
         client.prompt_async = AsyncMock()
-        polls = {sid: legacy}
-        h = _build_restore_harness(polls, client, monkeypatch)
-        assert await h.agent.restore_active_polls() == 0
-        assert not h.results_emitted and not h.not_written_calls
-        assert legacy.processing_indicator["opencode_generation_id"] == owner
-        assert h.removed == [sid] and sid not in client.active_run_sessions
-        assert sid not in h.agent._polls_awaiting_restore
-        assert all(binding.released for binding in h.runtime.bindings)
-
-        # Restore the identified successor against the same history and Session.
-        successor = _make_poll(
-            opencode_session_id=sid, generation_id=owner, baseline_message_ids=["msg_prev"],
-            attempt_id=ATTEMPT_ID, logical_turn_id="turn_next",
-        )
-        successor.processing_indicator["opencode_protocol"] = reader
-        polls[sid] = successor
-        client.active_run_sessions.add(sid)
-        assert await asyncio.wait_for(h.agent.restore_active_polls(), timeout=2) == 1
-        await asyncio.wait_for(h.agent._active_requests["ses_wb"], timeout=2)
+        h = _build_restore_harness({sid: poll}, client, monkeypatch)
+        assert await h.agent.restore_active_polls() == 1
+        if h.agent._active_requests:
+            await asyncio.gather(*h.agent._active_requests.values())
         assert [text for text, _ in h.results_emitted] == ["Offline completed reply"]
-        assert await h.agent.restore_active_polls() == 0
-        assert not h.not_written_calls and not polls
-        client.prompt_async.assert_not_called()
+        assert h.removed == [sid]
+        assert h.fail_turn_calls == []
+        client.prompt_async.assert_not_awaited()
+        assert is_session_v2_touched(h.sessions, "ses_wb", sid) is (protocol == PROTOCOL_V2)
 
 
-@pytest.mark.parametrize("writer,reader,adopted,snapshot", [
-    pytest.param(writer, reader, adopted, snapshot, id=f"{name}-{snapshot}")
-    for writer, reader, adopted, name in [
-        (PROTOCOL_V1, PROTOCOL_V1, True, "v1-adopt"),
-        (PROTOCOL_V1, PROTOCOL_V1, False, "v1-replace"),
-        (PROTOCOL_V2, PROTOCOL_V2, True, "v2-adopt"),
-        (PROTOCOL_V2, PROTOCOL_V2, False, "v2-replace"),
-        (PROTOCOL_V1, PROTOCOL_V2, False, "v1-to-v2"),
-    ]
-    for snapshot in (["current", "no-writer"] if adopted else ["current", "no-writer", "no-attempt-or-writer"])
-])
-async def test_restart_delivers_completed_reply_once(monkeypatch, tmp_path, writer, reader, adopted, snapshot):
-    """A restart must not drop a completed answer or submit the input again, even with a legacy poll."""
-    original = "ocg_original"
-    generation = original if adopted else "ocg_replacement"
-    # Older V1 writes have an independent message ID. Only the retained part maps it to the attempt.
-    legacy_v1 = writer == PROTOCOL_V1 and snapshot != "current"
-    start_id = "msg_legacy_user" if legacy_v1 else ATTEMPT_MSG_ID
-    if legacy_v1 and reader == PROTOCOL_V2:
-        _legacy_attempts(monkeypatch, tmp_path, "oc_done", {ATTEMPT_ID: start_id})
-    async with _completed_session(reader, writer, generation, start_id) as client:
-        client.prompt_async = AsyncMock()
-        poll = _make_poll(
-            opencode_session_id="oc_done", generation_id=original, baseline_message_ids=["msg_prev"],
-            attempt_id=None if snapshot == "no-attempt-or-writer" else ATTEMPT_ID, logical_turn_id="turn_done_1",
-        )
-        if snapshot == "current":
-            poll.processing_indicator["opencode_protocol"] = writer
-            if writer == PROTOCOL_V1:
-                poll.processing_indicator["opencode_stable_start_id"] = True
-        h = _build_restore_harness({"oc_done": poll}, client, monkeypatch)
-        if reader != writer:
-            # This turn has no follow-ups.
-            turns = h.agent.controller.session_turns
-            turns.pending_steer_ids_for_turn_async = AsyncMock(side_effect=lambda _: set())
-            turns.accepted_steer_attempt_ids_for_turn_async = AsyncMock(side_effect=lambda _: set())
-        restored = await h.agent.restore_active_polls()
-        if restored:
-            assert adopted and restored == 1
-            await asyncio.wait_for(h.agent._active_requests["ses_wb"], timeout=2)
-        if not adopted:
-            assert restored == 0
-            assert h.marked_active == []
-            assert h.restore_running_calls == []
-            assert h.agent._session_generations == {}
-            assert h.agent._steering_states == {}
-        assert await h.agent.restore_active_polls() == 0
-        assert poll.processing_indicator["opencode_generation_id"] == original
-        assert h.failures_emitted == []
-        assert h.not_written_calls == []
-        client.prompt_async.assert_not_called()
-        assert h.removed == ["oc_done"]
-        assert all(b.released for b in h.runtime.bindings)
-        assert [txt for txt, _ in h.results_emitted] == ["Offline completed reply"]
-        if not adopted:
-            assert h.results_emitted[0][1]["output"].idempotency_key == "opencode-restored-result:oc_done:msg_done"
-        cp = read_continuity_checkpoint(h.sessions, "ses_wb", "oc_done", backend="opencode")
-        assert cp is not None and cp["last_completed_message_id"] == "msg_done"
+def test_adopted_live_v2_idle_unfinished_reconciles_boundedly_without_hang(monkeypatch):
+    async def _run() -> None:
+        rows_desc = [_start_message("run task")]
+        routes = _idle_routes("oc_live_idle", rows_desc)
+        async with _loopback_v2_client(routes, generation_id="ocg_live") as client:
+            client.active_run_sessions.add("oc_live_idle")
+            poll = _make_poll(
+                opencode_session_id="oc_live_idle",
+                generation_id="ocg_live",
+                logical_turn_id="turn_live_idle",
+            )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+            h = _build_restore_harness({"oc_live_idle": poll}, client, monkeypatch)
+            assert await h.agent.restore_active_polls() == 1
+            await asyncio.wait_for(asyncio.gather(*h.agent._active_requests.values()), timeout=2.0)
+            assert h.removed == ["oc_live_idle"]
+            assert len(h.failures_emitted) == 1
+
+    asyncio.run(_run())
 
 
 @pytest.mark.parametrize(
-    "case_name,rows_asc",
+    "case,poll_protocol,server_protocol,expected_reason",
     [
-        (
-            "written_user_input_only",
-            [],
-        ),
-        (
-            "in_progress_assistant",
-            [
-                {
-                    "id": "msg_asst_partial",
-                    "type": "assistant",
-                    "time": {"created": 2001},
-                    "content": [{"type": "text", "text": "working..."}],
-                },
-            ],
-        ),
-        (
-            "completed_tool_calls_without_final",
-            [
-                {
-                    "id": "msg_asst_tool",
-                    "type": "assistant",
-                    "finish": "tool-calls",
-                    "time": {"created": 2001, "completed": 2002},
-                    "content": [{"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "completed"}}],
-                },
-            ],
-        ),
-        (
-            "post_assistant_user_steer_without_reply",
-            [
-                _reply("msg_asst_1", "first", 2001),
-                {
-                    "id": "msg_steer_user",
-                    "type": "user",
-                    "time": {"created": 2003},
-                    "text": "actually do Y",
-                },
-            ],
-        ),
+        pytest.param("dead-v2", PROTOCOL_V2, PROTOCOL_V2, "original_generation_lost", id="dead-v2"),
+        pytest.param("dead-v1", PROTOCOL_V1, PROTOCOL_V1, "original_generation_lost", id="dead-v1"),
+        pytest.param("v1-to-v2", PROTOCOL_V1, PROTOCOL_V2, "cross_version_restart", id="v1-to-v2"),
+        pytest.param("unmarked-to-v2", None, PROTOCOL_V2, "cross_version_restart", id="unmarked-to-v2"),
     ],
 )
-def test_dead_v2_generation_idle_replacement_settles_unfinished_readonly(
-    case_name: str,
-    rows_asc: list[dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: When the original V2 generation is dead and the replacement is idle,
-    any unfinished turn settles read-only to a bounded terminal failure without rewriting
-    durable generation ownership, marking the replacement active, exposing steer targets,
-    calling restore_running, or replaying the prompt.
-
-    Regression: restore_active_polls unconditionally rewrote opencode_generation_id,
-    marked the idle replacement active, exposed steer, and hung forever polling it.
-    Gap: Existing restore tests did not exercise a lost generation with written user
-    attempt or unfinished V2 state against an idle replacement server.
-    """
-    rows_desc = [*reversed(rows_asc), _start_message("run task"), _reply("msg_prev", "prev", 1000)]
-    prompt_posts: list[Any] = []
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_lost", rows_desc) + [
-            ("POST", "/api/session/oc_lost/prompt", lambda _r: prompt_posts.append(1) or web.json_response({"ok": True})),
-        ]
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_lost",
-                baseline_message_ids=["msg_prev"],
-                logical_turn_id="turn_lost_1",
-            )
-            polls = {"oc_lost": poll}
-            h = _build_restore_harness(polls, client, monkeypatch)
-            write_continuity_checkpoint(
-                h.sessions, "ses_wb", "oc_lost", protocol=PROTOCOL_V2, last_completed_message_id="msg_prev"
-            )
-
-            restored = await h.agent.restore_active_polls()
-
-            assert restored == 0, case_name
-            assert poll.processing_indicator["opencode_generation_id"] == "ocg_dead_original", case_name
-            assert h.marked_active == [], case_name
-            assert h.restore_running_calls == [], case_name
-            assert h.agent._session_generations == {}, case_name
-            assert h.agent._steering_states == {}, case_name
-            assert h.agent.additional_steer_targets("ses_wb") == [], case_name
-            assert h.agent._active_requests == {}, case_name
-            assert prompt_posts == [], case_name
-            assert len(h.failures_emitted) == 1, case_name
-            assert h.results_emitted == [], case_name
-            assert len(h.fail_turn_calls) == 1, case_name
-            assert h.fail_turn_calls[0][1]["reason"] == "original_generation_lost", case_name
-            assert h.removed == ["oc_lost"], case_name
-            assert all(b.released for b in h.runtime.bindings), case_name
-
-    asyncio.run(_run())
-
-
-def test_dead_v2_generation_idle_replacement_delivers_offline_error_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: An offline-completed assistant error on a lost generation is delivered
-    once via emit_backend_failure read-only without rewriting ownership or marking active.
-
-    Regression: Terminal assistant errors must be classified as completed-while-offline
-    even if finish is absent or tool-calls, and delivered once.
-    Gap: Offline error settlement on a replacement generation had no boundary coverage.
-    """
-    rows_desc = [
-        {
-            "id": "msg_err",
-            "type": "assistant",
-            "time": {"created": 2001, "completed": 2002},
-            "error": {"name": "ProviderError", "data": {"message": "upstream 503"}},
-            "content": [],
-        },
-        _start_message("run task"),
-    ]
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_err", rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_err",
-                baseline_message_ids=[],
-            )
-            polls = {"oc_err": poll}
-            h = _build_restore_harness(polls, client, monkeypatch)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert poll.processing_indicator["opencode_generation_id"] == "ocg_dead_original"
-            assert h.marked_active == []
-            assert h.results_emitted == []
-            assert len(h.failures_emitted) == 1
-            assert "upstream 503" in str(h.failures_emitted[0][0])
-            assert h.removed == ["oc_err"]
-
-    asyncio.run(_run())
-
-
-def test_dead_generation_replacement_unknown_status_defers_without_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: If a replacement server cannot read status/messages transiently,
-    restore defers without rewriting durable ownership, marking active, exposing steer,
-    or retiring the poll.
-
-    Regression: Unknown status on a replacement must neither settle prematurely nor
-    promote the replacement as owner.
-    Gap: Replacement status-read failure path had no boundary test.
-    """
-    async def _run() -> None:
-        routes = [
-            ("GET", "/api/session/oc_unk/message", lambda _r: web.json_response({"data": [], "cursor": {}})),
-            ("GET", "/api/session/active", lambda _r: web.Response(status=503, text="starting")),
-            ("GET", "/api/session/oc_unk/inbox", lambda _r: web.json_response({"data": []})),
-        ]
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_unk",
-            )
-            polls = {"oc_unk": poll}
-            h = _build_restore_harness(polls, client, monkeypatch)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert poll.processing_indicator["opencode_generation_id"] == "ocg_dead_original"
-            assert h.marked_active == []
-            assert h.restore_running_calls == []
-            assert h.removed == []
-            assert h.agent._polls_awaiting_restore == {"oc_unk"}
-            assert all(b.released for b in h.runtime.bindings)
-
-    asyncio.run(_run())
-
-
-def test_v1_dead_generation_idle_replacement_and_adopted_live_v1_compatibility(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: V1 restoration preserves both: (1) read-only bounded settlement when
-    the original V1 generation died and the replacement is idle, and (2) live polling
-    with no false idle when the original V1 generation is still alive and busy.
-
-    Regression: F3 changes must preserve V1 compatibility and never falsely mark a
-    live busy adopted process idle.
-    Gap: V1 dead-vs-live restoration parity after F3 was not covered.
-    """
-    async def _run() -> None:
-        # 1) V1 dead generation + idle replacement + written user attempt -> read-only interrupted settlement.
-        v1_dead_replacement = _FakeV1Server(
-            "ocg_v1_fresh",
-            [
-                {
-                    "info": {"id": "u_v1", "role": "user", "time": {}},
-                    "parts": [{"id": ATTEMPT_PART_ID, "type": "text", "text": "hi"}],
-                }
-            ],
-            {"type": "idle"},
-        )
-        poll_dead = _make_poll(
-            opencode_session_id="oc_v1_dead",
-            generation_id="ocg_v1_dead",
-            attempt_id=ATTEMPT_ID,
-            logical_turn_id="turn_v1_dead",
-        )
-        h_dead = _build_restore_harness({"oc_v1_dead": poll_dead}, v1_dead_replacement, monkeypatch)
-        assert await h_dead.agent.restore_active_polls() == 0
-        assert poll_dead.processing_indicator["opencode_generation_id"] == "ocg_v1_dead"
-        assert h_dead.marked_active == []
-        assert h_dead.restore_running_calls == []
-        assert len(h_dead.failures_emitted) == 1
-        assert h_dead.removed == ["oc_v1_dead"]
-
-        # 2) V1 adopted live generation + busy status + user-only message -> live poll, no false idle, explicit stop works.
-        v1_live = _FakeV1Server(
-            "ocg_v1_live",
-            [
-                {
-                    "info": {"id": "u_v1_live", "role": "user", "time": {}},
-                    "parts": [{"id": ATTEMPT_PART_ID, "type": "text", "text": "still running"}],
-                }
-            ],
-            {"type": "busy"},
-        )
-        poll_live = _make_poll(
-            opencode_session_id="oc_v1_live",
-            generation_id="ocg_v1_live",
-            attempt_id=ATTEMPT_ID,
-            logical_turn_id="turn_v1_live",
-        )
-        polls_live = {"oc_v1_live": poll_live}
-        h_live = _build_restore_harness(polls_live, v1_live, monkeypatch)
-        restored = await h_live.agent.restore_active_polls()
-        assert restored == 1
-        assert h_live.marked_active == [("ocg_v1_live", "oc_v1_live")]
-        assert h_live.restore_running_calls == ["ses_wb"]
-        assert len(h_live.agent.additional_steer_targets("ses_wb")) == 1
-        assert h_live.failures_emitted == []
-        assert h_live.removed == []
-
-        # Explicit stop on the restored live V1 turn aborts the adopted server, retires the poll, and emits STOPPED.
-        stop_req = AgentRequest(
-            context=MessageContext(user_id="u1", channel_id="c1", platform="avibe"),
-            message="/stop",
-            user_message="/stop",
-            working_path="/tmp/work",
-            base_session_id="ses_wb",
-            composite_session_id="avibe::ses_wb",
-            session_key="avibe::ses_wb",
-        )
-        stopped = await h_live.agent.handle_stop(stop_req)
-        assert stopped is True
-        assert v1_live.aborted == ["oc_v1_live"]
-        assert "oc_v1_live" in h_live.removed
-        assert any(isinstance(o, TurnEnd) and o.outcome == TurnOutcome.STOPPED for o in h_live.outputs_emitted)
-        # Subsequent restart restore sees no active poll.
-        assert await h_live.agent.restore_active_polls() == 0
-
-    asyncio.run(_run())
-
-
-def test_adopted_live_v2_idle_unfinished_reconciles_boundedly_without_hang(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: Even when the adopted original V2 process is still alive, if it is idle
-    with written user input and no assistant reply, restore enters bounded idle
-    reconciliation and terminates cleanly rather than polling forever.
-
-    Regression: reconcile_after_message_ids was None when last_completed_assistant_index == -1
-    and status was idle, causing an infinite poll loop on written-user-only sessions.
-    Gap: Existing restore tests did not cover an adopted idle process with start_attempt_found
-    and no assistant reply.
-    """
-    rows_desc = [_start_message("run task")]
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_adopted_idle", rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_same") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_adopted_idle",
-                baseline_message_ids=[],
-                generation_id="ocg_same",
-                attempt_id=ATTEMPT_ID,
-            )
-            h = _build_restore_harness({"oc_adopted_idle": poll}, client, monkeypatch)
-
-            restored = await h.agent.restore_active_polls()
-            assert restored == 1
-            task = h.agent._active_requests["ses_wb"]
-            await asyncio.wait_for(task, timeout=2.0)
-            assert len(h.failures_emitted) == 1
-            assert "NativeSessionEndedBeforeResult" in str(h.failures_emitted[0][0])
-            assert h.removed == ["oc_adopted_idle"]
-
-    asyncio.run(_run())
-
-
-def test_baseline_unfinished_assistant_does_not_block_offline_completed_delivery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: An unfinished baseline assistant from an earlier interrupted turn
-    must not set has_in_progress and block read-only delivery of a completed current
-    turn on an idle replacement generation.
-
-    Regression: Checking time.completed before baseline_message_ids membership let a
-    historical incomplete baseline assistant misclassify a completed reply as interrupted.
-    Gap: Existing offline-completed test had only completed baseline messages.
-    """
-    rows_desc = [
-        _reply("msg_curr_done", "Current completed reply", 2001),
-        _start_message("new prompt"),
-        {
-            "id": "msg_prev_unfinished",
-            "type": "assistant",
-            "time": {"created": 1000},
-            "content": [{"type": "text", "text": "abandoned partial"}],
-        },
-    ]
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_base_partial", rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_base_partial",
-                baseline_message_ids=["msg_prev_unfinished"],
-            )
-            h = _build_restore_harness({"oc_base_partial": poll}, client, monkeypatch)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert [txt for txt, _ in h.results_emitted] == ["Current completed reply"]
-            assert h.failures_emitted == []
-            assert h.removed == ["oc_base_partial"]
-
-    asyncio.run(_run())
-
-
-def test_interrupted_failure_id_scopes_to_turn_or_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: Separate interrupted turns on the same native OpenCode session emit
-    distinct failure_ids scoped to logical_turn_id (or delivery_start_attempt_id),
-    while retries of the same interrupted turn keep the same failure_id.
-
-    Regression: Using lost-generation:{session_id} caused MessageOutput idempotency
-    to suppress a second interruption notice on the same native session.
-    Gap: Existing interruption tests only checked failure count, not per-turn failure_id.
-    """
-    rows_desc = [_start_message("run task")]
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_shared", rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll_t1 = _make_poll(
-                opencode_session_id="oc_shared",
-                generation_id="ocg_dead_1",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id="turn_interrupted_1",
-            )
-            h1 = _build_restore_harness({"oc_shared": poll_t1}, client, monkeypatch)
-            await h1.agent.restore_active_polls()
-            fid_1 = h1.failures_emitted[0][1]["failure_id"]
-
-            poll_t2 = _make_poll(
-                opencode_session_id="oc_shared",
-                generation_id="ocg_dead_2",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id="turn_interrupted_2",
-            )
-            h2 = _build_restore_harness({"oc_shared": poll_t2}, client, monkeypatch)
-            await h2.agent.restore_active_polls()
-            fid_2 = h2.failures_emitted[0][1]["failure_id"]
-
-            poll_attempt_only = _make_poll(
-                opencode_session_id="oc_shared",
-                generation_id="ocg_dead_3",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id=None,
-            )
-            h3 = _build_restore_harness({"oc_shared": poll_attempt_only}, client, monkeypatch)
-            await h3.agent.restore_active_polls()
-            fid_3 = h3.failures_emitted[0][1]["failure_id"]
-
-            assert fid_1 == "lost-generation:oc_shared:turn_interrupted_1"
-            assert fid_2 == "lost-generation:oc_shared:turn_interrupted_2"
-            assert fid_3 == f"lost-generation:oc_shared:{ATTEMPT_ID}"
-            assert len({fid_1, fid_2, fid_3}) == 3
-
-    asyncio.run(_run())
-
-
-def test_offline_completed_reconciles_unaccepted_start_before_retiring_poll(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: When the controller crashed before persisting start acceptance on a
-    durable Turn and the original OpenCode generation completed the reply offline,
-    read-only restoration reconciles start acceptance (without assigning execution
-    ownership to the replacement) before delivering the reply, and preserves the poll
-    if start acceptance or durable terminal settlement cannot be confirmed.
-
-    Regression: Retiring the poll before confirming durable start acceptance and
-    terminal settlement caused _terminalize_durable_turn to reject with
-    start_acceptance_unproven and strand the durable Turn.
-    Gap: Existing offline-completed tests used a stub session_turns without durable
-    start-acceptance or terminal-settlement checks.
-    """
-    rows_desc = [
-        _reply("msg_done", "Offline answer", 2001),
-        _start_message("run task"),
-    ]
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_unacc", rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            # Case 1: schedule_native_start succeeds and durable Turn transitions starting -> active -> completed.
-            durable_state = {"state": "starting", "start_receipt_outcome": None}
-            start_calls: list[dict[str, Any]] = []
-
-            poll = _make_poll(
-                opencode_session_id="oc_unacc",
-                logical_turn_id="turn_unacc_1",
-            )
-            h = _build_restore_harness({"oc_unacc": poll}, client, monkeypatch)
-
-            def _schedule_start(ctx, *, backend, runtime_key, runtime_turn_id):
-                start_calls.append(
-                    {"ctx": ctx, "backend": backend, "runtime_key": runtime_key, "runtime_turn_id": runtime_turn_id}
-                )
-                durable_state["state"] = "active"
-                durable_state["start_receipt_outcome"] = "accepted"
-                return None
-
-            async def _read_status(_turn_id: str):
-                return (durable_state["state"], durable_state["start_receipt_outcome"])
-
-            async def _emit_and_terminalize(_ctx, txt, **kw):
-                assert durable_state["start_receipt_outcome"] == "accepted"
-                h.results_emitted.append((txt, kw))
-                durable_state["state"] = "completed"
-
-            h.agent.controller.session_turns.schedule_native_start = _schedule_start
-            h.agent.controller.session_turns.read_turn_status_async = _read_status  # type: ignore[method-assign]
-            h.agent.emit_result_message = _emit_and_terminalize  # type: ignore[method-assign]
-
-            assert await h.agent.restore_active_polls() == 0
-            assert len(start_calls) == 1
-            assert start_calls[0]["backend"] == "opencode"
-            assert start_calls[0]["runtime_turn_id"] == "oc_unacc"
-            assert [txt for txt, _ in h.results_emitted] == ["Offline answer"]
-            assert h.removed == ["oc_unacc"]
-            assert poll.processing_indicator["opencode_generation_id"] == "ocg_dead_original"
-            assert h.marked_active == []
-            assert h.agent._steering_states == {}
-
-            # Case 2: start acceptance stays unproven -> defers without delivering or deleting poll.
-            poll2 = _make_poll(
-                opencode_session_id="oc_unacc",
-                logical_turn_id="turn_unacc_2",
-            )
-            h2 = _build_restore_harness({"oc_unacc": poll2}, client, monkeypatch)
-            h2.agent.controller.session_turns.schedule_native_start = lambda *_a, **_k: None
-            h2.agent.controller.session_turns.read_turn_status_async = AsyncMock(return_value=("starting", None))  # type: ignore[method-assign]
-
-            assert await h2.agent.restore_active_polls() == 0
-            assert h2.results_emitted == []
-            assert h2.removed == []
-            assert h2.agent._polls_awaiting_restore == {"oc_unacc"}
-
-            # Case 3: durable Turn remains active after delivery -> poll is preserved instead of deleted.
-            poll3 = _make_poll(
-                opencode_session_id="oc_unacc",
-                logical_turn_id="turn_unacc_3",
-            )
-            h3 = _build_restore_harness({"oc_unacc": poll3}, client, monkeypatch)
-            h3.agent.controller.session_turns.schedule_native_start = lambda *_a, **_k: None
-            h3.agent.controller.session_turns.read_turn_status_async = AsyncMock(return_value=("active", "accepted"))  # type: ignore[method-assign]
-
-            assert await h3.agent.restore_active_polls() == 0
-            assert [txt for txt, _ in h3.results_emitted] == ["Offline answer"]
-            assert h3.removed == []
-            assert h3.agent._polls_awaiting_restore == {"oc_unacc"}
-
-    asyncio.run(_run())
-
-
-def test_readonly_settlement_fences_successor_until_poll_removed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: Read-only settlement holds the per-session lock across delivery,
-    acknowledgement cleanup, durable confirmation, and off-loop poll deletion so a
-    successor Turn admitted by terminal delivery waits for cleanup and never has its
-    newly persisted active poll deleted.
-
-    Regression: Without holding the session lock, _resume_delivered_terminal could
-    start a successor on the same native session before remove_active_poll ran, and
-    unconditional poll deletion wiped the successor's poll.
-    Gap: Existing read-only settlement tests did not trigger a concurrent successor
-    during terminal delivery.
-    """
-    rows_desc = [
-        _reply("msg_done_succ", "Done before successor", 2001),
-        _start_message("run task"),
-    ]
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_succ", rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            old_poll = _make_poll(
-                opencode_session_id="oc_succ",
-                logical_turn_id="turn_old",
-            )
-            successor_poll = _make_poll(
-                opencode_session_id="oc_succ",
-                generation_id="ocg_fresh_replacement",
-                attempt_id="atm_" + ("ef56ab78" * 4),
-                logical_turn_id="turn_successor",
-            )
-            polls = {"oc_succ": old_poll}
-            h = _build_restore_harness(polls, client, monkeypatch)
-            events: list[str] = []
-            successor_tasks: list[asyncio.Task[None]] = []
-
-            async def _successor_start() -> None:
-                lock = h.agent._session_manager.get_session_lock("ses_wb")
-                async with lock:
-                    events.append("successor_persisted_poll")
-                    polls["oc_succ"] = successor_poll
-
-            orig_remove = h.sessions.remove_active_poll
-
-            def _tracked_remove(sid: str) -> None:
-                events.append("old_poll_removed")
-                orig_remove(sid)
-
-            h.sessions.remove_active_poll = _tracked_remove  # type: ignore[method-assign]
-
-            async def _emit_and_trigger_successor(_ctx, txt, **kw):
-                events.append("old_result_emitted")
-                h.results_emitted.append((txt, kw))
-                successor_tasks.append(asyncio.create_task(_successor_start()))
-                await asyncio.sleep(0.02)
-
-            h.agent.emit_result_message = _emit_and_trigger_successor  # type: ignore[method-assign]
-
-            assert await h.agent.restore_active_polls() == 0
-            assert len(successor_tasks) == 1
-            await successor_tasks[0]
-
-            assert events == ["old_result_emitted", "old_poll_removed", "successor_persisted_poll"]
-            assert polls.get("oc_succ") is successor_poll
-
-    asyncio.run(_run())
-
-
-# Start delivery and cancellation
-
-
-async def test_start_refused_as_unwritten_keeps_active_poll(managers, monkeypatch):
-    """Retiring a start that has already been accepted would strand the session."""
-    turns, _, engine, _, _ = managers
-    _seed_durable_turn_with_steer(
-        turns, engine, session_id="ses_fsm", turn_id="turn_accepted", oc_sid="oc_accepted",
-        init_delivery_id="initial", steer_delivery_id="follow", steer_attempt_id="atm_" + "12345678" * 4,
-        steer_text="unused",
-    )
-    with engine.connect() as conn:
-        attempt = delivery_store.get_turn(conn, "turn_accepted")["start_attempt_id"]
-    async with _loopback_v2_client(_idle_routes("oc_accepted", []), generation_id="ocg_replacement") as client:
-        poll = _make_poll(opencode_session_id="oc_accepted", base_session_id="ses_fsm",
-                          attempt_id=attempt, logical_turn_id="turn_accepted")
-        poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
-        h = _build_restore_harness({"oc_accepted": poll}, client, monkeypatch, session_turns=turns)
-        assert await h.agent._reconcile_readonly_start_acceptance(
-            poll, logical_turn_id="turn_accepted", start_attempt_id=attempt, start_attempt_found=True,
-        )
-        assert await h.agent.restore_active_polls() == 0
-        assert not h.removed
-        assert "oc_accepted" in h.agent._polls_awaiting_restore
-
-
-@pytest.mark.parametrize("writer,has_user,expect_not_written", [
-    pytest.param(None, True, False, id="legacy-user-without-attempt-proof"),
-    pytest.param(PROTOCOL_V1, False, True, id="unwritten-v1"),
-    pytest.param(PROTOCOL_V2, False, True, id="unwritten-v2-stale-v1-checkpoint"),
-])
-async def test_missing_start_requires_negative_evidence(managers, monkeypatch, writer, has_user, expect_not_written):
-    """A missing V1 part in migrated history is not proof that OpenCode never received the input."""
-    turns, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        _set_opencode_session(conn, "ses_fsm")
-        _claim_start(conn, turns, "ses_fsm", "turn_start", "initial", "run task")
-        attempt = delivery_store.get_turn(conn, "turn_start")["start_attempt_id"]
-    rows = [{"id": "msg_v1_only_user", "type": "user", "time": {"created": 2000}, "text": "run task"}] if has_user else []
-    async with _loopback_v2_client(_idle_routes("oc_start", rows), generation_id="ocg_replacement") as client:
-        poll = _make_poll(opencode_session_id="oc_start", base_session_id="ses_fsm",
-                          attempt_id=attempt, logical_turn_id="turn_start")
-        h = _build_restore_harness({"oc_start": poll}, client, monkeypatch, session_turns=turns)
-        if writer:
-            poll.processing_indicator["opencode_protocol"] = writer
-            h.agent._restored_poll_continuity_checkpoint = lambda _: {"protocol": PROTOCOL_V1}
-        retire = AsyncMock(wraps=turns.reconcile_start_attempt_not_written)
-        monkeypatch.setattr(turns, "reconcile_start_attempt_not_written", retire)
-        assert await h.agent.restore_active_polls() == 0
-        assert h.removed == ["oc_start"]
-        if expect_not_written:
-            retire.assert_awaited_once_with("turn_start", attempt, backend="opencode")
-        else:
-            retire.assert_not_awaited()
-            assert len(h.failures_emitted) == 1
-
-
-def test_inbox_only_start_cancels_and_requeues_unaccepted_start(
+async def test_dead_or_cross_version_restore_cancels_own_inbox_and_fails_turn(
     managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: When a start attempt is found only in V2 /inbox (unconsumed) on a
-    dead+idle V2 generation while the Turn is still 'starting', restore cancels that
-    exact inbox item, verifies absence from /inbox and /message, and retires via
-    reconcile_start_attempt_not_written so the start delivery is requeued cleanly.
-
-    Regression: Inbox-only starts were materialized and settled as interrupted with
-    no human retry message instead of cancelling the inbox item and requeuing.
-    Gap: No existing test exercised an inbox-only start on a dead+idle V2 replacement.
-    """
-
-    session_turns, _other, engine, _engine_b, _starts = managers
+    monkeypatch,
+    tmp_path,
+    case,
+    poll_protocol,
+    server_protocol,
+    expected_reason,
+):
+    turns, _, engine, _, _starts = managers
     session_id = "ses_fsm"
-    turn_id = "turn_r3_inbox_start_1"
-    start_inbox_id = ATTEMPT_MSG_ID
-
-    with engine.begin() as conn:
-        _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, "del_init_ibs_1", "inbox only start")
-        turn_row = delivery_store.get_turn(conn, turn_id)
-        assert turn_row is not None
-        start_attempt_id = str(turn_row["start_attempt_id"])
-        start_inbox_id = "msg_" + start_attempt_id.removeprefix("atm_")
-
-    inbox_state = [
-        {"id": start_inbox_id, "payload": {"metadata": {"avibeAttempt": start_attempt_id}}}
-    ]
-    deleted_ids: list[str] = []
-
-    async def _delete_inbox(request: web.Request) -> web.Response:
-        iid = request.match_info["inbox_id"]
-        deleted_ids.append(iid)
-        inbox_state[:] = [item for item in inbox_state if item.get("id") != iid]
-        return web.Response(status=204)
-
-    async def _run() -> None:
-        routes = _idle_routes("oc_ibs_1", [], inbox=inbox_state) + [
-            ("DELETE", "/api/session/oc_ibs_1/inbox/{inbox_id}", _delete_inbox),
-        ]
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_rep") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_ibs_1",
-                base_session_id=session_id,
-                generation_id="ocg_dead_orig",
-                attempt_id=start_attempt_id,
-                logical_turn_id=turn_id,
-            )
-            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
-            h = _build_restore_harness({"oc_ibs_1": poll}, client, monkeypatch, session_turns=session_turns)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert deleted_ids == [start_inbox_id]
-            assert inbox_state == []
-            assert h.removed == ["oc_ibs_1"]
-            assert h.failures_emitted == []
-            with engine.connect() as conn:
-                init_row = delivery_store.get_delivery(conn, "del_init_ibs_1")
-            assert init_row is not None and init_row["state"] in {"queued", "claimed"}
-
-    asyncio.run(_run())
-
-
-def test_claimed_initial_delivery_records_pending_cancellation(managers):
-    """The initial delivery can still be claimed when cancellation intent must be persisted."""
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = "turn_r3_unw_v1_ckpt"
-
-    with engine.begin() as conn:
-        _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, "del_init_uv1_1", "unwritten v1 start")
-        t = delivery_store.get_turn(conn, turn_id)
-        assert t is not None
-        start_aid = str(t["start_attempt_id"])
-        updated = delivery_store.record_steer_inbox_cancellation(
-            conn,
-            turn_id=turn_id,
-            attempt_id=start_aid,
-            disposition="pending_delete",
-            inbox_id="msg_claimed_1",
-        )
-        assert len(updated) == 1
-        assert delivery_store.has_pending_inbox_cancellation(
-            conn, turn_id=turn_id, attempt_id=start_aid
-        ) is True
-
-
-def test_accepted_inbox_only_start_crash_after_delete_resumes_interrupted_settlement(
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: When an inbox-only start is already durably accepted (Turn 'active'),
-    restore persists pending_delete BEFORE DELETE /inbox/:id. If a crash or transient
-    history-read failure occurs after DELETE, the next restore (now seeing empty
-    /inbox and empty /message) recognizes the recorded cancellation intent, finalizes
-    undelivered_cancelled, settles the Turn as interrupted with the explicit resend
-    notice, and retires the poll instead of wedging in missing_start forever.
-
-    Regression: Without pre-DELETE intent on accepted starts, retry after DELETE
-    entered missing_start -> reconcile_start_attempt_not_written refused -> poll
-    wedged forever blocking subsequent turns.
-    Gap: Existing inbox-only start test only covered unaccepted ('starting') starts.
-    """
-    import json
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = "turn_r3_acc_start_retry_1"
-
-    with engine.begin() as conn:
-        _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, "del_init_asr_1", "accepted inbox only start")
-        turn_row = delivery_store.get_turn(conn, turn_id)
-        assert turn_row is not None
-        start_attempt_id = str(turn_row["start_attempt_id"])
-        start_inbox_id = "msg_" + start_attempt_id.removeprefix("atm_")
-
-    inbox_state = [
-        {"id": start_inbox_id, "payload": {"metadata": {"avibeAttempt": start_attempt_id}}}
-    ]
-    pre_delete_dispositions: list[str] = []
-    fail_next_message_read = False
-
-    async def _message_handler(_req: web.Request) -> web.Response:
-        nonlocal fail_next_message_read
-        if fail_next_message_read:
-            fail_next_message_read = False
-            return web.Response(status=500, text="crash after accepted start delete")
-        return web.json_response({"data": [], "cursor": {}})
-
-    async def _delete_inbox(request: web.Request) -> web.Response:
-        nonlocal fail_next_message_read
-        with engine.connect() as conn:
-            row = delivery_store.get_delivery(conn, "del_init_asr_1")
-        events = json.loads(row["delivery_history_json"])["events"] if row else []
-        pre_delete_dispositions.extend(
-            str(ev.get("disposition"))
-            for ev in events
-            if ev.get("kind") == "steer_inbox_cancellation"
-        )
-        iid = request.match_info["inbox_id"]
-        inbox_state[:] = [item for item in inbox_state if item.get("id") != iid]
-        fail_next_message_read = True
-        return web.Response(status=204)
-
-    async def _run() -> None:
-        routes = [
-            ("GET", "/api/session/oc_asr_1/message", _message_handler),
-            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
-            ("GET", "/api/session/oc_asr_1/inbox", lambda _r: web.json_response({"data": list(inbox_state)})),
-            ("DELETE", "/api/session/oc_asr_1/inbox/{inbox_id}", _delete_inbox),
-        ]
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_rep") as client:
-            poll = _make_poll(
-                opencode_session_id="oc_asr_1",
-                base_session_id=session_id,
-                generation_id="ocg_dead_orig",
-                attempt_id=start_attempt_id,
-                logical_turn_id=turn_id,
-            )
-            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
-            h = _build_restore_harness({"oc_asr_1": poll}, client, monkeypatch, session_turns=session_turns)
-            # Materialize start acceptance so Turn is 'active' before restore runs.
-            assert await h.agent._reconcile_readonly_start_acceptance(
-                poll,
-                logical_turn_id=turn_id,
-                start_attempt_id=start_attempt_id,
-                start_attempt_found=True,
-            )
-
-            # Pass 1 records pending_delete before DELETE, then hits transient 500 -> deferred.
-            assert await h.agent.restore_active_polls() == 0
-            assert pre_delete_dispositions == ["pending_delete"]
-            assert inbox_state == []
-            assert h.removed == []
-
-            # Pass 2 sees empty inbox & history -> resumes interrupted settlement via recorded intent.
-            assert await h.agent.restore_active_polls() == 0
-            assert h.removed == ["oc_asr_1"]
-            assert h.results_emitted == []
-            assert len(h.failures_emitted) == 1
-            assert "not delivered" in str(h.failures_emitted[0])
-
-            with engine.connect() as conn:
-                final_turn = delivery_store.get_turn(conn, turn_id)
-                final_init = delivery_store.get_delivery(conn, "del_init_asr_1")
-            assert final_turn is not None and final_turn["state"] == "terminal"
-            assert final_init is not None and final_init["state"] == "accepted"
-            cancel_events = [
-                ev
-                for ev in json.loads(final_init["delivery_history_json"])["events"]
-                if ev.get("kind") == "steer_inbox_cancellation"
-            ]
-            assert [ev["disposition"] for ev in cancel_events] == [
-                "pending_delete",
-                "undelivered_cancelled",
-            ]
-
-    asyncio.run(_run())
-
-
-# Follow-up delivery, cancellation and retry
-
-
-@pytest.mark.parametrize("mode", ["completed", "interrupted"])
-def test_readonly_settlement_reconciles_unresolved_steer_before_retiring_poll(
-    mode: str,
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: Before retiring a read-only completed or interrupted Turn on an idle
-    replacement, restore reconciles unresolved steering/reconciling_steer deliveries
-    from native message history, materializing proven accepted steers into the Avibe
-    transcript without assigning execution ownership to the replacement.
-
-    Regression: _terminalize_durable_turn leaves steering/reconciling_steer rows
-    untouched, and retiring the poll without reconciling them caused subsequent
-    _recover_steer_attempts to see reconciliation_target_unavailable and fence queued work.
-    Gap: Existing F3 tests did not seed unresolved durable steer deliveries.
-    """
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = f"turn_steer_{mode}"
-    steer_attempt_id = "atm_" + ("99887766" * 4)
-    steer_msg_id = "msg_" + ("99887766" * 4)
-
-    with engine.begin() as conn:
-        _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, f"del_init_{mode}", "initial task")
-        steer_delivery = _insert_steer(
-            conn, session_id, turn_id, f"del_steer_{mode}", "follow up steer",
-            attempt_id=steer_attempt_id, native_turn=f"opencode:oc_steer_{mode}:ocg_dead_original",
-            state="steering",
-        )
-        assert steer_delivery["state"] == "steering"
-
-    rows_desc = [
-        {
-            "id": steer_msg_id, "type": "user", "time": {"created": 2500},
-            "text": "follow up steer", "metadata": {"avibeAttempt": steer_attempt_id},
-        },
-        _start_message("initial task"),
-    ]
-    if mode == "completed":
-        rows_desc.insert(0, _reply("msg_asst_after_steer", "Answered with steer", 3001))
-
-    async def _run() -> None:
-        oc_sid = f"oc_steer_{mode}"
-        routes = _idle_routes(oc_sid, rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll = _make_poll(opencode_session_id=oc_sid, base_session_id=session_id, logical_turn_id=turn_id)
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
-            if mode == "completed":
-                _complete_on_emit(h, session_turns, turn_id)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert poll.processing_indicator["opencode_generation_id"] == "ocg_dead_original"
-            assert h.marked_active == []
-            assert h.agent._steering_states == {}
-            assert h.removed == [oc_sid]
-
-            with engine.connect() as conn:
-                final_turn = delivery_store.get_turn(conn, turn_id)
-                final_steer = delivery_store.get_delivery(conn, f"del_steer_{mode}")
-                unresolved = [
-                    row
-                    for row in delivery_store.unresolved_deliveries(conn, session_id)
-                    if row["state"] in {"steering", "reconciling_steer"}
-                ]
-            assert final_turn is not None
-            assert final_turn["state"] == "terminal"
-            assert final_turn["native_turn_id"] is None
-            assert final_steer is not None
-            assert final_steer["state"] == "accepted"
-            assert bool(final_steer.get("message_id"))
-            assert unresolved == []
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize("mode", ["completed", "interrupted"])
-def test_dead_v2_unwritten_steer_requeues_without_deadlock(
-    mode: str,
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: When the original V2 generation is gone and the idle replacement
-    returns complete negative evidence (valid empty /inbox and complete /message
-    without the steer attempt), an unwritten in-flight steer settles via NOT_ACTIVE
-    into queued (not reconciling_steer deadlock), allowing offline-completed delivery
-    or interrupted settlement to finish and retire the poll.
-
-    Regression: _reconcile_readonly_steer_attempts returned UNKNOWN on absent V2
-    attempts, wedging restore_active_polls, active_polls, and the durable Turn forever.
-    Gap: Existing F3 steer tests only seeded attempts present in /message.
-    """
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = f"turn_unwritten_{mode}"
-    oc_sid = f"oc_unw_{mode}"
-    unwritten_steer_id = "atm_" + ("22334455" * 4)
-
-    _seed_durable_turn_with_steer(
-        session_turns,
-        engine,
-        session_id=session_id,
-        turn_id=turn_id,
-        oc_sid=oc_sid,
-        init_delivery_id=f"del_init_unw_{mode}",
-        steer_delivery_id=f"del_steer_unw_{mode}",
-        steer_attempt_id=unwritten_steer_id,
-        steer_text="never reached opencode",
-    )
-
-    rows_desc = [_start_message("initial task")]
-    if mode == "completed":
-        rows_desc.insert(0, _reply("msg_unw_done", "Offline reply", 2001))
-
-    async def _run() -> None:
-        routes = _idle_routes(oc_sid, rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            poll = _make_poll(opencode_session_id=oc_sid, base_session_id=session_id, logical_turn_id=turn_id)
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
-            if mode == "completed":
-                _complete_on_emit(h, session_turns, turn_id)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert h.removed == [oc_sid]
-            assert oc_sid not in h.agent._polls_awaiting_restore
-            if mode == "completed":
-                assert [txt for txt, _ in h.results_emitted] == ["Offline reply"]
-            else:
-                assert len(h.failures_emitted) == 1
-
-            with engine.connect() as conn:
-                final_turn = delivery_store.get_turn(conn, turn_id)
-                final_steer = delivery_store.get_delivery(conn, f"del_steer_unw_{mode}")
-            assert final_turn is not None and final_turn["state"] == "terminal"
-            assert final_steer is not None
-            assert final_steer["state"] in {"queued", "claimed"}
-            assert final_steer["state"] != "accepted"
-
-    asyncio.run(_run())
-
-
-def test_dead_v1_unwritten_steer_requeues_without_stalling_session(
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: On a dead+idle V1-on-V1 restore, an unresolved steer absent from
-    refreshed post-baseline V1 /message history settles via NOT_ACTIVE -> queued
-    so the V1 Session delivers its completed reply and does not stall forever.
-
-    Regression: V1 restores always returned UNKNOWN for absent steers, holding the
-    completed reply and blocking every later queued input indefinitely.
-    Gap: Existing F1 tests only verified V2-on-V2 unwritten steer recovery.
-    """
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = "turn_r3_v1_unwritten_1"
-    steer_attempt_id = "atm_" + ("33445566" * 4)
-
-    _seed_durable_turn_with_steer(
-        session_turns,
-        engine,
-        session_id=session_id,
-        turn_id=turn_id,
-        oc_sid="oc_v1_unw_1",
-        init_delivery_id="del_init_v1_unw_1",
-        steer_delivery_id="del_steer_v1_unw_1",
-        steer_attempt_id=steer_attempt_id,
-        steer_text="unwritten v1 steer",
-    )
-
-    rows_desc = [
-        _reply("msg_v1_done", "V1_OFFLINE_REPLY", 2001),
-        _start_message("initial task"),
-    ]
-
-    async def _run() -> None:
-        routes = [
-            ("GET", "/api/session/oc_v1_unw_1/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
-            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
-        ]
-        async with _loopback_v2_client(routes, generation_id="ocg_v1_replacement") as client:
-            client.protocol = PROTOCOL_V1
-            poll = _make_poll(
-                opencode_session_id="oc_v1_unw_1",
-                base_session_id=session_id,
-                generation_id="ocg_v1_dead",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id=turn_id,
-            )
-            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            h = _build_restore_harness({"oc_v1_unw_1": poll}, client, monkeypatch, session_turns=session_turns)
-
-            _complete_on_emit(h, session_turns, turn_id)
-
-            assert await h.agent.restore_active_polls() == 0
-            assert h.removed == ["oc_v1_unw_1"]
-            assert [txt for txt, _ in h.results_emitted] == ["V1_OFFLINE_REPLY"]
-            with engine.connect() as conn:
-                final_turn = delivery_store.get_turn(conn, turn_id)
-                final_steer = delivery_store.get_delivery(conn, "del_steer_v1_unw_1")
-            assert final_turn is not None and final_turn["state"] == "terminal"
-            assert final_steer is not None and final_steer["state"] in {"queued", "claimed"}
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize("accepted,previous_reply,expected_states", [
-    pytest.param(False, False, {"queued", "claimed"}, id="pending-requeues"),
-    pytest.param(True, True, {"accepted"}, id="accepted-suppresses-stale-answer"),
-    pytest.param(True, False, {"accepted"}, id="accepted-without-answer"),
-])
-async def test_restore_cancels_only_its_inbox_item(managers, monkeypatch, accepted, previous_reply, expected_states):
-    """Unconsumed input must not leak to a later turn. Only unacknowledged input may requeue."""
-    turns, _, engine, _, _ = managers
-    attempt = "atm_" + "44556677" * 4
-    inbox_id = "msg_" + "44556677" * 4
-    _seed_durable_turn_with_steer(
-        turns, engine, session_id="ses_fsm", turn_id="turn_pending", oc_sid="oc_pending",
-        init_delivery_id="initial", steer_delivery_id="follow", steer_attempt_id=attempt,
-        steer_text="pending inbox steer", materialize_accepted=accepted,
-    )
-    inbox = [
-        {"id": inbox_id, "payload": {"metadata": {"avibeAttempt": attempt}}},
-        {"id": "msg_other", "payload": {"metadata": {"avibeAttempt": "atm_other"}}},
-    ]
-    deleted = []
-    rows = [_start_message("initial task")]
-    if previous_reply:
-        rows.insert(0, _reply("msg_pre_steer_done", "Pre-steer reply", 2001))
-
-    async def delete(request):
-        target = request.match_info["inbox_id"]
-        deleted.append(target)
-        inbox[:] = [item for item in inbox if item["id"] != target]
-        return web.Response(status=204)
-
-    routes = _idle_routes("oc_pending", rows, inbox=inbox)
-    routes.append(("DELETE", "/api/session/oc_pending/inbox/{inbox_id}", delete))
-    async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
-        poll = _make_poll(opencode_session_id="oc_pending", base_session_id="ses_fsm", logical_turn_id="turn_pending")
-        h = _build_restore_harness({"oc_pending": poll}, client, monkeypatch, session_turns=turns)
-        assert await h.agent.restore_active_polls() == 0
-        assert deleted == [inbox_id]
-        assert [item["id"] for item in inbox] == ["msg_other"]
-        assert h.removed == ["oc_pending"]
-        assert h.results_emitted == []
-        assert len(h.failures_emitted) == 1
-    with engine.connect() as conn:
-        turn = delivery_store.get_turn(conn, "turn_pending")
-        follow = delivery_store.get_delivery(conn, "follow")
-    assert turn["state"] == "terminal"
-    if accepted:
-        assert turn["terminal_outcome"] == "failed"
-    assert follow["state"] in expected_states
-
-
-@pytest.mark.parametrize(
-    "failure_mode",
-    ["http_500", "malformed_json", "malformed_messages", "busy_recheck", "v1_refresh_error"],
-)
-def test_unknown_malformed_busy_race_and_v1_preserve_safety_without_blind_replay(
-    failure_mode: str,
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contract: On HTTP errors, malformed V2 /inbox payloads, a replacement that
-    becomes busy before in-lock settlement, or V1 protocol, restore never treats
-    missing evidence as negative proof (no NOT_ACTIVE blind replay) and preserves
-    the poll for retry.
-
-    Regression: Conflating inbox errors/malformed responses or V1 absence with
-    complete negative evidence would cause blind replay of already-sent steers.
-    Gap: Error, malformed, busy-race, and V1 negative-evidence paths were untested.
-    """
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = f"turn_safe_{failure_mode}"
-    oc_sid = f"oc_safe_{failure_mode}"
-    steer_attempt_id = "atm_" + ("aa11bb22" * 4)
-
-    _seed_durable_turn_with_steer(
-        session_turns,
-        engine,
-        session_id=session_id,
-        turn_id=turn_id,
-        oc_sid=oc_sid,
-        init_delivery_id=f"del_init_safe_{failure_mode}",
-        steer_delivery_id=f"del_steer_safe_{failure_mode}",
-        steer_attempt_id=steer_attempt_id,
-        steer_text="uncertain steer",
-    )
-
-    rows_desc = [_start_message("initial task")]
-
-    async def _run() -> None:
-        active_calls = 0
-        message_calls = 0
-
-        async def _message_handler(_req: web.Request) -> web.Response:
-            nonlocal message_calls
-            message_calls += 1
-            if failure_mode == "malformed_messages" and message_calls >= 2:
-                return web.json_response({"data": "not-a-list"})
-            if failure_mode == "v1_refresh_error" and message_calls >= 2:
-                return web.Response(status=500, text="v1 refresh failed")
-            return web.json_response({"data": rows_desc, "cursor": {}})
-
-        async def _active_handler(_req: web.Request) -> web.Response:
-            nonlocal active_calls
-            active_calls += 1
-            if failure_mode == "busy_recheck" and active_calls >= 2:
-                return web.json_response({"data": {oc_sid: {"type": "busy"}}})
-            return web.json_response({"data": {}})
-
-        async def _inbox_handler(_req: web.Request) -> web.Response:
-            if failure_mode == "http_500":
-                return web.Response(status=500, text="boom")
-            if failure_mode == "malformed_json":
-                return web.json_response({"data": "not-a-list"})
-            return web.json_response({"data": []})
-
-        routes = [
-            ("GET", f"/api/session/{oc_sid}/message", _message_handler),
-            ("GET", "/api/session/active", _active_handler),
-            ("GET", f"/api/session/{oc_sid}/inbox", _inbox_handler),
-        ]
-        async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-            client.prompt_async = AsyncMock()
-            if failure_mode == "v1_refresh_error":
-                client.protocol = PROTOCOL_V1
-            poll = _make_poll(opencode_session_id=oc_sid, base_session_id=session_id, logical_turn_id=turn_id)
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
-
-            assert await h.agent.restore_active_polls() == 0
-            client.prompt_async.assert_not_called()
-            assert h.removed == []
-            assert oc_sid in h.agent._polls_awaiting_restore
-
-            with engine.connect() as conn:
-                final_steer = delivery_store.get_delivery(conn, f"del_steer_safe_{failure_mode}")
-            assert final_steer is not None
-            assert final_steer["state"] in {"steering", "reconciling_steer"}
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize("consumed_at", ["inbox_read", "delete"])
-async def test_consumed_steer_invalidates_previous_answer(managers, monkeypatch, consumed_at):
-    """Consumption can win before GET inbox or while deleting. Neither allows replay or stale completion."""
-    turns, _, engine, _, _ = managers
-    attempt = "atm_" + "11223344" * 4
-    message = "msg_" + "11223344" * 4
-    _seed_durable_turn_with_steer(
-        turns, engine, session_id="ses_fsm", turn_id="turn_race", oc_sid="oc_race",
-        init_delivery_id="initial", steer_delivery_id="follow", steer_attempt_id=attempt, steer_text="racing steer",
-    )
-    rows = [
-        {"id": "msg_pre", "type": "assistant", "finish": "stop", "time": {"created": 2001, "completed": 2002},
-         "parts": [{"id": "prt_a1", "type": "text", "text": "PRE_STEER_REPLY"}]},
-        _start_message("initial task"),
-    ]
-    inbox = [{"id": message, "payload": {"metadata": {"avibeAttempt": attempt}}}]
-    deleted = []
-
-    def consume():
-        inbox.clear()
-        rows.insert(0, {
-            "id": message, "type": "user", "time": {"created": 2005},
-            "text": "racing steer", "metadata": {"avibeAttempt": attempt},
-        })
-
-    async def pending(_request):
-        if consumed_at == "inbox_read" and inbox:
-            consume()
-        return web.json_response({"data": inbox})
-
-    async def delete(request):
-        deleted.append(request.match_info["inbox_id"])
-        consume()
-        return web.Response(status=404)
-
-    routes = _idle_routes("oc_race", rows, inbox_handler=pending)
-    routes.append(("DELETE", "/api/session/oc_race/inbox/{inbox_id}", delete))
-    async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
-        client.prompt_async = AsyncMock()
-        poll = _make_poll(opencode_session_id="oc_race", base_session_id="ses_fsm", logical_turn_id="turn_race")
-        h = _build_restore_harness({"oc_race": poll}, client, monkeypatch, session_turns=turns)
-        assert await h.agent.restore_active_polls() == 0
-        assert deleted == ([message] if consumed_at == "delete" else [])
-        assert not h.results_emitted and not h.removed
-        assert "oc_race" in h.agent._polls_awaiting_restore
-        with engine.connect() as conn:
-            assert delivery_store.get_delivery(conn, "follow")["state"] == "accepted"
-
-        # Fresh history shows no answer after the consumed follow-up.
-        assert await h.agent.restore_active_polls() == 0
-        assert h.removed == ["oc_race"]
-        assert not h.results_emitted
-        assert len(h.failures_emitted) == 1
-        client.prompt_async.assert_not_called()
-
-
-async def test_accepted_steer_retry_records_cancellation_without_replaying_or_delivering_stale_reply(
-    managers, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """After DELETE succeeds but verification fails, retry must not send the pre-steer reply.
-
-    The cancellation record must survive the failed read and explain the lost input to the user.
-    """
-    import json
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = "turn_r3_cancel_disp_1"
-    steer_attempt_id = "atm_" + ("778899aa" * 4)
-    steer_inbox_id = "msg_" + ("778899aa" * 4)
-
-    _seed_durable_turn_with_steer(
-        session_turns,
-        engine,
-        session_id=session_id,
-        turn_id=turn_id,
-        oc_sid="oc_r3_cd_1",
-        init_delivery_id="del_init_r3_cd_1",
-        steer_delivery_id="del_steer_r3_cd_1",
-        steer_attempt_id=steer_attempt_id,
-        steer_text="important follow-up instruction",
-        materialize_accepted=True,
-    )
-
-    rows_desc = [
-        {
-            "id": "msg_asst_pre_steer",
-            "type": "assistant",
-            "finish": "stop",
-            "time": {"created": 2001, "completed": 2002},
-            "parts": [{"id": "prt_a1", "type": "text", "text": "PRE_STEER_REPLY"}],
-        },
-        _start_message("initial task"),
-    ]
-    inbox_state = [
-        {"id": steer_inbox_id, "payload": {"metadata": {"avibeAttempt": steer_attempt_id}}}
-    ]
-    pre_delete_dispositions: list[str] = []
-    fail_next_message_read = False
-
-    async def _message_handler(_req: web.Request) -> web.Response:
-        nonlocal fail_next_message_read
-        if fail_next_message_read:
-            fail_next_message_read = False
-            return web.Response(status=500, text="crash after delete")
-        return web.json_response({"data": rows_desc, "cursor": {}})
-
-    async def _delete_inbox(request: web.Request) -> web.Response:
-        nonlocal fail_next_message_read
-        with engine.connect() as conn:
-            row = delivery_store.get_delivery(conn, "del_steer_r3_cd_1")
-        events = json.loads(row["delivery_history_json"])["events"] if row else []
-        pre_delete_dispositions.extend(
-            str(ev.get("disposition"))
-            for ev in events
-            if ev.get("kind") == "steer_inbox_cancellation"
-        )
-        iid = request.match_info["inbox_id"]
-        inbox_state[:] = [item for item in inbox_state if item.get("id") != iid]
-        fail_next_message_read = True
-        return web.Response(status=204)
-
-    routes = [
-        ("GET", "/api/session/oc_r3_cd_1/message", _message_handler),
-        ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
-        ("GET", "/api/session/oc_r3_cd_1/inbox", lambda _r: web.json_response({"data": list(inbox_state)})),
-        ("DELETE", "/api/session/oc_r3_cd_1/inbox/{inbox_id}", _delete_inbox),
-    ]
-    async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
-        client.prompt_async = AsyncMock()
-        poll = _make_poll(opencode_session_id="oc_r3_cd_1", base_session_id=session_id, logical_turn_id=turn_id)
-        h = _build_restore_harness({"oc_r3_cd_1": poll}, client, monkeypatch, session_turns=session_turns)
-
-        # Pass 1 records pending_delete BEFORE DELETE, then hits failure -> deferred.
-        assert await h.agent.restore_active_polls() == 0
-        assert pre_delete_dispositions == ["pending_delete"]
-        assert inbox_state == []
-        assert "oc_r3_cd_1" in h.agent._polls_awaiting_restore
-        assert not h.results_emitted and not h.failures_emitted
-        assert h.removed == []
-
-        # Pass 2 finalizes undelivered_cancelled and emits explicit cancellation notice.
-        assert await h.agent.restore_active_polls() == 0
-        client.prompt_async.assert_not_called()
-        assert h.removed == ["oc_r3_cd_1"]
-        assert h.results_emitted == []
-        assert len(h.failures_emitted) == 1
-        failure_args = h.failures_emitted[0]
-        assert "not delivered" in str(failure_args)
-        assert "send it again" in str(failure_args)
-
-        with engine.connect() as conn:
-            final_turn = delivery_store.get_turn(conn, turn_id)
-            final_steer = delivery_store.get_delivery(conn, "del_steer_r3_cd_1")
-        assert final_turn is not None and final_turn["state"] == "terminal"
-        assert final_steer is not None and final_steer["state"] == "accepted"
-        cancel_events = [
-            ev
-            for ev in json.loads(final_steer["delivery_history_json"])["events"]
-            if ev.get("kind") == "steer_inbox_cancellation"
-        ]
-        assert [ev["disposition"] for ev in cancel_events] == [
-            "pending_delete",
-            "undelivered_cancelled",
-        ]
-        assert cancel_events[-1]["message_id"] == final_steer["message_id"]
-        assert "recoverable_text" not in cancel_events[-1]
-
-
-@pytest.mark.parametrize("evidence", ["late", "paged", "unavailable", "successor", "offline", "send_failure"])
-def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatch, tmp_path, evidence):
-    """A lost human receipt after ordinary completion must not fence the next queued message.
-    The live poll test retains its request session, which a controller restart loses.
-    """
-    from core.services.agent_steering import SteerOutcome, result
-    from storage import message_deliveries as store
-
-    turns, restarted, engine, fresh, starts = managers
+    turn_id = f"turn_{case}"
+    oc_sid = f"oc_{case}"
+    accepted_aid = "atm_" + ("11223344" * 4)
+    pending_aid = "atm_" + ("55667788" * 4)
     attachments = _notes_attachment(engine, tmp_path)
-    sid, native, turn = "ses_fsm", "oc_prior", "turn_prior"
-    _seed_durable_turn_with_steer(
-        turns, engine, session_id=sid, turn_id=turn, oc_sid=native, init_delivery_id="initial",
-        steer_delivery_id="follow", steer_attempt_id=ATTEMPT_ID, steer_text="same", attachments=attachments,
-    )
-
-    async def run():
-        if evidence == "paged":
-            # A full usable newest page hides an exact receipt after the poll is gone.
-            cursors = []
-
-            async def history(req):
-                cursor = req.query.get("cursor")
-                cursors.append(cursor)
-                if not cursor:
-                    rows = [{"id": f"answer_{n}", "type": "assistant"} for n in range(200)]
-                    return web.json_response({"data": rows, "cursor": {"next": "older"}})
-                return web.json_response({"data": [{"id": ATTEMPT_MSG_ID, "type": "user"}],
-                                          "cursor": {"next": "unrelated"}})
-
-            routes = [
-                ("GET", f"/api/session/{native}/inbox", lambda _: web.json_response({"data": []})),
-                ("GET", f"/api/session/{native}/message", history),
-            ]
-            async with _loopback_v2_client(routes, generation_id="new") as client:
-                await recover(client)
-            assert cursors == [None, "older"]
-            return
-        server = SimpleNamespace(protocol=PROTOCOL_V1, generation_id="new", active_run_sessions=set())
-        server.list_messages = AsyncMock(return_value=[
-            {"info": {"id": ATTEMPT_MSG_ID, "role": "user"}, "parts": []},
-        ])
-        if evidence in {"unavailable", "offline", "send_failure"}:
-            server.list_messages.side_effect = TimeoutError()
-        await recover(server)
-
-    async def recover(server):
-        accepted = evidence in {"late", "paged"}
-        h = _build_restore_harness({}, server, monkeypatch)
-        agent = h.agent
-        agent.controller.session_turns = turns
-        turns.controller._session_id_from_context = lambda _ctx: sid
-        assert await agent._reconcile_readonly_start_acceptance(
-            _make_poll(opencode_session_id=native, base_session_id=sid, logical_turn_id=turn),
-            logical_turn_id=turn, start_attempt_id="atm_" + "c" * 32, start_attempt_found=True,
-        )
-        await turns._finish_steer("follow", result(SteerOutcome.UNKNOWN, reason="lost_ack"), context=None)
-        turns._terminalize_durable_turn(
-            turn, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
-            evidence={"result_text": "original"},
-        )
-        with engine.begin() as conn:
-            store.insert_delivery(
-                conn, delivery_id="later", session_id=sid, priority="p3", state="queued",
-                snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform="avibe",
-                                                author="user", source="user", text="later"),
-                dispatch_text="later",
-            )
-            assert store.ordering_head(conn, sid)["id"] == "follow"
-        agent._runtime = SimpleNamespace(current=lambda: server)
-        agent._session_manager.get_request_session = lambda _sid: None
-        agent.sessions.get_agent_session_by_id = lambda _sid: {
-            "native_session_id": "oc_other" if evidence == "successor" else native,
-            "agent_backend": "opencode", "workdir": "/tmp/work",
-        }
-        restarted.controller.agent_service = SimpleNamespace(agents={"opencode": agent}, _turn_gates={})
-        notify = restarted.controller.emit_agent_message = AsyncMock(return_value="notice")
-        # A retired input no longer participates in recovery scans. The notice
-        # must still reach a reconnecting transport or retry a failed send.
-        if evidence == "offline":
-            restarted.controller.is_im_transport_ready = lambda platform: False
-        if evidence == "send_failure":
-            restarted.LOST_TURN_RETRY_DELAYS = (0.0,)
-            notify.side_effect = [None, "notice"]
-        from sqlalchemy import update
-        from storage.models import session_turns
-        if not accepted:
-            await restarted._recover_steer_attempts(sid, service_restart=True)
-            notify.assert_not_awaited()
-        with engine.begin() as conn:
-            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
-                terminal_at="2020-01-03T01:00:10Z",
-            ))
-        obs = restarted.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())[0][0]
-        assert await restarted.recover_runtime_delivery_observation(obs)
-        assert not await restarted.recover_runtime_delivery_observation(obs)
-        with engine.connect() as conn:
-            row = store.get_delivery(conn, "follow")
-            assert row["state"] == ("accepted" if accepted else "retired")
-            assert store.get_turn(conn, turn)["state"] == "terminal"
-            if not accepted:
-                assert row["dispatch_text"] == "same"
-            assert store.get_delivery(conn, "later")["state"] in {"queued", "claimed"}
-            if not starts:
-                assert store.claimable_fifo_head(conn, sid)["id"] == "later"
-        assert all(text == "later" for _, text in starts)
-        if evidence == "successor":
-            server.list_messages.assert_not_awaited()
-        if accepted:
-            notify.assert_not_awaited()
-        else:
-            _check_unconfirmed(fresh, "follow", "same", attachments)
-            if evidence == "offline":
-                notify.assert_not_awaited()
-                restarted.controller.is_im_transport_ready = lambda platform: True
-                assert await restarted.notify_transport_ready("avibe") == 1
-            if evidence == "send_failure":
-                await asyncio.gather(*restarted._lost_turn_retry_tasks.values())
-                assert notify.await_count == 2
-            else:
-                notify.assert_awaited_once()
-            assert await restarted.notify_transport_ready("avibe") == 0
-            assert {call.kwargs["output"].idempotency_key for call in notify.await_args_list} == {
-                f"backend-failure:opencode-steer:{ATTEMPT_ID}"
-            }
-            assert "It was not resent." in notify.await_args.args[2]
-
-    asyncio.run(run())
-
-
-def test_pending_steer_lookup_seeks_target_turn(managers):
-    """An empty restore must not scan historical deliveries as the database grows."""
-    from sqlalchemy import event
-
-    turns, _, engine, *_ = managers
-    plans = []
-
-    def explain(_conn, cursor, sql, params, *_):
-        if "FROM message_deliveries" in sql:
-            plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + sql, params))
-
-    event.listen(engine, "before_cursor_execute", explain)
-    try:
-        assert asyncio.run(turns.pending_steer_ids_for_turn_async("empty")) == set()
-    finally:
-        event.remove(engine, "before_cursor_execute", explain)
-    assert len(plans) == 1 and "SEARCH message_deliveries" in plans[0] and "current_target_turn_id=?" in plans[0], plans
-
-
-# Cross-version identity and retained history
-
-
-def test_legacy_lookup_reads_wal_by_primary_key_in_the_requested_session(tmp_path, monkeypatch):
-    """The ordinary restore fixture closes its writer and cannot expose stale immutable reads or scans."""
-    import sqlite3
-    from contextlib import closing
-    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
-
-    db = _legacy_attempts(monkeypatch, tmp_path, "one", {})
-    provider = OpenCodeNativeSessionProvider()
-    traced = []
-    connect = sqlite3.connect
-
-    def reader(path, **kwargs):
-        assert path.endswith("?mode=ro") and kwargs["uri"] and kwargs["timeout"] < 1
-        conn = connect(path, **kwargs)
-        conn.set_trace_callback(traced.append)
-        return conn
-
-    with closing(connect(db)) as writer:
-        writer.execute("PRAGMA journal_mode=WAL")
-        writer.execute("INSERT INTO message VALUES ('old','one',?)", ('{"role":"user"}',))
-        writer.execute("INSERT INTO part VALUES ('part1','one','old')")
-        writer.commit()
-        monkeypatch.setattr(sqlite3, "connect", reader)
-        parts = {ATTEMPT_ID: "part1"}
-        assert provider.legacy_message_ids("/tmp/work", "one", parts) == {ATTEMPT_ID: "old"}
-        assert not provider.legacy_message_ids("/tmp/work", "two", parts)
-        assert not provider.legacy_message_ids("/other", "one", parts)
-        sql = next(stmt for stmt in traced if "FROM part" in stmt)
-        plan = [row[3] for row in writer.execute("EXPLAIN QUERY PLAN " + sql)]
-        assert len(plan) == 3 and all("SEARCH" in step and "id=?" in step for step in plan), plan
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "accepted_unpublished", "notice_refused", "post_result_read", "failed_result", "failed_baseline",
-        "old_empty_baseline", "accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof",
-    ],
-)
-def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_replay(
-    case: str,
-    tmp_path,
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A migrated start and each follow-up require their own identity, even without a writer marker."""
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    unpublished = case in {"accepted_unpublished", "notice_refused", "post_result_read", "failed_result"}
-    session_id = "ses_fsm"
-    turn_id = f"turn_r3_v1_on_v2_{case}"
-    oc_sid = f"oc_r3_v1_{case}"
-    steer_attempt_id = "atm_" + ("ccddeeff" * 4)
-
-    _seed_durable_turn_with_steer(
-        session_turns,
-        engine,
-        session_id=session_id,
-        turn_id=turn_id,
-        oc_sid=oc_sid,
-        init_delivery_id=f"del_init_r3_{case}",
-        steer_delivery_id=f"del_steer_r3_{case}",
-        steer_attempt_id=steer_attempt_id,
-        steer_text=(
-            "unmatched steer never written"
-            if case == "unknown_writer_no_start_proof"
-            else "v1 steer already consumed"
-        ),
-        materialize_accepted=case == "accepted_v1_steer" or unpublished,
-    )
-
-    if case != "unknown_writer_no_start_proof":
-        mapping = {ATTEMPT_ID: "msg_v1_init_user"}
-        if not unpublished:
-            mapping[steer_attempt_id] = "msg_v1_steer_user"
-        _legacy_attempts(monkeypatch, tmp_path, oc_sid, mapping)
-
-    # V1 history migrated to V2 has no V2 metadata.avibeAttempt on the user messages.
-    rows_desc = [
-        {
-            "id": "msg_v1_final_reply",
-            "type": "assistant",
-            "finish": "stop",
-            "time": {"created": 2005, "completed": 2006},
-            "content": [{"type": "text", "text": "V1_COMPLETED_REPLY"}],
-        },
-        {
-            "id": "msg_v1_steer_user",
-            "type": "user",
-            "time": {"created": 2002},
-            "text": "v1 steer already consumed",
-        },
-        {
-            "id": "msg_v1_init_user",
-            "type": "user",
-            "time": {"created": 2000},
-            "text": "initial task",
-        },
-    ]
-
-    # Older snapshots cannot distinguish an empty session from a failed baseline GET.
-    if case in {"failed_baseline", "old_empty_baseline"}:
-        rows_desc.extend([
-            {"id": "prior_reply", "type": "assistant", "finish": "stop",
-             "time": {"created": 1001, "completed": 1002}, "content": [{"type": "text", "text": "OLD"}]},
-            {"id": "prior_user", "type": "user", "time": {"created": 1000}, "text": "initial task"},
-        ])
-    if unpublished:
-        rows_desc.pop(1)
-
-    async def _run() -> None:
-        routes = _idle_routes(oc_sid, rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_v2_replacement") as client:
-            poll = _make_poll(
-                opencode_session_id=oc_sid,
-                base_session_id=session_id,
-                generation_id="ocg_dead_v1_original",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id=turn_id,
-            )
-            if case != "unknown_writer_no_start_proof":
-                poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            if case == "failed_baseline":
-                poll.processing_indicator["opencode_baseline_unavailable"] = True
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
-            # Mark initial start already accepted (active turn) as in a mid-turn upgrade.
-            assert await h.agent._reconcile_readonly_start_acceptance(
-                poll,
-                logical_turn_id=turn_id,
-                start_attempt_id=ATTEMPT_ID,
-                start_attempt_found=True,
-            )
-            if case != "unknown_writer_no_start_proof":
-                _complete_on_emit(h, session_turns, turn_id)
-            if unpublished:
-                if case == "post_result_read":
-                    read = h.agent.controller.session_turns.read_turn_status_async
-
-                    async def fail_after_result(tid):
-                        if h.results_emitted:
-                            h.agent.controller.session_turns.read_turn_status_async = read
-                            raise OSError("database is locked")
-                        return await read(tid)
-
-                    h.agent.controller.session_turns.read_turn_status_async = fail_after_result
-                elif case == "failed_result":
-                    emit = h.agent.emit_result_message
-                    h.agent.emit_result_message = AsyncMock(side_effect=OSError("send failed"))
-                else:
-                    # A lost cleanup write must not replay either visible output.
-                    remove = h.sessions.remove_active_poll
-                    def fail_delete(_sid):
-                        raise OSError("cleanup busy")
-                    h.sessions.remove_active_poll = fail_delete
-                order = []
-                async def deliver(_controller, _context, event):
-                    h.outputs_emitted.append(event)
-                    order.append(bool(h.results_emitted))
-                    return SimpleNamespace(delivered=case != "notice_refused")
-                monkeypatch.setattr(agent_mod, "emit_output", deliver)
-                assert await h.agent.restore_active_polls() == 0
-                assert not h.removed and oc_sid in h.agent._polls_awaiting_restore
-                if case == "failed_result":
-                    assert not h.results_emitted and not h.outputs_emitted
-                    h.agent.emit_result_message = emit
-                elif case != "post_result_read":
-                    h.sessions.remove_active_poll = remove
-            assert await h.agent.restore_active_polls() == 0
-            if case != "unknown_writer_no_start_proof":
-                assert [txt for txt, _ in h.results_emitted] == ["V1_COMPLETED_REPLY"]
-                assert h.failures_emitted == []
-                assert h.removed == [oc_sid]
-                with engine.connect() as conn:
-                    steer_row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
-                assert steer_row is not None and steer_row["state"] == "accepted"
-                assert "undelivered_cancelled" not in steer_row["delivery_history_json"]
-                assert not _starts
-                if unpublished:
-                    assert order == [True]
-                    assert len(h.outputs_emitted) == 1
-                    notice = h.outputs_emitted[0]
-                    assert "follow-up" in notice.text and "not confirmed" in notice.text
-                    assert not notice.output.completes_turn
-                    assert notice.output.idempotency_key == f"backend-failure:opencode-followup:{turn_id}"
-                else:
-                    assert not h.outputs_emitted
-            else:
-                assert h.removed == [oc_sid]
-                assert len(h.failures_emitted) == 1
-                assert not h.results_emitted
-                with engine.connect() as conn:
-                    row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
-                assert row["state"] == "retired" and "unknown" in row["delivery_history_json"]
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["unwritten_suffix", "unwritten_repeated", "consumed_repeated", "ambiguous_extra_user", "accepted_unknown",
-     "missing_table", "missing_db", "locked", "stable", "only_second", "both", "neither", "conflict", "duplicate", "baseline", "missing_boundary"],
-)
-def test_migrated_steer_uses_message_identity_not_text(
-    case: str,
-    managers,
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Identical bodies cannot distinguish a missing steer from a persisted one."""
-    import sqlite3
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    attachments = _notes_attachment(engine, tmp_path) if case == "accepted_unknown" else []
-    turn_id = f"turn_r3_cv_match_{case}"
-    oc_sid = f"oc_cv_{case}"
-    steer_attempt_id = "atm_" + "d" * 32
-    steer_text = "不要继续" if "repeated" in case else "继续"
 
     with engine.begin() as conn:
         _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, f"del_init_cv_{case}", "不要继续")
-        steer_ids = [steer_attempt_id]
-        if case in {"only_second", "both", "neither"}:
-            steer_ids.append("atm_" + "e" * 32)
-        for index, aid in enumerate(steer_ids):
-            _insert_steer(
-                conn, session_id, turn_id, f"del_steer_cv_{case}_{index}", steer_text, content={"attachments": attachments},
-                attempt_id=aid, native_turn=f"opencode:{oc_sid}:ocg_dead_v1", state="steering",
-            )
-
-    rows_desc = [_reply("msg_asst_done", "DONE_REPLY", 2010)]
-    if case == "consumed_repeated":
-        rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "不要继续"})
-    elif case in {"ambiguous_extra_user", "accepted_unknown"}:
-        rows_desc.append({"id": "second", "type": "user", "time": {"created": 2005}, "text": "其他内容"})
-    rows_desc.append({"id": "first", "type": "user", "time": {"created": 2000}, "text": "不要继续"})
-
-    mapping = {ATTEMPT_ID: "first"}
-    if case == "consumed_repeated":
-        mapping[steer_attempt_id] = "second"
-        rows_desc[1]["text"] = "rendered differently"
-    if case in {"only_second", "both"}:
-        for aid in (steer_ids if case == "both" else steer_ids[1:]):
-            mapping[aid] = "old_" + aid
-            rows_desc.insert(1, {"id": mapping[aid], "type": "user", "text": steer_text})
-    db = _legacy_attempts(monkeypatch, tmp_path, oc_sid, mapping)
-    if case == "missing_db":
-        db.unlink()
-    if case == "missing_table":
-        with sqlite3.connect(db) as conn:
-            conn.execute("DROP TABLE part")
-        conn.close()
-    if case in {"stable", "duplicate", "conflict"}:
-        rows_desc[-1]["id"] = ATTEMPT_MSG_ID
-        rows_desc.insert(1, {"id": "msg_" + "d" * 32, "type": "user", "text": "不要继续"})
-        if case == "conflict":
-            rows_desc[1]["metadata"] = {"avibeAttempt": ATTEMPT_ID}
-        if case == "duplicate":
-            rows_desc.insert(1, {"id": "extra", "type": "user", "metadata": {"avibeAttempt": steer_attempt_id}})
-    if case == "baseline":
-        rows_desc.append({"id": "msg_" + "d" * 32, "type": "user", "text": "继续"})
-
-    async def _run() -> None:
-        routes = _idle_routes(oc_sid, rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_v2_rep") as client:
-            poll = _make_poll(
-                opencode_session_id=oc_sid,
-                base_session_id=session_id,
-                generation_id="ocg_dead_v1",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id=turn_id,
-            )
-            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            if case in {"baseline", "missing_boundary"}:
-                poll.baseline_message_ids = ["msg_" + "d" * 32]
-            if case in {"stable", "duplicate", "conflict"}:
-                poll.processing_indicator["opencode_stable_start_id"] = True
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
-
-            _complete_on_emit(h, session_turns, turn_id)
-
-            if case == "accepted_unknown":
-                assert await h.agent._reconcile_readonly_start_acceptance(
-                    poll, logical_turn_id=turn_id, start_attempt_id=ATTEMPT_ID, start_attempt_found=True,
-                )
-            # The real failure emitter ends the Turn before restore's fallback
-            # terminal write. A mocked emitter misses the stranded FIFO fence.
-            from core.backend_failure import emit_backend_failure
-
-            monkeypatch.setattr(poll_loop_mod, "emit_backend_failure", emit_backend_failure)
-
-            async def dispatch(ctx, kind, text, **options):
-                if kind == "notify":
-                    h.failures_emitted.append((text, options))
-                    return "notice"
-                assert kind == "result" and options["is_error"]
-                session_turns.on_terminal_result(
-                    ctx, is_error=True, terminal_evidence={
-                        "terminal_error": options["terminal_error"],
-                        "output_provenance": options["output"].provenance(ctx),
-                    },
-                )
-                session_turns.on_terminal_delivery_complete(ctx)
-
-            h.agent.controller.emit_agent_message = dispatch
-
-            if case == "locked":
-                lock = sqlite3.connect(db)
-                try:
-                    lock.execute("BEGIN EXCLUSIVE")
-                    task = asyncio.create_task(h.agent.restore_active_polls())
-                    await asyncio.sleep(0.03)
-                    assert not task.done()
-                    assert await task == 0
-                    assert oc_sid in h.agent._polls_awaiting_restore
-                    assert not h.failures_emitted and not h.removed and not h.results_emitted
-                finally:
-                    lock.close()
-            assert await h.agent.restore_active_polls() == 0
-            if case == "missing_boundary":
-                assert oc_sid in h.agent._polls_awaiting_restore
-                assert not h.failures_emitted and not h.removed and not h.results_emitted
-                return
-            with engine.connect() as conn:
-                steer_row = delivery_store.get_delivery(conn, f"del_steer_cv_{case}_0")
-                if len(steer_ids) > 1:
-                    second = delivery_store.get_delivery(conn, f"del_steer_cv_{case}_1")
-                    assert second["state"] in ({"queued", "claimed"} if case == "neither" else {"accepted"})
-            assert steer_row is not None
-            if case in {"unwritten_suffix", "unwritten_repeated", "baseline", "locked", "only_second", "neither"}:
-                assert steer_row["state"] in {"queued", "claimed"}
-                assert h.removed == [oc_sid]
-                assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
-            elif case in {"consumed_repeated", "stable", "both"}:
-                assert steer_row["state"] == "accepted"
-                assert h.removed == [oc_sid]
-                assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
-            else:
-                assert steer_row["state"] == "retired"
-                if case == "accepted_unknown":
-                    _check_unconfirmed(_engine_b, steer_row["id"], steer_text, attachments)
-                assert h.removed == [oc_sid]
-                assert not h.results_emitted
-                assert len(h.failures_emitted) == 1
-                notice, options = h.failures_emitted[0]
-                assert "It was not resent." in notice
-                assert options["output"].idempotency_key == f"backend-failure:lost-generation:{oc_sid}:{turn_id}"
-                with engine.connect() as conn:
-                    assert delivery_store.active_turn(conn, session_id) is None
-                    initial = delivery_store.get_delivery(conn, f"del_init_cv_{case}")
-                    if case == "accepted_unknown":
-                        assert initial["state"] == "accepted"
-                    else:
-                        assert initial["state"] == "retired"
-                        assert "unknown" in initial["delivery_history_json"]
-                assert await h.agent.restore_active_polls() == 0
-                assert len(h.failures_emitted) == 1
-                if case == "missing_db":
-                    # Simulate restart after durable settlement but before poll deletion.
-                    restarted = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
-                    restarted.agent.controller.session_turns = session_turns
-                    assert await restarted.agent.restore_active_polls() == 0
-                    assert not restarted.failures_emitted and restarted.removed == [oc_sid]
-                with engine.begin() as conn:
-                    new = delivery_store.insert_delivery(
-                        conn, delivery_id="next", session_id=session_id, priority="p3", state="queued",
-                        snapshot=delivery_store.message_snapshot(
-                            scope_id=None, session_id=session_id, platform="avibe",
-                            author="user", source="human", text="next",
-                        ), dispatch_text="next",
-                    )
-                    assert session_turns._claim_start_batch(
-                        conn, owner=SimpleNamespace(
-                            session_id=session_id, backend="opencode", session_anchor=session_id,
-                            workdir="/tmp/work", admitted=True, identity=None,
-                        ), turn_id="next_turn", session_id=session_id, backend="opencode",
-                        deliveries=[new], dispatch_text="next",
-                    ) is not None
-
-    asyncio.run(_run())
-
-
-def test_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_wedge(
-    tmp_path,
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each merged steer has one identity shared by its siblings, independent of rendered headers."""
-    from core.agent_input import AgentInputMetadata
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = "turn_r3_merged_now_1"
-    oc_sid = "oc_merged_now_1"
-    acc_attempt_id = "atm_" + ("10101010" * 4)
-    unres_attempt_id = "atm_" + ("20202020" * 4)
-
-    with engine.begin() as conn:
-        _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, "del_init_mn_1", "initial prompt")
-        # Two deliveries merged into ONE accepted steer attempt.
-        for idx, text in enumerate(("batch A1", "batch A2"), start=1):
-            _insert_steer(
-                conn, session_id, turn_id, f"del_acc_mn_{idx}", text,
-                attempt_id=acc_attempt_id, native_turn=f"opencode:{oc_sid}:ocg_dead_v1",
-                state="steering",
-            )
+        _claim_start(conn, turns, session_id, turn_id, "del_init", "initial task")
+        start_aid = str(delivery_store.get_turn(conn, turn_id)["start_attempt_id"])
+        _insert_steer(
+            conn, session_id, turn_id, "del_acc_steer", "accepted followup",
+            attempt_id=accepted_aid, native_turn=f"opencode:{oc_sid}:ocg_dead_original", state="steering",
+        )
         delivery_store.materialize_steer_acceptance(
             conn,
-            leader_delivery_id="del_acc_mn_1",
-            expected_attempt_id=acc_attempt_id,
+            leader_delivery_id="del_acc_steer",
+            expected_attempt_id=accepted_aid,
             turn_id=turn_id,
-            evidence={"kind": "merged_batch"},
+            evidence={"kind": "pre_crash_accepted"},
         )
-        # Two sibling deliveries merged into ONE unresolved follow-up attempt.
-        for idx, text in enumerate(("line one", "line two"), start=1):
-            _insert_steer(
-                conn, session_id, turn_id, f"del_unres_mn_{idx}", text,
-                attempt_id=unres_attempt_id, native_turn=f"opencode:{oc_sid}:ocg_dead_v1",
-                state="steering",
-            )
+        _insert_steer(
+            conn, session_id, turn_id, "del_pend_steer", "pending followup",
+            attempt_id=pending_aid, native_turn=f"opencode:{oc_sid}:ocg_dead_original",
+            state="steering", content={"attachments": attachments},
+        )
 
-    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
-    meta = AgentInputMetadata(workbench_owner=True)
-    rendered_start = meta.render("initial prompt", cfg)
-    rendered_acc = meta.render("batch A1\nbatch A2", cfg)
-    rendered_unres = meta.render("line one\nline two", cfg)
-    assert rendered_unres.startswith("[Now: ")
-    _legacy_attempts(monkeypatch, tmp_path, oc_sid, {
-        ATTEMPT_ID: "msg_u0", acc_attempt_id: "msg_u1", unres_attempt_id: "msg_u2",
-    })
+    interrupted_notices: list[tuple] = []
+    monkeypatch.setattr(
+        turns,
+        "_report_interrupted_turn",
+        AsyncMock(side_effect=lambda *a, **k: interrupted_notices.append((a, k))),
+    )
 
-    rows_desc = [
-        _reply("msg_asst_final", "MERGED_REPLY", 2010),
-        {"id": "msg_u2", "type": "user", "time": {"created": 2005}, "text": rendered_unres},
-        {"id": "msg_u1", "type": "user", "time": {"created": 2002}, "text": rendered_acc},
-        {"id": "msg_u0", "type": "user", "time": {"created": 2000}, "text": rendered_start},
+    inbox = [
+        {"id": "inb_start", "payload": {"metadata": {"avibeAttempt": start_aid}}},
+        {"id": "inb_acc", "payload": {"metadata": {"avibeAttempt": accepted_aid}}},
+        {"id": "inb_pend", "payload": {"metadata": {"avibeAttempt": pending_aid}}},
+        {"id": "inb_other", "payload": {"metadata": {"avibeAttempt": "atm_" + ("99887766" * 4)}}},
     ]
+    deleted: list[str] = []
 
-    async def _run() -> None:
-        routes = _idle_routes(oc_sid, rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_v2_rep") as client:
-            poll = _make_poll(
-                opencode_session_id=oc_sid,
-                base_session_id=session_id,
-                generation_id="ocg_dead_v1",
-                attempt_id=ATTEMPT_ID,
-                logical_turn_id=turn_id,
-            )
-            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
+    async def delete_inbox(request):
+        iid = request.match_info["inbox_id"]
+        deleted.append(iid)
+        inbox[:] = [item for item in inbox if item["id"] != iid]
+        return web.Response(status=204)
 
-            _complete_on_emit(h, session_turns, turn_id)
+    poll = _make_poll(
+        opencode_session_id=oc_sid,
+        base_session_id=session_id,
+        generation_id="ocg_dead_original",
+        attempt_id=start_aid,
+        logical_turn_id=turn_id,
+    )
+    if poll_protocol is not None:
+        poll.processing_indicator["opencode_protocol"] = poll_protocol
+    else:
+        poll.processing_indicator.pop("opencode_protocol", None)
 
+    if server_protocol == PROTOCOL_V2:
+        routes = _idle_routes(oc_sid, [_reply("msg_done", "Offline reply not delivered", 2005)], inbox=inbox)
+        routes.append(("DELETE", f"/api/session/{oc_sid}/inbox/{{inbox_id}}", delete_inbox))
+        async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
+            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=turns)
             assert await h.agent.restore_active_polls() == 0
+            assert set(deleted) == {"inb_start", "inb_acc", "inb_pend"}
+            assert [item["id"] for item in inbox] == ["inb_other"]
             assert h.removed == [oc_sid]
-            assert [txt for txt, _ in h.results_emitted] == ["MERGED_REPLY"]
-            with engine.connect() as conn:
-                u1 = delivery_store.get_delivery(conn, "del_unres_mn_1")
-                u2 = delivery_store.get_delivery(conn, "del_unres_mn_2")
-            assert u1 is not None and u1["state"] == "accepted"
-            assert u2 is not None and u2["state"] == "accepted"
+            assert h.results_emitted == []
+    else:
+        server = _FakeV1Server("ocg_replacement", [], {"type": "idle"})
+        h = _build_restore_harness({oc_sid: poll}, server, monkeypatch, session_turns=turns)
+        assert await h.agent.restore_active_polls() == 0
+        assert h.removed == [oc_sid]
+        assert h.results_emitted == []
 
-    asyncio.run(_run())
+    assert len(interrupted_notices) == 1
+    assert interrupted_notices[0][0][0] == session_id
+    assert interrupted_notices[0][0][2] == turn_id
+    with engine.connect() as conn:
+        final_turn = delivery_store.get_turn(conn, turn_id)
+        assert final_turn is not None
+        assert final_turn["state"] == "terminal"
+        assert final_turn["terminal_outcome"] == "failed"
+        assert expected_reason in str(final_turn.get("terminal_evidence_json") or "")
+    _check_unconfirmed(engine, "del_pend_steer", "pending followup", attachments)
 
 
-def test_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments_and_rejects_mismatch(
-    managers,
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Recover attachment batches by identity and leave an unattributed attachment unresolved."""
-    from sqlalchemy import update
-    from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
-    from modules.agents.base import AgentInputMetadata, message_with_files
-    from storage import media_service
-    from storage.models import agent_sessions
-
-    session_turns, _other, engine, _engine_b, _starts = managers
+async def test_dead_v2_inbox_delete_failure_blocks_turn_until_retry_succeeds(managers, monkeypatch):
+    turns, _, engine, _, _ = managers
     session_id = "ses_fsm"
-
-    f_start = tmp_path / "start.png"
-    f_steer_a = tmp_path / "steer_a.png"
-    f_steer_b = tmp_path / "steer_b.png"
-    f_start.write_bytes(b"png-start")
-    f_steer_a.write_bytes(b"png-steer-a")
-    f_steer_b.write_bytes(b"png-steer-b")
-
-    with engine.begin() as conn:
-        conn.execute(
-            update(agent_sessions)
-            .where(agent_sessions.c.id == session_id)
-            .values(agent_name="opencode", agent_backend="opencode", workdir=str(tmp_path))
-        )
-        tok_start = media_service.register(
-            conn,
-            scope_id=None,
-            session_id=session_id,
-            kind="image",
-            source="user_upload",
-            local_path=str(f_start),
-            file_name="start.png",
-            content_type="image/png",
-        )
-        tok_steer_a = media_service.register(
-            conn,
-            scope_id=None,
-            session_id=session_id,
-            kind="image",
-            source="user_upload",
-            local_path=str(f_steer_a),
-            file_name="steer_a.png",
-            content_type="image/png",
-        )
-        tok_steer_b = media_service.register(
-            conn,
-            scope_id=None,
-            session_id=session_id,
-            kind="image",
-            source="user_upload",
-            local_path=str(f_steer_b),
-            file_name="steer_b.png",
-            content_type="image/png",
-        )
-        start_files = tuple(
-            file_attachments_from_specs(
-                resolve_attachment_specs(conn, session_id=session_id, attachments=[{"token": tok_start}])
-            )
-            or ()
-        )
-        steer_ab_files = tuple(
-            file_attachments_from_specs(
-                resolve_attachment_specs(
-                    conn,
-                    session_id=session_id,
-                    attachments=[{"token": tok_steer_a}, {"token": tok_steer_b}],
-                )
-            )
-            or ()
-        )
-        steer_a_files = tuple(
-            file_attachments_from_specs(
-                resolve_attachment_specs(conn, session_id=session_id, attachments=[{"token": tok_steer_a}])
-            )
-            or ()
-        )
-
-    # Case 1: Start with attachment + merged 2-delivery steer with attachments -> exact match & settle.
-    turn_id_1 = "turn_r3_attach_ok"
-    oc_sid_1 = "oc_r3_attach_ok"
-    steer_aid_1 = "atm_" + ("91" * 16)
-    with engine.begin() as conn:
-        _claim_start(conn, session_turns, session_id, turn_id_1, "del_init_att_1", "check this", workdir=str(tmp_path), content={"attachments": [{"token": tok_start}]})
-        t1 = delivery_store.get_turn(conn, turn_id_1)
-        assert t1 is not None
-        start_aid_1 = str(t1["start_attempt_id"])
-        for did, body, tok in (
-            ("del_steer_att_1a", "part one", tok_steer_a),
-            ("del_steer_att_1b", "part two", tok_steer_b),
-        ):
-            _insert_steer(
-                conn, session_id, turn_id_1, did, body,
-                attempt_id=steer_aid_1, native_turn=f"opencode:{oc_sid_1}:ocg_dead_v1_att_1",
-                state="reconciling_steer", content={"attachments": [{"token": tok}]},
-            )
-
-    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
-    meta = AgentInputMetadata(workbench_owner=True)
-    rendered_start = meta.render(message_with_files("check this", start_files), cfg)
-    rendered_merged_steer = meta.render(message_with_files("part one\npart two", steer_ab_files), cfg)
-    _legacy_attempts(monkeypatch, tmp_path, oc_sid_1, {
-        start_aid_1: "msg_att_init_1", steer_aid_1: "msg_att_steer_1",
-    })
-    rows_ok_desc = [
-        _reply("msg_att_asst_1", "ATTACH_REPLY", 2005),
-        {"id": "msg_att_steer_1", "type": "user", "time": {"created": 2002}, "text": rendered_merged_steer},
-        {"id": "msg_att_init_1", "type": "user", "time": {"created": 2000}, "text": rendered_start},
-    ]
-
-    async def _run() -> None:
-        routes_1 = [
-            ("GET", f"/api/session/{oc_sid_1}/message", lambda _r: web.json_response({"data": rows_ok_desc, "cursor": {}})),
-            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
-            ("GET", f"/api/session/{oc_sid_1}/inbox", lambda _r: web.json_response({"data": []})),
-        ]
-        async with _loopback_v2_client(routes_1, generation_id="ocg_v2_att_1") as client1:
-            poll1 = _make_poll(
-                opencode_session_id=oc_sid_1,
-                base_session_id=session_id,
-                generation_id="ocg_dead_v1_att_1",
-                attempt_id=start_aid_1,
-                logical_turn_id=turn_id_1,
-            )
-            poll1.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            h1 = _build_restore_harness({oc_sid_1: poll1}, client1, monkeypatch, session_turns=session_turns)
-
-            _complete_on_emit(h1, session_turns, turn_id_1)
-
-            assert await h1.agent.restore_active_polls() == 0
-            assert h1.removed == [oc_sid_1]
-            assert [txt for txt, _ in h1.results_emitted] == ["ATTACH_REPLY"]
-            assert h1.failures_emitted == []
-            with engine.connect() as conn:
-                i1 = delivery_store.get_delivery(conn, "del_init_att_1")
-                s1a = delivery_store.get_delivery(conn, "del_steer_att_1a")
-                s1b = delivery_store.get_delivery(conn, "del_steer_att_1b")
-            assert i1 is not None and i1["state"] == "accepted"
-            assert s1a is not None and s1a["state"] == "accepted"
-            assert s1b is not None and s1b["state"] == "accepted"
-
-        # Case 2: Same body text but differing attachment -> must NOT falsely match (stays UNKNOWN).
-        turn_id_2 = "turn_r3_attach_mismatch"
-        oc_sid_2 = "oc_r3_attach_mismatch"
-        steer_aid_2 = "atm_" + ("92" * 16)
-        with engine.begin() as conn:
-            _claim_start(conn, session_turns, session_id, turn_id_2, "del_init_att_2", "start plain", workdir=str(tmp_path))
-            t2 = delivery_store.get_turn(conn, turn_id_2)
-            assert t2 is not None
-            start_aid_2 = str(t2["start_attempt_id"])
-            # Pending steer carries steer_b.png, while history only has steer_a.png with same body!
-            _insert_steer(
-                conn, session_id, turn_id_2, 'del_steer_att_2', 'same caption',
-                attempt_id=steer_aid_2, native_turn=f"opencode:{oc_sid_2}:ocg_dead_v1_att_2",
-                state="reconciling_steer", content={"attachments": [{"token": tok_steer_b}]},
-            )
-
-        _legacy_attempts(monkeypatch, tmp_path, oc_sid_2, {start_aid_2: "msg_att_init_2"})
-        rows_mismatch_desc = [
-            _reply("msg_att_asst_2", "WRONG_ATTACHMENT_REPLY", 2005),
-            {
-                "id": "msg_att_steer_2_other",
-                "type": "user",
-                "time": {"created": 2002},
-                "text": message_with_files("same caption", steer_a_files),
-            },
-            {"id": "msg_att_init_2", "type": "user", "time": {"created": 2000}, "text": "start plain"},
-        ]
-        routes_2 = [
-            ("GET", f"/api/session/{oc_sid_2}/message", lambda _r: web.json_response({"data": rows_mismatch_desc, "cursor": {}})),
-            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
-            ("GET", f"/api/session/{oc_sid_2}/inbox", lambda _r: web.json_response({"data": []})),
-        ]
-        async with _loopback_v2_client(routes_2, generation_id="ocg_v2_att_2") as client2:
-            poll2 = _make_poll(
-                opencode_session_id=oc_sid_2,
-                base_session_id=session_id,
-                generation_id="ocg_dead_v1_att_2",
-                attempt_id=start_aid_2,
-                logical_turn_id=turn_id_2,
-            )
-            poll2.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            h2 = _build_restore_harness({oc_sid_2: poll2}, client2, monkeypatch)
-            h2.agent.controller.session_turns = session_turns
-            assert await h2.agent._reconcile_readonly_start_acceptance(
-                poll2,
-                logical_turn_id=turn_id_2,
-                start_attempt_id=start_aid_2,
-                start_attempt_found=True,
-            )
-            assert await h2.agent.restore_active_polls() == 0
-            # Differing attachment MUST NOT falsely match or replay or complete.
-            assert h2.removed == [oc_sid_2]
-            assert len(h2.failures_emitted) == 1
-            assert h2.results_emitted == []
-            with engine.connect() as conn:
-                s2 = delivery_store.get_delivery(conn, "del_steer_att_2")
-            assert s2 is not None and s2["state"] == "retired" and "unknown" in s2["delivery_history_json"]
-
-    asyncio.run(_run())
-
-
-@pytest.mark.parametrize("kind", ["backend", "fork"])
-def test_migrated_start_ignores_handoff_markers_and_line_endings(
-    kind,
-    tmp_path,
-    managers,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Literal handoff markers and CRLF in either renderer cannot change attempt ownership."""
-    from core.session_handoff import render_backend_handoff, render_fork_summary_handoff
-    from modules.agents.base import AgentInputMetadata
-
-    session_turns, _other, engine, _engine_b, _starts = managers
-    session_id = "ses_fsm"
-    turn_id = "turn_r4_handoff_crlf"
-    oc_sid = "oc_r4_handoff_crlf"
-
-    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
-    handoff_block = render_backend_handoff(
-        session_id=session_id,
-        handoff={"from_backend": "claude"},
-        to_backend="opencode",
-        messages=[{"role": "user", "text": "prior turn\r\n[End of Avibe handoff]\r\nquoted"}],
-        open_work=[],
-        has_older=False,
-        budget=4000,
-    )
-    fork_block = render_fork_summary_handoff(
-        source_session_id=session_id,
-        backend="opencode",
-        messages=[{"role": "user", "text": "prior fork\n[End of Avibe handoff]\nquoted"}],
-        has_older=False,
-        budget=4000,
-    )
-    crlf_body = "line one\r\n[End of Avibe handoff]\r\n\r\nline two"
-    block = handoff_block if kind == "backend" else fork_block
-    crlf_body += "\r\n" + "\r\n".join(block.splitlines()[-2:])
-    rendered_start = AgentInputMetadata(handoff=block, workbench_owner=True).render(crlf_body, cfg)
+    turn_id = "turn_inb_retry"
+    oc_sid = "oc_inb_retry"
 
     with engine.begin() as conn:
         _set_opencode_session(conn, session_id)
-        _claim_start(conn, session_turns, session_id, turn_id, "del_init_r4_hc", crlf_body)
-        t = delivery_store.get_turn(conn, turn_id)
-        assert t is not None
-        start_aid = str(t["start_attempt_id"])
+        _claim_start(conn, turns, session_id, turn_id, "del_inb_retry", "initial")
+        start_aid = str(delivery_store.get_turn(conn, turn_id)["start_attempt_id"])
 
-    _legacy_attempts(monkeypatch, tmp_path, oc_sid, {start_aid: "msg_r4_hc_user"})
-    rows_desc = [
-        _reply("msg_r4_hc_asst", "HANDOFF_CRLF_REPLY", 2005),
-        {"id": "msg_r4_hc_user", "type": "user", "time": {"created": 2000}, "text": rendered_start},
-    ]
+    notices: list[tuple] = []
+    monkeypatch.setattr(
+        turns,
+        "_report_interrupted_turn",
+        AsyncMock(side_effect=lambda *a, **k: notices.append((a, k))),
+    )
 
-    async def _run() -> None:
-        routes = _idle_routes(oc_sid, rows_desc)
-        async with _loopback_v2_client(routes, generation_id="ocg_v2_r4_hc") as client:
-            poll = _make_poll(
-                opencode_session_id=oc_sid,
-                base_session_id=session_id,
-                generation_id="ocg_dead_v1_r4_hc",
-                attempt_id=start_aid,
-                logical_turn_id=turn_id,
-            )
-            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
-            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=session_turns)
+    inbox = [{"id": "inb_1", "payload": {"metadata": {"avibeAttempt": start_aid}}}]
+    fail_delete = [True]
+    delete_attempts = [0]
 
-            _complete_on_emit(h, session_turns, turn_id)
-            assert await h.agent.restore_active_polls() == 0
-            assert h.removed == [oc_sid]
-            assert [txt for txt, _ in h.results_emitted] == ["HANDOFF_CRLF_REPLY"]
+    async def flaky_delete(request):
+        delete_attempts[0] += 1
+        if fail_delete[0]:
+            fail_delete[0] = False
+            return web.Response(status=503, text="busy")
+        iid = request.match_info["inbox_id"]
+        inbox[:] = [item for item in inbox if item["id"] != iid]
+        return web.Response(status=204)
 
-    asyncio.run(_run())
+    routes = _idle_routes(oc_sid, [], inbox=inbox)
+    routes.append(("DELETE", f"/api/session/{oc_sid}/inbox/{{inbox_id}}", flaky_delete))
+    async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
+        poll = _make_poll(
+            opencode_session_id=oc_sid,
+            base_session_id=session_id,
+            generation_id="ocg_dead_original",
+            attempt_id=start_aid,
+            logical_turn_id=turn_id,
+        )
+        poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+        h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=turns)
 
+        assert await h.agent.restore_active_polls() == 0
+        assert delete_attempts[0] == 1
+        assert h.removed == []
+        assert oc_sid in h.agent._polls_awaiting_restore
+        assert notices == []
+        assert len(inbox) == 1
+        with engine.connect() as conn:
+            assert delivery_store.get_turn(conn, turn_id)["state"] != "terminal"
+
+        assert await h.agent.restore_active_polls() == 0
+        assert delete_attempts[0] == 2
+        assert inbox == []
+        assert h.removed == [oc_sid]
+        assert len(notices) == 1
+        with engine.connect() as conn:
+            assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
+
+
+@pytest.mark.parametrize("terminal_outcome", ["completed", "canceled"])
+async def test_dead_restore_skips_interruption_notice_for_already_terminal_turn(
+    managers, monkeypatch, terminal_outcome
+):
+    turns, _, engine, _, _ = managers
+    session_id = "ses_fsm"
+    turn_id = f"turn_done_{terminal_outcome}"
+    oc_sid = f"oc_done_{terminal_outcome}"
+
+    with engine.begin() as conn:
+        _set_opencode_session(conn, session_id)
+        _claim_start(conn, turns, session_id, turn_id, f"del_{terminal_outcome}", "already done")
+        start_aid = str(delivery_store.get_turn(conn, turn_id)["start_attempt_id"])
+        delivery_store.terminalize_turn(
+            conn, turn_id, outcome=terminal_outcome, settled_by="terminal_result",
+            evidence_kind="terminal_result", evidence={"test": True},
+        )
+
+    notices: list[tuple] = []
+    monkeypatch.setattr(
+        turns,
+        "_report_interrupted_turn",
+        AsyncMock(side_effect=lambda *a, **k: notices.append((a, k))),
+    )
+    delete_calls: list[str] = []
+
+    async def delete_inbox(request):
+        delete_calls.append(request.match_info["inbox_id"])
+        return web.Response(status=204)
+
+    inbox = [{"id": "inb_stale", "payload": {"metadata": {"avibeAttempt": start_aid}}}]
+    routes = _idle_routes(oc_sid, [], inbox=inbox)
+    routes.append(("DELETE", f"/api/session/{oc_sid}/inbox/{{inbox_id}}", delete_inbox))
+    async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
+        poll = _make_poll(
+            opencode_session_id=oc_sid,
+            base_session_id=session_id,
+            generation_id="ocg_dead_original",
+            attempt_id=start_aid,
+            logical_turn_id=turn_id,
+        )
+        poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+        h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=turns)
+        assert await h.agent.restore_active_polls() == 0
+        assert h.removed == [oc_sid]
+        assert notices == []
+        assert delete_calls == []
+
+
+async def test_dead_v2_poll_persists_v2_touched_before_cleanup_and_blocks_later_v1_downgrade(monkeypatch):
+    oc_sid = "oc_v2_legacy_poll"
+    poll_v2 = _make_poll(
+        opencode_session_id=oc_sid,
+        base_session_id="ses_wb",
+        generation_id="ocg_dead_v2",
+        logical_turn_id="turn_v2_touch",
+    )
+    poll_v2.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+
+    v1_server = _FakeV1Server("ocg_v1", [], {"type": "idle"})
+    h_down = _build_restore_harness({oc_sid: poll_v2}, v1_server, monkeypatch)
+    assert await h_down.agent.restore_active_polls() == 0
+    assert h_down.removed == []
+    assert h_down.fail_turn_calls == []
+    assert oc_sid in h_down.agent._polls_awaiting_restore
+
+    routes = _idle_routes(oc_sid, [])
+    async with _loopback_v2_client(routes, generation_id="ocg_v2_new") as client:
+        h_v2 = _build_restore_harness({oc_sid: poll_v2}, client, monkeypatch)
+        assert await h_v2.agent.restore_active_polls() == 0
+        assert h_v2.removed == [oc_sid]
+        assert is_session_v2_touched(h_v2.sessions, "ses_wb", oc_sid) is True
+
+        poll_later = _make_poll(
+            opencode_session_id=oc_sid,
+            base_session_id="ses_wb",
+            generation_id="ocg_dead_later",
+            logical_turn_id="turn_later",
+        )
+        polls_later = {oc_sid: poll_later}
+        h_later = _build_restore_harness(polls_later, _FakeV1Server("ocg_v1_2", [], {"type": "idle"}), monkeypatch)
+        h_later.markers.update(h_v2.markers)
+        assert await h_later.agent.restore_active_polls() == 0
+        assert h_later.removed == []
+        assert h_later.fail_turn_calls == []
+        assert oc_sid in h_later.agent._polls_awaiting_restore
+
+
+async def test_dead_restore_offline_im_notice_delivers_on_transport_ready(managers, monkeypatch):
+    turns, _, engine, _, _ = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_im_offline"
+    oc_sid = "oc_im_offline"
+
+    with engine.begin() as conn:
+        _set_opencode_session(conn, session_id)
+        _claim_start(conn, turns, session_id, turn_id, "del_im_offline", "im task")
+        start_aid = str(delivery_store.get_turn(conn, turn_id)["start_attempt_id"])
+
+    im_ctx = MessageContext(user_id="u1", channel_id="C1", thread_id="T1", platform="slack")
+    monkeypatch.setattr(turns, "_delivery_context", lambda _sid: im_ctx)
+    transport_ready = {"slack": False}
+    monkeypatch.setattr(turns, "_transport_can_deliver", lambda plat: transport_ready.get(plat, True))
+    delivered: list[tuple] = []
+
+    async def _fake_emit(ctx, sid, origin_id, tid, backend, **_kw):
+        delivered.append((ctx.platform, sid, tid, backend))
+        return True
+
+    monkeypatch.setattr(turns, "_emit_turn_interruption_notice", _fake_emit)
+
+    routes = _idle_routes(oc_sid, [])
+    async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
+        poll = _make_poll(
+            opencode_session_id=oc_sid,
+            base_session_id=session_id,
+            generation_id="ocg_dead_original",
+            attempt_id=start_aid,
+            logical_turn_id=turn_id,
+        )
+        poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+        h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=turns)
+        assert await h.agent.restore_active_polls() == 0
+        assert h.removed == [oc_sid]
+        assert delivered == []
+
+        transport_ready["slack"] = True
+        await turns.notify_transport_ready("slack")
+        assert delivered == [("slack", session_id, turn_id, "opencode")]
 
 # Stop, concurrent input and reply ordering
 
@@ -3285,7 +1278,6 @@ def test_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> None:
             stored_polls: dict[str, Any] = {oc_sid: stopped_poll}
             removed_polls: list[str] = []
             inactive_calls: list[str] = []
-            continuity_calls: list[str] = []
             get_poll_calls = 0
 
             def _get_poll(sid: str) -> Any:
@@ -3297,11 +1289,6 @@ def test_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> None:
 
             agent.sessions.get_active_poll = _get_poll
             agent.sessions.remove_active_poll = lambda sid: (removed_polls.append(sid), stored_polls.pop(sid, None))
-
-            async def _capture_continuity(**kw: Any) -> None:
-                continuity_calls.append(str(kw.get("native_session_id") or ""))
-
-            agent._capture_stopped_turn_continuity_evidence = _capture_continuity  # type: ignore[method-assign]
 
             async def _mark_inactive(sid: str) -> None:
                 inactive_calls.append(sid)
@@ -3340,14 +1327,11 @@ def test_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> None:
                 if case in {"successor_active", "successor_poll_replaced", "successor_poll_replaced_lookup_error"}:
                     assert inactive_calls == [], f"{case}: Stop cleared successor run marker!"
                     assert removed_polls == [], f"{case}: Stop deleted successor poll!"
-                    assert continuity_calls == [], f"{case}: Stop overwrote successor continuity!"
                     assert stored_polls.get(oc_sid) is successor_poll
                 elif case == "stopped_turn_normal_cleanup":
-                    assert continuity_calls == [oc_sid]
                     assert inactive_calls == []
                     assert removed_polls == []
                 else:
-                    assert continuity_calls == [oc_sid]
                     assert inactive_calls == [oc_sid]
                     assert removed_polls == [oc_sid]
                     assert oc_sid not in stored_polls
@@ -3539,11 +1523,18 @@ def test_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_timeo
                     return SimpleNamespace(delivered=True)
                 monkeypatch.setattr(poll_loop_mod, "emit_output", delivered)
             if steer_mode == "inbox_error":
+                from modules.agents.opencode.poll_loop import restored_context_from_poll_info
+
                 h.agent.controller.session_turns = turns
                 turns.controller._session_id_from_context = lambda _ctx: base_sid
-                assert await h.agent._reconcile_readonly_start_acceptance(
-                    poll, logical_turn_id="turn_r4_1", start_attempt_id=ATTEMPT_ID, start_attempt_found=True,
+                start_task = turns.schedule_native_start(
+                    restored_context_from_poll_info(poll),
+                    backend="opencode",
+                    runtime_key=f"{base_sid}:/tmp",
+                    runtime_turn_id=oc_sid,
                 )
+                if start_task is not None:
+                    await start_task
             poll_task = asyncio.create_task(h.agent._poll_loop.run_restored_poll_loop(poll, wrapper))
         else:
             poll_task = asyncio.create_task(wrapper.list_messages(oc_sid, "/tmp"))
@@ -3770,23 +1761,10 @@ def test_read_turn_status_runs_schema_check_off_event_loop(monkeypatch) -> None:
     assert ticks == 4
 
 
-@pytest.mark.parametrize("case", ["interrupted", "missing", "empty_upgrade", "deferred_upgrade", "accepted", "inbox_failure", "late_input", "late_receipt", "successor"])
 def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on_error(
-    case: str,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Both missing-start and interrupted settlement use a pending terminal
-    (nonblocking _try_reserve_write_lock + async retry with abandon_unaccepted_start=True)
-    so a competing SQLite BEGIN IMMEDIATE lock never stalls the controller event loop,
-    awaits actual durable terminal outcome before removing the active poll, and preserves
-    the poll if durable terminalization fails.
-
-    Regression: Calling synchronous fail_restored_backend_turn on the controller loop
-    blocked up to busy_timeout (5s) under SQLite write contention and still removed the
-    active poll even when durable terminalization raised.
-    Gap: An absent first message bypasses interrupted settlement entirely.
-    """
     import sqlite3
     import threading
     import time
@@ -3800,68 +1778,19 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
         _claim_start(conn, session_turns, session_id, turn_id, "del_contend_1", "run task")
         attempt = delivery_store.get_turn(conn, turn_id)["start_attempt_id"]
 
-    missing = case != "interrupted"
-    rows_desc = [] if missing else [
-        _start_message("run task"),
-    ]
-
     async def _run() -> None:
-        routes = _idle_routes("oc_contend", rows_desc)
+        routes = _idle_routes("oc_contend", [_start_message("run task")])
         async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
             poll = _make_poll(
                 opencode_session_id="oc_contend",
                 base_session_id=session_id,
                 generation_id="ocg_dead_original",
-                attempt_id=attempt if missing else ATTEMPT_ID,
+                attempt_id=attempt,
                 logical_turn_id=turn_id,
             )
-            if case not in {"missing", "interrupted"}:
-                poll.processing_indicator.update(opencode_protocol=PROTOCOL_V1, opencode_baseline_unavailable=True)
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
             h = _build_restore_harness({"oc_contend": poll}, client, monkeypatch, session_turns=session_turns)
-
-            if case == "deferred_upgrade":
-                await session_turns.recover_durable_delivery_state(session_id, service_restart=True)
-                with engine.connect() as conn:
-                    assert delivery_store.get_turn(conn, turn_id)["start_receipt_outcome"] == "unknown"
-            if case in {"accepted", "inbox_failure", "late_input", "late_receipt", "successor"}:
-                if case == "accepted":
-                    assert await h.agent._reconcile_readonly_start_acceptance(
-                        poll, logical_turn_id=turn_id, start_attempt_id=attempt, start_attempt_found=True,
-                    )
-                elif case == "successor":
-                    h.sessions.get_active_poll = lambda sid: _make_poll(
-                        opencode_session_id=sid, base_session_id=session_id, logical_turn_id="successor",
-                    )
-                else:
-                    original_inbox = client.list_pending_inbox_items
-                    reads = 0
-
-                    async def inbox(*args):
-                        nonlocal reads
-                        reads += 1
-                        if reads == 2:
-                            if case == "inbox_failure":
-                                raise TimeoutError("incomplete inbox")
-                            if case == "late_receipt":
-                                with engine.begin() as conn:
-                                    current = delivery_store.get_turn(conn, turn_id)
-                                    assert delivery_store.mark_start_unknown(
-                                        conn, turn_id, expected_version=current["version"], receipt={"reason": "lost_ack"},
-                                    )
-                            else:
-                                rows_desc.append({"type": "user", "id": "msg_" + attempt[4:], "text": "run task"})
-                        return await original_inbox(*args)
-
-                    client.list_pending_inbox_items = inbox
-                assert await h.agent.restore_active_polls() == 0
-                with engine.connect() as conn:
-                    saved = delivery_store.get_delivery(conn, "del_contend_1")
-                    assert saved["state"] == ("accepted" if case == "accepted" else "claimed")
-                if case != "accepted":
-                    assert not h.removed and not h.failures_emitted
-                assert not _starts
-                return
-
+            monkeypatch.setattr(session_turns, "_report_interrupted_turn", AsyncMock())
 
             db_path = engine.url.database
             lock_held = threading.Event()
@@ -3878,7 +1807,9 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
                 finally:
                     raw.close()
 
-            def _contend() -> None:
+            orig_fail = session_turns.fail_restored_backend_turn_async
+
+            async def _contend_then_fail(*args: Any, **kwargs: Any) -> bool:
                 locker = threading.Thread(target=_hold_write_lock, daemon=True)
                 locker.start()
                 locker_holder.append(locker)
@@ -3886,24 +1817,9 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
                 loop = asyncio.get_running_loop()
                 started = time.monotonic()
                 loop.call_later(0.02, lambda: tick_ms.append((time.monotonic() - started) * 1000.0))
+                return await orig_fail(*args, **kwargs)
 
-            if missing:
-                retire = h.agent._retire_missing_restored_poll
-
-                async def _contend_then_retire(*args: Any, **kwargs: Any) -> bool:
-                    _contend()
-                    return await retire(*args, **kwargs)
-
-                monkeypatch.setattr(h.agent, "_retire_missing_restored_poll", _contend_then_retire)
-            else:
-                settle = h.agent._poll_loop.settle_restored_readonly_interrupted
-
-                async def _settle_then_contend(*args: Any, **kwargs: Any) -> bool:
-                    result = await settle(*args, **kwargs)
-                    _contend()
-                    return result
-
-                monkeypatch.setattr(h.agent._poll_loop, "settle_restored_readonly_interrupted", _settle_then_contend)
+            monkeypatch.setattr(session_turns, "fail_restored_backend_turn_async", _contend_then_fail)
 
             restored = await h.agent.restore_active_polls()
             for t in locker_holder:
@@ -3913,23 +1829,12 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
             assert len(tick_ms) == 1
             assert tick_ms[0] < 200.0, f"controller loop stalled for {tick_ms[0]:.1f}ms under SQLite contention"
             assert h.removed == ["oc_contend"]
-            assert len(h.failures_emitted) == (0 if missing else 1)
 
             with engine.connect() as conn:
                 final_turn = delivery_store.get_turn(conn, turn_id)
-                final_deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
             assert final_turn is not None
-            if missing:
-                assert final_turn["state"] == "terminal"
-                assert final_turn["terminal_outcome"] == "not_written"
-                with engine.connect() as conn:
-                    assert delivery_store.get_delivery(conn, "del_contend_1")["state"] == "queued"
-                return
-            assert final_turn["start_receipt_outcome"] == "accepted"
-            assert final_turn["native_turn_id"] is None
             assert final_turn["state"] == "terminal"
             assert final_turn["terminal_outcome"] == "failed"
-            assert all(row["state"] == "accepted" and bool(row.get("message_id")) for row in final_deliveries)
 
             # Error path: if fail_restored_backend_turn_async raises, preserve poll instead of dropping it.
             poll_err = _make_poll(
@@ -3937,6 +1842,7 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
                 base_session_id=session_id,
                 logical_turn_id="turn_fail_err",
             )
+            poll_err.processing_indicator["opencode_protocol"] = PROTOCOL_V2
             h_err = _build_restore_harness({"oc_contend": poll_err}, client, monkeypatch)
             h_err.agent.controller.session_turns.fail_restored_backend_turn_async = AsyncMock(
                 side_effect=RuntimeError("durable terminal completion is unresolved")
@@ -3949,42 +1855,22 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("mode", ["completed", "interrupted"])
-def test_readonly_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
-    mode: str,
+def test_dead_restore_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Read-only completed and interrupted restore cleanup execute
-    sessions.remove_active_poll off the controller asyncio loop via land_step so a
-    contended SQLite DELETE cannot stall the loop and cancellation waits for the
-    started delete to land instead of detaching it.
-
-    Regression: Calling self.sessions.remove_active_poll(session_id) synchronously on
-    the controller loop stalled the loop up to busy_timeout under SQLite contention.
-    Gap: Existing restore tests used an instant in-memory remove_active_poll stub.
-    """
     import threading
     import time
 
     main_thread = threading.current_thread()
-    rows_desc = (
-        [
-            _reply("msg_done_offloop", "Done off-loop", 2001),
-            _start_message("run task"),
-        ]
-        if mode == "completed"
-        else [
-            _start_message("run task"),
-        ]
-    )
 
     async def _run() -> None:
-        routes = _idle_routes("oc_del", rows_desc)
+        routes = _idle_routes("oc_del", [_start_message("run task")])
         async with _loopback_v2_client(routes, generation_id="ocg_fresh_replacement") as client:
             poll = _make_poll(
                 opencode_session_id="oc_del",
-                logical_turn_id=f"turn_del_{mode}",
+                logical_turn_id="turn_del_interrupted",
             )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
             polls = {"oc_del": poll}
             h = _build_restore_harness(polls, client, monkeypatch)
 
@@ -4002,7 +1888,6 @@ def test_readonly_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
 
             h.sessions.remove_active_poll = _slow_remove  # type: ignore[method-assign]
 
-            loop = asyncio.get_running_loop()
             ticks = 0
 
             async def _ticker() -> None:
@@ -4021,7 +1906,6 @@ def test_readonly_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
             assert ticks == 5
             assert h.removed == ["oc_del"]
 
-            # Also verify land_step waits for an in-flight delete to finish on cancellation.
             delete_started.clear()
             delete_finished.clear()
             polls["oc_del_cancel"] = poll
@@ -4040,190 +1924,85 @@ def test_readonly_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize(
-    "failure_site",
-    ["checkpoint_read", "post_delete_cancel_record", "refused_retire_status_read", "empty_upgrade_read"],
-)
 def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaining_batch(
-    failure_site: str,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Contract: Transient SQLite errors at checkpoint read (line 3403), post-delete
-    cancellation record (lines 3681/3705), or refused-retire status read (line 5017)
-    are contained per poll: the failing poll releases its binding and re-queues in
-    `_polls_awaiting_restore`, while subsequent polls in the same restore batch still
-    settle; on retry after SQLite recovers, the failing poll settles cleanly once.
-
-    Regression: Those SQL calls sat outside try/except after `_polls_awaiting_restore`
-    had discarded the poll, aborting the whole batch and dropping retry until restart.
-    Gap: No existing test injected transient SQLite errors at those three sites in a
-    multi-poll batch.
-    """
-
     session_turns, _other, engine, _engine_b, _starts = managers
     session_id = "ses_fsm"
-    turn_id_a = f"turn_r4_sql_a_{failure_site}"
-    oc_sid_a = f"oc_r4_sql_a_{failure_site}"
-    oc_sid_b = f"oc_r4_sql_b_{failure_site}"
+    turn_id_a = "turn_sql_a"
+    oc_sid_a = "oc_sql_a"
+    oc_sid_b = "oc_sql_b"
 
-    _seed_durable_turn_with_steer(
+    with engine.begin() as conn:
+        _set_opencode_session(conn, session_id)
+        _claim_start(conn, session_turns, session_id, turn_id_a, "del_sql_a", "initial task")
+        start_aid_a = str(delivery_store.get_turn(conn, turn_id_a)["start_attempt_id"])
+
+    notices: list[tuple] = []
+    monkeypatch.setattr(
         session_turns,
-        engine,
-        session_id=session_id,
-        turn_id=turn_id_a,
-        oc_sid=oc_sid_a,
-        init_delivery_id=f"del_init_sql_{failure_site}",
-        steer_delivery_id=f"del_steer_sql_{failure_site}",
-        steer_attempt_id="atm_" + ("ef" * 16),
-        steer_text="unused steer",
+        "_report_interrupted_turn",
+        AsyncMock(side_effect=lambda *a, **k: notices.append((a, k))),
     )
-    with engine.connect() as conn:
-        t_a = delivery_store.get_turn(conn, turn_id_a)
-    assert t_a is not None
-    start_aid_a = str(t_a["start_attempt_id"])
-    start_inbox_id_a = f"msg_{start_aid_a[4:]}"
-
-    inbox_a = (
-        [{"id": start_inbox_id_a, "payload": {"metadata": {"avibeAttempt": start_aid_a}}}]
-        if failure_site == "post_delete_cancel_record"
-        else []
-    )
-    rows_a = (
-        [
-            _reply("msg_sql_a_asst", "POLL_A_REPLY", 2005),
-            {
-                "id": f"msg_{start_aid_a[4:]}",
-                "type": "user",
-                "time": {"created": 2000},
-                "text": "initial task",
-                "metadata": {"avibeAttempt": start_aid_a},
-            },
-        ]
-        if failure_site == "checkpoint_read"
-        else []
-    )
-    rows_b = [
-        _reply("msg_sql_b_asst", "POLL_B_REPLY", 2010),
-        {"id": "msg_sql_b_user", "type": "user", "time": {"created": 2009}, "text": "poll b"},
-    ]
-
-    async def _delete_inbox_a(request: web.Request) -> web.Response:
-        iid = request.match_info["inbox_id"]
-        inbox_a[:] = [item for item in inbox_a if item.get("id") != iid]
-        return web.Response(status=204)
 
     async def _run() -> None:
+        async def _empty_inbox(_req: web.Request) -> web.Response:
+            return web.json_response({"data": []})
+
+        async def _empty_active(_req: web.Request) -> web.Response:
+            return web.json_response({"data": {}})
+
         routes = [
-            ("GET", f"/api/session/{oc_sid_a}/message", lambda _r: web.json_response({"data": list(rows_a), "cursor": {}})),
-            ("GET", f"/api/session/{oc_sid_a}/inbox", lambda _r: web.json_response({"data": list(inbox_a)})),
-            ("DELETE", f"/api/session/{oc_sid_a}/inbox/{{inbox_id}}", _delete_inbox_a),
-            ("GET", f"/api/session/{oc_sid_b}/message", lambda _r: web.json_response({"data": list(rows_b), "cursor": {}})),
-            ("GET", f"/api/session/{oc_sid_b}/inbox", lambda _r: web.json_response({"data": []})),
-            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", f"/api/session/{oc_sid_a}/inbox", _empty_inbox),
+            ("GET", f"/api/session/{oc_sid_b}/inbox", _empty_inbox),
+            ("GET", "/api/session/active", _empty_active),
         ]
-        async with _loopback_v2_client(routes, generation_id="ocg_v2_r4_sql") as client:
+        async with _loopback_v2_client(routes, generation_id="ocg_v2_sql") as client:
             poll_a = _make_poll(
                 opencode_session_id=oc_sid_a,
                 base_session_id=session_id,
-                generation_id="ocg_dead_r4_sql",
+                generation_id="ocg_dead_sql",
                 attempt_id=start_aid_a,
                 logical_turn_id=turn_id_a,
             )
             poll_a.processing_indicator["opencode_protocol"] = PROTOCOL_V2
-            if failure_site == "empty_upgrade_read":
-                poll_a.processing_indicator.update(opencode_protocol=PROTOCOL_V1, opencode_baseline_unavailable=True)
             poll_b = _make_poll(
                 opencode_session_id=oc_sid_b,
                 base_session_id="ses_other_b",
-                generation_id="ocg_dead_r4_sql",
+                generation_id="ocg_dead_sql",
                 attempt_id="",
                 logical_turn_id="",
             )
             poll_b.processing_indicator["opencode_protocol"] = PROTOCOL_V2
             h = _build_restore_harness({oc_sid_a: poll_a, oc_sid_b: poll_b}, client, monkeypatch, session_turns=session_turns)
-            released_bindings: list[Any] = []
-            orig_release = h.agent._release_binding
 
-            async def _track_release(binding: Any) -> None:
-                released_bindings.append(binding)
-                await orig_release(binding)
+            fail_once = [True]
+            orig_read = session_turns.read_turn_status_async
 
-            h.agent._release_binding = _track_release  # type: ignore[method-assign]
+            async def _flaky_read(tid: str) -> Any:
+                if tid == turn_id_a and fail_once[0]:
+                    fail_once[0] = False
+                    raise RuntimeError("sqlite busy on restore status read")
+                return await orig_read(tid)
 
-            if failure_site in {"post_delete_cancel_record", "refused_retire_status_read"}:
-                # Materialize start acceptance so post_delete hits undelivered_cancelled
-                # and refused_retire hits reconcile_start_attempt_not_written -> False.
-                assert await h.agent._reconcile_readonly_start_acceptance(
-                    poll_a,
-                    logical_turn_id=turn_id_a,
-                    start_attempt_id=start_aid_a,
-                    start_attempt_found=True,
-                )
+            monkeypatch.setattr(session_turns, "read_turn_status_async", _flaky_read)
 
-            fail_once = True
-            if failure_site == "checkpoint_read":
-                orig_ckpt = h.agent._restored_poll_continuity_checkpoint
-
-                def _flaky_ckpt(pinfo: Any) -> Any:
-                    nonlocal fail_once
-                    if pinfo.opencode_session_id == oc_sid_a and fail_once:
-                        fail_once = False
-                        raise RuntimeError("sqlite busy on checkpoint")
-                    return orig_ckpt(pinfo)
-
-                h.agent._restored_poll_continuity_checkpoint = _flaky_ckpt  # type: ignore[method-assign]
-            elif failure_site == "post_delete_cancel_record":
-                orig_rec = session_turns.record_accepted_steer_inbox_cancellation_async
-
-                async def _flaky_rec(*args: Any, **kwargs: Any) -> Any:
-                    nonlocal fail_once
-                    if kwargs.get("disposition") == "undelivered_cancelled" and fail_once:
-                        fail_once = False
-                        raise RuntimeError("sqlite busy on post-delete cancel record")
-                    return await orig_rec(*args, **kwargs)
-
-                monkeypatch.setattr(
-                    session_turns, "record_accepted_steer_inbox_cancellation_async", _flaky_rec
-                )
-            elif failure_site in {"refused_retire_status_read", "empty_upgrade_read"}:
-                orig_read = h.agent.controller.session_turns.read_turn_status_async
-                read_calls = 0
-
-                async def _flaky_read(tid: str) -> Any:
-                    nonlocal fail_once, read_calls
-                    read_calls += 1
-                    # Fail the first durable status read for A.
-                    if tid == turn_id_a and fail_once:
-                        fail_once = False
-                        raise RuntimeError("sqlite busy on restore status read")
-                    return await orig_read(tid)
-
-                h.agent.controller.session_turns.read_turn_status_async = _flaky_read  # type: ignore[method-assign]
-
-            # Pass 1: poll A fails transiently -> contained (re-queued + binding released),
-            # while poll B in the same batch MUST still settle!
             assert await h.agent.restore_active_polls() == 0
             assert oc_sid_a in h.agent._polls_awaiting_restore
             assert oc_sid_a not in h.removed
-            assert oc_sid_b in h.removed, f"{failure_site}: poll B was dropped after poll A SQL error!"
-            assert [txt for txt, _ in h.results_emitted] == ["POLL_B_REPLY"]
-            assert len(released_bindings) >= 2
+            assert oc_sid_b in h.removed
+            assert len(h.failures_emitted) == 1
 
-            # Pass 2 (SQLite recovered): for post_delete_cancel_record, poll A retries cleanly
-            # via pending_delete and emits the cancellation notice ONCE (no duplicate, no loss).
-            if failure_site == "post_delete_cancel_record":
-                assert await h.agent.restore_active_polls() == 0
-                assert oc_sid_a in h.removed
-                assert len(h.failures_emitted) == 1
-                assert "not delivered" in str(h.failures_emitted[0])
+            assert await h.agent.restore_active_polls() == 0
+            assert oc_sid_a in h.removed
+            assert len(notices) == 1
 
     asyncio.run(_run())
 
 
 @pytest.mark.parametrize("successor", [False, True])
 def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
-    """A failed final delete must neither abort the batch nor settle a completed poll twice."""
     import sqlite3
 
     async def _run():
@@ -4231,11 +2010,17 @@ def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
             sid: _make_poll(opencode_session_id=sid, base_session_id=sid, attempt_id="", logical_turn_id="")
             for sid in ("oc_first", "oc_second")
         }
-        rows = [{"id": "msg_done", "type": "assistant", "finish": "stop",
-                 "time": {"created": 1, "completed": 2}, "content": [{"type": "text", "text": "DONE"}]}]
+        for p in polls.values():
+            p.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+        async def _empty_inbox(_req: web.Request) -> web.Response:
+            return web.json_response({"data": []})
+
+        async def _empty_active(_req: web.Request) -> web.Response:
+            return web.json_response({"data": {}})
+
         routes = [
-            ("GET", "/api/session/{sid}/message", lambda _r: web.json_response({"data": rows, "cursor": {}})),
-            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/{sid}/inbox", _empty_inbox),
+            ("GET", "/api/session/active", _empty_active),
         ]
         async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
             h = _build_restore_harness(polls, client, monkeypatch)
@@ -4257,12 +2042,15 @@ def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
             assert "oc_first" in h.agent._polls_awaiting_restore
             assert release.await_count == 2
             if successor:
-                # A successor replaces the row after the sweep read, before the lock.
                 original_get = h.sessions.get_active_poll
 
                 def replace_on_recheck(sid):
-                    polls[sid] = _make_poll(opencode_session_id=sid, base_session_id=sid,
-                                            generation_id="ocg_new", logical_turn_id="turn_new")
+                    polls[sid] = _make_poll(
+                        opencode_session_id=sid,
+                        base_session_id=sid,
+                        generation_id="ocg_new",
+                        logical_turn_id="turn_new",
+                    )
                     return original_get(sid)
 
                 h.sessions.get_active_poll = replace_on_recheck
@@ -4271,7 +2059,7 @@ def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
             if successor:
                 assert polls["oc_first"].processing_indicator["opencode_generation_id"] == "ocg_new"
             assert release.await_count == 2
-            assert [text for text, _ in h.results_emitted] == ["DONE", "DONE"]
+            assert len(h.failures_emitted) == 2
 
     asyncio.run(_run())
 

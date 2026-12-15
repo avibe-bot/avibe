@@ -201,17 +201,6 @@ SCHEDULED_QUEUE_FULL_DETAIL_LIMIT = 3
 _SHOW_CHECKPOINT_DEFERRED_START_KEY = "_avibe_show_git_deferred_start"
 _SHOW_CHECKPOINT_TERMINAL_PENDING_KEY = "_avibe_show_git_terminal_pending"
 _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
-_restore_failure: ContextVar[tuple[str, str] | None] = ContextVar("restore_failure", default=None)
-
-
-@contextmanager
-def restored_turn_failure(turn_id: str, reason: str) -> Iterator[None]:
-    """Carry restore evidence into the dispatcher's first terminal write for this Turn."""
-    token = _restore_failure.set((turn_id, reason))
-    try:
-        yield
-    finally:
-        _restore_failure.reset(token)
 
 
 # The platform_specific keys the FLUSH rebuilds fresh from the session row (avibe
@@ -6894,9 +6883,8 @@ class SessionTurnManager:
                     and all(row["state"] == "claimed" for row in initial_batch)
                     and turn.get("start_receipt_outcome") == "unknown"
                 )
-                identity_unknown = (evidence or {}).get("reason") == "opencode_identity_unknown"
                 abandoned_start = bool(
-                    (abandon_unaccepted_start or identity_unknown)
+                    abandon_unaccepted_start
                     # A disable cancels an unresolved start; a refresh fails it.
                     and outcome in {"failed", "canceled"}
                     and initial_batch
@@ -6930,10 +6918,7 @@ class SessionTurnManager:
                                 user_canceled=settled_by in (SETTLED_BY_STOPPED, SETTLED_BY_BACKEND_DISABLED),
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
-                                outcome=(
-                                    "unknown" if identity_unknown
-                                    else "backend_refresh_failed"
-                                ),
+                                outcome="backend_refresh_failed",
                                 next_state="retired",
                                 receipt={"kind": evidence_kind, **(evidence or {})},
                             )
@@ -7102,7 +7087,7 @@ class SessionTurnManager:
                         "defer_queue_resume": False,
                     }
                 else:
-                    if identity_unknown:
+                    if evidence_kind == "backend_restore_failed":
                         # Close unresolved batches atomically with their Turn. Preserve
                         # the input and uncertainty without making either replayable.
                         for row in delivery_store.unresolved_deliveries(conn, session_id):
@@ -10424,117 +10409,41 @@ class SessionTurnManager:
                 attempt = saved
             missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
             if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
-                sid = str(attempt["session_id"])
-                recovered.append(sid)
-                if backend == "opencode" and delivery_store.delivery_payload(attempt).get("source") == "user":
-                    context = self._delivery_context(sid)
-                    self._hydrate_delivery_context(context, attempt)
-                    await self._report_interrupted_turn(
-                        sid, "", attempt["current_target_turn_id"], backend, context=context,
-                        message_key="error.opencodeIdentityUnknown", notice_id=f"opencode-steer:{attempt_id}",
-                    )
+                recovered.append(str(attempt["session_id"]))
         return recovered
 
-    async def reconcile_restored_steer_attempts_async(
-        self,
-        session_id: str | None,
-        *,
-        target_turn_id: str,
-        resolve_attempt: Callable[[str], Awaitable[SteerResult]],
-    ) -> bool:
-        """Reconcile unresolved steer attempts for one Turn from read-only backend evidence.
-
-        Runs the initial SQLite read off-loop and settles each attempt via the existing
-        off-loop ``_finish_steer`` boundary without requiring a live steer target.
-        Returns ``True`` when no ``steering`` or ``reconciling_steer`` delivery for
-        ``target_turn_id`` remains unresolved.
-        """
-
-        if not target_turn_id:
-            return True
-
-        def _load_unresolved() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            if not self._durable_schema_available():
-                return [], []
-            with self._sqlite_engine().connect() as conn:
-                unresolved = delivery_store.unresolved_deliveries(conn, session_id)
-                accepted: list[dict[str, Any]] = []
-                pending: list[dict[str, Any]] = []
-                seen_attempt_ids: set[str] = set()
-                for attempt in unresolved:
-                    if attempt["state"] not in {"steering", "reconciling_steer"}:
-                        continue
-                    attempt_id = str(attempt.get("current_attempt_id") or "")
-                    attempt_target = str(attempt.get("current_target_turn_id") or "")
-                    if (
-                        not attempt_id
-                        or attempt_id in seen_attempt_ids
-                        or attempt_target != target_turn_id
-                    ):
-                        continue
-                    seen_attempt_ids.add(attempt_id)
-                    if (
-                        attempt["state"] == "reconciling_steer"
-                        and attempt.get("current_receipt_outcome") == "accepted"
-                    ):
-                        accepted.append(attempt)
-                    else:
-                        pending.append(attempt)
-                return accepted, pending
-
-        accepted_attempts, pending_attempts = await asyncio.to_thread(_load_unresolved)
-        all_resolved = True
-
-        for attempt in accepted_attempts:
-            result = await self._finish_steer(
-                str(attempt["id"]),
-                _accepted_steer_receipt(attempt),
-                context=None,
-            )
-            if result.state in {"steering", "reconciling_steer"}:
-                all_resolved = False
-
-        for attempt in pending_attempts:
-            attempt_id = str(attempt["current_attempt_id"])
-            receipt = await resolve_attempt(attempt_id)
-            outcome = getattr(receipt, "outcome", SteerOutcome.UNKNOWN)
-            if (
-                str(getattr(outcome, "value", outcome)) == SteerOutcome.UNKNOWN.value
-                and attempt["state"] == "reconciling_steer"
-            ):
-                all_resolved = False
-                continue
-            result = await self._finish_steer(
-                str(attempt["id"]),
-                receipt,
-                context=None,
-                expected_attempt_id=attempt_id,
-            )
-            if result.state in {"steering", "reconciling_steer"}:
-                all_resolved = False
-
-        return all_resolved
-
-    async def accepted_steer_attempt_ids_for_turn_async(
+    async def turn_inbox_attempt_ids_async(
         self,
         turn_id: str,
-    ) -> list[str]:
-        """Return exact accepted steer attempt IDs belonging to one Turn, off-loop."""
-
+    ) -> set[str]:
         if not turn_id:
-            return []
+            return set()
 
-        def _query() -> list[str]:
+        def _query() -> set[str]:
             if not self._durable_schema_available():
-                return []
+                return set()
+            attempt_ids: set[str] = set()
             with self._sqlite_engine().connect() as conn:
+                turn_row = delivery_store.get_turn(conn, turn_id)
+                start_aid = str((turn_row or {}).get("start_attempt_id") or "").strip()
+                if start_aid:
+                    attempt_ids.add(start_aid)
+                pending_ids = conn.execute(
+                    select(delivery_rows.c.current_attempt_id).where(
+                        delivery_rows.c.current_target_turn_id == turn_id,
+                        delivery_rows.c.state.in_(("steering", "reconciling_steer")),
+                        delivery_rows.c.current_attempt_id.is_not(None),
+                    )
+                ).scalars()
+                for raw_id in pending_ids:
+                    aid = str(raw_id or "").strip()
+                    if aid:
+                        attempt_ids.add(aid)
                 rows = conn.execute(
                     select(delivery_rows.c.delivery_history_json)
                     .where(delivery_rows.c.turn_id == turn_id)
                     .where(delivery_rows.c.turn_role == "steer")
                 ).all()
-            attempt_ids: list[str] = []
-            seen: set[str] = set()
             for (raw_history,) in rows:
                 try:
                     parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
@@ -10552,75 +10461,9 @@ class SessionTurnManager:
                         and str(event.get("turn_id") or "") == turn_id
                     ):
                         aid = str(event.get("attempt_id") or "").strip()
-                        if aid and aid not in seen:
-                            seen.add(aid)
-                            attempt_ids.append(aid)
+                        if aid:
+                            attempt_ids.add(aid)
             return attempt_ids
-
-        return await asyncio.to_thread(_query)
-
-    async def record_accepted_steer_inbox_cancellation_async(
-        self,
-        turn_id: str,
-        attempt_id: str,
-        *,
-        disposition: Literal["pending_delete", "undelivered_cancelled", "consumed"],
-        inbox_id: Optional[str] = None,
-        only_if_pending: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Record crash-safe cancellation intent/disposition for an accepted steer, off-loop."""
-
-        if not turn_id or not attempt_id:
-            return []
-
-        def _write() -> list[dict[str, Any]]:
-            if not self._durable_schema_available():
-                return []
-            with self._sqlite_engine().begin() as conn:
-                return delivery_store.record_steer_inbox_cancellation(
-                    conn,
-                    turn_id=turn_id,
-                    attempt_id=attempt_id,
-                    disposition=disposition,
-                    inbox_id=inbox_id,
-                    only_if_pending=only_if_pending,
-                )
-
-        return await asyncio.to_thread(_write)
-
-    async def has_pending_inbox_cancellation_async(
-        self,
-        turn_id: str,
-        attempt_id: str,
-    ) -> bool:
-        """Return whether an accepted delivery for (turn_id, attempt_id) recorded inbox cancellation."""
-
-        if not turn_id or not attempt_id:
-            return False
-
-        def _query() -> bool:
-            if not self._durable_schema_available():
-                return False
-            with self._sqlite_engine().connect() as conn:
-                return delivery_store.has_pending_inbox_cancellation(
-                    conn,
-                    turn_id=turn_id,
-                    attempt_id=attempt_id,
-                )
-
-        return await asyncio.to_thread(_query)
-
-    async def pending_steer_ids_for_turn_async(self, turn_id: str) -> set[str]:
-        """Read one identity per outstanding batch, including lost acknowledgements."""
-        def _query() -> set[str]:
-            with self._sqlite_engine().connect() as conn:
-                return set(conn.execute(
-                    select(delivery_rows.c.current_attempt_id).where(
-                        delivery_rows.c.current_target_turn_id == turn_id,
-                        delivery_rows.c.state.in_(("steering", "reconciling_steer")),
-                        delivery_rows.c.current_attempt_id.is_not(None),
-                    )
-                ).scalars())
 
         return await asyncio.to_thread(_query)
 
@@ -12696,26 +12539,36 @@ class SessionTurnManager:
         *,
         backend: str,
         reason: str,
+        notify_interrupted: bool = False,
     ) -> bool:
         """Nonblocking terminal-fail for an exact durable owner whose backend restore failed."""
 
         if not turn_id:
             return False
+        session_id = ""
+        owning_run_ids: list[str] = []
+        origin_message_id = ""
         pending = self._pending_terminals.get(turn_id)
         if pending is None:
-            def _read_observed() -> dict[str, Any] | None:
+            def _read_observed() -> tuple[dict[str, Any] | None, list[str], str]:
                 if not self._durable_schema_available():
-                    return None
+                    return None, [], ""
                 with self._sqlite_engine().connect() as conn:
-                    return delivery_store.get_turn(conn, turn_id)
+                    turn = delivery_store.get_turn(conn, turn_id)
+                if turn is None or turn["state"] == "terminal":
+                    return turn, [], ""
+                runs = self.accepted_agent_run_ids_for_turn(turn_id) if notify_interrupted else []
+                origin = self._turn_origin_native_message_id(turn_id) if notify_interrupted else ""
+                return turn, runs, origin
 
-            observed_turn = await asyncio.to_thread(_read_observed)
+            observed_turn, owning_run_ids, origin_message_id = await asyncio.to_thread(_read_observed)
             if observed_turn is None or observed_turn["state"] == "terminal":
                 return False
+            session_id = str(observed_turn.get("session_id") or "")
             pending = self._pending_terminals.setdefault(
                 turn_id,
                 _PendingDurableTerminal(
-                    session_id=str(observed_turn.get("session_id") or ""),
+                    session_id=session_id,
                     turn_id=turn_id,
                     outcome="failed",
                     settled_by=SETTLED_BY_BACKEND_REFRESH,
@@ -12725,6 +12578,8 @@ class SessionTurnManager:
                     is_delivered_outcome=False,
                 ),
             )
+        else:
+            session_id = pending.session_id
         result = await self._join_terminal_cleanup(turn_id)
         if self._pending_terminals.get(turn_id) is pending:
             raise RuntimeError(f"durable terminal completion is unresolved: {turn_id}")
@@ -12734,6 +12589,8 @@ class SessionTurnManager:
                 backend,
                 turn_id,
             )
+            if notify_interrupted and session_id and not owning_run_ids:
+                await self._report_interrupted_turn(session_id, origin_message_id, turn_id, backend)
             return True
         return False
 
@@ -13287,9 +13144,6 @@ class SessionTurnManager:
             (getattr(context, "platform_specific", None) or {}).get("turn_token")
             or ""
         ).strip()
-        failure = _restore_failure.get()
-        if is_error and failure and failure[0] == logical_turn_id:
-            terminal_evidence = {**(terminal_evidence or {}), "reason": failure[1]}
         if logical_turn_id:
             current = self.in_flight.get(session_id)
             if current is not None and current.logical_turn_id == logical_turn_id:
