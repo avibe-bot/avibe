@@ -39,7 +39,7 @@ test('the popup connects selected fixtures and hands over only the approved tab 
       ...process.env, AVIBE_POPUP_FIXTURE_ORIGIN: site.origin,
     } });
     browser = await chromium.launchPersistentContext(join(temporary, 'profile'), {
-      channel: 'chromium', headless: process.env.AVIBE_BROWSER_HEADED !== '1', colorScheme: 'light', viewport: null,
+      channel: 'chromium', locale: 'en-US', headless: process.env.AVIBE_BROWSER_HEADED !== '1', colorScheme: 'light', viewport: null,
       args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`, '--disable-background-networking', '--disable-sync'],
     });
     const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
@@ -69,7 +69,10 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     await expect(popup.getByRole('button', { name: 'Sign in to Avibe' })).toBeEnabled();
     await evidence(popup, '01-sign-in');
     await popup.getByRole('button', { name: 'Sign in to Avibe' }).click();
+    const idleHeading = popup.getByRole('heading', { name: 'No Agent is asking for a tab' });
+    const disconnectedHeading = popup.getByRole('heading', { name: 'No instance connected' });
     await expect(popup.getByRole('heading', { name: 'Connect this browser to' })).toBeVisible();
+    await expect(disconnectedHeading).toHaveCount(0);
     await expect(popup.getByRole('checkbox', { name: 'Home' })).toBeChecked();
     const studioChoice = popup.getByRole('checkbox', { name: 'Studio' });
     await expect(studioChoice).toBeChecked();
@@ -98,6 +101,7 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     await putFixture([home, studio, newInstance], [homeOffer, studioOffer, offer('expired', home, 'Expired request', 1),
       offer('unconfirmed', newInstance, 'Unconfirmed instance')]);
     await expect(popup.getByText('Check the invoice')).toBeVisible();
+    await expect(idleHeading).toHaveCount(0);
     await expect(popup.getByText('Review the notes')).toBeVisible();
     await expect(popup.getByText('Expired request')).toHaveCount(0);
     await expect(popup.getByText('Unconfirmed instance')).toHaveCount(0);
@@ -107,6 +111,7 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     await evidence(popup, '04-handover-request');
     await popup.getByRole('button', { name: 'Hand over this tab' }).first().click();
     await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+    await expect(idleHeading).toHaveCount(0);
     await expect(popup.getByRole('button', { name: 'Hand over this tab' })).toBeDisabled();
     const [groupId] = await groupIds();
     expect(groupId).toBeDefined();
@@ -136,6 +141,11 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     await evidence(popup, '06-taken-back');
     await expect(invoice.locator('h1')).toHaveText('Example invoice');
     await expect(child.locator('h1')).toHaveText('Related record');
+
+    await popup.addInitScript(() => Object.defineProperty(navigator, 'language', { get: () => 'zh-CN' }));
+    await popup.reload();
+    await expect(popup.locator('html')).toHaveAttribute('lang', 'zh');
+    await expect(popup.getByRole('heading', { name: '已收回' })).toBeVisible();
   } finally {
     await browser?.close();
     await site.close();
