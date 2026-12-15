@@ -235,7 +235,7 @@ def test_authenticated_session_wins_over_hint(isolated_state, kind, terminal):
                              authorization=authorization, client_hint=terminal, surface_hint=None).here is None
 
 
-@pytest.mark.parametrize('platform', ['slack', 'discord', 'telegram', 'feishu', 'wechat'])
+@pytest.mark.parametrize('platform', ['slack', 'discord', 'telegram', 'feishu', 'lark', 'wechat'])
 def test_im_native_consumer_uses_transport(platform):
     """MESSAGE-DELIVERY-341: IM input uses the admitted platform at the consumer."""
     from modules.agents.base import BaseAgent

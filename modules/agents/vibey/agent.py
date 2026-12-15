@@ -86,7 +86,7 @@ from core.agent_core.messages import (
     message_from_dict,
     text as text_block,
 )
-from core.agent_input import AgentInputMetadata
+from core.agent_input import AgentInputMetadata, recovered_steer_text
 from core.agent_session_context import session_model_settings, session_speed_for_context
 from core.services.agent_steering import (
     ActiveSteerTarget,
@@ -2167,6 +2167,8 @@ class VibeyAgent(BaseAgent):
             rows = conn.execute(
                 sql_text(
                     "select messages.id, messages.content_text, messages.content_json, "
+                    "case when messages.source = 'harness' and message_deliveries.turn_role = 'steer' "
+                    "then messages.metadata_json end as steer_metadata, "
                     "message_deliveries.id as delivery_id, message_deliveries.turn_role, "
                     "session_turns.dispatch_text as turn_dispatch_text "
                     "from messages cross join message_deliveries "
@@ -2201,6 +2203,8 @@ class VibeyAgent(BaseAgent):
                     if row["turn_role"] == "initial" and row["turn_dispatch_text"]
                     else row["content_text"] or ""
                 )
+                if row["steer_metadata"]:
+                    text_value = recovered_steer_text(_json_object(row["steer_metadata"]), text_value)
                 inputs.append((row["id"], text_value, list(file_attachments_from_specs(specs) or ()), delivery))
         return inputs
 
