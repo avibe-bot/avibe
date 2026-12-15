@@ -249,7 +249,7 @@ def read_v2_credential_metadata_sync(
                     raise OpenCodeV2CredentialReadError("OpenCode V2 credential table schema is unsupported")
                 return []
             select_cols = ["id", "integration_id", "active"] + [
-                c for c in ("connector_id", "method_id") if c in cols
+                c for c in ("connector_id", "method_id", "time_created") if c in cols
             ]
             select_exprs = list(select_cols)
             if "value" in cols:
@@ -266,17 +266,46 @@ def read_v2_credential_metadata_sync(
                         "OpenCode V2 credential table exceeds 512-row metadata read limit"
                     )
                 rows = rows[:512]
+            raw_items = [dict(zip(select_cols, raw)) for raw in rows]
+            # Mirror OpenCode 2.x Credential.all / l7(): rows are ordered by
+            # (active ASC, time_created ASC, id ASC) with SQLite NULL < 0 < 1,
+            # and the last row per non-empty integration_id is the active login.
+            def _active_rank(raw_active: Any) -> int:
+                if raw_active is None:
+                    return 0
+                return 2 if bool(raw_active) else 1
+
+            by_integration: dict[str, list[dict[str, Any]]] = {}
+            for item in raw_items:
+                iid = str(item.get("integration_id") or "").strip()
+                if iid:
+                    by_integration.setdefault(iid, []).append(item)
+            selected_ids: set[str] = set()
+            for group in by_integration.values():
+                winner = max(
+                    group,
+                    key=lambda it: (
+                        _active_rank(it.get("active")),
+                        it.get("time_created") if isinstance(it.get("time_created"), (int, float)) else -1,
+                        str(it.get("id") or ""),
+                    ),
+                )
+                winner_id = str(winner.get("id") or "")
+                if winner_id:
+                    selected_ids.add(winner_id)
             return [
                 {
                     "id": str(item.get("id") or ""),
                     "integration_id": str(item.get("integration_id") or ""),
-                    "active": bool(item.get("active")),
+                    "active": bool(
+                        str(item.get("integration_id") or "").strip()
+                        and str(item.get("id") or "") in selected_ids
+                    ),
                     "connector_id": str(item.get("connector_id") or ""),
                     "method_id": str(item.get("method_id") or ""),
                     "auth_type": str(item.get("auth_type") or "").strip().lower(),
                 }
-                for raw in rows
-                for item in (dict(zip(select_cols, raw)),)
+                for item in raw_items
             ]
         finally:
             conn.close()

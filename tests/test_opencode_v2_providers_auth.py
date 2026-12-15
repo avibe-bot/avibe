@@ -81,11 +81,13 @@ async def test_f10_unrelated_and_inactive_v2_credentials_do_not_block_offline_sa
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    # Real OpenCode 2.0.32 deletes disconnected rows rather than leaving active=0;
+    # an active=0 row is only inactive when shadowed by a higher-ranked row for the same integration.
     _write_v2_credential_db(
         db_path,
         [
             ("cred_gh", "github-copilot", 1, "github-copilot", "device", '{"type":"oauth"}'),
-            ("cred_oa_old", "openai", 0, None, None, '{"type":"key","key":"SYNTH_OLD"}'),
+            ("cred_gh_old", "github-copilot", 0, "github-copilot", "device", '{"type":"oauth"}'),
         ],
     )
     lease = AsyncMock(return_value=None)
@@ -1777,3 +1779,106 @@ async def test_r3_registered_non_default_project_dot_opencode_alias_blocks_both_
         assert res["ok"] is False
         assert _remaining() == [("c_oai", "openai", 1)]
         assert user_cfg.read_bytes() == before_bytes
+
+
+@pytest.mark.asyncio
+async def test_r4_v2_credential_null_active_upgrade_matches_official_selection_across_consumers(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Contract: read_v2_credential_metadata_sync mirrors OpenCode 2.0.32 Credential.all/l7()
+    (NULL < 0 < 1, tie-broken by time_created, id) so native 1.19.6->2.0.32 upgraded NULL rows
+    are active across readiness, destination-conflict refusal, disconnect without auth.json, and picker.
+    Regression: Native 1.19.6->2.0.32 upgrade writes active IS NULL; bool(NULL) caused readiness=none,
+    leaked old key to new URL on paired save, and reported disconnect ok without deleting the DB row.
+    Gap: Prior tests only seeded active=1 or manually updated active=0.
+    """
+    from modules.agents.opencode.picker_inventory import _profile
+    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER, time_created INTEGER, value TEXT)"
+    )
+    key_val = json.dumps({"type": "key", "key": "sk-synth"})
+    conn.executemany(
+        "INSERT INTO credential (id, integration_id, active, time_created, value) VALUES (?, ?, ?, ?, ?)",
+        [
+            ("c_null_1", "int_two_nulls", None, 100, key_val),
+            ("c_null_2", "int_two_nulls", None, 200, key_val),
+            ("c_zn_0", "int_zero_null", 0, 100, key_val),
+            ("c_zn_n", "int_zero_null", None, 200, key_val),
+            ("c_z_only", "int_all_zero", 0, 100, key_val),
+            ("c_10_0", "int_one_zero", 0, 200, key_val),
+            ("c_10_1", "int_one_zero", 1, 100, key_val),
+            ("c_two_1a", "int_two_ones", 1, 100, key_val),
+            ("c_two_1b", "int_two_ones", 1, 200, key_val),
+            ("c_empty_iid", "", 1, 100, key_val),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    rows = {r["id"]: r["active"] for r in read_v2_credential_metadata_sync(db_path=db_path, strict=True)}
+    assert rows == {
+        "c_null_1": False,
+        "c_null_2": True,
+        "c_zn_0": True,
+        "c_zn_n": False,
+        "c_z_only": True,
+        "c_10_0": False,
+        "c_10_1": True,
+        "c_two_1a": False,
+        "c_two_1b": True,
+        "c_empty_iid": False,
+    }
+
+    # Single upgraded NULL row for demo-relay (no auth.json): picker fails closed, paired save refuses,
+    # and disconnect invokes the live daemon.
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM credential")
+    conn.execute(
+        "INSERT INTO credential (id, integration_id, active, time_created, value) VALUES (?, ?, ?, ?, ?)",
+        ("c_upg", "demo-relay", None, 100, key_val),
+    )
+    conn.commit()
+    conn.close()
+
+    user_cfg = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(
+        json.dumps({"provider": {"demo-relay": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}),
+        encoding="utf-8",
+    )
+    before_bytes = user_cfg.read_bytes()
+
+    with pytest.raises(ValueError, match="no stable native credential"):
+        _profile(
+            {
+                "HOME": str(tmp_path / "home"),
+                "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
+                "XDG_DATA_HOME": str(tmp_path / "data"),
+            }
+        )
+
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    save_res = await api.save_opencode_provider_auth_async(
+        "demo-relay", {"api_key": "sk-new-12345678", "base_url": "http://127.0.0.1:10/v1"}
+    )
+    assert save_res["ok"] is False
+    assert user_cfg.read_bytes() == before_bytes
+
+    async def _delete_and_clear(_pid: str) -> bool:
+        c = sqlite3.connect(db_path)
+        c.execute("DELETE FROM credential WHERE id = 'c_upg'")
+        c.commit()
+        c.close()
+        return True
+
+    srv = SimpleNamespace(remove_provider_auth=AsyncMock(side_effect=_delete_and_clear))
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
+    monkeypatch.setattr(api, "restart_backend", lambda *_a, **_kw: {"ok": True})
+    disc_res = await api.delete_opencode_provider_auth_async("demo-relay")
+    assert disc_res["ok"] is True
+    srv.remove_provider_auth.assert_awaited_once_with("demo-relay")
