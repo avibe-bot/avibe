@@ -573,3 +573,55 @@ def test_migration_scan_masks_blocked_v1_secrets_and_path_relay_tokens(monkeypat
     assert "hdr-secret-tok" not in serialized
     assert "a9b2c" not in serialized
     assert any(it.get("base_url") == "https://relay.example/***/***/v1" for it in scan_items)
+
+
+def test_migration_cleanup_preserves_unselected_v1_env_ref_and_shell_export(monkeypatch, tmp_path) -> None:
+    """Contract: Selecting auth.json Y@A and V2 X@B with cleanup preserves an unselected V1
+    {env:RELAY_KEY} reference, its baseURL, and its shell export line; and an unrelated header
+    like X-Provider: openai does not block an eligible api.openai.com import.
+    Regression: PR #5498 comment 7722740470 items 1 & 4.
+    Gap: Earlier alternate rows inherited primary shell_variables and collected all header values as secrets.
+    """
+    home = tmp_path / "home"
+    _isolate_native_home(monkeypatch, home)
+    zshrc = home / ".zshrc"
+    _write(zshrc, 'export RELAY_KEY="key-X-shared"\n')
+    path = home / ".config" / "opencode" / "opencode.json"
+    auth = home / ".local" / "share" / "opencode" / "auth.json"
+    _write(
+        path,
+        json.dumps(
+            {
+                "provider": {
+                    "openai": {"options": {"apiKey": "{env:RELAY_KEY}", "baseURL": "https://a.example/v1"}},
+                    "hdr-ok": {"options": {"headers": {"X-Provider": "openai"}, "baseURL": "https://hdr.example/v1"}},
+                },
+                "providers": {
+                    "openai": {"settings": {"apiKey": "key-X-shared", "baseURL": "https://api.openai.com/v1"}},
+                },
+            }
+        ),
+    )
+    _write(auth, json.dumps({"openai": {"type": "api", "key": "key-Y-auth"}}))
+
+    service, _store, _adapter = _service(tmp_path, migration_home=home)
+    scan_items = service.migration_scan()["items"]
+    # Item 4: X-Provider: openai must NOT block https://api.openai.com/v1.
+    pick_x_b = [
+        it for it in scan_items
+        if it.get("proposed_action") == "import"
+        and it.get("base_url") == "https://api.openai.com/v1"
+    ]
+    pick_y_a = [
+        it for it in scan_items
+        if it.get("proposed_action") == "import"
+        and it.get("base_url") == "https://a.example/v1"
+        and "Y" in str(it.get("masked_credential") or "")
+    ]
+    assert len(pick_x_b) == 1 and len(pick_y_a) == 1
+    assert asyncio.run(service.migration_apply([pick_y_a[0]["id"], pick_x_b[0]["id"]], clean_api_keys=True))["applied"] == 2
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    # Unselected V1 {env:RELAY_KEY} and its baseURL AND export line in .zshrc MUST survive intact.
+    assert saved["provider"]["openai"]["options"] == {"apiKey": "{env:RELAY_KEY}", "baseURL": "https://a.example/v1"}
+    assert 'export RELAY_KEY="key-X-shared"' in zshrc.read_text(encoding="utf-8")

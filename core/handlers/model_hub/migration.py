@@ -1069,8 +1069,11 @@ def _opencode_plaintext_key(value: object) -> Optional[str]:
     return candidate
 
 
+_SECRET_HEADER_KEYWORDS = ("auth", "key", "token", "secret", "cookie", "credential", "password")
+
+
 def _collect_opencode_config_secrets(*blocks: dict) -> set[str]:
-    """Collect plaintext API keys and header tokens from raw OpenCode provider blocks (including blocked entries)."""
+    """Collect plaintext API keys and auth/secret header tokens from raw OpenCode provider blocks."""
     found: set[str] = set()
     for block in blocks:
         if not isinstance(block, dict):
@@ -1090,11 +1093,14 @@ def _collect_opencode_config_secrets(*blocks: dict) -> set[str]:
             for hmap in header_maps:
                 if not isinstance(hmap, dict):
                     continue
-                for hval in hmap.values():
-                    if not isinstance(hval, str):
+                for hname, hval in hmap.items():
+                    if not isinstance(hname, str) or not isinstance(hval, str):
                         continue
                     stripped = hval.strip()
                     if not stripped:
+                        continue
+                    is_secret_header = any(kw in hname.lower() for kw in _SECRET_HEADER_KEYWORDS)
+                    if not is_secret_header and not contains_credential_material(stripped):
                         continue
                     found.add(stripped)
                     parts = stripped.split()
@@ -1433,13 +1439,27 @@ def _opencode_candidates(
         if auth_key and auth_key != secret:
             # Preserve both settings and auth-store keys, even when one is
             # currently shadowed. Cleanup cannot discard an unimported account.
+            # Do not let the auth.json alternate inherit the primary config
+            # key's env reference or shell source paths.
             alternate = items[-1]
             masked = mask_credential(auth_key)
+            alt_names = tuple(n for n in names if n != key_name)
+            alt_shell_values = tuple((k, v) for k, v in shell_values if k != key_name)
+            alt_auth_names = tuple(n for n in auth_names if n != key_name)
+            alt_paths = tuple(dict.fromkeys([
+                locator,
+                *(source for name in alt_names for source in persisted.resolve(name).paths),
+                str(auth_path),
+            ]))
             items.append(replace(
                 alternate, id=f"mig_{_stable_suffix(alternate.id, auth_key)}",
                 source_id=f"src_{_stable_suffix(alternate.source_id, auth_key)}",
                 secret=auth_key, masked_detail=f"{provider_id} · {masked}",
                 masked_credential=masked,
+                source_paths=alt_paths,
+                shell_variables=alt_names,
+                shell_values=alt_shell_values,
+                shell_auth_variables=alt_auth_names,
             ))
     return items
 

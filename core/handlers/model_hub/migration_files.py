@@ -625,11 +625,13 @@ def plan_native_cleanup(
             for vendor in vendors:
                 retained_auth.add(("providers", vendor))
 
-        # References a selected row read: bound to its saved assignment, or
-        # proved empty before it selected the auth.json fallback. Any other
-        # reference (unresolved, or never scanned into a selection) stays.
-        carried_references = {
-            name for item in items if item.backend == "opencode" for name in item.shell_variables
+        # References a selected row read: bound to its saved assignment and
+        # section, or proved empty before it selected the auth.json fallback.
+        carried_references_section = {
+            (str(Path(source).absolute()), section, item.vendor, name)
+            for item in items if item.backend == "opencode"
+            for source, section in item.opencode_locations
+            for name in item.shell_variables
         }
 
         # Namespace is part of cleanup consent even if the key bytes and
@@ -645,10 +647,10 @@ def plan_native_cleanup(
             return not (
                 isinstance(value, str)
                 and value.startswith("{env:") and value.endswith("}")
-                and value[5:-1] in carried_references
+                and (str(path.absolute()), section, vendor, value[5:-1]) in carried_references_section
                 and (
                     not shell_values.get(value[5:-1])
-                    or shell_values[value[5:-1]].strip() in selected_by_backend.get("opencode", set())
+                    or opencode_carried(path, vendor, shell_values[value[5:-1]], section=section)
                 )
             )
 

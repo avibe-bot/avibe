@@ -17265,7 +17265,10 @@ async def _get_opencode_providers_async() -> dict:
     """Build the merged provider catalog reported to the Settings UI."""
     lease = await _opencode_lease("provider catalog")
     if lease is None:
-        return {"ok": False, "message": "OpenCode is disabled in V2Config"}
+        return {
+            "ok": False,
+            "message": backend_t("command.setup.opencodeDisabled", _configured_backend_language()),
+        }
 
     server = lease.server
     try:
@@ -17776,7 +17779,15 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             logger_instance=logger,
         )
     except Exception as exc:
+        from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError
+
         logger.warning("OpenCode custom provider delete failed for %s: %s", pid, exc, exc_info=True)
+        if isinstance(exc, OpenCodeV2CredentialReadError):
+            return {
+                "ok": False,
+                "provider_id": pid,
+                "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
+            }
         return {"ok": False, "message": str(exc)}
 
     try:
@@ -17991,7 +18002,8 @@ def _has_active_v2_opencode_credential(
                     target_ids.add(declared)
     except Exception:
         logger.debug("Could not inspect opencode.json integrationID for %s", pid, exc_info=True)
-    # Also inspect project-level opencode.json(c) under runtime default_cwd / cwd
+    # Also inspect project-level opencode.json(c) under known project roots
+    # (default_cwd, configured project roots, and cwd, including .opencode/)
     # so a project-only alias cannot silently report disconnected while an active
     # V2 credential exists. Project config only forces fail-closed / live lookup;
     # it never grants authority to delete another provider's credential.
@@ -18004,6 +18016,12 @@ def _has_active_v2_opencode_credential(
             default_cwd = getattr(getattr(cfg, "runtime", None), "default_cwd", None)
             if isinstance(default_cwd, str) and default_cwd.strip():
                 project_dirs.append(Path(default_cwd).expanduser())
+            projects_cfg = getattr(cfg, "projects", None)
+            if isinstance(projects_cfg, list):
+                for proj in projects_cfg:
+                    p_cwd = getattr(proj, "cwd", None) or (proj.get("cwd") if isinstance(proj, dict) else None)
+                    if isinstance(p_cwd, str) and p_cwd.strip():
+                        project_dirs.append(Path(p_cwd).expanduser())
         except Exception:
             pass
         project_dirs.append(Path.cwd())
@@ -18016,8 +18034,13 @@ def _has_active_v2_opencode_credential(
             if resolved_dir in seen_dirs:
                 continue
             seen_dirs.add(resolved_dir)
-            for fname in ("opencode.json", "opencode.jsonc"):
-                proj_cfg_path = resolved_dir / fname
+            for rel in (
+                "opencode.json",
+                "opencode.jsonc",
+                ".opencode/opencode.json",
+                ".opencode/opencode.jsonc",
+            ):
+                proj_cfg_path = resolved_dir / rel
                 if not proj_cfg_path.is_file():
                     continue
                 parsed = parse_jsonc_object(proj_cfg_path.read_text(encoding="utf-8"))

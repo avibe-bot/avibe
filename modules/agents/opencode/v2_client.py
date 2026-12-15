@@ -1358,12 +1358,14 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 providers.append(pid)
 
         live_explicit_provider_ids: set[str] = set()
+        visible_provider_ids: set[str] = set()
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
             pid = str(item.get("id") or "").strip()
             if not pid:
                 continue
+            visible_provider_ids.add(pid)
             explicit_iid = str(item.get("integrationID") or "").strip()
             if explicit_iid:
                 live_explicit_provider_ids.add(pid)
@@ -1443,7 +1445,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                             pid not in api_config_provider_ids
                             or pid in live_explicit_provider_ids
                             or pid in canonical_builtin_ids
-                            or pid in connected_integration_ids
+                            or (pid in connected_integration_ids and pid in visible_provider_ids)
                         ):
                             continue
                         declared_iid = str(pcfg.get("integrationID") or "").strip()
@@ -1581,15 +1583,14 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if cred["integrationID"].strip() == integration_id
         ]
         if not matching_cred_ids:
-            if not creds:
-                db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
-                if any(
-                    row.get("active") and str(row.get("integration_id") or "").strip() == integration_id
-                    for row in db_rows
-                ):
-                    raise OpenCodeV2CredentialReadError(
-                        f"OpenCode V2 /api/credential returned empty while opencode.db still has an active login for '{integration_id}'"
-                    )
+            db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
+            if any(
+                row.get("active") and str(row.get("integration_id") or "").strip() == integration_id
+                for row in db_rows
+            ):
+                raise OpenCodeV2CredentialReadError(
+                    f"OpenCode V2 /api/credential did not list active opencode.db login for '{integration_id}'"
+                )
             return False
         other_siblings = [s for s in siblings if s != pid]
         if pid != integration_id and other_siblings:
@@ -1599,7 +1600,20 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             )
         for cred_id in matching_cred_ids:
             encoded = _url_quote(cred_id, safe="")
-            await self._request_json("DELETE", f"/api/credential/{encoded}", allow_404=True)
+            try:
+                await self._request_json("DELETE", f"/api/credential/{encoded}", allow_404=False)
+            except Exception as exc:
+                raise OpenCodeV2CredentialReadError(
+                    f"Failed to delete OpenCode V2 credential '{cred_id}' for '{integration_id}': {exc}"
+                ) from exc
+        post_db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
+        if any(
+            row.get("active") and str(row.get("integration_id") or "").strip() == integration_id
+            for row in post_db_rows
+        ):
+            raise OpenCodeV2CredentialReadError(
+                f"OpenCode V2 opencode.db still holds an active login for '{integration_id}' after DELETE"
+            )
         return True
 
     async def start_provider_oauth(

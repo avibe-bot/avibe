@@ -1570,3 +1570,76 @@ async def test_r3_key_only_live_canonical_ignores_conflicting_disk_override_and_
     client._request_json = fake_hidden_key_only  # type: ignore[method-assign]
     with pytest.raises(OpenCodeSharedIntegrationError):
         await client.remove_provider_auth("key-alias")
+
+    # Comment 7722740470 item 2: hidden caller R (disk R->T, visible Q->R, connected key-only R & T)
+    # must keep disk R->T and raise OpenCodeSharedIntegrationError instead of deleting R (Q's login).
+    cfg_path.write_text(json.dumps({"providers": {"prov-r": {"integrationID": "prov-t"}}}), encoding="utf-8")
+    deleted_rt: list[str] = []
+
+    async def fake_hidden_r_to_t(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "prov-q", "integrationID": "prov-r"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {"prov-r": {}}}}
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "prov-r", "methods": [{"type": "key"}], "connections": [{"id": "c_r"}]},
+                    {"id": "prov-t", "methods": [{"type": "key"}], "connections": [{"id": "c_t"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_r", "integrationID": "prov-r"}, {"id": "c_t", "integrationID": "prov-t"}]}
+        if method == "DELETE":
+            deleted_rt.append(path)
+            return {}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_hidden_r_to_t  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client.remove_provider_auth("prov-r")
+    assert deleted_rt == []
+
+    # Comment 7722740470 item 3: DELETE 404 or unrelated-only /api/credential while opencode.db still active fails closed.
+    from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError
+
+    db_path = tmp_path / "data" / "opencode" / "opencode.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_oai', 'openai', 1)")
+    conn.commit()
+    conn.close()
+
+    async def fake_unrelated_creds(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "openai", "integrationID": "openai"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {}}}
+        if path == "/api/integration":
+            return {"data": [{"id": "openai", "methods": [{"type": "env", "names": ["OPENAI_API_KEY"]}]}]}
+        if path == "/api/credential":
+            return {"data": [{"id": "c_ant", "integrationID": "anthropic"}]}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_unrelated_creds  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeV2CredentialReadError):
+        await client.remove_provider_auth("openai")
+
+    async def fake_delete_404(method: str, path: str, **kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "openai", "integrationID": "openai"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {}}}
+        if path == "/api/integration":
+            return {"data": [{"id": "openai", "methods": [{"type": "env", "names": ["OPENAI_API_KEY"]}]}]}
+        if path == "/api/credential":
+            return {"data": [{"id": "c_oai", "integrationID": "openai"}]}
+        if method == "DELETE":
+            assert kw.get("allow_404") is False
+            raise RuntimeError("HTTP 404")
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_delete_404  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeV2CredentialReadError):
+        await client.remove_provider_auth("openai")
