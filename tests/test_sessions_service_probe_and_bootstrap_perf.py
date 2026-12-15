@@ -67,13 +67,11 @@ def test_sessions_service_shares_one_invalidation_probe_with_independent_consume
         # 0 probes opened at __init__
         assert probe_opens == 0
         assert reader._probe is None
-        assert reader._session_lookup_probe is None
 
         # First call for bulk opens 1 probe and conservatively returns True, then False.
         assert reader.has_external_write() is True
         assert probe_opens == 1
         assert reader._probe is not None
-        assert reader._session_lookup_probe is reader._probe
         assert reader.has_external_write() is False
 
         # First call for lookup reuses the same probe (still 1 FD total) and returns True, then False.
@@ -112,7 +110,6 @@ def test_sessions_service_shares_one_invalidation_probe_with_independent_consume
         assert raw_conn is not None
         reader.close()
         assert reader._probe is None
-        assert reader._session_lookup_probe is None
         with pytest.raises(sqlite3.ProgrammingError):
             raw_conn.execute("PRAGMA data_version")
 

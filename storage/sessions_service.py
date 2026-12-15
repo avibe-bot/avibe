@@ -416,11 +416,6 @@ class SQLiteSessionsService:
         self._bulk_seen_epoch: int | None = None
         self._lookup_seen_epoch: int | None = None
 
-    @property
-    def _session_lookup_probe(self) -> SqliteInvalidationProbe | None:
-        """Point-lookup invalidation shares the single ``_probe`` handle."""
-        return self._probe
-
     def close(self) -> None:
         with self._probe_lock:
             probe, self._probe = self._probe, None
