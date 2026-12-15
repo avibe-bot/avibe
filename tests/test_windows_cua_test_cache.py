@@ -438,11 +438,16 @@ def test_windows_driver_source_release_only_skips_security_test_cargo_build(tmp_
     repo, runner_copy, bin_dir, cargo_log = _stage_hermetic_runner_repo(tmp_path)
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
+    probe_out = tmp_path / "probe-out.json"
 
     wrapper = (
         "$ErrorActionPreference = 'Stop'\n"
         "function New-LocalUser { throw 'TEST_STOP_BEFORE_LOCAL_USER' }\n"
-        f"try {{ & '{runner_copy}' -SourceReleaseOnly }} catch {{ }}\n"
+        "$caught = ''\n"
+        f"try {{ & '{runner_copy}' -SourceReleaseOnly }} catch {{ $caught = $_.Exception.Message }}\n"
+        "[ordered]@{\n"
+        "    caught = $caught\n"
+        f"}} | ConvertTo-Json -Compress | Set-Content -LiteralPath '{probe_out}' -Encoding UTF8\n"
     )
     result = subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", wrapper],
@@ -462,6 +467,8 @@ def test_windows_driver_source_release_only_skips_security_test_cargo_build(tmp_
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+    probe = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert probe["caught"]
     artifact_roots = list(runner_temp.glob("avibe-windows-driver-security-*"))
     assert len(artifact_roots) == 1
     fatal_text = (artifact_roots[0] / "logs/fatal.txt").read_text(encoding="utf-8")
