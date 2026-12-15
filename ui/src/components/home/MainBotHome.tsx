@@ -30,7 +30,12 @@ import { useMainBotRoute, useNoModel } from './useMainBot';
 
 const MAIN_BOT_PATH = botSessionPath({ session_id: MAIN_BOT_SESSION_ID });
 
-function HomeGuideChunkLoadFallback() {
+/**
+ * Compact inline reload card shown in place of `LazyHomeGuide` when its chunk fails to load
+ * (ui/design: home/guide-chunk-load/*). Matches `ErrorFallback` and browser ES module-map
+ * semantics: Reload is the single primary action.
+ */
+export function HomeGuideChunkLoadFallback() {
   const { t } = useTranslation();
   const [reloading, setReloading] = useState(false);
   const reload = () => {
