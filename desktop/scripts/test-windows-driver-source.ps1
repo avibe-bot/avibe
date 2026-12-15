@@ -329,6 +329,14 @@ try {
     }
     $artifacts = @{}
     if ($packages.Count -gt 0) {
+        # 0002 is pinned by the shipped tool snapshot. Overlay only its cfg(test)
+        # fixture, never the release leg. An unmatched --include also exits zero.
+        $testPatch = Join-Path $desktop 'cua-driver\patches\test-literal-report.patch'
+        $fixture = 'libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs'
+        $applied = & git -C $prepRecord.source_root apply --include=$fixture --numstat --apply $testPatch
+        if ($LASTEXITCODE -ne 0 -or -not $applied) { throw 'Literal launch test patch did not apply.' }
+        Set-Content -LiteralPath (Join-Path $logs 'test-literal-report.patch.sha256') -Value (Sha256 $testPatch)
+
         $cargoArgs = [System.Collections.Generic.List[string]]::new()
         $cargoArgs.Add('test')
         $cargoArgs.Add('--locked')
