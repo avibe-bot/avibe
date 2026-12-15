@@ -1893,7 +1893,7 @@ scenarios:
       - tests/test_vault_standard_upgrade_signing_keys.py
       - ui/src/lib/vaultStandardUpgrade.test.ts
       - ui/src/components/ui/vault-standard-upgrade-dialog.test.tsx
-  - id: AUTH-SETUP-946
+  - id: AUTH-SETUP-947
     name: Android onboarding offers supported second factors before instance discovery
     status: covered
     kind: happy_path
@@ -1901,6 +1901,6 @@ scenarios:
     surface: mobile
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench
     supporting_tests:
-      - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-946 offers Android the authenticator and recovery paths without a passkey action
-      - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-946 gives Android passkey-only and enrollment accounts a way to continue
+      - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 offers Android the authenticator and recovery paths without a passkey action
+      - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 gives Android passkey-only and enrollment accounts a way to continue
 next_priority: []

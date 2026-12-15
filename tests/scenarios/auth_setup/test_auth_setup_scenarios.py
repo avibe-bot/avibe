@@ -142,7 +142,7 @@ def _guard_native_auth_boundaries(monkeypatch, _arrange_auth_storage):
 
 @pytest.mark.skipif(os.environ.get("AVIBE_ANDROID_ACCOUNT_SCENARIO") != "1", reason="needs the isolated API 35 fixture")
 def test_android_onboarding_authenticates_before_opening_workbench():
-    """AUTH-SETUP-946: native password and TOTP unlock discovery and an authorized Workbench."""
+    """AUTH-SETUP-947: native password and TOTP unlock discovery and an authorized Workbench."""
     from websockets.sync.client import connect
 
     devtools = "127.0.0.1:19235"

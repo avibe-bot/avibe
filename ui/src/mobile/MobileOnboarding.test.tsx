@@ -1500,7 +1500,7 @@ describe('mobile onboarding', () => {
     expect(mobile.logout).not.toHaveBeenCalled();
   });
 
-  it('AUTH-SETUP-946 offers Android the authenticator and recovery paths without a passkey action', async () => {
+  it('AUTH-SETUP-947 offers Android the authenticator and recovery paths without a passkey action', async () => {
     mobile.platform.mockReturnValue('android');
     mobile.bootstrap.mockResolvedValueOnce(owed());
     render(<MobileOnboarding />);
@@ -1512,7 +1512,7 @@ describe('mobile onboarding', () => {
     await waitFor(() => expect(mobile.verifySecondFactor).toHaveBeenCalledWith('recovery', 'fixture-recovery'));
   });
 
-  it('AUTH-SETUP-946 gives Android passkey-only and enrollment accounts a way to continue', async () => {
+  it('AUTH-SETUP-947 gives Android passkey-only and enrollment accounts a way to continue', async () => {
     mobile.platform.mockReturnValue('android');
     mobile.bootstrap.mockResolvedValueOnce(owed({ methods: ['passkey'] }));
     render(<MobileOnboarding />);
