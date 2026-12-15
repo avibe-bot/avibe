@@ -25,6 +25,25 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
     assert sha256(system.encode()).hexdigest() == digest
 
 
+def test_bot_room_trust_wording():
+    # UTF-8 snapshots of the approved common text with each clause substituted, no trailing newline.
+    assert prompt.BOT_ROOM_TRUST_VARIANT == "A"
+    assert prompt.BOT_REPLY_RULE == prompt._bot_reply_rule(prompt.BOT_ROOM_TRUST_VARIANT)
+    for variant, digest in {
+        "A": "849715982c36caf2664eb2188246296f0312ce2b1ac065ceafc3f0a34d24e2ba",
+        "B": "f106ebabd5832709a93eeb46b99d60e7bd44d944f6e556e533463ffbdd7aa9f7",
+    }.items():
+        assert sha256(prompt._bot_reply_rule(variant).encode()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("builtin_agent", [False, True])
+def test_non_bot_prompt_has_no_room_guidance(builtin_agent):
+    system = prompt.system_prompt(("read", "bash"), "", builtin_agent=builtin_agent, rg=True)
+    assert "[Harness: IM" not in system
+    assert "`role=admin`" not in system
+    assert "Anyone else (`member`, `unbound`)" not in system
+
+
 @pytest.mark.parametrize("value", ["true", "false"])
 async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published, tmp_path, value):
     key = "experimental.bot_replies.enabled"
@@ -39,6 +58,7 @@ async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published,
         request.working_path = str(bot.directory)
         await h.agent.handle_message(request)
         [sent] = h.provider.requests
+        assert sent.system.count(prompt.BOT_REPLY_RULE) == 1
         [reply] = [tool for tool in sent.tools if tool.name == "reply"]
         assert reply.input_schema["required"] == ["room", "text"]
         assert not reply.input_schema["additionalProperties"]
