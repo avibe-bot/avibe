@@ -4729,7 +4729,6 @@ extension DirectPathControllerTests {
         harness.probationTime.advance(1)
         try await eventually { secondHeld.values.count == 1 }
         XCTAssertEqual(firstHeld.values.count, 1)
-        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .deadline)
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline),
@@ -4866,17 +4865,9 @@ extension DirectPathControllerTests {
     /// On a warm automatic return, held status replies wait past re-bind
     /// confirmation until direct preference is authorised (both asynchronously
     /// and synchronously during `select()`), then answer once with `direct`
-    /// and cancel the wake. The release enum raw values match the contract.
+    /// and cancel the wake.
     @MainActor
     func testWarmAutomaticReturnHoldsStatusUntilDirectPreferenceOrSynchronousSelect() async throws {
-        // Verify release reason raw values match CONTRACT.md alphabet.
-        XCTAssertEqual(DirectPathController.HeldStatusRelease.bind.rawValue, "bind")
-        XCTAssertEqual(DirectPathController.HeldStatusRelease.preference.rawValue, "pref")
-        XCTAssertEqual(DirectPathController.HeldStatusRelease.negative.rawValue, "negative")
-        XCTAssertEqual(DirectPathController.HeldStatusRelease.deadline.rawValue, "deadline")
-        XCTAssertEqual(DirectPathController.HeldStatusRelease.stale.rawValue, "stale")
-        XCTAssertEqual(DirectPathController.HeldStatusRelease.none.rawValue, "none")
-
         // Sub-case 1: asynchronous `.usable` during the remaining 1 s window.
         let listening = try listeningSockets()
         let harness = try Harness(
@@ -4916,7 +4907,6 @@ extension DirectPathControllerTests {
         XCTAssertEqual(held.values.count, 1)
         XCTAssertEqual(held.values.first??.preferred, .direct)
         XCTAssertEqual(held.values.first??.closure, 1)
-        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .preference)
         XCTAssertEqual(harness.probationTime.sleeping, 0)
 
         // Advancing past the original deadline must never answer a second time.
@@ -4947,7 +4937,6 @@ extension DirectPathControllerTests {
         try await eventually { syncHarness.controller.listenerState == .ready }
         XCTAssertEqual(syncHeld.values.count, 1)
         XCTAssertEqual(syncHeld.values.first??.preferred, .direct)
-        XCTAssertEqual(syncHarness.controller.lastHeldStatusRelease, .preference)
         XCTAssertEqual(syncHarness.probationTime.sleeping, 0)
     }
 
@@ -4987,7 +4976,6 @@ extension DirectPathControllerTests {
         harness.probationTime.advance(1)
         try await eventually { held.values.count == 1 }
         XCTAssertEqual(held.values.first??.preferred, .tunnel)
-        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .deadline)
         XCTAssertEqual(harness.probationTime.sleeping, 0)
 
         harness.probationTime.advance(10_000)
@@ -5037,7 +5025,6 @@ extension DirectPathControllerTests {
         try await eventually { expired.controller.listenerState == .ready }
         XCTAssertEqual(expiredHeld.values.count, 1)
         XCTAssertEqual(expiredHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(expired.controller.lastHeldStatusRelease, .bind)
         XCTAssertEqual(expired.probationTime.sleeping, 0)
 
         // Sub-case 3: pre-bind cross-return isolation (return A asks at 0 ms,
@@ -5099,13 +5086,12 @@ extension DirectPathControllerTests {
         crossReturn.probationTime.advance(1)
         try await eventually { returnBHeld.values.count == 1 }
         XCTAssertEqual(returnAHeld.values.count, 1)
-        XCTAssertEqual(crossReturn.controller.lastHeldStatusRelease, .deadline)
         XCTAssertEqual(crossReturn.probationTime.sleeping, 0)
     }
 
     /// Negative transport, probation, path-loss, verifying, synchronous
     /// negative, and listener-failure events each release the detached status
-    /// batch immediately and exactly once with `.negative`.
+    /// batch immediately and exactly once as `.tunnel`.
     @MainActor
     func testNegativeProbationAndLossReportsReleaseDetachedHeldStatusOnce() async throws {
         let timing = DirectPathTiming(
@@ -5127,7 +5113,6 @@ extension DirectPathControllerTests {
         unlinked.transport.report(.answeredWithoutLink, for: unlinkedTarget)
         XCTAssertEqual(unlinkedHeld.values.count, 1)
         XCTAssertEqual(unlinkedHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(unlinked.controller.lastHeldStatusRelease, .negative)
         XCTAssertEqual(unlinked.probationTime.sleeping, 0)
         unlinked.transport.report(.lost(.connectionEnded), for: unlinkedTarget)
         unlinked.probationTime.advance(10_000)
@@ -5151,7 +5136,6 @@ extension DirectPathControllerTests {
         probated.transport.report(.usable(generation: "g-prob"), for: probatedTarget)
         XCTAssertEqual(probatedHeld.values.count, 1)
         XCTAssertEqual(probatedHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(probated.controller.lastHeldStatusRelease, .negative)
         // Only probation wake + probe remain; detached status wake is gone.
         try await eventually { probated.probationTime.sleeping == 2 }
         probated.probationTime.advance(30_000)
@@ -5169,7 +5153,6 @@ extension DirectPathControllerTests {
             lossHarness.transport.report(report, for: lossTarget)
             XCTAssertEqual(lossHeld.values.count, 1)
             XCTAssertEqual(lossHeld.values.first??.preferred, .tunnel)
-            XCTAssertEqual(lossHarness.controller.lastHeldStatusRelease, .negative)
             XCTAssertEqual(lossHarness.probationTime.sleeping, 0)
             lossHarness.probationTime.advance(10_000)
             await Task.yield()
@@ -5189,7 +5172,6 @@ extension DirectPathControllerTests {
         try await eventually { syncNeg.controller.listenerState == .ready }
         XCTAssertEqual(syncNegHeld.values.count, 1)
         XCTAssertEqual(syncNegHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(syncNeg.controller.lastHeldStatusRelease, .negative)
         XCTAssertEqual(syncNeg.probationTime.sleeping, 0)
 
         // 5. Listener socket failure during the post-bind wait.
@@ -5209,7 +5191,6 @@ extension DirectPathControllerTests {
         failedListener.controller.listenerDidFail(listener)
         XCTAssertEqual(failHeld.values.count, 1)
         XCTAssertEqual(failHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(failedListener.controller.lastHeldStatusRelease, .negative)
         XCTAssertEqual(failedListener.probationTime.sleeping, 0)
     }
 
@@ -5241,7 +5222,6 @@ extension DirectPathControllerTests {
         harness.enterBackground()
         XCTAssertEqual(harness.probationTime.sleeping, 0, "background must cancel the post-bind wake")
         XCTAssertEqual(firstHeld.values, [nil])
-        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .stale)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
         harness.probationTime.advance(10_000)
@@ -5255,7 +5235,6 @@ extension DirectPathControllerTests {
         harness.transport.report(.usable(generation: "g-after-bounce"), for: secondTarget)
         XCTAssertEqual(secondHeld.values.count, 1)
         XCTAssertEqual(secondHeld.values.first??.preferred, .direct)
-        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .preference)
         XCTAssertEqual(firstHeld.values, [nil])
     }
 
@@ -5282,7 +5261,6 @@ extension DirectPathControllerTests {
         let (stopHeld, _) = try await stopHarness.enterForegroundToDetachedStatusWait()
         stopHarness.controller.runtimeDidStop()
         XCTAssertEqual(stopHeld.values, [nil])
-        XCTAssertEqual(stopHarness.controller.lastHeldStatusRelease, .stale)
         XCTAssertEqual(stopHarness.probationTime.sleeping, 0)
 
         // 2. Account / store rotation (`websiteDataStore.rotate()`)
@@ -5294,7 +5272,6 @@ extension DirectPathControllerTests {
         let (storeHeld, _) = try await storeHarness.enterForegroundToDetachedStatusWait()
         await storeHarness.websiteDataStore.rotate()
         XCTAssertEqual(storeHeld.values, [nil])
-        XCTAssertEqual(storeHarness.controller.lastHeldStatusRelease, .stale)
         XCTAssertEqual(storeHarness.probationTime.sleeping, 0)
 
         // 3. Selection change (`runtimeDidOpen` for another runtime)
@@ -5308,7 +5285,6 @@ extension DirectPathControllerTests {
         let secondRuntime = try XCTUnwrap(switchHarness.lastOpened)
         switchHarness.controller.runtimeDidOpen(secondRuntime)
         XCTAssertEqual(switchHeld.values, [nil])
-        XCTAssertEqual(switchHarness.controller.lastHeldStatusRelease, .stale)
         XCTAssertEqual(switchHarness.probationTime.sleeping, 0)
 
         // 4. Non-selected host entry answers immediately at bind while selected
@@ -5366,7 +5342,6 @@ extension DirectPathControllerTests {
         XCTAssertEqual(detachedHeld.values.count, 1)
         XCTAssertEqual(detachedHeld.values.first??.preferred, .direct)
         XCTAssertEqual(freshRead.values.count, 1)
-        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .preference)
         XCTAssertEqual(harness.probationTime.sleeping, 0)
     }
 
@@ -5396,7 +5371,6 @@ extension DirectPathControllerTests {
         try await eventually { strict.controller.listenerState == .ready }
         XCTAssertEqual(strictHeld.values.count, 1)
         XCTAssertEqual(strictHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(strict.controller.lastHeldStatusRelease, .bind)
         XCTAssertEqual(strict.probationTime.sleeping, 0)
         XCTAssertEqual(strict.currentRoutes.map(\.allowFailover), [false])
 
@@ -5404,12 +5378,10 @@ extension DirectPathControllerTests {
         let cold = try Harness(timing: timing, test: self)
         try await cold.signIn()
         XCTAssertEqual(cold.requestStatus("instance-1").values.count, 1)
-        XCTAssertEqual(cold.controller.lastHeldStatusRelease, .none)
         cold.enterBackground()
         cold.enterForeground()
         XCTAssertEqual(cold.requestStatus("instance-1").values.count, 1)
         XCTAssertEqual(cold.probationTime.sleeping, 0)
-        XCTAssertEqual(cold.controller.lastHeldStatusRelease, .none)
 
         // 3. No target selected (runtime stopped before return).
         let noTarget = try Harness(timing: timing, test: self)
@@ -5422,7 +5394,6 @@ extension DirectPathControllerTests {
         try await eventually { noTarget.controller.listenerState == .ready }
         XCTAssertEqual(noTargetHeld.values.count, 1)
         XCTAssertEqual(noTargetHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(noTarget.controller.lastHeldStatusRelease, .bind)
         XCTAssertEqual(noTarget.probationTime.sleeping, 0)
     }
 
@@ -5452,7 +5423,6 @@ extension DirectPathControllerTests {
         )
         try await eventually { failedHeld.values.count == 1 }
         XCTAssertEqual(failedHeld.values.first??.preferred, .tunnel)
-        XCTAssertEqual(failed.controller.lastHeldStatusRelease, .bind)
         XCTAssertEqual(failed.probationTime.sleeping, 0)
 
         // 2. Foreign-port squatter failure: closure withheld and gate `.fault`.
@@ -5486,7 +5456,6 @@ extension DirectPathControllerTests {
         XCTAssertEqual(foreignHeld.values.first??.preferred, .tunnel)
         XCTAssertEqual(foreignHeld.values.first??.closure, 0, "foreign-port guard must keep closure withheld")
         XCTAssertEqual(foreign.controller.loadGate(for: runtime), .fault)
-        XCTAssertEqual(foreign.controller.lastHeldStatusRelease, .bind)
         XCTAssertEqual(foreign.probationTime.sleeping, 0)
     }
 

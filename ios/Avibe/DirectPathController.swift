@@ -565,25 +565,6 @@ typealias DirectLoadGateProvider = @MainActor () -> DirectLoadGate
 /// reports. It exists only when a transport is registered.
 @MainActor
 final class DirectPathController {
-    /// Why a return's held `direct.status()` batch was released.
-    /// Raw values match the return-record `reason` alphabet.
-    enum HeldStatusRelease: String, Equatable, Sendable {
-        /// Answered immediately at re-bind settlement (failed bind, no target,
-        /// strict, cold, expired, or non-selected host).
-        case bind = "bind"
-        /// Released once direct preference was authorised for the selected host.
-        case preference = "pref"
-        /// Released on a negative transport, probation, or path-loss report.
-        case negative = "negative"
-        /// Released when the remaining original foreground hold deadline elapsed.
-        case deadline = "deadline"
-        /// Settled as `nil` because the runtime, store, account, selection, or
-        /// foreground stay ended before a status could be answered.
-        case stale = "stale"
-        /// Nothing was held on the return.
-        case none = "none"
-    }
-
     private struct Fence: Equatable, Sendable {
         let selection: Int
         let pathGeneration: Int
@@ -847,9 +828,6 @@ final class DirectPathController {
     /// observed, so a synchronous negative during `select()` releases a
     /// detached batch immediately instead of waiting for the deadline.
     private var negativeReportSelection: Int?
-    /// Release reason of the most recent return's held status batch (hook for
-    /// the return record).
-    private(set) var lastHeldStatusRelease: HeldStatusRelease = .none
     /// Relay closes decided on the main actor that the listener has not
     /// issued yet: the relays not yet cancelled, their authority not yet
     /// ended. Bookkeeping only; the claims decided what each close counts.
@@ -967,7 +945,7 @@ final class DirectPathController {
         Self.logger.notice("Direct path: a host the listener could not carry loads by WebKit's own path")
         sequence += 1
         if detachedHeldStatusWait?.target.authority.host == host, detachedHeldStatusWait?.store == store {
-            releaseDetachedHeldStatus(.negative)
+            releaseDetachedHeldStatus()
         }
         notify()
         onAvailabilityChanged()
@@ -1220,10 +1198,7 @@ final class DirectPathController {
     private func settleHeldReplies() {
         let held = heldReplies
         heldReplies.removeAll()
-        let detached = takeDetachedHeldStatus(reason: .stale)
-        if !held.isEmpty {
-            lastHeldStatusRelease = .stale
-        }
+        let detached = takeDetachedHeldStatus()
         for entry in detached {
             entry.reply(nil)
         }
@@ -1232,21 +1207,19 @@ final class DirectPathController {
         }
     }
 
-    /// Detaches any active post-bind status wait, cancels its wake, and records
-    /// `reason`. Returns the detached entries (empty when nothing was waiting).
-    private func takeDetachedHeldStatus(reason: HeldStatusRelease) -> [HeldReply] {
+    /// Detaches any active post-bind status wait and cancels its wake.
+    /// Returns the detached entries (empty when nothing was waiting).
+    private func takeDetachedHeldStatus() -> [HeldReply] {
         guard let wait = detachedHeldStatusWait else {
             return []
         }
         detachedHeldStatusWait = nil
         detachedHeldStatusWaitGeneration &+= 1
         wait.wake?.cancel()
-        lastHeldStatusRelease = reason
         return wait.entries
     }
 
     private func releaseDetachedHeldStatus(
-        _ reason: HeldStatusRelease,
         for expectedTarget: DirectTarget? = nil,
         asStale: Bool = false
     ) {
@@ -1261,8 +1234,7 @@ final class DirectPathController {
             && websiteDataStore.identifier == wait.store
             && runtime == wait.runtime
             && accountEpoch == wait.accountEpoch
-        let effectiveReason = stillValid ? reason : .stale
-        let entries = takeDetachedHeldStatus(reason: effectiveReason)
+        let entries = takeDetachedHeldStatus()
         if !stillValid {
             for entry in entries {
                 entry.reply(nil)
@@ -1282,7 +1254,7 @@ final class DirectPathController {
         else {
             return
         }
-        releaseDetachedHeldStatus(.preference, for: target)
+        releaseDetachedHeldStatus(for: target)
     }
 
     private func detachedHeldStatusWaitDidExpire(_ waitID: UInt64) {
@@ -1292,7 +1264,7 @@ final class DirectPathController {
         else {
             return
         }
-        releaseDetachedHeldStatus(.deadline)
+        releaseDetachedHeldStatus()
     }
 
     private func answerLiveEntries(_ entries: [HeldReply]) {
@@ -1309,17 +1281,6 @@ final class DirectPathController {
             }
             entry.reply(currentStatus(for: entry.origin))
         }
-    }
-
-    private func answerHeldRepliesImmediately(
-        _ held: [HeldReply],
-        reason: HeldStatusRelease = .bind
-    ) {
-        let hasLive = held.contains {
-            $0.store == websiteDataStore.identifier && $0.runtime == runtime
-        }
-        lastHeldStatusRelease = hasLive ? reason : .stale
-        answerLiveEntries(held)
     }
 
     // MARK: Runtime and account
@@ -1811,7 +1772,7 @@ final class DirectPathController {
         if enabled {
             guard requestedStrict.insert(host).inserted else { return }
             if detachedHeldStatusWait?.target.authority.host == host {
-                releaseDetachedHeldStatus(.bind)
+                releaseDetachedHeldStatus()
             }
             choiceDidChangeOnLiveLink(host, wasStrict: wasStrict)
             policyGeneration[host, default: 0] &+= 1
@@ -2002,7 +1963,7 @@ final class DirectPathController {
         acceptedGeneration = nil
         replacedGenerations.removeAll()
         negativeReportSelection = nil
-        releaseDetachedHeldStatus(.stale, asStale: true)
+        releaseDetachedHeldStatus(asStale: true)
         guard target != nil else {
             return
         }
@@ -2024,7 +1985,7 @@ final class DirectPathController {
         case .answeredWithoutLink:
             unlinkedAnswers[target.authority.host, default: 0] &+= 1
             negativeReportSelection = target.selection
-            releaseDetachedHeldStatus(.negative, for: target)
+            releaseDetachedHeldStatus(for: target)
             onAvailabilityChanged()
             return
         case .usable(let generation):
@@ -2051,7 +2012,7 @@ final class DirectPathController {
                 currentPath = nil
                 negativeReportSelection = target.selection
                 updatePreference()
-                releaseDetachedHeldStatus(.negative, for: target)
+                releaseDetachedHeldStatus(for: target)
                 return
             }
             adoptedPathIsUsable(for: target)
@@ -2104,7 +2065,7 @@ final class DirectPathController {
             return
         }
         updatePreference()
-        releaseDetachedHeldStatus(.negative, for: target)
+        releaseDetachedHeldStatus(for: target)
         let host = target.authority.host
         if armed.contains(host), lossWake == nil {
             let seconds = timing.strictOpenSeconds
@@ -3133,7 +3094,7 @@ final class DirectPathController {
             firstBindStarted = nil
             disarmWatchdog()
             clearForegroundFailoverHold()
-            let staleDetached = takeDetachedHeldStatus(reason: .stale)
+            let staleDetached = takeDetachedHeldStatus()
             endRecovery()
             self.listener = nil
             listenerPort = nil
@@ -3346,7 +3307,7 @@ final class DirectPathController {
             // Nothing is bound in the background: the return binds again.
             return
         }
-        releaseDetachedHeldStatus(.negative)
+        releaseDetachedHeldStatus()
         if recovery == nil {
             recovery = Recovery(since: failure.at, lastFailure: failure)
         } else {
@@ -3539,7 +3500,7 @@ final class DirectPathController {
         }
         isInBackground = true
         clearForegroundFailoverHold()
-        let staleDetached = takeDetachedHeldStatus(reason: .stale)
+        let staleDetached = takeDetachedHeldStatus()
         closeFailoverForTheBackground()
         firstRouteWake?.cancel()
         firstRouteWake = nil
@@ -3616,7 +3577,6 @@ final class DirectPathController {
         isInBackground = false
         appRequestedInBackground = false
         foregroundReturnGeneration &+= 1
-        lastHeldStatusRelease = .none
         probation.foreground()
         if let wait = firstRouteWait {
             firstRouteWait = FirstRouteWait(runtime: wait.runtime, store: wait.store)
@@ -3901,14 +3861,14 @@ final class DirectPathController {
         clearForegroundFailoverHold()
         writeFailoverPolicy()
         publishPendingClosures()
-        releaseDetachedHeldStatus(.stale, asStale: true)
+        releaseDetachedHeldStatus(asStale: true)
 
         let held = heldReplies
         heldReplies.removeAll()
 
         guard confirmedRebind, !held.isEmpty else {
             if !held.isEmpty {
-                answerHeldRepliesImmediately(held, reason: .bind)
+                answerLiveEntries(held)
             }
             select()
             updatePreference()
@@ -3937,7 +3897,6 @@ final class DirectPathController {
         deadlineMs: Int64?
     ) {
         if isInBackground {
-            lastHeldStatusRelease = .stale
             for entry in held {
                 entry.reply(nil)
             }
@@ -3955,7 +3914,7 @@ final class DirectPathController {
             routeOwner.routes(target.authority.host, store: target.storeIdentifier),
             !requestedStrict.contains(target.authority.host)
         else {
-            answerHeldRepliesImmediately(held, reason: .bind)
+            answerLiveEntries(held)
             return
         }
 
@@ -3976,7 +3935,7 @@ final class DirectPathController {
         }
 
         guard !matching.isEmpty else {
-            answerHeldRepliesImmediately(immediate, reason: .bind)
+            answerLiveEntries(immediate)
             return
         }
 
@@ -3984,13 +3943,11 @@ final class DirectPathController {
         // direct preference may already be authorised, or a synchronous
         // negative/probation/loss report may already have arrived.
         if preferred == .direct, directAuthorized(for: target.authority) {
-            lastHeldStatusRelease = .preference
             answerLiveEntries(matching)
             answerLiveEntries(immediate)
             return
         }
         if negativeReportSelection == target.selection {
-            lastHeldStatusRelease = .negative
             answerLiveEntries(matching)
             answerLiveEntries(immediate)
             return
@@ -4002,7 +3959,6 @@ final class DirectPathController {
             let deadlineMs,
             deadlineMs - probationClock.now() > 0
         else {
-            lastHeldStatusRelease = .bind
             answerLiveEntries(matching)
             answerLiveEntries(immediate)
             return
