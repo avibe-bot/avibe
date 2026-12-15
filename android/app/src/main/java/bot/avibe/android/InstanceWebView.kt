@@ -92,7 +92,9 @@ internal class InstanceWebView(
                         false
                     }
                     Destination.EXTERNAL -> {
-                        if (request.hasGesture() && committedOrigin != null) openExternal(url)
+                        if (request.hasGesture() && isActivityForeground() && committedOrigin != null &&
+                            (!isExternalContactUrl(url) || committedOrigin == origin)
+                        ) openExternal(url)
                         true
                     }
                     Destination.UNSUPPORTED_SIGN_IN -> {
@@ -157,7 +159,13 @@ internal class InstanceWebView(
         }
     }
 
-    fun load() = view.loadUrl("${origin.url}/")
+    fun restorableRoute(): String? =
+        view.url?.takeIf { !destroyed && !rendererGone && committedOrigin == origin }?.let(policy::restorableRoute)
+
+    fun load(route: String? = null) {
+        val url = origin.url + (route ?: "/")
+        view.loadUrl(if (policy.restorableRoute(url) == route) url else "${origin.url}/")
+    }
 
     private fun restoreLoginForm() {
         val current = view.url ?: return

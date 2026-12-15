@@ -33,6 +33,9 @@ class NavigationPolicyTest {
             "https://instance.avibe.bot.evil.example/chat" to Destination.EXTERNAL,
             "https://other.example/" to Destination.EXTERNAL,
             "http://instance.avibe.bot/chat" to Destination.EXTERNAL,
+            "mailto:support@example.com" to Destination.EXTERNAL,
+            "TEL:+15550100" to Destination.EXTERNAL,
+            "mailto://example.com" to Destination.BLOCKED,
             "intent://example/" to Destination.BLOCKED,
             "file:///storage/example" to Destination.BLOCKED,
             "javascript:void(0)" to Destination.BLOCKED,
@@ -48,6 +51,21 @@ class NavigationPolicyTest {
             )
         }
         for ((url, expected) in cases) assertEquals(url, expected, policy.destination(url))
+    }
+
+    @Test
+    fun `recreation saves the same instance Workbench route without URL parameters`() {
+        assertEquals("/chat/ses_1", policy.restorableRoute("${origin.url}/chat/ses_1?query=fixture#fragment"))
+        assertEquals("/apps/editor", policy.restorableRoute("${origin.url}/apps/editor"))
+        assertEquals("/settings/notifications", policy.restorableRoute("${origin.url}/settings/notifications"))
+        for (url in listOf(
+            "https://other.example/chat/ses_1",
+            "${origin.url}/auth/login",
+            "${origin.url}/remote/claim/callback?code=fixture",
+            "${origin.url}/chat/../auth/callback",
+            "${origin.url}/settings/%2e%2e/auth/callback",
+            "${origin.url}/api/files/export",
+        )) assertNull(url, policy.restorableRoute(url))
     }
 
     @Test

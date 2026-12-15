@@ -103,6 +103,7 @@ internal class VoiceCapture(
             var audio: AudioRecord? = null
             var started = false
             var interrupted = false
+            var tail: String? = null
             try {
                 val bufferSize = minimumBuffer()
                 check(bufferSize > 0 && take.running.get())
@@ -121,7 +122,6 @@ internal class VoiceCapture(
                     }
                 }
                 val buffer = ShortArray(BYTES_PER_CHUNK / 2)
-                val bytes = ByteArray(BYTES_PER_CHUNK)
                 var filled = 0
                 while (take.running.get()) {
                     val read = audio.read(buffer, filled, buffer.size - filled, AudioRecord.READ_NON_BLOCKING)
@@ -131,20 +131,18 @@ internal class VoiceCapture(
                     }
                     filled += read
                     if (filled == buffer.size) {
-                        for (index in buffer.indices) {
-                            val sample = buffer[index].toInt()
-                            bytes[index * 2] = sample.toByte()
-                            bytes[index * 2 + 1] = (sample shr 8).toByte()
-                        }
-                        val pcm = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        val pcm = Base64.encodeToString(pcm16LittleEndian(buffer, filled), Base64.NO_WRAP)
                         main.post {
                             if (recording === take && !take.invalidated && canRecord()) {
-                                emit("voice.capture", JSONObject().put("take", take.id).put("pcm", pcm))
+                                emitPcm(take, pcm)
                             }
                         }
                         filled = 0
                     }
                     if (read == 0) Thread.sleep(10)
+                }
+                if (!interrupted && filled > 0) {
+                    tail = Base64.encodeToString(pcm16LittleEndian(buffer, filled), Base64.NO_WRAP)
                 }
             } catch (_: Exception) {
                 interrupted = true
@@ -156,6 +154,7 @@ internal class VoiceCapture(
                     if (recording === take) recording = null
                     if (!started) answer(null, "gone")
                     if (started && !take.invalidated) {
+                        if (take.reason == null && canRecord()) tail?.let { emitPcm(take, it) }
                         val event = JSONObject().put("take", take.id).put("ended", true)
                         (take.reason ?: "interrupted".takeIf { failed })?.let { event.put("reason", it) }
                         emit("voice.capture", event)
@@ -165,8 +164,22 @@ internal class VoiceCapture(
         }, "avibe-voice").start()
     }
 
+    private fun emitPcm(take: Take, pcm: String) {
+        emit("voice.capture", JSONObject().put("take", take.id).put("pcm", pcm))
+    }
+
     private companion object {
         const val RATE = 16_000
         const val BYTES_PER_CHUNK = 3_200
     }
+}
+
+internal fun pcm16LittleEndian(samples: ShortArray, count: Int): ByteArray {
+    val bytes = ByteArray(count * 2)
+    for (index in 0 until count) {
+        val sample = samples[index].toInt()
+        bytes[index * 2] = sample.toByte()
+        bytes[index * 2 + 1] = (sample shr 8).toByte()
+    }
+    return bytes
 }

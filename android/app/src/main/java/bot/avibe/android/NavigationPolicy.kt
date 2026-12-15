@@ -42,7 +42,8 @@ internal class NavigationPolicy(
     private val authentication: Set<WebOrigin> = productionAuthentication,
 ) {
     fun destination(url: String): Destination {
-        val origin = WebOrigin.fromUrl(url) ?: return Destination.BLOCKED
+        val origin = WebOrigin.fromUrl(url)
+            ?: return if (isExternalContactUrl(url)) Destination.EXTERNAL else Destination.BLOCKED
         return when {
             origin == instance -> Destination.INSTANCE
             origin in authentication -> Destination.AUTHENTICATION
@@ -59,6 +60,17 @@ internal class NavigationPolicy(
 
     fun allowsBack(currentUrl: String?, previousUrl: String?): Boolean =
         currentUrl?.let(WebOrigin::fromUrl) == instance && previousUrl?.let(WebOrigin::fromUrl) == instance
+
+    fun restorableRoute(url: String): String? {
+        if (WebOrigin.fromUrl(url) != instance) return null
+        val route = parseUri(url)?.rawPath ?: return null
+        if (route == "/") return route
+        val segments = route.removePrefix("/").removeSuffix("/").split('/')
+        if (segments.first() !in workbenchRoutes || segments.any {
+            it == "." || it == ".." || !routeSegment.matches(it)
+        }) return null
+        return route
+    }
 
     private fun usesUnsupportedSignIn(origin: WebOrigin, url: String): Boolean {
         if (origin in googleSignIn) return true
@@ -81,6 +93,11 @@ internal class NavigationPolicy(
     }
 
     companion object {
+        private val routeSegment = Regex("[A-Za-z0-9._~-]+")
+        private val workbenchRoutes = setOf(
+            "agents", "apps", "chat", "harness", "inbox", "projects", "search", "settings", "skills", "vaults",
+        )
+
         val productionAuthentication = setOf(
             "https://avibe.bot",
             "https://auth.avibe.bot",
@@ -94,8 +111,9 @@ internal class NavigationPolicy(
     }
 }
 
-internal fun isExternalAppUrl(url: String): Boolean {
-    if (WebOrigin.fromUrl(url) != null) return true
+internal fun isExternalAppUrl(url: String): Boolean = WebOrigin.fromUrl(url) != null || isExternalContactUrl(url)
+
+internal fun isExternalContactUrl(url: String): Boolean {
     val uri = parseUri(url) ?: return false
     return uri.scheme?.lowercase(Locale.ROOT) in setOf("mailto", "tel") &&
         uri.isOpaque && !uri.rawSchemeSpecificPart.isNullOrBlank()

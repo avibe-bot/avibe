@@ -63,12 +63,13 @@ class MainActivity : Activity() {
         }
         val restored = savedInstanceState?.getString(STATE_INSTANCE)
         val initial = trustedInstances().firstOrNull { it.url == restored }
-        if (initial == null) showInstances() else openInstance(initial)
+        if (initial == null) showInstances() else openInstance(initial, savedInstanceState?.getString(STATE_ROUTE))
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         activeOrigin?.let { outState.putString(STATE_INSTANCE, it.url) }
+        runtime?.restorableRoute()?.let { outState.putString(STATE_ROUTE, it) }
     }
 
     override fun onResume() {
@@ -172,7 +173,7 @@ class MainActivity : Activity() {
         if (!BuildConfig.LOCAL_FIXTURE) content.addView(button(R.string.add_instance, ::promptForAddress))
     }
 
-    private fun openInstance(origin: WebOrigin) {
+    private fun openInstance(origin: WebOrigin, route: String? = null) {
         closeRuntime()
         activeOrigin = origin
         val provider = WebViewCompat.getCurrentWebViewPackage(this)
@@ -207,7 +208,7 @@ class MainActivity : Activity() {
         }
         column.addView(browser.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(column)
-        browser.load()
+        browser.load(route)
     }
 
     private fun showFailure(message: Int) {
@@ -230,7 +231,12 @@ class MainActivity : Activity() {
 
     private fun openExternal(url: String): Boolean {
         if (BuildConfig.LOCAL_FIXTURE && WebOrigin.fromUrl(url) != fixtureExternal) return false
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+        val uri = Uri.parse(url).normalizeScheme()
+        val intent = when (uri.scheme) {
+            "mailto" -> Intent(Intent.ACTION_SENDTO, uri)
+            "tel" -> Intent(Intent.ACTION_DIAL, uri)
+            else -> Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+        }
         return try {
             startActivity(intent)
             true
@@ -338,6 +344,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val STATE_INSTANCE = "instance_origins"
+        const val STATE_ROUTE = "workbench_route"
         const val RECORDING_PERMISSION = 41
         const val NOTIFICATION_PERMISSION = 42
         const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
