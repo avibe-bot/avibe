@@ -13,6 +13,7 @@ import logging
 import re
 import tempfile
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -423,6 +424,10 @@ class _ResultSplit:
 # The Turn-end read of a Turn's last delivered reply: three tries, and the pauses
 # between them (well under a second in all) before it is read as no reply.
 _TURN_REPLY_READ_BACKOFFS: tuple[Optional[float], ...] = (0.1, 0.3, None)
+# Bounded LRU capacities for long-lived per-thread and per-session lookup caches
+# that persist across turns and otherwise grow without bound over long uptimes.
+_MAX_THREAD_CURRENT_MESSAGE_IDS = 2048
+_MAX_SESSION_TOKEN_TOTALS = 2048
 
 
 class ConsolidatedMessageDispatcher:
@@ -433,7 +438,7 @@ class ConsolidatedMessageDispatcher:
         self._consolidated_message_ids: dict[str, str] = {}
         self._consolidated_message_buffers: dict[str, str] = {}
         self._consolidated_message_locks: dict[str, asyncio.Lock] = {}
-        self._thread_current_message_id: dict[str, str] = {}
+        self._thread_current_message_id: OrderedDict[str, str] = OrderedDict()
         # NB: the concise status bubble is a single short replace-not-append line
         # (to_status_label caps at ~60 chars, well under any platform limit), so it
         # never splits into multiple messages — the "overflow" (case 3) the design
@@ -461,7 +466,7 @@ class ConsolidatedMessageDispatcher:
         # last assistant message usage; Codex: thread/tokenUsage/updated last). It
         # tracks the live context size — growing with the conversation and dropping
         # after a /compact — so it persists across turns, NOT turn-scoped state.
-        self._session_token_total: dict[str, int] = {}
+        self._session_token_total: OrderedDict[str, int] = OrderedDict()
         self._status_heartbeat_tasks: dict[str, asyncio.Task] = {}
         # Turn-keys whose bubble has already been finalized (edited into the
         # result or collapsed to a terminal marker). A late in-flight process
@@ -756,7 +761,10 @@ class ConsolidatedMessageDispatcher:
         session_key = self._get_session_key(context)
         thread_key = context.thread_id or context.channel_id
         tracking_key = f"{session_key}:{thread_key}"
-        trigger_id = self._thread_current_message_id.get(tracking_key) or context.message_id or ""
+        cached_id = self._thread_current_message_id.get(tracking_key)
+        if cached_id is not None:
+            self._thread_current_message_id.move_to_end(tracking_key)
+        trigger_id = cached_id or context.message_id or ""
         return f"{session_key}:{thread_key}:{trigger_id}"
 
     def status_key_for_context(self, context: MessageContext) -> str:
@@ -771,6 +779,9 @@ class ConsolidatedMessageDispatcher:
         thread_key = context.thread_id or context.channel_id
         tracking_key = f"{session_key}:{thread_key}"
         self._thread_current_message_id[tracking_key] = context.message_id
+        self._thread_current_message_id.move_to_end(tracking_key)
+        while len(self._thread_current_message_id) > _MAX_THREAD_CURRENT_MESSAGE_IDS:
+            self._thread_current_message_id.popitem(last=False)
 
     def _get_consolidated_message_lock(self, key: str) -> asyncio.Lock:
         if key not in self._consolidated_message_locks:
@@ -1117,7 +1128,11 @@ class ConsolidatedMessageDispatcher:
         except (TypeError, ValueError):
             return
         if value >= 0:
-            self._session_token_total[self._token_session_key(context)] = value
+            key = self._token_session_key(context)
+            self._session_token_total[key] = value
+            self._session_token_total.move_to_end(key)
+            while len(self._session_token_total) > _MAX_SESSION_TOKEN_TOTALS:
+                self._session_token_total.popitem(last=False)
 
     def _backend_dead(self, context: MessageContext) -> bool:
         """Best-effort backend-liveness probe (B1). Returns True ONLY when the
@@ -1147,7 +1162,11 @@ class ConsolidatedMessageDispatcher:
         """The ``{n} tok`` footer field for the session's current context-window
         occupancy, or "" when unknown/zero (a backend that does not report usage
         shows nothing)."""
-        tokens = self._session_token_total.get(self._token_session_key(context), 0)
+        key = self._token_session_key(context)
+        tokens = self._session_token_total.get(key)
+        if tokens is None:
+            return ""
+        self._session_token_total.move_to_end(key)
         if tokens <= 0:
             return ""
         return self._t("status.tokens", count=self._format_token_count(tokens))
