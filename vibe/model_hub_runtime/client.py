@@ -777,6 +777,7 @@ class EngineClient:
         )
         response: aiohttp.ClientResponse | None = None
         retry_after: str | None = None
+        quota_reset_advice: str | None = None
         retry_after_ms: int | None = None
         response_received_at: datetime | None = None
         response_correlation_ids: tuple[tuple[str, str], ...] = ()
@@ -812,6 +813,7 @@ class EngineClient:
                     outcome,
                     retry_after=retry_after,
                     retry_after_ms=retry_after_ms,
+                    quota_reset_advice=quota_reset_advice,
                     response_received_at=response_received_at,
                     claude_rate_limit_headers=claude_rate_limit_headers,
                 )
@@ -903,10 +905,12 @@ class EngineClient:
                     response.close()
                     await session.close()
                     return cut(response.status)
-                if retry_after is None:
-                    retry_after = _upstream_reset_advice(
+                if retry_after is None or response.status == 429:
+                    quota_reset_advice = _upstream_reset_advice(
                         payload, observed_payload.error_envelope_paths or (("error",),),
                     )
+                if retry_after is None:
+                    retry_after = quota_reset_advice
                 registration_error = (
                     _local_model_registration_error(response.status, payload, routed_model=routed_model)
                     if len(payload) == error_body.stored_bytes else None

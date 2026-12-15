@@ -1452,13 +1452,16 @@ class ModelHubTurnGateway:
                 # admission) is classified like this gateway's own refusals above.
                 terminalizer.fail("protocol_error")
             if exc.code == RECOVERY_EXHAUSTED_CODE:
-                self._commit_and_render_turn_outcome(execution, terminalizer, turn_outcome)
+                rendered = self._commit_and_render_turn_outcome(execution, terminalizer, turn_outcome)
+                message = RECOVERY_EXHAUSTED_MESSAGE
+                if turn_outcome is not None and turn_outcome.quota_notice is not None and rendered.message:
+                    message = rendered.message
                 # Native compatibility is keyed by the caller backend. Keep its
                 # transport result separate from actual upstream provenance.
                 ending = {
                     "type": RECOVERY_EXHAUSTED_CODE,
                     "code": RECOVERY_EXHAUSTED_CODE,
-                    "message": RECOVERY_EXHAUSTED_MESSAGE,
+                    "message": message,
                 }
                 cause = exc.data.get("cause")
                 if isinstance(cause, str):
@@ -1469,7 +1472,7 @@ class ModelHubTurnGateway:
                     status=400 if backend == "codex" else 424,
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
-                response[_LOCAL_ENDING] = _RenderedTurnOutcome(RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE)
+                response[_LOCAL_ENDING] = _RenderedTurnOutcome(RECOVERY_EXHAUSTED_CODE, message)
             else:
                 response = self._terminal_error_response(
                     execution,

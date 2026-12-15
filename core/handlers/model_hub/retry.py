@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -13,7 +14,9 @@ from typing import Any, Awaitable, Callable, Mapping
 
 from config.v2_config import ModelHubConfig, ModelHubSourceConfig
 
-from .provenance import TurnUpstreamFailure
+from .adapter import RawCallOutcome
+from .classification import ResolutionDecision
+from .provenance import QuotaNotice, TurnUpstreamFailure
 from .resolver import SourceRecoveryAnnotation, parse_model_hub_timestamp
 
 
@@ -82,6 +85,32 @@ def retry_after_deadline(
     return max(future) if future else None
 
 
+def quota_notice(source: str, decision: ResolutionDecision, outcome: RawCallOutcome | None) -> QuotaNotice | None:
+    """Display only. Neither a 429 nor a retry deadline establishes a quota reset."""
+    if decision.reason not in {"quota_exhausted", "rate_limited"}:
+        return None
+    detail = (outcome.upstream_detail or "") if outcome is not None else ""
+    # Some providers declare the cap only in their 429 message. Keep the existing
+    # rate-limit ladder and extract only the explicit declaration and duration.
+    if decision.reason == "rate_limited" and not (
+        outcome is not None and outcome.http_status == 429 and detail.startswith("Individual quota reached.")
+    ):
+        return None
+    received = outcome.response_received_at if outcome else None
+    reset = decision.retry_at
+    if outcome and received and received.tzinfo is not None:
+        if outcome.quota_reset_advice:
+            reset = retry_after_deadline(outcome.quota_reset_advice, received)
+        elif reset is None:
+            duration = re.search(r"(?:^|\. )Resets in (?:([0-9]{1,3})h)?(?:([0-5]?[0-9])m)?([0-5]?[0-9])s\.\Z", detail)
+            if duration and detail.count("Resets in ") == 1:
+                h, m, s = map(int, duration.groups("0"))
+                reset = received + timedelta(hours=h, minutes=m, seconds=s)
+        if reset and not timedelta(0) < reset - received <= timedelta(days=31):
+            reset = None
+    return QuotaNotice(source, reset)
+
+
 @dataclass
 class RecoveryRequest:
     policy: RecoveryPolicy
@@ -100,6 +129,7 @@ class RecoveryRequest:
     non_retryable_failure: bool = False
     # Carried across walks so a later blocked walk still names what failed.
     last_upstream_failure: TurnUpstreamFailure | None = None
+    quota: QuotaNotice | None = None
 
     def start(self) -> None:
         if self.started is None:
@@ -143,6 +173,7 @@ class _SourceRecovery:
     eligible_at: float
     owner: int | None = None
     failed_generation: int | None = None
+    quota: QuotaNotice | None = None
 
 
 class RecoveryPolicy:
@@ -257,6 +288,15 @@ class RecoveryPolicy:
             )
         return result
 
+    def waiting_quota(self, source: ModelHubSourceConfig) -> QuotaNotice | None:
+        state = self._sources.get(source.id)
+        if state is None or state.identity != source_identity(source):
+            return None
+        if state.quota is not None:
+            return QuotaNotice(source.display_name, state.quota.reset_at)
+        # A restored cooldown proves its reason, never a provider reset time.
+        return QuotaNotice(source.display_name) if state.reason == "quota_exhausted" else None
+
     def failure_deadline(
         self,
         reason: str,
@@ -286,6 +326,7 @@ class RecoveryPolicy:
         reason: str,
         *,
         generation: int,
+        quota: QuotaNotice | None = None,
         retry_after: str | None = None,
         retry_after_ms: int | None = None,
         response_received_at: datetime | None = None,
@@ -307,7 +348,7 @@ class RecoveryPolicy:
             deadline = max(deadline, state.retry_at, now + timedelta(seconds=eligible_at - mono))
         self._sources[source.id] = _SourceRecovery(
             source_identity(source), reason, failures, deadline, eligible_at,
-            failed_generation=generation,
+            failed_generation=generation, quota=quota,
         )
         self.notify()
         return deadline, True
