@@ -319,9 +319,9 @@ async def discover(controller, binary: str, cwd: str) -> list[PickerModel]:
             raise ValueError("different OpenCode launch profile")
         # OpenCode can cache a directory's config from an earlier turn. Disk
         # equality alone cannot prove what this generation uses for this cwd.
-        if (await server.direct_picker_get("/path", scope.cwd)).get("directory") != scope.cwd:
+        if (await server.direct_picker_path(scope.cwd)).get("directory") != scope.cwd:
             raise ValueError("different effective OpenCode directory")
-        actual = await server.direct_picker_get("/config", scope.cwd)
+        actual = await server.direct_picker_config(scope.cwd)
         # Refuse an error document or an effective upstream plugin we didn't
         # account for. A managed serve has this runtime policy even with no
         # user file; none of these GETs writes or changes that policy.

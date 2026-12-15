@@ -11,10 +11,9 @@ import os
 import re
 import shutil
 import time
-from asyncio.subprocess import Process
 from importlib.resources import files as _package_files
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote as _url_quote
 
 import aiohttp
@@ -23,13 +22,7 @@ import psutil
 from config.atomic_io import write_atomic
 from vibe.opencode_config import normalize_opencode_model_variants
 from . import credentials as _credentials
-from .credentials import (
-    OpenCodeV2CredentialReadError,
-    read_v2_credential_metadata_sync,
-    v2_credential_metadata_digest,
-)
-from .server import (
-    DEFAULT_OPENCODE_HOST,
+from .client import (
     DIRECTORY_BOOTSTRAP_TIMEOUT,
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -37,9 +30,13 @@ from .server import (
     OpenCodeDirectoryBootstrapTimeoutError,
     OpenCodePromptRejectedError,
     OpenCodeServerClient,
-    _OpenCodeGenerationLifecycle,
     _public_opencode_catalog,
     native_message_id_for_attempt,
+)
+from .credentials import (
+    OpenCodeV2CredentialReadError,
+    read_v2_credential_metadata_sync,
+    v2_credential_metadata_digest,
 )
 
 logger = logging.getLogger(__name__)
@@ -329,8 +326,14 @@ def _verify_canonical_directory(
 
 _SAFE_V2_INBOX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _VALID_V2_SESSION_STATUS_TYPES = frozenset({"running", "busy", "retry", "idle"})
-_V2_CONTROL_TIMEOUT = aiohttp.ClientTimeout(total=15)
-_V2_READ_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_V2_CONTROL_TIMEOUT_SECONDS = 15
+_V2_READ_TIMEOUT_SECONDS = 30
+
+
+def _expect_data(resp: Any, expected_type: type, *, context: str) -> Any:
+    if not isinstance(resp, dict) or not isinstance(resp.get("data"), expected_type):
+        raise RuntimeError(f"OpenCode V2 {context} returned malformed payload")
+    return resp["data"]
 
 
 def _validate_v2_inbox_item_id(inbox_id: Any) -> str:
@@ -376,6 +379,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         *,
         request_timeout_seconds: int = 60,
         model_hub_provider_ids: tuple[str, ...] = (),
+        binary_version: Optional[str] = None,
         auth_secret: Optional[str] = None,
         generation_id: Optional[str] = None,
         plugin_ready_dir: Optional[Path] = None,
@@ -384,11 +388,56 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             base_url,
             request_timeout_seconds=request_timeout_seconds,
             model_hub_provider_ids=model_hub_provider_ids,
+            binary_version=binary_version,
         )
         self._auth_secret = auth_secret
         self._v2_generation_id = generation_id
         self._plugin_ready_dir = plugin_ready_dir
         self._protocol_conflict_version: Optional[str] = None
+
+    async def is_healthy(
+        self,
+        *,
+        pid: Optional[int] = None,
+        binary_version: Optional[str] = None,
+    ) -> bool:
+        try:
+            status, data = await self._request_json(
+                "GET",
+                "/api/info",
+                timeout=aiohttp.ClientTimeout(total=5),
+                return_status=True,
+            )
+            if status != 200 or not isinstance(data, dict):
+                return False
+            raw_version = data.get("version")
+            if not isinstance(raw_version, str) or not raw_version.strip():
+                return False
+            reported = raw_version.strip().lstrip("vV")
+            major = parse_major_version(reported)
+            if major != 2:
+                if major is not None:
+                    self._protocol_conflict_version = raw_version.strip()
+                return False
+            expected_raw = binary_version if binary_version is not None else self.binary_version
+            if isinstance(expected_raw, str) and expected_raw.strip():
+                expected = expected_raw.strip().lstrip("vV")
+                if parse_major_version(expected) == 2 and reported != expected:
+                    self._protocol_conflict_version = raw_version.strip()
+                    return False
+            info_pid = data.get("pid")
+            if (
+                pid is not None
+                and isinstance(info_pid, int)
+                and not isinstance(info_pid, bool)
+                and info_pid > 0
+            ):
+                if not await asyncio.to_thread(_pid_in_tree, pid, info_pid):
+                    return False
+            return True
+        except Exception as exc:
+            logger.debug("OpenCode V2 health check failed: %s", exc)
+            return False
 
     @property
     def has_auth(self) -> bool:
@@ -449,7 +498,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 headers=headers,
                 json=json_body,
                 allow_redirects=False,
-                timeout=timeout if timeout is not None else _V2_READ_TIMEOUT,
+                timeout=timeout if timeout is not None else aiohttp.ClientTimeout(total=_V2_READ_TIMEOUT_SECONDS),
             ) as resp:
                 status = resp.status
                 if allow_404 and status == 404:
@@ -664,7 +713,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 f"/api/session/{session_id}/agent",
                 directory=directory,
                 json_body={"agent": agent},
-                timeout=_V2_CONTROL_TIMEOUT,
+                timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             )
         if model and model.get("providerID") and model.get("modelID"):
             model_payload: Dict[str, Any] = {
@@ -679,7 +728,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 f"/api/session/{session_id}/model",
                 directory=directory,
                 json_body={"model": model_payload},
-                timeout=_V2_CONTROL_TIMEOUT,
+                timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             )
         if self._plugin_ready_dir is not None:
             await asyncio.to_thread(
@@ -809,10 +858,9 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             raise RuntimeError(
                 f"OpenCode V2 GET /inbox returned unexpected HTTP {status}"
             )
-        if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
-            raise RuntimeError("OpenCode V2 GET /inbox returned malformed payload")
+        raw_items = _expect_data(resp, list, context="GET /inbox")
         items: List[Dict[str, Any]] = []
-        for item in resp["data"]:
+        for item in raw_items:
             if not isinstance(item, dict):
                 raise RuntimeError("OpenCode V2 GET /inbox returned malformed item")
             try:
@@ -892,9 +940,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 raise RuntimeError(
                     f"OpenCode V2 GET /message returned unexpected HTTP {status}"
                 )
-            if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
-                raise RuntimeError("OpenCode V2 GET /message returned malformed payload")
-            batch = resp["data"]
+            batch = _expect_data(resp, list, context="GET /message")
             for item in batch:
                 if not isinstance(item, dict):
                     raise RuntimeError("OpenCode V2 GET /message returned malformed item")
@@ -1017,16 +1063,14 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             "GET",
             "/api/session/active",
             directory=directory,
-            timeout=_V2_CONTROL_TIMEOUT,
+            timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             return_status=True,
         )
         if status_code != 200:
             raise RuntimeError(
                 f"OpenCode V2 GET /api/session/active returned unexpected HTTP {status_code}"
             )
-        if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
-            raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed payload")
-        data = resp["data"]
+        data = _expect_data(resp, dict, context="GET /api/session/active")
         for entry_sid, entry_status in data.items():
             if not isinstance(entry_sid, str) or not entry_sid.strip():
                 raise RuntimeError("OpenCode V2 GET /api/session/active returned invalid session key")
@@ -1056,7 +1100,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             f"/api/session/{session_id}/interrupt",
             directory=directory,
             params={"resume": "false"},
-            timeout=_V2_CONTROL_TIMEOUT,
+            timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             return_status=True,
         )
         return status in (200, 202, 204)
@@ -1279,27 +1323,19 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 out["model"] = f"{pid}/{mid}"
         return out
 
-    async def direct_picker_get(self, endpoint: str, directory: str) -> Dict[str, Any]:
-        if self._active_model_hub_provider_ids() or endpoint not in (
-            "/path",
-            "/config",
-            "/provider",
-            "/config/providers",
-        ):
+    async def direct_picker_path(self, directory: str) -> Dict[str, Any]:
+        if self._active_model_hub_provider_ids():
             raise ValueError("not a direct picker read")
-        if endpoint == "/path":
-            target_directory = os.path.abspath(directory)
-            resp = await self._request_json("GET", "/api/location", directory=target_directory)
-            reported = _extract_location_response_directory(resp)
-            return {"directory": os.path.realpath(reported) if reported else ""}
-        if endpoint == "/config":
-            resp = await self._request_json("GET", "/api/config", directory=directory)
-            return self._merge_config_response(resp)
-        if endpoint == "/config/providers":
-            catalog = await self._fetch_provider_catalog(directory)
-            return {"providers": catalog["providers"], "default": catalog["default"]}
-        catalog = await self._fetch_provider_catalog(directory)
-        return {"all": catalog["providers"], "connected": catalog["connected"], "default": catalog["default"]}
+        target_directory = os.path.abspath(directory)
+        resp = await self._request_json("GET", "/api/location", directory=target_directory)
+        reported = _extract_location_response_directory(resp)
+        return {"directory": os.path.realpath(reported) if reported else ""}
+
+    async def direct_picker_config(self, directory: str) -> Dict[str, Any]:
+        if self._active_model_hub_provider_ids():
+            raise ValueError("not a direct picker read")
+        resp = await self._request_json("GET", "/api/config", directory=directory)
+        return self._merge_config_response(resp)
 
     async def direct_picker_providers(self, directory: str) -> List[Dict[str, Any]]:
         catalog = await self._fetch_provider_catalog(directory)
@@ -1578,95 +1614,3 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             f"/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}",
             allow_404=True,
         )
-
-
-class OpenCodeV2Generation(_OpenCodeGenerationLifecycle, OpenCodeV2ServerClient):
-    """One V2 ``opencode serve`` process sharing the exact generation lifecycle without diamond inheritance."""
-
-    def __init__(
-        self,
-        *,
-        generation_id: str,
-        pid: int,
-        port: int,
-        spec_digest: str,
-        process_created_at: float | None,
-        process_start_token: str | None = None,
-        released_identity: bool = False,
-        host: str = DEFAULT_OPENCODE_HOST,
-        binary: str = "",
-        binary_version: Optional[str] = None,
-        auth_secret: Optional[str] = None,
-        plugin_ready_dir: Optional[Path] = None,
-        caller_context_path: Optional[str] = None,
-        model_hub_overlay_hash: Optional[str] = None,
-        model_hub_provider_ids: tuple[str, ...] = (),
-        active_run_sessions: Iterable[str] = (),
-        leases: Optional[Mapping[str, float]] = None,
-        started_at: float | None = None,
-        desktop_runtime_id: Any = None,
-        process: Optional[Process] = None,
-        request_timeout_seconds: int = 60,
-    ) -> None:
-        OpenCodeV2ServerClient.__init__(
-            self,
-            f"http://{host}:{port}",
-            request_timeout_seconds=request_timeout_seconds,
-            model_hub_provider_ids=model_hub_provider_ids,
-            auth_secret=auth_secret,
-            generation_id=generation_id,
-            plugin_ready_dir=plugin_ready_dir,
-        )
-        self._init_generation_lifecycle(
-            generation_id=generation_id,
-            pid=pid,
-            port=port,
-            spec_digest=spec_digest,
-            process_created_at=process_created_at,
-            process_start_token=process_start_token,
-            released_identity=released_identity,
-            host=host,
-            binary=binary,
-            binary_version=binary_version,
-            caller_context_path=caller_context_path,
-            model_hub_overlay_hash=model_hub_overlay_hash,
-            active_run_sessions=active_run_sessions,
-            leases=leases,
-            started_at=started_at,
-            desktop_runtime_id=desktop_runtime_id,
-            process=process,
-        )
-
-    async def is_healthy(self) -> bool:
-        try:
-            status, data = await self._request_json(
-                "GET",
-                "/api/info",
-                timeout=aiohttp.ClientTimeout(total=5),
-                return_status=True,
-            )
-            if status != 200 or not isinstance(data, dict):
-                return False
-            raw_version = data.get("version")
-            if not isinstance(raw_version, str) or not raw_version.strip():
-                return False
-            reported = raw_version.strip().lstrip("vV")
-            major = parse_major_version(reported)
-            if major != 2:
-                if major is not None:
-                    self._protocol_conflict_version = raw_version.strip()
-                return False
-            expected_raw = getattr(self, "binary_version", None)
-            if isinstance(expected_raw, str) and expected_raw.strip():
-                expected = expected_raw.strip().lstrip("vV")
-                if parse_major_version(expected) == 2 and reported != expected:
-                    self._protocol_conflict_version = raw_version.strip()
-                    return False
-            info_pid = data.get("pid")
-            if isinstance(info_pid, int) and not isinstance(info_pid, bool) and info_pid > 0:
-                if not await asyncio.to_thread(_pid_in_tree, self.pid, info_pid):
-                    return False
-            return True
-        except Exception as exc:
-            logger.debug("OpenCode V2 health check failed: %s", exc)
-            return False
