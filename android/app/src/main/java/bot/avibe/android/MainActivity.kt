@@ -10,7 +10,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -18,7 +17,6 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.webkit.WebView
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -30,6 +28,13 @@ import androidx.webkit.WebViewCompat
 class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private var runtime: InstanceWebView? = null
+    private var onboarding: MobileOnboardingView? = null
+    private var account: MobileAccountSession? = null
+    private var selected: InstanceSelection? = null
+    private var returnRoute: String? = null
+    private var returnOrigin: String? = null
+    private var returnAccount: String? = null
+    private var directFixture = false
     private var activeOrigin: WebOrigin? = null
     private var isForeground = false
     private var sawInstanceBadge = false
@@ -40,6 +45,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (WebViewCompat.getCurrentWebViewPackage(this) != null) WebView.setWebContentsDebuggingEnabled(BuildConfig.LOCAL_FIXTURE)
         root = FrameLayout(this)
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
@@ -61,14 +67,22 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
-        val restored = savedInstanceState?.getString(STATE_INSTANCE)
-        val initial = trustedInstances().firstOrNull { it.url == restored }
-        if (initial == null) showInstances() else openInstance(initial, savedInstanceState?.getString(STATE_ROUTE))
+        directFixture = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra("fixture_picker", false)
+        if (directFixture) {
+            val initial = fixtureInstances.firstOrNull { it.url == savedInstanceState?.getString(STATE_INSTANCE) }
+            if (initial == null) showFixtureInstances() else openInstance(initial, savedInstanceState?.getString(STATE_ROUTE))
+        } else {
+            returnOrigin = savedInstanceState?.getString(STATE_INSTANCE)
+            returnRoute = savedInstanceState?.getString(STATE_ROUTE)
+            returnAccount = savedInstanceState?.getString(STATE_ACCOUNT)
+            showOnboarding(restore = true)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         activeOrigin?.let { outState.putString(STATE_INSTANCE, it.url) }
+        selected?.accountId?.let { outState.putString(STATE_ACCOUNT, it) }
         runtime?.restorableRoute()?.let { outState.putString(STATE_ROUTE, it) }
     }
 
@@ -133,6 +147,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         permissionResult = null
+        closeOnboarding()
         closeRuntime()
         super.onDestroy()
     }
@@ -144,6 +159,8 @@ class MainActivity : Activity() {
         val current = runtime
         if (current != null) {
             current.back { if (runtime === current) showInstances() }
+        } else if (onboarding?.back() == true) {
+            return
         } else if (activeOrigin != null) {
             showInstances()
         } else {
@@ -152,28 +169,64 @@ class MainActivity : Activity() {
     }
 
     private fun showInstances() {
+        if (directFixture) showFixtureInstances() else showOnboarding("instances")
+    }
+
+    private fun showFixtureInstances() {
         closeRuntime()
         activeOrigin = null
         val content = screen(R.string.instances)
-        val instances = trustedInstances()
-        if (instances.isEmpty()) content.addView(body(getString(R.string.empty_instances)))
-        for (origin in instances) {
-            val label = when {
-                BuildConfig.LOCAL_FIXTURE && origin == fixtureBrowserMode -> getString(R.string.fixture_browser_mode)
-                BuildConfig.LOCAL_FIXTURE -> getString(R.string.fixture_instance)
-                else -> origin.url
-            }
-            content.addView(Button(this).apply {
-                text = label
-                isAllCaps = false
-                setOnClickListener { openInstance(origin) }
-                if (!BuildConfig.LOCAL_FIXTURE) setOnLongClickListener { confirmRemoval(origin); true }
-            })
+        for (origin in fixtureInstances) {
+            val label = if (origin == fixtureBrowserMode) R.string.fixture_browser_mode else R.string.fixture_instance
+            content.addView(button(label) { openInstance(origin) })
         }
-        if (!BuildConfig.LOCAL_FIXTURE) content.addView(button(R.string.add_instance, ::promptForAddress))
+    }
+
+    private fun showOnboarding(fragment: String = "", restore: Boolean = false) {
+        closeOnboarding()
+        closeRuntime()
+        activeOrigin = null
+        if (!MobileOnboardingView.supported()) {
+            screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+            return
+        }
+        val session = account ?: MobileAccountSession.get(this).also { account = it }
+        val browser = MobileOnboardingView(this, session, restore, { selection ->
+            if (session.confirmsAccount(selection.accountId)) {
+                selected = selection
+                val route = returnRoute.takeIf { selection.origin.url == returnOrigin && selection.accountId == returnAccount }
+                returnOrigin = null
+                returnRoute = null
+                returnAccount = null
+                openInstance(selection.origin, route)
+            }
+        }, ::openExternal,
+            returnToRuntime = fragment == "runtime-account" || fragment == "sheet-instances",
+            showInstances = { showOnboarding("instances") },
+        )
+        onboarding = browser
+        root.addView(browser.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        browser.open(fragment)
+    }
+
+    private fun closeOnboarding() {
+        val browser = onboarding ?: return
+        onboarding = null
+        root.removeView(browser.view)
+        browser.close()
+    }
+
+    private fun showAccountFromRuntime(start: String): Boolean {
+        if (account == null || selected == null || !isForeground) return false
+        returnOrigin = activeOrigin?.url
+        returnAccount = selected?.accountId
+        returnRoute = runtime?.restorableRoute()
+        root.post { if (!isDestroyed && activeOrigin != null) showOnboarding(if (start == "instances") "sheet-instances" else "runtime-account") }
+        return true
     }
 
     private fun openInstance(origin: WebOrigin, route: String? = null) {
+        closeOnboarding()
         closeRuntime()
         activeOrigin = origin
         val provider = WebViewCompat.getCurrentWebViewPackage(this)
@@ -184,7 +237,7 @@ class MainActivity : Activity() {
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
         val browser = InstanceWebView(
             this, origin, NavigationPolicy(origin, auth),
-            enableBridge = !BuildConfig.LOCAL_FIXTURE || origin != fixtureBrowserMode,
+            enableBridge = !directFixture || origin != fixtureBrowserMode,
             openExternal = ::openExternal,
             showUnsupportedSignIn = { toast(R.string.sign_in_with_email) },
             showLoadFailure = { if (activeOrigin == origin) showFailure(R.string.cannot_open_instance) },
@@ -193,6 +246,8 @@ class MainActivity : Activity() {
             documents = documents,
             setUnreadCount = ::setUnreadCount,
             resetUnreadCount = ::resetUnreadCount,
+            profileName = account?.profile()?.name,
+            showAccount = if (account != null) ::showAccountFromRuntime else null,
         )
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -246,65 +301,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun promptForAddress() {
-        val input = EditText(this).apply {
-            setSingleLine()
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            hint = "https://"
-        }
-        val dialog = AlertDialog.Builder(this).setTitle(R.string.instance_address)
-            .setView(FrameLayout(this).apply {
-                setPadding(dp(24), dp(12), dp(24), 0)
-                addView(input)
-            })
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok, null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val origin = WebOrigin.configured(input.text.toString())
-                if (origin == null || origin in NavigationPolicy.productionAuthentication) {
-                    input.error = getString(R.string.invalid_address)
-                } else {
-                    dialog.dismiss()
-                    if (origin in trustedInstances()) openInstance(origin) else confirmTrust(origin)
-                }
-            }
-        }
-        dialog.show()
-    }
-
-    private fun confirmTrust(origin: WebOrigin) {
-        AlertDialog.Builder(this).setTitle(R.string.trust_instance)
-            .setMessage(getString(R.string.trust_description, origin.url))
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.trust_and_open) { _, _ ->
-                saveInstances(trustedInstances() + origin)
-                openInstance(origin)
-            }.show()
-    }
-
-    private fun confirmRemoval(origin: WebOrigin) {
-        AlertDialog.Builder(this).setTitle(R.string.remove_instance)
-            .setMessage(getString(R.string.remove_instance_message, origin.url))
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.remove) { _, _ ->
-                saveInstances(trustedInstances() - origin)
-                showInstances()
-            }.show()
-    }
-
-    private fun trustedInstances(): List<WebOrigin> = if (BuildConfig.LOCAL_FIXTURE) {
-        listOf(fixtureInstance, fixtureBrowserMode)
-    } else {
-        preferences.getStringSet(STATE_INSTANCE, emptySet()).orEmpty().sorted()
-            .mapNotNull(WebOrigin::configured).filterNot { it in NavigationPolicy.productionAuthentication }
-    }
-
-    private fun saveInstances(instances: List<WebOrigin>) {
-        preferences.edit().putStringSet(STATE_INSTANCE, instances.mapTo(mutableSetOf()) { it.url }).apply()
-    }
-
     private fun screen(title: Int): LinearLayout {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -344,6 +340,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val STATE_INSTANCE = "instance_origins"
+        const val STATE_ACCOUNT = "workbench_account"
         const val STATE_ROUTE = "workbench_route"
         const val RECORDING_PERMISSION = 41
         const val NOTIFICATION_PERMISSION = 42
@@ -352,5 +349,6 @@ class MainActivity : Activity() {
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))
         val fixtureExternal = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48653"))
         val fixtureBrowserMode = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48654"))
+        val fixtureInstances = listOf(fixtureInstance, fixtureBrowserMode)
     }
 }

@@ -37,6 +37,7 @@ import {
   bootstrapMobileSession,
   dismissMobileSheet,
   logoutMobileSession,
+  mobilePlatform,
   normalizeMobileBridgeError,
   openMobileExternal,
   openMobilePage,
@@ -936,7 +937,7 @@ function Account({
   onLogout: () => void;
   onLicenses: () => void;
   /** Account and data: the privacy policy and, at its bottom, deleting the account. */
-  onAccountData: () => void;
+  onAccountData?: () => void;
   /**
    * The sheet the avatar opens on Account: a row to its instance list, for people who don't know
    * the instance name in the header opens it (owner, 2026-11-18).
@@ -1022,9 +1023,11 @@ function Account({
           <AccountLinkRow icon={ArrowLeftRight} label={t('mobileApp.account.switch')} disabled={locked} onClick={onSwitchInstance} />
         </div>
       ) : null}
-      <div className={onSwitchInstance ? 'mt-4' : 'mt-8'}>
-        <AccountLinkRow icon={Database} label={t('mobileApp.accountData.title')} disabled={locked} onClick={onAccountData} />
-      </div>
+      {onAccountData ? (
+        <div className={onSwitchInstance ? 'mt-4' : 'mt-8'}>
+          <AccountLinkRow icon={Database} label={t('mobileApp.accountData.title')} disabled={locked} onClick={onAccountData} />
+        </div>
+      ) : null}
       <AboutSection disabled={locked} licenses={licenses} onLicenses={onLicenses} />
     </CloudScreen>
   );
@@ -1202,7 +1205,7 @@ function MobileSignInFrame({ children, back }: SignInFrameProps) {
   );
 }
 
-const MOBILE_SIGN_IN_CHROME: SignInChromeValue = { Frame: MobileSignInFrame, platform: 'ios' };
+const MOBILE_SIGN_IN_CHROME: SignInChromeValue = { Frame: MobileSignInFrame, get platform() { return mobilePlatform(); } };
 
 export function MobileOnboarding() {
   // Native opens `#sheet` as a sheet over the selected instance, which scrolls its document.
@@ -1698,7 +1701,7 @@ function MobileOnboardingScreens() {
             setScreen('licenses');
           }
         }}
-        onAccountData={() => {
+        onAccountData={mobilePlatform() === 'android' ? undefined : () => {
           if (!isOperationLocked()) {
             setErrorKey(null);
             setScreen('accountData');

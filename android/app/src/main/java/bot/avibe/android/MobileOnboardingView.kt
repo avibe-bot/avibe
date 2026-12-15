@@ -1,0 +1,161 @@
+package bot.avibe.android
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.net.Uri
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+
+/** The package origin is the only page admitted in this WebView. */
+internal class MobileOnboardingView(
+    activity: Activity,
+    private val session: MobileAccountSession,
+    private val canRestore: Boolean,
+    private val onSelected: (InstanceSelection) -> Unit,
+    private val openExternal: (String) -> Boolean,
+    private val returnToRuntime: Boolean,
+    private val showInstances: () -> Unit,
+) {
+    val view = WebView(activity)
+    private var closed = false
+    private var busy = false
+    private var restored = false
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun open(fragment: String) {
+        val loader = WebViewAssetLoader.Builder().addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(view.context)).build()
+        view.settings.apply {
+            javaScriptEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            javaScriptCanOpenWindowsAutomatically = false
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
+                if (request.method == "GET" && trustedAsset(request.url) && (!request.isForMainFrame || trustedPage(request.url))) {
+                    loader.shouldInterceptRequest(request.url) ?: denied()
+                } else denied()
+        }
+        WebViewCompat.addWebMessageListener(view, PORT, setOf(ORIGIN)) { source, message, origin, mainFrame, reply ->
+            if (closed || source !== view || origin.toString() != ORIGIN || !mainFrame || !trustedPage(view.url?.let(Uri::parse))) {
+                return@addWebMessageListener
+            }
+            val raw = if (message.type == WebMessageCompat.TYPE_STRING) message.data else null
+            val request = raw?.takeIf { it.length <= 4096 }?.let {
+                try { JSONObject(it) } catch (_: JSONException) { null }
+            }
+            val id = request?.opt("id") as? String ?: return@addWebMessageListener
+            fun send(result: JSONObject) { if (!closed) reply.postMessage(result.put("id", id).toString()) }
+            val method = request.opt("method") as? String
+            val params = request.optJSONObject("params")
+            if (method == null || params == null || request.length() != 3) {
+                send(error("invalid_request"))
+                return@addWebMessageListener
+            }
+            val keys = METHODS[method]
+            if (keys == null) {
+                send(error("unsupported"))
+                return@addWebMessageListener
+            }
+            if (params.keys().asSequence().toSet() != keys) {
+                send(error("invalid_argument"))
+                return@addWebMessageListener
+            }
+            if (method == "auth.providers") {
+                send(success(JSONObject().put("providers", org.json.JSONArray()).put("passkey", false)))
+                return@addWebMessageListener
+            }
+            if (busy) {
+                send(error("busy"))
+                return@addWebMessageListener
+            }
+            if (method == "app.openExternal") {
+                val url = params.opt("url") as? String
+                if (url == null || url !in HELP_LINKS) send(error("forbidden"))
+                else send(success(JSONObject().put("opened", openExternal(url))))
+                return@addWebMessageListener
+            }
+            busy = true
+            session.submit(method, params, canRestore && !restored && method == "session.bootstrap") { result ->
+                if (closed) return@submit
+                busy = false
+                result.fold(onSuccess = { answer ->
+                    if (method == "session.bootstrap") restored = true
+                    send(success(answer.result))
+                    answer.selection?.let { selected -> view.post { if (!closed) onSelected(selected) } }
+                }, onFailure = {
+                    val failure = it as? AccountError
+                    send(error(failure?.code ?: "network", failure?.retryAfter))
+                })
+            }
+        }
+        val script = view.context.assets.open("mobile-bridge.js").bufferedReader().use { it.readText() }
+        WebViewCompat.addDocumentStartJavaScript(view, script.replace("__AVIBE_MOBILE_ORIGIN__", JSONObject.quote(ORIGIN)), setOf(ORIGIN))
+        view.loadUrl("$ORIGIN/mobile/mobile.html${if (fragment.isEmpty()) "" else "#$fragment"}")
+    }
+
+    fun back(): Boolean {
+        if (busy || closed) return true
+        if (!returnToRuntime) return false
+        busy = true
+        session.submit("app.returnToInstance", JSONObject(), false) { result ->
+            if (!closed) {
+                busy = false
+                val selected = result.getOrNull()?.selection
+                if (selected == null) showInstances() else onSelected(selected)
+            }
+        }
+        return true
+    }
+
+    fun close() {
+        closed = true
+        WebViewCompat.removeWebMessageListener(view, PORT)
+        view.stopLoading()
+        view.destroy()
+    }
+
+    private fun trustedPage(uri: Uri?) = uri?.path == "/mobile/mobile.html" && trustedAsset(uri)
+    private fun trustedAsset(uri: Uri) = uri.scheme == "https" && uri.encodedAuthority == "appassets.androidplatform.net" &&
+        uri.pathSegments.firstOrNull() == "mobile" && uri.pathSegments.none { it == "." || it == ".." || '/' in it || '\\' in it }
+
+    private fun denied() = WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(byteArrayOf()))
+    private fun success(result: Any) = JSONObject().put("ok", true).put("result", result)
+    private fun error(code: String, retry: Int? = null) = JSONObject().put("ok", false).put("error",
+        JSONObject().put("code", code).put("message", "The mobile account operation could not be completed.").apply {
+            retry?.let { put("retry_after_seconds", it) }
+        },
+    )
+
+    companion object {
+        private const val ORIGIN = "https://appassets.androidplatform.net"
+        private const val PORT = "avibeMobilePort"
+        private val HELP_LINKS = setOf(
+            "https://avibe.bot/#install",
+            "https://github.com/avibe-bot/avibe/blob/master/docs/INSTALL_FOR_AI.md",
+            "https://github.com/avibe-bot/avibe/blob/master/docs/INSTALL_FOR_AI_ZH.md",
+            "https://avibe.bot/app/account/security",
+        )
+        private val METHODS = mapOf(
+            "session.bootstrap" to emptySet(), "session.refresh" to emptySet(),
+            "session.selectInstance" to setOf("id"), "session.logout" to emptySet(),
+            "auth.providers" to emptySet(), "auth.requestOtp" to setOf("email"),
+            "auth.verifyOtp" to setOf("email", "code"), "auth.signInWithPassword" to setOf("email", "password"),
+            "auth.verifySecondFactor" to setOf("method", "code"),
+            "app.openExternal" to setOf("url"), "app.dismiss" to emptySet(), "app.returnToInstance" to emptySet(),
+        )
+        fun supported(): Boolean = listOf(
+            WebViewFeature.MULTI_PROFILE, WebViewFeature.WEB_MESSAGE_LISTENER, WebViewFeature.DOCUMENT_START_SCRIPT,
+        ).all(WebViewFeature::isFeatureSupported)
+    }
+}

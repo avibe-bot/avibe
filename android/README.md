@@ -1,14 +1,16 @@
 # Avibe for Android
 
-The Android app opens a user-approved HTTPS instance in Android System WebView.
-Enter the instance origin, confirm that you trust it, and sign in through the
-instance's Web flow. Touch and hold a saved instance to remove it. The selected
-instance gets the `app: 1` capability of `window.avibeNative` v1 when WebView
-supports both required AndroidX WebKit features. Avibe login hosts stay inside
-the app and receive the ordinary Web page. A user-initiated external link opens
-in the system browser. Back uses the immediate instance history entry, then
-returns to Instances when there is no same-origin entry. The WebView owns
-cookies. Browser mode keeps the Web sign-in and chat flow available.
+The app starts with the same bundled sign-in and instance picker as the iPhone
+app. Sign in with an email code or password. Complete a required authenticator
+or recovery code, then choose an available instance from your account. The last
+selection reopens once a cold launch confirms that account and instance again.
+Use the Workbench account entry to switch instances or sign out.
+
+The bundled account page gets `window.avibeMobile`. The selected instance gets
+`window.avibeNative` when Android System WebView supports the bridge. A
+separate Android WebView profile keeps each account's control plane and runtime
+cookies together and retires them at sign-out. Back closes Web overlays and
+checks local same-origin history before returning to the account instance list.
 
 The build uses Android SDK platform 36 and Build Tools 35.0.0. The wrapper
 pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin
@@ -21,13 +23,25 @@ The device matrix will establish the supported Android and WebView versions.
 The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
 suffixes for local builds. System WebView is the only Web runtime.
 
+The Gradle build packages the shared mobile Web UI. Install its locked npm
+dependencies before building.
+
 ```sh
+npm --prefix ui ci
 cd android
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleFixture
 node --test tests/native-bridge.test.mjs
 ```
 
 ## Isolated emulator preview
+
+For account onboarding, run `node android/tests/mobile-account-fixture.mjs`
+from the repository root and reverse TCP 48652. This provides synthetic account,
+password, code, second factor, and instance responses. Connect local Workbench
+fixtures on ports 48651 and 48654 to exercise instance entry. Launch the fixture
+APK normally to start on Welcome. The direct picker below supports the separate
+runtime regression tests.
+
 
 Use the assigned emulator serial. Run the fixture server on the development
 machine and keep it open during the preview.
@@ -44,7 +58,7 @@ for port in 48651 48652 48653 48654; do
   adb -s "$ANDROID_SERIAL" reverse "tcp:$port" "tcp:$port"
 done
 adb -s "$ANDROID_SERIAL" install -r app/build/outputs/apk/fixture/app-fixture.apk
-adb -s "$ANDROID_SERIAL" shell am start -n bot.avibe.android.fixture/bot.avibe.android.MainActivity
+adb -s "$ANDROID_SERIAL" shell am start -n bot.avibe.android.fixture/bot.avibe.android.MainActivity --ez fixture_picker true
 ```
 
 1. Choose **Local test instance**. The login page should show **No native bridge

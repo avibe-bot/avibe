@@ -12,6 +12,7 @@ import type {
 } from './bridge';
 
 const mobile = vi.hoisted(() => ({
+  platform: vi.fn<() => 'android' | 'ios'>(),
   bootstrap: vi.fn<() => Promise<MobileSessionState>>(),
   dismiss: vi.fn<() => Promise<null>>(),
   logout: vi.fn<() => Promise<MobileSessionState>>(),
@@ -36,6 +37,7 @@ vi.mock('./bridge', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./bridge')>()),
   ACCOUNT_SECURITY_URL: 'https://avibe.bot/app/account/security',
   bootstrapMobileSession: mobile.bootstrap,
+  mobilePlatform: mobile.platform,
   dismissMobileSheet: mobile.dismiss,
   logoutMobileSession: mobile.logout,
   openMobileExternal: mobile.openExternal,
@@ -132,6 +134,7 @@ const resetMobileMocks = () => {
   appLicenses.load.mockReset();
   appLicenses.load.mockResolvedValue(null);
   mobile.bootstrap.mockReset();
+  mobile.platform.mockReset().mockReturnValue('ios');
   mobile.dismiss.mockReset();
   mobile.dismiss.mockResolvedValue(null);
   mobile.logout.mockReset();
@@ -1495,6 +1498,33 @@ describe('mobile onboarding', () => {
     expect(mobile.verifyPasskey).toHaveBeenCalledTimes(1);
     expect(mobile.verifySecondFactor).toHaveBeenCalledWith('totp', '287082');
     expect(mobile.logout).not.toHaveBeenCalled();
+  });
+
+  it('AUTH-SETUP-945 offers Android the authenticator and recovery paths without a passkey action', async () => {
+    mobile.platform.mockReturnValue('android');
+    mobile.bootstrap.mockResolvedValueOnce(owed());
+    render(<MobileOnboarding />);
+    expect(await screen.findByLabelText('mobileApp.twoFactor.totpLabel')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'mobileApp.twoFactor.usePasskeyInstead' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'mobileApp.twoFactor.useRecovery' }));
+    fireEvent.change(screen.getByLabelText('mobileApp.twoFactor.recoveryLabel'), { target: { value: 'fixture-recovery' } });
+    fireEvent.click(screen.getByRole('button', { name: 'mobileApp.twoFactor.verify' }));
+    await waitFor(() => expect(mobile.verifySecondFactor).toHaveBeenCalledWith('recovery', 'fixture-recovery'));
+  });
+
+  it('AUTH-SETUP-945 gives Android passkey-only and enrollment accounts a way to continue', async () => {
+    mobile.platform.mockReturnValue('android');
+    mobile.bootstrap.mockResolvedValueOnce(owed({ methods: ['passkey'] }));
+    render(<MobileOnboarding />);
+    expect(await screen.findByText('mobileApp.twoFactor.androidPasskeyOnly')).toBeTruthy();
+    expect(screen.getByLabelText('mobileApp.twoFactor.recoveryLabel')).toBeTruthy();
+    cleanup();
+
+    mobile.bootstrap.mockResolvedValueOnce(owed({ gate: 'enroll', methods: [] }));
+    render(<MobileOnboarding />);
+    expect(await screen.findByText('mobileApp.twoFactor.androidSetupBody')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'mobileApp.twoFactor.openSecurity' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'mobileApp.twoFactor.setupDone' })).toBeTruthy();
   });
 
   it('offers each account only the second factors it has', async () => {

@@ -69,6 +69,7 @@ export type MobileBridgeError = {
 
 interface AvibeMobile {
   readonly contract: 1;
+  readonly platform?: 'android' | 'ios';
   call<T>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
@@ -85,6 +86,9 @@ const bridge = (): AvibeMobile | null => {
   if (candidate?.contract !== 1 || typeof candidate.call !== 'function') return null;
   return candidate;
 };
+
+export const mobilePlatform = (): 'ios' | 'android' =>
+  bridge()?.platform === 'android' ? 'android' : 'ios';
 
 const unavailable = (): MobileBridgeError => ({
   code: 'unavailable',

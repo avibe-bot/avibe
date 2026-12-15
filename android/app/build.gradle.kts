@@ -41,3 +41,14 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     testImplementation("junit:junit:4.13.2")
 }
+
+val mobileUiDir = rootProject.file("../ui")
+val mobileAssets = layout.buildDirectory.dir("generated/mobileOnboarding/assets")
+val buildMobileOnboarding by tasks.registering(Exec::class) {
+    workingDir(mobileUiDir)
+    commandLine("npm", "run", "build:mobile", "--", "--mode", "android")
+    inputs.files(fileTree(mobileUiDir) { exclude("node_modules/**", "dist/**", "*.tsbuildinfo") })
+    outputs.dir(mobileAssets)
+}
+android.sourceSets["main"].assets.srcDir(mobileAssets)
+tasks.named("preBuild") { dependsOn(buildMobileOnboarding) }

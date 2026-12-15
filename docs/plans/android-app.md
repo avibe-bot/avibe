@@ -142,6 +142,21 @@ system-browser handoff endpoints in the iOS plan exist. When those endpoints
 ship, Android uses a Custom Tab and an app callback rather than inventing a
 second authentication protocol.
 
+### Account entry and instance discovery
+
+First open uses the bundled `MobileOnboarding` React page. Its account bridge
+is confined to that page's exact package origin, main frame, and owning WebView.
+The bridge accepts a listed instance ID. Native resolves the current account's
+available instance from `GET /api/mobile/session` before opening a WebView.
+Fresh launch rechecks the remembered account, instance ID, and origin. An empty
+account uses the shared installation and pairing guide.
+
+Native reuses the existing email, password, TOTP, and recovery-code endpoints.
+The current WebView profile holds the control plane and runtime cookies. Logout
+retires that profile locally, even if the server cannot be reached. Android
+requires support for isolated WebView profiles. A passkey-only account can use
+its recovery code. Enrolling a new second factor happens in Avibe on a computer.
+
 ### Microphone, files, downloads, and back
 
 The shell requests Android's `RECORD_AUDIO` runtime permission when the selected

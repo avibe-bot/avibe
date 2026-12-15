@@ -1,6 +1,7 @@
 import type { SignInAdapter, SignInOutcome, SignInStep } from '@/sign-in/types';
 
 import {
+  mobilePlatform,
   refreshMobileSession,
   requestMobileOtp,
   signInMobileWithPasskey,
@@ -28,11 +29,11 @@ const outcome = (session: MobileSessionState): SignInOutcome<MobileSessionState>
 });
 
 /**
- * The iPhone's half of the shared sign-in flow: each call is one closed `avibeMobile` method,
- * whose native coordinator owns the account generation, the WebKit store and late results.
+ * The mobile half of the shared sign-in flow: each call is one closed `avibeMobile` method,
+ * whose native coordinator owns the account generation, the account store and late results.
  */
 export const mobileSignInAdapter: SignInAdapter<MobileSessionState> = {
-  platform: 'ios',
+  get platform() { return mobilePlatform(); },
   // Email only by itself: the page passes what `useMobileSignInMethods` read from native.
   methods: EMAIL_ONLY,
   requestCode: (email) => requestMobileOtp(email),

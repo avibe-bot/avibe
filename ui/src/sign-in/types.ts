@@ -85,7 +85,7 @@ export type SignInMethods = {
  * result that an account change already retired.
  */
 export interface SignInAdapter<Session> {
-  readonly platform: 'ios' | 'desktop';
+  readonly platform: 'ios' | 'android' | 'desktop';
   readonly methods: SignInMethods;
   requestCode(email: string): Promise<{ cooldown_seconds: number }>;
   verifyCode(email: string, code: string): Promise<SignInOutcome<Session>>;

@@ -699,9 +699,11 @@ export function SecondFactor({
   onDifferentAccount?: () => void;
 }) {
   const { t } = useTranslation();
-  const desktop = useSignInPlatform() === 'desktop';
+  const platform = useSignInPlatform();
+  const desktop = platform === 'desktop';
+  const android = platform === 'android';
   const { codeActionRegion, revealCodeActions } = useCodeActionReveal<HTMLFormElement>();
-  const hasPasskey = session.methods.includes('passkey');
+  const hasPasskey = !android && session.methods.includes('passkey');
   const hasTotp = session.methods.includes('totp');
   const setup = step === 'setup';
   const usePasskeyInstead = { step: 'passkey', label: t('mobileApp.twoFactor.usePasskeyInstead') } as const;
@@ -798,6 +800,9 @@ export function SecondFactor({
       ) : null}
       {step === 'recovery' ? (
         <form onSubmit={submit}>
+          {android && !hasTotp && session.methods.includes('passkey') ? (
+            <p className="mb-4 text-sm leading-6 text-muted">{t('mobileApp.twoFactor.androidPasskeyOnly')}</p>
+          ) : null}
           <div className={cn(raised, 'flex flex-col gap-3')}>
             <Label htmlFor="mobile-recovery-code">{t('mobileApp.twoFactor.recoveryLabel')}</Label>
             <Input
@@ -825,20 +830,22 @@ export function SecondFactor({
       {setup ? (
         <>
           <div className={cn(raised, 'text-sm leading-7 text-muted')}>
-            {t('mobileApp.twoFactor.setupBody')}
+            {t(android ? 'mobileApp.twoFactor.androidSetupBody' : 'mobileApp.twoFactor.setupBody')}
           </div>
           <div className="mt-5 flex flex-col gap-3">
-            <Button
-              type="button"
-              variant="brand"
-              size="lg"
-              disabled={locked}
-              className="w-full gap-2 rounded-full"
-              onClick={onOpenSecurity}
-            >
-              <ExternalLink className="size-4" />
-              {t('mobileApp.twoFactor.openSecurity')}
-            </Button>
+            {!android ? (
+              <Button
+                type="button"
+                variant="brand"
+                size="lg"
+                disabled={locked}
+                className="w-full gap-2 rounded-full"
+                onClick={onOpenSecurity}
+              >
+                <ExternalLink className="size-4" />
+                {t('mobileApp.twoFactor.openSecurity')}
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="outline"

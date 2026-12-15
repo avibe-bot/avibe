@@ -1,16 +1,6 @@
 <resources>
     <string name="app_name">Avibe</string>
     <string name="instances">Instances</string>
-    <string name="add_instance">Add instance</string>
-    <string name="empty_instances">Add the HTTPS address of the Avibe instance you want to open.</string>
-    <string name="instance_address">Instance address</string>
-    <string name="invalid_address">Enter an HTTPS instance address without a path, query, or credentials.</string>
-    <string name="trust_instance">Trust this instance?</string>
-    <string name="trust_description">Only continue if you recognize this instance.\n\n%1$s</string>
-    <string name="trust_and_open">Trust and open</string>
-    <string name="remove_instance">Remove instance</string>
-    <string name="remove_instance_message">Remove %1$s from this device?</string>
-    <string name="remove">Remove</string>
     <string name="no_browser">No app can open this link.</string>
     <string name="sign_in_with_email">Use an email code or your Avibe password to sign in here.</string>
     <string name="webview_unavailable">Android System WebView is unavailable. Enable or update WebView in your device settings or app store.</string>
@@ -24,4 +14,5 @@
     <string name="try_again">Try again</string>
     <string name="fixture_instance">Local test instance</string>
     <string name="fixture_browser_mode">Local test instance (browser mode)</string>
+    <string name="account_webview_required">Update Android System WebView to sign in to Avibe.</string>
 </resources>

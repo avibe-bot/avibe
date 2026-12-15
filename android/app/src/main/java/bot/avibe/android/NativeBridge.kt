@@ -21,8 +21,10 @@ internal class NativeBridge(
     private val isForegroundInstance: () -> Boolean,
     private val voice: VoiceCapture,
     private val setUnreadCount: (Int) -> Unit,
+    private val showAccount: ((String) -> Boolean)? = null,
 ) {
     private val capabilities = JSONObject().put("app", 1).put("haptics", 1).put("badge", 1).apply {
+        if (showAccount != null) put("accountPresentation", 1).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -133,6 +135,17 @@ internal class NativeBridge(
                     error("invalid_argument", "Expected an HTTP, HTTPS, mailto, or tel URL.")
                 !canOpenExternal() -> error("forbidden", "The selected instance is not visible.")
                 else -> success(JSONObject().put("opened", openExternal(url)))
+            }
+        }
+        "app.showAccount", "app.showInstances" -> {
+            val instances = method == "app.showInstances"
+            val valid = params.length() == 0 || !instances && params.length() == 1 && params.opt("start") == "account"
+            when {
+                showAccount == null -> unsupported()
+                !valid -> error("invalid_argument", "Invalid account presentation parameters.")
+                !isForegroundInstance() -> inactive()
+                showAccount(if (instances) "instances" else "account") -> success()
+                else -> inactive()
             }
         }
         "badge.set" -> {

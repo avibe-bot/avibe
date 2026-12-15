@@ -13,6 +13,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
 import java.io.ByteArrayInputStream
 import org.json.JSONObject
 
@@ -29,8 +30,11 @@ internal class InstanceWebView(
     private val documents: DocumentActions,
     private val setUnreadCount: (Int) -> Unit,
     private val resetUnreadCount: () -> Unit,
+    profileName: String? = null,
+    showAccount: ((String) -> Boolean)? = null,
 ) {
-    val view = WebView(activity)
+    val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
+    val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
     private var committedOrigin: WebOrigin? = null
     private var visitedAuthentication = false
     private var destroyed = false
@@ -38,7 +42,7 @@ internal class InstanceWebView(
     private var pendingBack: Any? = null
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount)
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount)
     val bridgeInstalled: Boolean
 
     init {
@@ -68,7 +72,7 @@ internal class InstanceWebView(
             // Treat ordinary user-initiated target=_blank links as top-level navigation.
             setSupportMultipleWindows(false)
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
+        cookies.setAcceptThirdPartyCookies(view, false)
         view.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) = request.deny()
 
@@ -138,7 +142,7 @@ internal class InstanceWebView(
                         visitedAuthentication = false
                         // The instance callback wrote to WebView's cookie store.
                         // Persist it before the user can leave and kill the app.
-                        CookieManager.getInstance().flush()
+                        cookies.flush()
                     }
                 } else {
                     fail()
@@ -223,7 +227,7 @@ internal class InstanceWebView(
         if (committedOrigin == origin) bridge.emit("app.background")
         voice.stopRecordingForBackground()
         view.onPause()
-        CookieManager.getInstance().flush()
+        cookies.flush()
     }
 
     fun close() {

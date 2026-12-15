@@ -483,6 +483,8 @@
       "useTotp": "改用身份验证器验证码",
       "usePasskeyInstead": "改用通行密钥",
       "useRecovery": "使用恢复码",
+      "androidPasskeyOnly": "这个账号使用通行密钥进行两步验证。你可以在下方输入恢复码，也可以在账号设置里添加验证器 App，再回到这里登录。",
+      "androidSetupBody": "请先在电脑上打开 Avibe，为这个账号设置两步验证，再回到这里登录。",
       "setupBody": "在 avibe.bot 网页的「账号安全」里添加通行密钥或身份验证器 App，完成后回到这里继续。",
       "openSecurity": "打开 avibe.bot",
       "setupDone": "我已开启，继续",

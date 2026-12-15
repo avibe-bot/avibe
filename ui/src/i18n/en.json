@@ -483,6 +483,8 @@
       "useTotp": "Use an authenticator code instead",
       "usePasskeyInstead": "Use your passkey instead",
       "useRecovery": "Use a recovery code",
+      "androidPasskeyOnly": "This account uses a passkey for two-step verification. Use a recovery code below, or add an authenticator app in your account settings and sign in here again.",
+      "androidSetupBody": "Set up two-step verification for this account in Avibe on your computer, then return here to sign in.",
       "setupBody": "On avibe.bot, open Account security and add a passkey or an authenticator app. Then come back here to continue.",
       "openSecurity": "Open avibe.bot",
       "setupDone": "I’ve turned it on · Continue",

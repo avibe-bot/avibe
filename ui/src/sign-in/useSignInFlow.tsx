@@ -135,11 +135,15 @@ export function useSignInFlow<Session, Action extends string>({
     return () => window.clearTimeout(timer);
   }, [passwordRetry]);
 
+  const android = adapter.platform === 'android';
+
   /** The flow's step for a step the native side reports; setters only, so it is stable. */
   const showStep = useCallback((next: SignInStep) => {
     if (next.status === 'secondFactor') {
       setSecondFactor(next);
-      setFactorStep(firstSecondFactorStep(next));
+      setFactorStep(firstSecondFactorStep(android
+        ? { ...next, methods: next.methods.filter((method) => method !== 'passkey') }
+        : next));
       setFactorCode('');
       setScreen('secondFactor');
     } else if (next.status === 'codeSent') {
@@ -148,7 +152,7 @@ export function useSignInFlow<Session, Action extends string>({
     } else if (next.status === 'signedOut') {
       setScreen('start');
     }
-  }, []);
+  }, [android]);
 
   const applyOutcome = (
     token: OperationToken,
