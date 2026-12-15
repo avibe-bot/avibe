@@ -8633,9 +8633,127 @@ def browser_wait(managers, monkeypatch):
     return connect
 
 
+@pytest.mark.parametrize("path", ["deadline", "resume"])
+@pytest.mark.parametrize("offset_us,expected", [(-1, False), (0, True), (1, True)])
+def test_review_reply_order_is_stamp_not_commit(managers, browser_wait, monkeypatch, path, offset_us, expected):
+    from datetime import datetime, timedelta, timezone
+
+    from core.caller_context import CallerContext
+    from core.handlers import browser_channel
+
+    manager, _other, _engine, writer, _starts = managers
+    started = datetime.now(timezone.utc).replace(microsecond=500_000)
+
+    class TestClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started
+
+    async def run():
+        session_id = "ses_fsm"
+        turn_id, context = await _activate(manager)
+        channel, connection = await browser_wait(turn_id)
+        hold_id = connection.hold.id
+        live = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight[session_id] = Turn(live, context, logical_turn_id=turn_id)
+        try:
+            result = await manager.deliver(DeliveryRequest(
+                session_id=session_id, priority="p3", content="done", author_id="local",
+            ), context=_context())
+            assert result.state == "queued"
+            # Commit before the wait in all cases to isolate the recorded time.
+            with writer.begin() as conn:
+                conn.execute(update(message_deliveries).where(message_deliveries.c.id == result.delivery_id).values(
+                    submitted_at=(started + timedelta(microseconds=offset_us)).isoformat(),
+                ))
+            monkeypatch.setattr(browser_channel, "datetime", TestClock)
+            monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
+            await channel.wait_for_user(CallerContext(session_id, turn_id=turn_id), hold_id)
+            assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
+            if path == "deadline":
+                targets = await asyncio.to_thread(
+                    browser_channel._reply_targets, connection.admission, session_id, connection.wait,
+                )
+                assert targets == ({None} if expected else set())
+            else:
+                wait = connection.wait
+                manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+                steered = await manager.deliver(DeliveryRequest(
+                    session_id=session_id, priority="p1", expected_delivery_id=result.delivery_id,
+                ), context=_context())
+                assert steered.state == "accepted" and steered.turn_id == turn_id
+                assert connection.hold.id == hold_id
+                if expected:
+                    assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
+                    assert connection.wait is None
+                else:
+                    assert connection.wait is wait
+                assert connection.frames.empty()
+        finally:
+            wait_task = connection.wait_task
+            channel.holds.shutdown()
+            live.cancel()
+            await asyncio.gather(live, *(task for task in (wait_task,) if task), return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_review_reply_committed_during_baseline_read(managers, browser_wait, monkeypatch):
+    from contextlib import contextmanager
+
+    from core.caller_context import CallerContext
+    from core.handlers import browser_channel
+
+    manager, _other, _engine, _writer, _starts = managers
+
+    async def run():
+        turn_id, _ = await _activate(manager)
+        channel, connection = await browser_wait(turn_id)
+        caller = CallerContext("ses_fsm", turn_id=turn_id)
+        loop = asyncio.get_running_loop()
+        at_baseline = asyncio.Event()
+        committed = threading.Event()
+        original = browser_channel.devices._preflight_read
+
+        @contextmanager
+        def gated():
+            # If wait opens a read, let the reply commit before its SELECT.
+            if not committed.is_set():
+                loop.call_soon_threadsafe(at_baseline.set)
+                assert committed.wait(3)
+            with original() as db:
+                yield db
+
+        monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
+        monkeypatch.setattr(browser_channel.devices, "_preflight_read", gated)
+        waiter = asyncio.create_task(channel.wait_for_user(caller, connection.hold.id))
+        gate = asyncio.create_task(at_baseline.wait())
+        try:
+            done, _ = await asyncio.wait({waiter, gate}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+            assert done
+            reply = await manager.deliver(DeliveryRequest(
+                session_id="ses_fsm", priority="p3", content="done", author_id="local",
+            ), context=_context())
+            assert reply.state == "queued"
+            committed.set()
+            await waiter
+            targets = await asyncio.to_thread(
+                browser_channel._reply_targets, connection.admission, "ses_fsm", connection.wait,
+            )
+            assert targets == {None}
+        finally:
+            committed.set()
+            gate.cancel()
+            wait_task = connection.wait_task
+            channel.holds.shutdown()
+            await asyncio.gather(waiter, gate, *(task for task in (wait_task,) if task), return_exceptions=True)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("case", [
     "no-reply", "withdrawn-before-deadline", "withdrawn-after-deadline", "multiple-withdrawals",
-    "non-user", "other-account", "remote-owner", "wrong-instance", "empty-content", "pre-wait", "baseline-reply",
+    "non-user", "other-account", "remote-owner", "wrong-instance", "empty-content", "pre-wait",
     "at-deadline", "post-deadline", "archived", "read-error",
 ])
 def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait, monkeypatch, caplog, case):
@@ -8679,30 +8797,12 @@ def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait
         reads = []
         original_read = browser_channel._reply_targets
         monkeypatch.setattr(browser_channel, "_reply_targets", observed_read)
-        if case in {"pre-wait", "baseline-reply"}:
-            prior = await queue(content="earlier", author_id="local")
-            if case == "baseline-reply":
-                from datetime import datetime, timezone
-
-                started = datetime(2026, 12, 15, 12, 0, 0, 100000, tzinfo=timezone.utc)
-
-                class TestClock(datetime):
-                    @classmethod
-                    def now(cls, tz=None):
-                        return started
-
-                monkeypatch.setattr(browser_channel, "datetime", TestClock)
-                # An earlier queued row can share the boundary timestamp.
-                with writer.begin() as conn:
-                    conn.execute(update(message_deliveries).where(message_deliveries.c.id == prior).values(
-                        submitted_at=started.isoformat(),
-                    ))
+        if case == "pre-wait":
+            await queue(content="earlier", author_id="local")
         await channel.wait_for_user(caller, hold_id)
         waiting_task = connection.wait_task
         assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
         try:
-            if case == "baseline-reply":
-                assert prior in connection.wait.prior_delivery_ids
             if case in {"withdrawn-before-deadline", "withdrawn-after-deadline", "multiple-withdrawals", "archived"}:
                 replies = [await queue(content="done", author_id="local")]
                 if case == "multiple-withdrawals":

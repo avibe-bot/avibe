@@ -40,7 +40,6 @@ class ReplyWait:
     hold_id: str
     started_at: datetime
     deadline: datetime
-    prior_delivery_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -346,9 +345,7 @@ class BrowserChannel:
                 loop = asyncio.get_running_loop()
                 started_at = datetime.now(timezone.utc)
                 due = loop.time() + USER_REPLY_TTL
-                wait = await asyncio.to_thread(_begin_reply_wait, hold_id, caller.session_id, started_at)
-                if connection.closed.is_set() or connection.hold is None or connection.hold.id != hold_id:
-                    raise MobileError("hold_inactive", 409)
+                wait = ReplyWait(hold_id, started_at, started_at + timedelta(seconds=USER_REPLY_TTL))
                 connection.wait = wait
                 connection.wait_task = loop.create_task(
                     self._watch_reply_deadline(connection, wait, caller.session_id, due),
@@ -461,22 +458,6 @@ def _clear_wait(connection: Connection) -> None:
         task.cancel()
 
 
-def _begin_reply_wait(hold_id: str, session_id: str, started_at: datetime) -> ReplyWait:
-    wait = ReplyWait(hold_id, started_at, started_at + timedelta(seconds=USER_REPLY_TTL))
-    lower, upper = _reply_window(wait)
-    row = message_deliveries.c
-    with devices._preflight_read() as db:
-        # Earlier seconds already fail the timestamp check. Keep the existing
-        # rows that could otherwise appear to belong to this wait.
-        prior = frozenset(db.scalars(select(row.id).where(
-            row.session_id == session_id,
-            row.state.in_((*_FORWARD_DELIVERY_STATES, "reconciling_steer", "accepted")),
-            row.submitted_at >= lower,
-            row.submitted_at < upper,
-        )))
-    return replace(wait, prior_delivery_ids=prior)
-
-
 def _reply_window(wait: ReplyWait) -> tuple[str, str]:
     return (wait.started_at.strftime("%Y-%m-%dT%H:%M:%S"),
             (wait.deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S"))
@@ -520,8 +501,6 @@ def _reply_targets(
 
 
 def _qualifying_reply(db, row, admission, wait):
-    if row["id"] in wait.prior_delivery_ids:
-        return False
     timestamp = row["submitted_at"]
     if not isinstance(timestamp, str):
         return False
