@@ -796,6 +796,19 @@ class VibeAgentStore:
     def prefill_missing_models(self) -> int:
         """Materialize release recommendations on legacy model-less Agents."""
 
+        if not RECOMMENDED_AGENT_MODELS:
+            return 0
+        with self.engine.connect() as conn:
+            needs_prefill = conn.execute(
+                select(agents.c.id)
+                .where(agents.c.backend.in_(tuple(RECOMMENDED_AGENT_MODELS)))
+                .where(agents.c.archived_at.is_(None))
+                .where(agents.c.model.is_(None) | (func.trim(agents.c.model) == ""))
+                .limit(1)
+            ).first()
+        if needs_prefill is None:
+            return 0
+
         now = _utc_now_iso()
         updated = 0
         with self.engine.begin() as conn:
@@ -1969,8 +1982,11 @@ class VibeAgentStore:
             record = current.metadata.get(BOT_METADATA_KEY)
             record = dict(record) if isinstance(record, dict) else {}
             restored = {**_main_bot_record(), **{key: record[key] for key in MAIN_BOT_USER_FIELDS if key in record}}
+            desired_metadata = {**current.metadata, BOT_METADATA_KEY: restored}
+            if current.enabled and current.archived_at is None and current.metadata == desired_metadata:
+                return current
             updated = self._write_builtin_state(
-                current, metadata={**current.metadata, BOT_METADATA_KEY: restored}, enabled=True
+                current, metadata=desired_metadata, enabled=True
             )
             if current.metadata.get(BOT_METADATA_KEY) != restored:
                 from core.inbox_events import publish_bots_changed
