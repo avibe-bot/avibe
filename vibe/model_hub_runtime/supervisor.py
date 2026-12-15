@@ -57,6 +57,10 @@ _T = TypeVar("_T")
 
 MODEL_HUB_STARTUP_TIMEOUT_SECONDS = 30.0
 MODEL_HUB_CONFIG_RELOAD_TIMEOUT_SECONDS = 5.0
+# Soft Go runtime heap limit for the managed cli-proxy-api daemon so idle
+# buffers return to the OS instead of growing unboundedly across multi-hour
+# sessions. Operators may override or disable ("off") via GOMEMLIMIT.
+MODEL_HUB_DEFAULT_GOMEMLIMIT = "1GiB"
 # How long a passed full health check vouches for a running engine. Within it a
 # call checks only that the process is alive. The full check (two management
 # round trips, tens of milliseconds, which a request holds the adapter's routing
@@ -714,6 +718,12 @@ class EngineSupervisor:
         marker = new_process_identity_marker()
         environment = engine_subprocess_environment()
         environment[PROCESS_IDENTITY_ENV] = marker
+        gomemlimit = (
+            (environment.get("GOMEMLIMIT") or "").strip()
+            or (os.environ.get("GOMEMLIMIT") or "").strip()
+            or MODEL_HUB_DEFAULT_GOMEMLIMIT
+        )
+        environment["GOMEMLIMIT"] = gomemlimit
         launch = _EngineRecord(fingerprint_process_marker(marker))
         if self.lifecycle is not None:
             self.lifecycle.before_launch(launch.worker_fingerprint)

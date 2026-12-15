@@ -80,8 +80,6 @@ ALLOWED: dict[str, str] = {
     "ui/src/i18n/en.json:vaults.dialog.solanaImportHint": _DEFERRED,
     "ui/src/i18n/zh.json:vaults.dialog.solanaImportHint": _DEFERRED,
     "ui/src/i18n/en.json:vaults.askOff.legacyRegistration": _DEFERRED,
-    "ui/src/i18n/en.json:vaults.hd.protectedUnsupported": _DEFERRED,
-    "ui/src/i18n/zh.json:vaults.hd.protectedUnsupported": _DEFERRED,
     "ui/src/i18n/zh.json:vaults.reveal.errors.unavailable": _DEFERRED,
     "vibe/i18n/en.json:vault.signing.protectedSolanaUnsupported": _DEFERRED,
     "vibe/i18n/zh.json:vault.signing.protectedSolanaUnsupported": _DEFERRED,

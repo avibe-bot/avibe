@@ -35,7 +35,7 @@ node --test tests/native-bridge.test.mjs
 
 ## Isolated emulator preview
 
-`AUTH-SETUP-945` drives the bundled Android account page through password,
+`AUTH-SETUP-946` drives the bundled Android account page through password,
 authenticator verification, instance discovery, and selection into the built
 Workbench. The loopback server models the account provider and control plane.
 It serves the built Workbench and verifies the synthetic account's session on

@@ -36,6 +36,12 @@ SQLITE_MAX_OVERFLOW = 16
 #: resident on multi-GB databases while staying bounded across QueuePool(6/4, 16)
 #: and working on both read-only and writable connections with zero write I/O.
 SQLITE_CACHE_SIZE_PRAGMA = -16384
+#: Default per-connection SQLite busy timeout in milliseconds.
+SQLITE_BUSY_TIMEOUT_MS = 5000
+#: Cap retained SQLite WAL file size on writable connections (64 MiB).
+#: SQLite applies this limit on WAL reset and connection close so a transient
+#: write burst does not leave a multi-hundred-MiB ``-wal`` file pinned on disk.
+SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 
 
 @contextmanager
@@ -181,8 +187,9 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
                     if page_count_row is not None and int(page_count_row[0] or 0) == 0:
                         cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
                     cursor.execute("PRAGMA journal_mode = WAL")
+            cursor.execute(f"PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         cursor.execute("PRAGMA foreign_keys = ON")
-        cursor.execute("PRAGMA busy_timeout = 5000")
+        cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
 
@@ -321,6 +328,125 @@ def sqlite_engine_scope(
     finally:
         if owns_engine:
             engine.dispose()
+
+
+def _stat_file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def checkpoint_sqlite_wal(
+    db_path: Path | None = None,
+    *,
+    min_wal_bytes: int = SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    busy_timeout_ms: int = 250,
+) -> dict[str, int | bool] | None:
+    """Run a bounded WAL checkpoint and truncation when ``<db>-wal`` reaches ``min_wal_bytes``.
+
+    Checks the ``-wal`` file size with a fast ``stat`` first and returns ``None``
+    without touching SQLite or taking any lock when the database or WAL file is
+    absent, empty, or smaller than ``min_wal_bytes``.
+
+    When above threshold, reuses ``sqlite_engine_scope(db_path, read_only=False)``
+    to preserve cached pooling, migration-lock isolation, and ``RegistryBinding``
+    safety. Runs non-blocking ``PRAGMA wal_checkpoint(PASSIVE)`` first; if ``-wal``
+    still meets ``min_wal_bytes``, runs ``PRAGMA wal_checkpoint(TRUNCATE)`` under a
+    temporary ``busy_timeout_ms`` cap and always restores the connection's previous
+    ``busy_timeout`` before returning it to the pool.
+    """
+    threshold = max(0, int(min_wal_bytes))
+    capped_timeout = max(0, int(busy_timeout_ms))
+    try:
+        resolved_path = resolve_sqlite_path(db_path)
+    except (IncompatibleDatabaseRevisionError, OSError) as exc:
+        logger.debug("SQLite WAL checkpoint skipped (path unresolved): %s", exc)
+        return None
+
+    wal_path = Path(f"{resolved_path}-wal")
+    try:
+        if resolved_path.stat().st_size <= 0:
+            return None
+        wal_bytes_before = wal_path.stat().st_size
+    except OSError:
+        return None
+    if wal_bytes_before == 0 or wal_bytes_before < threshold:
+        return None
+
+    try:
+        with sqlite_engine_scope(db_path, read_only=False) as engine:
+            with engine.connect() as conn:
+                passive_row = conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                busy = int(passive_row[0]) if passive_row is not None and len(passive_row) >= 3 else 0
+                log_frames = int(passive_row[1]) if passive_row is not None and len(passive_row) >= 3 else 0
+                checkpointed_frames = int(passive_row[2]) if passive_row is not None and len(passive_row) >= 3 else 0
+
+                wal_bytes_after = _stat_file_size(wal_path)
+                truncate_completed = False
+                if wal_bytes_after > 0 and wal_bytes_after >= threshold:
+                    prev_row = conn.exec_driver_sql("PRAGMA busy_timeout").fetchone()
+                    prev_timeout = (
+                        int(prev_row[0])
+                        if prev_row is not None and prev_row[0] is not None
+                        else SQLITE_BUSY_TIMEOUT_MS
+                    )
+                    conn.exec_driver_sql(f"PRAGMA busy_timeout = {capped_timeout}")
+                    try:
+                        trunc_row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    finally:
+                        try:
+                            conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
+                        except Exception:
+                            # Never return a connection with a lowered busy_timeout to the shared pool.
+                            conn.invalidate()
+                    if trunc_row is not None and len(trunc_row) >= 3:
+                        busy = int(trunc_row[0])
+                        log_frames = int(trunc_row[1])
+                        checkpointed_frames = int(trunc_row[2])
+                        truncate_completed = (
+                            busy == 0 and log_frames >= 0 and checkpointed_frames == log_frames
+                        )
+                    wal_bytes_after = _stat_file_size(wal_path)
+    except (OperationalError, sqlite3.OperationalError, OSError, IncompatibleDatabaseRevisionError) as exc:
+        logger.debug("SQLite WAL checkpoint deferred for %s: %s", resolved_path, exc)
+        return None
+    except DBAPIError as exc:
+        if isinstance(exc.orig, sqlite3.OperationalError):
+            logger.debug("SQLite WAL checkpoint deferred for %s: %s", resolved_path, exc)
+            return None
+        raise
+
+    truncated = bool(truncate_completed)
+    if truncated:
+        logger.info(
+            "Truncated SQLite WAL for %s: %d -> %d bytes (busy=%d, log=%d, checkpointed=%d)",
+            resolved_path.name,
+            wal_bytes_before,
+            wal_bytes_after,
+            busy,
+            log_frames,
+            checkpointed_frames,
+        )
+    else:
+        logger.debug(
+            "SQLite WAL checkpoint for %s: %d -> %d bytes (busy=%d, log=%d, checkpointed=%d, truncated=%s)",
+            resolved_path.name,
+            wal_bytes_before,
+            wal_bytes_after,
+            busy,
+            log_frames,
+            checkpointed_frames,
+            truncated,
+        )
+    return {
+        "wal_bytes_before": wal_bytes_before,
+        "wal_bytes_after": wal_bytes_after,
+        "busy": busy,
+        "log": log_frames,
+        "checkpointed": checkpointed_frames,
+        "truncated": truncated,
+    }
 
 
 @contextmanager

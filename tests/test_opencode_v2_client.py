@@ -2456,10 +2456,11 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
     options_dual = asyncio.run(api.opencode_options_async("/tmp/workspace"))
     assert [p["id"] for p in options_dual["data"]["models"]["providers"]] == ["openai"]
 
-    # 2) Post-disconnect on V2: empty V2 connections + inactive V2 DB ignores stale auth.json.
+    # 2) Post-disconnect on V2: native disconnect deletes the credential row;
+    # empty V2 connections + empty V2 DB ignores stale auth.json.
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("UPDATE credential SET active = 0")
+        conn.execute("DELETE FROM credential")
         conn.commit()
     finally:
         conn.close()
@@ -2511,7 +2512,10 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
     # Re-enable V2 OAuth briefly to verify dual-state Readiness picks V2 subscription over stale V1 api_key.
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("UPDATE credential SET active = 1")
+        conn.execute(
+            "INSERT INTO credential (id, integration_id, connector_id, method_id, active) "
+            "VALUES ('cred_oauth_1', 'openai', 'chatgpt-oauth', 'chatgpt-oauth', 1)"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2520,7 +2524,7 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
 
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("UPDATE credential SET active = 0")
+        conn.execute("DELETE FROM credential")
         conn.commit()
     finally:
         conn.close()

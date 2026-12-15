@@ -328,6 +328,8 @@ async def run_supervised_command(
         spawn_env[watch_worker.HIDE_CONSOLE_ENV] = "1"
     process = await asyncio.create_subprocess_exec(
         os.path.abspath(sys.executable),
+        "-S",
+        "-B",
         supervisor_path(),
         cwd=cwd,
         env=spawn_env,

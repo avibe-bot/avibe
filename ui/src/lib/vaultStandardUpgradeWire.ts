@@ -14,6 +14,108 @@ export const STANDARD_UPGRADE_OPS = [
   STANDARD_UPGRADE_CANCEL_OP,
 ] as const;
 
+export const STANDARD_UPGRADE_KEY_BEGIN_OP = 'beginStandardUpgradeKey' as const;
+export const STANDARD_UPGRADE_KEY_AUTHORIZE_OP = 'authorizeStandardUpgradeKey' as const;
+export const STANDARD_UPGRADE_KEY_COMPLETE_OP = 'completeStandardUpgradeKey' as const;
+export const STANDARD_UPGRADE_KEY_CANCEL_OP = 'cancelStandardUpgradeKey' as const;
+export const STANDARD_UPGRADE_KEY_VERIFY_OP = 'verifyStandardUpgradeKey' as const;
+
+export const STANDARD_UPGRADE_KEY_OPS = [
+  STANDARD_UPGRADE_KEY_BEGIN_OP,
+  STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_COMPLETE_OP,
+  STANDARD_UPGRADE_KEY_CANCEL_OP,
+  STANDARD_UPGRADE_KEY_VERIFY_OP,
+] as const;
+
+export type StandardUpgradeKeyMode = 'keypair-secp256k1' | 'keypair-ed25519' | 'hd-seed';
+
+export type StandardUpgradeKeyTarget =
+  | {
+      secretId: string;
+      name: string;
+      mode: 'keypair-secp256k1';
+      expectedPublicKey: string;
+      addresses: { eth: string; btc_legacy: string; btc_segwit: string; btc_taproot: string };
+    }
+  | {
+      secretId: string;
+      name: string;
+      mode: 'keypair-ed25519';
+      expectedPublicKey: string;
+      addresses: { solana: string };
+    }
+  | {
+      secretId: string;
+      name: string;
+      mode: 'hd-seed';
+      enabledAccountCount: number;
+      expectedAccount0: { evm: string; bitcoin: string; solana: string };
+      account0Addresses: { eth: string; btc_taproot: string; solana: string };
+    };
+
+export type StandardUpgradeKeyContext = {
+  v: 1;
+  purpose: 'vault-standard-upgrade-key';
+  challengeId: string;
+  nonce: string;
+  expiresAt: string;
+  rpId: string;
+  origin: string;
+  target: StandardUpgradeKeyTarget;
+  recipientPublicKeySha256: string;
+  factors: Array<{ factorId: string; credentialId: string }>;
+};
+
+export type StandardUpgradeKeyCompleteResult = {
+  name: string;
+  mode: StandardUpgradeKeyMode;
+  envelope: StandardUpgradeSealedEnvelope;
+};
+
+export type StandardUpgradeKeyVerifyContext = {
+  v: 1;
+  purpose: 'vault-standard-upgrade-key-verify';
+  verifyChallengeId: string;
+  secretId: string;
+  name: string;
+  mode: StandardUpgradeKeyMode;
+  proofNonce: string;
+  stagedEnvelopeSha256: string;
+  expiresAt: string;
+  rpId: string;
+  origin: string;
+  slots: string[];
+  expectedPublicKey?: string;
+  expectedAccounts?: Array<{
+    account: number;
+    evm: string;
+    bitcoin: string;
+    bitcoin_p2pkh: string;
+    bitcoin_p2wpkh: string;
+    solana: string;
+  }>;
+  enabledAccountCount?: number;
+};
+
+export type StandardUpgradeKeySignatureScheme =
+  | 'ecdsa-secp256k1-recoverable'
+  | 'ecdsa-secp256k1-der'
+  | 'schnorr-secp256k1-bip341-keypath'
+  | 'ed25519';
+
+export type StandardUpgradeKeySignature = {
+  scheme?: StandardUpgradeKeySignatureScheme;
+  signature: string;
+  recovery_id?: number | null;
+};
+
+export type StandardUpgradeKeyVerifyResult = {
+  verifyChallengeId: string;
+  actualEnvelopeSha256: string;
+  signatures: Record<string, StandardUpgradeKeySignature>;
+};
+
 export type StandardUpgradeContext = {
   v: 1;
   purpose: 'vault-standard-upgrade';
@@ -101,7 +203,7 @@ export function parseStandardUpgradeSessionBegin(value: unknown): StandardUpgrad
 
 export function parseStandardUpgradeAuthorizeResult(
   value: unknown,
-  context: StandardUpgradeContext,
+  context: Pick<StandardUpgradeContext, 'challengeId'>,
 ): StandardUpgradeAuthorizeResult | null {
   if (!isRecord(value) || !exactKeys(value, ['challengeId', 'assertion'])) return null;
   if (value.challengeId !== context.challengeId) return null;
@@ -150,7 +252,96 @@ const decodeBase64 = (value: string): Uint8Array | null => {
 const sameBytes = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((byte, index) => byte === b[index]);
 
-export function factorForStandardUpgradeAssertion(context: StandardUpgradeContext, rawId: string): string | null {
+export function parseStandardUpgradeKeyCompleteResult(
+  value: unknown,
+  expectedName: string,
+  expectedMode: StandardUpgradeKeyMode,
+): StandardUpgradeKeyCompleteResult | null {
+  if (!isRecord(value) || !exactKeys(value, ['name', 'mode', 'envelope'])) return null;
+  if (value.name !== expectedName || value.mode !== expectedMode) return null;
+  const env = value.envelope;
+  if (!isRecord(env) || !exactKeys(env, ['ciphertext', 'nonce', 'wrap_meta'])) return null;
+  if (!isBase64(env.ciphertext) || !isBase64(env.nonce) || typeof env.wrap_meta !== 'string' || !env.wrap_meta) {
+    return null;
+  }
+  return value as StandardUpgradeKeyCompleteResult;
+}
+
+const HD_VERIFY_SLOT = /^hd:(\d+):(evm|solana|btc:(?:p2pkh|p2wpkh|p2tr))$/;
+const HD_ACCOUNT_LIMIT = 20;
+
+export function expectedSchemeForVerifySlot(
+  slot: string,
+  mode: StandardUpgradeKeyMode,
+): StandardUpgradeKeySignatureScheme | null {
+  if (mode === 'keypair-secp256k1') {
+    if (slot === 'local:secp256k1:ecdsa') return 'ecdsa-secp256k1-recoverable';
+    if (slot === 'local:secp256k1:taproot') return 'schnorr-secp256k1-bip341-keypath';
+    return null;
+  }
+  if (mode === 'keypair-ed25519') {
+    return slot === 'local:ed25519' ? 'ed25519' : null;
+  }
+  const match = HD_VERIFY_SLOT.exec(slot);
+  if (!match) return null;
+  const acct = Number(match[1]);
+  if (!Number.isInteger(acct) || acct < 0 || acct >= HD_ACCOUNT_LIMIT || String(acct) !== match[1]) {
+    return null;
+  }
+  const target = match[2];
+  if (target === 'evm') return 'ecdsa-secp256k1-recoverable';
+  if (target === 'solana') return 'ed25519';
+  if (target === 'btc:p2tr') return 'schnorr-secp256k1-bip341-keypath';
+  if (target === 'btc:p2pkh' || target === 'btc:p2wpkh') return 'ecdsa-secp256k1-der';
+  return null;
+}
+
+export function parseStandardUpgradeKeyVerifyResult(
+  value: unknown,
+  context: StandardUpgradeKeyVerifyContext,
+): StandardUpgradeKeyVerifyResult | null {
+  if (!isRecord(value) || !exactKeys(value, ['verifyChallengeId', 'actualEnvelopeSha256', 'signatures'])) {
+    return null;
+  }
+  if (
+    value.verifyChallengeId !== context.verifyChallengeId ||
+    value.actualEnvelopeSha256 !== context.stagedEnvelopeSha256
+  ) {
+    return null;
+  }
+  const sigs = value.signatures;
+  if (!isRecord(sigs) || !exactKeys(sigs, context.slots)) return null;
+  for (const slot of context.slots) {
+    const expectedScheme = expectedSchemeForVerifySlot(slot, context.mode);
+    if (!expectedScheme) return null;
+    const entry = sigs[slot];
+    if (!isRecord(entry) || typeof entry.signature !== 'string' || entry.signature.length === 0) return null;
+    for (const k of Object.keys(entry)) {
+      if (k !== 'signature' && k !== 'recovery_id' && k !== 'scheme') return null;
+    }
+    if ('scheme' in entry && entry.scheme !== expectedScheme) {
+      return null;
+    }
+    if (expectedScheme === 'ecdsa-secp256k1-recoverable') {
+      if (
+        typeof entry.recovery_id !== 'number' ||
+        !Number.isInteger(entry.recovery_id) ||
+        entry.recovery_id < 0 ||
+        entry.recovery_id > 3
+      ) {
+        return null;
+      }
+    } else if (entry.recovery_id !== undefined && entry.recovery_id !== null) {
+      return null;
+    }
+  }
+  return value as StandardUpgradeKeyVerifyResult;
+}
+
+export function factorForStandardUpgradeAssertion(
+  context: Pick<StandardUpgradeContext, 'factors'>,
+  rawId: string,
+): string | null {
   const raw = decodeBase64(rawId);
   if (!raw || raw.length === 0) return null;
   const matches = context.factors.filter((factor) => {

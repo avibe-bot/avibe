@@ -50,11 +50,11 @@ const githubLoginWithTotp = secret('GITHUB_DEPLOY_AUTH', {
   last_used_at: '2026-12-14T08:30:00Z',
 });
 
-const ethHotKey = secret('ETH_HOT_KEY', {
+const mpcTreasuryKey = secret('MPC_TREASURY_KEY', {
   kind: 'keypair',
   protection: 'standard',
-  signer_kind: 'local',
-  description: '测试网合约部署（公开合成测试密钥）',
+  signer_kind: 'mpc',
+  description: '托管多签密钥（外部签名器，不可改为本机保护档）',
   tags: ['crypto'],
   signing_addresses: syntheticAddresses,
   bitcoin_address_types: ['p2pkh', 'p2wpkh', 'p2tr'],
@@ -71,7 +71,7 @@ const stagingTempToken = secret('STAGING_TOKEN', {
 
 const beforeFixtures = vaultFixtures({
   ...vaultApi({
-    secrets: [awsDeployStandard, githubLoginWithTotp, ethHotKey, stagingTempToken],
+    secrets: [awsDeployStandard, githubLoginWithTotp, mpcTreasuryKey, stagingTempToken],
     grants: [],
     requests: [],
     capabilities: { totp_standard: true, totp_protected: true },
@@ -81,7 +81,7 @@ const beforeFixtures = vaultFixtures({
 
 const afterFixtures = vaultFixtures({
   ...vaultApi({
-    secrets: [awsDeployProtected, githubLoginWithTotp, ethHotKey, stagingTempToken],
+    secrets: [awsDeployProtected, githubLoginWithTotp, mpcTreasuryKey, stagingTempToken],
     grants: [],
     requests: [],
     capabilities: { totp_standard: true, totp_protected: true },
@@ -209,10 +209,10 @@ const designFrames = frames([
     fixtures: afterFixtures,
     render: overDesktop(afterToast),
   },
-  // 5a. Refused case: signing key
+  // 5a. Refused case: external/MPC signing key (local keys & HD wallets are now convertible; see vault/standard-upgrade-keys/*)
   {
     name: 'refused-signing-phone',
-    title: '标准档改为保护档 · 拒绝态（签名密钥）· 手机',
+    title: '标准档改为保护档 · 拒绝态（外部/MPC 签名密钥）· 手机',
     width: 390,
     height: 844,
     status: 'shipped',
@@ -224,7 +224,7 @@ const designFrames = frames([
   },
   {
     name: 'refused-signing-desktop',
-    title: '标准档改为保护档 · 拒绝态（签名密钥）· 桌面',
+    title: '标准档改为保护档 · 拒绝态（外部/MPC 签名密钥）· 桌面',
     width: 1280,
     height: 820,
     status: 'shipped',
