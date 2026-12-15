@@ -385,16 +385,125 @@ def test_unwrap_refuses_uv_env_overrides_and_windows_shell_commands(
     script = _make_waiter_tree(tmp_path, script_name="wait_pr.py")
     original = ["uv", "run", "--no-project", str(script), "--help"]
 
-    assert watch_worker._maybe_unwrap_stdlib_uv_waiter(
-        original, None, env={"UV_PYTHON": "3.13"}
-    ) == (original, None)
-    assert watch_worker._maybe_unwrap_stdlib_uv_waiter(
-        original, None, env={"UV_ENV_FILE": ".env"}
-    ) == (original, None)
+    for env_key, env_value in (
+        ("UV_PYTHON", "3.13"),
+        ("UV_ENV_FILE", ".env"),
+        ("UV_WORKING_DIR", str(tmp_path)),
+        ("UV_CONFIG_FILE", str(tmp_path / "uv.toml")),
+    ):
+        assert watch_worker._maybe_unwrap_stdlib_uv_waiter(
+            original, None, env={env_key: env_value}
+        ) == (original, None)
 
     monkeypatch.setattr(watch_worker.os, "name", "nt")
     shell_cmd = f"uv run --no-project {script} --help"
     assert watch_worker._maybe_unwrap_stdlib_uv_waiter([], shell_cmd) == ([], shell_cmd)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PATH wrapper resolution")
+async def test_unwrap_resolves_bare_uv_through_path_and_preserves_custom_shim(
+    tmp_path: Path,
+) -> None:
+    script = _make_waiter_tree(
+        tmp_path,
+        script_name="wait_pr.py",
+        content=(
+            "import os, sys\n"
+            "print(f'token={os.environ.get(\"GH_TOKEN\", \"missing\")} no_site={sys.flags.no_site}')\n"
+        ),
+    )
+
+    # 1. Custom #! wrapper named `uv` on PATH must NOT be bypassed (unit + end-to-end).
+    shim_dir = tmp_path / "shim-bin"
+    shim_dir.mkdir()
+    shim_uv = shim_dir / "uv"
+    shim_uv.write_text(
+        "#!/bin/sh\n"
+        'export GH_TOKEN="from-custom-uv-wrapper"\n'
+        'shift 2\n'  # drop `run --no-project`
+        f'exec {shlex.quote(os.path.abspath(sys.executable))} "$@"\n',
+        encoding="utf-8",
+    )
+    shim_uv.chmod(0o755)
+
+    original = ["uv", "run", "--no-project", str(script)]
+    assert watch_worker._maybe_unwrap_stdlib_uv_waiter(
+        original, None, env={"PATH": str(shim_dir)}
+    ) == (original, None)
+
+    result = await run_supervised_command(
+        command=original,
+        cwd=str(tmp_path),
+        timeout_seconds=15,
+        label="test custom uv shim preserved",
+        extra_env={"PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"},
+    )
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == "token=from-custom-uv-wrapper no_site=0"
+
+    # 2. Native non-shebang `uv` on PATH IS unwrapped (even if it is a non-runnable dummy binary).
+    native_dir = tmp_path / "native-bin"
+    native_dir.mkdir()
+    native_uv = native_dir / "uv"
+    native_uv.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
+    native_uv.chmod(0o755)
+
+    new_cmd, new_shell = watch_worker._maybe_unwrap_stdlib_uv_waiter(
+        original, None, env={"PATH": str(native_dir)}
+    )
+    assert new_shell is None
+    assert new_cmd == [
+        os.path.abspath(sys.executable),
+        "-S",
+        "-B",
+        os.path.realpath(str(script)),
+    ]
+
+
+def test_unwrap_windows_path_rejects_batch_wrappers_and_accepts_exe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _make_waiter_tree(tmp_path, script_name="wait_pr.py")
+    original = ["uv", "run", "--no-project", str(script), "--help"]
+    monkeypatch.setattr(watch_worker.os, "name", "nt")
+
+    for wrapper_name in ("uv.cmd", "uv.bat"):
+        wrapper = tmp_path / wrapper_name
+        wrapper.write_text("@echo off\r\n", encoding="utf-8")
+        monkeypatch.setattr(shutil, "which", lambda _cmd, path=None, target=str(wrapper): target)
+        assert watch_worker._maybe_unwrap_stdlib_uv_waiter(
+            original, None, env={"PATH": str(tmp_path)}
+        ) == (original, None)
+
+    native_exe = tmp_path / "uv.exe"
+    native_exe.write_bytes(b"MZ" + b"\x00" * 32)
+    monkeypatch.setattr(shutil, "which", lambda _cmd, path=None, target=str(native_exe): target)
+    new_cmd, new_shell = watch_worker._maybe_unwrap_stdlib_uv_waiter(
+        original, None, env={"PATH": str(tmp_path)}
+    )
+    assert new_shell is None
+    assert new_cmd == [
+        os.path.abspath(sys.executable),
+        "-S",
+        "-B",
+        os.path.realpath(str(script)),
+        "--help",
+    ]
+
+    # When shutil.which returns None (uv absent on PATH), unwrapping still proceeds.
+    monkeypatch.setattr(shutil, "which", lambda _cmd, path=None: None)
+    new_cmd, new_shell = watch_worker._maybe_unwrap_stdlib_uv_waiter(
+        original, None, env={"PATH": ""}
+    )
+    assert new_shell is None
+    assert new_cmd == [
+        os.path.abspath(sys.executable),
+        "-S",
+        "-B",
+        os.path.realpath(str(script)),
+        "--help",
+    ]
 
 
 # ---------------------------------------------------------------------------

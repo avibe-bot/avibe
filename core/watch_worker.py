@@ -55,7 +55,7 @@ _BUNDLED_WAITER_SIBLING_FILE = "_github_wait_common.py"
 _BUNDLED_WAITER_HEADER_PROBE_BYTES = 4096
 _PEP723_SCRIPT_MARKER = b"# /// script"
 _SHELL_UNWRAP_FORBIDDEN_CHARS = frozenset("|&;<>()`$\n\r*?[]~#{}\x00")
-_UV_ENV_OVERRIDES = ("UV_PYTHON", "UV_ENV_FILE")
+_UV_ENV_OVERRIDES = ("UV_PYTHON", "UV_ENV_FILE", "UV_WORKING_DIR", "UV_CONFIG_FILE")
 _SITE_INITIALIZED = False
 
 
@@ -454,29 +454,53 @@ def _stop_posix_identity_anchor(anchor: subprocess.Popen[bytes] | None) -> None:
     anchor.wait()
 
 
-def _is_uv_executable_token(token: str) -> bool:
+def _is_native_uv_binary(path: str) -> bool:
+    if os.name == "nt":
+        if os.path.basename(path).lower() != "uv.exe":
+            return False
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        return stat.S_ISREG(st.st_mode)
+    try:
+        resolved = os.path.realpath(path)
+        st = os.stat(resolved)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or not os.access(resolved, os.X_OK):
+        return False
+    # Reject #! wrappers so custom shims named ``uv`` are never bypassed.
+    return not _is_shebang_script(resolved)
+
+
+def _is_uv_executable_token(
+    token: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     if not token:
         return False
     if os.name == "nt":
-        if token.lower() in {"uv", "uv.exe"}:
-            return True
-        if not os.path.isabs(token):
-            return False
-        if os.path.basename(token).lower() not in {"uv", "uv.exe"}:
-            return False
-        return os.path.isfile(token)
-    if token == "uv":
+        is_bare = token.lower() in {"uv", "uv.exe"}
+        if not is_bare:
+            if not os.path.isabs(token) or os.path.basename(token).lower() != "uv.exe":
+                return False
+            return _is_native_uv_binary(token)
+    else:
+        is_bare = token == "uv"
+        if not is_bare:
+            if not os.path.isabs(token) or os.path.basename(token) != "uv":
+                return False
+            return _is_native_uv_binary(token)
+
+    import shutil
+
+    search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH", "")
+    resolved = shutil.which(token, path=search_path)
+    if resolved is None:
         return True
-    if not os.path.isabs(token) or os.path.basename(token) != "uv":
-        return False
-    try:
-        st = os.stat(token)
-    except OSError:
-        return False
-    if not stat.S_ISREG(st.st_mode) or not os.access(token, os.X_OK):
-        return False
-    # Reject #! wrappers so custom shims named ``uv`` are never bypassed.
-    return not _is_shebang_script(token)
+    return _is_native_uv_binary(resolved)
 
 
 def _maybe_unwrap_stdlib_uv_waiter(
@@ -490,9 +514,10 @@ def _maybe_unwrap_stdlib_uv_waiter(
     Each ``uv run --no-project .../wait_pr.py`` watch otherwise keeps a ~19 MB
     Rust ``uv`` parent and a full-``site`` Python child resident for hours.
     Fail closed on any flag, shell metacharacter, PEP 723 dependency block,
-    environment override, or unverified path.
+    environment override, custom ``uv`` wrapper, or unverified path.
     """
-    if env and any(env.get(key) for key in _UV_ENV_OVERRIDES):
+    effective_env = os.environ if env is None else env
+    if any(effective_env.get(key) for key in _UV_ENV_OVERRIDES):
         return command, shell_command
 
     if shell_command is None:
@@ -518,7 +543,7 @@ def _maybe_unwrap_stdlib_uv_waiter(
     script_path = tokens[3]
     if not script_path or script_path.startswith("-"):
         return command, shell_command
-    if not _is_uv_executable_token(tokens[0]):
+    if not _is_uv_executable_token(tokens[0], env=effective_env):
         return command, shell_command
 
     if sys.version_info < (3, 10) or not sys.executable:
