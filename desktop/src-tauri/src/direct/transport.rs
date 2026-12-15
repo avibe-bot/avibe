@@ -4,7 +4,7 @@ use super::{
     clock::Clock,
     connect::Authority,
     offer::{Offer, Verdict, ALPN},
-    path::{AddressClass, SelectedPath, TrialRelay},
+    path::{self, AddressClass, SelectedPath, TrialRelay},
     selection::Selection,
 };
 use futures_util::{FutureExt, StreamExt};
@@ -13,8 +13,10 @@ use iroh::{
     Endpoint, NetReportConfig, TransportAddr,
 };
 use std::{
+    cell::RefCell,
     future::Future,
     io,
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -284,9 +286,130 @@ fn consumed_close_requires_a_new_snapshot_but_only_the_selected_close_removes_el
     assert_eq!(confirmed(|| Ok(1), || Ok(true)), Err(FaultCode::ConnectionEnded));
 }
 
+/// Pure in-memory cache of the host's local interface snapshot and the on-link
+/// classification for the currently selected remote IP. `observe_locked` only
+/// reads this cache; OS interface enumeration runs off-lock in the monitor task.
+#[derive(Default)]
+struct OnLinkCache {
+    interfaces: Arc<[path::LocalInterface]>,
+    last_ip: Option<IpAddr>,
+    cached: Option<(IpAddr, bool)>,
+    selection_gen: u64,
+}
+impl OnLinkCache {
+    fn set_interfaces(&mut self, interfaces: Vec<path::LocalInterface>) {
+        self.interfaces = Arc::from(interfaces);
+        self.cached = None;
+    }
+    fn note_selected_event(&mut self) {
+        self.cached = None;
+        self.selection_gen = self.selection_gen.wrapping_add(1);
+    }
+    fn note_unselected(&mut self) {
+        self.cached = None;
+        if self.last_ip.take().is_some() {
+            self.selection_gen = self.selection_gen.wrapping_add(1);
+        }
+    }
+    fn note_addr(&mut self, addr: &TransportAddr) {
+        let remote_ip = match addr {
+            TransportAddr::Ip(a) => Some(a.ip()),
+            _ => None,
+        };
+        if self.last_ip != remote_ip {
+            self.last_ip = remote_ip;
+            self.cached = None;
+            self.selection_gen = self.selection_gen.wrapping_add(1);
+        }
+    }
+    fn check(&mut self, ip: IpAddr, eval: impl FnOnce(IpAddr, &[path::LocalInterface]) -> bool) -> bool {
+        if let Some((cached_ip, cached)) = self.cached {
+            if cached_ip == ip {
+                return cached;
+            }
+        }
+        let local = eval(ip, &self.interfaces);
+        self.cached = Some((ip, local));
+        local
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn on_link_cache_hits_same_ip_and_clears_on_snapshot_selected_absence_and_ip_change() {
+    use std::cell::Cell;
+
+    let mut cache = OnLinkCache::default();
+    let ip_a: IpAddr = "2408:8207:1980:abcd::20".parse().unwrap();
+    let ip_b: IpAddr = "2408:8207:1980:ffff::20".parse().unwrap();
+    let addr_a = TransportAddr::Ip(std::net::SocketAddr::new(ip_a, 4433));
+    let addr_b = TransportAddr::Ip(std::net::SocketAddr::new(ip_b, 4433));
+    let relay = TransportAddr::Relay("https://aps1-1.relay.n0.iroh.link./".parse().unwrap());
+    let evals = Cell::new(0usize);
+    let eval = |ip: IpAddr, ifaces: &[path::LocalInterface]| {
+        evals.set(evals.get() + 1);
+        path::is_on_link(ip, ifaces)
+    };
+
+    // Initial global IP advances selection_gen; repeated reads hit the cache.
+    cache.note_addr(&addr_a);
+    let gen1 = cache.selection_gen;
+    assert_eq!(gen1, 1);
+    assert!(!cache.check(ip_a, eval));
+    assert!(!cache.check(ip_a, eval));
+    assert_eq!(evals.get(), 1);
+
+    // Installing a fresh interface snapshot clears the cached verdict without bumping selection_gen.
+    cache.set_interfaces(vec![path::LocalInterface {
+        name: "en0".into(),
+        addr: "2408:8207:1980:abcd::10".parse().unwrap(),
+        prefix_len: 64,
+        up: true,
+        running: true,
+        loopback: false,
+        point_to_point: false,
+    }]);
+    assert_eq!(cache.selection_gen, gen1);
+    assert!(cache.check(ip_a, eval));
+    assert!(cache.check(ip_a, eval));
+    assert_eq!(evals.get(), 2);
+
+    // PathEvent::Selected clears the cached verdict and advances selection_gen.
+    cache.note_selected_event();
+    assert_eq!(cache.selection_gen, gen1 + 1);
+    assert!(cache.check(ip_a, eval));
+    assert_eq!(evals.get(), 3);
+
+    // Path absence clears the cached verdict and advances selection_gen.
+    let gen_before_absence = cache.selection_gen;
+    cache.note_unselected();
+    assert_eq!(cache.selection_gen, gen_before_absence + 1);
+    cache.note_addr(&addr_a);
+    assert_eq!(cache.selection_gen, gen_before_absence + 2);
+    assert!(cache.check(ip_a, eval));
+    assert_eq!(evals.get(), 4);
+
+    // Switching through Relay and back to ip_a clears the cache and advances selection_gen.
+    let gen_before_relay = cache.selection_gen;
+    cache.note_addr(&relay);
+    assert_eq!(cache.selection_gen, gen_before_relay + 1);
+    cache.note_addr(&addr_a);
+    assert_eq!(cache.selection_gen, gen_before_relay + 2);
+    assert!(cache.check(ip_a, eval));
+    assert_eq!(evals.get(), 5);
+
+    // Switching to another IP clears the cache and advances selection_gen.
+    let gen_before_ip_b = cache.selection_gen;
+    cache.note_addr(&addr_b);
+    assert_eq!(cache.selection_gen, gen_before_ip_b + 1);
+    assert!(!cache.check(ip_b, eval));
+    assert_eq!(evals.get(), 6);
+}
+
 struct Observation {
     events: PathEventStream,
     state: Reselection,
+    on_link: OnLinkCache,
     #[cfg(test)]
     fixture_snapshot: Option<Option<TransportAddr>>,
 }
@@ -367,20 +490,33 @@ impl Link {
     }
     pub(super) fn authorized_path(&self) -> Result<Option<(TransportAddr, SelectedPath)>, FaultCode> {
         self.observe_locked(&mut self.observation.lock().unwrap())
+            .map(|observed| observed.map(|(addr, path, _)| (addr, path)))
+    }
+    pub(super) fn monitor_path(&self) -> Result<Option<(TransportAddr, SelectedPath, u64)>, FaultCode> {
+        self.observe_locked(&mut self.observation.lock().unwrap())
+    }
+    /// Installs a freshly enumerated host interface snapshot taken off-lock by
+    /// the monitor task and invalidates the cached classification so the next
+    /// observation reflects it.
+    pub(super) fn set_interfaces(&self, interfaces: Vec<path::LocalInterface>) {
+        self.observation.lock().unwrap().on_link.set_interfaces(interfaces);
     }
     #[cfg(test)]
     pub(super) fn fixture_snapshot(&self, path: Option<TransportAddr>) {
-        self.observation.lock().unwrap().fixture_snapshot = Some(path);
+        let mut observation = self.observation.lock().unwrap();
+        observation.fixture_snapshot = Some(path);
+        observation.on_link.note_selected_event();
     }
     fn observe_locked(
         &self,
         observation: &mut Observation,
-    ) -> Result<Option<(TransportAddr, SelectedPath)>, FaultCode> {
+    ) -> Result<Option<(TransportAddr, SelectedPath, u64)>, FaultCode> {
         if let Some(code) = observation.state.terminal {
             return Err(code);
         }
         let state = &mut observation.state;
         let events = &mut observation.events;
+        let on_link = RefCell::new(&mut observation.on_link);
         let mut was_held = state.until.is_some();
         let confirmed = confirmed(
             || {
@@ -394,14 +530,18 @@ impl Link {
                 #[cfg(test)]
                 let addr = observation.fixture_snapshot.clone().unwrap_or(addr);
                 let Some(addr) = addr else {
+                    on_link.borrow_mut().note_unselected();
                     // Remember the first empty read even if more events follow. Only
                     // the final confirmed positive can end an existing hold.
                     let _ = state.observe(observed_at, Err(FaultCode::PathUnselected))?;
                     was_held = true;
                     return Ok(None);
                 };
-                match self.offer.judge(self.conn.remote_id(), [(true, addr.clone())]) {
-                    Verdict::Accepted(path) => Ok(Some((addr, path))),
+                on_link.borrow_mut().note_addr(&addr);
+                match self.offer.judge(self.conn.remote_id(), [(true, addr.clone())], |ip| {
+                    on_link.borrow_mut().check(ip, path::is_on_link)
+                }) {
+                    Verdict::Accepted(path) => Ok(Some((addr, path, on_link.borrow().selection_gen))),
                     Verdict::Refused(class) => Err(FaultCode::refused(class)),
                     Verdict::Unselected => Err(FaultCode::ConnectionEnded), // not a complete observation
                 }
@@ -409,7 +549,12 @@ impl Link {
             || match tokio::task::unconstrained(events.next()).now_or_never() {
                 None => Ok(false),
                 Some(Some(PathEvent::Selected { remote_addr, .. })) => {
-                    match self.offer.judge(self.conn.remote_id(), [(true, remote_addr)]) {
+                    on_link.borrow_mut().note_selected_event();
+                    // Acceptance vs refusal does not depend on local interfaces.
+                    match self
+                        .offer
+                        .judge(self.conn.remote_id(), [(true, remote_addr)], |_| false)
+                    {
                         Verdict::Refused(class) => Err(FaultCode::refused(class)),
                         _ => Ok(true),
                     }
@@ -423,7 +568,7 @@ impl Link {
             Err(code) => Err(*code),
             _ if now >= *self.deadline.borrow() => Err(FaultCode::Expired),
             _ if self.conn.close_reason().is_some() => Err(FaultCode::ConnectionEnded),
-            Ok(Some((_, path))) => Ok(*path),
+            Ok(Some((_, path, _))) => Ok(*path),
             Ok(None) => Err(FaultCode::PathUnselected),
         };
         let outcome = state.observe(now, seen)?;
@@ -491,6 +636,7 @@ impl Link {
             observation: Mutex::new(Observation {
                 events,
                 state: Reselection::default(),
+                on_link: OnLinkCache::default(),
                 #[cfg(test)]
                 fixture_snapshot: None,
             }),
