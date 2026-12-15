@@ -104,11 +104,22 @@ PID_TIMEOUT_S = 10.0
 OUTPUT_HEAD_BYTES = 1024 * 1024
 OUTPUT_TAIL_BYTES = 2 * 1024 * 1024
 OUTPUT_CHUNK_BYTES = 1024 * 1024
-FINISHED_JOB_RETENTION_S = 7 * 24 * 3600
+FINISHED_JOB_RETENTION_S = 72 * 3600
 # Discovery pages only names. The worklist then serves many metadata/deletion passes and survives restarts.
 _PRUNE_SCAN_PAGE = 8192
 _PRUNE_SETTLE_PAGE = 64
 _PRUNE_LOCK = threading.Lock()
+
+
+@dataclass
+class _PruneDiscoveryState:
+    """Shared in-progress directory scan for one canonical ``jobs_dir`` (guarded by ``_PRUNE_LOCK``)."""
+
+    scan: Any = None
+    build_inode: Optional[int] = None
+
+
+_PRUNE_DISCOVERY: dict[str, _PruneDiscoveryState] = {}
 
 STOP_TIMEOUT = "timeout"
 STOP_ABORTED = "aborted"
@@ -271,6 +282,22 @@ class PrunePass:
     cursor_end: int = 0
     list_size: int = 0
     stop: str = "error"
+    bytes_reclaimed: int = 0
+
+
+@dataclass(frozen=True)
+class JobPruneStats:
+    """Structured summary of one bounded finished-job retention pass."""
+
+    scanned: int = 0
+    deleted: int = 0
+    skipped_live: int = 0
+    skipped_recent: int = 0
+    skipped_unsettled: int = 0
+    skipped_watch_owned: int = 0
+    skipped_invalid: int = 0
+    bytes_reclaimed: int = 0
+    has_more: bool = False
 
 
 def live_job_candidates(directories: set[str]) -> set[str]:
@@ -298,7 +325,7 @@ def live_job_candidates(directories: set[str]) -> set[str]:
     for leader, members in groups.items():
         try:
             argv = psutil.Process(leader).cmdline() if leader in members else []
-        except (OSError, psutil.Error):
+        except (OSError, psutil.Error, SystemError):
             argv = []
         if argv:
             for arg, path in zip(argv, argv[1:]):
@@ -311,7 +338,7 @@ def live_job_candidates(directories: set[str]) -> set[str]:
                     _, sep, address = marker.partition(":")
                     if sep:
                         consider(os.fsdecode(bytes.fromhex(address)))
-                except (OSError, psutil.Error, ValueError):
+                except (OSError, psutil.Error, ValueError, SystemError):
                     continue
     return found
 
@@ -335,8 +362,6 @@ class LocalJobHost:
         self._jobs_dir = os.path.realpath(jobs_dir)
         self._on_hand_over = on_hand_over
         self._shell = shell or default_shell()
-        self._prune_scan = None
-        self._prune_build_inode: Optional[int] = None
         # Wrappers this host spawned. Each has a reaper thread, so a finished wrapper never lingers
         # as a zombie (which would keep its process group alive), and an unreaped pid cannot be recycled.
         self._children: dict[str, subprocess.Popen] = {}
@@ -856,26 +881,29 @@ class LocalJobHost:
         if os.path.isfile(worklist):
             self._close_prune_scan()
             return True
-        if self._prune_scan is None:
+        state = _PRUNE_DISCOVERY.get(self._jobs_dir)
+        if state is None or state.scan is None:
             try:
-                self._prune_scan = os.scandir(self._jobs_dir)
+                scan = os.scandir(self._jobs_dir)
             except FileNotFoundError:
                 return True
             try:
                 _write_atomic(building, "")
-                self._prune_build_inode = os.stat(building).st_ino
+                build_inode = os.stat(building).st_ino
             except OSError:
-                self._close_prune_scan()
+                scan.close()
                 raise
+            state = _PruneDiscoveryState(scan=scan, build_inode=build_inode)
+            _PRUNE_DISCOVERY[self._jobs_dir] = state
         try:
             with open(building, "ab") as out:
-                # A superseded adapter may also have started maintenance. Never publish its partial list.
-                if os.fstat(out.fileno()).st_ino != self._prune_build_inode:
+                # Another process or reset may have replaced .prune-build. Never publish a partial list.
+                if os.fstat(out.fileno()).st_ino != state.build_inode:
                     self._close_prune_scan()
                     return False
                 deadline = time.monotonic() + 0.25
                 count = 0
-                for count, entry in enumerate(islice(self._prune_scan, _PRUNE_SCAN_PAGE), 1):
+                for count, entry in enumerate(islice(state.scan, _PRUNE_SCAN_PAGE), 1):
                     if _JOB_ID.fullmatch(entry.name):
                         out.write(entry.name.encode("ascii") + b"\n")
                     if time.monotonic() >= deadline:
@@ -892,9 +920,10 @@ class LocalJobHost:
         return True
 
     def _close_prune_scan(self) -> None:
-        if self._prune_scan is not None:
-            self._prune_scan.close()
-            self._prune_scan = None
+        state = _PRUNE_DISCOVERY.pop(self._jobs_dir, None)
+        if state is not None and state.scan is not None:
+            state.scan.close()
+            state.scan = None
 
     def _prune_paths(self) -> tuple[str, str, str]:
         return (
@@ -912,6 +941,7 @@ class LocalJobHost:
         max_time_s: float = 15,
         unsettled_watches: Optional[Callable[[list[str]], set[str]]] = None,
         report: Optional[PrunePass] = None,
+        now: Optional[float] = None,
     ) -> list[str]:
         """Prune one bounded page of the durable worklist; never use it as deletion evidence."""
         if report is None:
@@ -923,7 +953,7 @@ class LocalJobHost:
             if not self._prepare_prune():
                 report.stop = "discovery_pending"
                 return []
-            return self._prune(settled, older_than_s, max_jobs, max_time_s, unsettled_watches, report)
+            return self._prune(settled, older_than_s, max_jobs, max_time_s, unsettled_watches, report, now=now)
 
     def _prune(
         self,
@@ -933,9 +963,12 @@ class LocalJobHost:
         max_time_s: float,
         unsettled_watches: Optional[Callable[[list[str]], set[str]]],
         report: PrunePass,
+        *,
+        now: Optional[float] = None,
     ) -> list[str]:
         removed: list[str] = []
-        cutoff = time.time() - older_than_s
+        now_ts = time.time() if now is None else now
+        cutoff = now_ts - older_than_s
         deadline = time.monotonic() + max_time_s
         worklist, cursor, _ = self._prune_paths()
         try:
@@ -943,6 +976,7 @@ class LocalJobHost:
         except FileNotFoundError:
             report.stop = "list_exhausted"
             return removed
+        live_candidates = live_job_candidates({self._jobs_dir})
         with stream:
             size = report.list_size = os.fstat(stream.fileno()).st_size
             try:
@@ -974,7 +1008,10 @@ class LocalJobHost:
                         continue
                     name = line[:-1].decode("ascii")
                     try:
-                        if self._prunable(name, cutoff, report):
+                        prunable, _job_bytes = self._inspect_prunable(
+                            name, cutoff, report, live_candidates=live_candidates
+                        )
+                        if prunable:
                             if settled(self.meta(name)):
                                 candidates.append((position, name))
                             else:
@@ -998,10 +1035,14 @@ class LocalJobHost:
                         stream.seek(position)  # Resume at the first candidate we didn't finish.
                         break
                     try:
-                        if self._prunable(name, cutoff, report):
+                        prunable, job_bytes = self._inspect_prunable(
+                            name, cutoff, report, live_candidates=live_candidates
+                        )
+                        if prunable:
                             shutil.rmtree(self.job_dir(name))
                             removed.append(name)
                             report.removed += 1
+                            report.bytes_reclaimed += job_bytes
                     except (KeyError, FileNotFoundError):
                         report.skipped["vanished"] += 1
                     except (ValueError, NotADirectoryError):
@@ -1018,28 +1059,59 @@ class LocalJobHost:
         return removed
 
     def _prunable(self, name: str, cutoff: float, report: PrunePass) -> bool:
+        prunable, _ = self._inspect_prunable(name, cutoff, report)
+        return prunable
+
+    def _inspect_prunable(
+        self,
+        name: str,
+        cutoff: float,
+        report: PrunePass,
+        *,
+        live_candidates: Optional[set[str]] = None,
+    ) -> tuple[bool, int]:
         job_dir = self.job_dir(name)
+        dir_info = os.lstat(job_dir)
+        if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+            report.skipped["unexpected_shape"] += 1
+            return False, 0
+        resolved = os.path.realpath(job_dir)
+        try:
+            if os.path.commonpath([self._jobs_dir, resolved]) != self._jobs_dir or resolved == self._jobs_dir:
+                report.skipped["unexpected_shape"] += 1
+                return False, 0
+        except ValueError:
+            report.skipped["unexpected_shape"] += 1
+            return False, 0
+        if live_candidates and (job_dir in live_candidates or resolved in live_candidates):
+            report.skipped["running"] += 1
+            return False, 0
+        total_bytes = 0
         with os.scandir(job_dir) as entries:
-            # Runtime artifacts are a small flat set. Unexpected trees or oversized directories
-            # could make either the age check or recursive deletion exceed the maintenance budget.
+            # Runtime artifacts are a small flat set. Unexpected trees, symlinks, or oversized
+            # directories could make either the age check or recursive deletion unsafe or unbounded.
             found = False
             for index, entry in enumerate(entries):
                 found = True
-                info = entry.stat()
-                if index >= 64 or stat.S_ISDIR(info.st_mode):
+                info = entry.stat(follow_symlinks=False)
+                if index >= 64 or stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
                     report.skipped["unexpected_shape"] += 1
-                    return False
+                    return False, 0
                 if info.st_mtime > cutoff:
                     report.skipped["young"] += 1
-                    return False
+                    return False, 0
+                total_bytes += info.st_size
             if not found:
                 report.skipped["empty"] += 1
-                return False
+                return False, 0
         # An exited wrapper can still be draining children that hold its pipe.
-        prunable = self.status(name).state != "running" and not self._alive(name)
-        if not prunable:
+        if self._alive(name) or self._orphaned_group_runs(name):
             report.skipped["running"] += 1
-        return prunable
+            return False, 0
+        if self._exit_code(name) is None and _unverified_live_pid(self._path(name, "pid"), self._identity(name)):
+            report.skipped["running"] += 1
+            return False, 0
+        return True, total_bytes
 
     # --- internals --------------------------------------------------------
 
@@ -1072,7 +1144,7 @@ class LocalJobHost:
             return False  # an ended process stays readable for a moment, and its object for as long as it is held
         try:
             argv = psutil.Process(identity.pid).cmdline()
-        except (psutil.Error, OSError):
+        except (psutil.Error, OSError, SystemError):
             # Gone, a zombie, or unreadable: none of them proves the job still runs.
             return False
         job_dir = self.job_dir(job_id)
@@ -1177,3 +1249,100 @@ async def _terminate_group(pgid: int, timeout_s: float = DEFAULT_PROCESS_TERMINA
         else:
             return True
     return not _group_exists(pgid)
+
+
+def _unverified_live_pid(pid_path: str, identity: Optional[PersistedProcessIdentity]) -> bool:
+    """Fail closed when a job without an exit file names a live process whose identity is unverified."""
+    text = _read_text(pid_path)
+    if not text:
+        return False
+    try:
+        pid = int(text)
+    except ValueError:
+        return False
+    if pid <= 0:
+        return False
+    if identity is not None and identity.pid == pid:
+        # Recorded process identity was already checked by _alive() and _orphaned_group_runs().
+        return False
+    try:
+        proc = psutil.Process(pid)
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.AccessDenied:
+        # AccessDenied implies the process exists; fail closed for an unverified PID.
+        return True
+    except (psutil.Error, OSError):
+        return False
+
+
+def prune_finished_jobs(
+    jobs_dir: str | os.PathLike[str],
+    *,
+    settled: Settled,
+    max_age_seconds: float = FINISHED_JOB_RETENTION_S,
+    max_entries_per_pass: int = 500,
+    max_time_s: float = 15.0,
+    unsettled_watches: Optional[Callable[[list[str]], set[str]]] = None,
+    now: Optional[float] = None,
+) -> JobPruneStats:
+    """Safely prune up to ``max_entries_per_pass`` finished job directories under ``jobs_dir``.
+
+    Reuses ``LocalJobHost``'s durable worklist, shared discovery state, and ``_PRUNE_LOCK`` so
+    concurrent callers share progress without duplicating work or resetting ``.prune-build``.
+    Requires an explicit J5 ``settled`` predicate and fails closed on invalid inputs, symlinks,
+    or live/unsettled jobs.
+    """
+    if max_entries_per_pass <= 0 or max_time_s <= 0 or not callable(settled):
+        return JobPruneStats()
+    raw_root = os.fspath(jobs_dir)
+    try:
+        root_info = os.lstat(raw_root)
+    except OSError:
+        return JobPruneStats()
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        return JobPruneStats()
+
+    canonical = os.path.realpath(raw_root)
+    report = PrunePass()
+    started = time.monotonic()
+    discovery_deadline = started + min(max_time_s, 2.0)
+    host = LocalJobHost(canonical)
+
+    with _PRUNE_LOCK:
+        try:
+            ready = host._prepare_prune()
+            while not ready and time.monotonic() < discovery_deadline:
+                ready = host._prepare_prune()
+        except OSError:
+            return JobPruneStats()
+        if not ready:
+            return JobPruneStats(has_more=True)
+
+        remaining_s = max_time_s - (time.monotonic() - started)
+        if remaining_s <= 0:
+            return JobPruneStats(has_more=True)
+
+        try:
+            host._prune(
+                settled,
+                max_age_seconds,
+                max_entries_per_pass,
+                remaining_s,
+                unsettled_watches,
+                report,
+                now=now,
+            )
+        except OSError:
+            return JobPruneStats(has_more=True)
+
+    return JobPruneStats(
+        scanned=report.examined,
+        deleted=report.removed,
+        skipped_live=report.skipped["running"],
+        skipped_recent=report.skipped["young"],
+        skipped_unsettled=report.skipped["unsettled"],
+        skipped_watch_owned=report.skipped["watch_owned"],
+        skipped_invalid=report.skipped["invalid"] + report.skipped["unexpected_shape"] + report.skipped["empty"],
+        bytes_reclaimed=report.bytes_reclaimed,
+        has_more=report.stop != "list_exhausted",
+    )
