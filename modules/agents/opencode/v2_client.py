@@ -1545,6 +1545,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
                 probe = await asyncio.to_thread(load_first_opencode_user_config)
                 if probe is not None and isinstance(probe.config, dict):
+                    remapped_known_integrations: set[str] = set()
                     for pid, pcfg in iter_opencode_config_providers(probe.config).items():
                         if not isinstance(pcfg, dict) or not pid or pid in runtime_ids:
                             continue
@@ -1554,7 +1555,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         if declared_iid not in known_integration_ids:
                             continue
                         if (
-                            (pid not in api_config_provider_ids and pid not in connected_integration_ids)
+                            (pid not in api_config_provider_ids and pid not in known_integration_ids)
                             or pid in live_explicit_provider_ids
                             or pid in canonical_builtin_ids
                             or (pid in connected_integration_ids and pid in visible_provider_ids)
@@ -1563,16 +1564,32 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         existing_iid = provider_to_integration.get(pid)
                         if existing_iid is not None and existing_iid != pid:
                             continue
-                        if existing_iid == pid and pid not in connected_integration_ids:
+                        if (
+                            existing_iid == pid
+                            and pid not in connected_integration_ids
+                            and pid not in known_integration_ids
+                            and len(integration_to_providers.get(pid) or []) <= 1
+                        ):
                             old_siblings = integration_to_providers.get(pid)
                             if old_siblings and pid in old_siblings:
                                 old_siblings.remove(pid)
                                 if not old_siblings:
                                     integration_to_providers.pop(pid, None)
+                        if pid in known_integration_ids:
+                            remapped_known_integrations.add(pid)
                         provider_to_integration[pid] = declared_iid
                         providers = integration_to_providers.setdefault(declared_iid, [])
+                        if pid not in visible_provider_ids or pid in known_integration_ids:
+                            if declared_iid not in providers:
+                                providers.append(declared_iid)
                         if pid not in providers:
                             providers.append(pid)
+                    # Order-independent: if a known integration R was remapped on disk (R->T)
+                    # and another provider Q points to R, keep R registered on integration R
+                    # so disconnecting Q cannot claim sole ownership and delete R's credential.
+                    for iid in remapped_known_integrations:
+                        if iid in integration_to_providers and iid not in integration_to_providers[iid]:
+                            integration_to_providers[iid].append(iid)
             except Exception:
                 logger.debug("Could not supplement V2 provider aliases from user opencode.json", exc_info=True)
 

@@ -88,6 +88,7 @@ def test_only_the_master_warmup_saves_and_every_build_restores_an_exact_key():
     assert {item["name"] for item in saves} == {
         "Save prepared Cua Driver",
         "Save prepared Windows Cua Driver",
+        "Save Windows Cua Driver security-test Rust cache",
         "Save Rust build cache",
     }
     for item in saves:
@@ -105,6 +106,10 @@ def test_only_the_master_warmup_saves_and_every_build_restores_an_exact_key():
         ("Restore Rust build cache", "Save Rust build cache"),
         ("Restore prepared Cua Driver", "Save prepared Cua Driver"),
         ("Restore prepared Windows Cua Driver", "Save prepared Windows Cua Driver"),
+        (
+            "Restore Windows Cua Driver security-test Rust cache",
+            "Save Windows Cua Driver security-test Rust cache",
+        ),
     ):
         assert paths(package_step(restore)) == paths(package_step(save))
         assert package_step(save)["with"]["key"] == f"${{{{ steps.{package_step(restore)['id']}.outputs.cache-primary-key }}}}"
@@ -251,37 +256,43 @@ def test_windows_toolchain_fingerprint_binds_rustc_and_runner_image(tmp_path):
     assert missing.returncode != 0
 
 
-@pytest.mark.parametrize(("tag", "runner_os", "rust", "mac_driver", "win_driver", "warned"), [
-    ("gh-v3.2.6rc7", "macOS", "", "true", "", ["Rust build"]),
-    ("v3.2.6", "macOS", "true", "false", "", ["prepared Cua Driver"]),
-    ("v3.2.6", "macOS", "true", "true", "", []),
-    ("gh-v3.2.6rc7", "Windows", "", "", "true", ["Rust build"]),
-    ("v3.2.6", "Windows", "true", "", "false", ["prepared Cua Driver"]),
-    ("v3.2.6", "Windows", "true", "", "true", []),
-    ("gh-v3.2.6rc7", "Windows", "", "", "", ["Rust build", "prepared Cua Driver"]),
+@pytest.mark.parametrize(("tag", "runner_os", "rust", "mac_driver", "win_driver", "win_driver_test", "warned"), [
+    ("gh-v3.2.6rc7", "macOS", "", "true", "", "", ["Rust build"]),
+    ("v3.2.6", "macOS", "true", "false", "", "", ["prepared Cua Driver"]),
+    ("v3.2.6", "macOS", "true", "true", "", "", []),
+    ("gh-v3.2.6rc7", "Windows", "", "", "true", "true", ["Rust build"]),
+    ("v3.2.6", "Windows", "true", "", "false", "true", ["prepared Cua Driver"]),
+    ("v3.2.6", "Windows", "true", "", "true", "false", ["Cua Driver security-test Rust deps"]),
+    ("v3.2.6", "Windows", "true", "", "true", "true", []),
+    ("gh-v3.2.6rc7", "Windows", "", "", "", "", ["Rust build", "prepared Cua Driver", "Cua Driver security-test Rust deps"]),
     # The warm-up is the writer: its own miss is how an entry gets saved.
-    ("", "macOS", "", "", "", []),
-    ("", "Windows", "", "", "", []),
+    ("", "macOS", "", "", "", "", []),
+    ("", "Windows", "", "", "", "", []),
 ])
-def test_a_release_cache_miss_is_a_warning_on_the_run(tmp_path, tag, runner_os, rust, mac_driver, win_driver, warned):
+def test_a_release_cache_miss_is_a_warning_on_the_run(tmp_path, tag, runner_os, rust, mac_driver, win_driver, win_driver_test, warned):
     report = package_step("Report build cache state")
     target = "x86_64-pc-windows-msvc" if runner_os == "Windows" else "x86_64-apple-darwin"
     stdout, _, summary, _ = run_step(report["run"], tmp_path, gh={}, env={
         "RELEASE_TAG": tag, "TARGET": target, "RUNNER_OS": runner_os,
         "RUST_CACHE_HIT": rust, "MACOS_DRIVER_CACHE_HIT": mac_driver,
         "WINDOWS_DRIVER_CACHE_HIT": win_driver,
+        "WINDOWS_DRIVER_TEST_CACHE_HIT": win_driver_test,
     })
     warnings = [line for line in stdout.splitlines() if line.startswith("::warning ")]
     assert len(warnings) == len(warned)
     for line, name in zip(warnings, warned):
         assert f"no {name} cache for {tag}" in line
     assert "| prepared Cua Driver |" in summary
+    if runner_os == "Windows":
+        assert "| Cua Driver security-test Rust deps |" in summary
     steps = workflow("desktop-package.yml")["jobs"]["package"]["steps"]
     assert steps.index(package_step("Restore prepared Cua Driver")) < steps.index(report)
     assert steps.index(package_step("Restore prepared Windows Cua Driver")) < steps.index(report)
+    assert steps.index(package_step("Restore Windows Cua Driver security-test Rust cache")) < steps.index(report)
     assert report["env"]["RUST_CACHE_HIT"] == "${{ steps.rust-cache.outputs.cache-hit }}"
     assert report["env"]["MACOS_DRIVER_CACHE_HIT"] == "${{ steps.cua-driver-cache.outputs.cache-hit }}"
     assert report["env"]["WINDOWS_DRIVER_CACHE_HIT"] == "${{ steps.windows-cua-driver-cache.outputs.cache-hit }}"
+    assert report["env"]["WINDOWS_DRIVER_TEST_CACHE_HIT"] == "${{ steps.windows-cua-driver-test-cache.outputs.cache-hit }}"
 
 
 def test_keepalive_can_read_master_entries_and_change_nothing():
@@ -420,6 +431,7 @@ def test_warmup_maintenance_retries_failures_and_prunes_only_owned_namespaces():
         "cua-driver-aarch64-apple-darwin-",
         "cua-driver-x86_64-apple-darwin-",
         "cua-driver-x86_64-pc-windows-msvc-",
+        "cua-driver-test-target-x86_64-pc-windows-msvc-",
         "macOS-aarch64-apple-darwin-desktop-package-",
         "macOS-x86_64-apple-darwin-desktop-package-",
         "Windows-x86_64-pc-windows-msvc-desktop-package-",

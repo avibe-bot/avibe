@@ -258,6 +258,7 @@ class _OpenCodeSteerState:
     awaiting_after_message_ids: set[str] | None = None
     awaiting_user_text: str | None = None
     awaiting_prompt_accepted: bool = False
+    unacknowledged_attempt_id: str | None = None
     awaiting_prompt_activity_deadline: float | None = None
     awaiting_active_status_observed: bool = False
     awaiting_result_confirmation_deadline: float | None = None
@@ -484,6 +485,7 @@ class _SteeringAwareOpenCodeServer:
     def _clear_awaiting_reconciliation(self) -> None:
         self._state.awaiting_after_message_ids = None
         self._state.awaiting_user_text = None
+        self._state.unacknowledged_attempt_id = None
         self._state.awaiting_prompt_accepted = False
         self._state.awaiting_prompt_activity_deadline = None
         self._state.awaiting_active_status_observed = False
@@ -527,6 +529,8 @@ class _SteeringAwareOpenCodeServer:
         *,
         stop_at_ids: Optional[set[str]] = None,
     ) -> list[Dict[str, Any]]:
+        inbox_failures = 0
+        inbox_epoch = None
         while True:
             wait_for_insert = False
             async with self._state.lock:
@@ -534,6 +538,8 @@ class _SteeringAwareOpenCodeServer:
                 if self._state.terminal_status_failure_messages is not None:
                     return self._state.terminal_status_failure_messages
                 pre_epoch = self._state.steer_epoch
+                lost_ack = pre_epoch > 0 and not self._state.awaiting_prompt_accepted
+                attempt_id = self._state.unacknowledged_attempt_id
                 pre_awaiting = self._state.awaiting_after_message_ids
                 pre_reconcile_initial = self._state.reconcile_initial_status
 
@@ -550,10 +556,38 @@ class _SteeringAwareOpenCodeServer:
             status: Optional[Dict[str, Any]] = None
             status_exc: Optional[Exception] = None
             status_fetched = False
+            pending = False
             if need_status and not self._has_pending_question_tool(messages):
                 try:
                     status = await self._server.get_session_status(session_id, directory)
                     status_fetched = True
+                    if (
+                        lost_ack and final_snapshot and pre_awaiting
+                        and messages[-1]["info"]["id"] in pre_awaiting
+                        and (status is None or status.get("type") not in {"busy", "retry"})
+                    ):
+                        # The last observation must be history. A steer can leave
+                        # the inbox and finish during either status read.
+                        if self.protocol == PROTOCOL_V2:
+                            if inbox_epoch != pre_epoch:
+                                inbox_epoch, inbox_failures = pre_epoch, 0
+                            try:
+                                if not attempt_id:
+                                    raise RuntimeError("Missing steer identity")
+                                pending = bool(await self._server.find_pending_attempt(
+                                    session_id, directory, attempt_id
+                                ))
+                                inbox_failures = 0
+                            except Exception:
+                                # An unreadable inbox says nothing about the completed
+                                # answer. Leave the durable steer receipt unresolved.
+                                inbox_failures += 1
+                        if not pending:
+                            status = await self._server.get_session_status(session_id, directory)
+                        messages = await list_session_messages(
+                            self._server, session_id, directory, stop_at_ids=stop_at_ids
+                        )
+                        final_snapshot = self._is_final_assistant_snapshot(messages)
                 except Exception as exc:
                     status_exc = exc
                     status_fetched = True
@@ -568,6 +602,10 @@ class _SteeringAwareOpenCodeServer:
                 if self._has_pending_question_tool(messages):
                     self._state.closing = True
                     return messages
+                if pending:
+                    # An exact inbox receipt uses the ordinary bounded activity wait.
+                    self._state.awaiting_prompt_accepted = True
+                    self._state.unacknowledged_attempt_id = None
                 awaiting = self._state.awaiting_after_message_ids
                 inserted_user_text = self._state.awaiting_user_text
                 reconcile_initial_status = self._state.reconcile_initial_status
@@ -702,15 +740,6 @@ class _SteeringAwareOpenCodeServer:
                                     if messages
                                     else None
                                 )
-                                if (
-                                    inserted_user_missing
-                                    and final_snapshot
-                                    and last_message_id in awaiting
-                                    and not self._state.awaiting_prompt_accepted
-                                ):
-                                    self._clear_awaiting_reconciliation()
-                                    self._state.closing = True
-                                    return messages
                                 has_final_insert_result = (
                                     final_snapshot
                                     and self._has_final_assistant_after(
@@ -729,7 +758,19 @@ class _SteeringAwareOpenCodeServer:
                                     if has_final_insert_result:
                                         self._state.closing = True
                                     return messages
-                                if self._state.awaiting_active_status_observed:
+                                if (
+                                    inserted_user_missing
+                                    and final_snapshot
+                                    and last_message_id in awaiting
+                                    and not self._state.awaiting_prompt_accepted
+                                ):
+                                    if 0 < inbox_failures < _STATUS_RECONCILIATION_FAILURE_LIMIT:
+                                        wait_for_insert = True
+                                    else:
+                                        self._clear_awaiting_reconciliation()
+                                        self._state.closing = True
+                                        return messages
+                                elif self._state.awaiting_active_status_observed:
                                     result_deadline = (
                                         self._state.awaiting_result_confirmation_deadline
                                     )
@@ -932,6 +973,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         self._restore_lock = asyncio.Lock()
         # Durable polls a restore left for a later one; the sweep restores again.
         self._polls_awaiting_restore: set[str] = set()
+        self._pending_poll_deletes: dict[str, tuple] = {}
 
     def _durable_poll_generations(self) -> Dict[str, Optional[str]]:
         return {
@@ -2646,6 +2688,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     state.steer_epoch += 1
                     state.awaiting_after_message_ids = before_insert
                     state.awaiting_user_text = prompt_text
+                    state.unacknowledged_attempt_id = request.attempt_id
                     state.awaiting_prompt_accepted = False
                     state.awaiting_prompt_activity_deadline = None
                     state.awaiting_active_status_observed = False
@@ -2653,6 +2696,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 state.steer_epoch += 1
                 state.awaiting_after_message_ids = before_insert
                 state.awaiting_user_text = prompt_text
+                state.unacknowledged_attempt_id = None
                 state.awaiting_prompt_accepted = True
                 if state.catalog_accepted:
                     state.catalog_accepted()
@@ -3274,6 +3318,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 continue
             self._polls_awaiting_restore.discard(session_id)
+            cleanup = getattr(self, "_pending_poll_deletes", {}).get(session_id)
+            if cleanup is not None and cleanup == self._poll_owner(poll_info):
+                async with self._session_manager.get_session_lock(poll_info.base_session_id):
+                    await self._remove_settled_poll(poll_info, retry=True)
+                continue
+            if cleanup is not None:
+                self._pending_poll_deletes.pop(session_id, None)
             processing_snapshot = (
                 poll_info.processing_indicator
                 if isinstance(poll_info.processing_indicator, dict)
@@ -3649,7 +3700,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     logical_turn_id=logical_turn_id,
                                     clear_run_marker=not readonly_replacement,
                                 ):
-                                    await self._remove_active_poll_off_loop(session_id)
+                                    await self._remove_settled_poll(poll_info)
                                 continue
                         if (
                             not inbox_only_start_cancelled
@@ -3754,7 +3805,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     logical_turn_id=logical_turn_id,
                                     clear_run_marker=False,
                                 ):
-                                    await self._remove_active_poll_off_loop(session_id)
+                                    await self._remove_settled_poll(poll_info)
                                 continue
                             if callable(record_cancel_fn):
                                 try:
@@ -3938,7 +3989,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
                             await self._release_binding(binding)
-                            await self._remove_active_poll_off_loop(session_id)
+                            await self._remove_settled_poll(poll_info)
                             continue
                         logger.warning(
                             "Settling interrupted OpenCode session %s read-only: original generation %s is gone and replacement %s is idle",
@@ -3995,7 +4046,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
                         await self._release_binding(binding)
-                        await self._remove_active_poll_off_loop(session_id)
+                        await self._remove_settled_poll(poll_info)
                         continue
 
                 if binding is not None:
@@ -4494,6 +4545,35 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if restoration_ready is not None and not restoration_ready.done():
                     restoration_ready.set_result(False)
 
+    @staticmethod
+    def _poll_owner(poll_info: Any) -> tuple:
+        snapshot = poll_info.processing_indicator
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        steering = snapshot.get(_STEERING_SNAPSHOT_KEY)
+        steering = steering if isinstance(steering, dict) else {}
+        return (
+            poll_info.base_session_id, poll_info.started_at, _poll_generation_id(poll_info),
+            snapshot.get("delivery_start_attempt_id"), steering.get("logical_turn_id"),
+        )
+
+    async def _remove_settled_poll(self, poll_info: Any, *, retry: bool = False) -> None:
+        """Retry only the delete after settlement and binding release, under admission."""
+        sid = poll_info.opencode_session_id
+        try:
+            if retry:
+                current = await asyncio.to_thread(self.sessions.get_active_poll, sid)
+                self._pending_poll_deletes.pop(sid, None)
+                if current is None:
+                    return
+                if self._poll_owner(current) != self._poll_owner(poll_info):
+                    self._polls_awaiting_restore.add(sid)
+                    return
+            await self._remove_active_poll_off_loop(sid)
+        except Exception:
+            logger.exception("Deferring settled OpenCode poll deletion for %s", sid)
+            self._pending_poll_deletes[sid] = self._poll_owner(poll_info)
+            self._polls_awaiting_restore.add(sid)
+
     async def _remove_active_poll_off_loop(self, session_id: str) -> None:
         """Delete one active poll off the controller loop, landing the delete even on cancel."""
 
@@ -4540,8 +4620,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
             )
         ):
+            # The producer quotes prior transcript lines verbatim. Consume
+            # only the first generated footer, leaving the current body intact.
+            from core.session_handoff import _history_query
+
+            session_id = lines[1].partition("`")[2].partition("`")[0]
+            query = _history_query(session_id)
             end_idx = next(
-                (i for i in range(idx + 2, len(lines)) if lines[i] == "[End of Avibe handoff]"),
+                (i for i in range(2, len(lines))
+                 if lines[i] == "[End of Avibe handoff]" and (not query or lines[i - 1] == query)),
                 -1,
             )
             if end_idx >= 0:

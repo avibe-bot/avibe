@@ -195,6 +195,7 @@ def _build_restore_harness(
     agent._settling_request_tasks = set()
     agent._restore_lock = asyncio.Lock()
     agent._polls_awaiting_restore = set()
+    agent._pending_poll_deletes = {}
     agent._session_generations = {}
     agent.emit_result_message = AsyncMock(
         side_effect=lambda _ctx, txt, **kw: results_emitted.append((txt, kw))
@@ -5049,11 +5050,17 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("protocol", [PROTOCOL_V1, PROTOCOL_V2])
-@pytest.mark.parametrize("steer_mode", ["timed_out_ack", "accepted_steer"])
+@pytest.mark.parametrize(
+    ("protocol", "steer_mode"),
+    [(protocol, mode) for protocol in (PROTOCOL_V1, PROTOCOL_V2)
+     for mode in ("timed_out_ack", "accepted_steer", "late_publish", "second_idle", "busy_again", "unwritten")]
+    + [(PROTOCOL_V2, "inbox"), (PROTOCOL_V2, "inbox_error"), (PROTOCOL_V2, "inbox_recovers"), (PROTOCOL_V2, "consuming")],
+)
 def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_timeout(
     protocol: str,
     steer_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Contract: When _SteeringAwareOpenCodeServer.list_messages fetches [start, old_answer]
     and idle status outside state.lock while a concurrent steer_active_turn arms a
@@ -5075,8 +5082,18 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
     )
     from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
 
+    if steer_mode == "inbox_error":
+        from storage import message_deliveries as delivery_store
+
+        turns, _, engine, _, starts = request.getfixturevalue("managers")
+        _seed_durable_turn_with_steer(
+            turns, engine, session_id="ses_fsm", turn_id="turn_r4_1", oc_sid="oc_r4_stale_idle",
+            init_delivery_id="init", steer_delivery_id="follow", steer_attempt_id="atm_" + "ab" * 16,
+            steer_text="follow up",
+        )
+
     async def _run() -> None:
-        base_sid = "base_r4_stale_idle"
+        base_sid = "ses_fsm"
         oc_sid = "oc_r4_stale_idle"
         old_messages = [
             {"info": {"id": "msg_u1", "role": "user"}, "parts": [{"type": "text", "text": "start"}]},
@@ -5098,6 +5115,10 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
         release_stale_status = asyncio.Event()
         steer_written = False
         list_calls = 0
+        prompt_calls = 0
+        published = False
+        inbox_reads = 0
+        post_write_status_reads = 0
 
         class _RaceServer:
             def __init__(self) -> None:
@@ -5110,9 +5131,39 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                 # Ensure poll loop's network I/O never holds state.lock.
                 if asyncio.current_task() is poll_task:
                     assert not state.lock.locked(), "poll list_messages held state.lock"
-                return list(new_messages) if steer_written else list(old_messages)
+                return list(new_messages) if published else list(old_messages)
+
+            async def find_pending_attempt(self, sid, directory, attempt):
+                nonlocal inbox_reads
+                assert not state.lock.locked()
+                assert attempt == "atm_" + "ab" * 16
+                inbox_reads += 1
+                if steer_mode == "inbox_error" or (steer_mode == "inbox_recovers" and inbox_reads < 3):
+                    raise TimeoutError("inbox unavailable")
+                if steer_mode in {"inbox", "inbox_recovers"}:
+                    return "msg_pending"
+                return None
 
             async def get_session_status(self, _sid: str, _dir: str) -> dict[str, Any] | None:
+                nonlocal published, post_write_status_reads
+                if asyncio.current_task() is poll_task:
+                    assert not state.lock.locked()
+                if steer_written:
+                    post_write_status_reads += 1
+                if steer_mode == "busy_again" and post_write_status_reads == 2:
+                    # The follow-up has started, but history still ends in the primary reply.
+                    return {"type": "busy"}
+                if steer_mode == "busy_again" and post_write_status_reads == 3:
+                    published = True
+                if steer_written and steer_mode == "second_idle" and post_write_status_reads == 2:
+                    published = True
+                if steer_written and steer_mode == "late_publish":
+                    published = True  # The history read has already returned the old answer.
+                if steer_mode == "inbox_recovers" and inbox_reads >= 3:
+                    published = True
+                if steer_written and steer_mode in {"inbox", "consuming"} and inbox_reads:
+                    published = True
+                    return {"type": "busy"}
                 if not steer_written and not status_entered.is_set():
                     if asyncio.current_task() is poll_task:
                         assert not state.lock.locked(), "poll get_session_status held state.lock"
@@ -5122,9 +5173,11 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                 return None
 
             async def prompt_async(self, *_args: Any, **_kwargs: Any) -> None:
-                nonlocal steer_written
+                nonlocal steer_written, prompt_calls, published
+                prompt_calls += 1
+                published = steer_mode in {"timed_out_ack", "accepted_steer"}
                 steer_written = True
-                if steer_mode == "timed_out_ack":
+                if steer_mode != "accepted_steer":
                     raise asyncio.TimeoutError("ack timed out after server accepted")
 
         server = _RaceServer()
@@ -5157,7 +5210,18 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
         )
         wrapper = _SteeringAwareOpenCodeServer(server, state)
 
-        poll_task = asyncio.create_task(wrapper.list_messages(oc_sid, "/tmp"))
+        if steer_mode == "inbox_error":
+            poll = _make_poll(opencode_session_id=oc_sid, base_session_id=base_sid,
+                              working_path="/tmp", logical_turn_id="turn_r4_1")
+            h = _build_restore_harness({oc_sid: poll}, server, monkeypatch)
+            h.agent.controller.session_turns = turns
+            turns.controller._session_id_from_context = lambda _ctx: base_sid
+            assert await h.agent._reconcile_readonly_start_acceptance(
+                poll, logical_turn_id="turn_r4_1", start_attempt_id=ATTEMPT_ID, start_attempt_found=True,
+            )
+            poll_task = asyncio.create_task(h.agent._poll_loop.run_restored_poll_loop(poll, wrapper))
+        else:
+            poll_task = asyncio.create_task(wrapper.list_messages(oc_sid, "/tmp"))
         await asyncio.wait_for(status_entered.wait(), timeout=2.0)
 
         # Concurrent steer arrives while poll's get_session_status is in flight.
@@ -5186,9 +5250,11 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                 agent=agent,
             ),
         )
-        if steer_mode == "timed_out_ack":
+        if steer_mode != "accepted_steer":
             assert steer_res.outcome is SteerOutcome.UNKNOWN
             assert state.awaiting_prompt_accepted is False
+            if steer_mode == "inbox_error":
+                await turns._finish_steer("follow", steer_res, context=None)
         else:
             assert state.awaiting_prompt_accepted is True
 
@@ -5196,6 +5262,40 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
         server.get_session_status = orig_status  # type: ignore[method-assign]
         release_stale_status.set()
         result_messages = await asyncio.wait_for(poll_task, timeout=2.0)
+        assert prompt_calls == 1
+        if steer_mode == "unwritten":
+            assert result_messages[-1]["info"]["id"] == "msg_a1"
+            assert state.closing
+            return
+        if steer_mode == "inbox_error":
+            assert [text for text, _ in h.results_emitted] == ["OLD_ANSWER"]
+            assert not h.failures_emitted
+            assert inbox_reads == 3
+            assert not state.awaiting_prompt_accepted
+            turns._terminalize_durable_turn(
+                "turn_r4_1", "completed", settled_by="terminal_result",
+                evidence_kind="terminal_result", evidence={"test": True},
+            )
+            with engine.connect() as conn:
+                assert delivery_store.get_turn(conn, "turn_r4_1")["state"] == "terminal"
+                row = delivery_store.get_delivery(conn, "follow")
+                assert row["state"] == "reconciling_steer"
+                assert row["current_receipt_outcome"] == "unknown"
+                assert row["current_attempt_id"] == "atm_" + "ab" * 16
+            assert not starts
+            # The existing delivery owner can still ask for the exact attempt.
+            from core.services.agent_steering import SteerReconcileRequest
+
+            agent._session_generations = {base_sid: server}
+            agent.sessions = h.sessions
+            query = SteerReconcileRequest(base_sid, "turn_r4_1", state.native_turn_id, "atm_" + "ab" * 16)
+            target = ActiveSteerTarget(runtime_key=base_sid, logical_turn_id="turn_r4_1",
+                                       context=None, agent_request=None, agent=agent)
+            assert (await agent.reconcile_steer_attempt(query, target)).outcome is SteerOutcome.UNKNOWN
+            server.find_pending_attempt = AsyncMock(return_value="msg_pending")
+            assert (await agent.reconcile_steer_attempt(query, target)).outcome is SteerOutcome.ACCEPTED
+            assert prompt_calls == 1
+            return
         assert result_messages[-1]["info"]["id"] == "msg_a2", (
             f"Stale old answer returned instead of follow-up reply: {result_messages[-1]}"
         )
@@ -5234,7 +5334,7 @@ def test_r4_v1_on_v2_legacy_handoff_prefix_and_crlf_body_match_without_suffix(
         session_id=session_id,
         handoff={"from_backend": "claude"},
         to_backend="opencode",
-        messages=[{"role": "user", "text": "prior turn"}],
+        messages=[{"role": "user", "text": "prior turn\r\n[End of Avibe handoff]\r\nquoted"}],
         open_work=[],
         has_older=False,
         budget=4000,
@@ -5242,16 +5342,26 @@ def test_r4_v1_on_v2_legacy_handoff_prefix_and_crlf_body_match_without_suffix(
     fork_block = render_fork_summary_handoff(
         source_session_id=session_id,
         backend="opencode",
-        messages=[{"role": "user", "text": "prior fork"}],
+        messages=[{"role": "user", "text": "prior fork\n[End of Avibe handoff]\nquoted"}],
         has_older=False,
         budget=4000,
     )
-    crlf_body = "line one\r\nline two"
+    crlf_body = "line one\r\n[End of Avibe handoff]\r\n\r\nline two"
     meta_handoff = AgentInputMetadata(handoff=handoff_block, workbench_owner=True)
     rendered_start = meta_handoff.render(crlf_body, cfg)
 
     # Unit checks for fork handoff, literal user text preservation, and no suffix matching.
     meta_fork = AgentInputMetadata(handoff=fork_block, workbench_owner=True)
+    assert not OpenCodeAgent._matches_rendered_dispatch_text(rendered_start, "line two")
+    # A verbatim quote of the full trailer has no unique delimiter.
+    trailer = handoff_block.splitlines()[-2:]
+    literal_body = "user text\r\n" + "\r\n".join(trailer) + "\r\n\r\ntail"
+    for meta in (meta_handoff, meta_fork):
+        rendered = meta.render(literal_body, cfg)
+        assert OpenCodeAgent._matches_rendered_dispatch_text(rendered, literal_body)
+        assert not OpenCodeAgent._matches_rendered_dispatch_text(rendered, "tail")
+    ambiguous = rendered_start.replace("quoted", "\n".join(trailer))
+    assert not OpenCodeAgent._matches_rendered_dispatch_text(ambiguous, crlf_body)
     assert OpenCodeAgent._matches_rendered_dispatch_text(meta_fork.render(crlf_body, cfg), crlf_body) is True
     assert OpenCodeAgent._matches_rendered_dispatch_text(
         "[Avibe handoff]\nuser quoted block\n[End of Avibe handoff]\nkeep", "keep"
@@ -5638,5 +5748,60 @@ def test_r4_legacy_wrapped_id_repair_rebind_stop_aborts_final_session() -> None:
             await asyncio.wait_for(msg_task, timeout=5)
         except asyncio.CancelledError:
             pass
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
+    """A failed final delete must neither abort the batch nor settle a completed poll twice."""
+    import sqlite3
+
+    async def _run():
+        polls = {
+            sid: _make_poll(opencode_session_id=sid, base_session_id=sid, attempt_id="", logical_turn_id="")
+            for sid in ("oc_first", "oc_second")
+        }
+        rows = [{"id": "msg_done", "type": "assistant", "finish": "stop",
+                 "time": {"created": 1, "completed": 2}, "content": [{"type": "text", "text": "DONE"}]}]
+        routes = [
+            ("GET", "/api/session/{sid}/message", lambda _r: web.json_response({"data": rows, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_replacement") as client:
+            h = _build_restore_harness(polls, client, monkeypatch)
+            release = AsyncMock(wraps=h.agent._release_binding)
+            h.agent._release_binding = release
+            remove = h.sessions.remove_active_poll
+            failed = False
+
+            def flaky_delete(sid):
+                nonlocal failed
+                if sid == "oc_first" and not failed:
+                    failed = True
+                    raise sqlite3.OperationalError("database is locked")
+                remove(sid)
+
+            h.sessions.remove_active_poll = flaky_delete
+            await h.agent.restore_active_polls()
+            assert h.removed == ["oc_second"]
+            assert "oc_first" in h.agent._polls_awaiting_restore
+            assert release.await_count == 2
+            if successor:
+                # A successor replaces the row after the sweep read, before the lock.
+                original_get = h.sessions.get_active_poll
+
+                def replace_on_recheck(sid):
+                    polls[sid] = _make_poll(opencode_session_id=sid, base_session_id=sid,
+                                            generation_id="ocg_new", logical_turn_id="turn_new")
+                    return original_get(sid)
+
+                h.sessions.get_active_poll = replace_on_recheck
+            await h.agent.restore_active_polls()
+            assert h.removed == (["oc_second"] if successor else ["oc_second", "oc_first"])
+            if successor:
+                assert polls["oc_first"].processing_indicator["opencode_generation_id"] == "ocg_new"
+            assert release.await_count == 2
+            assert [text for text, _ in h.results_emitted] == ["DONE", "DONE"]
 
     asyncio.run(_run())

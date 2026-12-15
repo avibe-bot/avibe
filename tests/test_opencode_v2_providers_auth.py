@@ -1045,15 +1045,25 @@ async def test_f3_5b_offline_url_only_delete_ignores_unrelated_v2_creds_but_keep
     monkeypatch.setattr(api, "_opencode_lease", lease)
     monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
 
-    # Proven-unrelated URL-only provider in user opencode.json succeeds offline without daemon.
-    res = await api.delete_opencode_provider_auth_async("openai")
-    assert res["ok"] is True
+    # Offline static-key provider in user opencode.json succeeds without daemon when DB creds are unrelated.
+    opencode_config.upsert_opencode_provider_auth_settings(
+        "openai", api_key="sk-offline-openai", base_url="https://api.openai.com/v1"
+    )
+    res_static = await api.delete_opencode_provider_auth_async("openai")
+    assert res_static["ok"] is True
     assert lease.await_count == 0
+
+    # Keyless URL-only provider (even with a reserved ID) must fail closed offline when active V2 creds exist,
+    # because a disabled/runtime alias with a reserved ID could still own an active V2 login.
+    opencode_config.upsert_opencode_provider_base_url("openai", "https://api.openai.com/v1")
+    res_reserved_offline = await api.delete_opencode_provider_auth_async("openai")
+    assert res_reserved_offline["ok"] is False
+    assert lease.await_count == 1
 
     # Unconfigured live/project-only alias may own an active V2 credential: must fail closed offline.
     res_alias_offline = await api.delete_opencode_provider_auth_async("project-alias")
     assert res_alias_offline["ok"] is False
-    assert lease.await_count == 1
+    assert lease.await_count == 2
 
     # Relevant active V2 cred for openai still fails closed when OpenCode is disabled.
     _write_v2_credential_db(
@@ -1062,7 +1072,7 @@ async def test_f3_5b_offline_url_only_delete_ignores_unrelated_v2_creds_but_keep
     )
     res_relevant = await api.delete_opencode_provider_auth_async("openai")
     assert res_relevant["ok"] is False
-    assert lease.await_count == 2
+    assert lease.await_count == 3
 
     # Online (enabled=True) with a local baseURL-only stanza still leases the live daemon
     # so runtime aliases resolve for both sole deletion and shared-integration protection.
@@ -1971,3 +1981,301 @@ async def test_r4_hidden_owner_missing_from_api_config_and_unreadable_project_an
     res_disabled_alias = await api.delete_opencode_provider_auth_async("disabled-relay")
     assert res_disabled_alias["ok"] is False
     assert "disabled" in res_disabled_alias["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_r5_key_replacement_reports_earlier_sign_in_removed_only_when_actually_removed_and_applied(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract:
+    1) Ordinary and custom OpenCode key replacement report earlier_sign_in_removed=True and a
+       localized one-sentence message (en/zh) ONLY when a previous sign-in was actually removed
+       AND backend refresh succeeded without deferred apply_on_next_start.
+    2) V1 OpenCodeServerManager.remove_provider_auth returns True on 200/204 and False on 404.
+    3) False-success cases (remove returned False, shared integration skip, deferred restart,
+       failed restart, URL-only save, no prior login) never claim removal.
+    Regression: PR #5520 comment 7725388590 item 1.
+    Gap: Previously _save_opencode_provider_auth_async discarded remove_provider_auth's return
+    value and neither public save endpoint reported when an earlier sign-in was removed.
+    """
+    from contextlib import asynccontextmanager
+    from modules.agents.opencode.server import OpenCodeServerClient
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    opencode_config.upsert_opencode_custom_provider(
+        "my-relay", "My Relay", "openai-compatible", "https://relay.example/v1"
+    )
+    _write_v2_credential_db(
+        db_path,
+        [
+            ("cred_oa", "openai", 1, None, None, '{"type":"oauth"}'),
+            ("cred_custom", "my-relay", 1, None, None, '{"type":"oauth"}'),
+        ],
+    )
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    monkeypatch.setattr(api, "_refresh_opencode_provider_catalog_async", AsyncMock(return_value={"ok": True}))
+    monkeypatch.setattr(api, "_validate_opencode_custom_provider_catalog", AsyncMock(return_value=None))
+
+    def _lease_with_remove(return_value=True, side_effect=None):
+        srv = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=return_value, side_effect=side_effect))
+        return AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock()))
+
+    # Positive ordinary + custom in English and Chinese
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "message": "restarted"})
+    for lang, expected_msg in (
+        ("en", "API key saved. This provider's earlier sign-in was removed."),
+        ("zh", "API Key 已保存，这个供应商之前的登录已移除。"),
+    ):
+        cfg = V2Config.load()
+        cfg.language = lang
+        cfg.save()
+        monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+        res_ord = await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-new-ord"})
+        assert res_ord["ok"] is True
+        assert res_ord.get("earlier_sign_in_removed") is True
+        assert res_ord.get("message") == expected_msg
+
+        monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+        res_cust = await api.save_opencode_custom_provider_async(
+            {
+                "provider_id": "my-relay",
+                "name": "My Relay",
+                "adapter": "openai-compatible",
+                "base_url": "https://relay.example/v1",
+                "api_key": "sk-new-cust",
+            }
+        )
+        assert res_cust["ok"] is True
+        assert res_cust.get("earlier_sign_in_removed") is True
+        assert res_cust.get("message") == expected_msg
+
+    # Negative: remove_provider_auth returns False (nothing actually removed)
+    monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(False))
+    res_noop = await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-new-noop"})
+    assert res_noop["ok"] is True
+    assert "earlier_sign_in_removed" not in res_noop
+    assert "message" not in res_noop
+
+    # Negative: shared integration skip
+    monkeypatch.setattr(
+        api, "_opencode_lease", _lease_with_remove(side_effect=OpenCodeSharedIntegrationError("shared"))
+    )
+    res_shared = await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-new-shared"})
+    assert res_shared["ok"] is True
+    assert "earlier_sign_in_removed" not in res_shared
+    assert "message" not in res_shared
+
+    # Negative: deferred restart (apply_on_next_start=True)
+    monkeypatch.setattr(
+        api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True, "message": "next start"}
+    )
+    monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+    res_deferred = await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-new-def"})
+    assert res_deferred["ok"] is True
+    assert "earlier_sign_in_removed" not in res_deferred
+    assert "message" not in res_deferred
+
+    # Negative: failed restart
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": False, "message": "refresh failed"})
+    monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+    res_fail_restart = await api.save_opencode_custom_provider_async(
+        {
+            "provider_id": "my-relay",
+            "name": "My Relay",
+            "adapter": "openai-compatible",
+            "base_url": "https://relay.example/v1",
+            "api_key": "sk-new-fail-r",
+        }
+    )
+    assert res_fail_restart["ok"] is True
+    assert "earlier_sign_in_removed" not in res_fail_restart
+    assert "message" not in res_fail_restart
+
+    # Negative: URL-only save (no api_key) and no-login provider
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "message": "restarted"})
+    monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+    res_url_only = await api.save_opencode_provider_auth_async("openai", {"base_url": "https://relay2.example/v1"})
+    assert res_url_only["ok"] is True
+    assert "earlier_sign_in_removed" not in res_url_only
+    res_no_login = await api.save_opencode_provider_auth_async("deepseek", {"api_key": "sk-ds"})
+    assert res_no_login["ok"] is True
+    assert "earlier_sign_in_removed" not in res_no_login
+
+    # Negative: URL-only save on V1 migrating auth.json key into opencode.json must NOT claim sign-in removed.
+    auth_path = opencode_config.get_opencode_auth_path()
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_path.write_text(json.dumps({"groq": {"type": "api", "key": "sk-v1-migrated"}}), encoding="utf-8")
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=1))
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "message": "restarted"})
+    monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+    res_v1_url_only = await api.save_opencode_provider_auth_async("groq", {"base_url": "https://groq-relay.example/v1"})
+    assert res_v1_url_only["ok"] is True
+    assert "earlier_sign_in_removed" not in res_v1_url_only
+    assert "message" not in res_v1_url_only
+
+    # Negative: V2 URL-only save with unreadable project config + unrelated login must still say api_key is required.
+    bad_proj = tmp_path / "corrupt_proj"
+    bad_proj.mkdir(parents=True, exist_ok=True)
+    (bad_proj / "opencode.json").write_text("{bad json", encoding="utf-8")
+    cfg = V2Config.load()
+    cfg.runtime.default_cwd = str(bad_proj)
+    cfg.save()
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    res_missing_key = await api.save_opencode_provider_auth_async("mistral", {"base_url": "https://mistral.example/v1"})
+    assert res_missing_key["ok"] is False
+    assert "api_key is required" in str(res_missing_key.get("message") or "")
+
+    # V1 OpenCodeServerManager.remove_provider_auth returns True on 204 and False on 404.
+    class _FakeResp:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def text(self) -> str:
+            return ""
+
+    class _FakeSession:
+        def __init__(self, status: int) -> None:
+            self._status = status
+
+        def delete(self, _url: str):
+            return _FakeResp(self._status)
+
+    @asynccontextmanager
+    async def _noop_scope():
+        yield
+
+    mgr = object.__new__(OpenCodeServerClient)
+    mgr.base_url = "http://127.0.0.1:1"
+    mgr._request_scope = _noop_scope  # type: ignore[method-assign]
+    mgr._get_http_session = AsyncMock(return_value=_FakeSession(204))  # type: ignore[method-assign]
+    assert await mgr.remove_provider_auth("openai") is True
+    mgr._get_http_session = AsyncMock(return_value=_FakeSession(404))  # type: ignore[method-assign]
+    assert await mgr.remove_provider_auth("openai") is False
+
+
+@pytest.mark.asyncio
+async def test_r5_single_side_connected_alias_pair_and_disabled_reserved_alias_protection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract:
+    1) On OpenCode 2.x with alias pair (disk R->T, visible Q->R), when ONLY ONE of R or T has
+       connections populated in /api/integration, disconnecting either R or Q raises
+       OpenCodeSharedIntegrationError and deletes nothing.
+    2) Disabled aliases with reserved IDs fail closed on delete_opencode_provider_auth_async and
+       disabled custom providers fail closed on delete_opencode_custom_provider_async when active V2 creds exist.
+    Regression: PR #5520 comment 7725388590 item 3.
+    Gap: Prior tests populated connections on BOTH R and T, and skipped V2 check on disabled reserved IDs.
+    """
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"providers": {"prov-r": {"integrationID": "prov-t"}}}), encoding="utf-8")
+
+    for r_conns, t_conns in (
+        ([], [{"id": "c_t"}]),
+        ([{"id": "c_r"}], []),
+    ):
+        deleted: list[str] = []
+        client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+        async def _fake(method: str, path: str, _r=r_conns, _t=t_conns, _del=deleted, **_kw):
+            if path == "/api/provider":
+                return {"data": [{"id": "prov-q", "integrationID": "prov-r"}]}
+            if path == "/api/config":
+                return {"data": {"providers": {}}}
+            if path == "/api/integration":
+                return {
+                    "data": [
+                        {"id": "prov-r", "methods": [{"type": "key"}], "connections": _r},
+                        {"id": "prov-t", "methods": [{"type": "key"}], "connections": _t},
+                    ]
+                }
+            if path == "/api/credential":
+                return {"data": [{"id": "c_r", "integrationID": "prov-r"}, {"id": "c_t", "integrationID": "prov-t"}]}
+            if method == "DELETE":
+                _del.append(path)
+                return {}
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        client._request_json = _fake  # type: ignore[method-assign]
+        with pytest.raises(OpenCodeSharedIntegrationError):
+            await client.remove_provider_auth("prov-r")
+        with pytest.raises(OpenCodeSharedIntegrationError):
+            await client.remove_provider_auth("prov-q")
+        assert deleted == []
+
+    # Narrow alias order: stripped Q (no integrationID in /api/provider), disk R->T listed BEFORE Q->R,
+    # only T connected -> disconnecting Q must NOT delete R's credential.
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "prov-r": {"integrationID": "prov-t"},
+                    "prov-q": {"integrationID": "prov-r"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    deleted_order: list[str] = []
+    client_order = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+    async def _fake_stripped_order(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "prov-q"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {"prov-q": {}}}}
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "prov-r", "methods": [{"type": "key"}], "connections": []},
+                    {"id": "prov-t", "methods": [{"type": "key"}], "connections": [{"id": "c_t"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_r", "integrationID": "prov-r"}, {"id": "c_t", "integrationID": "prov-t"}]}
+        if method == "DELETE":
+            deleted_order.append(path)
+            return {}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client_order._request_json = _fake_stripped_order  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client_order.remove_provider_auth("prov-q")
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client_order.remove_provider_auth("prov-r")
+    assert deleted_order == []
+
+    # Disabled reserved-ID provider and disabled custom provider both fail closed when active V2 creds exist.
+    _write_v2_credential_db(
+        db_path,
+        [("cred_ant", "anthropic", 1, None, None, '{"type":"key","key":"SYNTH_ANT"}')],
+    )
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "provider": {
+                    "openai": {"options": {"baseURL": "https://relay.example/v1"}},
+                    "my-custom": {
+                        "name": "My Custom",
+                        "npm": "@ai-sdk/openai-compatible",
+                        "options": {"baseURL": "https://custom.example/v1"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+    res_reserved = await api.delete_opencode_provider_auth_async("openai")
+    res_custom = await api.delete_opencode_custom_provider_async("my-custom")
+    assert res_reserved["ok"] is False
+    assert res_custom["ok"] is False

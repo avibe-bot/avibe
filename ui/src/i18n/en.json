@@ -1478,6 +1478,7 @@
       "opencodeCustomProviderBaseUrlInvalid": "Base URL must start with http:// or https://.",
       "opencodeCustomProviderSave": "Create provider",
       "opencodeCustomProviderSaved": "Custom provider saved.",
+      "opencodeKeyReplacedSignInRemoved": "API key saved. This provider's earlier sign-in was removed.",
       "opencodeCustomProviderSaveFailed": "Could not save custom provider.",
       "opencodeCustomProviderBadge": "Custom",
       "opencodeCustomProviderRemove": "Delete provider",
