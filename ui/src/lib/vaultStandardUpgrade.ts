@@ -82,6 +82,7 @@ export type StandardUpgradeFailure =
   | 'not_visible'
   | 'keychain_auth_required'
   | 'already_protected'
+  | 'totp_unsupported'
   | 'owner_only'
   | 'self_verify_failed'
   | 'root_mismatch'
@@ -106,6 +107,7 @@ const SERVER_REASONS: Record<string, StandardUpgradeFailure> = {
   vault_standard_upgrade_state_changed: 'changed',
   vault_standard_upgrade_verification_failed: 'self_verify_failed',
   vault_standard_upgrade_root_mismatch: 'root_mismatch',
+  totp_protected_unsupported: 'totp_unsupported',
   vault_secret_access_denied: 'owner_only',
   avault_upgrade_required: 'rebox_unavailable',
   avault_authorization_required: 'keychain_auth_required',

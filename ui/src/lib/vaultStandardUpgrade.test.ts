@@ -165,6 +165,39 @@ describe('upgradeStandardSecret orchestrator', () => {
     expect(sandbox.cancelStandardUpgrade).toHaveBeenCalledWith('up_session_abort');
   });
 
+  it('maps the server totp_protected_unsupported refusal without a Passkey prompt', async () => {
+    const sandbox = {
+      beginStandardUpgrade: vi.fn().mockResolvedValue({
+        upgradeSessionId: 'up_totp_1234',
+        recipientPublicKey: PUBKEY,
+        recipientPublicKeySha256: PUBKEY_SHA,
+      }),
+      authorizeStandardUpgrade: vi.fn(),
+      completeStandardUpgrade: vi.fn(),
+      cancelStandardUpgrade: vi.fn().mockResolvedValue(undefined),
+    };
+    const api = {
+      createVaultStandardUpgradeChallenge: vi.fn().mockResolvedValue({
+        ok: false,
+        code: 'totp_protected_unsupported',
+        message: 'Protected does not support totp',
+      }),
+      reboxVaultStandardUpgrade: vi.fn(),
+      commitVaultStandardUpgrade: vi.fn(),
+    };
+    const res = await upgradeStandardSecret(api, async () => sandbox, 'ACME_PROD', 'win_totp');
+    expect(res).toEqual({ ok: false, reason: 'totp_unsupported', message: 'Protected does not support totp' });
+    expect(sandbox.authorizeStandardUpgrade).not.toHaveBeenCalled();
+    expect(api.reboxVaultStandardUpgrade).not.toHaveBeenCalled();
+    expect(sandbox.cancelStandardUpgrade).toHaveBeenCalledWith('up_totp_1234');
+
+    api.createVaultStandardUpgradeChallenge.mockRejectedValue(
+      Object.assign(new Error('refused'), { code: 'totp_protected_unsupported' }),
+    );
+    const thrown = await upgradeStandardSecret(api, async () => sandbox, 'ACME_PROD', 'win_totp2');
+    expect(thrown).toEqual({ ok: false, reason: 'totp_unsupported', message: 'refused' });
+  });
+
   it('surfaces setup_required and sandbox_unavailable cleanly', async () => {
     const unavailableSandbox = {
       beginStandardUpgrade: vi.fn().mockRejectedValue(Object.assign(new Error('old sandbox'), { code: 'standard_upgrade_unavailable' })),

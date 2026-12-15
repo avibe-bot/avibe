@@ -189,7 +189,9 @@ const SecretRow: React.FC<{
         ? t('vaults.standardUpgrade.refusedExternal')
         : walletBlocked || hasCorruptHdAccounts
           ? t('vaults.standardUpgrade.refusedBlocked')
-          : null;
+          : !totpProtectedSupported && totpFields.length > 0
+            ? t('vaults.standardUpgrade.refusedTotp')
+            : null;
   const canUpgradeStandard = showUpgradeEntry && upgradeRefusedReason === null;
   const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
   const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
@@ -1279,6 +1281,7 @@ export const VaultsPage: React.FC = () => {
         changed: t('vaults.standardUpgrade.errors.changed'),
         self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
         root_mismatch: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
+        totp_unsupported: t('vaults.standardUpgrade.refusedTotp'),
       };
       if (active.secret.kind === 'keypair' && !active.staged) {
         const stageOutcome = await stageStandardKeyUpgrade(

@@ -1250,6 +1250,120 @@ describe('VaultsPage Standard-tier view and copy', () => {
   });
 });
 
+describe('VaultsPage Standard to Protected move with a 2FA field', () => {
+  const base: VaultSecret = {
+    name: 'plain-standard',
+    tags: [],
+    kind: 'static',
+    protection: 'standard',
+    signer_kind: null,
+    source: 'user',
+    description: 'Standard key',
+    policy: {},
+    last_used_at: null,
+    use_count: 0,
+    created_at: '2026-12-12T00:00:00Z',
+    updated_at: '2026-12-12T00:00:00Z',
+  };
+  const plain: VaultSecret = base;
+  const namedTotp: VaultSecret = {
+    ...base,
+    name: 'named-totp',
+    default_field: 'password',
+    fields: ['totp'],
+    field_types: { password: 'secret', totp: 'totp' },
+  };
+  const singleTotp: VaultSecret = {
+    ...base,
+    name: 'single-totp',
+    default_field: 'value',
+    fields: ['value'],
+    field_types: { value: 'totp' },
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    stubBlankPopup();
+  });
+
+  afterEach(() => {
+    resetVaultSandboxClient();
+    vi.unstubAllGlobals();
+  });
+
+  async function openMenu(name: string) {
+    const user = userEvent.setup();
+    const row = (await screen.findByText(name, { exact: true })).closest('li') as HTMLElement;
+    await user.click(within(row).getByRole('button', { name: 'More actions' }));
+    return screen.getByRole('menuitem', { name: 'Move to Protected' });
+  }
+
+  it.each([
+    ['named 2FA field', namedTotp],
+    ['single-value 2FA secret', singleTotp],
+  ])('refuses Move to Protected for a %s while Protected 2FA is off', async (_label, secret) => {
+    api.listVaultSecrets.mockResolvedValue({ secrets: [secret], capabilities: { totp_standard: true, totp_protected: false } });
+    renderPage(remoteOwner);
+
+    const item = await openMenu(secret.name);
+    expect(item.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText(en.vaults.standardUpgrade.refusedTotp)).toBeTruthy();
+    expect(en.vaults.standardUpgrade.refusedTotp).toBe("Protected does not support 2FA fields, so this can't be changed to Protected.");
+    expect(zh.vaults.standardUpgrade.refusedTotp).toBe('保护档不支持 2FA 动态码字段，无法改为保护档。');
+    fireEvent.click(item);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('refuses in Chinese with the approved line when Protected 2FA is off', async () => {
+    await testI18n.changeLanguage('zh');
+    api.listVaultSecrets.mockResolvedValue({ secrets: [namedTotp], capabilities: { totp_standard: true, totp_protected: false } });
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+
+    const row = (await screen.findByText('named-totp', { exact: true })).closest('li') as HTMLElement;
+    await user.click(within(row).getByRole('button', { name: zh.vaults.rowActions }));
+    expect(screen.getByRole('menuitem', { name: zh.vaults.standardUpgrade.menuAction }).getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText('保护档不支持 2FA 动态码字段，无法改为保护档。')).toBeTruthy();
+  });
+
+  it('leaves a Standard secret without a 2FA field movable while Protected 2FA is off', async () => {
+    api.listVaultSecrets.mockResolvedValue({ secrets: [plain], capabilities: { totp_standard: true, totp_protected: false } });
+    renderPage(remoteOwner);
+
+    const item = await openMenu(plain.name);
+    expect(item.getAttribute('aria-disabled')).toBeNull();
+    expect(screen.queryByText(en.vaults.standardUpgrade.refusedTotp)).toBeNull();
+  });
+
+  it.each([
+    ['named 2FA field', namedTotp],
+    ['single-value 2FA secret', singleTotp],
+  ])('offers Move to Protected for a %s once Protected 2FA is on', async (_label, secret) => {
+    api.listVaultSecrets.mockResolvedValue({ secrets: [secret], capabilities: { totp_standard: true, totp_protected: true } });
+    renderPage(remoteOwner);
+
+    const item = await openMenu(secret.name);
+    expect(item.getAttribute('aria-disabled')).toBeNull();
+    expect(screen.queryByText(en.vaults.standardUpgrade.refusedTotp)).toBeNull();
+  });
+
+  it('shows the approved line, without Passkey setup, when the server refuses with totp_unsupported', async () => {
+    api.listVaultSecrets.mockResolvedValue({ secrets: [namedTotp], capabilities: { totp_standard: true, totp_protected: true } });
+    upgradeStandardSecret.mockResolvedValue({ ok: false, reason: 'totp_unsupported' });
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+
+    fireEvent.click(await openMenu(namedTotp.name));
+    await user.click(await screen.findByRole('button', { name: en.vaults.standardUpgrade.confirm }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText(en.vaults.standardUpgrade.refusedTotp)).toBeTruthy();
+    expect(within(dialog).queryByText(en.vaults.standardUpgrade.setupHint)).toBeNull();
+    expect(upgradeStandardSecret).toHaveBeenCalledOnce();
+  });
+});
+
 describe('VaultsPage Standard to Protected move when the commit answer is lost', () => {
   const standardSecret: VaultSecret = {
     name: 'AWS_CHAINBOT_AUTOMATION',

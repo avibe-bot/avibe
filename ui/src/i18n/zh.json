@@ -7666,6 +7666,7 @@
       "refusedExternal": "外部或 MPC 密钥的私钥不在这台电脑上，无法改为保护档。",
       "refusedBlocked": "这个钱包的地址核对未通过，无法改为保护档。",
       "refusedTemporary": "临时密钥到期自动删除，不支持改为保护档。",
+      "refusedTotp": "保护档不支持 2FA 动态码字段，无法改为保护档。",
       "errors": {
         "popupBlocked": "请允许此站点打开弹窗以完成通行密钥验证。",
         "reboxUnavailable": "请更新 Avibe 后再将标准档改为保护档。",

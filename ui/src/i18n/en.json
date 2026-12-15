@@ -7666,6 +7666,7 @@
       "refusedExternal": "External or MPC private keys are not held on this machine, so they cannot be moved to Protected.",
       "refusedBlocked": "This wallet failed its address check and cannot be moved to Protected.",
       "refusedTemporary": "Temporary secrets delete on expiry and cannot be moved to Protected.",
+      "refusedTotp": "Protected does not support 2FA fields, so this can't be changed to Protected.",
       "errors": {
         "popupBlocked": "Allow popups for this site so Passkey verification can open.",
         "reboxUnavailable": "Update Avibe to move Standard secrets to Protected.",
