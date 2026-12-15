@@ -642,7 +642,15 @@ class AntigravityAgent(AcpRuntimeBase):
             existing = self._sessions.get(runtime_key)
             previous_native_id: str | None = None
             if existing is not None:
-                if not existing.retired and existing.client.is_alive and _specs_compatible(existing, spec):
+                # A failed catalog lookup can leave a live process without a model selector.
+                # Refresh it on the next idle admission, never during a running turn.
+                active = existing.active_turn
+                if (
+                    not existing.retired
+                    and existing.client.is_alive
+                    and _specs_compatible(existing, spec)
+                    and ((active is not None and not active.settled) or has_model_config_option(existing.config_options))
+                ):
                     existing.agent_session_id = agent_session_id or existing.agent_session_id
                     existing.session_key = request.session_key
                     existing.last_activity = time.monotonic()
