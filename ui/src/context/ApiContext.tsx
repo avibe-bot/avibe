@@ -47,6 +47,8 @@ export type ApiContextType =
 
 const SETTINGS_DEFERRED_METHODS: Record<keyof Omit<SettingsApi, keyof InitialSettingsApi>, true> = {
   getPlatformCatalog: true,
+  mutateConfig: true,
+  waitForAgentActivityConfigMutations: true,
   getSettings: true,
   saveSettings: true,
   saveThreadSettings: true,

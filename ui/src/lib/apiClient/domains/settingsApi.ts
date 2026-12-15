@@ -1,3 +1,4 @@
+import { configMutationsToPayload, type ConfigMutation } from '../../configMutations';
 import { parseHomePreferences, type HomePreferences, type HomePreferencesPatch } from '../../homePreferences';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
 import { ApiError, type ApiTransport } from '../transport';
@@ -21,11 +22,43 @@ export function createSettingsApi(transport: ApiTransport) {
     postJson,
     deleteJson,
     patchJson,
+    convergeConfig,
   } = transport;
+
+  // Agent Activity is global across chat routes. Keep its writes ordered for the
+  // provider lifetime without making unrelated runtime-backed config saves block chat.
+  let agentActivityConfigMutationTail: Promise<unknown> = Promise.resolve();
 
   return {
     ...createInitialSettingsApi(transport),
     getPlatformCatalog: () => getJson('/api/platforms'),
+    mutateConfig: (mutations: readonly ConfigMutation[]) => {
+      const save = async () => {
+        const config = await postJson('/api/config', configMutationsToPayload(mutations));
+        convergeConfig(config);
+        return config;
+      };
+      const touchesAgentActivity = mutations.some((mutation) => (
+        mutation.kind === 'set'
+        && mutation.path.length <= 2
+        && mutation.path.every((part, index) => part === ['ui', 'show_agent_activity'][index])
+      ));
+      if (!touchesAgentActivity) return save();
+      const mutation = agentActivityConfigMutationTail
+        .catch(() => undefined)
+        .then(save);
+      agentActivityConfigMutationTail = mutation;
+      return mutation;
+    },
+    waitForAgentActivityConfigMutations: async (): Promise<void> => {
+      // Include writes appended while the current tail is settling; return only
+      // when the provider's Agent Activity queue is actually idle.
+      while (true) {
+        const pending = agentActivityConfigMutationTail;
+        await pending.catch(() => undefined);
+        if (pending === agentActivityConfigMutationTail) return;
+      }
+    },
     getSettings: (platform?: string) =>
       getJson(platform ? `/api/settings?platform=${encodeURIComponent(platform)}` : '/api/settings'),
     saveSettings: (payload: unknown, platform?: string) =>

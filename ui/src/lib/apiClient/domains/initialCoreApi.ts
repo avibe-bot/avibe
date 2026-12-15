@@ -10,7 +10,6 @@ import {
   type BotLimit,
   type MainBotUnavailableCode,
 } from '../../bots';
-import { configMutationsToPayload, type ConfigMutation } from '../../configMutations';
 import { parseHomePreferences, type HomePreferences } from '../../homePreferences';
 import { forgetLocalSnapshots } from '../../localSnapshots';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
@@ -41,47 +40,14 @@ export function createInitialSettingsApi(transport: ApiTransport) {
     getJson,
     getCachedJson,
     requestJson,
-    postJson,
     deleteReadCacheKey,
     onConfigChanged,
-    convergeConfig,
   } = transport;
-
-  // Agent Activity is global across chat routes. Keep its writes ordered for the
-  // provider lifetime without making unrelated runtime-backed config saves block chat.
-  let agentActivityConfigMutationTail: Promise<unknown> = Promise.resolve();
 
   return {
     getConfig: (options?: { cache?: boolean }) => (options?.cache === false
       ? getJson('/api/config')
       : getCachedJson('/api/config', CONFIG_CACHE_TTL_MS)),
-    mutateConfig: (mutations: readonly ConfigMutation[]) => {
-      const save = async () => {
-        const config = await postJson('/api/config', configMutationsToPayload(mutations));
-        convergeConfig(config);
-        return config;
-      };
-      const touchesAgentActivity = mutations.some((mutation) => (
-        mutation.kind === 'set'
-        && mutation.path.length <= 2
-        && mutation.path.every((part, index) => part === ['ui', 'show_agent_activity'][index])
-      ));
-      if (!touchesAgentActivity) return save();
-      const mutation = agentActivityConfigMutationTail
-        .catch(() => undefined)
-        .then(save);
-      agentActivityConfigMutationTail = mutation;
-      return mutation;
-    },
-    waitForAgentActivityConfigMutations: async (): Promise<void> => {
-      // Include writes appended while the current tail is settling; return only
-      // when the provider's Agent Activity queue is actually idle.
-      while (true) {
-        const pending = agentActivityConfigMutationTail;
-        await pending.catch(() => undefined);
-        if (pending === agentActivityConfigMutationTail) return;
-      }
-    },
     onConfigChanged,
     getNotificationPreferences: async (): Promise<NotificationPreferences> => {
       const path = '/api/notifications/preferences';
