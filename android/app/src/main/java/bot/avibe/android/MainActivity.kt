@@ -28,6 +28,7 @@ import androidx.webkit.WebViewCompat
 class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private var runtime: InstanceWebView? = null
+    private var runtimeContainer: View? = null
     private var onboarding: MobileOnboardingView? = null
     private var account: MobileAccountSession? = null
     private var selected: InstanceSelection? = null
@@ -90,7 +91,7 @@ class MainActivity : Activity() {
         super.onResume()
         isForeground = true
         unreadNotifications.clear()
-        runtime?.foreground()
+        if (onboarding == null) runtime?.foreground()
         maybeRequestNotificationPermission()
     }
 
@@ -156,15 +157,13 @@ class MainActivity : Activity() {
     override fun onBackPressed() = back()
 
     private fun back() {
+        val accountPage = onboarding
         val current = runtime
-        if (current != null) {
-            current.back { if (runtime === current) showInstances() }
-        } else if (onboarding?.back() == true) {
-            return
-        } else if (activeOrigin != null) {
-            showInstances()
-        } else {
-            finish()
+        when {
+            accountPage != null -> accountPage.back()
+            current != null -> current.back { if (runtime === current) showInstances() }
+            activeOrigin != null -> showInstances()
+            else -> finish()
         }
     }
 
@@ -182,10 +181,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showOnboarding(fragment: String = "", restore: Boolean = false) {
+    private fun showOnboarding(fragment: String = "", restore: Boolean = false, coverRuntime: Boolean = false) {
         closeOnboarding()
-        closeRuntime()
-        activeOrigin = null
+        if (coverRuntime) {
+            runtime?.background()
+            runtimeContainer?.visibility = View.INVISIBLE
+        } else {
+            closeRuntime()
+            activeOrigin = null
+        }
         if (!MobileOnboardingView.supported()) {
             screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
             return
@@ -193,6 +197,15 @@ class MainActivity : Activity() {
         val session = account ?: MobileAccountSession.get(this).also { account = it }
         val browser = MobileOnboardingView(this, session, restore, { selection ->
             if (session.confirmsAccount(selection.accountId)) {
+                val currentSelection = selected
+                if (runtime != null && currentSelection?.accountId == selection.accountId &&
+                    currentSelection.id == selection.id && currentSelection.origin == selection.origin
+                ) {
+                    closeOnboarding()
+                    runtimeContainer?.visibility = View.VISIBLE
+                    if (isForeground) runtime?.foreground()
+                    return@MobileOnboardingView
+                }
                 selected = selection
                 val route = returnRoute.takeIf { selection.origin.url == returnOrigin && selection.accountId == returnAccount }
                 returnOrigin = null
@@ -201,7 +214,20 @@ class MainActivity : Activity() {
                 openInstance(selection.origin, route)
             }
         }, ::openExternal,
-            returnToRuntime = fragment == "runtime-account" || fragment == "sheet-instances",
+            returnToRuntime = coverRuntime,
+            onAccountSettled = { answer ->
+                val covered = selected
+                val listed = answer.optJSONArray("instances")
+                val stillListed = covered != null && listed != null && (0 until listed.length()).any { i ->
+                    val row = listed.optJSONObject(i)
+                    row?.optString("id") == covered.id && row.optString("url") == covered.origin.url
+                }
+                if (runtime != null && (!stillListed || answer.optJSONObject("account")?.optString("id") != covered?.accountId)) {
+                    retireCoveredRuntime()
+                }
+            },
+            beforeLogout = ::retireCoveredRuntime,
+            leaveOnboarding = ::finish,
             showInstances = { showOnboarding("instances") },
         )
         onboarding = browser
@@ -221,7 +247,11 @@ class MainActivity : Activity() {
         returnOrigin = activeOrigin?.url
         returnAccount = selected?.accountId
         returnRoute = runtime?.restorableRoute()
-        root.post { if (!isDestroyed && activeOrigin != null) showOnboarding(if (start == "instances") "sheet-instances" else "runtime-account") }
+        root.post {
+            if (!isDestroyed && activeOrigin != null && onboarding == null) {
+                showOnboarding(if (start == "instances") "sheet-instances" else "runtime-account", coverRuntime = true)
+            }
+        }
         return true
     }
 
@@ -241,8 +271,12 @@ class MainActivity : Activity() {
             enableBridge = !directFixture || origin != fixtureBrowserMode,
             openExternal = ::openExternal,
             showUnsupportedSignIn = { toast(R.string.sign_in_with_email) },
-            showLoadFailure = { if (activeOrigin == origin) showFailure(R.string.cannot_open_instance) },
-            isActivityForeground = { isForeground },
+            showLoadFailure = {
+                if (activeOrigin == origin) {
+                    if (onboarding == null) showFailure(R.string.cannot_open_instance) else retireCoveredRuntime()
+                }
+            },
+            isActivityForeground = { isForeground && onboarding == null },
             requestRecordingPermission = ::requestRecordingPermission,
             documents = documents,
             setUnreadCount = ::setUnreadCount,
@@ -266,6 +300,7 @@ class MainActivity : Activity() {
         }
         accountButton?.let(column::addView)
         column.addView(browser.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        runtimeContainer = column
         root.addView(column)
         browser.load(route)
     }
@@ -284,8 +319,19 @@ class MainActivity : Activity() {
         val browser = runtime
         runtime = null
         if (browser != null) (browser.view.parent as? ViewGroup)?.removeView(browser.view)
-        root.removeAllViews()
+        runtimeContainer?.let(root::removeView)
+        runtimeContainer = null
         browser?.close()
+        if (onboarding == null) root.removeAllViews()
+    }
+
+    private fun retireCoveredRuntime() {
+        closeRuntime()
+        activeOrigin = null
+        selected = null
+        returnOrigin = null
+        returnRoute = null
+        returnAccount = null
     }
 
     private fun openExternal(url: String): Boolean {

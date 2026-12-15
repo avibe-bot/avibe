@@ -23,12 +23,16 @@ internal class MobileOnboardingView(
     private val onSelected: (InstanceSelection) -> Unit,
     private val openExternal: (String) -> Boolean,
     private val returnToRuntime: Boolean,
+    private val onAccountSettled: (JSONObject) -> Unit,
+    private val beforeLogout: () -> Unit,
+    private val leaveOnboarding: () -> Unit,
     private val showInstances: () -> Unit,
 ) {
     val view = WebView(activity)
     private var closed = false
     private var busy = false
     private var restored = false
+    private var handlingBack = false
 
     @SuppressLint("SetJavaScriptEnabled")
     fun open(fragment: String) {
@@ -85,12 +89,18 @@ internal class MobileOnboardingView(
                 else send(success(JSONObject().put("opened", openExternal(url))))
                 return@addWebMessageListener
             }
+            if (method == "session.logout") beforeLogout()
+            if (!returnToRuntime && method in setOf("app.returnToInstance", "app.dismiss")) {
+                send(error("runtime_unavailable"))
+                return@addWebMessageListener
+            }
             busy = true
             session.submit(method, params, canRestore && !restored && method == "session.bootstrap") { result ->
                 if (closed) return@submit
                 busy = false
                 result.fold(onSuccess = { answer ->
                     if (method == "session.bootstrap") restored = true
+                    (answer.result as? JSONObject)?.takeIf { it.has("status") }?.let(onAccountSettled)
                     send(success(answer.result))
                     answer.selection?.let { selected -> view.post { if (!closed) onSelected(selected) } }
                 }, onFailure = {
@@ -104,9 +114,22 @@ internal class MobileOnboardingView(
         view.loadUrl("$ORIGIN/mobile/mobile.html${if (fragment.isEmpty()) "" else "#$fragment"}")
     }
 
-    fun back(): Boolean {
-        if (busy || closed) return true
-        if (!returnToRuntime) return false
+    fun back() {
+        if (busy || closed || handlingBack) return
+        handlingBack = true
+        view.evaluateJavascript(PRESS_BACK) { handled ->
+            if (!closed) {
+                handlingBack = false
+                if (handled == "false" && !busy) leavePage()
+            }
+        }
+    }
+
+    private fun leavePage() {
+        if (!returnToRuntime) {
+            leaveOnboarding()
+            return
+        }
         busy = true
         session.submit("app.returnToInstance", JSONObject(), false) { result ->
             if (!closed) {
@@ -115,7 +138,6 @@ internal class MobileOnboardingView(
                 if (selected == null) showInstances() else onSelected(selected)
             }
         }
-        return true
     }
 
     fun close() {
@@ -140,6 +162,14 @@ internal class MobileOnboardingView(
     companion object {
         private const val ORIGIN = "https://appassets.androidplatform.net"
         private const val PORT = "avibeMobilePort"
+        private const val PRESS_BACK = """
+            (() => {
+                const back = document.querySelector('[data-mobile-back]');
+                if (!(back instanceof HTMLButtonElement)) return false;
+                if (!back.disabled) back.click();
+                return true;
+            })()
+        """
         private val HELP_LINKS = setOf(
             "https://avibe.bot/#install",
             "https://github.com/avibe-bot/avibe/blob/master/docs/INSTALL_FOR_AI.md",

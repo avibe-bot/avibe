@@ -11,7 +11,9 @@ internal class AccountError(val code: String, val retryAfter: Int? = null) : Exc
 /** Only the fixed account API uses the profile's control-plane cookies. Provider tokens stay native. */
 internal class MobileAccountTransport(private val cookies: CookieManager, private val fixture: Boolean) {
     private val control = if (fixture) "http://127.0.0.1:48652" else "https://avibe.bot"
-    private val provider = if (fixture) control else "https://mctppyrqmrjotgkrwdse.supabase.co"
+    private val providers = if (fixture) setOf(control) else setOf(
+        "https://auth.avibe.bot", "https://mctppyrqmrjotgkrwdse.supabase.co",
+    )
 
     fun discover(): JSONObject {
         val response = controlRequest("GET", "/api/mobile/session")
@@ -85,9 +87,8 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
     private fun providerRequest(path: String, body: JSONObject): Response {
         val config = controlRequest("GET", "/api/config/auth")
         config.requireSuccess()
-        if (WebOrigin.fromUrl(config.body.getString("supabase_url")) != WebOrigin.fromUrl(provider)) {
-            throw AccountError("network")
-        }
+        val address = config.body.getString("supabase_url")
+        val provider = accountProviderOrigin(address, providers) ?: throw AccountError("network")
         val key = config.body.getString("supabase_anon_key")
         if (key.isBlank()) throw AccountError("network")
         return request(provider + path, "POST", body, mapOf("apikey" to key, "Authorization" to "Bearer $key"), false)
