@@ -1860,3 +1860,72 @@ def test_real_repo_ui_path_python_tia_selects_sound_subset_for_pr5152_and_pr5144
     assert "tests/test_model_hub_runtime.py" not in pr5144_set
     assert "tests/test_api_save_config_merge.py" not in pr5144_set
     assert len(pr5144_plan.selected_files) < len(pr5152_plan.selected_files)
+
+
+def test_content_addressed_ast_cache_invalidates_on_in_place_edit_and_syntax_error(
+    tmp_path: Path,
+) -> None:
+    """In-place file edits at the same path immediately invalidate per-file AST caches."""
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "ui/src/components/Foo.tsx", "export const Foo = () => null;\n")
+    _write(repo, "core/leaf_a.py", "VAL = 1\n")
+    _write(repo, "core/leaf_b.py", "VAL = 2\n")
+    _write(repo, "tests/test_dynamic.py", "import core.leaf_a\ndef test_ok():\n    assert core.leaf_a.VAL == 1\n")
+
+    plan1 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf_b.py"),
+        repo_root=repo,
+    )
+    assert "tests/test_dynamic.py" not in plan1.selected_files
+
+    # Rewrite tests/test_dynamic.py in place to import core.leaf_b and read ui/src/components/Foo.tsx.
+    _write(
+        repo,
+        "tests/test_dynamic.py",
+        "from pathlib import Path\nimport core.leaf_b\n"
+        "def test_ok():\n    assert (Path(__file__).parents[1] / 'ui/src/components/Foo.tsx').exists()\n",
+    )
+    plan2 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf_b.py"),
+        repo_root=repo,
+    )
+    assert plan2.mode == "selected"
+    assert "tests/test_dynamic.py" in plan2.selected_files
+
+    ui_plan1 = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Foo.tsx"),
+        repo_root=repo,
+    )
+    assert ui_plan1.mode == "selected"
+    assert "tests/test_dynamic.py" in ui_plan1.selected_files
+
+    # Introducing a syntax error in place must fail closed on both paths (never served from cache).
+    _write(repo, "tests/test_dynamic.py", "def broken(:\n")
+    broken_py = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("core/leaf_b.py"),
+        repo_root=repo,
+    )
+    assert broken_py.mode == "full"
+    assert "AST dependency graph failed" in broken_py.reason
+
+    broken_ui = select_unit_tests(
+        mode="PR",
+        portfolio=True,
+        unit_job_route="run",
+        scope=_scope("ui/src/components/Foo.tsx"),
+        repo_root=repo,
+    )
+    assert broken_ui.mode == "full"
+    assert "UI AST dependency scan failed" in broken_ui.reason
