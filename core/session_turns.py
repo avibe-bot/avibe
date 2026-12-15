@@ -9450,6 +9450,28 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_write)
 
+    async def has_pending_inbox_cancellation_async(
+        self,
+        turn_id: str,
+        attempt_id: str,
+    ) -> bool:
+        """Return whether an accepted delivery for (turn_id, attempt_id) recorded inbox cancellation."""
+
+        if not turn_id or not attempt_id:
+            return False
+
+        def _query() -> bool:
+            if not self._durable_schema_available():
+                return False
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.has_pending_inbox_cancellation(
+                    conn,
+                    turn_id=turn_id,
+                    attempt_id=attempt_id,
+                )
+
+        return await asyncio.to_thread(_query)
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 

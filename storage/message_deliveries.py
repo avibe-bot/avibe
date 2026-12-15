@@ -2069,31 +2069,38 @@ def record_steer_inbox_cancellation(
     inbox_id: str | None = None,
     only_if_pending: bool = False,
 ) -> list[dict[str, Any]]:
-    """Record a crash-safe recoverable disposition for a cancelled accepted steer inbox item."""
+    """Record a crash-safe recoverable disposition for a cancelled accepted inbox item (start or steer)."""
     if disposition not in {"pending_delete", "undelivered_cancelled", "consumed"}:
         raise ValueError(f"unsupported steer inbox cancellation disposition: {disposition}")
     if not turn_id or not attempt_id:
         return []
+    turn = get_turn(conn, turn_id)
+    turn_start_attempt_id = str((turn or {}).get("start_attempt_id") or "").strip()
     rows = [
         dict(row)
         for row in conn.execute(
             select(message_deliveries)
             .where(message_deliveries.c.turn_id == turn_id)
-            .where(message_deliveries.c.turn_role == "steer")
+            .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
             .where(message_deliveries.c.state == "accepted")
         ).mappings().all()
     ]
     updated: list[dict[str, Any]] = []
     for row in rows:
         events = _history(row.get("delivery_history_json"))["events"]
-        matched_accepted = any(
-            isinstance(ev, dict)
-            and str(ev.get("kind") or "") == "steer"
-            and str(ev.get("outcome") or "") == "accepted"
-            and str(ev.get("turn_id") or "") == turn_id
-            and str(ev.get("attempt_id") or "") == attempt_id
-            for ev in events
-        )
+        if str(row.get("turn_role") or "") == "initial":
+            matched_accepted = bool(
+                turn_start_attempt_id and turn_start_attempt_id == attempt_id
+            )
+        else:
+            matched_accepted = any(
+                isinstance(ev, dict)
+                and str(ev.get("kind") or "") == "steer"
+                and str(ev.get("outcome") or "") == "accepted"
+                and str(ev.get("turn_id") or "") == turn_id
+                and str(ev.get("attempt_id") or "") == attempt_id
+                for ev in events
+            )
         if not matched_accepted:
             continue
         prior_cancel_events = [
@@ -2137,6 +2144,39 @@ def record_steer_inbox_cancellation(
         if saved is not None:
             updated.append(saved)
     return updated
+
+
+def has_pending_inbox_cancellation(
+    conn: Connection,
+    *,
+    turn_id: str,
+    attempt_id: str,
+) -> bool:
+    """Return True if an accepted delivery for (turn_id, attempt_id) recorded inbox cancellation."""
+    if not turn_id or not attempt_id:
+        return False
+    rows = conn.execute(
+        select(message_deliveries.c.delivery_history_json)
+        .where(message_deliveries.c.turn_id == turn_id)
+        .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
+        .where(message_deliveries.c.state == "accepted")
+    ).all()
+    for (raw_history,) in rows:
+        events = _history(raw_history)["events"]
+        cancel_events = [
+            ev
+            for ev in events
+            if isinstance(ev, dict)
+            and str(ev.get("kind") or "") == "steer_inbox_cancellation"
+            and str(ev.get("turn_id") or "") == turn_id
+            and str(ev.get("attempt_id") or "") == attempt_id
+        ]
+        if cancel_events and str(cancel_events[-1].get("disposition") or "") in {
+            "pending_delete",
+            "undelivered_cancelled",
+        }:
+            return True
+    return False
 
 
 def mark_attempt_receipt(

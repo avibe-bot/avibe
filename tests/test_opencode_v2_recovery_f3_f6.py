@@ -3438,3 +3438,274 @@ def test_r3_5490_item4_dead_v1_unwritten_steer_requeues_without_stalling_session
             assert final_steer is not None and final_steer["state"] in {"queued", "claimed"}
 
     asyncio.run(_run())
+
+
+def test_r3_accepted_inbox_only_start_crash_after_delete_resumes_interrupted_settlement(
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: When an inbox-only start is already durably accepted (Turn 'active'),
+    restore persists pending_delete BEFORE DELETE /inbox/:id. If a crash or transient
+    history-read failure occurs after DELETE, the next restore (now seeing empty
+    /inbox and empty /message) recognizes the recorded cancellation intent, finalizes
+    undelivered_cancelled, settles the Turn as interrupted with the explicit resend
+    notice, and retires the poll instead of wedging in missing_start forever.
+
+    Regression: Without pre-DELETE intent on accepted starts, retry after DELETE
+    entered missing_start -> reconcile_start_attempt_not_written refused -> poll
+    wedged forever blocking subsequent turns.
+    Gap: Existing inbox-only start test only covered unaccepted ('starting') starts.
+    """
+    import json
+    from sqlalchemy import update
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_r3_acc_start_retry_1"
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir="/tmp/work")
+        )
+        init_del = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_init_asr_1",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="accepted inbox only start",
+            ),
+            dispatch_text="accepted inbox only start",
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[init_del],
+            dispatch_text="accepted inbox only start",
+        ) is not None
+        turn_row = delivery_store.get_turn(conn, turn_id)
+        assert turn_row is not None
+        start_attempt_id = str(turn_row["start_attempt_id"])
+        start_inbox_id = "msg_" + start_attempt_id.removeprefix("atm_")
+
+    inbox_state = [
+        {"id": start_inbox_id, "payload": {"metadata": {"avibeAttempt": start_attempt_id}}}
+    ]
+    pre_delete_dispositions: list[str] = []
+    fail_next_message_read = False
+
+    async def _message_handler(_req: web.Request) -> web.Response:
+        nonlocal fail_next_message_read
+        if fail_next_message_read:
+            fail_next_message_read = False
+            return web.Response(status=500, text="crash after accepted start delete")
+        return web.json_response({"data": [], "cursor": {}})
+
+    async def _delete_inbox(request: web.Request) -> web.Response:
+        nonlocal fail_next_message_read
+        with engine.connect() as conn:
+            row = delivery_store.get_delivery(conn, "del_init_asr_1")
+        events = json.loads(row["delivery_history_json"])["events"] if row else []
+        pre_delete_dispositions.extend(
+            str(ev.get("disposition"))
+            for ev in events
+            if ev.get("kind") == "steer_inbox_cancellation"
+        )
+        iid = request.match_info["inbox_id"]
+        inbox_state[:] = [item for item in inbox_state if item.get("id") != iid]
+        fail_next_message_read = True
+        return web.Response(status=204)
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_asr_1/message", _message_handler),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_asr_1/inbox", lambda _r: web.json_response({"data": list(inbox_state)})),
+            ("DELETE", "/api/session/oc_asr_1/inbox/{inbox_id}", _delete_inbox),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_fresh_rep") as client:
+            poll = _make_poll(
+                opencode_session_id="oc_asr_1",
+                base_session_id=session_id,
+                generation_id="ocg_dead_orig",
+                attempt_id=start_attempt_id,
+                logical_turn_id=turn_id,
+            )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+            h = _build_restore_harness({"oc_asr_1": poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+            # Materialize start acceptance so Turn is 'active' before restore runs.
+            assert await h.agent._reconcile_readonly_start_acceptance(
+                poll,
+                logical_turn_id=turn_id,
+                start_attempt_id=start_attempt_id,
+                start_attempt_found=True,
+            )
+
+            # Pass 1 records pending_delete before DELETE, then hits transient 500 -> deferred.
+            assert await h.agent.restore_active_polls() == 0
+            assert pre_delete_dispositions == ["pending_delete"]
+            assert inbox_state == []
+            assert h.removed == []
+
+            # Pass 2 sees empty inbox & history -> resumes interrupted settlement via recorded intent.
+            assert await h.agent.restore_active_polls() == 0
+            assert h.removed == ["oc_asr_1"]
+            assert h.results_emitted == []
+            assert len(h.failures_emitted) == 1
+            assert "cancelled" in str(h.failures_emitted[0])
+
+            with engine.connect() as conn:
+                final_turn = delivery_store.get_turn(conn, turn_id)
+                final_init = delivery_store.get_delivery(conn, "del_init_asr_1")
+            assert final_turn is not None and final_turn["state"] == "terminal"
+            assert final_init is not None and final_init["state"] == "accepted"
+            cancel_events = [
+                ev
+                for ev in json.loads(final_init["delivery_history_json"])["events"]
+                if ev.get("kind") == "steer_inbox_cancellation"
+            ]
+            assert [ev["disposition"] for ev in cancel_events] == [
+                "pending_delete",
+                "undelivered_cancelled",
+            ]
+
+    asyncio.run(_run())
+
+
+def test_r3_explicit_stop_serializes_with_initial_prompt_async_both_ways() -> None:
+    """Contract: Explicit Stop serializes with initial prompt_async via _PromptDispatchFence:
+    (1) Stop arriving before prompt_async starts blocks dispatch (no orphan native run)
+        and cancels local setup cleanly without calling abort_session.
+    (2) Stop arriving while prompt_async is in flight waits for prompt_async to finish,
+        then calls abort_session strictly after prompt_async; succeeds -> cancels task,
+        declined (False) -> refuses without cancelling task (no false stopped).
+
+    Regression: Moving cancellation after abort_session without fencing initial dispatch
+    allowed Stop's abort RPC to finish before prompt_async was submitted, leaving an
+    orphan native run without polling.
+    Gap: Existing Stop tests only exercised Stop after _steering_states was registered.
+    """
+    from modules.agents.opencode.agent import OpenCodeAgent, _PromptDispatchFence
+
+    async def _run() -> None:
+        # Way 1: Stop arrives BEFORE prompt_async starts.
+        agent1 = object.__new__(OpenCodeAgent)
+        agent1._steering_states = {}
+        agent1._prompt_dispatch_fences = {}
+        agent1._user_stopped_sessions = set()
+        agent1._session_generations = {}
+        events1: list[str] = []
+        setup_ready = asyncio.Event()
+        proceed_to_prompt = asyncio.Event()
+
+        class _Server1:
+            async def abort_session(self, _sid: str, _dir: str) -> bool:
+                events1.append("abort")
+                return True
+
+        agent1._session_generations["ses_pre"] = _Server1()
+
+        async def _turn_pre() -> None:
+            fence = _PromptDispatchFence(task=asyncio.current_task())
+            agent1._prompt_dispatch_fences["ses_pre"] = fence
+            setup_ready.set()
+            await proceed_to_prompt.wait()
+            async with fence.lock:
+                if fence.stopped:
+                    raise asyncio.CancelledError()
+                fence.dispatched = True
+                events1.append("prompt_async")
+
+        task1 = asyncio.create_task(_turn_pre())
+        await setup_ready.wait()
+        stopped1 = await agent1._abort_active_request(
+            "ses_pre", task1, ("oc_1", "/tmp", "k1"), explicit_stop=True
+        )
+        proceed_to_prompt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+        assert stopped1 is True
+        assert "ses_pre" in agent1._user_stopped_sessions
+        assert events1 == []  # Neither abort nor orphan prompt_async ran.
+
+        # Way 2a: Stop arrives WHILE prompt_async is in flight, abort succeeds.
+        for abort_ok in (True, False):
+            agent2 = object.__new__(OpenCodeAgent)
+            agent2._steering_states = {}
+            agent2._prompt_dispatch_fences = {}
+            agent2._user_stopped_sessions = set()
+            agent2._session_generations = {}
+            events2: list[str] = []
+            prompt_entered = asyncio.Event()
+            release_prompt = asyncio.Event()
+            after_prompt_done = asyncio.Event()
+
+            class _Server2:
+                async def abort_session(self, _sid: str, _dir: str) -> bool:
+                    events2.append("abort")
+                    return abort_ok
+
+            agent2._session_generations["ses_mid"] = _Server2()
+
+            async def _turn_mid() -> str:
+                fence = _PromptDispatchFence(task=asyncio.current_task())
+                agent2._prompt_dispatch_fences["ses_mid"] = fence
+                async with fence.lock:
+                    if fence.stopped:
+                        raise asyncio.CancelledError()
+                    fence.dispatched = True
+                    events2.append("prompt_start")
+                    prompt_entered.set()
+                    await release_prompt.wait()
+                    events2.append("prompt_end")
+                after_prompt_done.set()
+                await asyncio.sleep(0.05)
+                return "survived"
+
+            task2 = asyncio.create_task(_turn_mid())
+            await prompt_entered.wait()
+            stop_task = asyncio.create_task(
+                agent2._abort_active_request(
+                    "ses_mid", task2, ("oc_2", "/tmp", "k2"), explicit_stop=True
+                )
+            )
+            await asyncio.sleep(0.02)
+            assert not stop_task.done()  # Serialized behind in-flight prompt_async.
+            release_prompt.set()
+            stopped2 = await stop_task
+            assert events2 == ["prompt_start", "prompt_end", "abort"]
+            if abort_ok:
+                assert stopped2 is True
+                assert "ses_mid" in agent2._user_stopped_sessions
+                with pytest.raises(asyncio.CancelledError):
+                    await task2
+            else:
+                assert stopped2 is False
+                assert "ses_mid" not in agent2._user_stopped_sessions
+                assert await task2 == "survived"
+
+    asyncio.run(_run())

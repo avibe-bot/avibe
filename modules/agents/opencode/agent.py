@@ -217,6 +217,16 @@ def _log_lifecycle_failure(task: asyncio.Task) -> None:
 
 
 @dataclass
+@dataclass
+class _PromptDispatchFence:
+    """Per-turn fence serializing initial prompt_async submission with explicit Stop."""
+
+    task: asyncio.Task
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    dispatched: bool = False
+    stopped: bool = False
+
+
 class _TurnGeneration:
     """The binding that keeps a turn's generation alive until the turn settles."""
 
@@ -872,6 +882,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         self._user_stopped_sessions: set[str] = set()
         self._session_last_activity: Dict[str, float] = {}
         self._steering_states: Dict[str, _OpenCodeSteerState] = {}
+        self._prompt_dispatch_fences: Dict[str, _PromptDispatchFence] = {}
         self._restored_poll_servers: Dict[asyncio.Task, _SteeringAwareOpenCodeServer] = {}
         # Request tasks already settling, interrupted by a forced refresh or in
         # their own cleanup. A forced refresh never cancels these again, and a
@@ -1701,6 +1712,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 state = self._steering_states.get(request.base_session_id)
                 if state is not None and state.task is asyncio.current_task():
                     self._steering_states.pop(request.base_session_id, None)
+                fences = getattr(self, "_prompt_dispatch_fences", None)
+                fence = fences.get(request.base_session_id) if fences is not None else None
+                if fence is not None and fence.task is asyncio.current_task():
+                    fences.pop(request.base_session_id, None)
                 self._session_generations.pop(request.base_session_id, None)
             await self._release_binding(turn.binding)
 
@@ -1833,6 +1848,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._remove_ack_reaction(request)
             return
 
+        dispatch_fence: _PromptDispatchFence | None = None
         try:
             self._session_manager.set_request_session(
                 request.base_session_id,
@@ -1844,6 +1860,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.base_session_id,
                 _target_agent_session_id(request),
             )
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                dispatch_fence = _PromptDispatchFence(task=current_task)
+                fences = getattr(self, "_prompt_dispatch_fences", None)
+                if fences is None:
+                    fences = {}
+                    self._prompt_dispatch_fences = fences
+                fences[request.base_session_id] = dispatch_fence
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError):
                 await self._finish_prestart_cancellation(request)
@@ -2128,19 +2152,24 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
             active_poll_persisted = True
             prompt_text = self.render_input(prompt_text, getattr(request, "input_metadata", None))
-            mark_backend_dispatch_attempted(request.context)
-            native_start_phase = "may_have_written"
-            await server.prompt_async(
-                session_id=session_id,
-                directory=request.working_path,
-                text=prompt_text,
-                attempt_id=start_attempt_id or None,
-                agent=agent_to_use,
-                model=model_dict,
-                reasoning_effort=reasoning_effort,
-                system=system_prompt_injection,
-                tools={"question": False, "skill": False},
-            )
+            async with dispatch_fence.lock if dispatch_fence is not None else nullcontext():
+                if dispatch_fence is not None and dispatch_fence.stopped:
+                    raise asyncio.CancelledError()
+                if dispatch_fence is not None:
+                    dispatch_fence.dispatched = True
+                mark_backend_dispatch_attempted(request.context)
+                native_start_phase = "may_have_written"
+                await server.prompt_async(
+                    session_id=session_id,
+                    directory=request.working_path,
+                    text=prompt_text,
+                    attempt_id=start_attempt_id or None,
+                    agent=agent_to_use,
+                    model=model_dict,
+                    reasoning_effort=reasoning_effort,
+                    system=system_prompt_injection,
+                    tools={"question": False, "skill": False},
+                )
             from core.skill_observability import accept_catalog
 
             accept_catalog(self.controller, request.context, skill_catalog_sink[0] if skill_catalog_sink else None, backend="opencode")
@@ -2204,6 +2233,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 ),
             )
             self._steering_states[request.base_session_id] = steer_state
+            fences = getattr(self, "_prompt_dispatch_fences", None)
+            if (
+                dispatch_fence is not None
+                and fences is not None
+                and fences.get(request.base_session_id) is dispatch_fence
+            ):
+                fences.pop(request.base_session_id, None)
             self.mark_runtime_turn_started(
                 request.context,
                 activation_identity=activation_identity,
@@ -2910,13 +2946,29 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         state = self._steering_states.get(base_session_id)
         if state is not None and state.task is not task:
             state = None
+        fences = getattr(self, "_prompt_dispatch_fences", None)
+        dispatch_fence = fences.get(base_session_id) if fences is not None else None
+        if dispatch_fence is not None and dispatch_fence.task is not task:
+            dispatch_fence = None
+        guard_lock = (
+            state.lock
+            if state is not None
+            else (dispatch_fence.lock if dispatch_fence is not None else None)
+        )
 
-        # Serialize the RPC with polling and steering. A failed user Stop must
-        # leave both open. Replacement and clear still own teardown unconditionally.
-        async with state.lock if state is not None else nullcontext():
+        # Serialize the RPC with polling, steering, and initial prompt_async
+        # dispatch. A failed user Stop must leave both open. Replacement and
+        # clear still own teardown unconditionally.
+        async with guard_lock if guard_lock is not None else nullcontext():
+            if state is None:
+                current_state = self._steering_states.get(base_session_id)
+                if current_state is not None and current_state.task is task:
+                    state = current_state
             if not explicit_stop:
                 if state is not None:
                     state.closing = True
+                if dispatch_fence is not None:
+                    dispatch_fence.stopped = True
                 if request_session and server is not None:
                     await server.abort_session(request_session[0], request_session[1])
                 return True
@@ -2924,6 +2976,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if _task_is_stopping(task) or (state is not None and state.closing):
                 return False
             if request_session:
+                if (
+                    state is None
+                    and dispatch_fence is not None
+                    and not dispatch_fence.dispatched
+                ):
+                    if dispatch_fence.stopped:
+                        return False
+                    dispatch_fence.stopped = True
+                    if not task.cancel():
+                        return False
+                    self._user_stopped_sessions.add(base_session_id)
+                    return True
                 if server is None or not await server.abort_session(request_session[0], request_session[1]):
                     return False
                 if _task_is_stopping(task) or (state is not None and state.closing):
@@ -2934,6 +2998,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if not task.cancel():
                 return False
             self._user_stopped_sessions.add(base_session_id)
+            if dispatch_fence is not None:
+                dispatch_fence.stopped = True
             if state is not None:
                 state.closing = True
             return True
@@ -3293,6 +3359,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 await self._release_binding(binding)
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
+                        inbox_only_start_cancelled = False
+                        record_cancel_fn = getattr(
+                            self.controller.session_turns,
+                            "record_accepted_steer_inbox_cancellation_async",
+                            None,
+                        )
+                        has_pending_cancel_fn = getattr(
+                            self.controller.session_turns,
+                            "has_pending_inbox_cancellation_async",
+                            None,
+                        )
                         if missing_start:
                             if server is not None:
                                 try:
@@ -3348,19 +3425,34 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     await self._release_binding(binding)
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
-                            if await self._retire_missing_restored_poll(
-                                poll_info,
-                                binding=binding,
-                                server=server,
-                                start_attempt_id=start_attempt_id,
-                                logical_turn_id=logical_turn_id,
-                                clear_run_marker=not readonly_replacement,
+                            if (
+                                readonly_replacement
+                                and logical_turn_id
+                                and start_attempt_id
+                                and callable(has_pending_cancel_fn)
+                                and await has_pending_cancel_fn(logical_turn_id, start_attempt_id)
                             ):
-                                await self._remove_active_poll_off_loop(session_id)
-                            continue
-                        inbox_only_start_cancelled = False
+                                if callable(record_cancel_fn):
+                                    await record_cancel_fn(
+                                        logical_turn_id,
+                                        start_attempt_id,
+                                        disposition="undelivered_cancelled",
+                                    )
+                                inbox_only_start_cancelled = True
+                            else:
+                                if await self._retire_missing_restored_poll(
+                                    poll_info,
+                                    binding=binding,
+                                    server=server,
+                                    start_attempt_id=start_attempt_id,
+                                    logical_turn_id=logical_turn_id,
+                                    clear_run_marker=not readonly_replacement,
+                                ):
+                                    await self._remove_active_poll_off_loop(session_id)
+                                continue
                         if (
-                            readonly_replacement
+                            not inbox_only_start_cancelled
+                            and readonly_replacement
                             and server_protocol == PROTOCOL_V2
                             and start_in_inbox_id is not None
                         ):
@@ -3370,6 +3462,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 await self._release_binding(binding)
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
+                            turn_status = await self._read_durable_turn_status(logical_turn_id)
+                            start_already_accepted = (
+                                turn_status is not None and turn_status[0] == "active"
+                            )
+                            if start_already_accepted and callable(record_cancel_fn):
+                                await record_cancel_fn(
+                                    logical_turn_id,
+                                    start_attempt_id,
+                                    disposition="pending_delete",
+                                    inbox_id=start_in_inbox_id,
+                                )
                             try:
                                 await cancel_inbox(
                                     poll_info.opencode_session_id,
@@ -3413,11 +3516,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 is not None
                             )
                             if consumed_start or still_in_inbox:
+                                if consumed_start and start_already_accepted and callable(record_cancel_fn):
+                                    await record_cancel_fn(
+                                        logical_turn_id,
+                                        start_attempt_id,
+                                        disposition="consumed",
+                                        inbox_id=start_in_inbox_id,
+                                        only_if_pending=True,
+                                    )
                                 await self._release_binding(binding)
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
-                            turn_status = await self._read_durable_turn_status(logical_turn_id)
-                            if turn_status is None or turn_status[0] == "starting":
+                            if not start_already_accepted and (
+                                turn_status is None or turn_status[0] == "starting"
+                            ):
                                 if await self._retire_missing_restored_poll(
                                     poll_info,
                                     binding=binding,
@@ -3428,6 +3540,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 ):
                                     await self._remove_active_poll_off_loop(session_id)
                                 continue
+                            if callable(record_cancel_fn):
+                                await record_cancel_fn(
+                                    logical_turn_id,
+                                    start_attempt_id,
+                                    disposition="undelivered_cancelled",
+                                    inbox_id=start_in_inbox_id,
+                                )
                             inbox_only_start_cancelled = True
                         try:
                             start_reconciled = (
