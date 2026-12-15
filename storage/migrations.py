@@ -233,6 +233,7 @@ HEAD_TABLES = (
         "session_prompt_overrides",
         "device_channel_link_kinds",
         "browser_handover_requests",
+        "browser_account_links",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
