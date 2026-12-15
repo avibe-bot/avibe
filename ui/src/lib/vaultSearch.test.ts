@@ -30,6 +30,30 @@ describe('Vault metadata search (literal, case-insensitive AND)', () => {
     expect(matchesVaultQuery(keypair, vaultSearchTerms('keypair secp256k1 签名密钥 标准档'), ['签名密钥', '标准档'])).toBe(true);
   });
 
+  it('matches only server-offered Bitcoin addresses on ordinary signing keys', () => {
+    const signing_addresses = {
+      eth: '0xABC123',
+      btc_taproot: 'bc1pkeytaproot',
+      btc_segwit: 'bc1qkeysegwit',
+      btc_legacy: '1KeyLegacy',
+      solana: 'SolKey1',
+    };
+    const allOffered = { ...secret, kind: 'keypair', signing_addresses, bitcoin_address_types: ['p2pkh', 'p2wpkh', 'p2tr'] as const };
+    for (const term of ['0xabc123', 'bc1pkeytaproot', 'bc1qkeysegwit', '1keylegacy', 'solkey1']) {
+      expect(matchesVaultQuery(allOffered as unknown as VaultSecret, [term], [])).toBe(true);
+    }
+    for (const restricted of [
+      { ...secret, kind: 'keypair', signing_addresses, bitcoin_address_types: ['p2tr'] as const },
+      { ...secret, kind: 'keypair', signing_addresses },
+    ]) {
+      expect(matchesVaultQuery(restricted as unknown as VaultSecret, ['bc1pkeytaproot'], [])).toBe(true);
+      expect(matchesVaultQuery(restricted as unknown as VaultSecret, ['0xabc123'], [])).toBe(true);
+      expect(matchesVaultQuery(restricted as unknown as VaultSecret, ['solkey1'], [])).toBe(true);
+      expect(matchesVaultQuery(restricted as unknown as VaultSecret, ['bc1qkeysegwit'], [])).toBe(false);
+      expect(matchesVaultQuery(restricted as unknown as VaultSecret, ['1keylegacy'], [])).toBe(false);
+    }
+  });
+
   it('searches field labels and value-free record references, including the default alias', () => {
     const login = { ...secret, name: 'GITHUB_LOGIN', default_field: 'password', fields: ['password', 'username'] };
     expect(matchesVaultQuery(login, vaultSearchTerms('password'), [])).toBe(true);
