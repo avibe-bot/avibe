@@ -44,7 +44,13 @@ from storage.agent_session_rows import (
     session_openable_in_chat,
     unchanged_text,
 )
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine, retry_sqlite_write
+from storage.db import (
+    SqliteInvalidationProbe,
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+    retry_sqlite_write,
+)
 from storage.migrations import (
     background_tables_ready,
     ensure_background_indexes,
@@ -1994,17 +2000,20 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             if not background_tables_ready(self.db_path):
                 initialize_background_tables(self.db_path)
             ensure_background_indexes(self.db_path)
-        factory = create_sqlite_engine if track_changes else get_cached_sqlite_engine
+        self._owns_engine = is_migration_lock_held_by_current_thread(self.db_path)
+        factory = create_sqlite_engine if self._owns_engine else get_cached_sqlite_engine
         self.engine = factory(self.db_path, read_only=read_only)
         try:
             self._probe = SqliteInvalidationProbe(self.engine) if track_changes else None
         except BaseException:
-            self.engine.dispose()
+            if self._owns_engine:
+                self.engine.dispose()
             raise
 
     def close(self) -> None:
         if self._probe is not None:
             self._probe.close()
+        if self._owns_engine:
             self.engine.dispose()
 
     def maybe_reload(self) -> bool:

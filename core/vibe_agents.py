@@ -29,7 +29,12 @@ from modules.agents.catalog import (
     is_builtin_backend,
 )
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
-from storage.db import SqliteInvalidationProbe, create_sqlite_engine, get_cached_sqlite_engine
+from storage.db import (
+    SqliteInvalidationProbe,
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+)
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
@@ -767,19 +772,22 @@ class VibeAgentStore:
                 ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
             else:
                 run_migrations(self.db_path)
-        factory = create_sqlite_engine if track_changes else get_cached_sqlite_engine
+        self._owns_engine = is_migration_lock_held_by_current_thread(self.db_path)
+        factory = create_sqlite_engine if self._owns_engine else get_cached_sqlite_engine
         self.engine = factory(self.db_path, read_only=read_only)
-        if not read_only:
-            self.prefill_missing_models()
         try:
+            if not read_only:
+                self.prefill_missing_models()
             self._probe = SqliteInvalidationProbe(self.engine) if track_changes else None
         except BaseException:
-            self.engine.dispose()
+            if self._owns_engine:
+                self.engine.dispose()
             raise
 
     def close(self) -> None:
         if self._probe is not None:
             self._probe.close()
+        if self._owns_engine:
             self.engine.dispose()
 
     def maybe_reload(self) -> bool:
