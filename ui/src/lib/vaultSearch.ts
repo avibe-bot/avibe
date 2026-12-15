@@ -1,4 +1,5 @@
 import type { VaultSecret } from '../context/ApiContext';
+import { offeredBitcoinTypes } from './bitcoinAddressTypes';
 import { partitionTags } from './vaultTags';
 import { vaultDefaultField, vaultFieldNames } from './vaultFields';
 
@@ -20,8 +21,12 @@ export function matchesVaultQuery(secret: VaultSecret, terms: readonly string[],
     ...(Array.isArray(secret.policy.allowed_hosts) ? secret.policy.allowed_hosts : []),
     auth?.type, auth?.name,
     ...Object.values(secret.signing_addresses ?? {}),
-    // A seed-phrase wallet is found by any enabled account's name or address.
-    ...(secret.accounts ?? []).flatMap((account) => [account.name, account.eth, account.btc_taproot, account.solana]),
+    // A seed-phrase wallet is found by any enabled account's name or offered addresses.
+    ...(secret.accounts ?? []).flatMap((account) => {
+      const bitcoin = { p2tr: account.btc_taproot, p2wpkh: account.btc_segwit, p2pkh: account.btc_legacy };
+      const btcAddresses = offeredBitcoinTypes(account.bitcoin_address_types ?? ['p2tr'], bitcoin).map((type) => bitcoin[type]);
+      return [account.name, account.eth, ...btcAddresses, account.solana];
+    }),
   ].filter((value): value is string => typeof value === 'string').join(' ').toLowerCase();
   return terms.every((term) => text.includes(term));
 }

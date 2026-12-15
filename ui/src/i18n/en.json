@@ -8229,7 +8229,7 @@
         "passphraseFolded": "Most wallets don’t use one",
         "passphraseHint": "Only if your old wallet used one. A wrong passphrase gives no error, just different addresses, so check them below.",
         "previewTitle": "Compare with your old wallet’s first account",
-        "previewHint": "MetaMask’s Account 1 and Phantom’s first account show the same EVM and Solana addresses. The Taproot address shows only in wallets that support Taproot, such as Phantom."
+        "previewHint": "MetaMask’s Account 1 shows the same EVM address; Phantom’s first account shows the same EVM, SegWit BTC and Solana addresses. Switch the BTC type to compare Taproot or Legacy."
       },
       "avaultOld": "Seed phrase wallets need avault {{version}} or later; {{installed}} is installed.",
       "avaultOldHint": "Update, then come back to save; what you entered stays. Your existing keys are unaffected.",

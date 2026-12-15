@@ -13,6 +13,7 @@ import { cn, copyTextToClipboard } from '@/lib/utils';
 import { Button } from './button';
 import { Input } from './input';
 import { SigningAddressRow } from './signing-address-list';
+import { offeredBitcoinTypes } from '@/lib/bitcoinAddressTypes';
 import { BtcAddressRow } from './btc-address-row';
 import type { BitcoinAddressType } from '@/context/ApiContext';
 import { InfoHint } from './info-hint';
@@ -212,14 +213,18 @@ export function HdAccountAddressList({ account, types, hint = true }: {
   hint?: boolean;
 }) {
   const { t } = useTranslation();
+  // An account the server has not prepared lists no types: Taproot only, never inferred.
+  const btcTypes = types ?? account.bitcoin_address_types ?? ['p2tr'];
+  const btcAddresses = { p2tr: account.btc_taproot, p2wpkh: account.btc_segwit, p2pkh: account.btc_legacy };
+  const offered = offeredBitcoinTypes(btcTypes, btcAddresses);
+  const showTaprootHint = hint && offered.length === 1 && offered[0] === 'p2tr';
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <SigningAddressRow label={t('vaults.addresses.eth')} value={account.eth} labelClassName="sm:w-[104px]" />
       <BtcAddressRow
-        // An account the server has not prepared lists no types: Taproot only, never inferred.
-        types={types ?? account.bitcoin_address_types ?? ['p2tr']}
-        addresses={{ p2tr: account.btc_taproot, p2wpkh: account.btc_segwit, p2pkh: account.btc_legacy }}
-        singleHint={hint ? <InfoHint hover content={t('vaults.hd.btcTaprootInfo')} label={t('vaults.dialog.moreInfo')} /> : undefined}
+        types={btcTypes}
+        addresses={btcAddresses}
+        singleHint={showTaprootHint ? <InfoHint hover content={t('vaults.hd.btcTaprootInfo')} label={t('vaults.dialog.moreInfo')} /> : undefined}
       />
       <SigningAddressRow label={t('vaults.addresses.solana')} value={account.solana} labelClassName="sm:w-[104px]" />
     </div>
@@ -390,7 +395,7 @@ export function HdImportFields({
             {t('vaults.hd.import.previewTitle')}
           </span>
           {/* Before saving: the three types a new wallet gets, all derived here from these words. */}
-          <HdAccountAddressList account={preview} types={['p2tr', 'p2wpkh', 'p2pkh']} />
+          <HdAccountAddressList account={preview} types={['p2wpkh', 'p2tr', 'p2pkh']} />
           <span className="text-[11px] leading-snug text-muted">{t('vaults.hd.import.previewHint')}</span>
         </div>
       ) : null}
