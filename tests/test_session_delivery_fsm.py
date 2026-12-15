@@ -424,11 +424,15 @@ def _configure_activation_owner(
     )
 
 
-def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
+def test_hfr_137_opencode_turn_claim_that_loses_to_cleanup_during_write_is_compensated(
     managers,
     monkeypatch,
 ) -> None:
-    """HFR-137: the Turn owner commits before shared-server cleanup observes it."""
+    """HFR-137, #2655: an off-loop Turn claim never holds the activation boundary
+    across SQLite I/O, so a shared-server cleanup that starts meanwhile retires
+    the generation immediately instead of blocking the loop. When the claim lands,
+    its post-commit confirm observes retirement, compensates the Turn back to
+    queued, and starts nothing on the retired generation."""
 
     manager, _other, engine, engine_b, starts = managers
     with engine.begin() as conn:
@@ -442,18 +446,14 @@ def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
     _configure_activation_owner(manager, registry, identity)
     claim_entered = threading.Event()
     allow_claim = threading.Event()
-    retire_started = threading.Event()
-    order: list[str] = []
     retired: list[bool] = []
     delivered: list = []
     original_claim = delivery_store.claim_start_batch
 
     def claim_with_barrier(*args, **kwargs):
         result = original_claim(*args, **kwargs)
-        order.append("claim-written")
         claim_entered.set()
         assert allow_claim.wait(timeout=2)
-        order.append("claim-returned")
         return result
 
     monkeypatch.setattr(delivery_store, "claim_start_batch", claim_with_barrier)
@@ -473,10 +473,7 @@ def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
         )
 
     def retire() -> None:
-        retire_started.set()
-
         def final_predicate() -> bool:
-            order.append("cleanup-snapshot")
             with engine_b.connect() as conn:
                 return delivery_store.active_turn(conn, "ses_fsm") is None
 
@@ -487,17 +484,61 @@ def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
     admission_thread.start()
     assert claim_entered.wait(timeout=2)
     retirement_thread.start()
-    assert retire_started.wait(timeout=2)
+    # Cleanup retires immediately without waiting for the off-loop write.
+    retirement_thread.join(timeout=2)
+    assert not retirement_thread.is_alive()
+    assert retired == [True]
+
     allow_claim.set()
     admission_thread.join(timeout=2)
-    retirement_thread.join(timeout=2)
-
     assert not admission_thread.is_alive()
-    assert not retirement_thread.is_alive()
-    assert retired == [False]
-    assert order == ["claim-written", "claim-returned", "cleanup-snapshot"]
-    assert delivered[0].state == "claimed"
-    assert starts == [(delivered[0].turn_id, "OpenCode prompt")]
+
+    assert delivered[0].state == "queued"
+    assert delivered[0].turn_id is None
+    assert starts == []
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm") is None
+    rows = _rows(engine)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "queued"
+    assert rows[0]["turn_id"] is None
+
+
+def test_hfr_137_opencode_turn_claim_confirmed_before_cleanup_blocks_retirement(
+    managers,
+) -> None:
+    """HFR-137, #2655: a Turn claim confirmed while its generation is live stands,
+    so a subsequent graceful shared-server cleanup sees the active Turn and declines."""
+
+    manager, _other, engine, engine_b, starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_backend="opencode", agent_variant="opencode")
+        )
+    registry = RuntimeActivationRegistry()
+    identity = registry.attach("opencode", "http://127.0.0.1:4096")
+    _configure_activation_owner(manager, registry, identity)
+
+    delivered = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="OpenCode prompt",
+            ),
+            context=_context(),
+        )
+    )
+
+    def final_predicate() -> bool:
+        with engine_b.connect() as conn:
+            return delivery_store.active_turn(conn, "ses_fsm") is None
+
+    assert registry.retire_if_current(identity, final_predicate) is False
+    assert delivered.state == "claimed"
+    assert starts == [(delivered.turn_id, "OpenCode prompt")]
 
 
 def test_hfr_137_opencode_cleanup_first_preserves_queued_turn_owner(
@@ -8680,10 +8721,13 @@ def test_stale_send_now_does_not_mutate_the_deferred_queue(managers) -> None:
     replacement_turn_id, replacement_context = asyncio.run(
         _activate(manager, text="replacement turn", priority="p1")
     )
-    manager._observe_active_delivery_turn = lambda _session_id: (
-        old_turn,
-        (old_turn_id, f"native-{old_turn_id}"),
-    )
+    async def _observe_stale_turn(_session_id: str):
+        return (
+            old_turn,
+            (old_turn_id, f"native-{old_turn_id}"),
+        )
+
+    manager._observe_active_delivery_turn_async = _observe_stale_turn
 
     result = asyncio.run(
         manager.deliver(
