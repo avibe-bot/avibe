@@ -2122,6 +2122,17 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     assert test_rust_step.get("timeout-minutes") == 20
     assert "run_desktop_main_flow_smoke.py" not in (test_rust_step.get("run") or "")
 
+    # Desktop crate builds only the `rlib` consumed by desktop binaries, probes,
+    # and tests; mobile-only `staticlib`/`cdylib` targets would archive and link
+    # the full dependency graph on every `avibe_desktop_lib` build.
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+    tauri_manifest = tomllib.loads((ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))
+    assert tauri_manifest["lib"]["name"] == "avibe_desktop_lib"
+    assert tauri_manifest["lib"]["crate-type"] == ["rlib"]
+
     # Every --all-features test/build invocation stays on the unified workspace
     # feature graph rather than recompiling a single `-p` package.
     all_features_cmds = [
@@ -3149,6 +3160,7 @@ exit 0''',
         step_env = {**leg_env, "HARNESS_STEP": step_name}
         for key, raw_val in (step.get("env") or {}).items():
             val = str(raw_val).replace("${{ github.workspace }}", str(ws))
+            val = val.replace("${{ matrix.os }}", matrix_os)
             py_rel = "Scripts/python.exe" if runner_os == "Windows" else "bin/python"
             val = val.replace(
                 "${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}",
@@ -3232,6 +3244,7 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
         workbench_build = find_indices(records, lambda r: r["tool"] == "node" and r["cwd"] == "ui" and r["argv"] == ["node_modules/vite/bin/vite.js", "build"])
         test_i18n = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "test:i18n"])
         test_bootstrap = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "test:bootstrap"])
+        cargo_fetch = find_indices(records, lambda r: r["tool"] == "cargo" and r["cwd"] == "desktop" and r["argv"] == ["fetch", "--locked"])
         cargo_fmt = find_indices(records, lambda r: r["tool"] == "cargo" and r["cwd"] == "desktop" and r["argv"] == ["fmt", "--all", "--", "--check"])
         test_lib_bins_tests = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["test", "--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"])
         test_doc = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["test", "--locked", "--workspace", "--all-features", "--doc"])
@@ -3256,6 +3269,7 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
             ("workbench build", workbench_build),
             ("test:i18n", test_i18n),
             ("test:bootstrap", test_bootstrap),
+            ("cargo fetch", cargo_fetch),
             ("cargo fmt", cargo_fmt),
             ("cargo test --lib --bins --tests", test_lib_bins_tests),
             ("cargo test --doc", test_doc),
@@ -3277,6 +3291,7 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
         assert max(desktop_npm_ci[0], ui_npm_ci[0]) < min(bootstrap_build[0], workbench_build[0]), matrix_os
         assert pip_uv[0] < uv_sync[0], matrix_os
         assert pip_yaml[0] < check_manifest[0], matrix_os
+        assert cargo_fetch[0] < test_lib_bins_tests[0], matrix_os
         assert max(bootstrap_build[0], workbench_build[0]) < test_lib_bins_tests[0], matrix_os
         assert sidecar_fixture[0] < sidecar_connect[0], matrix_os
         assert uv_sync[0] < cmd_eof[0] < cmd_timeout[0] < dsmoke_run[0], matrix_os
@@ -3298,6 +3313,13 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
             assert len(vault_probes) == 3, matrix_os
             assert sdk_check and retired_probe and show_probe, matrix_os
             assert (bool(composer_probe)) == (matrix_os == "macos-26"), matrix_os
+            composer_prebuild = find_indices(
+                records,
+                lambda r: r["step"] == "Verify the Vault sandbox window boundary in a real WebView"
+                and r["tool"] == "cargo"
+                and "composer_caret_probe" in r["argv"],
+            )
+            assert bool(composer_prebuild) == (matrix_os == "macos-26"), matrix_os
             assert not (win_cred or win_elevated or win_cu or win_update), matrix_os
         else:
             assert win_cred and win_elevated and win_cu and win_update, matrix_os
@@ -3418,6 +3440,7 @@ def test_desktop_shell_matrix_parity_and_exclusive_timing_gates(tmp_path: Path) 
         ("Install bootstrap, shared UI, and startup fixture dependencies", "ui_npm_ci", 12, "ui-npm-ci"),
         ("Install bootstrap, shared UI, and startup fixture dependencies", "pip_uv", 13, "startup-venv"),
         ("Install bootstrap, shared UI, and startup fixture dependencies", "uv_sync", 14, "startup-venv"),
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "cargo_fetch", 15, "cargo-fetch"),
         ("Build bootstrap and Workbench UI bundles and run static checks", "none", 0, None),
         ("Build bootstrap and Workbench UI bundles and run static checks", "bootstrap_build", 21, "bootstrap-build"),
         ("Build bootstrap and Workbench UI bundles and run static checks", "workbench_build", 22, "workbench-build"),
@@ -3513,7 +3536,14 @@ exit 0''',
         '''dir="$(basename "$(pwd)")"
 echo "cargo:$dir:$*"
 echo "cargo:$dir:$*" >> "$TRACE"
-[ "$FAIL_TARGET" = "cargo_fmt" ] && exit 25
+case "$*" in
+  "fetch --locked")
+    [ "$FAIL_TARGET" = "cargo_fetch" ] && exit 15
+    ;;
+  "fmt --all -- --check")
+    [ "$FAIL_TARGET" = "cargo_fmt" ] && exit 25
+    ;;
+esac
 exit 0''',
     )
 
@@ -3538,19 +3568,23 @@ exit 0''',
     recorded = set(trace.read_text(encoding="utf-8").splitlines())
 
     if step_name == "Install bootstrap, shared UI, and startup fixture dependencies":
-        all_lanes = ("desktop-npm-ci", "ui-npm-ci", "startup-venv")
+        all_lanes = ("desktop-npm-ci", "ui-npm-ci", "startup-venv", "cargo-fetch")
         if fail_target == "none":
             assert {
                 "npm:desktop:ci",
                 "npm:ui:ci",
                 "python:ws:-m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7",
                 "uv:ws:sync --frozen --no-install-project --no-dev",
+                "cargo:desktop:fetch --locked",
             } == recorded
         elif fail_target == "pip_uv":
             assert "uv:ws:sync --frozen --no-install-project --no-dev" not in recorded
-            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded
+            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded and "cargo:desktop:fetch --locked" in recorded
         elif fail_target == "uv_sync":
             assert "uv:ws:sync --frozen --no-install-project --no-dev" in recorded
+            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded and "cargo:desktop:fetch --locked" in recorded
+        elif fail_target == "cargo_fetch":
+            assert "cargo:desktop:fetch --locked" in recorded
             assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded
     else:
         all_lanes = ("bootstrap-build", "workbench-build", "bootstrap-checks", "rustfmt")

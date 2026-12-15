@@ -34,8 +34,9 @@ dependencies are installed.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -384,6 +385,10 @@ def load_tsconfig_aliases(ui_root: Path) -> list[tuple[str, list[str]]]:
     return sorted(aliases.items(), key=lambda item: -len(item[0]))
 
 
+_MAX_MODULE_REFS_CACHE_ENTRIES = 4096
+_MODULE_REFS_CACHE: OrderedDict[bytes, tuple[frozenset[str], tuple[str, ...], tuple[str, ...]]] = OrderedDict()
+
+
 def _tokenize_js(source: str) -> list[tuple[str, str]]:
     """Lex TS/TSX/JS/JSX source into tokens while skipping comments and regexes.
 
@@ -531,6 +536,23 @@ def _tokenize_js(source: str) -> list[tuple[str, str]]:
 
     lex_until(0, stop_on_rbrace=False)
     return tokens
+
+
+def _extract_module_references_from_source(source: str) -> tuple[set[str], list[str], tuple[str, ...]]:
+    """Content-addressed wrapper around `_tokenize_js` + `_extract_module_references`."""
+    cache_key = hashlib.blake2b(source.encode("utf-8"), digest_size=16).digest()
+    cached = _MODULE_REFS_CACHE.get(cache_key)
+    if cached is not None:
+        _MODULE_REFS_CACHE.move_to_end(cache_key)
+        return set(cached[0]), list(cached[1]), cached[2]
+    tokens = _tokenize_js(source)
+    specifiers, dynamic_reasons = _extract_module_references(tokens)
+    file_ref_strs = tuple(tv for tk, tv in tokens if tk == "str" and tv.endswith(FILE_REF_SUFFIXES))
+    _MODULE_REFS_CACHE[cache_key] = (frozenset(specifiers), tuple(dynamic_reasons), file_ref_strs)
+    _MODULE_REFS_CACHE.move_to_end(cache_key)
+    while len(_MODULE_REFS_CACHE) > _MAX_MODULE_REFS_CACHE_ENTRIES:
+        _MODULE_REFS_CACHE.popitem(last=False)
+    return specifiers, dynamic_reasons, file_ref_strs
 
 
 def _is_node_modules_only_glob(tokens: list[tuple[str, str]], lparen_idx: int) -> bool:
@@ -862,8 +884,7 @@ def build_ui_reverse_dependency_graph(
             source = (ui_root / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise UiGraphError(f"Could not read {rel}: {exc}") from exc
-        tokens = _tokenize_js(source)
-        specifiers, dynamic_reasons = _extract_module_references(tokens)
+        specifiers, dynamic_reasons, file_ref_strs = _extract_module_references_from_source(source)
         if dynamic_reasons:
             raise UiGraphError(f"{rel} contains {dynamic_reasons[0]}")
 
@@ -886,9 +907,7 @@ def build_ui_reverse_dependency_graph(
         # `readFileSync(join(__dirname, 'Foo.tsx'))` or `new URL('./Foo.tsx', import.meta.url)`).
         if rel in tests_set:
             imp_dir = posixpath.dirname(rel)
-            for tk, tv in tokens:
-                if tk != "str" or not tv.endswith(FILE_REF_SUFFIXES):
-                    continue
+            for tv in file_ref_strs:
                 candidates = [tv]
                 if imp_dir:
                     candidates.append(posixpath.normpath(f"{imp_dir}/{tv}"))

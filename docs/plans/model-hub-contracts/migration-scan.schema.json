@@ -20,12 +20,9 @@
           "masked_detail": { "type": "string", "description": "e.g. 'sk-…dd3c + 自定义 Base URL'; never full secrets" },
           "proposed_action": {
             "enum": ["import", "controlled_import", "keep_native", "reauth"],
-            "description": "import is a supported API-key or complete refresh-capable OAuth takeover. keep_native is a visible, unselected blocker for access-only, unsupported, malformed, or otherwise non-exportable native material; reauth is the explicit invalid-grant/authentication path. controlled_import remains parseable and reserved."
+            "description": "import is a supported API-key or complete refresh-capable OAuth takeover. keep_native leaves unsupported or conflicting grants native and outside the import batch. reauth is the explicit invalid-grant/authentication path. controlled_import remains parseable and reserved."
           },
-          "selected": { "type": "boolean" },
-          "requires_confirmation": { "type": "boolean", "description": "Only an explicit choice of this row authorizes import. Backend selection omits it." },
-          "base_url": { "type": "string", "description": "Validated OpenCode destination for review, with the query omitted. A keep_native destination has no importable key." },
-          "config_sections": { "type": "array", "items": { "enum": ["provider", "providers"] }, "uniqueItems": true },
+          "selected": { "type": "boolean", "description": "Default selection for grouped consent. Selecting a backend includes every import row in its required backend group." },
           "notes_key": { "type": ["string", "null"], "description": "i18n key for the row's secondary line" },
           "vendor": { "type": "string", "description": "Additive presentation metadata (ratified 2026-09-19). The provider this credential belongs to — an OpenCode row carries its native provider id. Optional: a client that does not receive it falls back to masked_detail and a generic icon, and never infers provider identity from `backend`." },
           "display_name": { "type": "string", "description": "Additive presentation metadata. The server's own label for the provider. Not guaranteed friendly — OpenCode currently emits the provider id — so a client maps known vendors to brand names and falls back to this label, then to the slug." },

@@ -1,6 +1,18 @@
 import type { UpdateSnapshot } from '../../../components/update/types';
 import type { DockDoc } from '../../../context/dockDoc';
-import type { ScopeKind, ScopeSettingsChange } from '../../scopeSettingsPatch';
+import type {
+  ScopeKind,
+  ScopeRoutingSettings,
+  ScopeSettingsChange,
+  ScopeSettingsSnapshot,
+} from '../../scopeSettingsPatch';
+
+export type {
+  ScopeKind,
+  ScopeRoutingSettings,
+  ScopeSettingsChange,
+  ScopeSettingsSnapshot,
+};
 
 export type StorageSlimState =
   | 'reclaimable'
@@ -107,6 +119,18 @@ export interface StorageSlimCompactActionResult {
 // The workbench Dock API response shape ({ ok, dock, builtins? }); the Dock
 // document type itself lives with the DockProvider that owns reconciliation.
 export type DockResponse = { ok: boolean; dock: DockDoc; builtins?: string[] };
+export type ScopeSettingsRow = ScopeSettingsSnapshot & {
+  enabled: boolean;
+  show_message_types: string[];
+  custom_cwd: string | null;
+  routing: ScopeRoutingSettings;
+  require_mention?: boolean | null;
+  require_bind?: boolean | null;
+  display_name?: string;
+  is_admin?: boolean;
+  bound_at?: string;
+};
+
 export type ScopeSettingsPatchRequest = ScopeSettingsChange & {
   platform: string;
   scope: ScopeKind;
@@ -120,7 +144,7 @@ export type ScopeSettingsPatchResult = {
   id: string;
   thread_id?: string;
   /** The scope's stored row, in the shape the settings reads return it. */
-  settings: unknown;
+  settings: ScopeSettingsRow;
   /** After a routing change: whether the scope's current session keeps another
    *  Agent until a new session starts there; null when that is unknown. */
   needs_new_session?: boolean | null;

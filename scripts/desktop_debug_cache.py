@@ -61,6 +61,30 @@ PLATFORM_ROOT_TIERS: dict[str, tuple[tuple[str, ...], ...]] = {
             'minisign-verify', 'sys-locale', 'async-trait', 'tempfile',
             'dirs', 'zeroize', 'windows', 'windows-sys', 'webview2-com',
         ),
+        # Intermediate fallback when Windows Tier 1 exceeds the 2 GB raw cap:
+        # omitting `iroh` (~83 crates) keeps all three `tauri` + `tauri-plugin-*`
+        # feature variants and Win32/WebView2 bindings cached instead of falling
+        # straight to the Tauri-less tier (which forces 114 third-party crates +
+        # two extra `tauri` passes to recompile cold on every PR).
+        (
+            'serde', 'thiserror', 'iroh-base', 'dom_query', 'schemars', 'tokio-rustls',
+            'tauri', 'tauri-build',
+            'tauri-plugin-autostart', 'tauri-plugin-deep-link', 'tauri-plugin-dialog',
+            'tauri-plugin-global-shortcut', 'tauri-plugin-notification', 'tauri-plugin-opener',
+            'tauri-plugin-single-instance', 'tauri-plugin-window-state',
+            'reqwest', 'hyper', 'hyper-util',
+            'keyring', 'zip', 'chrono', 'tar', 'cookie_store',
+            'minisign-verify', 'sys-locale', 'async-trait', 'tempfile',
+            'dirs', 'zeroize', 'windows', 'windows-sys', 'webview2-com',
+        ),
+        (
+            'serde', 'thiserror', 'iroh-base', 'dom_query', 'schemars', 'tokio-rustls',
+            'tauri', 'tauri-build',
+            'reqwest', 'hyper', 'hyper-util',
+            'keyring', 'zip', 'chrono', 'tar', 'cookie_store',
+            'minisign-verify', 'sys-locale', 'async-trait', 'tempfile',
+            'dirs', 'zeroize', 'windows', 'windows-sys', 'webview2-com',
+        ),
         (
             'serde', 'thiserror', 'iroh-base', 'dom_query', 'schemars', 'tokio-rustls',
             'reqwest', 'hyper', 'hyper-util',
