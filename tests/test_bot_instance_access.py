@@ -255,6 +255,66 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
     assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
 
 
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatches(installed_state, monkeypatch, role):
+    from storage import message_deliveries as deliveries
+    from storage.harness_delivery import retire_unknown_steer
+    from tests.test_internal_server import _reserve_submission
+    from vibe.sse_broker import broker
+
+    sender = signed_client(installed_state, role)
+    base = "/api/sessions/ses_visible"
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    # A shared Bot reader needs their own count, not the controller's Session-wide count.
+    monkeypatch.setattr(internal_client, "turn_state", AsyncMock(return_value={"body": {"pending_input_count": 7}}))
+    message = {"text": "keep this", "metadata": {"client_message_id": "lost-receipt"}}
+    assert call(sender, "POST", base + "/messages", json=message).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    path = f"{base}/queue/{key}"
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        initial = _reserve_submission(conn, scope_id=None, session_id="ses_visible", text="working")
+        deliveries.insert_turn(conn, turn_id="target", session_id="ses_visible", initial_delivery_id=initial["id"],
+                               state="active", backend="antigravity")
+        row = deliveries.get_delivery(conn, key)
+        opened = deliveries.open_steer_attempt(conn, key, expected_version=row["version"], turn_id="target",
+                                               attempt_id="attempt", expected_native_turn_id="native")
+        unknown = deliveries.mark_attempt_unknown(conn, key, expected_version=opened["version"], receipt={})
+    assert not retire_unknown_steer(engine, unknown, lost_runtime=True)
+    assert call(sender, "DELETE", path).get_json() == {"removed": False}
+    with engine.begin() as conn:
+        deliveries.terminalize_turn(conn, "target", outcome="completed", settled_by="test", evidence_kind="test")
+    assert retire_unknown_steer(engine, unknown, lost_runtime=True)
+    if role == "owner":
+        member = signed_client(installed_state, "member")
+        assert call(member, "GET", base + "/queue").get_json()["queued"] == []
+        assert call(member, "DELETE", path).get_json() == {"removed": False}
+        assert call(sender, "DELETE", f"/api/sessions/ses_main/queue/{key}").get_json() == {"removed": False}
+    else:
+        assert call(signed_client(installed_state, "viewer"), "DELETE", path).status_code == 403
+        assert call(sender, "GET", base + "/turn-state").get_json()["pending_input_count"] == 0
+    queued = call(sender, "GET", base + "/queue").get_json()["queued"]
+    item, = queued
+    assert item["id"] == key and item["state"] == "retired" and item["unconfirmed"] is True
+    assert item["metadata"]["client_message_id"] == "lost-receipt" and "resource_user_context" not in item["metadata"]
+    bootstrap = call(sender, "GET", base + "/bootstrap").get_json()
+    assert bootstrap["queued"] == queued and bootstrap["turn_state"]["pending_input_count"] == 0
+    assert call(sender, "POST", base + "/messages", json=message).status_code == 409
+    published = []
+    monkeypatch.setattr(broker, "publish", lambda event, payload: published.append((event, payload)))
+    assert call(sender, "DELETE", path).get_json() == {"removed": True}
+    assert call(sender, "DELETE", path).get_json() == {"removed": False}
+    assert published == [("queue.updated", {"session_id": "ses_visible"})]
+    assert call(sender, "GET", base + "/queue").get_json()["queued"] == []
+    assert call(sender, "POST", base + "/messages", json=message).status_code == 409
+    dispatch.assert_awaited_once()
+    with engine.connect() as conn:
+        saved = deliveries.get_delivery(conn, key)
+        assert saved["state"] == "retired" and saved["snapshot_json"] == unknown["snapshot_json"]
+        assert saved["version"] == item["version"] + 1
+
+
 @pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed", "record_revoked", "downgraded", "expired", "legacy_editor"])
 def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypatch, reason):
     from core.session_turns import SessionTurnManager

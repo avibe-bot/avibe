@@ -7465,9 +7465,94 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     assert all("watch" not in text for _, text in starts)
 
 
+def test_unconfirmed_typed_steer_releases_scheduled_input_and_survives_restart(managers, tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-101: release FIFO without replaying or losing the person's input."""
+    from storage import media_service
+
+    first, restarted, engine, fresh_engine, starts = managers
+    turn, _ = asyncio.run(_activate(first))
+    file = tmp_path / "notes.txt"
+    file.write_text("keep me", encoding="utf-8")
+    with engine.begin() as conn:
+        token = media_service.register(conn, scope_id=None, session_id="ses_fsm", kind="file", source="user_upload",
+                                       local_path=str(file), file_name=file.name, content_type="text/plain")
+    attachments = [{"token": token, "name": file.name}]
+    first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    first._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    typed = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="read these notes", content_json={"attachments": attachments},
+        metadata={"client_message_id": "notes-id"},
+    ), context=_context()))
+    original = _row(engine, typed.delivery_id)
+    _insert_queued_delivery_with_run(engine, delivery_id="task", text="scheduled check", now="2100-01-01T12:00:00Z",
+                                     run_id="task", run_status="running", trigger="scheduled")
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "task").values(run_type="scheduled", source_kind="scheduler"))
+    assert asyncio.run(first.terminalize_turn(turn))
+    obs = first.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
+    assert not asyncio.run(first.recover_runtime_delivery_observation(obs))
+    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    assert _row(engine, "task")["state"] == "queued"
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).where(session_turns.c.id == turn).values(terminal_at="2020-01-01T00:00:00Z"))
+    published = []
+    monkeypatch.setattr("storage.background._publish_queue_updated", published.append)
+    assert asyncio.run(first.recover_runtime_delivery_observation(obs))
+    assert first._reconcile_steer_attempt.await_args.args[1].attempt_id == original["current_attempt_id"]
+    assert "ses_fsm" in published
+    assert [text for _, text in starts] == ["primary", "scheduled check"]
+    first._steer.assert_awaited_once()
+    with fresh_engine.connect() as conn:
+        assert delivery_store.list_queued(conn, "ses_fsm") == []
+        row, = delivery_store.list_queued(conn, "ses_fsm", include_steering=True)
+        assert row["id"] == typed.delivery_id and row["state"] == "retired" and row["unconfirmed"] is True
+        assert row["text"] == "read these notes" and row["content"]["attachments"] == attachments
+        assert row["metadata"]["client_message_id"] == "notes-id" and row["created_at"] == original["submitted_at"]
+    assert restarted.turn_state("ses_fsm")["pending_input_count"] == 0
+
+
+def test_mixed_unknown_steer_retires_together_only_with_harness_owner(managers):
+    first, other, engine, _, starts = managers
+    turn, _ = asyncio.run(_activate(first))
+    other._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    at = "2020-01-01T00:00:00Z"
+    _insert_queued_delivery_with_run(engine, delivery_id="typed-2", text="also keep", now=at)
+    _insert_queued_delivery_with_run(engine, delivery_id="typed", text="keep me", now=at)
+    _insert_queued_delivery_with_run(engine, delivery_id="watch", text="watch event", now=at, trigger="watch")
+    with engine.begin() as conn:
+        delivery_store.open_steer_attempt_batch(
+            conn, deliveries=delivery_store.claimable_fifo_prefix(conn, "ses_fsm"), turn_id=turn,
+            attempt_id="shared", expected_native_turn_id=f"native-{turn}",
+        )
+        assert len(delivery_store.mark_attempt_receipt_batch(
+            conn, leader_delivery_id="typed", outcome="unknown", receipt={},
+        )) == 3
+    assert asyncio.run(first.terminalize_turn(turn))
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).values(terminal_at=at))
+    obs = other.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
+    assert not asyncio.run(other.recover_runtime_delivery_observation(obs))
+    batch = ("typed", "typed-2", "watch")
+    assert all(_row(engine, key)["state"] == "reconciling_steer" for key in batch)
+    with engine.begin() as conn:
+        conn.execute(agent_runs.insert().values(id="run", run_type="watch", status="running", session_id="ses_fsm",
+                                                delivery_id="watch", created_at=at, updated_at=at, metadata_json="{}"))
+    assert asyncio.run(other.recover_runtime_delivery_observation(obs))
+    assert all(_row(engine, key)["state"] == "retired" for key in batch)
+    _insert_queued_delivery_with_run(engine, delivery_id="live", text="next", now="2020-01-02T00:00:00Z")
+    with engine.connect() as conn:
+        rows = delivery_store.list_queued(conn, "ses_fsm", include_steering=True)
+        assert [r["id"] for r in rows] == ["live", "typed", "typed-2"]
+        run = conn.execute(select(agent_runs)).mappings().one()
+        assert run["status"] == "failed"
+        assert json.loads(run["metadata_json"])["owed_failure_notice"]["state"] == "pending"
+    assert len(starts) == 1
+
+
 @pytest.mark.parametrize("restart", [False, True])
-def test_harness_steer_recovery_behind_typed_fence(managers, restart):
-    """An older typed fence must not hide a later terminal Watch or be sent again."""
+@pytest.mark.parametrize("typed_first", [True, False])
+def test_harness_steer_recovery_behind_typed_fence(managers, restart, typed_first):
+    """One observation must recover both terminal attempts, in either FIFO order."""
     first, other, engine, _, starts = managers
     first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
     other._reconcile_steer_attempt = AsyncMock(return_value=steer_result(
@@ -7485,7 +7570,9 @@ def test_harness_steer_recovery_behind_typed_fence(managers, restart):
     assert asyncio.run(first.terminalize_turn(turn))
     with engine.begin() as conn:
         at = "2020-01-01T01:00:00Z"
-        conn.execute(update(message_deliveries).where(message_deliveries.c.id == typed.delivery_id).values(submitted_at=at))
+        head = typed if typed_first else watch
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == head.delivery_id).values(submitted_at=at))
+        conn.execute(update(session_turns).where(session_turns.c.id != turn).values(terminal_at=at))
         conn.execute(agent_runs.insert().values(
             id="watch", run_type="watch", status="running", session_id="ses_fsm",
             delivery_id=watch.delivery_id, created_at=at, updated_at=at, metadata_json="{}",
@@ -7503,7 +7590,7 @@ def test_harness_steer_recovery_behind_typed_fence(managers, restart):
     else:
         obs = other.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
         asyncio.run(other.recover_runtime_delivery_observation(obs))
-    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    assert _row(engine, typed.delivery_id)["state"] == "retired"
     assert _row(engine, watch.delivery_id)["state"] == "retired"
     assert len(starts) == 2
 
@@ -7547,7 +7634,13 @@ def test_idle_task_deadline_with_unresolved_typed_fence(managers) -> None:
     sweep("12:11")
     sweep("12:11")
     assert _row(engine, "later")["state"] == "retired"
-    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    # No receipt scan ran during the idle sweep. Its eventual recovery may
+    # release the fence, but must never start the already-expired Task.
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).where(session_turns.c.id == turn).values(terminal_at="2020-01-01T00:00:00Z"))
+    first._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    asyncio.run(first.recover_durable_delivery_state("ses_fsm", service_restart=True))
+    assert _row(engine, typed.delivery_id)["state"] == "retired"
     with engine.connect() as conn:
         row = conn.execute(select(agent_runs).where(agent_runs.c.id == "task")).mappings().one()
         assert row["status"] == "failed"

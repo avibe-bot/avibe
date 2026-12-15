@@ -58,6 +58,7 @@ TURN_OWNER_STATES = ("starting", "active")
 # ``pending_steer`` are definitively unwritten.
 POSSIBLY_WRITTEN_DELIVERY_STATES = frozenset({"accepted", "steering", "reconciling_steer"})
 UNWRITTEN_STEER_STATES = frozenset({"queued", "pending_steer"})
+STEER_UNCONFIRMED = "steer_unconfirmed"
 FAILURE_RETRY_HISTORY_KIND = "backend_failure_retry"
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 # This entry sits inside the private resource_user_context envelope. Only the
@@ -637,23 +638,51 @@ def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, A
     return prefix
 
 
+def _unconfirmed_steer_payload(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Only the final steer receipt exposes a retired input. Dismissal supersedes it."""
+    if row["state"] != "retired":
+        return None
+    events = _history(row["delivery_history_json"])["events"]
+    last = events[-1] if events else None
+    if not isinstance(last, dict) or last.get("kind") != "steer" or last.get("outcome") != STEER_UNCONFIRMED:
+        return None
+    payload = delivery_payload(row)
+    return {**payload, "unconfirmed": True} if payload["source"] == "user" else None
+
+
+def dismiss_unconfirmed_steer(conn: Connection, row: dict[str, Any]) -> bool:
+    """Hide the authorized queue item without deleting its snapshot or reopening it."""
+    if _unconfirmed_steer_payload(row) is None:
+        return False
+    return cas_delivery(
+        conn, row["id"], expected_version=row["version"], expected_states=("retired",),
+        values={}, history_event={"kind": "unconfirmed_dismissed"},
+    ) is not None
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
-    """Read the backlog, optionally including unaccepted UI-visible steers.
-
-    Steering rows remain fenced, not claimable or removable. Operational callers
-    retain the strict queued-only default; queue/bootstrap use the wider read
-    projection so an uncertain native write never hides the original input.
-    """
-    states = ("queued", "pending_steer", "steering", "reconciling_steer") if include_steering else ("queued",)
-    rows = conn.execute(
-        select(message_deliveries)
-        .where(message_deliveries.c.session_id == session_id)
-        .where(message_deliveries.c.state.in_(states))
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-    ).mappings()
-    return [delivery_payload(dict(row)) for row in rows]
+    """Operational reads stay queued-only. Web also shows live steers, then unconfirmed inputs."""
+    c = message_deliveries.c
+    query = select(message_deliveries).where(c.session_id == session_id)
+    if include_steering:
+        # Use the Session/state index and prefilter history before decoding snapshots.
+        query = query.where(
+            c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
+            or_(c.state != "retired", and_(
+                c.delivery_history_json.contains(STEER_UNCONFIRMED),
+                func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
+            )),
+        ).order_by(c.state == "retired")
+    else:
+        query = query.where(c.state == "queued")
+    result = []
+    for row in conn.execute(query.order_by(c.submitted_at, c.id)).mappings():
+        payload = _unconfirmed_steer_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
+        if payload is not None:
+            result.append(payload)
+    return result
 
 
 def _delivery_payload_from_snapshot(

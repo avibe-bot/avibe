@@ -12218,7 +12218,7 @@ async def sessions_bootstrap(session_id: str):
         turn_body, controller_available = None, None
     authorization_context = getattr(g, "authorization_context", None)
     payload["turn_state"] = _session_runtime_projection(
-        turn_body, pending_input_count=len(payload["queued"]),
+        turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
         shared_bot=bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id)),
     )
@@ -14046,6 +14046,8 @@ async def sessions_messages_create(session_id: str):
     # A quick-reply click tags the row with the agent message it answers.
     quick_reply_for = (payload.get("metadata") or {}).get("quick_reply_for")
     answer_action = bool(quick_reply_for or payload.get("in_reply_to"))
+    # Send again on an unconfirmed message is not a composer submit: what the person is typing stays.
+    keep_draft = payload.get("keep_draft") is True
     message_kind = workbench_message_kind(payload, quick_reply_for)
     if retry_for:
         message_kind = "quick_reply"
@@ -14322,13 +14324,13 @@ async def sessions_messages_create(session_id: str):
                 row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
-            if not answer_action and not retry_for:
+            if not (answer_action or retry_for or keep_draft):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id)
             workbench_sessions_service.touch_session(conn, session_id)
         result = message_deliveries.public_delivery_payload(row)
         result["draft"] = _session_draft_payload(draft)
-        result["draft_advanced"] = not bool(answer_action or retry_for)
+        result["draft_advanced"] = not bool(answer_action or retry_for or keep_draft)
         return result
 
     # Reserve the row FIRST (pending), then decide by the dispatch outcome.
@@ -14775,8 +14777,10 @@ async def sessions_turn_state(session_id: str):
     shared_bot = bool(authority and not authority.is_instance_owner and _is_bot_session(session_id))
     own_pending = None
     if shared_bot:
-        with _projects_engine().connect() as conn:
-            own_pending = len(_web_conversation_queue(conn, session_id, authority)) if authority.can_chat else 0
+        own_pending = 0
+        if authority.can_chat:
+            rows = await _session_db(_projects_engine().connect, _web_conversation_queue, session_id, authority)
+            own_pending = _web_pending_input_count(rows)
     projection = _session_runtime_projection(
         body,
         authorization_context=authority,
@@ -14802,6 +14806,10 @@ def _queue_item_for_context(conn, session_id, row, context) -> bool:
                 and visible_bot_session_agent_id(conn, session_id) is not None)
 
 
+def _web_pending_input_count(queued: list[dict]) -> int:
+    return sum(not row.get("unconfirmed") for row in queued)
+
+
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
 
@@ -14822,7 +14830,7 @@ def sessions_queue_list(session_id: str):
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
-    """Drop one queued message (the per-item delete in the queue strip)."""
+    """Drop a queued message or dismiss an unconfirmed input."""
     from storage import message_deliveries
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
@@ -14833,9 +14841,12 @@ def sessions_queue_remove(session_id: str, message_id: str):
         reserve_write_lock(conn)
         context = getattr(g, "authorization_context", None)
         row = message_deliveries.get_delivery(conn, message_id)
-        if row is not None and not _queue_item_for_context(conn, session_id, row, context):
+        if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
-        removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
+        if row["state"] == "retired":
+            removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+        else:
+            removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
     if removed:
         broker.publish("queue.updated", {"session_id": session_id})
     return jsonify({"removed": bool(removed)})

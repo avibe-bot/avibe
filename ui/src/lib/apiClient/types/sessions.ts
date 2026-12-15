@@ -282,6 +282,9 @@ export type WorkbenchMessage = {
   // Server-owned queued Delivery recovery projection, not Message metadata.
   requires_explicit_retry?: boolean;
   retry_reason?: string | null;
+  // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
+  // `retired`) until the person sends it again or removes it; it holds nothing back.
+  unconfirmed?: boolean;
   text: string;
   /** Present and true only when this message was modified by context rewrite. */
   edited?: boolean;

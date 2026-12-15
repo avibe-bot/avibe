@@ -484,6 +484,21 @@ def test_ordinary_composer_send_advances_draft(answer_route):
         assert deliveries.get_draft_state(conn, r["session"])["text"] == ""
 
 
+def test_resend_of_an_unconfirmed_message_keeps_the_composer_draft(answer_route):
+    """A message sent again from the queue row is not the composer's submit: its draft stays."""
+    from storage import message_deliveries as deliveries
+
+    r = answer_route
+    with r["engine"].begin() as conn:
+        deliveries.set_draft(conn, r["session"], "Still editing")
+    response = r["post"](legacy=True, metadata={}, text="Sent again", keep_draft=True)
+    assert response.status_code in (201, 202)
+    assert response.get_json()["draft_advanced"] is False
+    assert response.get_json()["draft"]["text"] == "Still editing"
+    with r["engine"].connect() as conn:
+        assert deliveries.get_draft_state(conn, r["session"])["text"] == "Still editing"
+
+
 def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_saved(answer_route):
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
