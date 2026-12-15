@@ -91,6 +91,8 @@ describe('upgradeStandardSecret orchestrator', () => {
       }),
       commitVaultStandardUpgrade: vi.fn().mockResolvedValue({
         ok: true,
+        wal_checkpoint_completed: true,
+        wal_cleanup_pending: false,
         verified_standard_removed: true,
         secret: { name: 'ACME_PROD', protection: 'protected', kind: 'static', tags: ['prod'], fields: ['password', 'totp'], field_types: { totp: 'totp' } },
       }),
@@ -101,6 +103,7 @@ describe('upgradeStandardSecret orchestrator', () => {
     if (outcome.ok) {
       expect(outcome.secret.protection).toBe('protected');
       expect(outcome.verifiedStandardRemoved).toBe(true);
+      expect(outcome.walCleanupPending).toBe(false);
     }
     expect(sandbox.authorizeStandardUpgrade).toHaveBeenCalledWith(
       { upgradeSessionId: session.upgradeSessionId, context, wrapMeta: WRAP_META },
@@ -112,6 +115,29 @@ describe('upgradeStandardSecret orchestrator', () => {
       envelopes,
     });
     expect(sandbox.cancelStandardUpgrade).not.toHaveBeenCalled();
+
+    // When commit reports wal_cleanup_pending: true, surface it cleanly on the ok outcome.
+    api.commitVaultStandardUpgrade.mockResolvedValueOnce({
+      ok: true,
+      wal_checkpoint_completed: false,
+      wal_cleanup_pending: true,
+      verified_standard_removed: false,
+      secret: {
+        name: 'ACME_PROD',
+        protection: 'protected',
+        kind: 'static',
+        tags: ['prod'],
+        fields: ['password', 'totp'],
+        field_types: { totp: 'totp' },
+        wal_cleanup_pending: true,
+      },
+    });
+    const pendingOutcome = await upgradeStandardSecret(api, async () => sandbox, 'ACME_PROD', 'win_2');
+    expect(pendingOutcome.ok).toBe(true);
+    if (pendingOutcome.ok) {
+      expect(pendingOutcome.walCleanupPending).toBe(true);
+      expect(pendingOutcome.secret.wal_cleanup_pending).toBe(true);
+    }
   });
 
   it('cancels sandbox session on recipientPublicKeySha256 mismatch, cancellation, or self-verify failure', async () => {
@@ -292,8 +318,10 @@ describe('upgradeStandardSecret orchestrator', () => {
       cancelVaultStandardUpgrade: vi.fn().mockResolvedValue({ ok: true, cancelled: 1 }),
       commitVaultStandardUpgrade: vi.fn().mockResolvedValue({
         ok: true,
-        verified_standard_removed: true,
-        secret: { id: 'vlt_sol', name: 'SOL_WALLET', kind: 'keypair', protection: 'protected' } as never,
+        wal_checkpoint_completed: false,
+        wal_cleanup_pending: true,
+        verified_standard_removed: false,
+        secret: { id: 'vlt_sol', name: 'SOL_WALLET', kind: 'keypair', protection: 'protected', wal_cleanup_pending: true } as never,
       }),
     };
 
@@ -304,6 +332,9 @@ describe('upgradeStandardSecret orchestrator', () => {
 
     const committed = await verifyAndCommitStandardKeyUpgrade(api, getSandbox, resetSandbox, staged.staged, 'win_step2');
     expect(committed.ok).toBe(true);
+    if (committed.ok) {
+      expect(committed.walCleanupPending).toBe(true);
+    }
     expect(getSandbox).toHaveBeenCalledTimes(2);
     expect(sandbox2.verifyStandardUpgradeKey).toHaveBeenCalledTimes(1);
     expect(resetSandbox).toHaveBeenCalledTimes(2);

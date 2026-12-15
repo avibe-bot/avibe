@@ -308,6 +308,9 @@ const SecretRow: React.FC<{
             })}
           </div>
         ) : null}
+        {isProtected && Boolean(s.wal_cleanup_pending) ? (
+          <span className="text-xs text-muted">{t('vaults.standardUpgrade.walCleanupRowStatus')}</span>
+        ) : null}
       </div>
       <div className="order-last flex w-full min-w-0 flex-wrap items-center gap-1.5 md:order-none md:w-auto md:max-w-sm md:flex-col md:items-end">
         <VaultRowTags secret={s} selected={selected} onToggle={onToggleTag} />
@@ -1177,14 +1180,14 @@ export const VaultsPage: React.FC = () => {
     busy: boolean;
     needsSetup: boolean;
     staged?: StagedStandardKeyUpgrade | null;
-    cleanupIncomplete?: boolean;
+    walCleanupPending?: boolean;
     error: string | null;
     desktopHandoff?: boolean;
   } | null>(null);
   const revealSandboxReady = useVaultSandboxWarm(
     menuRevealKey !== null ||
       menuStandardRevealName !== null ||
-      (standardUpgrade !== null && !standardUpgrade.staged),
+      (standardUpgrade !== null && !standardUpgrade.staged && !standardUpgrade.walCleanupPending),
   );
   // Show and Copy wait for both, so their click never waits on either.
   const revealPreparing = !revealSandboxReady || revealContext.pending;
@@ -1218,6 +1221,9 @@ export const VaultsPage: React.FC = () => {
   const closeStandardUpgrade = useCallback(() => {
     const active = standardUpgrade;
     if (!active || active.busy) return;
+    if (active.walCleanupPending && active.desktopHandoff) {
+      setDesktopHandoffDone(true);
+    }
     if (active.staged) {
       void cancelStandardKeyUpgrade(
         api,
@@ -1333,7 +1339,7 @@ export const VaultsPage: React.FC = () => {
       if (outcome.ok) {
         setPinnedSecretName(outcome.secret.name);
         refresh();
-        if (!outcome.verifiedStandardRemoved) {
+        if (outcome.walCleanupPending) {
           setStandardUpgrade((prev) =>
             prev
               ? {
@@ -1342,7 +1348,7 @@ export const VaultsPage: React.FC = () => {
                   busy: false,
                   needsSetup: false,
                   staged: null,
-                  cleanupIncomplete: true,
+                  walCleanupPending: true,
                   error: null,
                 }
               : prev,
@@ -1370,23 +1376,18 @@ export const VaultsPage: React.FC = () => {
         const listed = await refresh();
         const current = listed?.find((row) => row.name === active.secret.name);
         if (current?.protection === 'protected') {
-          // Committed, but the answer that said whether the Standard copy is gone never arrived: ask again.
-          const verifiedRemoved = await api
-            .cleanupVaultStandardUpgradeWal(current.name)
-            .then((res) => res.ok && Boolean(res.verified_standard_removed))
-            .catch(() => false);
           setPinnedSecretName(current.name);
-          if (verifiedRemoved) {
-            if (active.desktopHandoff) setDesktopHandoffDone(true);
-            setStandardUpgrade(null);
-            showToast(t('vaults.standardUpgrade.done', { name: current.name }), 'success');
+          if (current.wal_cleanup_pending) {
+            setStandardUpgrade((prev) =>
+              prev
+                ? { ...prev, secret: current, busy: false, needsSetup: false, staged: null, walCleanupPending: true, error: null }
+                : prev,
+            );
             return;
           }
-          setStandardUpgrade((prev) =>
-            prev
-              ? { ...prev, secret: current, busy: false, needsSetup: false, staged: null, cleanupIncomplete: true, error: null }
-              : prev,
-          );
+          if (active.desktopHandoff) setDesktopHandoffDone(true);
+          setStandardUpgrade(null);
+          showToast(t('vaults.standardUpgrade.done', { name: current.name }), 'success');
           return;
         }
         setStandardUpgrade((prev) =>
@@ -1432,41 +1433,6 @@ export const VaultsPage: React.FC = () => {
       authorizationWindow?.close();
     }
   }, [api, refresh, showToast, standardUpgrade, t, vaultRef]);
-  const retryStandardUpgradeCleanup = useCallback(async () => {
-    const active = standardUpgrade;
-    if (!active || active.busy) return;
-    setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
-    try {
-      const res = await api.cleanupVaultStandardUpgradeWal(active.secret.name);
-      if (res.ok && res.wal_checkpoint_completed) {
-        if (active.desktopHandoff) setDesktopHandoffDone(true);
-        setStandardUpgrade(null);
-        showToast(t('vaults.standardUpgrade.cleanupDone', { name: active.secret.name }), 'success');
-        return;
-      }
-      setStandardUpgrade((prev) =>
-        prev
-          ? {
-              ...prev,
-              busy: false,
-              cleanupIncomplete: true,
-              error: res.message ?? null,
-            }
-          : prev,
-      );
-    } catch (err: unknown) {
-      setStandardUpgrade((prev) =>
-        prev
-          ? {
-              ...prev,
-              busy: false,
-              cleanupIncomplete: true,
-              error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.cleanupFailed', { name: active.secret.name })),
-            }
-          : prev,
-      );
-    }
-  }, [api, showToast, standardUpgrade, t]);
   if (!canManageVaultSecrets && (standardReveal !== null || standardRevealSetup !== null)) {
     if (standardReveal !== null) setStandardReveal(null);
     if (standardRevealSetup !== null) setStandardRevealSetup(null);
@@ -1858,11 +1824,10 @@ export const VaultsPage: React.FC = () => {
           tags={standardUpgrade.secret.tags ?? []}
           step={standardUpgrade.staged ? 2 : 1}
           needsSetup={standardUpgrade.needsSetup}
-          cleanupIncomplete={Boolean(standardUpgrade.cleanupIncomplete)}
+          walCleanupPending={Boolean(standardUpgrade.walCleanupPending)}
           busy={standardUpgrade.busy}
           error={standardUpgrade.error}
           onConfirm={() => { void confirmUpgradeStandard(); }}
-          onRetryCleanup={() => { void retryStandardUpgradeCleanup(); }}
           onClose={closeStandardUpgrade}
         />
       ) : null}

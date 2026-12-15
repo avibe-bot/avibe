@@ -54,6 +54,8 @@ export type VaultSecret = {
   temporary?: boolean;
   /** UTC ISO-8601 deletion deadline for a temporary secret, measured from save. Absent on ordinary secrets. */
   expires_at?: string | null;
+  /** Present as true only while background WAL truncation is owed after Standard -> Protected conversion. */
+  wal_cleanup_pending?: boolean;
 };
 
 /** Who generated one field's current value. `session_title` is the title when it was generated;
