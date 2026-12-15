@@ -3870,32 +3870,7 @@ def _persist_vault_setup(conn: Connection, base: dict[str, Any], **creation: Any
     return stored
 
 
-_ENVELOPE_ORIGIN_ROLE_META_KEY = "envelope_origin_role"
-
-
-def _require_member_protected_envelope_root_unchanged(
-    row: dict[str, Any],
-    new_wrap_meta: str | None,
-) -> None:
-    """Prevent non-owner Members from replacing or injecting a different Vault root on Protected edits."""
-    try:
-        existing_base = vault_setup.base_wrap_meta(row.get("wrap_meta"))
-        vault_protected_hd.root_meta(row.get("wrap_meta"))
-        new_base = vault_setup.base_wrap_meta(new_wrap_meta)
-        vault_protected_hd.root_meta(new_wrap_meta)
-    except (ValueError, TypeError, vault_setup.SetupMetadataError) as exc:
-        raise InvalidRequestError("non-owner Protected updates must preserve the existing Vault root") from exc
-    if vault_policy.canonical_json(new_base) != vault_policy.canonical_json(existing_base):
-        raise InvalidRequestError("non-owner Protected updates must keep the existing Vault root")
-
-
-def _preserve_legacy_vault_setup(
-    conn: Connection,
-    *,
-    preserved_from_member: bool = False,
-    owner_subject: str | None = None,
-    deleting_secret_id: str | None = None,
-) -> dict[str, Any] | None:
+def _preserve_legacy_vault_setup(conn: Connection) -> dict[str, Any] | None:
     """Keep a valid old root before deleting records, without declaring enrollment.
 
     A factorless root stays factorless. Discovery/read does not promote; writers
@@ -3909,98 +3884,14 @@ def _preserve_legacy_vault_setup(
         return None
     if stored is not None:
         return stored
-    candidates = [
-        dict(item)
-        for item in conn.execute(
-            select(
-                vault_secrets.c.id,
-                vault_secrets.c.wrap_meta,
-                vault_secrets.c.public_meta,
-            )
-            .where(vault_secrets.c.protection == "protected", vault_secrets.c.wrap_meta.is_not(None))
-            .order_by(vault_secrets.c.updated_at.desc(), vault_secrets.c.created_at.desc())
-        ).mappings()
-    ]
-    if not candidates:
+    raw = _legacy_protected_vmk_wrap_meta(conn)
+    if raw is None:
         return None
-    confirmed_non_owner, unresolved_actors = _classify_protected_row_ownership(
-        conn,
-        candidates,
-        owner_subject=owner_subject,
-    )
-
-    def _valid_base(cand: dict[str, Any]) -> dict[str, Any] | None:
-        raw_meta = cand.get("wrap_meta")
-        if raw_meta is None:
-            return None
-        try:
-            return vault_setup.base_wrap_meta(str(raw_meta))
-        except vault_setup.SetupMetadataError:
-            return None
-
-    # Prefer surviving Owner-owned records first, then the Owner-owned record being deleted,
-    # then unresolved pre-#5549 remote records (preserving their policy actor subjects rather than
-    # permanently marking them as Member-owned), and finally Member-owned records.
-    tier_buckets: list[tuple[list[dict[str, Any]], str]] = [
-        (
-            [
-                c
-                for c in candidates
-                if str(c["id"]) != deleting_secret_id
-                and str(c["id"]) not in confirmed_non_owner
-                and str(c["id"]) not in unresolved_actors
-            ],
-            "owner",
-        ),
-        (
-            [
-                c
-                for c in candidates
-                if not preserved_from_member
-                and str(c["id"]) == deleting_secret_id
-                and str(c["id"]) not in confirmed_non_owner
-                and str(c["id"]) not in unresolved_actors
-            ],
-            "owner",
-        ),
-        (
-            [
-                c
-                for c in candidates
-                if not preserved_from_member
-                and str(c["id"]) != deleting_secret_id
-                and str(c["id"]) in unresolved_actors
-            ]
-            + [
-                c
-                for c in candidates
-                if not preserved_from_member
-                and str(c["id"]) == deleting_secret_id
-                and str(c["id"]) in unresolved_actors
-            ],
-            "unresolved",
-        ),
-        (candidates, "member"),
-    ]
-    for bucket, kind in tier_buckets:
-        for cand in bucket:
-            base = _valid_base(cand)
-            if base is None:
-                continue
-            extra: dict[str, Any] = {}
-            if kind == "unresolved":
-                extra["preserved_policy_actors"] = sorted(unresolved_actors[str(cand["id"])])
-            elif kind == "member":
-                extra["preserved_from_member"] = True
-            return _persist_vault_setup(
-                conn,
-                base,
-                factor_id=None,
-                registration_sha256=None,
-                source="legacy-record",
-                **extra,
-            )
-    return None
+    try:
+        base = vault_setup.base_wrap_meta(raw)
+    except vault_setup.SetupMetadataError:
+        return None  # Old/corrupt envelopes remain untouched; deletion stays ordinary.
+    return _persist_vault_setup(conn, base, factor_id=None, registration_sha256=None, source="legacy-record")
 
 
 def _establish_vault_setup(
@@ -4844,129 +4735,17 @@ class _StandardUpgradeRootState:
     attested_from: str | None = None
 
 
-def _known_instance_owner_subjects(
-    conn: Connection,
-    *,
-    owner_subject: str | None,
-) -> set[str]:
-    """Return remote subject IDs confirmed to belong to this Instance Owner."""
-    known: set[str] = set()
-    if isinstance(owner_subject, str) and owner_subject.strip():
-        known.add(owner_subject.strip())
-    from storage.models import remote_access_authorizations
-    from vibe.authorization import context_from_session_payload
-
-    now_epoch = int(datetime.now(timezone.utc).timestamp())
-    try:
-        auth_rows = conn.execute(
-            select(
-                remote_access_authorizations.c.subject,
-                remote_access_authorizations.c.claims_json,
-                remote_access_authorizations.c.authorization_state,
-            ).where(
-                or_(
-                    remote_access_authorizations.c.authorization_state == "current",
-                    and_(
-                        remote_access_authorizations.c.authorization_state.is_(None),
-                        or_(
-                            remote_access_authorizations.c.expires_at.is_(None),
-                            remote_access_authorizations.c.expires_at > now_epoch,
-                        ),
-                    ),
-                )
-            )
-        ).mappings().all()
-    except OperationalError:
-        return known
-    for auth_row in auth_rows:
-        subj = auth_row.get("subject")
-        raw_claims = auth_row.get("claims_json")
-        if not isinstance(subj, str) or not subj.strip() or not isinstance(raw_claims, str):
-            continue
-        parsed = _loads(raw_claims)
-        if not isinstance(parsed, dict):
-            continue
-        ctx = context_from_session_payload(parsed)
-        if ctx.is_instance_owner and ctx.subject == subj.strip():
-            known.add(subj.strip())
-    return known
-
-
-def _classify_protected_row_ownership(
-    conn: Connection,
-    rows: list[dict[str, Any]],
-    *,
-    owner_subject: str | None,
-) -> tuple[set[str], dict[str, set[str]]]:
-    """Classify Protected rows into confirmed non-owner IDs and unresolved pre-#5549 remote actor maps.
-
-    - Storage-owned ``public_meta["envelope_origin_role"]`` ("owner" | "member") is authoritative and
-      works identically for local (`owner_subject=None`) and remote Owner sessions.
-    - Pre-#5549 rows without ``envelope_origin_role`` fall back to ``resource_access_policies``
-      compared against ``_known_instance_owner_subjects``; rows with policy actors when no Owner
-      subject is known are returned as unresolved rather than permanently misclassified as Member.
-    """
-    if not rows:
-        return set(), {}
-    confirmed_non_owner: set[str] = set()
-    need_policy_check: list[str] = []
-    for row in rows:
-        sid = str(row["id"])
-        origin_role = _public_meta(row.get("public_meta")).get(_ENVELOPE_ORIGIN_ROLE_META_KEY)
-        if origin_role == "member":
-            confirmed_non_owner.add(sid)
-        elif origin_role == "owner":
-            continue
-        else:
-            need_policy_check.append(sid)
-    if not need_policy_check:
-        return confirmed_non_owner, {}
-
-    from storage.models import resource_access_policies
-
-    policy_rows = conn.execute(
-        select(
-            resource_access_policies.c.resource_id,
-            resource_access_policies.c.owner_user_id,
-            resource_access_policies.c.created_by_user_id,
-        ).where(
-            resource_access_policies.c.resource_kind == "vault_secret",
-            resource_access_policies.c.resource_id.in_(need_policy_check),
-        )
-    ).mappings().all()
-    if not policy_rows:
-        return confirmed_non_owner, {}
-
-    known_owners = _known_instance_owner_subjects(conn, owner_subject=owner_subject)
-    unresolved: dict[str, set[str]] = {}
-    for policy_row in policy_rows:
-        actors = {
-            str(val).strip()
-            for val in (policy_row.get("owner_user_id"), policy_row.get("created_by_user_id"))
-            if isinstance(val, str) and val.strip()
-        }
-        if not actors:
-            continue
-        sid = str(policy_row["resource_id"])
-        if not known_owners:
-            unresolved[sid] = actors
-        elif any(actor not in known_owners for actor in actors):
-            confirmed_non_owner.add(sid)
-    return confirmed_non_owner, unresolved
-
-
 def _collect_unanimous_protected_root(
     conn: Connection,
     *,
     rp_id: str,
-    owner_subject: str | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Return the single unanimous Protected root across all Protected records, or None if none exist.
 
-    Inspects every Protected row's ownership provenance, primary `wrap_meta`, and every extra field's
-    `wrap_meta` (using strict `_extra_field_rows` validation). Refuses fail-closed if any Protected
-    record is non-owner or has unverified remote ownership, has missing/corrupt root or field
-    metadata, a mismatched `rp_id`, or if Protected records disagree on their base root.
+    Inspects every Protected row's primary `wrap_meta` and every extra field's `wrap_meta`
+    (using strict `_extra_field_rows` validation). Refuses fail-closed if any Protected record
+    has missing/corrupt root or field metadata, a mismatched `rp_id`, or if Protected records
+    disagree on their base root.
     """
     rows = [
         dict(row)
@@ -4985,23 +4764,6 @@ def _collect_unanimous_protected_root(
     ]
     if not rows:
         return None
-    confirmed_non_owner, unresolved_remote = _classify_protected_row_ownership(
-        conn,
-        rows,
-        owner_subject=owner_subject,
-    )
-    if confirmed_non_owner:
-        raise StandardUpgradeError(
-            "factor_unavailable",
-            "Stored Protected records include non-owner entries and cannot establish a legacy Vault root",
-            status=409,
-        )
-    if unresolved_remote:
-        raise StandardUpgradeError(
-            "factor_unavailable",
-            "Stored Protected records have unverified remote ownership and cannot establish a legacy Vault root locally",
-            status=409,
-        )
     canonical_root: str | None = None
     first_base: dict[str, Any] | None = None
     for row in rows:
@@ -5106,27 +4868,21 @@ def _resolve_standard_upgrade_root_and_factors(
     conn: Connection,
     *,
     rp_id: str,
-    owner_subject: str | None = None,
 ) -> _StandardUpgradeRootState:
     """Resolve the active Passkey Vault root and matching factors for Standard->Protected conversion.
 
     - Proven roots (`source="setup"` with `factor_id` + `registration_sha256`, or `source="legacy-attested"`
       with real registered `factor_id` for this root + valid `attested_challenge_id` + `attested_from`)
       proceed directly.
-    - Pre-v3.2.6 legacy roots (`source="legacy-record"` without a Member/unresolved-actor block, or no
-      `vault.setup.v1` row with a single unanimous Owner root across all Protected records) are eligible
-      for one-time Owner Passkey attestation (`requires_root_attestation=True`) ONLY when an active,
-      server-verifiable factor matches the root's `credential_id` and every remaining Protected record
-      agrees on that single root. Promotion is written atomically only at `/commit`.
-    - Historical boundary: pre-#5549 `source="legacy-record"` rows with zero remaining Protected records
-      carry no SQLite creator column (this is the exact on-disk shape of pre-v3.2.6 Owner Vaults); for
-      those unmarked rows, live hardware Passkey UV + CTAP2 PRF + AES-GCM VMK unwrap inside SRI-pinned
-      `sandbox.avibe.bot` (enforced via `requires_root_attestation=True`) proves the Owner's active
-      Passkey opens the root before `/commit` can be reached. All live/new Member writes, Member root
-      edits, and Member-preserved legacy records are excluded at the backend boundary.
+    - Pre-v3.2.6 legacy roots (`source="legacy-record"`, or no `vault.setup.v1` row with a single
+      unanimous root across all Protected records) are eligible for one-time Owner Passkey attestation
+      (`requires_root_attestation=True`) ONLY when an active, server-verifiable factor matches the
+      root's `credential_id` and every Protected record agrees on that single root. Live hardware
+      Passkey UV + CTAP2 PRF + AES-GCM VMK unwrap in the pinned sandbox proves the Owner's Passkey
+      opens that exact root, and promotion to `source="legacy-attested"` is written atomically only
+      inside `/commit` with compare-and-set.
     - Pre-v3.0.5rc5 factorless vaults, orphaned factors without Protected records, disabled/mismatched
-      factors, Member-owned/Member-preserved legacy records, conflicting multi-root records, and
-      corrupt setup rows fail closed.
+      factors, conflicting multi-root records, and corrupt setup rows fail closed.
     """
     try:
         setup = _read_vault_setup(conn)
@@ -5135,7 +4891,7 @@ def _resolve_standard_upgrade_root_and_factors(
         raise StandardUpgradeError(short, str(exc), status=exc.status) from exc
 
     if setup is None:
-        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, owner_subject=owner_subject)
+        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id)
         if unanimous is None:
             if _has_any_webauthn_factor(conn):
                 raise StandardUpgradeError(
@@ -5231,33 +4987,7 @@ def _resolve_standard_upgrade_root_and_factors(
         requires_attestation = False
         attested_from = None
     elif source == "legacy-record":
-        if setup.get("preserved_from_member") not in (None, False):
-            raise StandardUpgradeError(
-                "factor_unavailable",
-                "Stored legacy Vault root was preserved from a non-owner record and cannot be attested",
-                status=409,
-            )
-        if "preserved_policy_actors" in setup:
-            raw_actors = setup.get("preserved_policy_actors")
-            if (
-                not isinstance(raw_actors, list)
-                or not raw_actors
-                or not all(isinstance(item, str) and item.strip() for item in raw_actors)
-            ):
-                raise StandardUpgradeError(
-                    "factor_unavailable",
-                    "Stored legacy Vault root has unreadable ownership metadata",
-                    status=409,
-                )
-            preserved_actors = {item.strip() for item in raw_actors}
-            known_owners = _known_instance_owner_subjects(conn, owner_subject=owner_subject)
-            if not known_owners or any(actor not in known_owners for actor in preserved_actors):
-                raise StandardUpgradeError(
-                    "factor_unavailable",
-                    "Stored legacy Vault root ownership could not be confirmed for this session",
-                    status=409,
-                )
-        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, owner_subject=owner_subject)
+        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id)
         if unanimous is not None and unanimous[1] != canonical_base_json:
             raise StandardUpgradeError(
                 "factor_unavailable",
@@ -5296,7 +5026,6 @@ def _assert_standard_upgrade_root_continuity(
     issued_root_sha256: str,
     issued_requires_attestation: bool,
     rp_id: str,
-    owner_subject: str | None,
     factor_id: str | None = None,
     check_legacy_unanimity: bool = False,
 ) -> None:
@@ -5321,7 +5050,7 @@ def _assert_standard_upgrade_root_continuity(
             status=409,
         )
     if check_legacy_unanimity and issued_requires_attestation:
-        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, owner_subject=owner_subject)
+        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id)
         if unanimous is not None and unanimous[1] != root_state.canonical_base_json:
             raise StandardUpgradeError(
                 "factor_unavailable",
@@ -5674,7 +5403,7 @@ def create_standard_upgrade_challenge(
         conn.execute(text("PRAGMA secure_delete = ON"))
         _purge_expired_standard_upgrade_staged(conn)
         key_info = _require_standard_upgrade_key_target(conn, row)
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
         wrap_meta, factors = root_state.wrap_meta, root_state.factors
 
         now = datetime.now(timezone.utc)
@@ -5725,7 +5454,7 @@ def create_standard_upgrade_challenge(
         return result
 
     sorted_fields, _ = _require_standard_upgrade_entries(conn, row)
-    root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+    root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
     wrap_meta, factors = root_state.wrap_meta, root_state.factors
 
     now = datetime.now(timezone.utc)
@@ -5814,7 +5543,7 @@ def _verify_standard_upgrade_key_authorization(
         key_info = _require_standard_upgrade_key_target(conn, row)
         if context["target"] != key_info["target"]:
             raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
         wrap_meta = root_state.wrap_meta
 
         try:
@@ -5856,7 +5585,6 @@ def _verify_standard_upgrade_key_authorization(
             issued_root_sha256=issued_root_sha256,
             issued_requires_attestation=issued_requires_attestation,
             rp_id=rp_id,
-            owner_subject=owner_ctx.subject,
             factor_id=authorization["factor_id"],
             check_legacy_unanimity=True,
         )
@@ -6022,7 +5750,7 @@ def verify_standard_upgrade_authorization(
         sorted_fields, entries = _require_standard_upgrade_entries(conn, row)
         if sorted_fields != context["target"]["fields"]:
             raise StandardUpgradeError("state_changed", "Secret fields changed before conversion completed")
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
         wrap_meta = root_state.wrap_meta
 
         try:
@@ -6061,7 +5789,6 @@ def verify_standard_upgrade_authorization(
             issued_root_sha256=issued_root_sha256,
             issued_requires_attestation=issued_requires_attestation,
             rp_id=rp_id,
-            owner_subject=owner_ctx.subject,
             factor_id=authorization["factor_id"],
             check_legacy_unanimity=True,
         )
@@ -6297,7 +6024,7 @@ def commit_standard_upgrade(
     with conn.begin_nested():
         row = _require_row(conn, name)
         sorted_fields, old_entries = _require_standard_upgrade_entries(conn, row)
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
         current_root_wrap_meta = root_state.wrap_meta
 
         try:
@@ -6344,7 +6071,6 @@ def commit_standard_upgrade(
             issued_root_sha256=issued_root_sha256,
             issued_requires_attestation=issued_requires_attestation,
             rp_id=rp_id,
-            owner_subject=owner_ctx.subject,
             factor_id=commit_row.get("factor_id"),
             check_legacy_unanimity=True,
         )
@@ -6696,7 +6422,7 @@ def stage_standard_upgrade_key(
         _purge_expired_standard_upgrade_staged(conn)
         row = _require_row(conn, name)
         key_info = _require_standard_upgrade_key_target(conn, row)
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
         current_root_wrap_meta = root_state.wrap_meta
 
         try:
@@ -6750,7 +6476,6 @@ def stage_standard_upgrade_key(
             issued_root_sha256=issued_root_sha256,
             issued_requires_attestation=issued_requires_attestation,
             rp_id=rp_id,
-            owner_subject=owner_ctx.subject,
             factor_id=commit_row.get("factor_id"),
             check_legacy_unanimity=True,
         )
@@ -7101,14 +6826,13 @@ def commit_standard_upgrade_key(
             raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion completed")
 
         # Confirm active durable Vault root still matches the authorized root, exact factor, and staged envelope.
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
         _assert_standard_upgrade_root_continuity(
             conn,
             root_state=root_state,
             issued_root_sha256=issued_root_sha256,
             issued_requires_attestation=issued_requires_attestation,
             rp_id=rp_id,
-            owner_subject=owner_ctx.subject,
             factor_id=staged.get("factor_id"),
             check_legacy_unanimity=True,
         )
@@ -7684,10 +7408,6 @@ def _create_secret(
     public_meta = dict(public_meta or {})
     if "generated" in public_meta:
         raise InvalidRequestError("generated provenance is storage-owned")
-    if _ENVELOPE_ORIGIN_ROLE_META_KEY in public_meta:
-        raise InvalidRequestError("envelope origin provenance is storage-owned")
-    if protection == "protected":
-        public_meta[_ENVELOPE_ORIGIN_ROLE_META_KEY] = "owner" if context.is_instance_owner else "member"
     if description:
         public_meta["description"] = description
     signing_metadata = public_meta.get("signing_public_key")
@@ -8429,8 +8149,6 @@ def rotate_secret(
         raise InvalidRequestError("an HD seed wallet cannot be rotated as a value; create a new wallet instead")
     if not _envelope_allows_record_kind(sealed, "keypair" if row.get("kind") == "keypair" else "static"):
         raise InvalidRequestError("the replacement envelope kind does not match the existing secret")
-    if row.get("protection") == "protected" and not context.is_instance_owner:
-        _require_member_protected_envelope_root_unchanged(row, sealed.wrap_meta)
     _extra_field_rows(row, strict=True)
     public_meta = _public_meta(row.get("public_meta"))
     public_meta.pop("preview", None)
@@ -8505,8 +8223,6 @@ def update_secret_field(
         raise FieldsNotSupportedError(f"{secret_name} does not support fields")
     if not _envelope_allows_record_kind(sealed, "static"):
         raise InvalidRequestError("static fields require a static or legacy-static envelope")
-    if row.get("protection") == "protected" and not context.is_instance_owner:
-        _require_member_protected_envelope_root_unchanged(row, sealed.wrap_meta)
     _require_field_record(row, field_name, record)
     default_field = _default_field_name(row)
     extras = _extra_field_rows(row, strict=True)
@@ -8658,8 +8374,6 @@ def update_secret_fields(
         envelope = item["sealed"]
         if not _envelope_allows_record_kind(envelope, "static"):
             raise InvalidRequestError("static fields require a static or legacy-static envelope")
-        if row.get("protection") == "protected" and not context.is_instance_owner:
-            _require_member_protected_envelope_root_unchanged(row, envelope.wrap_meta)
         opaque = {"ciphertext": envelope.ciphertext, "nonce": envelope.nonce, "wrap_meta": envelope.wrap_meta}
         if field == final_default:
             updates.update(opaque)
@@ -8786,35 +8500,17 @@ def delete_secret(
     _reserve_vault_setup(conn)
     context = resolve_resource_access_context(user_context)
     row = _require_secret_resource_management(conn, _require_row(conn, name), context)
-    _delete_secret_row(
-        conn,
-        row,
-        cache=cache,
-        reason="owner_deleted",
-        deleter_is_member=not context.is_instance_owner,
-        owner_subject=context.subject if context.is_instance_owner else None,
-    )
+    _delete_secret_row(conn, row, cache=cache, reason="owner_deleted")
 
 
 def _delete_secret_row(
-    conn: Connection,
-    row: dict[str, Any],
-    *,
-    reason: str,
-    cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
-    deleter_is_member: bool = False,
-    owner_subject: str | None = None,
+    conn: Connection, row: dict[str, Any], *, reason: str, cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
 ) -> None:
     from storage import resource_access_service
 
     name = row["name"]
     if row.get("protection") == "protected":
-        _preserve_legacy_vault_setup(
-            conn,
-            preserved_from_member=deleter_is_member,
-            owner_subject=owner_subject,
-            deleting_secret_id=str(row["id"]),
-        )
+        _preserve_legacy_vault_setup(conn)
     audit_snapshot = _build_audit_access_snapshot(conn, [name])
     pending_delete_ids: list[str] = []
     pending_rows = conn.execute(
