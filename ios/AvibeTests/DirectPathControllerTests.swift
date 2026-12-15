@@ -1847,9 +1847,7 @@ final class DirectPathControllerTests: XCTestCase {
         try await eventually {
             harness.controller.listenerState == .ready || !replies.values.isEmpty
         }
-        if replies.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(replies)
         try await eventually { replies.values.count == 1 }
 
         // Whether the same port can be re-bound at the first attempt with
@@ -2300,9 +2298,7 @@ final class DirectPathControllerTests: XCTestCase {
         let held = harness.requestStatus("instance-1")
         XCTAssertEqual(held.values, [])
         try await eventually { harness.controller.listenerState == .ready }
-        if held.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(held)
         try await eventually { held.values.count == 1 }
         XCTAssertNil(harness.controller.listenerRecovery)
         XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
@@ -2467,9 +2463,7 @@ final class DirectPathControllerTests: XCTestCase {
         try await eventually {
             harness.controller.listenerState == .ready || !first.values.isEmpty
         }
-        if first.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(second)
         try await eventually { first.values.count == 1 && second.values.count == 1 }
         try await assertTheReturnPublishedOneClosure(
             heldAnswers: first.values + second.values,
@@ -2503,9 +2497,7 @@ final class DirectPathControllerTests: XCTestCase {
         try await eventually {
             harness.controller.listenerState == .ready || !answer.values.isEmpty
         }
-        if answer.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(answer)
         try await eventually { answer.values.count == 1 }
 
         try await assertTheReturnPublishedOneClosure(heldAnswers: answer.values, harness: harness)
@@ -2550,9 +2542,7 @@ final class DirectPathControllerTests: XCTestCase {
         try await eventually {
             harness.controller.listenerState == .ready || !first.values.isEmpty
         }
-        if first.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(first)
         try await eventually { first.values.count == 1 }
         try await assertTheReturnPublishedOneClosure(heldAnswers: first.values, harness: harness)
         client.close()
@@ -2775,9 +2765,7 @@ final class DirectPathControllerTests: XCTestCase {
             }
             let held = harness.requestStatus("instance-1")
             try await eventually { harness.controller.listenerState == .ready }
-            if held.values.isEmpty {
-                harness.probationTime.advance(1_000)
-            }
+            try await harness.settleWarmReturnHeldStatusIfWaiting(held)
             // The held answer is settled with the return.
             try await eventually { held.values.count == 1 }
             XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
@@ -4169,9 +4157,7 @@ extension DirectPathControllerTests {
         )
         // Warm automatic return detaches `heldStatus` until direct preference
         // or the remaining 1 s deadline; failover is already restored.
-        if heldStatus.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(heldStatus)
         try await eventually { heldStatus.values.count == 1 }
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
@@ -4199,9 +4185,7 @@ extension DirectPathControllerTests {
 
         try await eventually { harness.controller.listenerState == .ready }
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
-        if held2.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(held2)
         try await eventually { held2.values.count == 1 }
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
@@ -4692,16 +4676,26 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.probationTime.sleeping, 1)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
-        // Bounce to background and straight back while the re-bind is still in
-        // flight (`rebinds.inFlight == true` branch in `applicationWillEnterForeground`).
+        // Spend 900 ms in return A before bouncing to background while the
+        // re-bind is still in flight (`rebinds.inFlight == true` branch).
+        harness.probationTime.advance(900)
+        XCTAssertEqual(harness.controller.listenerState, .rebinding)
+        XCTAssertEqual(firstHeld.values, [])
+
         let bounceBaseline = try ProxyConfigurationWrites.count()
         harness.enterBackground()
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
+        harness.probationTime.advance(50)
         harness.enterForeground()
         let secondHeld = harness.requestStatus("instance-1")
-        for _ in 0..<20 where harness.probationTime.sleeping == 0 && harness.controller.listenerState == .rebinding {
+        let registerDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while harness.probationTime.sleeping == 0 && harness.controller.listenerState == .rebinding {
+            guard ContinuousClock.now < registerDeadline else {
+                XCTFail("Timed out waiting for return B hold timer registration")
+                throw DirectTestTimeout()
+            }
             if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             await Task.yield()
@@ -4713,12 +4707,29 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline), [])
 
+        // Spend 100 ms in return B before the re-bind confirms (1050 ms past
+        // return A's ask, 100 ms into return B's 1000 ms budget).
+        harness.probationTime.advance(100)
+
         try await eventually { harness.controller.listenerState == .ready }
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
-        if firstHeld.values.isEmpty {
-            harness.probationTime.advance(1_000)
-        }
-        try await eventually { firstHeld.values.count == 1 && secondHeld.values.count == 1 }
+        // Return A's carried entry settles immediately at bind rather than
+        // inheriting return B's fresh deadline; return B's entry waits only
+        // for return B's remaining 900 ms.
+        XCTAssertEqual(firstHeld.values.count, 1)
+        XCTAssertEqual(firstHeld.values.first??.preferred, .tunnel)
+        try await eventually { harness.probationTime.sleeping == 1 }
+        XCTAssertEqual(secondHeld.values, [])
+
+        harness.probationTime.advance(899)
+        await Task.yield()
+        XCTAssertEqual(secondHeld.values, [])
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+
+        harness.probationTime.advance(1)
+        try await eventually { secondHeld.values.count == 1 }
+        XCTAssertEqual(firstHeld.values.count, 1)
+        XCTAssertEqual(harness.controller.lastHeldStatusRelease, .deadline)
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline),
@@ -4805,6 +4816,24 @@ extension DirectPathControllerTests {
 }
 
 private extension Harness {
+    /// Waits until `held` has either already settled or registered its
+    /// post-bind detached-wait sleeper on `probationTime`, then advances
+    /// `probationTime` if still waiting so the sleeper cannot register late
+    /// against an already-advanced clock.
+    func settleWarmReturnHeldStatusIfWaiting(
+        _ held: Recorder<DirectPathStatus?>,
+        by milliseconds: Int64 = 1_000,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await eventually(file: file, line: line) {
+            !held.values.isEmpty || self.probationTime.sleeping > 0
+        }
+        if held.values.isEmpty {
+            probationTime.advance(milliseconds)
+        }
+    }
+
     /// Returns to the foreground, holds a status request for `instance-1`
     /// while re-binding, optionally advances `probationTime` while re-binding,
     /// and waits until re-bind confirms and the detached post-bind status wait
@@ -4813,26 +4842,18 @@ private extension Harness {
         rebindElapsedMs: Int64 = 0,
         whileRebinding: (() -> Void)? = nil
     ) async throws -> (held: Recorder<DirectPathStatus?>, target: DirectTarget) {
-        let selectionsBefore = transport.selections.count
-        let lifecycle = try await listener().lifecycle
         let held = try await enterForegroundWhileRebinding()
+        let selectionsBefore = transport.selections.count
         if rebindElapsedMs > 0 {
-            if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
-            if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             XCTAssertEqual(controller.listenerState, .rebinding)
             probationTime.advance(rebindElapsedMs)
         }
         whileRebinding?()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-        while controller.listenerState != .ready || transport.selections.count <= selectionsBefore {
-            guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for re-bind confirmation and transport selection")
-                throw DirectTestTimeout()
-            }
-            try await Task.sleep(for: .milliseconds(5))
+        try await eventually {
+            self.controller.listenerState == .ready && self.transport.selections.count > selectionsBefore
         }
-        for _ in 0..<20 where probationTime.sleeping == 0 && held.values.isEmpty {
-            await Task.yield()
+        try await eventually {
+            self.probationTime.sleeping > 0 || !held.values.isEmpty
         }
         let target = try XCTUnwrap(transport.selections.last)
         return (held, target)
@@ -4964,10 +4985,7 @@ extension DirectPathControllerTests {
 
         // +1 ms (exact 1000 ms original deadline): released once as `.tunnel`.
         harness.probationTime.advance(1)
-        for _ in 0..<20 where held.values.isEmpty {
-            await Task.yield()
-        }
-        XCTAssertEqual(held.values.count, 1)
+        try await eventually { held.values.count == 1 }
         XCTAssertEqual(held.values.first??.preferred, .tunnel)
         XCTAssertEqual(harness.controller.lastHeldStatusRelease, .deadline)
         XCTAssertEqual(harness.probationTime.sleeping, 0)
@@ -4999,7 +5017,12 @@ extension DirectPathControllerTests {
         if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
         if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
         expired.probationTime.advance(1_000)
-        for _ in 0..<20 where expired.currentRoutes.map(\.allowFailover) != [true] {
+        let escapeDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while expired.currentRoutes.map(\.allowFailover) != [true] {
+            guard ContinuousClock.now < escapeDeadline else {
+                XCTFail("Timed out waiting for #5458 foreground hold escape")
+                throw DirectTestTimeout()
+            }
             if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             await Task.yield()
@@ -5016,6 +5039,68 @@ extension DirectPathControllerTests {
         XCTAssertEqual(expiredHeld.values.first??.preferred, .tunnel)
         XCTAssertEqual(expired.controller.lastHeldStatusRelease, .bind)
         XCTAssertEqual(expired.probationTime.sleeping, 0)
+
+        // Sub-case 3: pre-bind cross-return isolation (return A asks at 0 ms,
+        // bounces to background at 900 ms before bind, return B asks at 950 ms,
+        // bind confirms at 1050 ms): return A's carried entry settles at bind
+        // and never inherits return B's deadline; return B waits its 900 ms.
+        let crossReturn = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await crossReturn.signIn()
+        try await crossReturn.select("instance-1")
+        let crossLifecycle = try await crossReturn.listener().lifecycle
+        crossReturn.enterBackground()
+        try await eventually { crossReturn.controller.listenerState == .closedForBackground }
+
+        let returnAHeld = try await crossReturn.enterForegroundWhileRebinding()
+        crossReturn.probationTime.advance(900)
+        XCTAssertEqual(crossReturn.controller.listenerState, .rebinding)
+        XCTAssertEqual(returnAHeld.values, [])
+
+        crossReturn.enterBackground()
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 0)
+        crossReturn.probationTime.advance(50)
+
+        crossReturn.enterForeground()
+        let returnBHeld = crossReturn.requestStatus("instance-1")
+        let registerDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while crossReturn.probationTime.sleeping == 0 && crossReturn.controller.listenerState == .rebinding {
+            guard ContinuousClock.now < registerDeadline else {
+                XCTFail("Timed out waiting for return B hold timer registration")
+                throw DirectTestTimeout()
+            }
+            if case .binding(_, true) = crossLifecycle.phase { _ = crossLifecycle.beginClose() }
+            if case .verifying(_, true) = crossLifecycle.phase { _ = crossLifecycle.beginClose() }
+            await Task.yield()
+        }
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 1)
+        XCTAssertEqual(crossReturn.controller.listenerState, .rebinding)
+        crossReturn.probationTime.advance(100)
+
+        try await eventually { crossReturn.controller.listenerState == .ready }
+        XCTAssertEqual(returnAHeld.values.count, 1)
+        XCTAssertEqual(returnAHeld.values.first??.preferred, .tunnel)
+        try await eventually { crossReturn.probationTime.sleeping == 1 }
+        XCTAssertEqual(returnBHeld.values, [])
+
+        crossReturn.probationTime.advance(899)
+        await Task.yield()
+        XCTAssertEqual(returnBHeld.values, [])
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 1)
+
+        crossReturn.probationTime.advance(1)
+        try await eventually { returnBHeld.values.count == 1 }
+        XCTAssertEqual(returnAHeld.values.count, 1)
+        XCTAssertEqual(crossReturn.controller.lastHeldStatusRelease, .deadline)
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 0)
     }
 
     /// Negative transport, probation, path-loss, verifying, synchronous
@@ -5481,10 +5566,9 @@ extension DirectPathControllerTests {
                 secondDeadlineAnswers.append(status)
             }
         }
+        XCTAssertEqual(deadlineHarness.probationTime.sleeping, 1)
         deadlineHarness.probationTime.advance(1_000)
-        for _ in 0..<20 where firstDeadlineAnswers.isEmpty {
-            await Task.yield()
-        }
+        try await eventually { firstDeadlineAnswers.count == 1 }
         deadlineHarness.transport.report(.usable(generation: "g-after"), for: deadlineTarget)
         XCTAssertEqual(deadlineLeadHeld.values.count, 1)
         XCTAssertEqual(deadlineLeadHeld.values.first??.preferred, .tunnel)

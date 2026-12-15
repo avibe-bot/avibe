@@ -817,11 +817,18 @@ final class DirectPathController {
         let origin: WebOrigin
         let store: UUID
         let runtime: MobileRuntimeContext?
+        /// The foreground return under which this reply was queued; entries
+        /// carried from an earlier return settle at bind rather than inheriting
+        /// a newer return's post-bind deadline.
+        let returnGeneration: UInt64
         let reply: @MainActor (DirectPathStatus?) -> Void
     }
 
     private var heldReplies: [HeldReply] = []
     private var isResuming = false
+    /// Monotonic counter incremented on each foreground return so held status
+    /// entries from an earlier return never inherit a later return's deadline.
+    private var foregroundReturnGeneration: UInt64 = 0
     /// A warm automatic return's detached `direct.status()` batch waiting past
     /// re-bind confirmation for direct preference, a negative/loss/probation
     /// report, invalidation, or the remaining original foreground hold deadline.
@@ -1199,6 +1206,7 @@ final class DirectPathController {
                     origin: origin,
                     store: websiteDataStore.identifier,
                     runtime: runtime,
+                    returnGeneration: foregroundReturnGeneration,
                     reply: reply
                 )
             )
@@ -3607,6 +3615,7 @@ final class DirectPathController {
         }
         isInBackground = false
         appRequestedInBackground = false
+        foregroundReturnGeneration &+= 1
         lastHeldStatusRelease = .none
         probation.foreground()
         if let wait = firstRouteWait {
@@ -3887,6 +3896,7 @@ final class DirectPathController {
     /// join that detached batch.
     private func finishResume(confirmedRebind: Bool = false) {
         let holdDeadlineMs = foregroundReturnHoldDeadlineMs
+        let returnGeneration = foregroundReturnGeneration
         isResuming = false
         clearForegroundFailoverHold()
         writeFailoverPolicy()
@@ -3912,12 +3922,20 @@ final class DirectPathController {
         select()
         updatePreference()
 
-        settleOrWaitDetachedHeldReplies(held, deadlineMs: holdDeadlineMs)
+        settleOrWaitDetachedHeldReplies(
+            held,
+            returnGeneration: returnGeneration,
+            deadlineMs: holdDeadlineMs
+        )
         notify()
         onAvailabilityChanged()
     }
 
-    private func settleOrWaitDetachedHeldReplies(_ held: [HeldReply], deadlineMs: Int64?) {
+    private func settleOrWaitDetachedHeldReplies(
+        _ held: [HeldReply],
+        returnGeneration: UInt64,
+        deadlineMs: Int64?
+    ) {
         if isInBackground {
             lastHeldStatusRelease = .stale
             for entry in held {
@@ -3946,7 +3964,11 @@ final class DirectPathController {
         var matching: [HeldReply] = []
         var immediate: [HeldReply] = []
         for entry in held {
-            if entry.store == currentStore, entry.runtime == currentRuntime, entry.origin.host == targetHost {
+            if entry.returnGeneration == returnGeneration,
+               entry.store == currentStore,
+               entry.runtime == currentRuntime,
+               entry.origin.host == targetHost
+            {
                 matching.append(entry)
             } else {
                 immediate.append(entry)
