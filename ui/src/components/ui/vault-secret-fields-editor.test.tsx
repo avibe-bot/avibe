@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type VaultSecret } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
@@ -790,4 +790,153 @@ it.each(['version-1', 'version-2'])('adopts current labels at %s while preservin
   await waitFor(() => expect((screen.getByLabelText('Default field name') as HTMLInputElement).value).toBe('credential'));
   expect((screen.getByLabelText('Value for credential') as HTMLInputElement).value).toBe('keep-default-draft');
   expect((screen.getByLabelText('Value for username') as HTMLInputElement).value).toBe('keep-this-draft');
+});
+
+// 2FA auto-detection in the edit dialog: a new field and a saved plain field turn 2FA when their
+// name or a pasted otpauth://totp/ URI says so, and back when that is typed away; a tap sets the
+// type by hand for good, and a saved 2FA field is never unmarked by typing.
+describe('2FA auto-detection', () => {
+  const uri = 'otpauth://totp/Acme:demo@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Acme';
+  const seed = 'JBSWY3DPEHPK3PXP';
+  const totpEditor = (entry: VaultSecret = secret, totpSupported = true) => render(
+    <I18nextProvider i18n={i18n}>
+      <VaultSecretFieldsEditor secret={entry} disabled={false} totpSupported={totpSupported} onBusyChange={vi.fn()}
+        commitRef={commitRef} onChange={(state) => states.push(state)} />
+    </I18nextProvider>,
+  );
+  const rowToggle = (inputLabel: string) =>
+    within(inputLabeled(inputLabel).closest('[class*="group/field"]') as HTMLElement)
+      .getByRole('button', { name: en.vaults.totp.toggleAria });
+  const isTotp = (inputLabel: string) => rowToggle(inputLabel).getAttribute('aria-pressed') === 'true';
+  const addField = () => fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+  const newFieldName = 'New field name';
+
+  it('switches a new field on a 2FA name and back when it is typed away (otp on the way to option)', () => {
+    totpEditor();
+    addField();
+    expect(isTotp(newFieldName)).toBe(false);
+    change(newFieldName, 'otp');
+    expect(isTotp(newFieldName)).toBe(true);
+    change(newFieldName, 'option');
+    expect(isTotp(newFieldName)).toBe(false);
+    for (const word of ['aws_2fa', 'stripe2FA', 'mfaToken']) {
+      change(newFieldName, word);
+      expect(isTotp(newFieldName)).toBe(true);
+    }
+    for (const word of ['laptop', 'hotp', 'oauth2_token']) {
+      change(newFieldName, word);
+      expect(isTotp(newFieldName)).toBe(false);
+    }
+  });
+
+  it('switches a new field on a pasted totp URI and off when it is cleared; bare Base32 and hotp do not switch', () => {
+    totpEditor();
+    addField();
+    change(newFieldName, 'recovery');
+    change('New field value', seed);
+    expect(isTotp(newFieldName)).toBe(false);
+    change('New field value', 'otpauth://hotp/Acme?secret=JBSWY3DPEHPK3PXP&counter=1');
+    expect(isTotp(newFieldName)).toBe(false);
+    change('New field value', uri);
+    expect(isTotp(newFieldName)).toBe(true);
+    change('New field value', '');
+    expect(isTotp(newFieldName)).toBe(false);
+  });
+
+  it('never overrides a new field whose type was tapped, and resets the tap when the row is reopened', () => {
+    totpEditor();
+    addField();
+    change(newFieldName, 'aws_2fa');
+    expect(isTotp(newFieldName)).toBe(true);
+    fireEvent.click(rowToggle(newFieldName));
+    change('New field value', uri);
+    change(newFieldName, 'aws_mfa');
+    expect(isTotp(newFieldName)).toBe(false);
+    fireEvent.click(rowToggle(newFieldName));
+    change(newFieldName, 'note');
+    change('New field value', 'plain');
+    expect(isTotp(newFieldName)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.discardNew }));
+    addField();
+    change(newFieldName, 'otp');
+    expect(isTotp(newFieldName)).toBe(true);
+  });
+
+  it('saves an auto-switched new field as a 2FA field', async () => {
+    totpEditor();
+    addField();
+    change(newFieldName, 'aws_2fa');
+    change('New field value', seed);
+    expect(await save()).toBe(true);
+    expect(batch()[1]).toMatchObject({ field_types: { aws_2fa: 'totp' } });
+  });
+
+  it('switches a saved plain field when a totp URI is pasted into its draft, and back when it is cleared', async () => {
+    totpEditor();
+    expect(isTotp('Value for username')).toBe(false);
+    change('Value for username', seed);
+    expect(isTotp('Value for username')).toBe(false);
+    change('Value for username', uri);
+    expect(isTotp('Value for username')).toBe(true);
+    change('Value for username', '');
+    expect(isTotp('Value for username')).toBe(false);
+    change('Value for username', uri);
+    expect(await save()).toBe(true);
+    expect(batch()[1]).toMatchObject({ values: [{ field: 'username' }], field_types: { username: 'totp' } });
+  });
+
+  it('switches the default field on a renamed 2FA name, and back when the rename is typed away', () => {
+    totpEditor();
+    change('Default field name', 'password_otp');
+    expect(isTotp('Default field name')).toBe(true);
+    change('Default field name', 'passport');
+    expect(isTotp('Default field name')).toBe(false);
+    change('Default field name', 'GitHubOTP');
+    expect(isTotp('Default field name')).toBe(true);
+    change('Default field name', 'password');
+    expect(isTotp('Default field name')).toBe(false);
+  });
+
+  it('does not switch a saved field just because its saved name says 2FA', () => {
+    totpEditor({ ...secret, default_field: 'otp', fields: ['otp', 'backup_totp'] });
+    change('Value for otp', 'new-value');
+    change('Value for backup_totp', 'new-value');
+    expect(isTotp('Value for otp')).toBe(false);
+    expect(isTotp('Value for backup_totp')).toBe(false);
+  });
+
+  it('one tap puts an auto-switched saved field back without a confirmation, and typing never switches it again', () => {
+    totpEditor();
+    change('Value for username', uri);
+    expect(isTotp('Value for username')).toBe(true);
+    fireEvent.click(rowToggle('Value for username'));
+    expect(isTotp('Value for username')).toBe(false);
+    expect(queryAlert()).toBeNull();
+    change('Value for username', '');
+    change('Value for username', uri);
+    expect(isTotp('Value for username')).toBe(false);
+    change('Default field name', 'password_totp');
+    expect(isTotp('Default field name')).toBe(true);
+    fireEvent.click(rowToggle('Default field name'));
+    expect(isTotp('Default field name')).toBe(false);
+    change('Default field name', 'password_mfa');
+    expect(isTotp('Default field name')).toBe(false);
+  });
+
+  it('never unmarks a saved 2FA field by typing', () => {
+    totpEditor({ ...secret, field_types: { username: 'totp' } });
+    expect(isTotp('Value for username')).toBe(true);
+    change('Value for username', uri);
+    change('Value for username', 'not a seed');
+    change('Value for username', '');
+    expect(isTotp('Value for username')).toBe(true);
+  });
+
+  it('detects nothing when the tier cannot hold 2FA', () => {
+    totpEditor(secret, false);
+    addField();
+    change(newFieldName, 'aws_2fa');
+    change('Value for username', uri);
+    expect(screen.queryByRole('button', { name: en.vaults.totp.toggleAria })).toBeNull();
+  });
 });

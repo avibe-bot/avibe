@@ -4,6 +4,8 @@ import {
   disposeTotpSpec,
   formatTotpCode,
   generateTotpAt,
+  isTotpFieldName,
+  isTotpUriValue,
   parseTotpInput,
 } from './vaultTotp';
 
@@ -36,5 +38,31 @@ describe('vaultTotp', () => {
     expect(() => decodeBase32('ABC')).toThrow('invalid_base32');
     const spec = parseTotpInput('JBSWY3DPEHPK3PXP');
     await expect(generateTotpAt(spec, -5)).rejects.toThrow('invalid_timestamp');
+  });
+});
+
+describe('2FA auto-detection', () => {
+  it.each([
+    'totp', 'TOTP', 'otp', 'OTP', '2fa', '2FA', 'mfa', 'MFA', 'GITHUB_TOTP', 'github_totp', 'aws-2fa', 'AWS_2FA',
+    'aws_mfa_seed', 'my_otp_code', 'githubTotp', 'GitHubOTP', 'stripe2FA', 'aws2fa', 'totp_1', '2fa_primary', 'mfaToken',
+  ])('treats %s as a 2FA name', (name) => {
+    expect(isTotpFieldName(name)).toBe(true);
+  });
+
+  it.each([
+    'laptop', 'desktop', 'hotspot', 'prototype', 'isotope', 'hotp', 'MY_HOTP', 'top', 'stop', 'password', 'api_key',
+    'oauth2_token', 'my2factors', '',
+  ])('does not treat %s as a 2FA name', (name) => {
+    expect(isTotpFieldName(name)).toBe(false);
+  });
+
+  it('detects a time-based otpauth URI by its prefix, in any case and while it is still being typed', () => {
+    expect(isTotpUriValue('otpauth://totp/Acme:demo@example.com?secret=JBSWY3DPEHPK3PXP')).toBe(true);
+    expect(isTotpUriValue('  OTPAUTH://TOTP/Acme')).toBe(true);
+    expect(isTotpUriValue('otpauth://totp/')).toBe(true);
+    expect(isTotpUriValue('otpauth://hotp/Acme?secret=JBSWY3DPEHPK3PXP&counter=1')).toBe(false);
+    expect(isTotpUriValue('JBSWY3DPEHPK3PXP')).toBe(false);
+    expect(isTotpUriValue('sk-live-example')).toBe(false);
+    expect(isTotpUriValue('')).toBe(false);
   });
 });

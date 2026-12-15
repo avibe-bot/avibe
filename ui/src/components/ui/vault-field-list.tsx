@@ -149,6 +149,30 @@ export function VaultTotpQrButton({
   );
 }
 
+/** The 2FA mark beside a lone value: one tap puts it back to a regular value, or marks it. */
+export function VaultTotpToggle({ isTotp, onToggle, disabled }: { isTotp: boolean; onToggle: () => void; disabled?: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-pressed={isTotp}
+      aria-label={t('vaults.totp.toggleAria')}
+      title={isTotp ? t('vaults.totp.toggleUnmark') : t('vaults.totp.toggleMark')}
+      onClick={onToggle}
+      className={cn(
+        'inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50',
+        isTotp
+          ? 'border-mint/40 bg-mint-soft text-mint-ink hover:bg-mint-soft/70'
+          : 'border-border text-muted hover:border-mint hover:text-mint-ink',
+      )}
+    >
+      <Clock className="size-3" />
+      {t('vaults.totp.fieldBadge')}
+    </button>
+  );
+}
+
 export function VaultFieldRow({
   field, name, isDefault, isTotp, onToggleTotp, value, action, note, wrapValue, onSetDefault, remove, issue, disabled,
 }: {

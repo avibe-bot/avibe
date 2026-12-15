@@ -8,7 +8,7 @@ import { useProtectedVault } from '@/lib/useProtectedVault';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { openVaultsInBrowser, useVaultPasskeyHandoff } from '@/lib/vaultBrowserHandoff';
 import { isVaultTotpField, vaultDefaultField, vaultFieldNameIssue, vaultFieldNames, vaultMaxFields, vaultRecordName } from '@/lib/vaultFields';
-import { parseTotpInput } from '@/lib/vaultTotp';
+import { isTotpFieldName, isTotpUriValue, parseTotpInput } from '@/lib/vaultTotp';
 import { isAvaultAuthorizationRequired } from '@/lib/useAvaultAuthorization';
 import { AvaultAuthorizationNotice } from './avault-authorization-notice';
 import { Button } from './button';
@@ -138,6 +138,11 @@ export function VaultSecretFieldsEditor({
   const [newField, setNewField] = useState<string | null>(null);
   const [newValue, setNewValue] = useState('');
   const [newFieldType, setNewFieldType] = useState<VaultFieldType>('secret');
+  // A type chosen by hand is never changed by what is typed after; until then a 2FA name or a
+  // pasted otpauth://totp/ URI marks the new field, and editing that away unmarks it.
+  const [newFieldTypeManual, setNewFieldTypeManual] = useState(false);
+  // Saved fields whose type was tapped by hand in this dialog, and so no longer follow what is typed.
+  const [manualTypeFields, setManualTypeFields] = useState<Set<string>>(() => new Set());
   const [fieldTypeOverrides, setFieldTypeOverrides] = useState<Map<string, VaultFieldType>>(() => new Map());
   const [pendingUnmarkField, setPendingUnmarkField] = useState<string | null>(null);
   // Saved extra fields the user removed in this dialog; they go with the Save.
@@ -221,6 +226,15 @@ export function VaultSecretFieldsEditor({
         if (override !== baseType) nextOverrides.set(key, override);
       }
       return nextOverrides;
+    });
+    setManualTypeFields((prev) => {
+      if (prev.size === 0) return prev;
+      const kept = new Set<string>();
+      for (const name of prev) {
+        const key = reconciled.rekey(name);
+        if (key !== null) kept.add(key);
+      }
+      return kept;
     });
     setPendingUnmarkField((pending) => {
       if (pending === null) return null;
@@ -451,7 +465,9 @@ export function VaultSecretFieldsEditor({
           clearAll();
           setNewField(null);
           setNewFieldType('secret');
+          setNewFieldTypeManual(false);
           setFieldTypeOverrides(new Map());
+          setManualTypeFields(new Set());
           setRemoved([]);
         }
         return result;
@@ -470,6 +486,7 @@ export function VaultSecretFieldsEditor({
     setNewField(null);
     setNewValue('');
     setNewFieldType('secret');
+    setNewFieldTypeManual(false);
     setNewGenerated(false);
     setGeneratorOpen((open) => (open === NEW_FIELD ? null : open));
   };
@@ -500,6 +517,7 @@ export function VaultSecretFieldsEditor({
     });
   };
   const toggleSavedFieldType = (field: string) => {
+    setManualTypeFields((prev) => new Set(prev).add(field));
     const baseType: VaultFieldType = isVaultTotpField(current, field) ? 'totp' : 'secret';
     const currentEffective = effectiveFieldType(field);
     if (baseType === 'totp' && currentEffective === 'totp') {
@@ -510,6 +528,17 @@ export function VaultSecretFieldsEditor({
     }
     setPendingUnmarkField((prev) => (prev === field ? null : prev));
     applySavedFieldType(field, currentEffective === 'totp' ? 'secret' : 'totp');
+  };
+  /** The new field's type once its name or value changed: followed unless it was chosen by hand. */
+  const autoNewFieldType = (name: string, value: string) => {
+    if (!totpSupported || newFieldTypeManual) return;
+    setNewFieldType(isTotpFieldName(name) || isTotpUriValue(value) ? 'totp' : 'secret');
+  };
+  /** A saved plain field turns 2FA when its renamed default name or its pasted draft says so, and
+   *  back when neither does. A saved 2FA field is never unmarked by typing, nor one tapped by hand. */
+  const autoSavedFieldType = (field: string, label: string, draft: string) => {
+    if (!totpSupported || manualTypeFields.has(field) || isVaultTotpField(current, field)) return;
+    applySavedFieldType(field, isTotpFieldName(label) || isTotpUriValue(draft) ? 'totp' : 'secret');
   };
   const totpDraftValid = (raw: string): boolean => {
     if (!raw.trim()) return true;
@@ -569,7 +598,10 @@ export function VaultSecretFieldsEditor({
         <p role="alert" className="text-xs text-destructive-ink">{t('errors.fields_corrupt')}</p>
       )}
       <VaultFieldList
-        onAdd={() => setNewField('')}
+        onAdd={() => {
+          setNewField('');
+          setNewFieldTypeManual(false);
+        }}
         addDisabled={fieldMutationLocked || newField !== null || keptCount >= layout.maxFields}
       >
         {fields.filter((field) => !removed.includes(field)).map((field) => {
@@ -591,6 +623,8 @@ export function VaultSecretFieldsEditor({
                 onChange: (next) => {
                   defaultLabelDirtyRef.current = true;
                   setDefaultLabel(next);
+                  // Only a renamed label says anything: the saved name was never typed here.
+                  autoSavedFieldType(field, next === defaultField ? '' : next, draft);
                 },
                 onFocus: () => setFocusedName('default'),
                 onBlur: () => setFocusedName(null),
@@ -599,7 +633,10 @@ export function VaultSecretFieldsEditor({
                 value: draft,
                 label: t('vaults.fields.value', { field }),
                 placeholder: isTotp ? t('vaults.totp.inputPlaceholder') : t('vaults.fields.replacePlaceholder'),
-                onChange: (next) => setDraft(field, next, false),
+                onChange: (next) => {
+                  setDraft(field, next, false);
+                  autoSavedFieldType(field, renamingRow ? defaultLabel : '', next);
+                },
                 forceReveal: !isTotp && generatorOpen === field,
                 generated: !isTotp && Boolean(draft) && generated.has(field),
               }}
@@ -694,6 +731,7 @@ export function VaultSecretFieldsEditor({
             isTotp={totpSupported && newFieldType === 'totp'}
             onToggleTotp={totpSupported ? () => {
               setNewFieldType((prev) => (prev === 'totp' ? 'secret' : 'totp'));
+              setNewFieldTypeManual(true);
               setNewGenerated(false);
             } : undefined}
             name={{
@@ -702,7 +740,7 @@ export function VaultSecretFieldsEditor({
               label: t('vaults.fields.newName'),
               onChange: (next) => {
                 setNewField(next);
-                if (totpSupported && next === 'totp' && !newValue) setNewFieldType('totp');
+                autoNewFieldType(next, newValue);
               },
               onFocus: () => setFocusedName('new'),
               onBlur: () => setFocusedName(null),
@@ -715,6 +753,7 @@ export function VaultSecretFieldsEditor({
               onChange: (next) => {
                 setNewValue(next);
                 setNewGenerated(false);
+                autoNewFieldType(newField ?? '', next);
               },
               forceReveal: !(totpSupported && newFieldType === 'totp') && generatorOpen === NEW_FIELD,
               generated: !(totpSupported && newFieldType === 'totp') && Boolean(newValue) && newGenerated,
