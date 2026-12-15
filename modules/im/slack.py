@@ -601,6 +601,8 @@ class SlackBot(BaseIMClient):
             return await self._chat_post_message(**kwargs)
         except SlackApiError as err:
             error_code = err.response.get("error") if getattr(err, "response", None) else None
+            if (context.platform_specific or {}).get("exact_room"):
+                raise
             if error_code != "channel_not_found" or not self._is_dm_context(context) or not context.user_id:
                 raise
 
@@ -940,6 +942,10 @@ class SlackBot(BaseIMClient):
             if parse_mode == "markdown":
                 text = self._convert_markdown_to_slack_mrkdwn(text)
 
+            if (context.platform_specific or {}).get("exact_room"):
+                # Markdown escape restoration can itself create a broadcast. Filter
+                # the final mrkdwn, before it enters either text or a section block.
+                text = re.sub(r"<!(?=channel\b|here\b|everyone\b|subteam\^)", "＜!", text, flags=re.I)
             response = await self._send_prepared_text_message(
                 context,
                 text,

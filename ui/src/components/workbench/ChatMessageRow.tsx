@@ -13,7 +13,7 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isConversationResetNotice, isMidTurnReplyMessage, offersContinueOnVibey } from '../../lib/chatMessageTypes';
+import { isConversationResetNotice, offersContinueOnVibey } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
@@ -801,9 +801,6 @@ const MessageRowInner = memo(function MessageRowInner({
         ? (safeAuthorName || agentDisplayName || t('common.removedAssistant'))
         : (agentDisplayName || fallbackAgentLabel))
     : safeAuthorName;
-  // Temporary RC indicator: small plain muted tag beside the Bot name above the
-  // bubble for stored mid-Turn reply tool results (metadata.output_id starting "reply:").
-  const showMidTurnReplyTag = isAgent && isMidTurnReplyMessage(message);
   const agentInner = (
     <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
@@ -814,14 +811,6 @@ const MessageRowInner = memo(function MessageRowInner({
           <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? sessionAgentBackend ?? ''} /> : <Info />}</RoleAvatar>
         )}
         {name && <span className="text-[11px] font-medium text-muted">{name}</span>}
-        {showMidTurnReplyTag && (
-          <span
-            data-mid-turn-reply-tag=""
-            className="rounded border border-border/80 bg-foreground/[0.03] px-1.5 py-px text-[10px] leading-tight text-muted"
-          >
-            {t('chat.midTurnReplyTag')}
-          </span>
-        )}
         {message.edited === true && (
           <span
             data-message-edited=""
