@@ -3605,8 +3605,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 empty_upgrade = (
                     failed_baseline and readonly_replacement and not status_unknown
                     and not messages and logical_turn_id and start_attempt_id
-                    and await self._read_durable_turn_status(logical_turn_id) == ("starting", None)
                 )
+                if empty_upgrade:
+                    try:
+                        empty_upgrade = await self._read_durable_turn_status(logical_turn_id) == ("starting", None)
+                    except Exception:
+                        logger.exception("Deferring OpenCode restore after start receipt read failed for %s", session_id)
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
                 missing_start = (
                     not session_still_active
                     and not identity_unknown
@@ -3902,12 +3909,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     start_attempt_found=start_attempt_found,
                                 )
                             )
+                            unpublished = False
                             if identity_unknown:
                                 steers_reconciled, has_unanswered_inbox_steer = True, True
                             elif start_reconciled:
                                 (
                                     steers_reconciled,
                                     has_unanswered_inbox_steer,
+                                    unpublished,
                                 ) = await self._reconcile_readonly_steer_attempts(
                                     poll_info,
                                     server=server,
@@ -4004,6 +4013,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     continue
                             await self._release_binding(binding)
                             await self._remove_settled_poll(poll_info)
+                            if unpublished:
+                                await self._warn_unpublished_followup(poll_info, logical_turn_id)
                             continue
                         logger.warning(
                             "Settling interrupted OpenCode session %s read-only: original generation %s is gone and replacement %s is idle",
@@ -4656,14 +4667,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         migrated: bool = False,
         allow_v1_dead_generation_resolution: bool = False,
         legacy: Optional[dict[str, str]] = None,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, bool]:
         """Reconcile unresolved and accepted steer receipts for a read-only restored Turn.
 
-        Returns ``(all_reconciled, has_unanswered_inbox_steer)``.
+        Returns ``(all_reconciled, has_unanswered_inbox_steer, unpublished)``.
         """
 
         if not logical_turn_id:
-            return True, False
+            return True, False, False
         reconcile_steers = getattr(
             self.controller.session_turns,
             "reconcile_restored_steer_attempts_async",
@@ -4675,7 +4686,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             None,
         )
         if not callable(reconcile_steers) and not callable(accepted_ids_fn):
-            return True, False
+            return True, False, False
 
         is_v2_dead_idle = bool(
             allow_v2_dead_generation_resolution
@@ -4916,8 +4927,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
             )
             if not unresolved_ok or fresh_consumption_observed:
-                return False, has_unanswered_inbox_steer
+                return False, has_unanswered_inbox_steer, False
 
+        unpublished = False
         if is_v2_dead_idle and callable(accepted_ids_fn):
             accepted_ids = await accepted_ids_fn(logical_turn_id)
             unconsumed_accepted = [
@@ -4926,13 +4938,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if unconsumed_accepted:
                 items = await _ensure_inbox_and_fresh_messages()
                 if items is None:
-                    return False, has_unanswered_inbox_steer
+                    return False, has_unanswered_inbox_steer, False
                 record_cancel_fn = getattr(
                     self.controller.session_turns,
                     "record_accepted_steer_inbox_cancellation_async",
                     None,
                 )
-                unpublished = False
                 for accepted_aid in unconsumed_accepted:
                     if _find_in_messages(current_messages, accepted_aid) is not None:
                         if callable(record_cancel_fn):
@@ -4983,23 +4994,29 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 disposition="consumed",
                                 inbox_id=str(pending_id),
                             )
-                        return False, True
+                        return False, True, False
                 if fresh_consumption_observed:
-                    return False, has_unanswered_inbox_steer
-                if unpublished:
-                    context = restored_context_from_poll_info(poll_info)
-                    lang = getattr(getattr(self.controller, "config", None), "language", "en")
-                    notice = await emit_output(self.controller, context, AgentError(
-                        i18n_t("error.opencodeFollowupUnconfirmed", lang),
-                        output=backend_failure_notification_output(
-                            context, self.name, failure_id=f"opencode-followup:{logical_turn_id}",
-                            failure_id_authoritative=True,
-                        ),
-                    ))
-                    if not notice.delivered:
-                        return False, has_unanswered_inbox_steer
+                    return False, has_unanswered_inbox_steer, False
 
-        return True, has_unanswered_inbox_steer
+        return True, has_unanswered_inbox_steer, unpublished
+
+    async def _warn_unpublished_followup(self, poll_info, logical_turn_id: str) -> None:
+        # The original reply is already settled. A refused warning must never
+        # hold the poll or replay the completed reply.
+        try:
+            context = restored_context_from_poll_info(poll_info)
+            lang = getattr(getattr(self.controller, "config", None), "language", "en")
+            notice = await emit_output(self.controller, context, AgentError(
+                i18n_t("error.opencodeFollowupUnconfirmed", lang),
+                output=backend_failure_notification_output(
+                    context, self.name, failure_id=f"opencode-followup:{logical_turn_id}",
+                    failure_id_authoritative=True,
+                ),
+            ))
+            if not notice.delivered:
+                logger.warning("OpenCode follow-up notice was refused for Turn=%s", logical_turn_id)
+        except Exception:
+            logger.exception("Failed to send OpenCode follow-up notice for Turn=%s", logical_turn_id)
 
     async def _reconcile_readonly_start_acceptance(
         self,
@@ -5046,7 +5063,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         self,
         logical_turn_id: str,
     ) -> tuple[str, str | None] | None:
-        """Read ``(state, start_receipt_outcome)`` for a durable Turn off-loop, or ``None``."""
+        """Read durable state and native start outcome off-loop, excluding the restart placeholder."""
 
         if not logical_turn_id:
             return None
@@ -5064,7 +5081,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 turn = delivery_store.get_turn(conn, logical_turn_id)
             if turn is None:
                 return None
-            return str(turn.get("state") or ""), turn.get("start_receipt_outcome")
+            outcome = turn.get("start_receipt_outcome")
+            # The startup sweep marks a deferred poll unknown even when no
+            # native receipt arrived. Only that exact placeholder is empty.
+            if outcome == "unknown" and delivery_store._start_receipt(turn) == {
+                "reason": "restart_without_native_evidence"
+            }:
+                outcome = None
+            return str(turn.get("state") or ""), outcome
 
         return await asyncio.to_thread(_query)
 

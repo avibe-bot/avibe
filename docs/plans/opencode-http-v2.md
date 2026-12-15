@@ -148,9 +148,12 @@ the turn without automatic replay.
 After restart, expose unconfirmed typed steers with their text and files in
 the existing queue. They can be dismissed or explicitly resent without
 blocking later inputs. Preserve the original reply when an accepted V1
-follow-up has no publication evidence and issue one uncertainty notice.
+follow-up has no publication evidence. Settle the reply before attempting a
+best-effort warning. A refused warning cannot block later messages.
 A failed baseline permits requeue only after a dead writer, idle replacement,
 complete empty history and inbox, and a fresh check of ownership and receipts.
+The restart sweep’s placeholder carries no native evidence. A failed status
+read defers only that poll and lets the rest of the batch proceed.
 
 Exercise zero, one and two identical inputs, merged batches, missing tables,
 locks, lost receipts, interrupted streams, repeated restore and successor

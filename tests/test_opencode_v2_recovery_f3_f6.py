@@ -2089,7 +2089,7 @@ def test_legacy_lookup_reads_wal_by_primary_key_in_the_requested_session(tmp_pat
 
 @pytest.mark.parametrize(
     "case",
-    ["accepted_unpublished", "failed_baseline", "old_empty_baseline", "accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof"],
+    ["accepted_unpublished", "notice_refused", "failed_baseline", "old_empty_baseline", "accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof"],
 )
 def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_replay(
     case: str,
@@ -2100,6 +2100,7 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
     """A migrated start and each follow-up require their own identity, even without a writer marker."""
 
     session_turns, _other, engine, _engine_b, _starts = managers
+    unpublished = case in {"accepted_unpublished", "notice_refused"}
     session_id = "ses_fsm"
     turn_id = f"turn_r3_v1_on_v2_{case}"
     oc_sid = f"oc_r3_v1_{case}"
@@ -2119,12 +2120,12 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
             if case == "unknown_writer_no_start_proof"
             else "v1 steer already consumed"
         ),
-        materialize_accepted=case in {"accepted_v1_steer", "accepted_unpublished"},
+        materialize_accepted=case == "accepted_v1_steer" or unpublished,
     )
 
     if case != "unknown_writer_no_start_proof":
         mapping = {ATTEMPT_ID: "msg_v1_init_user"}
-        if case != "accepted_unpublished":
+        if not unpublished:
             mapping[steer_attempt_id] = "msg_v1_steer_user"
         _legacy_attempts(monkeypatch, tmp_path, oc_sid, mapping)
 
@@ -2158,7 +2159,7 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
              "time": {"created": 1001, "completed": 1002}, "content": [{"type": "text", "text": "OLD"}]},
             {"id": "prior_user", "type": "user", "time": {"created": 1000}, "text": "initial task"},
         ])
-    if case == "accepted_unpublished":
+    if unpublished:
         rows_desc.pop(1)
 
     async def _run() -> None:
@@ -2185,15 +2186,17 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
             )
             if case != "unknown_writer_no_start_proof":
                 _complete_on_emit(h, session_turns, turn_id)
-            if case == "accepted_unpublished":
+            if unpublished:
                 # A lost cleanup write must not replay either visible output.
                 remove = h.sessions.remove_active_poll
                 def fail_delete(_sid):
                     raise OSError("cleanup busy")
                 h.sessions.remove_active_poll = fail_delete
+                order = []
                 async def deliver(_controller, _context, event):
                     h.outputs_emitted.append(event)
-                    return SimpleNamespace(delivered=True)
+                    order.append(bool(h.results_emitted))
+                    return SimpleNamespace(delivered=case != "notice_refused")
                 monkeypatch.setattr(agent_mod, "emit_output", deliver)
                 assert await h.agent.restore_active_polls() == 0
                 assert not h.removed and oc_sid in h.agent._polls_awaiting_restore
@@ -2208,7 +2211,8 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
                 assert steer_row is not None and steer_row["state"] == "accepted"
                 assert "undelivered_cancelled" not in steer_row["delivery_history_json"]
                 assert not _starts
-                if case == "accepted_unpublished":
+                if unpublished:
+                    assert order == [True]
                     assert len(h.outputs_emitted) == 1
                     notice = h.outputs_emitted[0]
                     assert "follow-up" in notice.text and "couldn’t confirm" in notice.text
@@ -3749,7 +3753,7 @@ def test_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
     assert ticks == 4
 
 
-@pytest.mark.parametrize("case", ["interrupted", "missing", "empty_upgrade", "accepted", "inbox_failure", "late_input", "late_receipt", "successor"])
+@pytest.mark.parametrize("case", ["interrupted", "missing", "empty_upgrade", "deferred_upgrade", "accepted", "inbox_failure", "late_input", "late_receipt", "successor"])
 def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on_error(
     case: str,
     managers,
@@ -3798,6 +3802,10 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
                 poll.processing_indicator.update(opencode_protocol=PROTOCOL_V1, opencode_baseline_unavailable=True)
             h = _build_restore_harness({"oc_contend": poll}, client, monkeypatch, session_turns=session_turns)
 
+            if case == "deferred_upgrade":
+                await session_turns.recover_durable_delivery_state(session_id, service_restart=True)
+                with engine.connect() as conn:
+                    assert delivery_store.get_turn(conn, turn_id)["start_receipt_outcome"] == "unknown"
             if case in {"accepted", "inbox_failure", "late_input", "late_receipt", "successor"}:
                 if case == "accepted":
                     assert await h.agent._reconcile_readonly_start_acceptance(
@@ -4017,7 +4025,7 @@ def test_readonly_remove_active_poll_runs_off_event_loop_and_lands_on_cancel(
 
 @pytest.mark.parametrize(
     "failure_site",
-    ["checkpoint_read", "post_delete_cancel_record", "refused_retire_status_read"],
+    ["checkpoint_read", "post_delete_cancel_record", "refused_retire_status_read", "empty_upgrade_read"],
 )
 def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaining_batch(
     failure_site: str,
@@ -4106,6 +4114,8 @@ def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaini
                 logical_turn_id=turn_id_a,
             )
             poll_a.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+            if failure_site == "empty_upgrade_read":
+                poll_a.processing_indicator.update(opencode_protocol=PROTOCOL_V1, opencode_baseline_unavailable=True)
             poll_b = _make_poll(
                 opencode_session_id=oc_sid_b,
                 base_session_id="ses_other_b",
@@ -4159,17 +4169,17 @@ def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaini
                 monkeypatch.setattr(
                     session_turns, "record_accepted_steer_inbox_cancellation_async", _flaky_rec
                 )
-            elif failure_site == "refused_retire_status_read":
+            elif failure_site in {"refused_retire_status_read", "empty_upgrade_read"}:
                 orig_read = h.agent._read_durable_turn_status
                 read_calls = 0
 
                 async def _flaky_read(tid: str) -> Any:
                     nonlocal fail_once, read_calls
                     read_calls += 1
-                    # Fail the status read inside _retire_missing_restored_poll.
+                    # Fail the first durable status read for A.
                     if tid == turn_id_a and fail_once:
                         fail_once = False
-                        raise RuntimeError("sqlite busy on refused retire status read")
+                        raise RuntimeError("sqlite busy on restore status read")
                     return await orig_read(tid)
 
                 h.agent._read_durable_turn_status = _flaky_read  # type: ignore[method-assign]
