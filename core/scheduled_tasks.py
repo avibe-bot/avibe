@@ -128,6 +128,21 @@ from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
 
+_QUIET_APSCHEDULER_LOGGERS = (
+    "apscheduler.executors.default",
+    "apscheduler.scheduler",
+)
+
+
+def _quiet_apscheduler_loggers() -> None:
+    """Demote routine APScheduler tick/job-lifecycle chatter while keeping WARNING+ and explicit overrides."""
+    if logging.getLogger("apscheduler").level != logging.NOTSET:
+        return
+    for name in _QUIET_APSCHEDULER_LOGGERS:
+        ap_logger = logging.getLogger(name)
+        if ap_logger.level == logging.NOTSET:
+            ap_logger.setLevel(logging.WARNING)
+
 _MOBILE_PAIRED_JOB = "mobile-health-maintenance"
 _MOBILE_RECOVERY_JOB = "mobile-health-callback-recovery"
 _DEVICE_CHANNEL_WAKE = "device-channel-deadline"
@@ -631,6 +646,7 @@ class ScheduledTaskService:
         # Controller CLI waiters publish immutable snapshots for off-loop scans.
         # They vanish on shutdown; only a read terminal result answers the pair durably.
         self.sync_waiting_run_ids: frozenset[str] = frozenset()
+        _quiet_apscheduler_loggers()
         self.scheduler = AsyncIOScheduler(timezone="UTC")
         self.scheduler.add_listener(
             self._on_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_ERROR

@@ -341,6 +341,8 @@ class BackgroundRequestPathProbe:
         self._finished_at: float | None = None
         self._samples: list[RequestPathSample] = []
         self._reported = False
+        self._last_logged_context: object = None
+        self._last_logged_outcome: str | None = None
 
     def _run(self, url) -> None:
         try:
@@ -408,15 +410,31 @@ class BackgroundRequestPathProbe:
                 if not self._reported and (self._finished_at is not None or elapsed >= self._budget):
                     timed_out = elapsed >= self._budget
                     result = self._collect(elapsed)
-                    logger.info(
+                    outcome = (
+                        "timeout"
+                        if timed_out
+                        else ("success" if result.successes and all(result.successes) else "failed")
+                    )
+                    steady_healthy = (
+                        outcome == "success"
+                        and self._last_logged_outcome == "success"
+                        and self._last_logged_context == self._context
+                    )
+                    logger.log(
+                        logging.DEBUG if steady_healthy else logging.INFO,
                         "Tunnel %s health probe duration_seconds=%.3f result=%s successes=%d attempts=%d",
                         self._label, min(elapsed, self._budget),
-                        "timeout" if timed_out else ("success" if result.successes and all(result.successes) else "failed"),
+                        outcome,
                         sum(result.successes), len(result.successes),
                     )
+                    self._last_logged_context = self._context
+                    self._last_logged_outcome = outcome
                     self._reported = True
                 if not self._thread.is_alive():
                     self._thread = None
+            if url is None:
+                self._last_logged_context = None
+                self._last_logged_outcome = None
             if self._thread is None and url is not None:
                 self._context = context
                 self._started_at = now

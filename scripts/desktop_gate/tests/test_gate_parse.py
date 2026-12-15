@@ -295,6 +295,33 @@ class TestVibeUiLogAndDirectStatus(unittest.TestCase):
         self.assertFalse(res["disruption_seen"])
         self.assertIsNone(res["first_target_elapsed_sec"])
 
+    def test_active_path_survives_unrelated_logs_and_clears_on_close_or_restart(self) -> None:
+        log = "\n".join(
+            [
+                "2026-11-30 21:50:00,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=open selected=ipv4 scope=local partial=False suppressed=0 client=desktop",
+                *("2026-11-30 21:50:05,000 - vibe.ui_server - INFO - unrelated log line" for _ in range(250)),
+            ]
+        )
+        res = gate_parse.parse_vibe_ui_log(log, client_filter="desktop")
+        self.assertEqual(res["active_selected"], "ipv4")
+        self.assertEqual(res["active_scope"], "local")
+
+        closed = (
+            log
+            + "\n2026-11-30 21:51:00,000 - vibe.direct_transport - INFO - [direct_transport.py:647] - handle - direct path connection=2 phase=close selected=ipv4 scope=local partial=False suppressed=0 client=desktop"
+        )
+        res_closed = gate_parse.parse_vibe_ui_log(closed, client_filter="desktop")
+        self.assertIsNone(res_closed["active_selected"])
+        self.assertIsNone(res_closed["active_scope"])
+
+        restarted = (
+            log
+            + "\n2026-11-30 21:52:00,000 - uvicorn.error - INFO - [on.py:62] - startup() - Application startup complete."
+        )
+        res_restarted = gate_parse.parse_vibe_ui_log(restarted, client_filter="desktop")
+        self.assertIsNone(res_restarted["active_selected"])
+        self.assertIsNone(res_restarted["active_scope"])
+
     def test_service_status_parser(self) -> None:
         running = gate_parse.parse_service_status(
             (FIXTURES_DIR / "service_status_running.json").read_text(encoding="utf-8")

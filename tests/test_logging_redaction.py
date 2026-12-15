@@ -228,7 +228,7 @@ async def test_hidden_messages_log_metadata_not_preview(log_output, monkeypatch,
     from tests.test_message_dispatcher_status_bubble import _StubController, _ctx, _dispatcher
 
     setup, output = log_output
-    setup()
+    setup("DEBUG")
     controller = _StubController(progress_style="verbose", hidden_types={message_type})
     dispatcher = _dispatcher(controller)
     persist = AsyncMock()
