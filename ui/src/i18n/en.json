@@ -7674,8 +7674,8 @@
         "expired": "Verification timed out. The secret is still Standard and usable; try again.",
         "changed": "This secret changed before the move completed. It is still Standard and usable; reload and try again.",
         "selfVerifyFailed": "Verification of the new Protected copy failed. The secret is still Standard and usable.",
-        "commitStillStandard": "The change to Protected did not finish. The secret is still Standard and works as before.",
-        "commitUnreadable": "Couldn't read this secret's current protection level.",
+        "commitStillStandard": "The change to Protected did not finish. It is still Standard and works as before.",
+        "commitUnreadable": "Couldn't read its current protection level.",
         "failed": "Couldn't move this secret to Protected. It is still Standard and usable."
       }
     },
