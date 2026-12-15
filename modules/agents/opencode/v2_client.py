@@ -1554,7 +1554,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         if declared_iid not in known_integration_ids:
                             continue
                         if (
-                            (pid not in api_config_provider_ids and pid not in connected_integration_ids)
+                            (pid not in api_config_provider_ids and pid not in known_integration_ids)
                             or pid in live_explicit_provider_ids
                             or pid in canonical_builtin_ids
                             or (pid in connected_integration_ids and pid in visible_provider_ids)
@@ -1563,14 +1563,25 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         existing_iid = provider_to_integration.get(pid)
                         if existing_iid is not None and existing_iid != pid:
                             continue
-                        if existing_iid == pid and pid not in connected_integration_ids:
+                        if (
+                            existing_iid == pid
+                            and pid not in connected_integration_ids
+                            and pid not in known_integration_ids
+                            and len(integration_to_providers.get(pid) or []) <= 1
+                        ):
                             old_siblings = integration_to_providers.get(pid)
                             if old_siblings and pid in old_siblings:
                                 old_siblings.remove(pid)
                                 if not old_siblings:
                                     integration_to_providers.pop(pid, None)
+                        if pid in known_integration_ids and pid in integration_to_providers:
+                            if pid not in integration_to_providers[pid]:
+                                integration_to_providers[pid].append(pid)
                         provider_to_integration[pid] = declared_iid
                         providers = integration_to_providers.setdefault(declared_iid, [])
+                        if pid not in visible_provider_ids or pid in known_integration_ids:
+                            if declared_iid not in providers:
+                                providers.append(declared_iid)
                         if pid not in providers:
                             providers.append(pid)
             except Exception:

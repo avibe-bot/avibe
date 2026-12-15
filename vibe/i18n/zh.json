@@ -1107,6 +1107,7 @@
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeProviderTestRequiresDirect": "OpenCode 当前通过模型网关路由。请先将 OpenCode 切换为直连（Direct）模式后再测试原生服务商连接。",
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新地址和 API 密钥。",
+      "opencodeKeyReplacedSignInRemoved": "API Key 已保存，这个供应商之前的登录已移除。",
       "opencodeCleanupFailed": "OpenCode 已保存新设置，但无法确认旧登录是否已移除。请检查供应商配置后再重试。",
       "opencodeDisabled": "OpenCode 当前在配置中已禁用。",
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",

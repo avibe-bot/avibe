@@ -1478,6 +1478,7 @@
       "opencodeCustomProviderBaseUrlInvalid": "Base URL 必须以 http:// 或 https:// 开头。",
       "opencodeCustomProviderSave": "创建服务商",
       "opencodeCustomProviderSaved": "自定义服务商已保存。",
+      "opencodeKeyReplacedSignInRemoved": "API Key 已保存，这个供应商之前的登录已移除。",
       "opencodeCustomProviderSaveFailed": "保存自定义服务商失败。",
       "opencodeCustomProviderBadge": "自定义",
       "opencodeCustomProviderRemove": "删除服务商",
