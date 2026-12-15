@@ -383,6 +383,8 @@ def _verify_canonical_directory(
 
 _SAFE_V2_INBOX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _VALID_V2_SESSION_STATUS_TYPES = frozenset({"running", "busy", "retry", "idle"})
+_V2_CONTROL_TIMEOUT = aiohttp.ClientTimeout(total=15)
+_V2_READ_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
 def _validate_v2_inbox_item_id(inbox_id: Any) -> str:
@@ -501,7 +503,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 headers=headers,
                 json=json_body,
                 allow_redirects=False,
-                timeout=timeout,
+                timeout=timeout if timeout is not None else _V2_READ_TIMEOUT,
             ) as resp:
                 status = resp.status
                 if allow_404 and status == 404:
@@ -712,7 +714,11 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     ) -> None:
         if agent:
             await self._request_json(
-                "POST", f"/api/session/{session_id}/agent", directory=directory, json_body={"agent": agent}
+                "POST",
+                f"/api/session/{session_id}/agent",
+                directory=directory,
+                json_body={"agent": agent},
+                timeout=_V2_CONTROL_TIMEOUT,
             )
         if model and model.get("providerID") and model.get("modelID"):
             model_payload: Dict[str, Any] = {
@@ -727,6 +733,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 f"/api/session/{session_id}/model",
                 directory=directory,
                 json_body={"model": model_payload},
+                timeout=_V2_CONTROL_TIMEOUT,
             )
         if self._plugin_ready_dir is not None:
             await asyncio.to_thread(
@@ -773,7 +780,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             f"/api/session/{session_id}/prompt",
             directory=directory,
             json_body=body,
-            timeout=aiohttp.ClientTimeout(total=60 if as_prompt_async else None),
+            timeout=aiohttp.ClientTimeout(total=60) if as_prompt_async else aiohttp.ClientTimeout(total=None),
             return_status=True,
             ignore_2xx_body=as_prompt_async,
         )
@@ -1064,6 +1071,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             "GET",
             "/api/session/active",
             directory=directory,
+            timeout=_V2_CONTROL_TIMEOUT,
             return_status=True,
         )
         if status_code != 200:
@@ -1102,6 +1110,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             f"/api/session/{session_id}/interrupt",
             directory=directory,
             params={"resume": "false"},
+            timeout=_V2_CONTROL_TIMEOUT,
             return_status=True,
         )
         return status in (200, 202, 204)

@@ -4028,3 +4028,502 @@ def test_r3_stop_rechecks_steering_owner_after_abort_handoff_preserving_natural_
         assert await task == "natural_result"
 
     asyncio.run(_run())
+
+
+def test_r3_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_wedge(
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Cross-version V1-on-V2 restore counts distinct accepted steer attempts
+    (not individual merged delivery rows), strips InputMetadata.render() [Now: ...]
+    headers before exact matching, and preserves all sibling rows of a merged
+    unresolved follow-up attempt.
+
+    Regression: (1) Two deliveries merged into one accepted steer reserved 2 rows
+    instead of 1, pushing the cursor past the real consumed follow-up and replaying it.
+    (2) [Now: ...]\nyes never matched bare 'yes', and merged sibling rows overwrote
+    each other in steer_texts, wedging the Session.
+    Gap: Prior cross-version tests used bare single-row deliveries without [Now: ...].
+    """
+    from core.agent_input import AgentInputMetadata
+    from sqlalchemy import update
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_r3_merged_now_1"
+    oc_sid = "oc_merged_now_1"
+    acc_attempt_id = "atm_" + ("10101010" * 4)
+    unres_attempt_id = "atm_" + ("20202020" * 4)
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir="/tmp/work")
+        )
+        init_del = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_init_mn_1",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="initial prompt",
+            ),
+            dispatch_text="initial prompt",
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[init_del],
+            dispatch_text="initial prompt",
+        ) is not None
+        # Two deliveries merged into ONE accepted steer attempt.
+        for idx, text in enumerate(("batch A1", "batch A2"), start=1):
+            delivery_store.insert_delivery(
+                conn,
+                delivery_id=f"del_acc_mn_{idx}",
+                session_id=session_id,
+                priority="p3",
+                state="steering",
+                snapshot=delivery_store.message_snapshot(
+                    scope_id=None,
+                    session_id=session_id,
+                    platform="avibe",
+                    author="user",
+                    source="human",
+                    text=text,
+                ),
+                dispatch_text=text,
+                current_attempt_id=acc_attempt_id,
+                current_attempt_kind="steer",
+                current_target_turn_id=turn_id,
+                current_expected_native_turn_id=f"opencode:{oc_sid}:ocg_dead_v1",
+            )
+        delivery_store.materialize_steer_acceptance(
+            conn,
+            leader_delivery_id="del_acc_mn_1",
+            expected_attempt_id=acc_attempt_id,
+            turn_id=turn_id,
+            evidence={"kind": "merged_batch"},
+        )
+        # Two sibling deliveries merged into ONE unresolved follow-up attempt.
+        for idx, text in enumerate(("line one", "line two"), start=1):
+            delivery_store.insert_delivery(
+                conn,
+                delivery_id=f"del_unres_mn_{idx}",
+                session_id=session_id,
+                priority="p3",
+                state="steering",
+                snapshot=delivery_store.message_snapshot(
+                    scope_id=None,
+                    session_id=session_id,
+                    platform="avibe",
+                    author="user",
+                    source="human",
+                    text=text,
+                ),
+                dispatch_text=text,
+                current_attempt_id=unres_attempt_id,
+                current_attempt_kind="steer",
+                current_target_turn_id=turn_id,
+                current_expected_native_turn_id=f"opencode:{oc_sid}:ocg_dead_v1",
+            )
+
+    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
+    meta = AgentInputMetadata(workbench_owner=True)
+    rendered_start = meta.render("initial prompt", cfg)
+    rendered_acc = meta.render("batch A1\nbatch A2", cfg)
+    rendered_unres = meta.render("line one\nline two", cfg)
+    assert rendered_unres.startswith("[Now: ")
+
+    rows_desc = [
+        {
+            "id": "msg_asst_final",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2010, "completed": 2011},
+            "content": [{"type": "text", "text": "MERGED_REPLY"}],
+        },
+        {"id": "msg_u2", "type": "user", "time": {"created": 2005}, "text": rendered_unres},
+        {"id": "msg_u1", "type": "user", "time": {"created": 2002}, "text": rendered_acc},
+        {"id": "msg_u0", "type": "user", "time": {"created": 2000}, "text": rendered_start},
+    ]
+
+    async def _run() -> None:
+        routes = [
+            ("GET", f"/api/session/{oc_sid}/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", f"/api/session/{oc_sid}/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_v2_rep") as client:
+            poll = _make_poll(
+                opencode_session_id=oc_sid,
+                base_session_id=session_id,
+                generation_id="ocg_dead_v1",
+                attempt_id=ATTEMPT_ID,
+                logical_turn_id=turn_id,
+            )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+
+            async def _emit_and_complete(_ctx, txt, **kw):
+                h.results_emitted.append((txt, kw))
+                session_turns._terminalize_durable_turn(
+                    turn_id,
+                    "completed",
+                    settled_by="terminal_result",
+                    evidence_kind="terminal_result",
+                    evidence={"test": True},
+                )
+
+            h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
+
+            assert await h.agent.restore_active_polls() == 0
+            assert h.removed == [oc_sid]
+            assert [txt for txt, _ in h.results_emitted] == ["MERGED_REPLY"]
+            with engine.connect() as conn:
+                u1 = delivery_store.get_delivery(conn, "del_unres_mn_1")
+                u2 = delivery_store.get_delivery(conn, "del_unres_mn_2")
+            assert u1 is not None and u1["state"] == "accepted"
+            assert u2 is not None and u2["state"] == "accepted"
+
+    asyncio.run(_run())
+
+
+def test_r3_claimed_accepted_start_cancel_marker_and_unwritten_v1_start_with_checkpoint(
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: (1) record_steer_inbox_cancellation / has_pending_inbox_cancellation
+    persist and read cancellation intent even when an active Turn's initial delivery
+    row is still 'claimed'. (2) An unwritten V1 start (0 post-baseline messages,
+    empty /inbox) with a V1 checkpoint on a V2 replacement settles via missing_start
+    instead of deferring indefinitely.
+
+    Regression: (1) Filtering state=='accepted' only skipped claimed initial deliveries.
+    (2) cross_version_v1_on_v2 blocked missing_start even when history was completely empty.
+    Gap: Neither claimed-initial cancellation nor unwritten V1 start on V2 was covered.
+    """
+    from sqlalchemy import update
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_r3_unw_v1_ckpt"
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir="/tmp/work")
+        )
+        init_del = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_init_uv1_1",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="unwritten v1 start",
+            ),
+            dispatch_text="unwritten v1 start",
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[init_del],
+            dispatch_text="unwritten v1 start",
+        ) is not None
+        t = delivery_store.get_turn(conn, turn_id)
+        assert t is not None
+        start_aid = str(t["start_attempt_id"])
+        # Part 1: claimed initial delivery records and detects pending_delete cleanly.
+        updated = delivery_store.record_steer_inbox_cancellation(
+            conn,
+            turn_id=turn_id,
+            attempt_id=start_aid,
+            disposition="pending_delete",
+            inbox_id="msg_claimed_1",
+        )
+        assert len(updated) == 1
+        assert delivery_store.has_pending_inbox_cancellation(
+            conn, turn_id=turn_id, attempt_id=start_aid
+        ) is True
+
+    # Part 2: unwritten V1 start with V1 checkpoint on V2 replacement retires via missing_start.
+    asyncio.run(
+        session_turns.reconcile_start_attempt_not_written(
+            turn_id, start_aid, backend="opencode"
+        )
+    )
+    session_id_2 = session_id
+    turn_id_2 = "turn_r3_unw_v1_ckpt_2"
+    with engine.begin() as conn:
+        init_del_2 = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_init_uv1_2",
+            session_id=session_id_2,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id_2,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="unwritten v1 start 2",
+            ),
+            dispatch_text="unwritten v1 start 2",
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id_2,
+                backend="opencode",
+                session_anchor=session_id_2,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id_2,
+            session_id=session_id_2,
+            backend="opencode",
+            deliveries=[init_del_2],
+            dispatch_text="unwritten v1 start 2",
+        ) is not None
+        t2 = delivery_store.get_turn(conn, turn_id_2)
+        assert t2 is not None
+        start_aid_2 = str(t2["start_attempt_id"])
+
+    async def _run() -> None:
+        routes = [
+            ("GET", "/api/session/oc_uv1_2/message", lambda _r: web.json_response({"data": [], "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", "/api/session/oc_uv1_2/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_v2_rep") as client:
+            poll = _make_poll(
+                opencode_session_id="oc_uv1_2",
+                base_session_id=session_id_2,
+                generation_id="ocg_dead_v1",
+                attempt_id=start_aid_2,
+                logical_turn_id=turn_id_2,
+            )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            h = _build_restore_harness({"oc_uv1_2": poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            h.agent._restored_poll_continuity_checkpoint = lambda _p: {"protocol": PROTOCOL_V1}  # type: ignore[method-assign]
+            assert await h.agent.restore_active_polls() == 0
+            assert h.removed == ["oc_uv1_2"]
+
+    asyncio.run(_run())
+
+
+def test_r3_stalled_poll_read_does_not_hold_state_lock_and_v2_control_calls_bounded() -> None:
+    """Contract: (1) _SteeringAwareOpenCodeServer.list_messages does not hold
+    self._state.lock across list_session_messages / get_session_status I/O so Stop
+    is never blocked behind a stalled poll read. (2) OpenCodeV2ServerClient applies
+    bounded timeouts to /agent, /model, /api/session/active, /message, and /interrupt.
+
+    Regression: Holding self._state.lock across unbounded poll reads froze Stop on
+    handoff_state.lock, and /agent + /model had no timeout.
+    Gap: No test verified lock release during stalled poll reads or bounded V2 timeouts.
+    """
+    from modules.agents.opencode.agent import (
+        _OpenCodeSteerState,
+        _SteeringAwareOpenCodeServer,
+    )
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+
+    async def _run() -> None:
+        read_started = asyncio.Event()
+        release_read = asyncio.Event()
+
+        class _SlowServer:
+            protocol = PROTOCOL_V2
+
+            async def list_messages(self, _sid: str, _dir: str, **_kw: Any) -> list[dict[str, Any]]:
+                read_started.set()
+                await release_read.wait()
+                return []
+
+            async def get_session_status(self, _sid: str, _dir: str) -> dict[str, Any] | None:
+                return None
+
+        state = _OpenCodeSteerState(
+            task=asyncio.current_task(),
+            base_session_id="ses_lock",
+            target_session_id="ses_lock",
+            logical_turn_id="turn_lock",
+            native_session_id="oc_lock",
+            directory="/tmp",
+            agent=None,
+            model=None,
+            reasoning_effort=None,
+            system=None,
+            baseline_message_ids=set(),
+            generation=_SlowServer(),
+        )
+        wrapper = _SteeringAwareOpenCodeServer(state.generation, state)
+        poll_task = asyncio.create_task(wrapper.list_messages("oc_lock", "/tmp"))
+        await read_started.wait()
+        # state.lock MUST be immediately acquirable while list_messages is stalled.
+        await asyncio.wait_for(state.lock.acquire(), timeout=0.1)
+        state.lock.release()
+        release_read.set()
+        await poll_task
+
+        # Verify V2 client passes bounded timeouts on /agent, /model, /active, /interrupt.
+        seen_timeouts: list[tuple[str, float | None]] = []
+        client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="test-secret")
+        client._plugin_ready_dir = None
+
+        async def _fake_req(method: str, path: str, **kw: Any) -> Any:
+            to = kw.get("timeout")
+            seen_timeouts.append((path, getattr(to, "total", None) if to is not None else None))
+            if kw.get("return_status"):
+                return 200, {"data": {}}
+            return {"data": {}}
+
+        client._request_json = _fake_req  # type: ignore[method-assign]
+        try:
+            await client._prepare_turn_controls(
+                "s1", "/tmp", agent="a1", model={"providerID": "p", "modelID": "m"}, reasoning_effort=None, system=None
+            )
+            await client.get_session_status("s1", "/tmp")
+            await client.abort_session("s1", "/tmp")
+        finally:
+            await client.close_http_session()
+
+        assert len(seen_timeouts) == 4
+        for path, total in seen_timeouts:
+            assert total is not None and 0 < total <= 30, f"unbounded timeout on {path}: {total}"
+
+    asyncio.run(_run())
+
+
+def test_r3_steering_publication_fenced_against_inflight_stop_prevents_racing_steer() -> None:
+    """Contract: Publishing _steering_states acquires _PromptDispatchFence.lock so
+    a racing steer cannot observe a newly published steering owner while Stop is
+    awaiting abort_session:
+    - When abort_session succeeds, fence.stopped=True blocks publication -> task cancels,
+      _steering_states stays empty, no steer can submit across the interrupt.
+    - When abort_session is declined (False), Stop refuses and publication proceeds
+      normally once the fence lock is released.
+
+    Regression: Publishing _steering_states without acquiring dispatch_fence.lock
+    allowed a concurrent steer to slip in during an in-flight abort_session and leave
+    an orphaned native run after STOPPED.
+    Gap: Existing fence tests did not cover publication racing an in-flight abort.
+    """
+    from modules.agents.opencode.agent import (
+        OpenCodeAgent,
+        _OpenCodeSteerState,
+        _PromptDispatchFence,
+    )
+
+    async def _run() -> None:
+        for abort_ok in (True, False):
+            agent = object.__new__(OpenCodeAgent)
+            agent._steering_states = {}
+            agent._prompt_dispatch_fences = {}
+            agent._user_stopped_sessions = set()
+            agent._session_generations = {}
+            abort_entered = asyncio.Event()
+            release_abort = asyncio.Event()
+
+            class _Server:
+                async def abort_session(self, _sid: str, _dir: str) -> bool:
+                    abort_entered.set()
+                    await release_abort.wait()
+                    return abort_ok
+
+            agent._session_generations["ses_pub"] = _Server()
+
+            async def _publish_turn() -> str:
+                fence = _PromptDispatchFence(task=asyncio.current_task(), dispatched=True)
+                agent._prompt_dispatch_fences["ses_pub"] = fence
+                await abort_entered.wait()
+                # Attempt to publish _steering_states while Stop holds fence.lock during abort.
+                async with fence.lock:
+                    if fence.stopped:
+                        raise asyncio.CancelledError()
+                    agent._steering_states["ses_pub"] = _OpenCodeSteerState(
+                        task=asyncio.current_task(),
+                        base_session_id="ses_pub",
+                        target_session_id="ses_pub",
+                        logical_turn_id="turn_pub",
+                        native_session_id="oc_pub",
+                        directory="/tmp",
+                        agent=None,
+                        model=None,
+                        reasoning_effort=None,
+                        system=None,
+                        baseline_message_ids=set(),
+                        generation=agent._session_generations["ses_pub"],
+                    )
+                    agent._prompt_dispatch_fences.pop("ses_pub", None)
+                return "published"
+
+            task = asyncio.create_task(_publish_turn())
+            await asyncio.sleep(0.01)
+            stop_task = asyncio.create_task(
+                agent._abort_active_request(
+                    "ses_pub", task, ("oc_pub", "/tmp", "k"), explicit_stop=True
+                )
+            )
+            await abort_entered.wait()
+            await asyncio.sleep(0.02)
+            # While Stop is awaiting abort_session, steering owner MUST NOT be visible!
+            assert "ses_pub" not in agent._steering_states
+            release_abort.set()
+            stopped = await stop_task
+            if abort_ok:
+                assert stopped is True
+                assert "ses_pub" not in agent._steering_states
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert stopped is False
+                assert await task == "published"
+                assert "ses_pub" in agent._steering_states
+
+    asyncio.run(_run())

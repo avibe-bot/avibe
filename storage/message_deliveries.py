@@ -2076,23 +2076,35 @@ def record_steer_inbox_cancellation(
         return []
     turn = get_turn(conn, turn_id)
     turn_start_attempt_id = str((turn or {}).get("start_attempt_id") or "").strip()
+    initial_delivery_id = str((turn or {}).get("initial_delivery_id") or "").strip()
     rows = [
         dict(row)
         for row in conn.execute(
             select(message_deliveries)
             .where(message_deliveries.c.turn_id == turn_id)
             .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
-            .where(message_deliveries.c.state == "accepted")
+            .where(message_deliveries.c.state.in_(("accepted", "claimed")))
         ).mappings().all()
     ]
+    if initial_delivery_id and not any(str(r.get("id") or "") == initial_delivery_id for r in rows):
+        init_row = get_delivery(conn, initial_delivery_id)
+        if init_row is not None and str(init_row.get("state") or "") in {"accepted", "claimed"}:
+            rows.append(init_row)
     updated: list[dict[str, Any]] = []
     for row in rows:
         events = _history(row.get("delivery_history_json"))["events"]
-        if str(row.get("turn_role") or "") == "initial":
+        row_state = str(row.get("state") or "")
+        is_initial = (
+            str(row.get("turn_role") or "") == "initial"
+            or (initial_delivery_id and str(row.get("id") or "") == initial_delivery_id)
+        )
+        if is_initial:
             matched_accepted = bool(
                 turn_start_attempt_id and turn_start_attempt_id == attempt_id
             )
         else:
+            if row_state != "accepted":
+                continue
             matched_accepted = any(
                 isinstance(ev, dict)
                 and str(ev.get("kind") or "") == "steer"
@@ -2137,7 +2149,7 @@ def record_steer_inbox_cancellation(
             conn,
             str(row["id"]),
             expected_version=int(row["version"]),
-            expected_states=("accepted",),
+            expected_states=(row_state,),
             values={},
             history_event=event_payload,
         )
@@ -2152,16 +2164,25 @@ def has_pending_inbox_cancellation(
     turn_id: str,
     attempt_id: str,
 ) -> bool:
-    """Return True if an accepted delivery for (turn_id, attempt_id) recorded inbox cancellation."""
+    """Return True if an accepted or claimed-start delivery for (turn_id, attempt_id) recorded inbox cancellation."""
     if not turn_id or not attempt_id:
         return False
-    rows = conn.execute(
-        select(message_deliveries.c.delivery_history_json)
-        .where(message_deliveries.c.turn_id == turn_id)
-        .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
-        .where(message_deliveries.c.state == "accepted")
-    ).all()
-    for (raw_history,) in rows:
+    turn = get_turn(conn, turn_id)
+    initial_delivery_id = str((turn or {}).get("initial_delivery_id") or "").strip()
+    histories = [
+        raw
+        for (raw,) in conn.execute(
+            select(message_deliveries.c.delivery_history_json)
+            .where(message_deliveries.c.turn_id == turn_id)
+            .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
+            .where(message_deliveries.c.state.in_(("accepted", "claimed")))
+        ).all()
+    ]
+    if initial_delivery_id:
+        init_row = get_delivery(conn, initial_delivery_id)
+        if init_row is not None and init_row.get("delivery_history_json"):
+            histories.append(init_row["delivery_history_json"])
+    for raw_history in histories:
         events = _history(raw_history)["events"]
         cancel_events = [
             ev

@@ -9476,7 +9476,7 @@ class SessionTurnManager:
         self,
         turn_id: str,
     ) -> tuple[str | None, int, dict[str, str]]:
-        """Return ``(start_dispatch_text, accepted_steer_count, {attempt_id: steer_dispatch_text})`` off-loop."""
+        """Return ``(start_dispatch_text, distinct_accepted_steer_attempts, {attempt_id: merged_steer_text})`` off-loop."""
 
         if not turn_id:
             return None, 0, {}
@@ -9491,29 +9491,59 @@ class SessionTurnManager:
                     if turn is not None
                     else None
                 )
-                accepted_steer_count = len(
-                    conn.execute(
-                        select(delivery_rows.c.id)
-                        .where(delivery_rows.c.turn_id == turn_id)
-                        .where(delivery_rows.c.turn_role == "steer")
-                        .where(delivery_rows.c.state == "accepted")
-                    ).all()
-                )
-                steer_rows = conn.execute(
+                accepted_rows = conn.execute(
                     select(
-                        delivery_rows.c.current_attempt_id,
-                        delivery_rows.c.dispatch_text,
+                        delivery_rows.c.message_id,
+                        delivery_rows.c.delivery_history_json,
                     )
-                    .where(delivery_rows.c.current_target_turn_id == turn_id)
-                    .where(delivery_rows.c.current_attempt_kind == "steer")
+                    .where(delivery_rows.c.turn_id == turn_id)
+                    .where(delivery_rows.c.turn_role == "steer")
+                    .where(delivery_rows.c.state == "accepted")
                 ).all()
+                accepted_attempt_keys: set[str] = set()
+                for message_id, raw_history in accepted_rows:
+                    try:
+                        parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
+                    except ValueError:
+                        parsed = {}
+                    events = parsed.get("events") if isinstance(parsed, dict) else None
+                    matched_aid: str | None = None
+                    if isinstance(events, list):
+                        for ev in events:
+                            if (
+                                isinstance(ev, dict)
+                                and str(ev.get("kind") or "") == "steer"
+                                and str(ev.get("outcome") or "") == "accepted"
+                                and str(ev.get("turn_id") or "") == turn_id
+                            ):
+                                aid = str(ev.get("attempt_id") or "").strip()
+                                if aid:
+                                    matched_aid = aid
+                                    break
+                    key = matched_aid or (f"msg:{message_id}" if message_id else "")
+                    if key:
+                        accepted_attempt_keys.add(key)
+
+                steer_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        select(delivery_rows)
+                        .where(delivery_rows.c.current_target_turn_id == turn_id)
+                        .where(delivery_rows.c.current_attempt_kind == "steer")
+                        .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
+                    ).mappings().all()
+                ]
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for row in steer_rows:
+                norm_aid = str(row.get("current_attempt_id") or "").strip()
+                if norm_aid:
+                    grouped.setdefault(norm_aid, []).append(row)
             steer_texts: dict[str, str] = {}
-            for aid, dtext in steer_rows:
-                norm_aid = str(aid or "").strip()
-                norm_text = str(dtext or "").strip()
-                if norm_aid and norm_text:
-                    steer_texts[norm_aid] = norm_text
-            return start_text, accepted_steer_count, steer_texts
+            for aid, segment in grouped.items():
+                merged = _segment_dispatch_text(segment).strip()
+                if merged:
+                    steer_texts[aid] = merged
+            return start_text, len(accepted_attempt_keys), steer_texts
 
         return await asyncio.to_thread(_query)
 

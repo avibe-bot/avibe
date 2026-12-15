@@ -528,27 +528,47 @@ class _SteeringAwareOpenCodeServer:
                 self.last_list_native_live = None
                 if self._state.terminal_status_failure_messages is not None:
                     return self._state.terminal_status_failure_messages
-                messages = await list_session_messages(
-                    self._server,
-                    session_id,
-                    directory,
-                    stop_at_ids=stop_at_ids,
-                )
+                pre_awaiting = self._state.awaiting_after_message_ids
+                pre_reconcile_initial = self._state.reconcile_initial_status
+
+            messages = await list_session_messages(
+                self._server,
+                session_id,
+                directory,
+                stop_at_ids=stop_at_ids,
+            )
+            final_snapshot = self._is_final_assistant_snapshot(messages)
+            need_status = (
+                pre_awaiting is not None or final_snapshot or pre_reconcile_initial
+            )
+            status: Optional[Dict[str, Any]] = None
+            status_exc: Optional[Exception] = None
+            status_fetched = False
+            if need_status and not self._has_pending_question_tool(messages):
+                try:
+                    status = await self._server.get_session_status(session_id, directory)
+                    status_fetched = True
+                except Exception as exc:
+                    status_exc = exc
+                    status_fetched = True
+
+            async with self._state.lock:
+                if self._state.terminal_status_failure_messages is not None:
+                    return self._state.terminal_status_failure_messages
                 if self._has_pending_question_tool(messages):
                     self._state.closing = True
                     return messages
                 awaiting = self._state.awaiting_after_message_ids
                 inserted_user_text = self._state.awaiting_user_text
-                final_snapshot = self._is_final_assistant_snapshot(messages)
                 reconcile_initial_status = self._state.reconcile_initial_status
                 reconcile_insert = awaiting is not None
+                if (reconcile_insert or final_snapshot or reconcile_initial_status) and not status_fetched:
+                    # A steer arrived while list_session_messages was in flight;
+                    # loop once more to fetch fresh status without holding state.lock.
+                    continue
                 if reconcile_insert or final_snapshot or reconcile_initial_status:
-                    try:
-                        status = await self._server.get_session_status(session_id, directory)
-                        from modules.agents.opencode.poll_loop import _native_session_is_live
-
-                        self.last_list_native_live = _native_session_is_live(status)
-                    except Exception as exc:
+                    if status_exc is not None:
+                        exc = status_exc
                         self._state.status_reconciliation_failures += 1
                         if (
                             self._state.status_reconciliation_failures
@@ -589,6 +609,9 @@ class _SteeringAwareOpenCodeServer:
                             )
                         wait_for_insert = True
                     else:
+                        from modules.agents.opencode.poll_loop import _native_session_is_live
+
+                        self.last_list_native_live = _native_session_is_live(status)
                         self._state.status_reconciliation_failures = 0
                         if status is not None and status.get("type") in {"busy", "retry"}:
                             if reconcile_initial_status and awaiting is None:
@@ -2232,14 +2255,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     reasoning_effort,
                 ),
             )
-            self._steering_states[request.base_session_id] = steer_state
-            fences = getattr(self, "_prompt_dispatch_fences", None)
-            if (
-                dispatch_fence is not None
-                and fences is not None
-                and fences.get(request.base_session_id) is dispatch_fence
-            ):
-                fences.pop(request.base_session_id, None)
+            async with dispatch_fence.lock if dispatch_fence is not None else nullcontext():
+                if dispatch_fence is not None and dispatch_fence.stopped:
+                    raise asyncio.CancelledError()
+                self._steering_states[request.base_session_id] = steer_state
+                fences = getattr(self, "_prompt_dispatch_fences", None)
+                if (
+                    dispatch_fence is not None
+                    and fences is not None
+                    and fences.get(request.base_session_id) is dispatch_fence
+                ):
+                    fences.pop(request.base_session_id, None)
             self.mark_runtime_turn_started(
                 request.context,
                 activation_identity=activation_identity,
@@ -2857,28 +2883,32 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         or restored_agent_session_id_from_poll_info(active_poll_before_stop)
                         or _target_agent_session_id(request)
                     )
+        # Release session_lock while awaiting native abort and task cancellation
+        # so a slow RPC never freezes unrelated operations on this Session.
+        try:
+            claimed = await self._abort_active_request(
+                request.base_session_id, task, req_info, explicit_stop=True
+            )
+        except Exception as exc:
+            logger.warning("OpenCode Stop failed for %s (%s)", request.base_session_id, type(exc).__name__)
+            claimed = False
+
+        if claimed:
             try:
-                claimed = await self._abort_active_request(
-                    request.base_session_id, task, req_info, explicit_stop=True
-                )
-            except Exception as exc:
-                logger.warning("OpenCode Stop failed for %s (%s)", request.base_session_id, type(exc).__name__)
-                claimed = False
+                await task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._user_stopped_sessions.discard(request.base_session_id)
 
-            if claimed:
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                finally:
-                    self._user_stopped_sessions.discard(request.base_session_id)
+        if not claimed or not task.cancelled():
+            # Refusal releases the durable control slot for another Stop
+            # without declaring the running owner stale or terminal. A
+            # result that won during the RPC also keeps its own settlement.
+            request.stop_failure_reason = "refused"
+            return False
 
-            if not claimed or not task.cancelled():
-                # Refusal releases the durable control slot for another Stop
-                # without declaring the running owner stale or terminal. A
-                # result that won during the RPC also keeps its own settlement.
-                request.stop_failure_reason = "refused"
-                return False
+        async with lock:
 
             if opencode_session_id and generation is not None and active_poll_before_stop is not None:
                 await self._capture_stopped_turn_continuity_evidence(
@@ -3333,7 +3363,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 missing_start = (
                     not session_still_active
                     and not unproved_v2_start_with_user
-                    and not cross_version_v1_on_v2
                     and not (readonly_replacement and last_completed_is_terminal)
                 )
                 if missing_start or readonly_replacement:
@@ -3448,14 +3477,37 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 and logical_turn_id
                                 and start_attempt_id
                                 and callable(has_pending_cancel_fn)
-                                and await has_pending_cancel_fn(logical_turn_id, start_attempt_id)
                             ):
-                                if callable(record_cancel_fn):
-                                    await record_cancel_fn(
-                                        logical_turn_id,
-                                        start_attempt_id,
-                                        disposition="undelivered_cancelled",
+                                try:
+                                    has_pending_cancel = await has_pending_cancel_fn(
+                                        logical_turn_id, start_attempt_id
                                     )
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to check pending inbox cancellation for Turn=%s; preserving poll",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
+                            else:
+                                has_pending_cancel = False
+                            if has_pending_cancel:
+                                if callable(record_cancel_fn):
+                                    try:
+                                        await record_cancel_fn(
+                                            logical_turn_id,
+                                            start_attempt_id,
+                                            disposition="undelivered_cancelled",
+                                        )
+                                    except Exception:
+                                        logger.exception(
+                                            "Failed to finalize start inbox cancellation for Turn=%s; preserving poll",
+                                            logical_turn_id,
+                                        )
+                                        await self._release_binding(binding)
+                                        self._polls_awaiting_restore.add(session_id)
+                                        continue
                                 inbox_only_start_cancelled = True
                             else:
                                 if await self._retire_missing_restored_poll(
@@ -3480,17 +3532,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 await self._release_binding(binding)
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
-                            turn_status = await self._read_durable_turn_status(logical_turn_id)
-                            start_already_accepted = (
-                                turn_status is not None and turn_status[0] == "active"
-                            )
-                            if start_already_accepted and callable(record_cancel_fn):
-                                await record_cancel_fn(
-                                    logical_turn_id,
-                                    start_attempt_id,
-                                    disposition="pending_delete",
-                                    inbox_id=start_in_inbox_id,
+                            try:
+                                turn_status = await self._read_durable_turn_status(logical_turn_id)
+                                start_already_accepted = (
+                                    turn_status is not None and turn_status[0] == "active"
                                 )
+                                if start_already_accepted and callable(record_cancel_fn):
+                                    await record_cancel_fn(
+                                        logical_turn_id,
+                                        start_attempt_id,
+                                        disposition="pending_delete",
+                                        inbox_id=start_in_inbox_id,
+                                    )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to record pre-DELETE cancellation intent for Turn=%s; preserving poll",
+                                    logical_turn_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                             try:
                                 await cancel_inbox(
                                     poll_info.opencode_session_id,
@@ -4290,11 +4351,31 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         await run_owned_in_thread(self.sessions.remove_active_poll, session_id)
 
     @staticmethod
+    def _strip_rendered_input_prefix(rendered: str) -> str:
+        """Strip structured header lines prepended by ``InputMetadata.render``."""
+        lines = rendered.splitlines()
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
+            if (
+                (line.startswith("[Now: ") and line.endswith("]"))
+                or (line.startswith("[Source: ") and line.endswith("]"))
+                or (line.startswith("[Harness: ") and line.endswith("]"))
+                or (line.startswith("[Voice") and line.endswith("]"))
+                or (line.startswith("[") and "<" in line and line.endswith(">]"))
+            ):
+                idx += 1
+                continue
+            break
+        return "\n".join(lines[idx:]).strip()
+
+    @classmethod
     def _post_baseline_user_rows(
+        cls,
         candidate_messages: list[Dict[str, Any]],
         baseline_ids: set[str] | None,
     ) -> list[tuple[str, str]]:
-        """Return chronological ``(msg_id, stripped_text)`` for post-baseline user rows."""
+        """Return chronological ``(msg_id, stripped_body_text)`` for post-baseline user rows."""
         excluded = baseline_ids or set()
         rows: list[tuple[str, str]] = []
         for message in candidate_messages:
@@ -4312,7 +4393,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 for part in parts
                 if isinstance(part, dict) and part.get("type") == "text"
             ).strip()
-            rows.append((msg_id, rendered))
+            rows.append((msg_id, cls._strip_rendered_input_prefix(rendered)))
         return rows
 
     async def _reconcile_readonly_steer_attempts(
