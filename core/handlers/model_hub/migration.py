@@ -1108,12 +1108,25 @@ def _opencode_items(
         {}, unseen_auth, provider_catalog, str(opencode_auth_path(home)), mask_credential,
         persisted=persisted, auth_path=opencode_auth_path(home),
     ))
-    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
+    from modules.agents.opencode.v2_client import (
+        OpenCodeV2CredentialReadError,
+        read_v2_credential_metadata_sync,
+    )
 
     v2_db_path = opencode_auth_path(home).parent / "opencode.db"
+    try:
+        v2_rows = read_v2_credential_metadata_sync(db_path=v2_db_path, strict=True)
+    except OpenCodeV2CredentialReadError:
+        items.append(_blocked_item(
+            "opencode",
+            str(v2_db_path),
+            "credential",
+            source_paths=(str(v2_db_path),),
+        ))
+        return items
     v2_integrations = sorted({
         row["integration_id"]
-        for row in read_v2_credential_metadata_sync(db_path=v2_db_path)
+        for row in v2_rows
         if row.get("integration_id")
     })
     for integration_id in v2_integrations:

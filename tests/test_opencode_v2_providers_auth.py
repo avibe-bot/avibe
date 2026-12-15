@@ -876,12 +876,13 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
             assert [m["type"] for m in methods["openai-alias"]] == ["key", "oauth"]
         state["int_mode"] = "normal"
 
-        # Sole alias in Direct mode (canonical "openai" not loaded in /api/provider, even with
-        # active /api/integration connections): resolves to openai and CAN delete its own credential.
+        # Non-empty filtered /api/provider omitting canonical "openai" (while canonical "openai"
+        # exists in /api/integration) must STILL block deleting openai's shared login via alias.
         iid, siblings = await client._resolve_integration_id("openai-alias")
-        assert iid == "openai" and siblings == ["openai-alias"]
-        assert await client.remove_provider_auth("openai-alias") is True
-        assert state["creds"] == []
+        assert iid == "openai" and set(siblings) == {"openai-alias", "openai"}
+        with pytest.raises(OpenCodeSharedIntegrationError):
+            await client.remove_provider_auth("openai-alias")
+        assert state["creds"] == [{"id": "c_oa", "integrationID": "openai"}]
 
         # Cold Direct shared alias: /api/provider initially returns [] until /api/model warms it,
         # then returns both providers and blocks shared-credential removal.
@@ -1180,3 +1181,248 @@ def test_f7_1_setup_opencode_permission_round_trips_v2_policies_and_guards_restr
     status = api.opencode_permission_status()
     assert status["ok"] is True
     assert status["permission_allowed"] is expect_allowed_after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["corrupt_db", "schema_drift", "over_limit"])
+async def test_v2_credential_metadata_strict_fails_closed_for_delete_picker_and_migration(
+    monkeypatch, tmp_path: Path, failure_mode: str
+) -> None:
+    """Contract: SQLite error, schema drift, or >512 rows in opencode.db fails closed on strict reads.
+    Regression: release/5489.md #2 — inconclusive DB reads returned [] and reported ok=True / hid credentials.
+    Gap: Prior tests only tested healthy opencode.db tables under the 512-row cap.
+    """
+    from core.handlers.model_hub.migration import _opencode_items
+    from modules.agents.opencode.picker_inventory import _profile
+    from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError, read_v2_credential_metadata_sync
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    home = tmp_path / "home"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    if failure_mode == "corrupt_db":
+        db_path.write_text("not-a-sqlite-database", encoding="utf-8")
+    elif failure_mode == "schema_drift":
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE credential (id TEXT, provider TEXT)")
+        conn.commit()
+        conn.close()
+    else:
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+        conn.executemany(
+            "INSERT INTO credential (id, integration_id, active) VALUES (?, ?, 1)",
+            [(f"cred_{i:04d}", f"prov_{i:04d}") for i in range(513)],
+        )
+        conn.commit()
+        conn.close()
+
+    with pytest.raises(OpenCodeV2CredentialReadError):
+        read_v2_credential_metadata_sync(db_path=db_path, strict=True)
+
+    # Disconnect API must fail closed instead of claiming ok=True.
+    delete_res = await api.delete_opencode_provider_auth_async("openai")
+    assert delete_res["ok"] is False
+
+    # Picker profile must reject unreadable V2 DB instead of assuming empty V2 credentials.
+    with pytest.raises(ValueError, match="unreadable"):
+        _profile(
+            {
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(tmp_path / "data"),
+            }
+        )
+
+    # Migration discovery must emit a blocked credential item rather than hiding V2 credentials.
+    import shutil
+    from core.handlers.model_hub.migration_persisted import PersistedInventory
+    from core.handlers.model_hub.migration import opencode_auth_path
+
+    mig_db_path = opencode_auth_path(home).parent / "opencode.db"
+    mig_db_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(db_path, mig_db_path)
+    items = _opencode_items(
+        home=home,
+        mask_credential=lambda k: k[:2] + "***",
+        persisted=PersistedInventory.read(home, ()),
+    )
+    assert any(
+        item.proposed_action == "reauth"
+        and item.notes_key == "settings.models.migration.blocked.credential"
+        and str(mig_db_path) in item.source_paths
+        for item in items
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["provider_error", "bad_credential_payload", "missing_mapping_with_creds"])
+async def test_v2_remove_provider_auth_fails_closed_on_inconclusive_api_reads(case: str) -> None:
+    """Contract: remove_provider_auth raises OpenCodeV2CredentialReadError on failed /api/provider,
+    malformed /api/credential, or unmapped provider while credentials exist.
+    Regression: release/5489.md #2 — inconclusive reads returned False -> ok=True, removed=False.
+    Gap: Existing tests only covered healthy /api/provider and /api/credential payloads.
+    """
+    from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError, OpenCodeV2ServerClient
+
+    client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+    async def fake_request(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            if case == "provider_error":
+                raise RuntimeError("provider endpoint unavailable")
+            return {"data": [{"id": "openai", "integrationID": "openai"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {}}}
+        if path == "/api/integration":
+            return {"data": [{"id": "openai", "methods": [{"type": "env", "names": ["OPENAI_API_KEY"]}]}]}
+        if path == "/api/credential":
+            if case == "bad_credential_payload":
+                return {"data": "malformed"}
+            return {"data": [{"id": "cred_oai", "integrationID": "openai"}]}
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    client._request_json = fake_request  # type: ignore[method-assign]
+    target = "mystery-alias" if case == "missing_mapping_with_creds" else "openai"
+    with pytest.raises(OpenCodeV2CredentialReadError):
+        await client.remove_provider_auth(target)
+
+
+@pytest.mark.asyncio
+async def test_r3_custom_delete_and_url_only_save_handle_runtime_only_v2_alias(monkeypatch, tmp_path: Path) -> None:
+    """Contract: Deleting a custom provider checks runtime-only V2 aliases when online, and
+    V2 URL-only save resolves runtime-only aliases via the live V2 server instead of failing api_key is required.
+    Regression: release/5489.md #3 remaining — delete_opencode_custom_provider_async omitted include_any_active
+    and save_opencode_provider_auth_async rejected URL-only edits on runtime-only aliases.
+    Gap: Existing tests only tested declared integrationID or local apiKey stanzas.
+    """
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('cred_oai', 'openai', 1)")
+    conn.commit()
+    conn.close()
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "runtime-alias": {
+                        "name": "Runtime Alias",
+                        "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+                    },
+                    "custom-alias": {
+                        "name": "Custom Alias",
+                        "npm": "@ai-sdk/openai-compatible",
+                        "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+                        "models": {"m1": {"name": "M1"}},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    monkeypatch.setattr(api, "restart_backend", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(api, "_refresh_opencode_provider_catalog_async", AsyncMock(return_value={"ok": True}))
+
+    srv = SimpleNamespace(
+        protocol=PROTOCOL_V2,
+        _resolve_integration_id=AsyncMock(return_value=("openai", ["openai", "runtime-alias"])),
+        remove_provider_auth=AsyncMock(return_value=True),
+    )
+    lease = SimpleNamespace(server=srv, release=AsyncMock())
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=lease))
+
+    # 1. URL-only save on a runtime-only alias (not custom, no local apiKey/integrationID) succeeds.
+    save_res = await api.save_opencode_provider_auth_async("runtime-alias", {"base_url": "http://127.0.0.1:10/v1"})
+    assert save_res["ok"] is True
+    srv._resolve_integration_id.assert_awaited_once_with("runtime-alias")
+
+    # 2. Custom provider delete when online checks live V2 auth even without local integrationID.
+    del_res = await api.delete_opencode_custom_provider_async("custom-alias")
+    assert del_res["ok"] is True
+    srv.remove_provider_auth.assert_awaited_once_with("custom-alias")
+
+    # 3. Project-only alias when OpenCode is disabled must fail closed ("not disconnected"), not ok=True.
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "opencode.json").write_text(
+        json.dumps({"providers": {"runtime-alias": {"integrationID": "openai"}}}),
+        encoding="utf-8",
+    )
+    cfg = V2Config.load()
+    cfg.agents.opencode.enabled = False
+    cfg.runtime.default_cwd = str(proj_dir)
+    cfg.save()
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+    offline_res = await api.delete_opencode_provider_auth_async("runtime-alias")
+    assert offline_res["ok"] is False
+    assert "disabled" in offline_res["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_r3_key_only_live_canonical_ignores_conflicting_disk_override_and_preserves_true_sole_alias(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Contract: A proven live canonical mapping P->P (even key-only) ignores a conflicting disk
+    integrationID override, while a true independent sole alias pointing to a non-canonical custom
+    integration can still disconnect its own credential.
+    Regression: 5498-live.md items 1 & 2.
+    Gap: Existing tests only covered env/oauth canonical integrations.
+    """
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "key-canon": {"integrationID": "target-t"},
+                    "relay-alias": {"integrationID": "relay-pool"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    deleted: list[str] = []
+    client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+    async def fake_request(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {
+                "data": [
+                    {"id": "key-canon", "integrationID": "key-canon"},
+                    {"id": "relay-alias"},
+                ]
+            }
+        if path == "/api/config":
+            return {"data": {"providers": {"key-canon": {}, "relay-alias": {}}}}
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "key-canon", "methods": [{"type": "key"}]},
+                    {"id": "target-t", "methods": [{"type": "key"}]},
+                    {"id": "relay-pool", "methods": [{"type": "key"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_relay", "integrationID": "relay-pool"}]}
+        if method == "DELETE" and path.startswith("/api/credential/"):
+            deleted.append(path.rsplit("/", 1)[-1])
+            return {}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_request  # type: ignore[method-assign]
+    # Live canonical P->P ignores conflicting disk integrationID "target-t".
+    iid, _ = await client._resolve_integration_id("key-canon")
+    assert iid == "key-canon"
+
+    # True independent sole alias (non-canonical custom integration) can delete its own credential.
+    assert await client.remove_provider_auth("relay-alias") is True
+    assert deleted == ["c_relay"]

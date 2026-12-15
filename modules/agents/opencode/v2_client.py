@@ -222,7 +222,15 @@ def verify_v2_plugin_ready(
     return False
 
 
-def read_v2_credential_metadata_sync(db_path: Path | None = None) -> list[dict[str, Any]]:
+class OpenCodeV2CredentialReadError(RuntimeError):
+    """Raised when OpenCode V2 credential or integration metadata cannot be read conclusively."""
+
+
+def read_v2_credential_metadata_sync(
+    db_path: Path | None = None,
+    *,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
     """Read non-secret metadata rows from OpenCode V2 SQLite `credential` table."""
     path = db_path or OpenCodeNativeSessionProvider.default_db_path()
     if not path.is_file():
@@ -237,6 +245,8 @@ def read_v2_credential_metadata_sync(db_path: Path | None = None) -> list[dict[s
                 return []
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(credential)").fetchall()}
             if not {"id", "integration_id", "active"}.issubset(cols):
+                if strict:
+                    raise OpenCodeV2CredentialReadError("OpenCode V2 credential table schema is unsupported")
                 return []
             select_cols = ["id", "integration_id", "active"] + [
                 c for c in ("connector_id", "method_id") if c in cols
@@ -248,8 +258,14 @@ def read_v2_credential_metadata_sync(db_path: Path | None = None) -> list[dict[s
                     "CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.type'), '') ELSE '' END"
                 )
             rows = conn.execute(
-                f"SELECT {', '.join(select_exprs)} FROM credential ORDER BY id ASC LIMIT 512"
+                f"SELECT {', '.join(select_exprs)} FROM credential ORDER BY id ASC LIMIT 513"
             ).fetchall()
+            if len(rows) > 512:
+                if strict:
+                    raise OpenCodeV2CredentialReadError(
+                        "OpenCode V2 credential table exceeds 512-row metadata read limit"
+                    )
+                rows = rows[:512]
             return [
                 {
                     "id": str(item.get("id") or ""),
@@ -264,7 +280,11 @@ def read_v2_credential_metadata_sync(db_path: Path | None = None) -> list[dict[s
             ]
         finally:
             conn.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if strict:
+            raise OpenCodeV2CredentialReadError(
+                f"Failed to read OpenCode V2 credential metadata: {exc}"
+            ) from exc
         return []
 
 
@@ -1303,7 +1323,11 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.warning("Failed to get OpenCode V2 providers: %s", e)
             return {}
 
-    async def _list_v2_provider_integrations(self) -> tuple[Dict[str, str], Dict[str, List[str]]]:
+    async def _list_v2_provider_integrations(
+        self,
+        *,
+        strict: bool = False,
+    ) -> tuple[Dict[str, str], Dict[str, List[str]]]:
         """Return ``(provider_id -> integration_id, integration_id -> [provider_ids])``."""
         runtime_ids = set(self._active_model_hub_provider_ids())
         resp = await self._request_json("GET", "/api/provider")
@@ -1318,6 +1342,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 items = resp.get("data") if isinstance(resp, dict) else resp
             except Exception:
                 logger.debug("Could not warm V2 provider catalog via /api/model", exc_info=True)
+        if strict and not isinstance(items, list):
+            raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/provider response")
         loaded_provider_list = isinstance(items, list) and bool(items)
         provider_to_integration: Dict[str, str] = {}
         integration_to_providers: Dict[str, List[str]] = {}
@@ -1331,13 +1357,17 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if pid not in providers:
                 providers.append(pid)
 
+        live_explicit_provider_ids: set[str] = set()
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
             pid = str(item.get("id") or "").strip()
             if not pid:
                 continue
-            iid = str(item.get("integrationID") or pid).strip() or pid
+            explicit_iid = str(item.get("integrationID") or "").strip()
+            if explicit_iid:
+                live_explicit_provider_ids.add(pid)
+            iid = explicit_iid or pid
             _register(pid, iid)
 
         # In Hub mode, provider.transform removes native providers from /api/provider.
@@ -1357,12 +1387,14 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 api_config_provider_ids.add(pid)
                 declared_iid = str(pcfg.get("integrationID") or "").strip()
                 if declared_iid:
+                    live_explicit_provider_ids.add(pid)
                     _register(pid, declared_iid)
         except Exception:
             logger.debug("Could not supplement V2 provider integrations from /api/config", exc_info=True)
 
         known_integration_ids: set[str] = set()
         canonical_builtin_ids: set[str] = set()
+        connected_integration_ids: set[str] = set()
         try:
             int_resp = await self._request_json("GET", "/api/integration")
             int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
@@ -1374,11 +1406,13 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                     known_integration_ids.add(iid)
                     methods = item.get("methods") if isinstance(item.get("methods"), list) else []
                     if any(
-                        isinstance(m, dict) and str(m.get("type") or "").strip() in {"oauth", "env"}
+                        isinstance(m, dict) and str(m.get("type") or "").strip() in {"oauth", "env", "external"}
                         for m in methods
                     ):
                         canonical_builtin_ids.add(iid)
-                    if runtime_ids or not loaded_provider_list:
+                    if isinstance(item.get("connections"), list) and item.get("connections"):
+                        connected_integration_ids.add(iid)
+                    if runtime_ids or not loaded_provider_list or iid in canonical_builtin_ids:
                         _register(iid, iid)
         except Exception:
             logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
@@ -1386,8 +1420,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         # OpenCode 2.x GET /api/config strips provider `integrationID` fields.
         # Supplement declared aliases from the user's opencode.json only when the
         # live server loaded that provider, the integration registry is populated,
-        # the provider is not a built-in canonical integration, and the target
-        # integrationID exists in /api/integration.
+        # the provider has no proven live canonical mapping or built-in/connected
+        # integration identity, and the target integrationID exists in /api/integration.
         if api_config_provider_ids and known_integration_ids:
             try:
                 from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
@@ -1397,7 +1431,12 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                     for pid, pcfg in iter_opencode_config_providers(probe.config).items():
                         if not isinstance(pcfg, dict) or not pid or pid in runtime_ids:
                             continue
-                        if pid not in api_config_provider_ids or pid in canonical_builtin_ids:
+                        if (
+                            pid not in api_config_provider_ids
+                            or pid in live_explicit_provider_ids
+                            or pid in canonical_builtin_ids
+                            or pid in connected_integration_ids
+                        ):
                             continue
                         declared_iid = str(pcfg.get("integrationID") or "").strip()
                         if not declared_iid or declared_iid == pid:
@@ -1494,12 +1533,29 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
     async def remove_provider_auth(self, provider_id: str) -> bool:
         pid = str(provider_id or "").strip()
-        integration_id, siblings = await self._resolve_integration_id(pid)
+        try:
+            provider_to_integration, integration_to_providers = await self._list_v2_provider_integrations(strict=True)
+        except OpenCodeV2CredentialReadError:
+            raise
+        except Exception as exc:
+            raise OpenCodeV2CredentialReadError(
+                f"Failed to resolve OpenCode V2 integration for '{pid}': {exc}"
+            ) from exc
         resp = await self._request_json("GET", "/api/credential")
-        creds = resp.get("data") if isinstance(resp, dict) else []
+        creds = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(creds, list):
+            raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/credential response")
+        if pid not in provider_to_integration:
+            if any(isinstance(cred, dict) and str(cred.get("id") or "").strip() for cred in creds):
+                raise OpenCodeV2CredentialReadError(
+                    f"Cannot verify OpenCode V2 integration mapping for '{pid}' while credentials are present"
+                )
+            return False
+        integration_id = provider_to_integration[pid]
+        siblings = list(integration_to_providers.get(integration_id) or [pid])
         matching_cred_ids = [
             str(cred.get("id") or "").strip()
-            for cred in (creds if isinstance(creds, list) else [])
+            for cred in creds
             if isinstance(cred, dict)
             and str(cred.get("integrationID") or "").strip() == integration_id
             and str(cred.get("id") or "").strip()
