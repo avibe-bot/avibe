@@ -170,7 +170,7 @@ class ReplyEnhancerPlatformTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("If you generate an image with Codex", prompt)
         self.assertNotIn("## Quick-reply buttons", prompt)
         self.assertIn("## Project Context and History", prompt)
-        self.assertIn("`AGENTS.md` is an index, not a log.", prompt)
+        self.assertIn("keep only the current state there", prompt)
         self.assertIn("make good use of `vibe data query`", prompt)
         # The shared preferences file is retired: the prompt neither names it nor routes notes to it.
         self.assertNotIn("user_preferences.md", prompt)
