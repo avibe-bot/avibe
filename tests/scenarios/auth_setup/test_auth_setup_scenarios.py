@@ -8403,3 +8403,259 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
             await runner_web.cleanup()
 
     asyncio.run(scenario())
+
+
+def test_standard_to_protected_signing_key_two_passkey_conversion_and_cancel_closed_loop(tmp_path, monkeypatch):
+    """AUTH-SETUP-945: Real FastAPI + SQLite two-Passkey Standard->Protected signing-key handoff & cancel loop."""
+    import base64
+    import hashlib
+    import json
+    import os
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from sqlalchemy import select
+    from storage import vault_service, vault_standard_upgrade
+    from storage.models import vault_secrets, vault_standard_upgrade_staged
+    from tests.test_vault_standard_upgrade import _setup_durable_passkey, _std_sealed
+    from vibe import api, ui_server
+
+    home = tmp_path / "avibe-945"
+    home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+
+    origin = "https://sandbox.avibe.bot"
+    monkeypatch.setattr(ui_server, "_vault_sandbox_webauthn_origin", lambda: origin)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    # Set up Owner Passkey root (real VMK + AES-GCM wrap_meta) and a Standard Ed25519 signing key.
+    vmk = os.urandom(32)
+    cred, _factor_id = _setup_durable_passkey()
+
+    ed_seed = bytes(range(20, 52))
+    ed_pk_hex = Ed25519PrivateKey.from_private_bytes(ed_seed).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    std_sealed = _std_sealed("SOL_SCENARIO_945")
+    std_ct = std_sealed.ciphertext
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="SOL_SCENARIO_945",
+            kind="keypair",
+            protection="standard",
+            signer_kind="local",
+            sealed=std_sealed,
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk_hex}},
+            policy={"always_ask": False},
+        )
+
+    # Model a verified avault 0.1.19 helper explicitly and stub only the external avault CLI boundary.
+    sandbox_pubkey = base64.b64encode(bytes(range(1, 33))).decode("ascii")
+    sandbox_pubkey_sha = hashlib.sha256(base64.b64decode(sandbox_pubkey)).hexdigest()
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.19", "path": "/fake/avault"})
+    monkeypatch.setattr(
+        api,
+        "avault_rebox_key",
+        lambda **kw: {
+            "name": kw["name"],
+            "mode": kw["mode"],
+            "blind_box": {
+                "scheme": "hpke-x25519-hkdf-sha256-aes256gcm-v1",
+                "enc": base64.b64encode(b"E" * 32).decode("ascii"),
+                "ct": base64.b64encode(ed_seed + b"T" * 16).decode("ascii"),
+            },
+        },
+    )
+
+    def _seal_for_sandbox(seed_bytes: bytes, wrap_meta_root: str) -> dict:
+        dek = os.urandom(32)
+        dek_nonce = os.urandom(12)
+        wrapped_dek = AESGCM(vmk).encrypt(dek_nonce, dek, None)
+        ct_nonce = os.urandom(12)
+        ct = AESGCM(dek).encrypt(ct_nonce, seed_bytes, None)
+        base = json.loads(wrap_meta_root)
+        base["scheme"] = "machine-aesgcm-v1"
+        base["dek_nonce"] = base64.b64encode(dek_nonce).decode("ascii")
+        base["wrapped_dek"] = base64.b64encode(wrapped_dek).decode("ascii")
+        base["record_meta"] = {"kind": "keypair", "public_key": ed_pk_hex, "curve": "ed25519"}
+        return {
+            "ciphertext": base64.b64encode(ct).decode("ascii"),
+            "nonce": base64.b64encode(ct_nonce).decode("ascii"),
+            "wrap_meta": json.dumps(base, separators=(",", ":"), sort_keys=True),
+        }
+
+    def _fresh_instance_unseal_and_sign(staged_env: dict, vctx: dict) -> dict:
+        # Independent fresh-instance decrypt of the EXACT staged wire bytes under VMK -> sign server proof nonce!
+        wm = json.loads(staged_env["wrap_meta"])
+        dek = AESGCM(vmk).decrypt(base64.b64decode(wm["dek_nonce"]), base64.b64decode(wm["wrapped_dek"]), None)
+        recovered_seed = AESGCM(dek).decrypt(
+            base64.b64decode(staged_env["nonce"]), base64.b64decode(staged_env["ciphertext"]), None
+        )
+        assert len(recovered_seed) == 32
+        actual_sha = vault_standard_upgrade.compute_staged_envelope_sha256(
+            ciphertext=staged_env["ciphertext"],
+            nonce=staged_env["nonce"],
+            wrap_meta=staged_env["wrap_meta"],
+        )
+        assert actual_sha == vctx["stagedEnvelopeSha256"]
+        msg = vault_standard_upgrade.build_key_upgrade_proof_message(
+            verify_challenge_id=vctx["verifyChallengeId"],
+            secret_id=vctx["secretId"],
+            name=vctx["name"],
+            proof_nonce_hex=vctx["proofNonce"],
+            actual_envelope_sha256_hex=actual_sha,
+            slot="local:ed25519",
+        )
+        sig = Ed25519PrivateKey.from_private_bytes(recovered_seed).sign(msg).hex()
+        return {
+            "verify_challenge_id": vctx["verifyChallengeId"],
+            "actual_envelope_sha256": actual_sha,
+            "signatures": {"local:ed25519": {"signature": sig}},
+        }
+
+    def _passkey1_auth(ctx: dict) -> dict:
+        ch_b64 = base64.b64encode(vault_standard_upgrade.key_challenge_bytes(ctx)).decode("ascii")
+        next_count = getattr(cred, "_test_sign_count", 1) + 1
+        cred._test_sign_count = next_count
+        return cred.assertion_authz(
+            challenge_id=ctx["challengeId"],
+            factor_id=ctx["factors"][0]["factorId"],
+            challenge_b64=ch_b64,
+            sign_count=next_count,
+        )
+
+    client = ui_server.app.test_client()
+    base_url = "http://127.0.0.1:5123"
+    csrf = "test-csrf-945"
+    headers = {
+        "Origin": base_url,
+        ui_server.CSRF_HEADER_NAME: csrf,
+        "Cookie": f"{ui_server.CSRF_COOKIE_NAME}={csrf}",
+    }
+
+    # 1. Phase 1 -> Stage -> Cancel before Step 2: staged row deleted, Standard key untouched and usable!
+    r_ch1 = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/challenge",
+        base_url=base_url,
+        headers=headers,
+        json={"recipient_public_key": sandbox_pubkey},
+    )
+    assert r_ch1.status_code == 200
+    assert r_ch1.headers.get("cache-control") == "no-store"
+    ctx1 = r_ch1.get_json()["context"]
+
+    r_rebox1 = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/rebox",
+        base_url=base_url,
+        headers=headers,
+        json={
+            "context": ctx1,
+            "recipient_public_key": sandbox_pubkey,
+            "authorization": _passkey1_auth(ctx1),
+        },
+    )
+    assert r_rebox1.status_code == 200
+    rb1 = r_rebox1.get_json()
+    env1 = _seal_for_sandbox(ed_seed, rb1["wrap_meta"])
+
+    r_stage1 = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/stage",
+        base_url=base_url,
+        headers=headers,
+        json={
+            "commit_token": rb1["commit_token"],
+            "recipient_public_key_sha256": sandbox_pubkey_sha,
+            "envelope": env1,
+        },
+    )
+    assert r_stage1.status_code == 200
+    vctx1 = r_stage1.get_json()["verify_context"]
+
+    # Cancel before Step 2 -> deletes staged row and keeps Standard row intact!
+    r_cancel = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/cancel",
+        base_url=base_url,
+        headers=headers,
+        json={"verify_challenge_id": vctx1["verifyChallengeId"]},
+    )
+    assert r_cancel.status_code == 200
+    assert r_cancel.get_json()["cancelled"] == 1
+    with api._vault_engine().connect() as conn:
+        row_after_cancel = conn.execute(select(vault_secrets).where(vault_secrets.c.name == "SOL_SCENARIO_945")).mappings().one()
+        assert row_after_cancel["protection"] == "standard"
+        assert row_after_cancel["ciphertext"] == std_ct
+        assert conn.execute(select(vault_standard_upgrade_staged)).all() == []
+        # Confirm the Standard signing key remains directly usable for Standard signing after cancel!
+        env_after_cancel = vault_service.get_signing_envelope(conn, "SOL_SCENARIO_945")
+        assert env_after_cancel.ciphertext == std_ct
+
+    # Non-owner / synthetic unauthenticated callers MUST be rejected 403 on all 5 conversion routes.
+    with monkeypatch.context() as mp:
+        mp.setattr(ui_server, "_is_direct_loopback_connection", lambda: False)
+        mp.setattr(ui_server, "_is_trusted_docker_loopback_request", lambda: False)
+        mp.setattr(ui_server, "_trusted_public_origin_local_request", lambda _cfg: False)
+        for route, body in (
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/challenge", {"recipient_public_key": sandbox_pubkey}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/rebox", {}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/stage", {}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/cancel", {"verify_challenge_id": vctx1["verifyChallengeId"]}),
+            ("/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/commit", {}),
+        ):
+            denied = client.post(route, base_url=base_url, headers=headers, json=body)
+            assert denied.status_code == 403, f"expected 403 on {route}, got {denied.status_code}"
+            assert denied.headers.get("cache-control") == "no-store"
+
+    # 2. Fresh Phase 1 -> Stage -> Fresh-instance Phase 2 decrypt & sign -> Atomic Commit!
+    r_ch2 = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/challenge",
+        base_url=base_url,
+        headers=headers,
+        json={"recipient_public_key": sandbox_pubkey},
+    )
+    assert r_ch2.status_code == 200
+    ctx2 = r_ch2.get_json()["context"]
+    r_rebox2 = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/rebox",
+        base_url=base_url,
+        headers=headers,
+        json={
+            "context": ctx2,
+            "recipient_public_key": sandbox_pubkey,
+            "authorization": _passkey1_auth(ctx2),
+        },
+    )
+    assert r_rebox2.status_code == 200
+    rb2 = r_rebox2.get_json()
+    env2 = _seal_for_sandbox(ed_seed, rb2["wrap_meta"])
+    r_stage2 = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/stage",
+        base_url=base_url,
+        headers=headers,
+        json={
+            "commit_token": rb2["commit_token"],
+            "recipient_public_key_sha256": sandbox_pubkey_sha,
+            "envelope": env2,
+        },
+    )
+    assert r_stage2.status_code == 200
+    st2 = r_stage2.get_json()
+    commit_payload = _fresh_instance_unseal_and_sign(st2["staged_envelope"], st2["verify_context"])
+
+    r_commit = client.post(
+        "/api/vault/secrets/SOL_SCENARIO_945/upgrade-protection/commit",
+        base_url=base_url,
+        headers=headers,
+        json=commit_payload,
+    )
+    assert r_commit.status_code == 200
+    committed = r_commit.get_json()
+    assert committed["ok"] is True
+    assert committed["verified_standard_row_removed"] is True
+    assert committed["secret"]["protection"] == "protected"
+    assert committed["secret"]["policy"]["always_ask"] is True
+    with api._vault_engine().connect() as conn:
+        final_row = conn.execute(select(vault_secrets).where(vault_secrets.c.name == "SOL_SCENARIO_945")).mappings().one()
+        assert final_row["protection"] == "protected"
+        assert final_row["ciphertext"] == st2["staged_envelope"]["ciphertext"]
+        assert final_row["nonce"] == st2["staged_envelope"]["nonce"]
+        assert final_row["wrap_meta"] == st2["staged_envelope"]["wrap_meta"]
+        assert conn.execute(select(vault_standard_upgrade_staged)).all() == []

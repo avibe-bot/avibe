@@ -71,16 +71,30 @@ import {
 import {
   parseStandardUpgradeAuthorizeResult,
   parseStandardUpgradeCompleteResult,
+  parseStandardUpgradeKeyCompleteResult,
+  parseStandardUpgradeKeyVerifyResult,
   parseStandardUpgradeSessionBegin,
   STANDARD_UPGRADE_AUTHORIZE_OP,
   STANDARD_UPGRADE_BEGIN_OP,
   STANDARD_UPGRADE_CANCEL_OP,
   STANDARD_UPGRADE_COMPLETE_OP,
+  STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_BEGIN_OP,
+  STANDARD_UPGRADE_KEY_CANCEL_OP,
+  STANDARD_UPGRADE_KEY_COMPLETE_OP,
+  STANDARD_UPGRADE_KEY_OPS,
+  STANDARD_UPGRADE_KEY_VERIFY_OP,
   STANDARD_UPGRADE_OPS,
   type StandardUpgradeAuthorizeResult,
   type StandardUpgradeBlindBoxItem,
   type StandardUpgradeCompleteResult,
   type StandardUpgradeContext,
+  type StandardUpgradeKeyCompleteResult,
+  type StandardUpgradeKeyContext,
+  type StandardUpgradeKeyMode,
+  type StandardUpgradeKeyVerifyContext,
+  type StandardUpgradeKeyVerifyResult,
+  type StandardUpgradeSealedEnvelope,
   type StandardUpgradeSessionBegin,
 } from './vaultStandardUpgradeWire';
 import { parseProtectedHdSealResult, type ProtectedHdSealResult } from './vaultProtectedHd';
@@ -107,7 +121,8 @@ type OptionalSandboxOp =
   | typeof POLICY_DOWNGRADE_OP
   | typeof STANDARD_REVEAL_OP
   | typeof PROTECTED_HD_OP
-  | (typeof STANDARD_UPGRADE_OPS)[number];
+  | (typeof STANDARD_UPGRADE_OPS)[number]
+  | (typeof STANDARD_UPGRADE_KEY_OPS)[number];
 /** Protected seed-phrase wallets (contract rev0.7): offered only when the pinned build lists it. */
 export const PROTECTED_HD_OP = 'sealHdWallet' as const;
 // The pinned sandbox's own ceremony deadline (35 minutes, so a person can write the words down
@@ -118,7 +133,18 @@ type ParentOnlySandboxOp = 'set-appearance';
 // The operations that may open a sandbox window or ask for the passkey; how each ends tells whether
 // a desktop shell that runs them itself still can (`recordVaultPasskeyOutcome`).
 const PASSKEY_OPS: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>([
-  'setup', 'unlock', 'seal', 'reveal', 'sign', 'approveRelease', POLICY_DOWNGRADE_OP, STANDARD_REVEAL_OP, STANDARD_UPGRADE_AUTHORIZE_OP, PROTECTED_HD_OP,
+  'setup',
+  'unlock',
+  'seal',
+  'reveal',
+  'sign',
+  'approveRelease',
+  POLICY_DOWNGRADE_OP,
+  STANDARD_REVEAL_OP,
+  STANDARD_UPGRADE_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_VERIFY_OP,
+  PROTECTED_HD_OP,
 ]);
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
 // passkey cancel: the protected seed-phrase window turns every WebAuthn refusal into its own cancel,
@@ -147,6 +173,8 @@ const ENDS_WITH_ITS_WINDOW: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp
   POLICY_DOWNGRADE_OP,
   STANDARD_REVEAL_OP,
   STANDARD_UPGRADE_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
+  STANDARD_UPGRADE_KEY_VERIFY_OP,
 ]);
 // The sandbox window closes itself after a confirmed step, just before its answer reaches this page.
 const WINDOW_CLOSED_GRACE_MS = 3_000;
@@ -1246,6 +1274,131 @@ export class VaultSandboxClient {
       STANDARD_UPGRADE_CANCEL_OP,
       upgradeSessionId ? { upgradeSessionId } : {},
     );
+  }
+
+  async supportsStandardUpgradeKey(): Promise<boolean> {
+    for (const op of STANDARD_UPGRADE_KEY_OPS) {
+      if (!(await this.supports(op))) return false;
+    }
+    return true;
+  }
+
+  async beginStandardUpgradeKey(): Promise<StandardUpgradeSessionBegin> {
+    if (!(await this.supportsStandardUpgradeKey())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot move Standard signing keys to Protected',
+      );
+    }
+    const result = await this.request<unknown>(STANDARD_UPGRADE_KEY_BEGIN_OP, {});
+    const parsed = parseStandardUpgradeSessionBegin(result);
+    if (!parsed) {
+      throw new VaultSandboxError('standard_upgrade_result_invalid', 'Sandbox returned an invalid key upgrade session');
+    }
+    return parsed;
+  }
+
+  async authorizeStandardUpgradeKey(
+    payload: { upgradeSessionId: string; context: StandardUpgradeKeyContext; wrapMeta: string },
+    authorizationWindow?: string,
+  ): Promise<StandardUpgradeAuthorizeResult> {
+    if (!(await this.supportsStandardUpgradeKey())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot move Standard signing keys to Protected',
+      );
+    }
+    const result = await this.request<unknown>(
+      STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
+      {
+        upgradeSessionId: payload.upgradeSessionId,
+        context: payload.context,
+        wrapMeta: payload.wrapMeta,
+      },
+      {
+        timeoutMs: INTERACTIVE_TIMEOUT_MS,
+        interactive: true,
+        authorizationWindow,
+      },
+    );
+    const parsed = parseStandardUpgradeAuthorizeResult(result, payload.context);
+    if (!parsed) {
+      throw new VaultSandboxError(
+        'standard_upgrade_result_invalid',
+        'Sandbox returned an unexpected key upgrade authorization',
+      );
+    }
+    return parsed;
+  }
+
+  async completeStandardUpgradeKey(payload: {
+    upgradeSessionId: string;
+    requestId: string;
+    wrapMeta: string;
+    blindBox: BlindBox;
+    expectedName: string;
+    expectedMode: StandardUpgradeKeyMode;
+  }): Promise<StandardUpgradeKeyCompleteResult> {
+    if (!(await this.supportsStandardUpgradeKey())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot move Standard signing keys to Protected',
+      );
+    }
+    const result = await this.request<unknown>(STANDARD_UPGRADE_KEY_COMPLETE_OP, {
+      upgradeSessionId: payload.upgradeSessionId,
+      requestId: payload.requestId,
+      wrapMeta: payload.wrapMeta,
+      blindBox: payload.blindBox,
+    });
+    const parsed = parseStandardUpgradeKeyCompleteResult(result, payload.expectedName, payload.expectedMode);
+    if (!parsed) {
+      throw new VaultSandboxError(
+        'standard_upgrade_result_invalid',
+        'Sandbox returned an unexpected Protected key envelope',
+      );
+    }
+    return parsed;
+  }
+
+  async cancelStandardUpgradeKey(upgradeSessionId?: string): Promise<void> {
+    if (!(await this.supports(STANDARD_UPGRADE_KEY_CANCEL_OP))) return;
+    await this.request<unknown>(
+      STANDARD_UPGRADE_KEY_CANCEL_OP,
+      upgradeSessionId ? { upgradeSessionId } : {},
+    );
+  }
+
+  async verifyStandardUpgradeKey(
+    payload: { context: StandardUpgradeKeyVerifyContext; stagedEnvelope: StandardUpgradeSealedEnvelope },
+    authorizationWindow?: string,
+  ): Promise<StandardUpgradeKeyVerifyResult> {
+    if (!(await this.supportsStandardUpgradeKey())) {
+      throw new VaultSandboxError(
+        'standard_upgrade_unavailable',
+        'This sandbox build cannot verify Protected signing keys',
+      );
+    }
+    const result = await this.request<unknown>(
+      STANDARD_UPGRADE_KEY_VERIFY_OP,
+      {
+        context: payload.context,
+        stagedEnvelope: payload.stagedEnvelope,
+      },
+      {
+        timeoutMs: INTERACTIVE_TIMEOUT_MS,
+        interactive: true,
+        authorizationWindow,
+      },
+    );
+    const parsed = parseStandardUpgradeKeyVerifyResult(result, payload.context);
+    if (!parsed) {
+      throw new VaultSandboxError(
+        'standard_upgrade_result_invalid',
+        'Sandbox returned unexpected key verification proofs',
+      );
+    }
+    return parsed;
   }
 
   /**

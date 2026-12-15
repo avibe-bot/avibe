@@ -136,7 +136,9 @@ def envelope_table(name: Any, sealed: Sealed) -> list[dict[str, Any]]:
     if (not isinstance(record, dict) or set(record) != {"kind", "profile", "accounts"}
             or record["kind"] != vault_hd.SIGNER_KIND or record["profile"] != vault_hd.BITCOIN_PROFILE):
         raise ValueError("invalid protected HD record/profile")
-    _base64(sealed.ciphertext, (127, 131, 135, 139, 143))
+    # 112 bytes = converted Standard->Protected seed-only payload (32B marker + 64B seed + 16B GCM tag);
+    # 127/131/135/139/143 bytes = browser-created/imported v1 payload with BIP39 entropy + seed.
+    _base64(sealed.ciphertext, (112, 127, 131, 135, 139, 143))
     _base64(sealed.nonce, (12,))
     _base64(wrap.get("dek_nonce"), (12,))
     _base64(wrap.get("wrapped_dek"), (48,))

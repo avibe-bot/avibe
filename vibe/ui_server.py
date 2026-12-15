@@ -6732,6 +6732,7 @@ async def vault_standard_upgrade_challenge_post(name: str, starlette_request: Fa
                     request.json,
                     origin=_vault_sandbox_webauthn_origin(),
                     user_context=context,
+                    owner_session_binding=session_binding,
                 )
             )
             resp.headers["Cache-Control"] = "no-store"
@@ -6757,6 +6758,59 @@ async def vault_standard_upgrade_rebox_post(name: str, starlette_request: FastAP
                     name,
                     request.json,
                     origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                    owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/stage", include_in_schema=False)
+async def vault_standard_upgrade_stage_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.stage_vault_standard_upgrade,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                    owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/cancel", include_in_schema=False)
+async def vault_standard_upgrade_cancel_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.cancel_vault_standard_upgrade,
+                    name,
+                    request.json,
                     user_context=context,
                     owner_session_binding=session_binding,
                 )

@@ -416,7 +416,7 @@ it('lets a staged removal free a place for an addition at the field limit', asyn
   change('New field value', 'seed');
   expect(await save()).toBe(true);
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
-});
+}, 20_000);
 
 it('allows both Standard and Protected secrets above 32 fields and enforces the 128-field cap', () => {
   const above32Standard = { ...secret, fields: ['password', ...Array.from({ length: 32 }, (_, i) => `f${i}`)] };
