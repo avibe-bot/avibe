@@ -330,7 +330,9 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
   await page.waitForTimeout(300);
 
   // Scroll session 1 up into history so it is unpinned and well off the bottom.
+  // The reader's wheel first: only their own scroll leaves the tail.
   await transcript(page).evaluate((el) => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true, cancelable: true }));
     el.scrollTop = 1000;
     el.dispatchEvent(new Event('scroll'));
   });
@@ -430,4 +432,56 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
   }
   expect(finalGap).toBeLessThanOrEqual(1);
   await expect(toLatest(page)).toBeHidden();
+});
+
+// The follow ends only with the person's own scroll. These two cases hold both
+// sides of that rule: a scroll nobody made, however it looks, never ends the
+// follow (the Inbox open that sat at an old message: the page lost its bottom
+// pin to a scroll event with no finger, wheel or key behind it); the same scroll
+// after the person's wheel does.
+test('a scroll event that looks like upward movement, with no input from the person, does not end the follow', async ({ page }) => {
+  await openLab(page, 'delay=0&images=0&count=120', 0);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+
+  // A layout shift moves the scroller up 900 px (the platform's clamp or a
+  // late asynchronous delivery), and content grows in the same turn so the gap
+  // is still open when the scroll event is delivered.
+  await page.evaluate(async () => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    const content = el.querySelector<HTMLElement>(':scope > div > div')!;
+    el.scrollTop -= 900;
+    const late = document.createElement('div');
+    late.style.height = '600px';
+    content.appendChild(late);
+    await new Promise((r) => setTimeout(r, 120));
+    const later = document.createElement('div');
+    later.style.height = '400px';
+    content.appendChild(later);
+  });
+  await page.waitForTimeout(300);
+
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+  await expect(toLatest(page)).toBeHidden();
+  // And it still follows what arrives after.
+  await page.evaluate(() => window.__scrollLab.push('Follow-up after the shift.', 'agent'));
+  await page.waitForTimeout(200);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+});
+
+test('the same upward scroll right after the person\'s own wheel does end the follow', async ({ page }) => {
+  await openLab(page, 'delay=0&images=0&count=120', 0);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true, cancelable: true }));
+    el.scrollTop -= 900;
+  });
+  await page.waitForTimeout(300);
+
+  expect(await fromBottom(page)).toBeGreaterThan(600);
+  await expect(toLatest(page)).toBeVisible();
+  await page.evaluate(() => window.__scrollLab.push('Follow-up while reading history.', 'agent'));
+  await page.waitForTimeout(200);
+  expect(await fromBottom(page)).toBeGreaterThan(600);
 });

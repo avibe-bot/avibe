@@ -23,6 +23,7 @@ for (const width of [360, 390]) {
   test(`an opened group's header keeps the close control whole and pressable at ${width} px`, async ({ page }) => {
     await open(page, width);
     const chip = transcript(page).locator(CHIP).last();
+    await page.evaluate(() => window.__scrollLab.reader());
     await chip.scrollIntoViewIfNeeded();
     // The closed pill stays one control.
     await expect(chip.getByRole('button', { name: CLOSE })).toHaveCount(0);

@@ -34,6 +34,17 @@ import { useSkeletonHandover } from '../ui/skeleton-handover';
 import { transcriptRowKey } from './usePendingSends';
 import { Button } from '../ui/button';
 import { HistoryGapMarker } from './ChatOfflineState';
+import {
+  beginOpenRecord,
+  endOpenRecord,
+  noteOpenDeliberate,
+  noteOpenFlag,
+  noteOpenInput,
+  noteOpenResize,
+  noteOpenWrite,
+  type OpenFlagReason,
+  type OpenWriteSite,
+} from '../../lib/chatOpenRecord';
 import { useFileViewer } from '../ui/file-viewer-context';
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../../lib/agentActivity';
@@ -83,6 +94,17 @@ const TAKEBACK_WINDOW_MS = 250;
 // its own momentum goes on (measured on iOS 27). One this soon after our last
 // write does not end the platform's scrolling.
 const SCROLLEND_AFTER_WRITE_MS = 100;
+// Only the reader's own input may end "following the latest message". A scroll
+// the page did not ask for and the reader did not make (a layout shift, a
+// skeleton replaced by rows, a height change, a platform delivering a scroll
+// event late) never does: the page stays pinned through it. The reader's input
+// is a finger down, a pointer held (a scrollbar drag), or one of their events
+// within PERSON_INPUT_GRACE_MS; momentum after a flick continues as long as its
+// scroll events follow each other within PERSON_MOMENTUM_GAP_MS (measured on
+// iOS 27: momentum can go quiet for up to 300 ms).
+const PERSON_INPUT_GRACE_MS = 1000;
+const PERSON_MOMENTUM_GAP_MS = 400;
+const POINTER_HELD_MAX_MS = 15_000;
 // Maximum downward scrollTop clamp (px) caused by non-user layout shrinkage
 // (e.g. WebKit sub-pixel rounding or ChatImage.onLoad aspect-ratio re-measure)
 // that may precede content growth without counting as upward reader input.
@@ -447,6 +469,22 @@ export const Transcript = memo(function Transcript({
   const lastWriteAtRef = useRef(Number.NEGATIVE_INFINITY);
   const pendingWriteScrollEndRef = useRef(false);
   const lastInputAtRef = useRef(Number.NEGATIVE_INFINITY);
+  // The reader's own input (see PERSON_INPUT_GRACE_MS): when it last happened,
+  // whether a pointer is held, and the last scroll event that was theirs.
+  const personInputAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const personScrollAtRef = useRef(Number.NEGATIVE_INFINITY);
+  // When a pointer went down on the transcript and has not come up (0: none).
+  const pointerHeldRef = useRef(0);
+  const notePersonInput = useCallback(() => {
+    personInputAtRef.current = performance.now();
+    noteOpenInput();
+  }, []);
+  const personDriving = useCallback(() => {
+    const at = performance.now();
+    // A pointer whose release was never delivered stops counting after a while.
+    if (touchesRef.current > 0 || (pointerHeldRef.current > 0 && at - pointerHeldRef.current < POINTER_HELD_MAX_MS)) return true;
+    return at - personInputAtRef.current < PERSON_INPUT_GRACE_MS || at - personScrollAtRef.current < PERSON_MOMENTUM_GAP_MS;
+  }, []);
   const pinWhenSettledRef = useRef(false);
   const setScrollNode = useCallback(
     (node: HTMLDivElement | null) => {
@@ -470,7 +508,8 @@ export const Transcript = memo(function Transcript({
     at: number;
   } | null>(null);
   const setFollowingTail = useCallback(
-    (next: boolean) => {
+    (next: boolean, reason: OpenFlagReason) => {
+      if (pinnedRef.current !== next) noteOpenFlag(next, reason);
       pinnedRef.current = next;
     },
     [pinnedRef],
@@ -496,6 +535,27 @@ export const Transcript = memo(function Transcript({
   useLayoutEffect(() => {
     needsLatestReloadRef.current = needsLatestReload;
   }, [needsLatestReload]);
+  const hasOlderRef = useRef(hasOlder);
+  useLayoutEffect(() => {
+    hasOlderRef.current = hasOlder;
+  }, [hasOlder]);
+  // Where the open stands when it settles, for the record of an open that ended
+  // away from the bottom (lib/chatOpenRecord): numbers only.
+  const measureOpen = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return null;
+    const rows = contentRef.current?.querySelectorAll('[data-message-id], [data-harness-members], [data-notice-members]');
+    const newest = rows && rows.length > 0 ? rows[rows.length - 1].getBoundingClientRect() : null;
+    const view = el.getBoundingClientRect();
+    return {
+      fromBottom: Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop),
+      newestInView: !newest || (newest.bottom > view.top && newest.top < view.bottom),
+      pinned: pinnedRef.current,
+      rows: rows?.length ?? 0,
+      hasOlder: hasOlderRef.current,
+      historical: needsLatestReloadRef.current,
+    };
+  }, [pinnedRef]);
 
   // Whenever the loaded window stops reaching the live tail — a search deep-link
   // window OR the retained-window cap detaching the tail while the reader is
@@ -912,14 +972,17 @@ export const Transcript = memo(function Transcript({
     // scroll event. If a live commit lands in that gap, the ref still says the
     // reader follows the tail and the pinned branch would write the reader
     // back to the bottom. The current position is authoritative here: a gap
-    // away from the bottom means the reader has already left the tail.
+    // away from the bottom means the reader has already left the tail, but only
+    // the reader's own input says so: a scroll nobody made (layout shift,
+    // skeleton replaced by rows) is put right below, never taken for leaving.
     if (pinnedRef.current
+      && personDriving()
       && drop > 0.5
       && !isShrinkClamp(drop, bottomGap)
       && bottomGap > 1
       && !bottomBounceRef.current
       && !takebackRef.current) {
-      setFollowingTail(false);
+      setFollowingTail(false, 'person-scroll');
       captureAnchor();
     }
     if (pinnedRef.current) {
@@ -935,7 +998,9 @@ export const Transcript = memo(function Transcript({
               const now = scrollRef.current;
               if (!now || !pinnedRef.current || suppressAnchorRef.current) return;
               if (now.scrollHeight - now.clientHeight - now.scrollTop > 0.5) {
+                const from = now.scrollTop;
                 now.scrollTop = now.scrollHeight;
+                noteOpenWrite('bounce-pin', now, from, now.scrollTop);
                 lastWriteAtRef.current = performance.now();
                 pendingWriteScrollEndRef.current = true;
               }
@@ -943,7 +1008,9 @@ export const Transcript = memo(function Transcript({
             });
           }
         } else {
+          const from = el.scrollTop;
           el.scrollTop = el.scrollHeight;
+          noteOpenWrite('restore-pin', el, from, el.scrollTop);
           lastWriteAtRef.current = performance.now();
           pendingWriteScrollEndRef.current = true;
         }
@@ -966,6 +1033,7 @@ export const Transcript = memo(function Transcript({
       if (fromScroll ? Math.abs(delta) <= 1 : Math.abs(delta) < 0.5) return;
       const before = el.scrollTop;
       el.scrollTop += delta;
+      noteOpenWrite('anchor-hold', el, before, el.scrollTop);
       const applied = el.scrollTop - before;
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
@@ -1001,7 +1069,7 @@ export const Transcript = memo(function Transcript({
     // A programmatic adjustment must not look like upward input when its
     // queued scroll event is delivered.
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
-  }, [captureAnchor, isAtRest, isShrinkClamp, jumpTarget, pinnedRef, setFollowingTail, whenSettled]);
+  }, [captureAnchor, isAtRest, isShrinkClamp, jumpTarget, personDriving, pinnedRef, setFollowingTail, whenSettled]);
 
   // Jump to the exact bottom and resume following. Instant, not smooth: a smooth
   // glide emits intermediate scroll events that would flip the pin off mid-flight
@@ -1017,17 +1085,19 @@ export const Transcript = memo(function Transcript({
     cancelAnimationFrame(glide.frame);
   }, []);
 
-  const scrollToBottom = useCallback(() => {
+  const scrollToBottom = useCallback((reason: OpenFlagReason = 'open', site: OpenWriteSite = 'open-pin') => {
     const el = scrollRef.current;
     if (!el) return;
     if (el.scrollHeight - el.clientHeight - el.scrollTop > 0.5) {
+      const from = el.scrollTop;
       el.scrollTop = el.scrollHeight;
+      noteOpenWrite(site, el, from, el.scrollTop);
       lastWriteAtRef.current = performance.now();
       pendingWriteScrollEndRef.current = true;
     }
     lastScrollTopRef.current = Math.max(0, el.scrollTop);
     takebackRef.current = null;
-    setFollowingTail(true);
+    setFollowingTail(true, reason);
     anchorRef.current = null;
     setShowJump(false);
   }, [setFollowingTail]);
@@ -1037,7 +1107,7 @@ export const Transcript = memo(function Transcript({
   useEffect(() => {
     if (!sentRowFollow) return undefined;
     stopGlideToLatest();
-    const id = requestAnimationFrame(() => scrollToBottom());
+    const id = requestAnimationFrame(() => scrollToBottom('sent'));
     return () => cancelAnimationFrame(id);
   }, [sentRowFollow, scrollToBottom, stopGlideToLatest]);
 
@@ -1055,7 +1125,7 @@ export const Transcript = memo(function Transcript({
   const glideToLatest = useCallback(() => {
     stopGlideToLatest();
     if (prefersReducedMotion()) {
-      scrollToBottom();
+      scrollToBottom('glide', 'glide');
       return;
     }
     const glide = { frame: 0 };
@@ -1068,12 +1138,13 @@ export const Transcript = memo(function Transcript({
       let distance = el.scrollHeight - el.clientHeight - el.scrollTop;
       if (distance <= 1) {
         glideRef.current = null;
-        scrollToBottom();
+        scrollToBottom('glide', 'glide');
         return;
       }
-      setFollowingTail(false);
+      setFollowingTail(false, 'glide');
       anchorRef.current = null;
       if (distance > far) {
+        noteOpenWrite('glide', el, el.scrollTop, el.scrollHeight - el.clientHeight - screen);
         el.scrollTop = el.scrollHeight - el.clientHeight - screen;
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         distance = el.scrollHeight - el.clientHeight - el.scrollTop;
@@ -1088,6 +1159,7 @@ export const Transcript = memo(function Transcript({
         const progress = Math.min(1, Math.max(0, (performance.now() - startedAt) / duration));
         const end = current.scrollHeight - current.clientHeight;
         current.scrollTop = start + (end - start) * easeOutCubic(progress);
+        if (progress >= 1) noteOpenWrite('glide', current, start, current.scrollTop);
         lastScrollTopRef.current = Math.max(0, current.scrollTop);
         if (progress < 1) {
           glide.frame = requestAnimationFrame(step);
@@ -1105,7 +1177,7 @@ export const Transcript = memo(function Transcript({
           return;
         }
         glideRef.current = null;
-        scrollToBottom();
+        scrollToBottom('glide', 'glide');
       };
       glide.frame = requestAnimationFrame(step);
     };
@@ -1133,6 +1205,8 @@ export const Transcript = memo(function Transcript({
   useEffect(() => {
     const count = (event: TouchEvent) => {
       touchesRef.current = event.touches.length;
+      // A touch starting or ending is the reader's: what scrolls after it is theirs.
+      notePersonInput();
       // A finger on the screen takes over from any rubber band, and from the
       // glide to the latest message.
       if (event.type === 'touchstart') {
@@ -1143,10 +1217,18 @@ export const Transcript = memo(function Transcript({
     };
     const types = ['touchstart', 'touchend', 'touchcancel'] as const;
     for (const type of types) document.addEventListener(type, count, { capture: true, passive: true });
+    const release = () => {
+      pointerHeldRef.current = 0;
+      personInputAtRef.current = performance.now();
+    };
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
     return () => {
       for (const type of types) document.removeEventListener(type, count, { capture: true });
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
     };
-  }, [stopGlideToLatest]);
+  }, [notePersonInput, stopGlideToLatest]);
   // Unmounting releases every wait: the page's own guards discard what it read.
   useEffect(() => {
     const waiters = settleWaitersRef.current;
@@ -1162,7 +1244,7 @@ export const Transcript = memo(function Transcript({
     if (pagingGestureRef.current) pagingGestureRef.current.consumed = true;
     // As on a scroll: settle a pending shift before the anchor is re-taken.
     if (!pinnedRef.current) restoreScrollPosition();
-    setFollowingTail(false);
+    setFollowingTail(false, 'older-page');
     captureAnchor();
     setOlderLoadFailed(false);
     void Promise.resolve(loadOlderRef.current(whenSettled)).then((ok) => {
@@ -1214,6 +1296,8 @@ export const Transcript = memo(function Transcript({
     const ownWrite = el.scrollTop >= 0 && Math.abs(el.scrollTop - lastScrollTopRef.current) <= 0.5;
     const ownWritePending = ownWrite && lastWriteAtRef.current > lastInputAtRef.current;
     const shrinkClamp = pinnedRef.current && isShrinkClamp(drop, preDistance);
+    const person = personDriving();
+    if (person && !ownWrite && !shrinkClamp) personScrollAtRef.current = now;
     if (!ownWrite && !shrinkClamp) {
       scrollingRef.current = true;
       pendingWriteScrollEndRef.current = false;
@@ -1236,12 +1320,22 @@ export const Transcript = memo(function Transcript({
       takebackRef.current = null;
       if (touchesRef.current === 0 && lastInputAtRef.current < takeback.at && now - takeback.at < TAKEBACK_WINDOW_MS
         && Math.abs(takeback.to - takeback.from) >= 2 && Math.abs(el.scrollTop - takeback.from) < 2) {
+        const from = el.scrollTop;
         el.scrollTop = takeback.to;
+        noteOpenWrite('takeback', el, from, el.scrollTop);
         lastWriteAtRef.current = now;
         pendingWriteScrollEndRef.current = true;
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         return;
       }
+    }
+    // Following the latest message ends only with the reader's own scroll. This
+    // one is not (no finger, wheel, key or pointer, no momentum of theirs): a
+    // layout shift or a late scroll event. Stay on the bottom through it.
+    if (pinnedRef.current && !person) {
+      restoreScrollPosition();
+      setShowJump(false);
+      return;
     }
     const movingUp = Math.max(0, el.scrollTop) < lastScrollTopRef.current;
     const movingDown = Math.max(0, el.scrollTop) > lastScrollTopRef.current;
@@ -1271,7 +1365,7 @@ export const Transcript = memo(function Transcript({
     const pinned = !needsLatestReload && (pinnedRef.current
       ? settlingAtBottom || (distance < 80 && !(movingUp && distance > 1))
       : distance <= 1 || (movingDown && distance < 80));
-    setFollowingTail(pinned);
+    setFollowingTail(pinned, pinned ? 'reached-bottom' : 'person-scroll');
     setShowJump(distance > 240 || needsLatestReload);
     if (unreadChipVisible && !unreadChipDismissedRef.current) {
       const divider = el.querySelector<HTMLElement>('[data-unread-divider]');
@@ -1300,7 +1394,7 @@ export const Transcript = memo(function Transcript({
   const leaveTailForUpwardInput = () => {
     const el = scrollRef.current;
     if (!el || !pinnedRef.current || el.scrollHeight <= el.clientHeight + 1) return;
-    setFollowingTail(false);
+    setFollowingTail(false, 'person-upward-input');
     captureAnchor();
   };
   // What the reader opens (a Harness group, an activity chip) grows from where
@@ -1321,7 +1415,7 @@ export const Transcript = memo(function Transcript({
       if (!control || !content.contains(control)) return;
       const anchor = anchorForTouched(content.children as unknown as ArrayLike<HTMLElement>, target, content.getBoundingClientRect().top, content);
       if (!anchor) return;
-      setFollowingTail(false);
+      setFollowingTail(false, 'person-disclosure');
       anchorRef.current = anchor;
       return;
     }
@@ -1337,7 +1431,7 @@ export const Transcript = memo(function Transcript({
     if (!touchLeftTailRef.current || !el) return;
     touchLeftTailRef.current = false;
     if (!pinnedRef.current && !needsLatestReload && el.scrollHeight - el.scrollTop - el.clientHeight <= 1) {
-      setFollowingTail(true);
+      setFollowingTail(true, 'person-touch-end');
       anchorRef.current = null;
     }
   };
@@ -1350,7 +1444,7 @@ export const Transcript = memo(function Transcript({
     if (lastSessionRef.current === session.id) return;
     lastSessionRef.current = session.id;
     stopGlideToLatest();
-    setFollowingTail(true);
+    setFollowingTail(true, 'open');
     anchorRef.current = null;
     setShowJump(false);
     unreadChipDismissedRef.current = false;
@@ -1371,6 +1465,12 @@ export const Transcript = memo(function Transcript({
     pinWhenSettledRef.current = false;
     pendingWriteScrollEndRef.current = false;
     lastInputAtRef.current = Number.NEGATIVE_INFINITY;
+    // Nothing the reader did on the previous chat is theirs on this one.
+    personInputAtRef.current = Number.NEGATIVE_INFINITY;
+    personScrollAtRef.current = Number.NEGATIVE_INFINITY;
+    pointerHeldRef.current = 0;
+    beginOpenRecord(session.id, measureOpen);
+    if (jumpTarget) noteOpenDeliberate();
     const el = scrollRef.current;
     lastScrollTopRef.current = el ? Math.max(0, el.scrollTop) : 0;
     if (!jumpTarget) {
@@ -1386,7 +1486,8 @@ export const Transcript = memo(function Transcript({
       }
     }
     return undefined;
-  }, [session.id, jumpTarget, pinnedRef, scrollToBottom, setFollowingTail, stopGlideToLatest]);
+  }, [session.id, jumpTarget, measureOpen, pinnedRef, scrollToBottom, setFollowingTail, stopGlideToLatest]);
+  useEffect(() => endOpenRecord, []);
 
   // Deep-link jump (P5): once ChatPage has put the target message into
   // ``messages`` (either it was already loaded or the around-window was fetched
@@ -1399,6 +1500,7 @@ export const Transcript = memo(function Transcript({
   // suppression lifts.
   useEffect(() => {
     if (!jumpTarget) return;
+    noteOpenDeliberate();
     stopGlideToLatest();
     const el = scrollRef.current;
     if (!el) return;
@@ -1419,10 +1521,12 @@ export const Transcript = memo(function Transcript({
     const raf1 = requestAnimationFrame(() => {
       // Unpin with the scroll that actually leaves the tail, not a frame ahead
       // of it: until this runs the transcript has not moved anywhere.
-      setFollowingTail(false);
+      setFollowingTail(false, 'jump');
       const row = el.querySelector(`[data-message-id="${CSS.escape(jumpTarget)}"]`);
       if (row) {
+        const before = el.scrollTop;
         row.scrollIntoView({ block: 'center' });
+        noteOpenWrite('jump', el, before, el.scrollTop);
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         setShowJump(true); // not at the bottom anymore — offer the way back down
       }
@@ -1487,6 +1591,7 @@ export const Transcript = memo(function Transcript({
   // breathing room) when the user taps the top-right unread jump chip.
   useEffect(() => {
     if (!unreadJumpTarget) return;
+    noteOpenDeliberate();
     const el = scrollRef.current;
     if (!el) return;
     const hasTarget = Boolean(
@@ -1499,13 +1604,14 @@ export const Transcript = memo(function Transcript({
     suppressAnchorRef.current = true;
     anchorRef.current = null;
     const raf1 = requestAnimationFrame(() => {
-      setFollowingTail(false);
+      setFollowingTail(false, 'unread-jump');
       const target = el.querySelector<HTMLElement>('[data-unread-divider]')
         ?? el.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(unreadJumpTarget)}"]`);
       if (target) {
         const sRect = el.getBoundingClientRect();
         const dRect = target.getBoundingClientRect();
         const nextTop = Math.max(0, el.scrollTop + (dRect.top - sRect.top) - 16);
+        noteOpenWrite('unread-jump', el, el.scrollTop, nextTop);
         el.scrollTop = nextTop;
         lastWriteAtRef.current = performance.now();
         pendingWriteScrollEndRef.current = true;
@@ -1586,8 +1692,11 @@ export const Transcript = memo(function Transcript({
       const mark = row?.querySelector<HTMLElement>('mark[data-chat-find-mark="active"]');
       const target = mark ?? row;
       if (target) {
-        setFollowingTail(false);
+        setFollowingTail(false, 'find');
+        noteOpenDeliberate();
+        const before = el.scrollTop;
         target.scrollIntoView({ block: 'center' });
+        noteOpenWrite('find', el, before, el.scrollTop);
         lastScrollTopRef.current = Math.max(0, el.scrollTop);
         const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
         setShowJump(distance > 240 || needsLatestReloadRef.current);
@@ -1625,7 +1734,9 @@ export const Transcript = memo(function Transcript({
     if (!el || !head || pinnedRef.current) return;
     const offset = head.getBoundingClientRect().top - el.getBoundingClientRect().top;
     if (offset < 0) {
+      const before = el.scrollTop;
       el.scrollTop += offset;
+      noteOpenWrite('reveal', el, before, el.scrollTop);
       lastScrollTopRef.current = Math.max(0, el.scrollTop);
     }
     captureAnchor();
@@ -1745,6 +1856,7 @@ export const Transcript = memo(function Transcript({
       // has expanded, an on-screen keyboard, or a resized window. Recomputed ahead
       // of the anchor branches below so no early return can leave it stale.
       setHistoryOverflows(el.scrollHeight > el.clientHeight + 1);
+      noteOpenResize(el);
       restoreScrollPosition();
       evaluateUnreadChip();
     });
@@ -1829,11 +1941,14 @@ export const Transcript = memo(function Transcript({
         }}
         onPointerDown={() => {
           lastInputAtRef.current = performance.now();
+          pointerHeldRef.current = performance.now();
+          notePersonInput();
           stopGlideToLatest();
           pagingGestureRef.current = { kind: 'pointer', consumed: false, at: 0 };
         }}
         onWheel={(event) => {
           lastInputAtRef.current = performance.now();
+          notePersonInput();
           stopGlideToLatest();
           if (event.defaultPrevented || event.ctrlKey) return;
           const at = performance.now();
@@ -1855,6 +1970,7 @@ export const Transcript = memo(function Transcript({
           pagingGestureRef.current = { kind: 'touch', consumed: event.touches.length !== 1, at: 0 };
         }}
         onTouchMove={(event) => {
+          personInputAtRef.current = performance.now();
           const y = event.touches.length === 1 ? event.touches[0].clientY : null;
           const previousY = touchYRef.current;
           touchYRef.current = y;
@@ -1874,6 +1990,7 @@ export const Transcript = memo(function Transcript({
         onTouchCancel={settleTouch}
         onKeyDown={(event) => {
           lastInputAtRef.current = performance.now();
+          notePersonInput();
           stopGlideToLatest();
           if (!event.repeat) pagingGestureRef.current = { kind: 'keyboard', consumed: false, at: 0 };
           if (event.defaultPrevented || !transcriptOwnsUpwardInput(event.target, event.currentTarget)) return;

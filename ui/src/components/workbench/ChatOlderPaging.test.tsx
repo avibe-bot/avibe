@@ -360,6 +360,8 @@ describe('transcript older-page loading', () => {
   it('stays off the tail through a compensated shift near the bottom', async () => {
     const { scroller, geometry, props } = renderTranscript({ hasOlder: false });
     expect(props.followingTailRef.current).toBe(true);
+    // Only the reader's own scroll leaves the tail.
+    fireEvent.wheel(scroller, { deltaY: -40 });
     scroller.scrollTop -= 40;
     fireEvent.scroll(scroller);
     expect(props.followingTailRef.current).toBe(false);
@@ -512,7 +514,8 @@ describe('transcript older-page loading', () => {
       scroller.scrollTop = bottom();
       fireEvent.scroll(scroller);
       expect(props.followingTailRef.current).toBe(true);
-      // Pulled 3 px past the bottom, and settling back.
+      // Pulled 3 px past the bottom (by the reader), and settling back.
+      fireEvent.wheel(scroller, { deltaY: 3 });
       geometry.overscroll = 3;
       scroller.scrollTop = bottom() + 3;
       fireEvent.scroll(scroller);

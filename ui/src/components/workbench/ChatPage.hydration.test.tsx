@@ -1812,6 +1812,8 @@ describe('ChatPage transcript hydration', () => {
           clientHeight: { value: 800, configurable: true },
           scrollTop: { value: 0, writable: true, configurable: true },
         });
+        // The reader scrolled up: only their own scroll leaves the tail.
+        fireEvent.wheel(scrollRoot, { deltaY: -400 });
         fireEvent.scroll(scrollRoot);
       }
       phaseAdvanced = true;

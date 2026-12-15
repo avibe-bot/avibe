@@ -383,7 +383,7 @@ test('a message sent while the agent works rises into the queue, and the strip f
 
 test('the way back to the latest message appears by growing in', async ({ page }) => {
   await open(page, 'delay=0');
-  await transcript(page).evaluate((el) => { el.scrollTop -= 800; });
+  await transcript(page).evaluate((el) => { window.__scrollLab.reader(); el.scrollTop -= 800; });
   const jump = page.getByRole('button', { name: /Scroll to latest|回到最新/ });
   await expect(jump).toBeVisible();
   expect(await jump.evaluate((el) => getComputedStyle(el).animationName)).toBe('motion-grow-in');
@@ -649,7 +649,7 @@ test('rows the retained window dropped come back with an older page and land sti
   await page.waitForTimeout(800);
   await watchEntrances(page);
   // Reading back up asks for the page the window dropped.
-  await transcript(page).evaluate((el) => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); });
+  await transcript(page).evaluate((el) => { window.__scrollLab.reader(); el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); });
   await expect(transcript(page).locator(`[data-message-id="${dropped[30]}"]`)).toHaveCount(1);
   await page.waitForTimeout(600);
   const back = (await entrances(page)).filter((entrance) => dropped.includes(entrance.key));
@@ -660,7 +660,7 @@ test('rows the retained window dropped come back with an older page and land sti
 
 test('while the reader is scrolled up, what comes in live enters without moving what they read', async ({ page }) => {
   await open(page, 'delay=0');
-  await transcript(page).evaluate((el) => { el.scrollTop -= 900; });
+  await transcript(page).evaluate((el) => { window.__scrollLab.reader(); el.scrollTop -= 900; });
   await page.waitForTimeout(400);
   await watchEntrances(page);
   await record(page, 0.4);
@@ -1135,6 +1135,7 @@ test('an execution-process chip opens to its panel as the rows below make room, 
 test('a Harness group opens to its members and folds back into its card, whose words never cover the members', async ({ page }) => {
   await open(page, 'delay=0&count=392');
   const head = transcript(page).locator('[data-harness-group]').last();
+  await page.evaluate(() => window.__scrollLab.reader());
   await head.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   const opening = await discloseAndWatch(page, '[data-harness-group] button[aria-expanded="false"]');
@@ -1158,6 +1159,7 @@ test('a Harness group opens to its members and folds back into its card, whose w
 test('closing a Harness group with a member opened inside folds the group once, and the rows below land where it lets them', async ({ page }) => {
   await open(page, 'delay=0&count=392');
   const head = transcript(page).locator('[data-harness-group]').last();
+  await page.evaluate(() => window.__scrollLab.reader());
   await head.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   await head.locator('button[aria-expanded="false"]').click();
@@ -1179,6 +1181,7 @@ test('closing a Harness group with a member opened inside folds the group once, 
 test('a Harness group closed while it still opens, after a member opened in it, folds what it holds now in one movement', async ({ page }) => {
   await open(page, 'delay=0&count=392');
   const head = transcript(page).locator('[data-harness-group]').last();
+  await page.evaluate(() => window.__scrollLab.reader());
   await head.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   // The group opens; two frames later a member's body opens in it; two frames after that, while the group is
@@ -1314,6 +1317,7 @@ test('a Harness row opened while reading up the conversation unfolds its body in
   // A Harness row of its own (not in a group), above the fold.
   const id = await page.evaluate(() => window.__scrollLab.history.filter((message, index) => message.type === 'harness' && (index < 372 || index > 375)).at(-1)!.id);
   const row = transcript(page).locator(`[data-message-id="${id}"]`);
+  await page.evaluate(() => window.__scrollLab.reader());
   await row.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
   await record(page, 0.4);
@@ -1391,6 +1395,7 @@ test('two disclosures opened a moment apart move the rows they share by both, an
       if (!chip.dataset.transcriptKey?.startsWith('activity:')) continue;
       const row = items.slice(index + 1).find((el) => harness.has(el.dataset.messageId ?? '') && el.querySelector('button[aria-expanded="false"]'));
       if (row && row.getBoundingClientRect().top - chip.getBoundingClientRect().top < 300) {
+        window.__scrollLab.reader();
         scroller.scrollTop += chip.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 40;
         return { chip: chip.dataset.transcriptKey, row: row.dataset.messageId! };
       }
@@ -1435,6 +1440,7 @@ test('a disclosure tapped on a row another opening still pushes down writes no s
       if (!chip.dataset.transcriptKey?.startsWith('activity:')) continue;
       const row = items.slice(index + 1).find((el) => harness.has(el.dataset.messageId ?? '') && el.querySelector('button[aria-expanded="false"]'));
       if (row) {
+        window.__scrollLab.reader();
         scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight * 0.25;
         return { chip: chip.dataset.transcriptKey, row: row.dataset.messageId! };
       }
@@ -1565,6 +1571,7 @@ test('a reader who scrolls while a disclosure opens keeps their place: nothing w
   const row = transcript(page).locator(`[data-message-id="${rowId}"]`);
   await row.evaluate((el) => {
     const scroller = el.closest<HTMLElement>('[data-testid="chat-transcript"]')!;
+    window.__scrollLab.reader();
     scroller.scrollTop += el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 40;
   });
   await page.waitForTimeout(400);
