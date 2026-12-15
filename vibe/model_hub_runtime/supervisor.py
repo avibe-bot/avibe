@@ -60,7 +60,7 @@ MODEL_HUB_CONFIG_RELOAD_TIMEOUT_SECONDS = 5.0
 # Soft Go runtime heap limit for the managed cli-proxy-api daemon so idle
 # buffers return to the OS instead of growing unboundedly across multi-hour
 # sessions. Operators may override or disable ("off") via GOMEMLIMIT.
-MODEL_HUB_DEFAULT_GOMEMLIMIT = "512MiB"
+MODEL_HUB_DEFAULT_GOMEMLIMIT = "1GiB"
 # How long a passed full health check vouches for a running engine. Within it a
 # call checks only that the process is alive. The full check (two management
 # round trips, tens of milliseconds, which a request holds the adapter's routing

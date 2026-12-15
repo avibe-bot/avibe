@@ -5387,7 +5387,7 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
     assert "HTTP_PROXY" not in captured_env
     marker = captured_env.pop("AVIBE_PROCESS_IDENTITY")
     assert len(marker) == 64
-    assert captured_env.pop("GOMEMLIMIT") == MODEL_HUB_DEFAULT_GOMEMLIMIT == "512MiB"
+    assert captured_env.pop("GOMEMLIMIT") == MODEL_HUB_DEFAULT_GOMEMLIMIT == "1GiB"
     assert captured_env == engine_subprocess_environment()
     assert captured_stdio == {
         "stdout": subprocess.DEVNULL,
@@ -5410,10 +5410,10 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
 @pytest.mark.parametrize(
     ("host_gomemlimit", "expected_gomemlimit"),
     [
-        (None, "512MiB"),
-        ("", "512MiB"),
-        ("   ", "512MiB"),
-        ("1GiB", "1GiB"),
+        (None, "1GiB"),
+        ("", "1GiB"),
+        ("   ", "1GiB"),
+        ("2GiB", "2GiB"),
         (" 768MiB ", "768MiB"),
         ("off", "off"),
     ],
@@ -5424,7 +5424,7 @@ def test_supervisor_sets_default_gomemlimit_and_respects_env_override(
     host_gomemlimit: str | None,
     expected_gomemlimit: str,
 ) -> None:
-    """Engine subprocess receives 512MiB GOMEMLIMIT by default, forwards explicit overrides, and keeps env sanitized."""
+    """Engine subprocess receives 1GiB GOMEMLIMIT by default, forwards explicit overrides, and keeps env sanitized."""
     captured_env: dict[str, str] = {}
 
     def spawn(*args, **kwargs):
