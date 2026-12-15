@@ -172,7 +172,6 @@ export type BackendRuntimeInfo = {
 export type BackendRestartResult = {
   ok: boolean;
   message: string;
-  apply_on_next_start?: boolean;
 };
 
 export type CodexAuthMode = 'oauth' | 'api_key';
@@ -497,7 +496,6 @@ export type OpencodeOptionsResult = {
 export type OpencodeMutationResult = {
   ok: boolean;
   restart?: BackendRestartResult;
-  earlier_sign_in_removed?: boolean;
   message?: string;
   error?: string;
   detail?: string;

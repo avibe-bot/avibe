@@ -49,7 +49,20 @@ including when clearing a previous effort on a reused Session.
   against the actual project. Preserve aliases and shared logins, forward
   declared OAuth answers and scope credential changes to the intended provider.
   Commit replacement settings before retiring an old login. Surface partial
-  cleanup and refuse conflicting destination and credential changes.
+  cleanup and refuse conflicting destination and credential changes. Restore
+  the pre-upgrade (`b3d167deb`) Hub test notice and link and ordinary save
+  feedback for both built-in and custom providers. Keep existing backend
+  responses, authentication safeguards and support for both CLI versions.
+- **Migration.** Restore the same grouped consent in setup cards and Settings.
+  Both submit every importable row of each selected group. Offer a single
+  eligible V1 or V2 grant by default. Coalesce exact matches by provider,
+  protocol, full destination, key and auth scheme. When V1 and V2 grants for
+  a provider disagree, keep them native and preserve their keys, addresses
+  and references even when cleaning an independent import. A keyless V2 URL
+  cannot borrow V1 auth. Reject hidden or stale IDs and incomplete groups.
+  Verify both surfaces and scan/apply with and without cleanup (MH-MIG-003,
+  MH-MIG-004, MH-MIG-005). This standalone restoration supersedes the UI
+  changes in #5498 and #5531. Runtime and config behavior stay unchanged.
 - **Model settings.** Resolve adapters independently in V1 and V2 config.
   Preserve explicit adapter choices, provider-specific variants, Claude thinking
   budgets and disabled effort. Apply edits without rewriting unrelated settings.
@@ -66,7 +79,7 @@ request. Share the same provider and variant parsing with Settings. Remove
 repeated reads and filtering because they can combine different revisions.
 Keep namespace-specific writes, strict picker checks and native alias resolution.
 Hub import must inspect both original sections separately to bind each key,
-destination and cleanup to its own consent. Never use the merged menu view
+destination and cleanup to the consented group. Never use the merged menu view
 to migrate a login or choose a Hub destination.
 
 Verify both JSON orders, V1-only, V2-only, unknown and offline cases. Compare
@@ -74,9 +87,8 @@ file hashes, effective logins (including NULL and zero flags), wire destinations
 credentials and variants with both CLIs on loopback. Preserve JSONC handling,
 failed-write and restart outcomes, and shared ownership. Separately check the
 [post-merge review](https://github.com/avibe-bot/avibe/pull/5531#issuecomment-7727648331).
-Report removal of a distinct login on explicit replacement after a successful
-refresh. Keep same-key moves silent and hide short credentials embedded in
-review hosts without changing unrelated routes.
+Preserve the backend removal signal on explicit replacement and mask short
+credentials embedded in review hosts without changing unrelated routes.
 
 [URL-only edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7729054561)
 must preserve a distinct V1 sign-in. A real 1.19.6 server used the config key

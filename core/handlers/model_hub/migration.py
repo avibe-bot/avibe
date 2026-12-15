@@ -1228,7 +1228,7 @@ def _review_opencode_destinations(
     extra_secrets: set[str] | None = None,
     blocked_host_tokens: set[str] | None = None,
 ) -> Iterator[NativeMigrationItem]:
-    # Review V2 destinations and any same-name V1 grant individually. An
+    # Mask V2 destinations and same-name V1 grants independently. An
     # auth-only V1 grant still targets its own builtin/catalog endpoint.
     secrets = {item.secret for item in items if item.secret}
     if extra_secrets:
@@ -1258,7 +1258,7 @@ def _review_opencode_destinations(
             )
             continue
         yield replace(
-            item, selected=False, review_url=display_destination or None,
+            item, review_url=display_destination or None,
             id=f"mig_{_stable_suffix(item.id, 'review-destination')}",
         )
 
@@ -1703,6 +1703,7 @@ def _bind_persisted_inventory(
 def _deduplicate_opencode_items(
     items: list[NativeMigrationItem],
     validate_base_url: Callable[[object], Optional[str]] | None,
+    auth_path: Path,
 ) -> list[NativeMigrationItem]:
     """One logical credential/target, with consent covering every native copy."""
     groups: dict[tuple[str, str, str | None, str, str | None], list[NativeMigrationItem]] = {}
@@ -1737,7 +1738,29 @@ def _deduplicate_opencode_items(
             shell_values=tuple(dict.fromkeys(pair for item in group for pair in item.shell_values)),
         )
         duplicates.update(item.id for item in group[1:])
-    return [replacements.get(item.id, item) for item in items if item.id not in duplicates]
+    # Compare coalesced grants by their full identity above, never the masked URL.
+    # A standalone shell assignment belongs to neither config namespace.
+    items = [replacements.get(item.id, item) for item in items if item.id not in duplicates]
+    native: dict[str, list[NativeMigrationItem]] = {}
+    for item in items:
+        if item.kind != "opencode_provider" or item.proposed_action != "import":
+            continue
+        if item.opencode_locations or str(auth_path) in item.source_paths:
+            native.setdefault(item.vendor, []).append(item)
+    conflicts: set[str] = set()
+    for grants in native.values():
+        if len(grants) < 2:
+            continue
+        sections = {section for item in grants for _, section in item.opencode_locations}
+        if any(str(auth_path) in item.source_paths for item in grants):
+            sections.add("provider")
+        if len(sections) > 1:
+            # Group consent cannot choose between different grants across versions.
+            conflicts.update(item.id for item in grants)
+    return [
+        replace(item, proposed_action="keep_native", selected=False, secret=None) if item.id in conflicts else item
+        for item in items
+    ]
 
 
 def _require_native_api_key_transport(item: NativeMigrationItem) -> None:
@@ -1852,7 +1875,7 @@ def scan_native_configs(
                 )
         admitted.append(item)
     items = admitted
-    items = _deduplicate_opencode_items(items, validate_base_url)
+    items = _deduplicate_opencode_items(items, validate_base_url, opencode_auth_path(home))
     existing_native_sources = {
         source.vendor: source
         for source in config.sources
@@ -2611,8 +2634,7 @@ async def apply_native_migration(
         backends = tuple(sorted({item.backend for item in selected}))
         if any(set(item.required_backends) - set(backends) for item in selected):
             raise MigrationConflictError
-        # Grouped credentials still migrate together. A destination requiring
-        # individual consent stays native unless its own scan ID was sent.
+        # A group must include every importable credential of each selected backend.
         if any(
             item.backend in backends and item.required_import and item.id not in item_ids
             for item in available

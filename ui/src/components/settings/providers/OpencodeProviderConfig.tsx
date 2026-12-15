@@ -433,18 +433,7 @@ export const OpencodeProviderConfig: React.FC<{
       }
       setCustomProviderDraft(emptyCustomProviderDraft());
       setShowCustomProviderForm(false);
-      if (result.restart?.ok === false) {
-        showToast(result.restart.message || t('onboarding.connection.applyFailed'), 'warning');
-      } else if (result.restart?.apply_on_next_start) {
-        showToast(result.restart.message || t('settings.backends.opencodeCustomProviderSaved'), 'warning');
-      } else {
-        showToast(
-          result.earlier_sign_in_removed
-            ? result.message || t('settings.backends.opencodeKeyReplacedSignInRemoved')
-            : t('settings.backends.opencodeCustomProviderSaved'),
-          'success'
-        );
-      }
+      showToast(t('settings.backends.opencodeCustomProviderSaved'), 'success');
       notifyOpenCodeModelOptionsChanged();
       if (!applyMutationCatalogRefresh(result)) {
         await loadProviders();
