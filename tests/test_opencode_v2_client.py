@@ -1672,7 +1672,7 @@ def test_stopped_v2_turn_persists_continuity_evidence_across_mid_poll_pre_poll_a
 
 def test_v2_list_variants_normalize_across_user_overlay_picker_and_settings(tmp_path, monkeypatch):
     """Contract: V2 list-shaped model variants in opencode.json normalize to dict variants across picker overlay, reasoning options, user model reads, and Settings catalog without misclassifying built-in overrides as user_managed.
-    Regression: _read_opencode_user_model_index and _get_opencode_providers_async forwarded raw V2 list variants, causing _find_model_variants and Settings to drop custom variants and fall back to low/medium/high.
+    Regression: The picker and Settings catalogs forwarded raw V2 list variants, causing _find_model_variants and Settings to drop custom variants and fall back to low/medium/high.
     Gap: Existing variant tests only used V1 dict-shaped variants in opencode.json.
     """
     from modules.agents.opencode.utils import build_reasoning_effort_options
@@ -1704,7 +1704,7 @@ def test_v2_list_variants_normalize_across_user_overlay_picker_and_settings(tmp_
     )
 
     # 1) Direct overlay + reasoning picker options expose exact ["none", "ultra"], NOT fallback low/medium/high.
-    user_model_index = asyncio.run(api._read_opencode_user_model_index())
+    user_model_index = api._opencode_user_model_index(asyncio.run(api._read_opencode_user_config()).providers)
     assert set(user_model_index["openai"]["gpt-5-builtin"]["variants"].keys()) == {"none", "ultra"}
     live_catalog = {
         "providers": [

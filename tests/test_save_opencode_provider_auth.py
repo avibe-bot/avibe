@@ -379,26 +379,35 @@ def test_base_url_only_save_repairs_missing_provider_options_key(fake_save_env) 
     assert config["provider"]["deepseek"]["options"]["apiKey"] == "sk-deepseek"
 
 
-def test_base_url_only_save_keeps_existing_config_key_over_auth_key(fake_save_env) -> None:
+@pytest.mark.parametrize("new_url", ["https://api.deepseek.com", None])
+def test_v1_url_only_save_preserves_distinct_login_until_explicit_replacement(fake_save_env, new_url):
+    # Preserving both keys while changing the destination would send the
+    # other login there after native upgrade. The old test expected deletion.
     from vibe.opencode_config import (
-        read_opencode_provider_base_url,
-        read_opencode_provider_auth_entries,
-        upsert_opencode_provider_api_key,
+        get_opencode_auth_path,
+        get_opencode_config_paths,
+        upsert_opencode_provider_auth_settings,
     )
 
     server, home = fake_save_env
-    upsert_opencode_provider_api_key("deepseek", "sk-config-active", home=home)
-    server._write_auth({"deepseek": {"type": "api", "key": "sk-stale-auth"}})
+    old_url = "https://relay.example/v1"
+    upsert_opencode_provider_auth_settings("deepseek", api_key="stored", base_url=old_url, home=home)
+    server._write_auth({"deepseek": {"type": "api", "key": "other"}})
+    config, auth = get_opencode_config_paths(home)[0], get_opencode_auth_path(home)
+    before = config.read_bytes(), auth.read_bytes()
 
-    result = _save("deepseek", {"base_url": "https://api.deepseek.com"})
+    result = _save("deepseek", {"base_url": new_url})
 
-    assert result["ok"] is True
-    assert server.set_calls == []
-    assert server.remove_calls == ["deepseek"]
-    assert read_opencode_provider_auth_entries(home=home) == {}
-    assert read_opencode_provider_base_url("deepseek", home=home) == "https://api.deepseek.com"
-    config = _read_opencode_config(home)
-    assert config["provider"]["deepseek"]["options"]["apiKey"] == "sk-config-active"
+    assert result["ok"] is False
+    assert (config.read_bytes(), auth.read_bytes()) == before
+    assert not server.remove_calls
+    result = _save("deepseek", {"base_url": old_url})
+    assert result["ok"] and "earlier_sign_in_removed" not in result
+    assert not server.remove_calls and auth.read_bytes() == before[1]
+    result = _save("deepseek", {"base_url": new_url, "api_key": "replacement"})
+    assert result["ok"] and server.remove_calls == ["deepseek"]
+    options = _read_opencode_config(home)["provider"]["deepseek"]["options"]
+    assert options["apiKey"] == "replacement" and options.get("baseURL") == new_url
 
 
 def test_base_url_only_save_accepts_keyless_custom_provider(fake_save_env) -> None:

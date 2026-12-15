@@ -1984,6 +1984,45 @@ async def test_r4_hidden_owner_missing_from_api_config_and_unreadable_project_an
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("login", [{"type": "api", "key": "other"}, {"type": "oauth"}])
+async def test_v1_url_only_conflict_precedes_any_write_or_lease(monkeypatch, tmp_path, custom, login):
+    # The ordinary route used to remove this login. The custom route left it
+    # in place for native import to send to the new URL after upgrade.
+    server = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=True))
+    _, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version="1.19.6", enabled=True, legacy_auth={"relay": login}, server=server,
+    )
+    old = "https://old.example/v1"
+    config = opencode_config.upsert_opencode_custom_provider(
+        "relay", "Relay", "openai-compatible", old, api_key="stored",
+    )
+    auth = opencode_config.get_opencode_auth_path()
+    before = config.read_bytes(), auth.read_bytes()
+    restart = []
+    monkeypatch.setattr(api, "restart_backend", lambda backend: restart.append(backend) or {"ok": True})
+    monkeypatch.setattr(api, "_validate_opencode_custom_provider_catalog", AsyncMock(return_value=None))
+
+    async def save(url):
+        if custom:
+            return await api.save_opencode_custom_provider_async({
+                "provider_id": "relay", "name": "Relay", "adapter": "openai-compatible", "base_url": url,
+            })
+        return await api.save_opencode_provider_auth_async("relay", {"base_url": url})
+
+    refused = await save("https://new.example/v1")
+    assert not refused["ok"] and "Disconnect" in refused["message"]
+    assert (config.read_bytes(), auth.read_bytes()) == before
+    assert not restart
+    lease.assert_not_awaited()
+    api._validate_opencode_custom_provider_catalog.assert_not_awaited()
+    unchanged = await save(old)
+    assert unchanged["ok"] and "earlier_sign_in_removed" not in unchanged
+    assert auth.read_bytes() == before[1]
+    lease.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_r5_key_replacement_reports_earlier_sign_in_removed_only_when_actually_removed_and_applied(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1993,7 +2032,7 @@ async def test_r5_key_replacement_reports_earlier_sign_in_removed_only_when_actu
        AND backend refresh succeeded without deferred apply_on_next_start.
     2) V1 OpenCodeServerManager.remove_provider_auth returns True on 200/204 and False on 404.
     3) False-success cases (remove returned False, shared integration skip, deferred restart,
-       failed restart, URL-only save, no prior login) never claim removal.
+       failed restart, same-key move, no prior login) never claim removal.
     Regression: PR #5520 comment 7725388590 item 1.
     Gap: Previously _save_opencode_provider_auth_async discarded remove_provider_auth's return
     value and neither public save endpoint reported when an earlier sign-in was removed.

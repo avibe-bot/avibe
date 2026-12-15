@@ -63,8 +63,12 @@ from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedEr
 from core.install_integrity import verify_python_environment
 from core.services import scope_settings
 from vibe.opencode_config import (
+    OpenCodeConfigProbeResult,
     get_opencode_config_paths,
+    get_opencode_custom_provider_adapter,
     load_first_opencode_user_config,
+    opencode_provider_models,
+    opencode_provider_settings,
     set_jsonc_top_level_string_property,
 )
 from vibe.build_identity import get_build_identity
@@ -8766,28 +8770,19 @@ async def opencode_options_async(
                     logger.debug("OpenCode provider auth filter skipped: auth read failed: %s", exc)
                     auth_entries = {}
             allowed_provider_ids: set[str] | None = None
+            # A settings edit can replace the document between reads. Filter
+            # and overlay from the same revision, even with both namespaces.
+            providers = (await _read_opencode_user_config()).providers
             if provider_catalog_available:
-                config_api_key_provider_ids = await _read_opencode_config_api_key_provider_ids()
-                custom_config_provider_ids = await _read_opencode_custom_provider_ids()
                 allowed_provider_ids = _configured_opencode_provider_ids(
                     providers_raw=providers_raw,
                     auth_entries=auth_entries,
-                    config_api_key_provider_ids=config_api_key_provider_ids,
-                    custom_config_provider_ids=custom_config_provider_ids,
+                    providers=providers,
                     is_v2=is_v2_server,
                 )
-                models = _filter_opencode_models_to_configured_providers(
-                    models,
-                    providers_raw=providers_raw,
-                    auth_entries=auth_entries,
-                    config_api_key_provider_ids=config_api_key_provider_ids,
-                    custom_config_provider_ids=custom_config_provider_ids,
-                    is_v2=is_v2_server,
-                )
-            user_model_index = await _read_opencode_user_model_index()
             models = _merge_opencode_user_models(
                 models,
-                user_model_index,
+                _opencode_user_model_index(providers),
                 allowed_provider_ids=allowed_provider_ids,
             )
         defaults = await asyncio.wait_for(server.get_default_config(expanded_cwd), timeout=timeout_seconds)
@@ -10173,9 +10168,8 @@ def _opencode_model_options(
     """OpenCode model options, including custom providers and user-added models.
 
     Reuses ``opencode_options`` whose async path already overlays custom
-    providers (``_read_opencode_custom_provider_ids``) and user models
-    (``_merge_opencode_user_models``), so this only normalizes the shape and
-    applies the optional ``provider`` filter.
+    providers and user models, so this only normalizes the shape and applies
+    the optional ``provider`` filter.
     """
 
     resolved_cwd = cwd
@@ -17231,13 +17225,11 @@ def _configured_opencode_provider_ids(
     *,
     providers_raw: dict,
     auth_entries: dict,
-    config_api_key_provider_ids: set[str] | None = None,
-    custom_config_provider_ids: set[str] | None = None,
+    providers: dict[str, dict] | None = None,
     is_v2: bool | None = None,
 ) -> set[str]:
     connected = providers_raw.get("connected") if isinstance(providers_raw, dict) else None
     connected_set = {pid for pid in connected if isinstance(pid, str)} if isinstance(connected, list) else set()
-    all_providers = _coerce_opencode_provider_catalog(providers_raw)
     use_v2 = (
         is_v2
         if is_v2 is not None
@@ -17247,64 +17239,13 @@ def _configured_opencode_provider_ids(
         configured = set(_active_v2_connection_map(providers_raw).keys())
     else:
         configured = {pid for pid in auth_entries.keys() if isinstance(pid, str)}
-    configured.update(config_api_key_provider_ids or set())
-    configured.update(custom_config_provider_ids or set())
-    for pid in connected_set:
-        if _is_local_provider(pid, []):
-            configured.add(pid)
-    for pid in all_providers:
-        if _is_local_provider(pid, []) and pid in connected_set:
-            configured.add(pid)
+    configured.update(
+        pid for pid, cfg in (providers or {}).items()
+        if _opencode_settings_api_key(opencode_provider_settings(cfg))
+        or get_opencode_custom_provider_adapter(pid, cfg) is not None
+    )
+    configured.update(pid for pid in connected_set if _is_local_provider(pid, []))
     return configured
-
-
-def _filter_opencode_models_to_configured_providers(
-    models: dict,
-    *,
-    providers_raw: dict,
-    auth_entries: dict,
-    config_api_key_provider_ids: set[str] | None = None,
-    custom_config_provider_ids: set[str] | None = None,
-    is_v2: bool | None = None,
-) -> dict:
-    """Drop unconfigured cloud providers from OpenCode model options.
-
-    OpenCode's ``/config/providers`` returns catalog models for providers
-    even after the user removes credentials. Settings/Agents model pickers
-    should only offer models the runtime can actually use: providers with
-    authoritative protocol credentials, provider option API keys, custom
-    provider config, plus known local providers that are connected.
-    """
-
-    if not isinstance(models, dict):
-        return models
-    from modules.agents.opencode.utils import (
-        filter_opencode_models_to_allowed_providers,
-    )
-
-    allowed = _configured_opencode_provider_ids(
-        providers_raw=providers_raw,
-        auth_entries=auth_entries,
-        config_api_key_provider_ids=config_api_key_provider_ids,
-        custom_config_provider_ids=custom_config_provider_ids,
-        is_v2=is_v2,
-    )
-    filtered = filter_opencode_models_to_allowed_providers(models, allowed)
-    providers = list(filtered.get("providers", []) or [])
-    seen: set[str] = set()
-    for provider in providers:
-        if not isinstance(provider, dict):
-            continue
-        pid = _opencode_provider_id(provider)
-        if isinstance(pid, str):
-            seen.add(pid)
-
-    for pid in allowed:
-        if pid in seen:
-            continue
-        providers.append({"id": pid, "models": {}})
-
-    return {**filtered, "providers": providers}
 
 
 def _merge_opencode_user_models(
@@ -17317,19 +17258,24 @@ def _merge_opencode_user_models(
 
     if not isinstance(models, dict):
         return models
-    providers_raw = models.get("providers")
-    if not isinstance(providers_raw, list):
-        return models
     if allowed_provider_ids is not None:
         from modules.agents.opencode.utils import (
             filter_opencode_models_to_allowed_providers,
+            get_opencode_provider_id,
         )
 
-        models = filter_opencode_models_to_allowed_providers(
-            models,
-            allowed_provider_ids,
+        models = filter_opencode_models_to_allowed_providers(models, allowed_provider_ids)
+        # Keep configured providers absent from a cold catalog, including
+        # keyless custom providers with no models yet.
+        providers_raw = models["providers"]
+        present = {get_opencode_provider_id(row) for row in providers_raw}
+        providers_raw.extend(
+            {"id": pid, "models": {}} for pid in allowed_provider_ids if pid and pid not in present
         )
-        providers_raw = models.get("providers", [])
+    else:
+        providers_raw = models.get("providers")
+        if not isinstance(providers_raw, list):
+            return models
     if not user_model_index:
         return models
 
@@ -17372,43 +17318,22 @@ def _merge_opencode_user_models(
     return {**models, "providers": providers, "default": {}}
 
 
-def _opencode_provider_id(entry: dict) -> str | None:
-    pid = entry.get("id") or entry.get("provider_id") or entry.get("name")
-    return pid if isinstance(pid, str) and pid else None
-
-
-async def _read_opencode_user_model_index() -> dict[str, dict[str, dict]]:
+async def _read_opencode_user_config() -> OpenCodeConfigProbeResult:
+    """Best-effort user overrides for Direct reads. Writers validate separately."""
     try:
-        opencode_probe = await asyncio.to_thread(
-            load_first_opencode_user_config, logger_instance=logger
-        )
+        return await asyncio.to_thread(load_first_opencode_user_config, logger_instance=logger)
     except Exception as exc:
-        logger.debug("Could not read opencode.json for user model overlay: %s", exc)
-        return {}
+        logger.debug("Could not read OpenCode provider config: %s", exc)
+        return OpenCodeConfigProbeResult()
 
-    if opencode_probe is None or not isinstance(opencode_probe.config, dict):
-        return {}
-    from vibe.opencode_config import iter_opencode_config_providers, normalize_opencode_model_entry
 
-    provider_block = iter_opencode_config_providers(opencode_probe.config)
-    if not provider_block:
-        return {}
+def _opencode_user_model_index(providers: dict[str, dict]) -> dict[str, dict[str, dict]]:
+    return {pid: models for pid, cfg in providers.items() if (models := opencode_provider_models(cfg))}
 
-    user_model_index: dict[str, dict[str, dict]] = {}
-    for pid_key, pid_config in provider_block.items():
-        if not isinstance(pid_key, str) or not isinstance(pid_config, dict):
-            continue
-        models = pid_config.get("models")
-        if not isinstance(models, dict):
-            continue
-        user_models = {
-            model_id: normalize_opencode_model_entry(model_info)
-            for model_id, model_info in models.items()
-            if isinstance(model_id, str) and isinstance(model_info, dict)
-        }
-        if user_models:
-            user_model_index[pid_key] = user_models
-    return user_model_index
+
+def _opencode_settings_api_key(settings: dict) -> str | None:
+    key = settings.get("apiKey")
+    return (key.strip() or None) if isinstance(key, str) else None
 
 
 async def _read_opencode_custom_provider_ids() -> set[str]:
@@ -17425,84 +17350,15 @@ async def _read_opencode_custom_provider_ids() -> set[str]:
 
 
 async def _read_opencode_config_api_key_provider_ids() -> set[str]:
-    try:
-        opencode_probe = await asyncio.to_thread(
-            load_first_opencode_user_config, logger_instance=logger
-        )
-    except Exception as exc:
-        logger.debug("Could not read opencode.json for provider apiKey options: %s", exc)
-        return set()
-
-    if opencode_probe is None or not isinstance(opencode_probe.config, dict):
-        return set()
-    from vibe.opencode_config import iter_opencode_config_providers, opencode_provider_settings
-
-    provider_block = iter_opencode_config_providers(opencode_probe.config)
-    if not provider_block:
-        return set()
-
-    provider_ids: set[str] = set()
-    for pid_key, pid_config in provider_block.items():
-        if not isinstance(pid_key, str) or not isinstance(pid_config, dict):
-            continue
-        options = opencode_provider_settings(pid_config)
-        api_key = options.get("apiKey")
-        if isinstance(api_key, str) and api_key.strip():
-            provider_ids.add(pid_key)
-    return provider_ids
+    providers = (await _read_opencode_user_config()).providers
+    return {pid for pid, cfg in providers.items() if _opencode_settings_api_key(opencode_provider_settings(cfg))}
 
 
 async def _read_opencode_config_api_key(provider_id: str) -> str | None:
-    """Return provider.<id>.options.apiKey or providers.<id>.settings.apiKey from opencode.json."""
-
     if not isinstance(provider_id, str) or not provider_id.strip():
         return None
-    pid = provider_id.strip()
-    try:
-        opencode_probe = await asyncio.to_thread(
-            load_first_opencode_user_config, logger_instance=logger
-        )
-    except Exception as exc:
-        logger.debug("Could not read opencode.json for provider apiKey: %s", exc)
-        return None
-    if opencode_probe is None or not isinstance(opencode_probe.config, dict):
-        return None
-    from vibe.opencode_config import iter_opencode_config_providers, opencode_provider_settings
-
-    provider_block = iter_opencode_config_providers(opencode_probe.config)
-    provider_config = provider_block.get(pid)
-    if not isinstance(provider_config, dict):
-        return None
-    options = opencode_provider_settings(provider_config)
-    api_key = options.get("apiKey")
-    if isinstance(api_key, str) and api_key.strip():
-        return api_key.strip()
-    return None
-
-
-def _custom_opencode_provider_row(provider_id: str, provider_config: dict) -> dict:
-    from vibe.opencode_config import normalize_opencode_model_entry
-
-    meta = provider_config.get("vibe_remote")
-    adapter_label = ""
-    if isinstance(meta, dict):
-        adapter_label = str(meta.get("adapter_label") or "")
-    raw_models = provider_config.get("models")
-    models = (
-        {
-            model_id: normalize_opencode_model_entry(model_info)
-            for model_id, model_info in raw_models.items()
-            if isinstance(model_id, str) and isinstance(model_info, dict)
-        }
-        if isinstance(raw_models, dict)
-        else {}
-    )
-    return {
-        "id": provider_id,
-        "name": provider_config.get("name") or provider_id,
-        "description": adapter_label,
-        "models": models,
-    }
+    provider = (await _read_opencode_user_config()).providers.get(provider_id.strip())
+    return _opencode_settings_api_key(opencode_provider_settings(provider))
 
 
 def _coerce_opencode_provider_catalog(providers_raw) -> dict:
@@ -17588,58 +17444,28 @@ async def _get_opencode_providers_async() -> dict:
     except Exception:
         pass
 
-    # Pre-load the user-config provider overrides once so we can attach
-    # them to each row without re-parsing the JSON file per provider.
-    try:
-        from vibe.opencode_config import load_first_opencode_user_config
-
-        opencode_probe = await asyncio.to_thread(
-            load_first_opencode_user_config, logger_instance=logger
-        )
-    except Exception as exc:
-        logger.debug("Could not read opencode.json for baseURL pre-population: %s", exc)
-        opencode_probe = None
-    base_url_index: dict = {}
-    user_model_index: dict[str, dict[str, dict]] = {}
-    custom_provider_index: dict[str, dict] = {}
+    opencode_probe = await _read_opencode_user_config()
+    providers = opencode_probe.providers
+    user_model_index = _opencode_user_model_index(providers)
+    base_url_index: dict[str, str] = {}
+    custom_adapters: dict[str, str | None] = {}
     config_api_key_mask_index: dict[str, str] = {}
-    if opencode_probe is not None and isinstance(opencode_probe.config, dict):
-        from vibe.opencode_config import (
-            iter_opencode_config_providers,
-            normalize_opencode_model_entry,
-            opencode_provider_settings,
-        )
-
-        provider_block = iter_opencode_config_providers(opencode_probe.config)
-        for pid_key, pid_config in provider_block.items():
-            if not isinstance(pid_config, dict):
-                continue
-            try:
-                from vibe.opencode_config import get_opencode_custom_provider_adapter
-
-                custom_adapter = get_opencode_custom_provider_adapter(pid_key, pid_config)
-            except Exception:
-                custom_adapter = None
-            if custom_adapter is not None:
-                custom_provider_index[pid_key] = pid_config
-            models = pid_config.get("models")
-            if isinstance(models, dict):
-                user_model_index[pid_key] = {
-                    model_id: normalize_opencode_model_entry(model_info)
-                    for model_id, model_info in models.items()
-                    if isinstance(model_id, str) and isinstance(model_info, dict)
-                }
-            options = opencode_provider_settings(pid_config)
-            candidate = options.get("baseURL")
-            if isinstance(candidate, str) and candidate.strip():
-                base_url_index[pid_key] = candidate.strip()
-            api_key = options.get("apiKey")
-            if isinstance(api_key, str) and api_key.strip():
-                masked = _mask_api_key(api_key.strip())
-                if masked:
-                    config_api_key_mask_index[pid_key] = masked
-    for pid_key, pid_config in custom_provider_index.items():
-        all_providers.setdefault(pid_key, _custom_opencode_provider_row(pid_key, pid_config))
+    for pid, provider in providers.items():
+        adapter = get_opencode_custom_provider_adapter(pid, provider)
+        if adapter is not None:
+            meta = provider.get("vibe_remote")
+            custom_adapters[pid] = meta.get("adapter") if isinstance(meta, dict) else adapter
+            all_providers.setdefault(pid, {
+                "id": pid,
+                "name": provider.get("name") or pid,
+                "description": str(meta.get("adapter_label") or "") if isinstance(meta, dict) else "",
+            })
+        settings = opencode_provider_settings(provider)
+        candidate = settings.get("baseURL")
+        if isinstance(candidate, str) and candidate.strip():
+            base_url_index[pid] = candidate.strip()
+        if masked := _mask_api_key(_opencode_settings_api_key(settings)):
+            config_api_key_mask_index[pid] = masked
 
     # Per-provider stored credentials, masked server-side so the
     # Settings UI can show a masked preview without leaking plaintext.
@@ -17683,7 +17509,7 @@ async def _get_opencode_providers_async() -> dict:
     configured_provider_set = (
         auth_file_provider_set
         | config_api_key_provider_set
-        | set(custom_provider_index.keys())
+        | set(custom_adapters)
     )
     for pid_key, masked in config_api_key_mask_index.items():
         api_key_mask_index[pid_key] = masked
@@ -17700,18 +17526,8 @@ async def _get_opencode_providers_async() -> dict:
             for method in auth_methods_list
         )
         local = _is_local_provider(pid, auth_methods_list)
-        custom_config = custom_provider_index.get(pid, {})
-        custom_meta = custom_config.get("vibe_remote")
-        custom = pid in custom_provider_index
-        if isinstance(custom_meta, dict):
-            adapter = custom_meta.get("adapter")
-        else:
-            try:
-                from vibe.opencode_config import get_opencode_custom_provider_adapter
-
-                adapter = get_opencode_custom_provider_adapter(pid, custom_config)
-            except Exception:
-                adapter = None
+        custom = pid in custom_adapters
+        adapter = custom_adapters.get(pid)
         # Authoritative source for the "configured" badge:
         # - If auth.json carries an entry → configured (user explicitly
         #   set it up, even if OpenCode's cache hasn't caught up yet).
@@ -18408,6 +18224,13 @@ def _opencode_native_destination_conflict(provider_id: str, base_url: str | None
     )
 
 
+def _opencode_destination_conflict_error() -> dict:
+    return {
+        "ok": False,
+        "message": backend_t("command.setup.opencodeDisconnectBeforeMove", _configured_backend_language()),
+    }
+
+
 async def _save_opencode_provider_auth_async(
     provider_id: str,
     api_key: str | None,
@@ -18434,9 +18257,9 @@ async def _save_opencode_provider_auth_async(
     is_same_v1_migrated_key = False
     lease = None
     try:
-        if config_key:
+        if config_key or custom_provider is not None:
             major = await _opencode_cli_major_version_async() if cli_major is None else cli_major
-            if major != 1:
+            if config_key and major != 1:
                 needs_native_cleanup = await asyncio.to_thread(
                     _has_active_v2_opencode_credential,
                     provider_id,
@@ -18449,23 +18272,28 @@ async def _save_opencode_provider_auth_async(
                 ):
                     # Publishing either half first can send a key to the wrong
                     # endpoint. The native store and config cannot commit together.
-                    return {
-                        "ok": False,
-                        "message": backend_t(
-                            "command.setup.opencodeDisconnectBeforeMove", _configured_backend_language()
-                        ),
-                    }
-            if major != 2 and not needs_native_cleanup:
+                    return _opencode_destination_conflict_error()
+            if major != 2 and not needs_native_cleanup and (config_key or major == 1):
                 auth_entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
-                needs_native_cleanup = provider_id in auth_entries
-                if needs_native_cleanup:
-                    existing_entry = auth_entries.get(provider_id)
-                    if (
-                        isinstance(existing_entry, dict)
-                        and existing_entry.get("type") == "api"
-                        and existing_entry.get("key") == config_key
-                    ):
-                        is_same_v1_migrated_key = True
+                existing_entry = auth_entries.get(provider_id)
+                if existing_entry is not None:
+                    # The custom editor leaves an existing config key implicit.
+                    stored_key = config_key or await _read_opencode_config_api_key(provider_id)
+                    is_same_v1_migrated_key = (
+                        existing_entry.get("type") == "api" and existing_entry.get("key") == stored_key
+                    )
+                    if major == 1 and not api_key and stored_key and not is_same_v1_migrated_key:
+                        # V1 uses the static key, but the next V2 import would
+                        # send the other login to the edited address.
+                        from vibe.opencode_config import read_opencode_provider_base_url
+
+                        if (
+                            base_url is not _BASE_URL_UNCHANGED
+                            and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                        ):
+                            return _opencode_destination_conflict_error()
+                        config_key = None
+                    needs_native_cleanup = bool(config_key)
 
         if custom_provider is not None:
             error = await _validate_opencode_custom_provider_catalog(provider_id, custom_provider[0])
@@ -18596,9 +18424,6 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
                         has_existing_key = True
                         existing_api_key = maybe_existing_key
                 if not has_existing_key:
-                    config_key_ids = await _read_opencode_config_api_key_provider_ids()
-                    has_existing_key = pid in config_key_ids
-                if not has_existing_key:
                     custom_provider_ids = await _read_opencode_custom_provider_ids()
                     has_existing_key = pid in custom_provider_ids
             else:
@@ -18649,9 +18474,9 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     try:
         result = await _save_opencode_provider_auth_async(
             pid,
-            None,
+            api_key,
             base_url,
-            config_api_key=api_key or (existing_api_key if is_confirmed_v1 else None),
+            config_api_key=existing_api_key if is_confirmed_v1 else None,
             cli_major=cli_major,
         )
     except Exception as exc:
@@ -18677,7 +18502,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     result["catalog_refresh"] = await _refresh_opencode_provider_catalog_async(pid)
     return _attach_opencode_replaced_sign_in_notice(
         result,
-        earlier_sign_in_removed=bool(api_key) and result.get("earlier_sign_in_removed") is True,
+        earlier_sign_in_removed=result.get("earlier_sign_in_removed") is True,
         restart=result.get("restart"),
     )
 
