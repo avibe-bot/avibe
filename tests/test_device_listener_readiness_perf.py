@@ -389,6 +389,14 @@ async def test_stat_cache_hits_and_invalidates_on_config_edit_and_env_override(t
     monkeypatch.delenv('VIBE_UI_PORT')
     assert await proof._origin_service() == 'http://127.0.0.1:16201'
 
+    # Switching HOME while AVIBE_HOME is explicit also invalidates the cache key so
+    # source-checkout default-state guards cannot be bypassed by a stale entry.
+    before_home_calls = read_calls
+    monkeypatch.setenv('HOME', str(tmp_path / 'alt-home'))
+    assert await proof._origin_service() == 'http://127.0.0.1:16201'
+    if os.name == 'posix':
+        assert read_calls == before_home_calls + 1
+
     # Switching AVIBE_HOME invalidates immediately.
     monkeypatch.setenv('AVIBE_HOME', str(home2))
     _write_config(home2, port=18888)
@@ -398,3 +406,51 @@ async def test_stat_cache_hits_and_invalidates_on_config_edit_and_env_override(t
     (home2 / 'config' / 'config.json').unlink()
     with pytest.raises(FileNotFoundError):
         await proof._origin_service()
+
+
+def test_prune_closed_clients_handles_reentrant_weakref_removal():
+    """Cyclic GC triggering _remove_loop_entry under RLock must not raise RuntimeError."""
+
+    class _FakeLoop:
+        def __init__(self, closed: bool) -> None:
+            self._closed = closed
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    class _FakeClient:
+        is_closed = False
+
+    live_loop = _FakeLoop(closed=False)
+    live_holder = proof._LoopClient(_FakeClient())
+    victim_holder = proof._LoopClient(_FakeClient())
+    trigger_holder = proof._LoopClient(_FakeClient())
+
+    victim_id = -900001
+    trigger_id = -900002
+    live_id = -900003
+
+    def victim_ref():
+        return None
+
+    def trigger_ref():
+        # Simulate cyclic GC firing a weakref callback on the same thread during iteration.
+        proof._remove_loop_entry(victim_id, victim_ref)
+        return None
+
+    def live_ref():
+        return live_loop
+
+    with proof._CLIENTS_LOCK:
+        proof._CLIENTS[trigger_id] = (trigger_ref, trigger_holder)
+        proof._CLIENTS[victim_id] = (victim_ref, victim_holder)
+        proof._CLIENTS[live_id] = (live_ref, live_holder)
+        try:
+            proof._prune_closed_clients_locked()
+            assert trigger_id not in proof._CLIENTS
+            assert victim_id not in proof._CLIENTS
+            assert proof._CLIENTS[live_id] == (live_ref, live_holder)
+        finally:
+            proof._CLIENTS.pop(trigger_id, None)
+            proof._CLIENTS.pop(victim_id, None)
+            proof._CLIENTS.pop(live_id, None)

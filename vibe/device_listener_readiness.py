@@ -115,6 +115,7 @@ def _origin_cache_key() -> tuple[object, ...] | None:
         return None
     return (
         str(config_path),
+        os.environ.get('HOME'),
         os.environ.get('VIBE_UI_PORT'),
         os.environ.get(_ALLOW_DEV_STATE_MIGRATION_ENV),
         info.st_dev,
@@ -166,7 +167,7 @@ def _remove_loop_entry(
 def _prune_closed_clients_locked() -> None:
     stale_keys = [
         loop_id
-        for loop_id, (loop_ref, holder) in _CLIENTS.items()
+        for loop_id, (loop_ref, holder) in list(_CLIENTS.items())
         if (loop := loop_ref()) is None or loop.is_closed() or holder.retired or holder.client.is_closed
     ]
     for loop_id in stale_keys:
