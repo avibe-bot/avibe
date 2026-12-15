@@ -27,6 +27,8 @@ class Refused(Exception):
 
 
 def parse_room(room: str) -> ParsedSessionKey:
+    if not isinstance(room, str):
+        raise Refused("invalid_room")
     try:
         key = parse_session_key(room)
     except ValueError:
@@ -85,7 +87,9 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
         if (settings.get("routing") or {}).get("bot_handle") != handle:
             raise Refused("not_bound")
         channel = settings.get("dm_chat_id") if room.is_dm else room.scope_id
-        if not channel or not _NATIVE_ID.fullmatch(channel) or (platform == "wechat" and channel != room.scope_id):
+        if not channel or not _NATIVE_ID.fullmatch(channel):
+            raise Refused("not_bound")
+        if room.is_dm and platform in {"telegram", "wechat"} and channel != room.scope_id:
             raise Refused("not_bound")
         if platform in {"slack", "lark"}:
             if thread and not _witness(conn, room, None):
@@ -102,13 +106,27 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
                           thread_id=thread, platform_specific={"is_dm": room.is_dm, "exact_room": True})
 
 
+def _claim_path(call: CallInstance) -> str:
+    return "$.im_send_" + hashlib.sha256(call.tool_call_id.encode()).hexdigest()
+
+
+def recorded_send(engine: Engine, call: CallInstance) -> dict | None:
+    """Read only: a restart after adapter completion must not discard delivery evidence."""
+    with engine.connect() as conn:
+        saved = conn.scalar(select(func.json_extract(messages.c.metadata_json, _claim_path(call))).where(
+            messages.c.id == call.response_id, messages.c.session_id == call.session_id,
+            messages.c.context_seq == call.response_seq, messages.c.author == "agent",
+        ))
+    return json.loads(saved) if saved else None
+
+
 def claim(engine: Engine, call: CallInstance, receipt: dict | None = None) -> dict | None:
     """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
 
     Provider ids can repeat across responses. Keep the claim on the committed
     response itself, not a synthetic Web result or a separate global ledger.
     """
-    path = "$.im_send_" + hashlib.sha256(call.tool_call_id.encode()).hexdigest()
+    path = _claim_path(call)
     meta = messages.c.metadata_json
     owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
              messages.c.context_seq == call.response_seq, messages.c.author == "agent")

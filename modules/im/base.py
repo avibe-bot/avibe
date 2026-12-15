@@ -12,6 +12,14 @@ from .download_target import open_download_target
 logger = logging.getLogger(__name__)
 
 
+class SendRejected(RuntimeError):
+    """Definitive refusal, distinct from an ambiguous transport failure."""
+
+
+class RoomNotBound(SendRejected):
+    """Native destination does not match the enabled route."""
+
+
 # Data structures for platform-agnostic messaging
 @dataclass
 class FileAttachment:

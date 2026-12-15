@@ -20,6 +20,7 @@ import aiohttp
 import base64
 
 from .base import (
+    SendRejected,
     BaseIMClient,
     BaseIMConfig,
     FileAttachment,
@@ -48,7 +49,7 @@ from modules.im.formatters.wechat_formatter import WeChatFormatter
 logger = logging.getLogger(__name__)
 
 
-class _WeChatPrepareRejected(RuntimeError):
+class _WeChatPrepareRejected(SendRejected):
     """iLink explicitly refused to prepare a text message (not a transport timeout)."""
 
 
@@ -65,7 +66,7 @@ def _raise_if_wechat_api_error(resp: Optional[Dict[str, Any]], action: str) -> N
 
     code = errcode if errcode not in (None, 0) else ret
     errmsg = resp.get("errmsg") or resp.get("msg", "")
-    raise RuntimeError(f"WeChat {action} failed: code={code} errmsg={errmsg}")
+    raise SendRejected(f"WeChat {action} failed: code={code} errmsg={errmsg}")
 
 
 def _get_wechat_error_code(resp: Optional[Dict[str, Any]]) -> Any:

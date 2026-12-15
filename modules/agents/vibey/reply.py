@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 import json
+import re
 from typing import Any
 
 from sqlalchemy.engine import Engine
@@ -14,17 +15,47 @@ from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 from core.im_input import _NATIVE_ID
 from core.im_reply import Refused, claim, destination, parse_room
 from core.reply_enhancer import process_reply
+from modules.im.base import RoomNotBound, SendRejected
 
 
-def _result(receipt: dict) -> ToolResult:
+def _failure(exc: Exception) -> dict:
+    # Only a definite rejection allows the model to consider sending again.
+    # Never echo SDK exceptions containing request URLs or headers.
+    if isinstance(exc, RoomNotBound):
+        return {"ok": False, "code": "not_bound"}
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status", None) or getattr(response, "status_code", None)
+    if isinstance(exc, SendRejected):
+        reason = str(exc)
+    elif isinstance(status, int) and 400 <= status < 500:
+        detail = response.get("error") if hasattr(response, "get") else None
+        reason = detail or getattr(exc, "text", None) or getattr(exc, "message", None) or f"HTTP {status}"
+    elif status == 200 and hasattr(response, "get") and response.get("error"):
+        reason = response.get("error")  # Slack API rejection in a successful HTTP envelope.
+    else:
+        return {"ok": False, "code": "uncertain"}
+    return {"ok": False, "code": "failed", "reason": str(reason)[:300]}
+
+
+def _without_broadcast(platform: str, body: str) -> str:
+    if platform == "slack":
+        return re.sub(r"<!(?=channel\b|here\b|everyone\b|subteam\^)", "＜!", body, flags=re.I)
+    if platform == "lark":
+        return re.sub(r'''<(?=at\s+[^>]*?\bid\s*=\s*['"]?all\b)''', "＜", body, flags=re.I)
+    return body
+
+
+def receipt_result(receipt: dict) -> ToolResult:
     return ToolResult((text(json.dumps(receipt, ensure_ascii=False)),), is_error=not receipt["ok"])
 
 
 class ReplyTool:
     spec = ToolSpec(
         "reply",
-        "Send text to a room bound to you, with `room` (thread included) and `reply_to` (message id) only as in an IM line "
-        "from that room. Never to acknowledge. If `uncertain`, the text may have arrived: do not resend blindly.",
+        "Send plain text into an IM room bound to you: `room` is an IM line's `room=` verbatim (thread included), "
+        "`reply_to` its `message=` id; never invent either. Not for acknowledging. After `uncertain`, or `failed` with "
+        "`parts_sent`, some text may have arrived: do not resend. After `not_bound`, `unknown_thread`, "
+        "`unknown_reply_to` or `invalid_room`, do not guess another address.",
         {"type": "object", "properties": {key: {"type": "string"} for key in ("room", "text", "reply_to")},
          "required": ["room", "text"], "additionalProperties": False},
     )
@@ -38,10 +69,10 @@ class ReplyTool:
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         call = ctx.call
         if not call or call.session_id != self.session_id or not self.live() or ctx.cancel.cancelled:
-            return _result({"ok": False, "code": "bot_unavailable"})
+            return receipt_result({"ok": False, "code": "bot_unavailable"})
         previous = await asyncio.to_thread(claim, self.engine, call)
         if previous:
-            return _result(previous)
+            return receipt_result(previous)
         sent = []
         try:
             receipt = await self._send(arguments, ctx, sent)
@@ -49,30 +80,24 @@ class ReplyTool:
             receipt = {"ok": False, "code": str(exc)}
             if str(exc) in {"unknown_thread", "unknown_reply_to"}:
                 receipt["reason"] = "That thread or message is not known in this room; use ids from an IM line of the room."
-        except (asyncio.TimeoutError, ConnectionError):
-            receipt = {"ok": False, "code": "uncertain"}
         except Exception as exc:
-            # Do not expose request URLs, headers or entire SDK responses.
-            response = getattr(exc, "response", None)
-            reason = response.get("error") if hasattr(response, "get") else None
-            if not reason and isinstance(exc, (RuntimeError, ValueError)):
-                reason = str(exc).splitlines()[0][:300] if str(exc) else None
-            receipt = {"ok": False, "code": "failed", "reason": reason or getattr(exc, "text", None) or type(exc).__name__}
+            receipt = _failure(exc)
         if sent and not receipt["ok"]:
             receipt.update(message_id=sent[0], parts_sent=len(sent))
         await asyncio.to_thread(claim, self.engine, call, receipt)
-        return _result(receipt)
+        return receipt_result(receipt)
 
     async def _send(self, arguments: Mapping[str, Any], ctx: ToolContext, sent: list[str]) -> dict:
         room = parse_room(arguments.get("room", ""))
-        body = arguments.get("text", "").strip()
+        body = arguments["text"].strip() if isinstance(arguments.get("text"), str) else ""
         reply_to = arguments.get("reply_to")
-        if reply_to is not None and not _NATIVE_ID.fullmatch(reply_to):
+        if "reply_to" in arguments and (not isinstance(reply_to, str) or not _NATIVE_ID.fullmatch(reply_to)):
             raise Refused("unknown_reply_to")
         parsed = process_reply("\n" + body)
         if not body or parsed.files or parsed.buttons or parsed.secret_requests or parsed.visible_text.strip() != body:
             raise Refused("unsupported")
         platform = room.platform
+        body = _without_broadcast(platform, body)
         applied = platform not in {"discord", "wechat"}
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
         client = self.controller.im_clients.get(platform)

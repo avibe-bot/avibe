@@ -99,7 +99,8 @@ from core.services.agent_steering import (
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
-from modules.agents.vibey.reply import ReplyTool
+from core.im_reply import recorded_send
+from modules.agents.vibey.reply import ReplyTool, receipt_result
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
@@ -1867,10 +1868,16 @@ class VibeyAgent(BaseAgent):
             self._response_owner, open_calls[0][0].row_id,
         )
 
-        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance]]:
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
             found = {}
             missing = []
+            recorded = {}
             for owner, call in open_calls:
+                if call.name == "reply":
+                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
+                    if (receipt := recorded_send(self._engine, instance)) is not None:
+                        recorded[instance] = receipt_result(receipt)
+                    continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
                 if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
@@ -1887,9 +1894,9 @@ class VibeyAgent(BaseAgent):
                     instance.session_id, instance.response_id, instance.tool_call_id,
                     "hit" if job_id is not None else "miss", time.monotonic() - started,
                 )
-            return found, missing
+            return found, missing, recorded
 
-        job_ids, missing = await asyncio.to_thread(evidence)
+        job_ids, missing, recorded = await asyncio.to_thread(evidence)
         legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
         if missing:
             if not uses_slot:
@@ -1943,6 +1950,7 @@ class VibeyAgent(BaseAgent):
                 jobs=suite.jobs,
                 job_ids=job_ids,
                 render_result=render_recovered,
+                recorded_results=recorded,
                 wait_running=wait_running,
             )
         for instance in legacy:
