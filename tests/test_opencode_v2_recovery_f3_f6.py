@@ -442,14 +442,53 @@ def _legacy_attempts(monkeypatch, tmp_path, sid, mapping, directory="/tmp/work")
 # Restart ownership and offline results
 
 
-@pytest.mark.parametrize("writer,reader,adopted", [
-    pytest.param(PROTOCOL_V1, PROTOCOL_V1, True, id="v1-adopt"),
-    pytest.param(PROTOCOL_V1, PROTOCOL_V1, False, id="v1-replace"),
-    pytest.param(PROTOCOL_V2, PROTOCOL_V2, True, id="v2-adopt"),
-    pytest.param(PROTOCOL_V2, PROTOCOL_V2, False, id="v2-replace"),
-    pytest.param(PROTOCOL_V1, PROTOCOL_V2, False, id="v1-to-v2"),
+@pytest.mark.parametrize("reader", [PROTOCOL_V1, PROTOCOL_V2])
+async def test_adopted_legacy_poll_does_not_replay_or_claim_another_turn(monkeypatch, reader):
+    """An unmarked poll must not claim another attempt's answer or block its rightful owner."""
+    sid, owner = "oc_done", "ocg_original"
+    legacy = _make_poll(
+        opencode_session_id=sid, generation_id=owner, baseline_message_ids=["msg_prev"],
+        attempt_id=None, logical_turn_id="turn_legacy",
+    )
+    async with _completed_session(reader, reader, owner, ATTEMPT_MSG_ID) as client:
+        client.active_run_sessions.add(sid)
+        client.prompt_async = AsyncMock()
+        polls = {sid: legacy}
+        h = _build_restore_harness(polls, client, monkeypatch)
+        assert await h.agent.restore_active_polls() == 0
+        assert not h.results_emitted and not h.not_written_calls
+        assert legacy.processing_indicator["opencode_generation_id"] == owner
+        assert h.removed == [sid] and sid not in client.active_run_sessions
+        assert sid not in h.agent._polls_awaiting_restore
+        assert all(binding.released for binding in h.runtime.bindings)
+
+        # Restore the identified successor against the same history and Session.
+        successor = _make_poll(
+            opencode_session_id=sid, generation_id=owner, baseline_message_ids=["msg_prev"],
+            attempt_id=ATTEMPT_ID, logical_turn_id="turn_next",
+        )
+        successor.processing_indicator["opencode_protocol"] = reader
+        polls[sid] = successor
+        client.active_run_sessions.add(sid)
+        assert await asyncio.wait_for(h.agent.restore_active_polls(), timeout=2) == 1
+        await asyncio.wait_for(h.agent._active_requests["ses_wb"], timeout=2)
+        assert [text for text, _ in h.results_emitted] == ["Offline completed reply"]
+        assert await h.agent.restore_active_polls() == 0
+        assert not h.not_written_calls and not polls
+        client.prompt_async.assert_not_called()
+
+
+@pytest.mark.parametrize("writer,reader,adopted,snapshot", [
+    pytest.param(writer, reader, adopted, snapshot, id=f"{name}-{snapshot}")
+    for writer, reader, adopted, name in [
+        (PROTOCOL_V1, PROTOCOL_V1, True, "v1-adopt"),
+        (PROTOCOL_V1, PROTOCOL_V1, False, "v1-replace"),
+        (PROTOCOL_V2, PROTOCOL_V2, True, "v2-adopt"),
+        (PROTOCOL_V2, PROTOCOL_V2, False, "v2-replace"),
+        (PROTOCOL_V1, PROTOCOL_V2, False, "v1-to-v2"),
+    ]
+    for snapshot in (["current", "no-writer"] if adopted else ["current", "no-writer", "no-attempt-or-writer"])
 ])
-@pytest.mark.parametrize("snapshot", ["current", "no-writer", "no-attempt-or-writer"])
 async def test_restart_delivers_completed_reply_once(monkeypatch, tmp_path, writer, reader, adopted, snapshot):
     """A restart must not drop a completed answer or submit the input again, even with a legacy poll."""
     original = "ocg_original"
@@ -492,10 +531,6 @@ async def test_restart_delivers_completed_reply_once(monkeypatch, tmp_path, writ
         client.prompt_async.assert_not_called()
         assert h.removed == ["oc_done"]
         assert all(b.released for b in h.runtime.bindings)
-        # Normal durable dispatch always supplies an attempt ID. A synthetic poll without
-        # one currently retires silently only when its original server survives.
-        if adopted and snapshot == "no-attempt-or-writer" and not h.results_emitted:
-            pytest.xfail("Adopted idle poll without a start attempt is retired as missing_start")
         assert [txt for txt, _ in h.results_emitted] == ["Offline completed reply"]
         if not adopted:
             assert h.results_emitted[0][1]["output"].idempotency_key == "opencode-restored-result:oc_done:msg_done"
