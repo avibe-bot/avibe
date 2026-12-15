@@ -63,16 +63,17 @@ def _shape(monkeypatch, case):
 
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
-# 0c0c037758, with fixed inputs, route and clock.
+# 0c0c037758, with fixed inputs, route and clock; repinned in #5507, whose only
+# prompt change is the project-context and bot-memory lines about AGENTS.md.
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "eb88750dafafc84a093d49f61dbb32104a4d9459e3795177a6f6fa04d24a738b",
-     "bb4d3f73cda41a38ab5cad675adfe9e81e86f3e5d043b40c50c379ef6525bad8"),
-    ("main", "7e51d16bef4c469cdec387333aa81de856f1ac0a8abd620638d6d5bed15b548f",
-     "3d2f4c2da84ac803e42bca8be24a60839fbc5c3f0d28d0e7336586d2e53b8477"),
-    ("gpt", "71dc7d74baf44b00549f828c5b7c23fd3766cdf2f41a47d904411cbb7fc72652",
-     "cb8da4e1200f991abc704ed5fb51608d65e7ef4ceb8177e98e0bc34d1d00f193"),
-    ("truncated", "20c53dbe327948ba95cd3d86e872b6b6d89adfcd4a6d2a9bbc7d233b8735de56",
-     "cc78b834844b83a42b2de171bec7b09573b5784c3cb2a84f522bca00519c4d1f"),
+    ("web", "e9b395d641120f79491cdc7049edd23b7b9e486d41dd430b18ea008c81db9c5b",
+     "76d6dfe3223985919d2b9431066435b27de59ea2d972664fe65bfe796d3b0c0a"),
+    ("main", "ea51056883af945932fa72ad9b457445124d904cd4d74c85c6a87b86952e2e6d",
+     "cd40bf8d729ba3bdef01f714c220b00bcd234048dc4923a713adfd666e83b74b"),
+    ("gpt", "8148542401dc94257b343912d0b5757a65db548477123c29cc98c00cf6eeecb1",
+     "cb53d243f35a233f123abbe804527f0690c85283283b964ce8d12f513f7056f8"),
+    ("truncated", "26becaf89d9bc6e47fa1deeb536ceb9e236725e96525f126285c2da87cf08920",
+     "947698e7446731026aad78f269aea81f580fa00401e096e6033704e57c4fe133"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -104,7 +105,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "2edccc4528535855fc46629f4d75c520431f2fedaeddd32ce2bb3b0d49b42040"
+            "cbf56c4ff4982ee58ed8bc1be565cdd152f8423970fe905e449784e2a30d55f0"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -122,11 +123,12 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert ("gpt-reporting-prompt" in {i.id for i in blocks}) == (case == "gpt")
 
 
-# Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27).
+# Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507
+# for the same two prompt lines.
 @pytest.mark.parametrize("case,digest", [
-    ("web", "8b18ac9b377af546860f305ca303faf6d694f3cf133ec70838fd36ecf94ab455"),
-    ("main", "ef1a081239dfd90350ebd99bc871b38a12e3bf3b8cff37d23c80c5b152a2770e"),
-    ("truncated", "4a5595591b7613e7cace780a5a961ebe50526a9b6f901381ed5385360467598d"),
+    ("web", "2b804921134bc818a550a72579a0bc26ae1c4fd559f66fe684125c7ae2515b5d"),
+    ("main", "a08aab80aa886fd020c3194e7e2f56fdc9841df7469ae68778c97645c2179ff9"),
+    ("truncated", "b8c868d2a6518dd1804da36e082f951b46cdc80c7b25580e208c095bd7777045"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)

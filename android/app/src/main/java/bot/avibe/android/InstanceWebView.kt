@@ -1,0 +1,249 @@
+package bot.avibe.android
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
+import org.json.JSONObject
+
+internal class InstanceWebView(
+    activity: Activity,
+    private val origin: WebOrigin,
+    private val policy: NavigationPolicy,
+    enableBridge: Boolean,
+    private val openExternal: (String) -> Boolean,
+    private val showUnsupportedSignIn: () -> Unit,
+    private val showLoadFailure: () -> Unit,
+    private val isActivityForeground: () -> Boolean,
+    requestRecordingPermission: ((Boolean) -> Unit) -> Unit,
+    private val documents: DocumentActions,
+    private val setUnreadCount: (Int) -> Unit,
+    private val resetUnreadCount: () -> Unit,
+) {
+    val view = WebView(activity)
+    private var committedOrigin: WebOrigin? = null
+    private var visitedAuthentication = false
+    private var destroyed = false
+    private var rendererGone = false
+    private var pendingBack: Any? = null
+    private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
+    private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount)
+    val bridgeInstalled: Boolean
+
+    init {
+        configure()
+        bridgeInstalled = enableBridge && bridge.install()
+    }
+
+    private fun isForegroundInstance() = !destroyed && !rendererGone && committedOrigin == origin && isActivityForeground()
+
+    private fun receiveUnreadCount(count: Int) {
+        if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadCount(count)
+    }
+
+    private fun emitVoice(event: String, payload: JSONObject) {
+        bridge.emit(event, payload)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled") // The selected Avibe Web UI is a JavaScript app.
+    private fun configure() {
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            javaScriptCanOpenWindowsAutomatically = false
+            // Treat ordinary user-initiated target=_blank links as top-level navigation.
+            setSupportMultipleWindows(false)
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+
+            override fun onShowFileChooser(view: WebView, callback: android.webkit.ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                if (isForegroundInstance()) documents.choose(this@InstanceWebView, callback, params)
+                else callback.onReceiveValue(null)
+                return true
+            }
+        }
+        view.setDownloadListener { url, agent, disposition, type, _ ->
+            if (isForegroundInstance()) documents.download(this, origin, url, agent, disposition, type)
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                if (!request.isForMainFrame) return !isFrameUrl(request.url)
+                return when (policy.destination(url)) {
+                    Destination.INSTANCE -> false
+                    Destination.AUTHENTICATION -> {
+                        visitedAuthentication = true
+                        false
+                    }
+                    Destination.EXTERNAL -> {
+                        if (request.hasGesture() && isActivityForeground() && committedOrigin != null &&
+                            (!isExternalContactUrl(url) || committedOrigin == origin)
+                        ) openExternal(url)
+                        true
+                    }
+                    Destination.UNSUPPORTED_SIGN_IN -> {
+                        showUnsupportedSignIn()
+                        restoreLoginForm()
+                        true
+                    }
+                    Destination.BLOCKED -> true
+                }
+            }
+
+            // WebView does not call shouldOverrideUrlLoading for POST. Enforce
+            // the main-frame allowlist on initial network requests as well.
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val url = request.url.toString()
+                val foreignFixtureRequest = BuildConfig.LOCAL_FIXTURE && request.url.host != "127.0.0.1"
+                val disallowedMainFrame = request.isForMainFrame && !policy.isEmbedded(url)
+                if (!foreignFixtureRequest && !disallowedMainFrame) return null
+                return WebResourceResponse(
+                    "text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(byteArrayOf()),
+                )
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                committedOrigin = null
+                pendingBack = null
+                voice.invalidate()
+                documents.cancel(this@InstanceWebView)
+                bridge.clearDocument()
+                if (policy.destination(url) == Destination.AUTHENTICATION) {
+                    visitedAuthentication = true
+                    resetUnreadCount()
+                }
+                if (!policy.isEmbedded(url)) fail()
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                if (policy.isEmbedded(url)) {
+                    committedOrigin = WebOrigin.fromUrl(url)
+                    if (committedOrigin == origin && visitedAuthentication) {
+                        visitedAuthentication = false
+                        // The instance callback wrote to WebView's cookie store.
+                        // Persist it before the user can leave and kill the app.
+                        CookieManager.getInstance().flush()
+                    }
+                } else {
+                    fail()
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) fail()
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                rendererGone = true
+                voice.invalidate()
+                documents.cancel(this@InstanceWebView)
+                showLoadFailure()
+                return true
+            }
+        }
+    }
+
+    fun restorableRoute(): String? =
+        view.url?.takeIf { !destroyed && !rendererGone && committedOrigin == origin }?.let(policy::restorableRoute)
+
+    fun load(route: String? = null) {
+        val url = origin.url + (route ?: "/")
+        view.loadUrl(if (policy.restorableRoute(url) == route) url else "${origin.url}/")
+    }
+
+    private fun restoreLoginForm() {
+        val current = view.url ?: return
+        if (policy.destination(current) != Destination.AUTHENTICATION || Uri.parse(current).encodedPath != "/login") return
+        // The Web form keeps its submit controls locked after handing off to a provider.
+        // A fresh GET of the same trusted login page preserves the login continuation.
+        view.post {
+            if (!destroyed && view.url == current) view.loadUrl(current)
+        }
+    }
+
+    fun back(onExhausted: () -> Unit) {
+        if (pendingBack != null) return
+        if (committedOrigin != origin) {
+            onExhausted()
+            return
+        }
+
+        val request = Any()
+        pendingBack = request
+        // Radix dialogs and the Settings overlay already consume Escape when
+        // they dismiss. Only an unconsumed event falls through to WebView history.
+        view.evaluateJavascript(
+            """
+            (() => {
+              if (location.origin !== ${JSONObject.quote(origin.url)}) return true;
+              const target = document.activeElement || document;
+              return !target.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Escape', code: 'Escape', bubbles: true, cancelable: true,
+              }));
+            })()
+            """.trimIndent(),
+        ) { consumed ->
+            if (destroyed || pendingBack !== request) return@evaluateJavascript
+            pendingBack = null
+            if (consumed != "true" && !goBack()) onExhausted()
+        }
+    }
+
+    private fun goBack(): Boolean {
+        val history = view.copyBackForwardList()
+        val index = history.currentIndex
+        val previous = if (index > 0) history.getItemAtIndex(index - 1)?.url else null
+        if (committedOrigin != origin || !policy.allowsBack(view.url, previous)) return false
+        view.goBack()
+        return true
+    }
+
+    fun foreground() {
+        if (committedOrigin == origin) bridge.emit("app.foreground")
+        view.onResume()
+    }
+
+    fun background() {
+        if (committedOrigin == origin) bridge.emit("app.background")
+        voice.stopRecordingForBackground()
+        view.onPause()
+        CookieManager.getInstance().flush()
+    }
+
+    fun close() {
+        destroyed = true
+        voice.invalidate()
+        documents.cancel(this)
+        if (!rendererGone) {
+            view.stopLoading()
+            bridge.close()
+        }
+        view.destroy()
+    }
+
+    private fun fail() {
+        if (destroyed) return
+        committedOrigin = null
+        view.stopLoading()
+        view.post { if (!destroyed) showLoadFailure() }
+    }
+
+    private fun isFrameUrl(url: Uri): Boolean = url.scheme in setOf("https", "http", "about", "blob", "data")
+
+}

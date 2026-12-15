@@ -26,15 +26,17 @@ import {
   blockedReasonKey,
   groupMigrationCandidates,
   groupSelectable,
+  groupSelectedByDefault,
   isImportable,
   type MigrationSelection,
 } from './migrationGrouping';
+import { formatNameList } from './format';
 import { apiFailure, modelsApi } from './modelsApi';
 import { ModelHubInfoHint } from './ModelHubInfoHint';
 import { serverText } from './serverCopy';
 import { VendorGlyph } from './vendorGlyph';
 import { ACCENT_ICON, ACCENT_TILE, type Accent } from './vendorMeta';
-import type { AgentBackend, MigrationItem, NativeCliBackend } from './types';
+import type { MigrationItem, NativeCliBackend } from './types';
 // Model Hub classes are drawn here; their stylesheet loads with this module's chunk.
 import './modelHubSurface.css';
 
@@ -73,7 +75,7 @@ const ItemRow: React.FC<{
   onToggle: () => void;
   selectable: boolean;
 }> = ({ item, checked, onToggle, selectable }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { Icon, accent } = migrationVisual(item);
   const provider = migrationProvider(item);
   const vendor = item.vendor?.trim();
@@ -85,7 +87,12 @@ const ItemRow: React.FC<{
   const paths = sourcePaths(item);
   const origin = paths.length === 0 ? t(SOURCE_KEY[item.backend]) : '';
   const detail = [maskedKey, origin].filter(Boolean).join(' · ');
-  const label = [title, detail, ...paths].filter(Boolean).join(' · ');
+  // ui/design: models/migration/found
+  const destination = item.base_url || (item.requires_confirmation ? t('settings.models.migration.defaultEndpoint') : '');
+  const sections = item.config_sections && formatNameList(item.config_sections.map((section) =>
+    t(section === 'providers' ? 'settings.models.migration.opencodeV2' : 'settings.models.migration.opencodeV1'),
+  ), i18n.language);
+  const label = [title, detail, destination, sections, ...paths].filter(Boolean).join(' · ');
   return (
     <div
       className={cn(
@@ -103,6 +110,11 @@ const ItemRow: React.FC<{
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="truncate text-[14px] font-semibold text-foreground">{title}</span>
           {detail && <span className="truncate text-[12px] text-muted">{detail}</span>}
+          {destination && <span dir="ltr" className="break-all font-mono text-xs">{destination}</span>}
+          {sections && <span className="font-mono text-xs text-muted">{sections}</span>}
+          {item.proposed_action === 'keep_native' && item.base_url && (
+            <span className="text-xs text-muted">{t('settings.models.migration.noEndpointKey')}</span>
+          )}
           {paths.map((path) => (
             <span key={path} className="break-all font-mono text-[12px] text-muted">{path}</span>
           ))}
@@ -282,6 +294,7 @@ export const MigrationDialog: React.FC<{
   const controlled = value !== undefined;
 
   const [ownItems, setOwnItems] = React.useState<MigrationItem[]>([]);
+  const [confirmed, setConfirmed] = React.useState<Set<string>>(new Set());
   const [ownLoading, setOwnLoading] = React.useState(true);
   const [applying, setApplying] = React.useState(false);
   const [phase, setPhase] = React.useState<SetupPhase>({ kind: 'select' });
@@ -304,6 +317,7 @@ export const MigrationDialog: React.FC<{
     if (!open) return;
     setPhase({ kind: 'select' });
     setCompleted(0);
+    setConfirmed(new Set());
     setCleanApiKeys(false);
     setApplyError(null);
   }, [open]);
@@ -345,11 +359,12 @@ export const MigrationDialog: React.FC<{
         groupSelectable(group)
         && (controlled
           ? value.selectedBackends.includes(group.backend)
-          : group.linkedImportRows.every((item) => item.selected))
+          : groupSelectedByDefault(group) || group.linkedImportRows.some((item) => confirmed.has(item.id)))
       ))
       .map((group) => group.backend),
   );
-  const toggle = (backend: AgentBackend) => {
+  const toggle = (row: MigrationItem) => {
+    const backend = row.backend;
     // A batch in flight owns its selection, like every other control here: its
     // outcome, success or refusal, then always describes the rows on screen.
     if (applying) return;
@@ -357,10 +372,21 @@ export const MigrationDialog: React.FC<{
     if (!group || !groupSelectable(group)) return;
     // The reason explained the batch that was refused, not the one now selected.
     setApplyError(null);
+    const on = selectedBackends.has(backend);
+    if (row.requires_confirmation) {
+      const next = new Set(confirmed);
+      if (next.has(row.id)) next.delete(row.id);
+      else next.add(row.id);
+      setConfirmed(next);
+      if (on) return;
+    } else if (on) {
+      const next = new Set(confirmed);
+      for (const item of group.linkedImportRows) next.delete(item.id);
+      setConfirmed(next);
+    }
     if (controlled) {
       // Toggling any member selects or deselects the whole linked group.
       const next = new Set(value.selectedBackends);
-      const on = selectedBackends.has(backend);
       for (const linked of group.required) {
         if (on) next.delete(linked);
         else next.add(linked);
@@ -368,16 +394,16 @@ export const MigrationDialog: React.FC<{
       onChange?.({ scan: value.scan, selectedBackends: [...next] });
       return;
     }
-    setOwnItems((prev) => {
-      const selected = group.linkedImportRows.every((item) => item.selected);
-      return prev.map((item) => (
-        group.required.has(item.backend) && isImportable(item)
-          ? { ...item, selected: !selected }
-          : item
-      ));
-    });
+    setOwnItems((prev) => prev.map((item) => (
+      group.required.has(item.backend) && isImportable(item) && !item.requires_confirmation
+        ? { ...item, selected: !on }
+        : item
+    )));
   };
-  const appliable = appliableItems(items, selectedBackends);
+  const appliable = appliableItems(items, selectedBackends, confirmed);
+  const complete = appliable.every((item) => item.required_backends?.every(
+    (backend) => appliable.some((row) => row.backend === backend),
+  ) ?? true);
   const selectedCount = appliable.length;
   const selectsApiKeys = appliable.some((item) => item.may_hold_api_key ?? item.kind !== 'oauth_native');
   /** What a re-entry would still find, once a batch has landed. */
@@ -389,7 +415,7 @@ export const MigrationDialog: React.FC<{
     // batch would be sent. The disabled button says the same thing, and this is what
     // makes it true for a press the button did not gate — a keyboard activation that
     // raced the render, or a caller invoking the confirm path some other way.
-    if (!writable || applying || selectedCount === 0) return;
+    if (!writable || !complete || applying || selectedCount === 0) return;
     setApplying(true);
     setApplyError(null);
     if (scope === 'setup') setPhase({ kind: 'applying', count: selectedCount });
@@ -399,6 +425,7 @@ export const MigrationDialog: React.FC<{
       if (!aliveRef.current) return;
       showToast(t('settings.models.migration.applied', { count: result.applied }) as string, 'success');
       setCompleted((prior) => prior + result.applied);
+      setConfirmed(new Set());
       onApplied?.(result.applied);
       // Setup reports what landed and what is left rather than vanishing; the
       // caller's refreshed scan is what the remainder is counted from.
@@ -501,9 +528,9 @@ export const MigrationDialog: React.FC<{
                   <ItemRow
                     key={item.id}
                     item={item}
-                    checked={!group.blocked && selectedBackends.has(group.backend)}
+                    checked={appliable.includes(item)}
                     selectable={!applying && !group.blocked && isImportable(item)}
-                    onToggle={() => toggle(group.backend)}
+                    onToggle={() => toggle(item)}
                   />
                 ))}
               </div>
@@ -538,7 +565,7 @@ export const MigrationDialog: React.FC<{
             <Button variant="outline" size="sm" className="h-10 sm:h-9" onClick={decline} disabled={applying}>
               {t(copy.cancel)}
             </Button>
-            <Button variant="brand" size="sm" className="h-10 sm:h-9" onClick={() => void apply()} disabled={!writable || selectedCount === 0 || applying}>
+            <Button variant="brand" size="sm" className="h-10 sm:h-9" onClick={() => void apply()} disabled={!writable || !complete || selectedCount === 0 || applying}>
               {applying ? <Loader2 className="size-4 animate-spin" /> : <ArrowDownToLine className="size-4" />}
               {t(applying ? copy.confirming : copy.confirm)}
             </Button>

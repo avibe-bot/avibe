@@ -144,13 +144,13 @@ second authentication protocol.
 
 ### Microphone, files, downloads, and back
 
-For voice, the shell requests Android's `RECORD_AUDIO` runtime permission and
-answers
-[`WebChromeClient.onPermissionRequest`](https://developer.android.com/reference/android/webkit/WebChromeClient#onPermissionRequest(android.webkit.PermissionRequest))
-only for microphone capture from a configured instance origin. The official API
-requires the host app to grant or deny each request; the default is denial
-(**cited**). The implementation grants only `RESOURCE_AUDIO_CAPTURE`, never
-every resource in the request.
+The shell requests Android's `RECORD_AUDIO` runtime permission when the selected
+instance's main frame starts a take through the existing `voiceCapture` bridge.
+The recorder sends mono 16 kHz PCM to the Workbench voice pipeline and stops on
+navigation or backgrounding. Android's
+[`PermissionRequest`](https://developer.android.com/reference/android/webkit/PermissionRequest)
+provides an origin and resource list. It cannot identify the requesting frame,
+so the shell denies WebView media requests and checks the frame on the bridge.
 
 File input uses `onShowFileChooser` with Android activity-result contracts.
 Downloads require a user action, preserve the server-provided filename and
@@ -331,8 +331,13 @@ answer:
 The supported notification model is:
 
 1. Internal APK alpha relies on the existing instance realtime stream while
-   foregrounded and fetches missed messages when opened; it makes no background
-   IM-alert guarantee.
+   foregrounded and fetches missed messages when opened. While the app is in
+   the background and its WebView still receives unread updates, Android can
+   post one local system notification with the number of new replies. Opening
+   it returns to the selected instance. Returning to the foreground or clearing
+   the unread count removes the notification. Android 13 and later ask once
+   after the Workbench supplies its first unread count. Delivery depends on the
+   existing stream and stops when the OS suspends or stops the app.
 2. After the separate shared-core capability is delivered, an eligible
    Workbench event may notify the user's bound WeChat or Feishu/Lark private
    destination without duplicating an active foreground surface.

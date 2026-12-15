@@ -62,6 +62,20 @@ export const voiceDictationAttemptTimeoutMs = (bytes: number, final: boolean): n
     + (final ? DICTATION_FINAL_ALLOWANCE_MS : 0),
 );
 
+// When a direct cloud dictation upload stalls on a degraded public path, start the local relay
+// in parallel after this delay instead of waiting out the full attempt timeout.
+const DICTATION_CLOUD_HEDGE_BASE_MS = 7_500;
+const DICTATION_CLOUD_HEDGE_UPLOAD_BYTES_PER_SECOND = 384 * 1024;
+const DICTATION_CLOUD_HEDGE_FINAL_ALLOWANCE_MS = 1_500;
+const DICTATION_CLOUD_HEDGE_MAX_MS = 18_000;
+
+export const voiceDictationCloudHedgeDelayMs = (bytes: number, final: boolean): number => Math.min(
+  DICTATION_CLOUD_HEDGE_MAX_MS,
+  DICTATION_CLOUD_HEDGE_BASE_MS
+    + Math.ceil((Math.max(0, bytes) * 1000) / DICTATION_CLOUD_HEDGE_UPLOAD_BYTES_PER_SECOND)
+    + (final ? DICTATION_CLOUD_HEDGE_FINAL_ALLOWANCE_MS : 0),
+);
+
 /** The pauses between automatic attempts of one dictation request: three attempts in all. */
 export const VOICE_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
 
@@ -363,7 +377,13 @@ const transcribeLocally = async (
   metadata?: VoiceRequestMetadata,
 ): Promise<VoiceServerResponse> => {
   try {
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException('request aborted', 'AbortError');
+    }
     const data = blob ? await readBlobAsBase64(blob) : undefined;
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException('request aborted', 'AbortError');
+    }
     const response = await localFetch('/api/asr/transcribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -424,6 +444,8 @@ const requestVoiceServer = async (
   const timeout = requestTimeout(timeoutMs, dependencies.signal);
   let cloudAttemptCount = attemptCount;
   let cloudStageStartedAt = Date.now();
+  let cloudRefreshStarted = false;
+  let requestSettled = false;
   const report = (
     path: 'cloud' | 'local',
     providerStage: NonNullable<VoiceTelemetryEvent['providerStage']>,
@@ -457,14 +479,17 @@ const requestVoiceServer = async (
     }
   };
   const handleCloudAttempt = (event: AvibeFetchAttemptEvent): void => {
+    if (requestSettled) return;
     if (event.phase === 'started') {
       cloudAttemptCount = attemptCount + event.attempt - 1;
+      if (event.attempt > 1) cloudRefreshStarted = true;
       cloudStageStartedAt = Date.now();
       return;
     }
     // Only the first 401 is hidden inside avibeFetch. The caller receives and
     // reports every terminal response, including a second 401 after refresh.
     if (event.attempt !== 1 || event.status !== 401) return;
+    cloudRefreshStarted = true;
     report(
       'cloud',
       'response',
@@ -505,62 +530,9 @@ const requestVoiceServer = async (
     }
     return form;
   };
-  try {
-    const response = await cloudFetch(
-      metadata ? '/api/cloud/voice/dictations' : '/api/cloud/audio/transcriptions',
-      {
-        method: 'POST',
-        bodyFor: formFor,
-        signal: timeout.signal,
-        onAttempt: handleCloudAttempt,
-      },
-    );
-    const payload = await responsePayload(response);
-    report(
-      'cloud',
-      'response',
-      'success',
-      cloudStageStartedAt,
-      undefined,
-      { attemptCount: cloudAttemptCount },
-    );
-    return payload;
-  } catch (error) {
-    // A dictation request the cloud could not take (no token, a refused token that could not be
-    // replaced, or a network failure before any answer) goes through the local relay, a different
-    // network path. Repeating a dictation request is safe: segments are recognized statelessly
-    // and the final one only joins receipts. A timeout or an answer from the cloud is final here.
-    const cloudNetworkFailure = metadata !== undefined
-      && !timeout.signal.aborted
-      && (error instanceof CloudUnavailableError || error instanceof TypeError);
-    if ((error instanceof CloudUnavailableError && !error.uploadStarted) || cloudNetworkFailure) {
-      report(
-        'cloud',
-        error instanceof CloudUnavailableError && !error.uploadStarted
-          ? 'token'
-          : error instanceof CloudUnavailableError ? 'refresh' : 'upload',
-        'fallback',
-        cloudStageStartedAt,
-        undefined,
-        { attemptCount: cloudAttemptCount },
-      );
-      const localStartedAt = Date.now();
-      try {
-        const payload = await transcribeLocally(blob, localFetch, timeout.signal, metadata);
-        report('local', 'response', 'success', localStartedAt);
-        return payload;
-      } catch (localError) {
-        const normalized = normalizeTranscriptionError(localError, timeout.signal);
-        report(
-          'local',
-          normalized.status == null ? 'upload' : 'response',
-          telemetryOutcome(normalized),
-          localStartedAt,
-          normalized,
-        );
-        throw normalized;
-      }
-    }
+  const normalizeCloudError = (
+    error: unknown,
+  ): { normalized: VoiceTranscriptionError; providerStage: 'refresh' | 'upload' | 'response' } => {
     const normalized = error instanceof CloudUnavailableError
       || (error instanceof TypeError && !timeout.signal.aborted)
       ? new VoiceTranscriptionError('unavailable', { cause: error })
@@ -570,16 +542,300 @@ const requestVoiceServer = async (
       : normalized.status == null
         ? 'upload'
         : 'response';
-    report(
-      'cloud',
-      providerStage,
-      telemetryOutcome(normalized),
-      cloudStageStartedAt,
-      normalized,
-      { attemptCount: cloudAttemptCount },
-    );
-    throw normalized;
+    return { normalized, providerStage };
+  };
+
+  if (metadata === undefined) {
+    try {
+      const response = await cloudFetch('/api/cloud/audio/transcriptions', {
+        method: 'POST',
+        bodyFor: formFor,
+        signal: timeout.signal,
+        onAttempt: handleCloudAttempt,
+      });
+      const payload = await responsePayload(response);
+      requestSettled = true;
+      report(
+        'cloud',
+        'response',
+        'success',
+        cloudStageStartedAt,
+        undefined,
+        { attemptCount: cloudAttemptCount },
+      );
+      return payload;
+    } catch (error) {
+      if (error instanceof CloudUnavailableError && !error.uploadStarted) {
+        report(
+          'cloud',
+          'token',
+          'fallback',
+          cloudStageStartedAt,
+          undefined,
+          { attemptCount: cloudAttemptCount },
+        );
+        const localStartedAt = Date.now();
+        try {
+          const payload = await transcribeLocally(blob, localFetch, timeout.signal);
+          requestSettled = true;
+          report('local', 'response', 'success', localStartedAt);
+          return payload;
+        } catch (localError) {
+          requestSettled = true;
+          const normalized = normalizeTranscriptionError(localError, timeout.signal);
+          report(
+            'local',
+            normalized.status == null ? 'upload' : 'response',
+            telemetryOutcome(normalized),
+            localStartedAt,
+            normalized,
+          );
+          throw normalized;
+        }
+      }
+      requestSettled = true;
+      const { normalized, providerStage } = normalizeCloudError(error);
+      report(
+        'cloud',
+        providerStage,
+        telemetryOutcome(normalized),
+        cloudStageStartedAt,
+        normalized,
+        { attemptCount: cloudAttemptCount },
+      );
+      throw normalized;
+    } finally {
+      requestSettled = true;
+      timeout.cancel();
+    }
+  }
+
+  // A dictation request the cloud could not take (no token, a refused token that could not be
+  // replaced, a network failure before any answer, or an upload that stays pending past the
+  // hedge delay) can also use the local relay, a different network path. Repeating a dictation
+  // request is safe: segments are recognized statelessly and the final one only joins receipts.
+  // A timeout or an authoritative HTTP answer from the cloud is final here.
+  const hedgeDelayMs = voiceDictationCloudHedgeDelayMs(blob?.size ?? 0, metadata.final);
+  const shouldArmHedge = (
+    Number.isFinite(hedgeDelayMs)
+    && hedgeDelayMs > 0
+    && hedgeDelayMs < timeoutMs
+  );
+  const cloudController = new AbortController();
+  const localController = new AbortController();
+  let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearHedgeTimer = () => {
+    if (hedgeTimer !== null) {
+      globalThis.clearTimeout(hedgeTimer);
+      hedgeTimer = null;
+    }
+  };
+  let onOverallAbort: (() => void) | null = null;
+  try {
+    return await new Promise<VoiceServerResponse>((resolve, reject) => {
+      let settled = false;
+      let hedgeStarted = false;
+      let localStarted = false;
+      let localStartedAt = 0;
+      let cloudSettled = false;
+      let localFailure: VoiceTranscriptionError | null = null;
+
+      const handleOverallAbort = () => {
+        cloudController.abort(timeout.signal.reason);
+        localController.abort(timeout.signal.reason);
+        if (settled) return;
+        settled = true;
+        requestSettled = true;
+        clearHedgeTimer();
+        const normalized = normalizeTranscriptionError(timeout.signal.reason, timeout.signal);
+        if (cloudSettled && localStarted) {
+          report(
+            'local',
+            'upload',
+            telemetryOutcome(normalized),
+            localStartedAt,
+            normalized,
+          );
+        } else {
+          report(
+            'cloud',
+            'upload',
+            telemetryOutcome(normalized),
+            cloudStageStartedAt,
+            normalized,
+            { attemptCount: cloudAttemptCount },
+          );
+        }
+        reject(normalized);
+      };
+      onOverallAbort = handleOverallAbort;
+
+      if (timeout.signal.aborted) {
+        handleOverallAbort();
+        return;
+      }
+      timeout.signal.addEventListener('abort', handleOverallAbort, { once: true });
+
+      const startLocal = () => {
+        if (settled || localStarted) return;
+        localStarted = true;
+        localStartedAt = Date.now();
+        void transcribeLocally(blob, localFetch, localController.signal, metadata).then(
+          (payload) => {
+            if (settled) return;
+            settled = true;
+            requestSettled = true;
+            clearHedgeTimer();
+            if (!cloudSettled) {
+              cloudController.abort(new DOMException('superseded by local relay', 'AbortError'));
+            }
+            report('local', 'response', 'success', localStartedAt);
+            resolve(payload);
+          },
+          (localError) => {
+            if (settled) return;
+            if (timeout.signal.aborted) {
+              handleOverallAbort();
+              return;
+            }
+            const normalized = normalizeTranscriptionError(localError, timeout.signal);
+            report(
+              'local',
+              normalized.status == null ? 'upload' : 'response',
+              telemetryOutcome(normalized),
+              localStartedAt,
+              normalized,
+            );
+            if (cloudSettled) {
+              settled = true;
+              requestSettled = true;
+              clearHedgeTimer();
+              reject(normalized);
+              return;
+            }
+            localFailure = normalized;
+          },
+        );
+      };
+
+      if (shouldArmHedge) {
+        hedgeTimer = globalThis.setTimeout(() => {
+          hedgeTimer = null;
+          if (settled || cloudSettled || localStarted || timeout.signal.aborted) return;
+          hedgeStarted = true;
+          report(
+            'cloud',
+            cloudRefreshStarted ? 'refresh' : 'upload',
+            'fallback',
+            cloudStageStartedAt,
+            undefined,
+            { attemptCount: cloudAttemptCount },
+          );
+          startLocal();
+        }, hedgeDelayMs);
+      }
+
+      void (async () => {
+        const response = await cloudFetch('/api/cloud/voice/dictations', {
+          method: 'POST',
+          bodyFor: formFor,
+          signal: cloudController.signal,
+          onAttempt: handleCloudAttempt,
+        });
+        return await responsePayload(response);
+      })().then(
+        (payload) => {
+          cloudSettled = true;
+          if (settled) return;
+          settled = true;
+          requestSettled = true;
+          clearHedgeTimer();
+          if (localStarted) {
+            localController.abort(new DOMException('superseded by cloud response', 'AbortError'));
+          }
+          report(
+            'cloud',
+            'response',
+            'success',
+            cloudStageStartedAt,
+            undefined,
+            { attemptCount: cloudAttemptCount },
+          );
+          resolve(payload);
+        },
+        (error) => {
+          cloudSettled = true;
+          if (settled) return;
+          clearHedgeTimer();
+          if (timeout.signal.aborted) {
+            handleOverallAbort();
+            return;
+          }
+
+          if (!hedgeStarted) {
+            if (error instanceof CloudUnavailableError || error instanceof TypeError) {
+              report(
+                'cloud',
+                error instanceof CloudUnavailableError && !error.uploadStarted
+                  ? 'token'
+                  : error instanceof CloudUnavailableError ? 'refresh' : 'upload',
+                'fallback',
+                cloudStageStartedAt,
+                undefined,
+                { attemptCount: cloudAttemptCount },
+              );
+              startLocal();
+              return;
+            }
+            const { normalized, providerStage } = normalizeCloudError(error);
+            settled = true;
+            requestSettled = true;
+            report(
+              'cloud',
+              providerStage,
+              telemetryOutcome(normalized),
+              cloudStageStartedAt,
+              normalized,
+              { attemptCount: cloudAttemptCount },
+            );
+            reject(normalized);
+            return;
+          }
+
+          if (error instanceof CloudUnavailableError || error instanceof TypeError) {
+            // Cloud fallback was already reported when the hedge started; let local finish,
+            // or reject with local's already-reported failure if local already failed.
+            if (localFailure !== null) {
+              settled = true;
+              requestSettled = true;
+              reject(localFailure);
+            }
+            return;
+          }
+
+          // Authoritative / non-retryable cloud error while local is still pending (or failed).
+          const { normalized, providerStage } = normalizeCloudError(error);
+          settled = true;
+          requestSettled = true;
+          localController.abort(new DOMException('superseded by cloud error', 'AbortError'));
+          report(
+            'cloud',
+            providerStage,
+            telemetryOutcome(normalized),
+            cloudStageStartedAt,
+            normalized,
+            { attemptCount: cloudAttemptCount },
+          );
+          reject(normalized);
+        },
+      );
+    });
   } finally {
+    requestSettled = true;
+    clearHedgeTimer();
+    if (onOverallAbort) {
+      timeout.signal.removeEventListener('abort', onOverallAbort);
+    }
     timeout.cancel();
   }
 };

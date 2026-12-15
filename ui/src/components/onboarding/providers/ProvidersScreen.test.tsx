@@ -457,6 +457,24 @@ describe('ProvidersScreen — the stage', () => {
     expect(cardFor('zhipuai').querySelector('.setup-provider-check')).toBeTruthy();
   });
 
+  it('MH-MIG-004 opens an unchecked relay for review before importing its key', async () => {
+    const relay = { ...OPENCODE_KEY, selected: false, requires_confirmation: true, base_url: 'https://relay.example/v1' };
+    serve({ scan: [relay] });
+    renderScreen();
+    await settled();
+    const user = userEvent.setup();
+    const card = cardFor('gemini');
+    expect(card.getAttribute('aria-pressed')).toBe('false');
+    await user.click(card);
+    const dialog = within(await screen.findByRole('dialog'));
+    const accept = dialog.getByRole('button', { name: 'Start migration' }) as HTMLButtonElement;
+    expect(accept.disabled).toBe(true);
+    const key = dialog.getByRole('checkbox', { name: /relay\.example/ });
+    await user.click(key);
+    await user.click(accept);
+    await waitFor(() => expect(applied).toEqual([[relay.id]]));
+  });
+
   it('opens on the rows the server proposed, and leaves the ones it did not', async () => {
     // The shipped takeover opens ticked on exactly these rows. A screen that ignored
     // them would show the same scan with a different answer, and someone who trusted

@@ -199,7 +199,11 @@ Design consequences:
   `vault.webauthn_user_handle.v1`. Registration-options creation initializes it with a
   write-first `INSERT ... ON CONFLICT DO NOTHING`, then reads and validates the winner
   before taking the factor snapshot. A persisted malformed value fails closed and is
-  never replaced with the legacy constant.
+  never replaced with the legacy constant. Registration options also derive a
+  deterministic per-instance `user.name` (`avibe-vault-<8-hex-tag>`, domain-separated
+  SHA-256 of the persisted handle) so multiple instances under `sandbox.avibe.bot`
+  do not collide on `(rpId, user.name)` in password managers or macOS
+  `ASCredentialIdentityStore`.
 - `wrap_meta` should record `rp_id: "sandbox.avibe.bot"` for clarity and future
   diagnostics. It must not be confused with the credential user handle: the existing
   `vault_user_handle` field remains the authenticated sandbox scope/AAD identifier.

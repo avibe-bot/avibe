@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import json
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -1600,15 +1601,22 @@ def test_webauthn_registration_user_handle_is_instance_scoped_and_persistent(tmp
     second = registration_options(tmp_path / "instance-b.sqlite")
     first_handle = vault_webauthn.decode_user_handle(first["webauthn"]["user"]["id"])
     second_handle = vault_webauthn.decode_user_handle(second["webauthn"]["user"]["id"])
+    first_name = first["webauthn"]["user"]["name"]
+    second_name = second["webauthn"]["user"]["name"]
 
     assert len(first_handle) == vs.WEBAUTHN_USER_HANDLE_BYTES
     assert len(second_handle) == vs.WEBAUTHN_USER_HANDLE_BYTES
     assert first_handle != second_handle
     assert first["webauthn"]["user"]["id"] == vault_webauthn.b64encode(first_handle)
     assert second["webauthn"]["user"]["id"] == vault_webauthn.b64encode(second_handle)
+    assert re.fullmatch(r"avibe-vault-[0-9a-f]{8}", first_name)
+    assert re.fullmatch(r"avibe-vault-[0-9a-f]{8}", second_name)
+    assert first_name != second_name
+    assert len(first_name.encode("utf-8")) <= 64
 
     restarted = registration_options(tmp_path / "instance-a.sqlite")
     assert restarted["webauthn"]["user"]["id"] == first["webauthn"]["user"]["id"]
+    assert restarted["webauthn"]["user"]["name"] == first_name
 
     engine = create_sqlite_engine(tmp_path / "instance-a.sqlite")
     try:
@@ -1646,7 +1654,10 @@ def test_webauthn_registration_user_handle_initialization_is_atomic_under_concur
         results = list(executor.map(lambda _index: register_once(), range(2)))
 
     handles = {result["webauthn"]["user"]["id"] for result in results}
+    names = {result["webauthn"]["user"]["name"] for result in results}
     assert len(handles) == 1
+    assert len(names) == 1
+    assert re.fullmatch(r"avibe-vault-[0-9a-f]{8}", next(iter(names)))
     assert len(vault_webauthn.decode_user_handle(next(iter(handles)))) == vs.WEBAUTHN_USER_HANDLE_BYTES
 
 

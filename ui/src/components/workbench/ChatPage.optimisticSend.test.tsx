@@ -1080,6 +1080,70 @@ describe('ChatPage send while the agent is busy', () => {
   });
 });
 
+describe('ChatPage send in an ordinary Session with the steer setting', () => {
+  const running: SessionRuntimeState = { ...idleTurnState, in_flight: true, foreground: 'running', native_turn_started: true };
+  const openBusy = async (steer: boolean) => {
+    mocks.api.getTurnState.mockResolvedValue(running);
+    mount();
+    const answer = bootstrap([message('m1', 'earlier answer')]);
+    await act(async () => live.resolve({ ...answer, config: { ui: { steer_session_messages: steer } }, turn_state: running }));
+    await screen.findByText('earlier answer');
+  };
+  const queueRowsOf = (text: string) => screen.queryAllByText(text)
+    .map((node) => node.closest('[data-queue-row]'))
+    .filter((row): row is HTMLElement => row !== null);
+
+  it.each([
+    [true, 'chat.compose.placeholderBusySteer', true],
+    [false, undefined, false],
+  ])('tells the reader what a message sent while the Session works does, with the setting %s', async (steer, placeholder, sendsNow) => {
+    await openBusy(steer);
+
+    expect(mocks.composer!.busyPlaceholder).toBe(placeholder);
+    expect(mocks.composer!.busySendsNow).toBe(sendsNow);
+  });
+
+  it('draws a message sent while the Session works in the transcript while it is steered in, never in the queue strip', async () => {
+    await openBusy(true);
+    const queueRead = deferred<{ queued: WorkbenchMessage[] }>();
+    mocks.api.listSessionQueue.mockReturnValue(queueRead.promise);
+    const { post, result } = send('also check the tests');
+    const row = rowsOf('also check the tests')[0];
+    expect(row).toBeTruthy();
+    expect(queueRowsOf('also check the tests')).toHaveLength(0);
+
+    const steering = serverRow(post, 'q1', { type: 'queued', state: 'pending_steer' });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [steering] });
+    await act(async () => post.reply.resolve(Response.json({ ...steering, queued: true }, { status: 201 })));
+    await act(async () => result);
+    await act(async () => queueRead.resolve({ queued: [steering] }));
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(rowsOf('also check the tests')).toEqual([row]);
+    expect(row!.getAttribute('aria-busy')).toBe('true');
+    expect(queueRowsOf('also check the tests')).toHaveLength(0);
+  });
+
+  it('moves a message the Turn refused into the queue strip, where it waits as queued', async () => {
+    await openBusy(true);
+    const { post, result } = send('also check the tests');
+    const refused = serverRow(post, 'q1', { type: 'queued', state: 'queued' });
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [refused] });
+    await act(async () => post.reply.resolve(Response.json({ ...refused, queued: true }, { status: 202 })));
+    await act(async () => result);
+    await act(async () => mocks.events!.onQueueUpdated({ session_id: SESSION }));
+    expect(queueRowsOf('also check the tests')).toHaveLength(1);
+    expect(screen.getByText('chat.queue.title')).toBeTruthy();
+  });
+
+  it('keeps today\'s queue with the setting off: the sent message goes straight to the strip', async () => {
+    await openBusy(false);
+    send('also check the tests');
+
+    expect(queueRowsOf('also check the tests')).toHaveLength(1);
+    expect(rowsOf('also check the tests').filter((row) => row && !row.closest('[data-queue-row]'))).toHaveLength(0);
+  });
+});
+
 describe("ChatPage send in a Bot's conversation", () => {
   const running: SessionRuntimeState = { ...idleTurnState, in_flight: true, foreground: 'running', native_turn_started: true };
   const openBusyBot = async () => {

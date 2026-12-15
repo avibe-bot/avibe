@@ -448,6 +448,22 @@ def test_part_response_retries_once_with_same_request(fake_api, commits, bad_bod
     assert calls[0].data == calls[1].data != calls[2].data
 
 
+def test_oversized_part_reasks_for_less_without_changing_commits_or_byte_limit(fake_api, commits):
+    rejected = json.dumps({"summary": "x" * 3284})  # rc12: 3,299 answer characters, valid JSON.
+    accepted = "y" * 2998  # Exactly 3,000 serialized bytes with the two quotes.
+    replies = iter([rejected, json.dumps({"summary": accepted}), json.dumps({"summary": "Next part"}), "EN\n---\n中文"])
+    calls = fake_api(lambda _: (200, chat(next(replies))))
+    assert generate(commits[:33]).count("**Full Changelog**") == 2
+    prompts = [json.loads(call.data)["messages"][-1]["content"] for call in calls]
+    first, retry, following = [prompt.split("\nCommit data:\n") for prompt in prompts[:-1]]
+    assert first[1] == retry[1] and first[0] == following[0]
+    assert "250 words" in first[0] and "Shorten to 150 words" in retry[0] and "250 words" not in retry[0]
+    assert all("3,000 UTF-8 bytes" in header for header in (first[0], retry[0]))
+    assert [item["sha"] for part in (retry, following) for item in json.loads(part[1])] == [sha for sha, _ in commits[:33]]
+    assert "x" * 100 not in "".join(prompts)
+    assert json.loads(prompts[-1].split("\nSummaries:\n")[1]) == [accepted, "Next part"]
+
+
 def test_rehearsal_two_bad_answers_expose_only_closed_part_facts(
     tmp_path, monkeypatch, fake_api, rehearsal_repo, capsys,
 ):

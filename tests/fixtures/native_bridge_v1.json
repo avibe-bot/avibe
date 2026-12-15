@@ -1,0 +1,23 @@
+{
+  "appInfo": {
+    "request": { "method": "app.info", "params": {} },
+    "result": { "contract": 1, "capabilities": { "app": 1 } }
+  },
+  "openExternal": {
+    "request": {
+      "method": "app.openExternal",
+      "params": { "url": "https://external.example/?title=陶陶" }
+    },
+    "reply": { "ok": true, "result": { "opened": true } }
+  },
+  "invalidExternal": {
+    "request": { "method": "app.openExternal", "params": { "url": "not-a-url" } },
+    "errorCode": "invalid_argument"
+  },
+  "unknownMethod": {
+    "request": { "method": "fixture.unsupported", "params": { "label": "未提供" } },
+    "errorCode": "unsupported"
+  },
+  "foreground": { "event": "app.foreground", "payload": null },
+  "background": { "event": "app.background", "payload": null }
+}

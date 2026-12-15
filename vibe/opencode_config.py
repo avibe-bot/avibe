@@ -690,6 +690,62 @@ def set_jsonc_top_level_string_property(source: str, key: str, value: str) -> st
         return updated_source[:insertion_point] + insertion + updated_source[insertion_point:]
 
 
+def append_jsonc_top_level_array_item(source: str, key: str, item: Any) -> str:
+    """Append ``item`` to top-level JSONC array ``key`` without disturbing existing items or comments."""
+    parse_jsonc_object(source)
+    _root_start, _root_end, properties = _scan_jsonc_top_level_properties(source)
+    matching = next((prop for prop in reversed(properties) if prop.key == key), None)
+    if matching is None or source[matching.value_start] != "[":
+        raise ValueError(f"{key} is not an array")
+    array_start = matching.value_start
+    array_end = matching.value_end - 1
+    if array_end <= array_start or source[array_end] != "]":
+        raise ValueError(f"{key} is not an array")
+
+    i = _skip_jsonc_whitespace_and_comments(source, array_start + 1)
+    last_item_end: int | None = None
+    has_trailing_comma = False
+    while i < array_end:
+        item_end = _consume_jsonc_value(source, i)
+        last_item_end = item_end
+        delim_idx = _skip_jsonc_whitespace_and_comments(source, item_end)
+        if delim_idx >= array_end:
+            has_trailing_comma = False
+            break
+        if source[delim_idx] == ",":
+            has_trailing_comma = True
+            i = _skip_jsonc_whitespace_and_comments(source, delim_idx + 1)
+            continue
+        raise ValueError(f"unexpected token in array '{key}'")
+
+    serialized = json.dumps(item)
+    has_multiline = "\n" in source[array_start : array_end + 1]
+    newline = _detect_newline(source)
+    if last_item_end is None:
+        if has_multiline:
+            closing_line_start = _line_start(source, array_end)
+            closing_indent = _indent_slice(source, closing_line_start, array_end)
+            clean_closing = closing_indent if closing_indent.strip() == "" else ""
+            item_indent = clean_closing + "  "
+            prefix = "" if source[closing_line_start:array_end].strip() == "" else newline
+            return source[:array_end] + f"{prefix}{item_indent}{serialized}{newline}{clean_closing}" + source[array_end:]
+        return source[:array_end] + serialized + source[array_end:]
+
+    updated = source
+    insert_at = array_end
+    if not has_trailing_comma:
+        updated = updated[:last_item_end] + "," + updated[last_item_end:]
+        insert_at += 1
+    if has_multiline:
+        closing_line_start = _line_start(updated, insert_at)
+        closing_indent = _indent_slice(updated, closing_line_start, insert_at)
+        clean_closing = closing_indent if closing_indent.strip() == "" else ""
+        item_indent = clean_closing + "  "
+        prefix = "" if updated[closing_line_start:insert_at].strip() == "" else newline
+        return updated[:insert_at] + f"{prefix}{item_indent}{serialized}{newline}{clean_closing}" + updated[insert_at:]
+    return updated[:insert_at] + f" {serialized}" + updated[insert_at:]
+
+
 def remove_jsonc_member(source: str, parent_key: str | tuple[str, ...], key: str) -> str:
     """Drop ``parent_key.key`` from the text, leaving every other byte in place."""
 
@@ -915,6 +971,23 @@ def opencode_provider_settings(provider_config: Any) -> Dict[str, Any]:
     return out
 
 
+def _explicit_custom_provider_adapter(provider_config: Dict[str, Any]) -> Optional[str]:
+    meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
+    if isinstance(meta, dict) and meta.get("custom") is True:
+        adapter = meta.get("adapter")
+        if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
+            return adapter
+    return None
+
+
+def _provider_package_adapter(provider_config: Dict[str, Any]) -> Optional[str]:
+    package = provider_config.get("npm") or provider_config.get("package")
+    for adapter, name in _CUSTOM_PROVIDER_ADAPTERS.items():
+        if package == name:
+            return adapter
+    return None
+
+
 def get_opencode_custom_provider_adapter(
     provider_id: str,
     provider_config: Dict[str, Any],
@@ -932,21 +1005,11 @@ def get_opencode_custom_provider_adapter(
     if is_reserved_opencode_provider_id(provider_id):
         return None
 
-    meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
-    if isinstance(meta, dict) and meta.get("custom") is True:
-        adapter = meta.get("adapter")
-        if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
-            return adapter
+    explicit = _explicit_custom_provider_adapter(provider_config)
+    if explicit is not None:
+        return explicit
 
-    npm = provider_config.get("npm") or provider_config.get("package")
-    adapter = next(
-        (
-            adapter_key
-            for adapter_key, package_name in _CUSTOM_PROVIDER_ADAPTERS.items()
-            if npm == package_name
-        ),
-        None,
-    )
+    adapter = _provider_package_adapter(provider_config)
     if adapter is None:
         return None
     options = opencode_provider_settings(provider_config)
@@ -1000,14 +1063,21 @@ def _normalize_base_url(base_url: str) -> str:
     return candidate
 
 
-def _provider_uses_anthropic_thinking(provider_id: str, provider_config: Dict[str, Any]) -> bool:
+def _provider_uses_anthropic_thinking(
+    provider_id: str, provider_config: Dict[str, Any], *, v2: bool
+) -> bool:
     if isinstance(provider_id, str) and provider_id.strip().lower() == "anthropic":
         return True
+    explicit = _explicit_custom_provider_adapter(provider_config)
+    if explicit is not None:
+        return explicit == "anthropic-compatible"
+    if v2:
+        return _provider_package_adapter(provider_config) == "anthropic-compatible"
+    # Legacy provider entries use npm and can predate the custom marker.
     meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
-    if isinstance(meta, dict) and meta.get("adapter") == "anthropic-compatible":
-        return True
-    npm = provider_config.get("npm")
-    return isinstance(npm, str) and npm == _CUSTOM_PROVIDER_ADAPTERS["anthropic-compatible"]
+    return (isinstance(meta, dict) and meta.get("adapter") == "anthropic-compatible") or (
+        provider_config.get("npm") == _CUSTOM_PROVIDER_ADAPTERS["anthropic-compatible"]
+    )
 
 
 def _normalize_reasoning_variants(
@@ -1015,13 +1085,14 @@ def _normalize_reasoning_variants(
     *,
     provider_id: str,
     provider_config: Dict[str, Any],
+    v2_model_id: str | None,
 ) -> Dict[str, Dict[str, Any]]:
     if reasoning_efforts is None:
         return {}
     if not isinstance(reasoning_efforts, list):
         raise ValueError("reasoning_efforts must be a list")
     variants: Dict[str, Dict[str, Any]] = {}
-    uses_anthropic_thinking = _provider_uses_anthropic_thinking(provider_id, provider_config)
+    uses_anthropic_thinking = _provider_uses_anthropic_thinking(provider_id, provider_config, v2=v2_model_id is not None)
     for raw in reasoning_efforts:
         if not isinstance(raw, str):
             raise ValueError("reasoning_efforts entries must be strings")
@@ -1030,17 +1101,20 @@ def _normalize_reasoning_variants(
             continue
         if effort not in OPENCODE_REASONING_VARIANTS:
             raise ValueError(f"unsupported reasoning effort: {effort}")
-        if uses_anthropic_thinking:
-            # ``none`` is a switch, not a level. Emitting it as
-            # ``{"type": "enabled", "effort": "none"}`` turned thinking ON with a
-            # bogus level; Anthropic disables it with ``{"type": "disabled"}``.
-            variants[effort] = (
-                {"thinking": {"type": "disabled"}}
-                if effort == _NO_REASONING_VARIANT
-                else {"thinking": {"type": "enabled", "effort": effort}}
-            )
-        else:
+        if not uses_anthropic_thinking:
             variants[effort] = {"reasoningEffort": effort}
+        elif effort == _NO_REASONING_VARIANT:
+            variants[effort] = {"thinking": {"type": "disabled"}}
+        elif v2_model_id is None:
+            variants[effort] = {"thinking": {"type": "enabled", "effort": effort}}
+        else:
+            # OpenCode 2.x rejects enabled thinking without a budget before sending the request.
+            from core.agent_core.ai.claude_thinking import legacy_thinking_budget, uses_adaptive_thinking
+
+            if uses_adaptive_thinking(v2_model_id):
+                variants[effort] = {"thinking": {"type": "adaptive"}, "effort": "low" if effort == "minimal" else effort}
+            else:
+                variants[effort] = {"thinking": {"type": "enabled", "budgetTokens": legacy_thinking_budget(effort)}}
     return variants
 
 
@@ -1156,6 +1230,7 @@ def upsert_opencode_custom_provider(
     adapter: str,
     base_url: str,
     *,
+    api_key: str | None = None,
     home: Path | None = None,
     logger_instance: Optional[logging.Logger] = None,
 ) -> Path:
@@ -1190,6 +1265,8 @@ def upsert_opencode_custom_provider(
         else:
             provider_config["npm"] = _CUSTOM_PROVIDER_ADAPTERS[adapter]
         options["baseURL"] = base_url
+        if api_key:
+            options["apiKey"] = api_key
         provider_config[_CUSTOM_PROVIDER_META_KEY] = {
             "custom": True,
             "adapter": adapter,
@@ -1241,12 +1318,13 @@ def upsert_opencode_provider_model(
     model_id = _normalize_model_id(model_id, provider_id=provider_id)
     config, target_path = _load_or_create_user_config(home=home, logger_instance=active_logger)
 
-    merged_config = iter_opencode_config_providers(config).get(provider_id, {})
+    # A shared ID can point to different SDKs in the two namespaces.
     for block_key, _settings_key, provider_config in _provider_write_targets(config, provider_id):
         variants = _normalize_reasoning_variants(
             reasoning_efforts,
             provider_id=provider_id,
-            provider_config=merged_config or provider_config,
+            provider_config=provider_config,
+            v2_model_id=model_id if block_key == "providers" else None,
         )
         models = provider_config.setdefault("models", {})
         if not isinstance(models, dict):

@@ -2669,6 +2669,21 @@ class SessionTurnManager:
         return None
 
     @staticmethod
+    def _is_remote_person_input(delivery: dict[str, Any]) -> bool:
+        """A remote person's Web message admitted as a steer by ``ui.steer_session_messages``.
+
+        Decided by the admission recorded with the Delivery, never by the live setting, so a
+        message promoted from the queue by Send Now keeps the path it was admitted on.
+        """
+        payload = delivery_store.delivery_payload(delivery)
+        return (
+            payload.get("author") == "user"
+            and payload.get("source") == "user"
+            and delivery_store.delivery_has_remote_resource_context(delivery)
+            and delivery_store.admitted_by_policy_reason(delivery, delivery_store.STEER_SESSION_MESSAGES_REASON)
+        )
+
+    @staticmethod
     def _delivery_agent_runs_can_start(
         conn: Connection,
         delivery: dict[str, Any],
@@ -3334,17 +3349,24 @@ class SessionTurnManager:
                 input_metadata=metadata,
                 files=files,
             )
-            # Run the authorization read immediately before any native write.
-            shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
-            if shared_bot_inputs:
-                def denied_bot_steers() -> set[str]:
+            # Run the authorization read immediately before any native write: for a
+            # shared Bot input, and for a person's remote Web message steered into an
+            # ordinary Session (``ui.steer_session_messages``), whose start would be
+            # rechecked the same way.
+            remote_inputs = [
+                row for row in deliveries
+                if delivery_store.web_bot_conversation_identity(row) is not None
+                or self._is_remote_person_input(row)
+            ]
+            if remote_inputs:
+                def denied_remote_steers() -> set[str]:
                     with self._sqlite_engine().connect() as conn:
                         return {
-                            str(row["id"]) for row in shared_bot_inputs
+                            str(row["id"]) for row in remote_inputs
                             if self._remote_delivery_execution_denial(conn, row) is not None
                         }
 
-                denied_ids = await self._run_off_loop(denied_bot_steers)
+                denied_ids = await self._run_off_loop(denied_remote_steers)
         except asyncio.CancelledError:
             await self._finish_steer(
                 delivery_id,
@@ -3665,7 +3687,13 @@ class SessionTurnManager:
                             str(tx_delivery["id"]),
                             expected_version=int(tx_delivery["version"]),
                             expected_states=(str(tx_delivery["state"]),),
-                            values={"state": "queued"},
+                            # An input a held admission fence (a reset or restore point)
+                            # turned into P3 was reserved as P1: it queues as P3, which
+                            # is the only priority the queue drains.
+                            values={
+                                "state": "queued",
+                                **({"priority": "p3"} if tx_delivery["priority"] != "p3" else {}),
+                            },
                             history_event={"kind": "queue", "reason": "p3_admission"},
                         )
                         if queued is None:
@@ -9441,6 +9469,172 @@ class SessionTurnManager:
                             seen.add(aid)
                             attempt_ids.append(aid)
             return attempt_ids
+
+        return await asyncio.to_thread(_query)
+
+    async def record_accepted_steer_inbox_cancellation_async(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        *,
+        disposition: Literal["pending_delete", "undelivered_cancelled", "consumed"],
+        inbox_id: Optional[str] = None,
+        only_if_pending: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Record crash-safe cancellation intent/disposition for an accepted steer, off-loop."""
+
+        if not turn_id or not attempt_id:
+            return []
+
+        def _write() -> list[dict[str, Any]]:
+            if not self._durable_schema_available():
+                return []
+            with self._sqlite_engine().begin() as conn:
+                return delivery_store.record_steer_inbox_cancellation(
+                    conn,
+                    turn_id=turn_id,
+                    attempt_id=attempt_id,
+                    disposition=disposition,
+                    inbox_id=inbox_id,
+                    only_if_pending=only_if_pending,
+                )
+
+        return await asyncio.to_thread(_write)
+
+    async def has_pending_inbox_cancellation_async(
+        self,
+        turn_id: str,
+        attempt_id: str,
+    ) -> bool:
+        """Return whether an accepted delivery for (turn_id, attempt_id) recorded inbox cancellation."""
+
+        if not turn_id or not attempt_id:
+            return False
+
+        def _query() -> bool:
+            if not self._durable_schema_available():
+                return False
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.has_pending_inbox_cancellation(
+                    conn,
+                    turn_id=turn_id,
+                    attempt_id=attempt_id,
+                )
+
+        return await asyncio.to_thread(_query)
+
+    async def read_turn_dispatch_texts_async(
+        self,
+        turn_id: str,
+    ) -> tuple[str | None, int, dict[str, str]]:
+        """Return ``(start_dispatch_text, distinct_accepted_steer_attempts, {attempt_id: merged_steer_text})`` off-loop."""
+
+        if not turn_id:
+            return None, 0, {}
+
+        def _query() -> tuple[str | None, int, dict[str, str]]:
+            if not self._durable_schema_available():
+                return None, 0, {}
+            from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+            from modules.agents.base import message_with_files
+
+            def _render_with_attachments(
+                conn: Any,
+                session_id: str,
+                base_text: str,
+                rows: list[dict[str, Any]],
+            ) -> str | None:
+                attachments = [
+                    attachment
+                    for row in rows
+                    for attachment in (
+                        (delivery_store.delivery_payload(row).get("content") or {}).get("attachments")
+                        or []
+                    )
+                ]
+                if not attachments:
+                    return base_text.strip() or None
+                specs = resolve_attachment_specs(
+                    conn, session_id=session_id, attachments=attachments
+                )
+                files = tuple(file_attachments_from_specs(specs) or ())
+                if len(files) != len(attachments):
+                    # Cannot reconstruct complete attachment context; never fall back
+                    # to bare text that could match a different attachment.
+                    return None
+                return message_with_files(base_text, files).strip() or None
+
+            with self._sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, turn_id)
+                start_text: str | None = None
+                if turn is not None:
+                    raw_start = str(turn.get("dispatch_text") or "")
+                    init_rows = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                    start_text = _render_with_attachments(
+                        conn,
+                        str(turn.get("session_id") or ""),
+                        raw_start,
+                        init_rows,
+                    )
+                accepted_rows = conn.execute(
+                    select(
+                        delivery_rows.c.message_id,
+                        delivery_rows.c.delivery_history_json,
+                    )
+                    .where(delivery_rows.c.turn_id == turn_id)
+                    .where(delivery_rows.c.turn_role == "steer")
+                    .where(delivery_rows.c.state == "accepted")
+                ).all()
+                accepted_attempt_keys: set[str] = set()
+                for message_id, raw_history in accepted_rows:
+                    try:
+                        parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
+                    except ValueError:
+                        parsed = {}
+                    events = parsed.get("events") if isinstance(parsed, dict) else None
+                    matched_aid: str | None = None
+                    if isinstance(events, list):
+                        for ev in events:
+                            if (
+                                isinstance(ev, dict)
+                                and str(ev.get("kind") or "") == "steer"
+                                and str(ev.get("outcome") or "") == "accepted"
+                                and str(ev.get("turn_id") or "") == turn_id
+                            ):
+                                aid = str(ev.get("attempt_id") or "").strip()
+                                if aid:
+                                    matched_aid = aid
+                                    break
+                    key = matched_aid or (f"msg:{message_id}" if message_id else "")
+                    if key:
+                        accepted_attempt_keys.add(key)
+
+                steer_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        select(delivery_rows)
+                        .where(delivery_rows.c.current_target_turn_id == turn_id)
+                        .where(delivery_rows.c.current_attempt_kind == "steer")
+                        .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
+                    ).mappings().all()
+                ]
+                grouped: dict[str, list[dict[str, Any]]] = {}
+                for row in steer_rows:
+                    norm_aid = str(row.get("current_attempt_id") or "").strip()
+                    if norm_aid:
+                        grouped.setdefault(norm_aid, []).append(row)
+                steer_texts: dict[str, str] = {}
+                for aid, segment in grouped.items():
+                    merged = _segment_dispatch_text(segment)
+                    rendered = _render_with_attachments(
+                        conn,
+                        str(segment[0].get("session_id") or ""),
+                        merged,
+                        segment,
+                    )
+                    if rendered:
+                        steer_texts[aid] = rendered
+            return start_text, len(accepted_attempt_keys), steer_texts
 
         return await asyncio.to_thread(_query)
 

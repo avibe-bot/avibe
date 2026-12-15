@@ -254,6 +254,35 @@ describe('SettingsMessagingPage locality gating', () => {
     expect(mutationPayload()).toEqual({ slack: { disable_link_unfurl: true } });
   });
 
+  it('saves only the steer setting when a manager turns it on, and starts from off', async () => {
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+
+    await screen.findByText('dashboard.steerSessionMessages');
+    const row = screen.getByText('dashboard.steerSessionMessages').closest('div.flex.flex-col.gap-3');
+    const toggle = row?.querySelector('[role="switch"]') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    await user.click(toggle);
+
+    expect(mutationPayload()).toEqual({ ui: { steer_session_messages: true } });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('shows a role that cannot manage the instance the steer setting as it is, without letting it change', async () => {
+    // An instance setting: only a role that manages the instance writes it.
+    api.getConfig.mockResolvedValue({
+      ...baseConfig,
+      ui: { ...baseConfig.ui, steer_session_messages: true },
+    });
+    renderPage(remoteEditor);
+
+    await screen.findByText('dashboard.steerSessionMessages');
+    const row = screen.getByText('dashboard.steerSessionMessages').closest('div.flex.flex-col.gap-3');
+    const toggle = row?.querySelector('[role="switch"]') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(toggle.disabled).toBe(true);
+  });
+
   it.each([
     ['Editor', remoteEditor],
     ['local Owner', localOwner],

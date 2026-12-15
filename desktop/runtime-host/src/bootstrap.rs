@@ -1978,7 +1978,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn receipt_timeout_does_not_run_a_second_http_polling_loop() {
         struct CountingAbsentProbe {
             calls: AtomicUsize,
