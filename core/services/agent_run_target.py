@@ -26,7 +26,7 @@ from core.message_context import (
 )
 from core.services.session_show_workdir import relocated_show_workdir
 from config.workdirs import ensure_workdir
-from config.v2_settings import make_thread_native_id
+from config.v2_settings import BotRoute, make_thread_native_id
 from modules.im import MessageContext
 from modules.agents.catalog import AGENT_BACKENDS
 from storage.agent_session_rows import (
@@ -168,6 +168,10 @@ def resolve_agent_run_target(
             raise LookupError(f"agent session target does not exist: {target_id}")
 
         scope_row = _scope_for_context(conn, context, platform, settings_key)
+        # A Bot route is terminal even when the Bot has since disappeared.
+        # Never resume an older Agent anchor or create a default Agent Session.
+        if source == "human" and _scope_routing_payload(scope_row).get("bot_handle") is not None:
+            raise BotRoute("bot_route")
         scope_id = scope_row.get("scope_id") if scope_row else None
 
         anchor_candidates = (anchor,)
@@ -508,6 +512,8 @@ def _resolve_agent_target(
     if callable(resolver):
         try:
             agent = resolver(context, required=False)
+        except BotRoute:
+            raise
         except Exception as exc:
             if configured_id(getattr(exc, "agent_name", None)):
                 raise
