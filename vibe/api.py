@@ -18043,7 +18043,7 @@ def _opencode_native_destination_conflict(provider_id: str, base_url: str | None
     # A shared integration belonging to another provider is not this login.
     return any(
         row["active"] and row["integration_id"] == provider_id
-        for row in read_v2_credential_metadata_sync()
+        for row in read_v2_credential_metadata_sync(strict=True)
     )
 
 
@@ -18075,7 +18075,11 @@ async def _save_opencode_provider_auth_async(
         if config_key:
             major = await _opencode_cli_major_version_async() if cli_major is None else cli_major
             if major != 1:
-                needs_native_cleanup = await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
+                needs_native_cleanup = await asyncio.to_thread(
+                    _has_active_v2_opencode_credential,
+                    provider_id,
+                    strict=True,
+                )
                 if (
                     needs_native_cleanup
                     and base_url is not _BASE_URL_UNCHANGED
