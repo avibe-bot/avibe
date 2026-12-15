@@ -4832,15 +4832,20 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
-def _reject_plaintext_value_fields(payload: object) -> None:
+def _reject_plaintext_value_fields(payload: object, *, allow_field_types: bool = False) -> None:
     if isinstance(payload, dict):
         if "value" in payload:
             raise VaultApiError(
                 "vault create does not accept plaintext value fields",
                 code="plaintext_value_rejected",
             )
-        for item in payload.values():
-            _reject_plaintext_value_fields(item)
+        for key, item in payload.items():
+            if allow_field_types and key == "field_types" and isinstance(item, dict):
+                # Only this map's keys are field labels (including "value").
+                for field_type in item.values():
+                    _reject_plaintext_value_fields(field_type)
+            else:
+                _reject_plaintext_value_fields(item)
     elif isinstance(payload, list):
         for item in payload:
             _reject_plaintext_value_fields(item)
@@ -5053,7 +5058,7 @@ def create_vault_secret(
         with _vault_engine().connect() as conn:
             temporary = vault_service.is_temporary_provision(conn, provision_request_id)
         if temporary:
-            _reject_plaintext_value_fields(payload)
+            _reject_plaintext_value_fields(payload, allow_field_types=True)
             # Only a Standard browser blind box can create the temporary value.
             # Ignore tags, tier, and signing or Protected setup inputs entirely.
             payload = {key: payload[key] for key in (
@@ -5063,7 +5068,7 @@ def create_vault_secret(
     protected_hd = payload.get("signer_kind") == vault_hd.SIGNER_KIND and payload.get("protection") == "protected"
     if protected_hd:
         _validate_protected_hd_create(payload)
-    _reject_plaintext_value_fields(payload)
+    _reject_plaintext_value_fields(payload, allow_field_types=True)
     name = str(payload.get("name") or "").strip()
     if not vault_crypto.is_valid_secret_name(name):
         raise VaultApiError("invalid secret name (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name")
@@ -5524,7 +5529,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
-    _reject_plaintext_value_fields(payload)
+    _reject_plaintext_value_fields(payload, allow_field_types=True)
     if set(payload) - {"expected_updated_at", "default_field", "values", "remove", "field_types"}:
         raise VaultApiError("unsupported field batch payload", code="invalid_request", status=409)
     expected_updated_at = payload.get("expected_updated_at")
