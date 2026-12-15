@@ -8,19 +8,22 @@ lag can cost work but cannot hide a new match or bypass an access predicate.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
 import time
-from threading import Event
+from threading import Event, Lock
+from typing import Iterator
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import Engine, text
 from sqlalchemy.sql.selectable import Subquery
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
-from storage.db import _is_sqlite_busy
+from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy
 from vibe.message_types import types_with
 
 logger = logging.getLogger(__name__)
@@ -33,6 +36,20 @@ PRUNE_SCAN_BATCH = 256
 PRUNE_DELETE_BATCH = 64
 PRUNE_FTS_MERGE_PAGES = 16
 NON_SEARCHABLE_PRUNE_META_KEY = "message_search.non_searchable_prune_v1"
+# Cap SQLite busy_timeout for background FTS5 maintenance (backfill, dirty
+# queue, legacy prune, and passive WAL checkpoints) so foreground writers win
+# immediately instead of waiting on the pool's 5,000 ms default. Preserves the
+# existing 50 ms ceiling (well below 250 ms) while adding pool-safe restoration
+# and invalidation on failure.
+_BACKGROUND_MAINTENANCE_BUSY_TIMEOUT_MS = 50
+# Cooperative pacing and exponential contention backoff for ``run_pass``.
+_BATCH_YIELD_SECONDS = 0.01
+_PRUNE_BATCH_YIELD_SECONDS = 0.05
+_CONTENTION_BACKOFF_INITIAL_SECONDS = 0.5
+_CONTENTION_BACKOFF_MAX_SECONDS = 15.0
+# Nudge SQLite with a non-blocking PASSIVE checkpoint periodically during large
+# legacy prune bursts so sustained deletes do not inflate ``-wal``.
+_PRUNE_PASSIVE_CHECKPOINT_ROWS = 5000
 # Oversized text stays searchable via the original predicate, not a truncated
 # index. Bound tokenization and Python allocations even for pathological rows.
 MAX_INDEX_CHARACTERS = 64 * 1024
@@ -60,6 +77,116 @@ class _PrunePlan:
     candidates: tuple[tuple[int, str], ...]
     next_cursor: int
     done: bool
+
+
+@dataclass(frozen=True)
+class _BatchOutcome:
+    status: str
+    contended: bool = False
+    pruned_rows: int = 0
+    kind: str = "other"
+
+
+@dataclass
+class _EngineMaintenanceState:
+    contention_streak: int = 0
+    backoff_until: float = 0.0
+    pruned_since_checkpoint: int = 0
+
+
+_ENGINE_STATE_LOCK = Lock()
+_ENGINE_STATES: WeakKeyDictionary[Engine, _EngineMaintenanceState] = WeakKeyDictionary()
+
+
+def _get_engine_state(engine: Engine) -> _EngineMaintenanceState:
+    with _ENGINE_STATE_LOCK:
+        try:
+            state = _ENGINE_STATES.get(engine)
+            if state is None:
+                state = _EngineMaintenanceState()
+                _ENGINE_STATES[engine] = state
+            return state
+        except TypeError:
+            return _EngineMaintenanceState()
+
+
+def _compute_contention_backoff(streak: int) -> float:
+    if streak <= 0:
+        return 0.0
+    exponent = min(streak - 1, 16)
+    delay = _CONTENTION_BACKOFF_INITIAL_SECONDS * (2**exponent)
+    return min(delay, _CONTENTION_BACKOFF_MAX_SECONDS)
+
+
+@contextmanager
+def _capped_busy_timeout(
+    conn: Connection,
+    timeout_ms: int = _BACKGROUND_MAINTENANCE_BUSY_TIMEOUT_MS,
+) -> Iterator[int]:
+    """Temporarily cap ``PRAGMA busy_timeout`` outside any active transaction.
+
+    Restores the prior ``busy_timeout`` in ``finally`` before returning the
+    connection to the pool. If restoration fails, invalidates the pooled
+    connection so a lowered timeout never leaks back into the shared pool.
+    """
+    capped = max(0, int(timeout_ms))
+    if conn.in_transaction():
+        conn.rollback()
+    prev_row = conn.exec_driver_sql("PRAGMA busy_timeout").fetchone()
+    prev_timeout = (
+        int(prev_row[0])
+        if prev_row is not None and prev_row[0] is not None
+        else SQLITE_BUSY_TIMEOUT_MS
+    )
+    effective = min(prev_timeout, capped)
+    changed = effective != prev_timeout
+    try:
+        if changed:
+            conn.exec_driver_sql(f"PRAGMA busy_timeout = {effective}")
+        if conn.in_transaction():
+            conn.rollback()
+        yield effective
+    finally:
+        try:
+            if conn.in_transaction():
+                conn.rollback()
+            if changed:
+                conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
+                if conn.in_transaction():
+                    conn.rollback()
+        except Exception:
+            # Never return a connection with a lowered busy_timeout to the shared pool.
+            try:
+                conn.invalidate()
+            except Exception:
+                pass
+
+
+def _run_passive_wal_checkpoint(engine: Engine) -> tuple[int, int, int] | None:
+    """Run non-blocking ``PRAGMA wal_checkpoint(PASSIVE)`` outside any transaction."""
+    try:
+        with engine.connect() as conn:
+            with _capped_busy_timeout(conn, _BACKGROUND_MAINTENANCE_BUSY_TIMEOUT_MS):
+                row = conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    except OperationalError as exc:
+        if _is_sqlite_busy(exc):
+            logger.debug("Deferred passive WAL checkpoint during FTS5 prune: SQLite busy")
+            return None
+        logger.debug("Deferred passive WAL checkpoint during FTS5 prune: %s", type(exc.orig).__name__)
+        return None
+    except Exception as exc:
+        logger.debug("Deferred passive WAL checkpoint during FTS5 prune: %s", type(exc).__name__)
+        return None
+    if row is not None and len(row) >= 3:
+        result = (int(row[0]), int(row[1]), int(row[2]))
+        logger.debug(
+            "Passive WAL checkpoint during FTS5 prune: busy=%d log=%d checkpointed=%d",
+            result[0],
+            result[1],
+            result[2],
+        )
+        return result
+    return None
 
 
 def _available(conn: Connection) -> bool:
@@ -378,6 +505,189 @@ def _disable_index(conn: Connection) -> str:
     return "pending" if conn.exec_driver_sql("SELECT 1 FROM message_search_dirty LIMIT 1").first() else "unsupported"
 
 
+def _run_batch_detailed(engine: Engine, *, cancel_event: Event | None = None) -> _BatchOutcome:
+    """Commit at most one small batch and return structured outcome metadata."""
+    if cancel_event is not None and cancel_event.is_set():
+        return _BatchOutcome(status="cancelled")
+    with engine.connect() as conn:
+        try:
+            if not _has_table(conn, "message_search_state"):
+                return _BatchOutcome(status="unsupported")
+            supported = _available(conn)
+            exists = supported and _has_table(conn, "message_search_fts")
+            state = conn.exec_driver_sql("SELECT cursor, ready FROM message_search_state WHERE id = 1").first()
+            prune_plan: _PrunePlan | None = None
+            if exists and state is not None and state.ready == 1:
+                if conn.exec_driver_sql("SELECT 1 FROM message_search_dirty LIMIT 1").first() is None:
+                    prune_state = _read_prune_state(conn)
+                    if prune_state is None or prune_state.done:
+                        return _BatchOutcome(status="idle")
+                    prune_plan = _plan_prune_batch(conn, prune_state.doc_id)
+        except OperationalError as exc:
+            if conn.in_transaction():
+                conn.rollback()
+            if _is_sqlite_busy(exc):
+                return _BatchOutcome(status="pending", contended=True)
+            raise
+        conn.rollback()
+        if cancel_event is not None and cancel_event.is_set():
+            return _BatchOutcome(status="cancelled")
+
+        if prune_plan is not None:
+            batch_kind = "prune"
+        elif state is None or state.ready != 1:
+            batch_kind = "backfill"
+        else:
+            batch_kind = "dirty"
+
+        with _capped_busy_timeout(conn, _BACKGROUND_MAINTENANCE_BUSY_TIMEOUT_MS):
+            try:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                if not supported:
+                    status = _disable_index(conn)
+                    conn.commit()
+                    return _BatchOutcome(status=status)
+                # Re-read after acquiring the lock: a second process may have worked
+                # while this worker was waiting. No process-local readiness cache.
+                if not _has_table(conn, "message_search_fts"):
+                    conn.exec_driver_sql(_FTS_DDL)
+                    conn.exec_driver_sql("DELETE FROM message_search_state WHERE id = 1")
+                    _clear_prune_state(conn)
+                conn.exec_driver_sql("INSERT OR IGNORE INTO message_search_state (id) VALUES (1)")
+                state = conn.exec_driver_sql("SELECT cursor, ready FROM message_search_state WHERE id = 1").one()
+                result_status = "pending"
+                pruned_rows = 0
+                pruned_summary: int | None = None
+                searchable_types = tuple(_SEARCHABLE_TYPES)
+                searchable_placeholders = ", ".join("?" for _ in searchable_types)
+                if state.ready != 1:
+                    batch_kind = "backfill"
+                    backfill_started_clean = False
+                    if state.cursor is None:
+                        # Only a backfill starting from scratch on an empty documents
+                        # table is guaranteed to contain no pre-#5430 legacy or orphan rows.
+                        backfill_started_clean = (
+                            conn.exec_driver_sql(
+                                "SELECT 1 FROM message_search_documents LIMIT 1"
+                            ).first()
+                            is None
+                        )
+                        if not backfill_started_clean:
+                            _clear_prune_state(conn)
+                        rows = conn.exec_driver_sql(
+                            f"SELECT id, CASE WHEN type IN ({searchable_placeholders}) "
+                            f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages ORDER BY id LIMIT ?",
+                            (*searchable_types, BATCH_SIZE),
+                        ).all()
+                    else:
+                        rows = conn.exec_driver_sql(
+                            f"SELECT id, CASE WHEN type IN ({searchable_placeholders}) "
+                            f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages WHERE id > ? ORDER BY id LIMIT ?",
+                            (*searchable_types, state.cursor, BATCH_SIZE),
+                        ).all()
+                    for message_id, content in rows:
+                        _index_message(conn, message_id, content)
+                    ready_now = len(rows) < BATCH_SIZE
+                    conn.exec_driver_sql(
+                        "UPDATE message_search_state SET cursor = ?, ready = ? WHERE id = 1",
+                        (rows[-1][0] if rows else state.cursor, int(ready_now)),
+                    )
+                    if ready_now:
+                        prune_state = _read_prune_state(conn)
+                        is_clean_backfill = backfill_started_clean or (
+                            prune_state is not None and prune_state.clean_backfill
+                        )
+                        if is_clean_backfill:
+                            max_doc_id = conn.exec_driver_sql(
+                                "SELECT COALESCE(MAX(id), 0) FROM message_search_documents"
+                            ).scalar_one()
+                            _write_prune_state(conn, doc_id=max_doc_id, done=True, pruned=0)
+                        else:
+                            _clear_prune_state(conn)
+                    elif backfill_started_clean:
+                        _write_prune_state(
+                            conn,
+                            doc_id=0,
+                            done=False,
+                            pruned=0,
+                            clean_backfill=True,
+                        )
+                else:
+                    rows = conn.exec_driver_sql(
+                        f"""
+                        SELECT q.message_id,
+                               CASE WHEN m.type IN ({searchable_placeholders})
+                                    THEN lower(substr(m.content_text, 1, {MAX_INDEX_CHARACTERS + 1}))
+                                    ELSE NULL END
+                        FROM message_search_dirty AS q
+                        LEFT JOIN messages AS m ON m.id = q.message_id
+                        ORDER BY q.message_id LIMIT ?
+                    """,
+                        (*searchable_types, BATCH_SIZE),
+                    ).all()
+                    if rows:
+                        batch_kind = "dirty"
+                        for message_id, content in rows:
+                            _index_message(conn, message_id, content)
+                    elif prune_plan is not None:
+                        batch_kind = "prune"
+                        current_prune = _read_prune_state(conn)
+                        if current_prune is None or current_prune.done:
+                            conn.rollback()
+                            return _BatchOutcome(status="idle", kind="prune")
+                        if current_prune.doc_id != prune_plan.start_doc_id:
+                            conn.rollback()
+                            return _BatchOutcome(status="pending", kind="prune")
+                        deleted_count = _apply_prune_candidates(conn, prune_plan.candidates)
+                        if deleted_count > 0:
+                            conn.exec_driver_sql(
+                                "INSERT INTO message_search_fts(message_search_fts, rank) VALUES('merge', ?)",
+                                (PRUNE_FTS_MERGE_PAGES,),
+                            )
+                        pruned_rows = deleted_count
+                        total_pruned = current_prune.pruned + deleted_count
+                        _write_prune_state(
+                            conn,
+                            doc_id=prune_plan.next_cursor,
+                            done=prune_plan.done,
+                            pruned=total_pruned,
+                        )
+                        result_status = "idle" if prune_plan.done else "pending"
+                        if prune_plan.done and total_pruned > 0:
+                            pruned_summary = total_pruned
+                    else:
+                        conn.rollback()
+                        return _BatchOutcome(status="pending")
+                if cancel_event is not None and cancel_event.is_set():
+                    conn.rollback()
+                    return _BatchOutcome(status="cancelled", kind=batch_kind)
+                conn.commit()
+                if pruned_summary is not None:
+                    logger.info(
+                        "Pruned %d legacy non-searchable FTS5 message search entries",
+                        pruned_summary,
+                    )
+                return _BatchOutcome(status=result_status, pruned_rows=pruned_rows, kind=batch_kind)
+            except OperationalError as exc:
+                if conn.in_transaction():
+                    conn.rollback()
+                if _unsupported(exc):
+                    try:
+                        conn.exec_driver_sql("BEGIN IMMEDIATE")
+                        status = _disable_index(conn)
+                        conn.commit()
+                        return _BatchOutcome(status=status)
+                    except OperationalError as disable_exc:
+                        if conn.in_transaction():
+                            conn.rollback()
+                        if _is_sqlite_busy(disable_exc):
+                            return _BatchOutcome(status="pending", contended=True, kind=batch_kind)
+                        raise
+                if _is_sqlite_busy(exc):
+                    return _BatchOutcome(status="pending", contended=True, kind=batch_kind)
+                raise
+
+
 def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
     """Commit at most one small batch; return pending/idle/cancelled/unsupported.
 
@@ -386,174 +696,69 @@ def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
     key. BEGIN IMMEDIATE serializes maintenance workers with ordinary writers,
     so no write between reading content and acknowledging its id can be lost.
     """
-    if cancel_event is not None and cancel_event.is_set():
-        return "cancelled"
-    with engine.connect() as conn:
-        if not _has_table(conn, "message_search_state"):
-            return "unsupported"
-        supported = _available(conn)
-        exists = supported and _has_table(conn, "message_search_fts")
-        state = conn.exec_driver_sql("SELECT cursor, ready FROM message_search_state WHERE id = 1").first()
-        prune_plan: _PrunePlan | None = None
-        if exists and state is not None and state.ready == 1:
-            if conn.exec_driver_sql("SELECT 1 FROM message_search_dirty LIMIT 1").first() is None:
-                prune_state = _read_prune_state(conn)
-                if prune_state is None or prune_state.done:
-                    return "idle"
-                prune_plan = _plan_prune_batch(conn, prune_state.doc_id)
-        conn.rollback()
-        if cancel_event is not None and cancel_event.is_set():
-            return "cancelled"
-        old_timeout = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
-        conn.exec_driver_sql("PRAGMA busy_timeout = 50")
-        conn.commit()
-        try:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            if not supported:
-                status = _disable_index(conn)
-                conn.commit()
-                return status
-            # Re-read after acquiring the lock: a second process may have worked
-            # while this worker was waiting. No process-local readiness cache.
-            if not _has_table(conn, "message_search_fts"):
-                conn.exec_driver_sql(_FTS_DDL)
-                conn.exec_driver_sql("DELETE FROM message_search_state WHERE id = 1")
-                _clear_prune_state(conn)
-            conn.exec_driver_sql("INSERT OR IGNORE INTO message_search_state (id) VALUES (1)")
-            state = conn.exec_driver_sql("SELECT cursor, ready FROM message_search_state WHERE id = 1").one()
-            result_status = "pending"
-            pruned_summary: int | None = None
-            searchable_types = tuple(_SEARCHABLE_TYPES)
-            searchable_placeholders = ", ".join("?" for _ in searchable_types)
-            if state.ready != 1:
-                backfill_started_clean = False
-                if state.cursor is None:
-                    # Only a backfill starting from scratch on an empty documents
-                    # table is guaranteed to contain no pre-#5430 legacy or orphan rows.
-                    backfill_started_clean = (
-                        conn.exec_driver_sql(
-                            "SELECT 1 FROM message_search_documents LIMIT 1"
-                        ).first()
-                        is None
-                    )
-                    if not backfill_started_clean:
-                        _clear_prune_state(conn)
-                    rows = conn.exec_driver_sql(
-                        f"SELECT id, CASE WHEN type IN ({searchable_placeholders}) "
-                        f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages ORDER BY id LIMIT ?",
-                        (*searchable_types, BATCH_SIZE),
-                    ).all()
-                else:
-                    rows = conn.exec_driver_sql(
-                        f"SELECT id, CASE WHEN type IN ({searchable_placeholders}) "
-                        f"THEN {_TEXT_PREFIX} ELSE NULL END FROM messages WHERE id > ? ORDER BY id LIMIT ?",
-                        (*searchable_types, state.cursor, BATCH_SIZE),
-                    ).all()
-                for message_id, content in rows:
-                    _index_message(conn, message_id, content)
-                ready_now = len(rows) < BATCH_SIZE
-                conn.exec_driver_sql(
-                    "UPDATE message_search_state SET cursor = ?, ready = ? WHERE id = 1",
-                    (rows[-1][0] if rows else state.cursor, int(ready_now)),
-                )
-                if ready_now:
-                    prune_state = _read_prune_state(conn)
-                    is_clean_backfill = backfill_started_clean or (
-                        prune_state is not None and prune_state.clean_backfill
-                    )
-                    if is_clean_backfill:
-                        max_doc_id = conn.exec_driver_sql(
-                            "SELECT COALESCE(MAX(id), 0) FROM message_search_documents"
-                        ).scalar_one()
-                        _write_prune_state(conn, doc_id=max_doc_id, done=True, pruned=0)
-                    else:
-                        _clear_prune_state(conn)
-                elif backfill_started_clean:
-                    _write_prune_state(
-                        conn,
-                        doc_id=0,
-                        done=False,
-                        pruned=0,
-                        clean_backfill=True,
-                    )
-            else:
-                rows = conn.exec_driver_sql(
-                    f"""
-                    SELECT q.message_id,
-                           CASE WHEN m.type IN ({searchable_placeholders})
-                                THEN lower(substr(m.content_text, 1, {MAX_INDEX_CHARACTERS + 1}))
-                                ELSE NULL END
-                    FROM message_search_dirty AS q
-                    LEFT JOIN messages AS m ON m.id = q.message_id
-                    ORDER BY q.message_id LIMIT ?
-                """,
-                    (*searchable_types, BATCH_SIZE),
-                ).all()
-                if rows:
-                    for message_id, content in rows:
-                        _index_message(conn, message_id, content)
-                elif prune_plan is not None:
-                    current_prune = _read_prune_state(conn)
-                    if current_prune is None or current_prune.done:
-                        conn.rollback()
-                        return "idle"
-                    if current_prune.doc_id != prune_plan.start_doc_id:
-                        conn.rollback()
-                        return "pending"
-                    deleted_count = _apply_prune_candidates(conn, prune_plan.candidates)
-                    if deleted_count > 0:
-                        conn.exec_driver_sql(
-                            "INSERT INTO message_search_fts(message_search_fts, rank) VALUES('merge', ?)",
-                            (PRUNE_FTS_MERGE_PAGES,),
-                        )
-                    total_pruned = current_prune.pruned + deleted_count
-                    _write_prune_state(
-                        conn,
-                        doc_id=prune_plan.next_cursor,
-                        done=prune_plan.done,
-                        pruned=total_pruned,
-                    )
-                    result_status = "idle" if prune_plan.done else "pending"
-                    if prune_plan.done and total_pruned > 0:
-                        pruned_summary = total_pruned
-                else:
-                    conn.rollback()
-                    return "pending"
-            if cancel_event is not None and cancel_event.is_set():
-                conn.rollback()
-                return "cancelled"
-            conn.commit()
-            if pruned_summary is not None:
-                logger.info(
-                    "Pruned %d legacy non-searchable FTS5 message search entries",
-                    pruned_summary,
-                )
-            return result_status
-        except OperationalError as exc:
-            conn.rollback()
-            if _unsupported(exc):
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
-                status = _disable_index(conn)
-                conn.commit()
-                return status
-            if _is_sqlite_busy(exc):
-                return "pending"
-            raise
-        finally:
-            conn.rollback()
-            conn.exec_driver_sql(f"PRAGMA busy_timeout = {int(old_timeout)}")
-            conn.commit()
+    return _run_batch_detailed(engine, cancel_event=cancel_event).status
 
 
 def run_pass(engine: Engine, *, cancel_event: Event | None = None) -> str:
-    """Background maintenance only: bounded work, with writer opportunities between batches."""
-    deadline = time.monotonic() + PASS_SECONDS
+    """Background maintenance only: bounded work, with writer opportunities between batches.
+
+    Yields immediately with exponential backoff on SQLite writer contention
+    (``0.5s -> 1s -> 2s -> 4s -> 8s``, capped at ``15s``; reset on the first
+    uncontended batch), inserts a cooperative pause between consecutive
+    non-empty legacy prune batches in background workers, and runs a
+    non-blocking ``PRAGMA wal_checkpoint(PASSIVE)`` periodically during large
+    prune bursts.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled"
+    now = time.monotonic()
+    state = _get_engine_state(engine)
+    with _ENGINE_STATE_LOCK:
+        if now < state.backoff_until:
+            return "pending"
+    deadline = now + PASS_SECONDS
     while True:
-        status = run_batch(engine, cancel_event=cancel_event)
-        if status != "pending" or time.monotonic() >= deadline:
-            return status
+        outcome = _run_batch_detailed(engine, cancel_event=cancel_event)
+        if outcome.contended:
+            with _ENGINE_STATE_LOCK:
+                state.contention_streak += 1
+                streak = state.contention_streak
+                backoff_seconds = _compute_contention_backoff(streak)
+                state.backoff_until = time.monotonic() + backoff_seconds
+            logger.debug(
+                "Deferring FTS5 %s batch due to SQLite writer contention (streak=%d, backoff=%.1fs)",
+                outcome.kind,
+                streak,
+                backoff_seconds,
+            )
+            return "pending"
+
+        should_checkpoint = False
+        with _ENGINE_STATE_LOCK:
+            if outcome.status != "cancelled":
+                state.contention_streak = 0
+                state.backoff_until = 0.0
+            if outcome.pruned_rows > 0:
+                state.pruned_since_checkpoint += outcome.pruned_rows
+                if state.pruned_since_checkpoint >= _PRUNE_PASSIVE_CHECKPOINT_ROWS:
+                    state.pruned_since_checkpoint = 0
+                    should_checkpoint = True
+            if outcome.status == "idle":
+                state.pruned_since_checkpoint = 0
+
+        if should_checkpoint and (cancel_event is None or not cancel_event.is_set()):
+            _run_passive_wal_checkpoint(engine)
+
+        if outcome.status != "pending" or time.monotonic() >= deadline:
+            return outcome.status
+
+        pause = (
+            _PRUNE_BATCH_YIELD_SECONDS
+            if outcome.kind == "prune" and outcome.pruned_rows > 0 and cancel_event is not None
+            else _BATCH_YIELD_SECONDS
+        )
         if cancel_event is not None:
-            if cancel_event.wait(0.01):
+            if cancel_event.wait(pause):
                 return "cancelled"
         else:
-            time.sleep(0.01)
+            time.sleep(pause)
