@@ -1317,14 +1317,41 @@ class MessageDispatcherResultFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(persist.call_args.args[2], "private output")
         self.assertEqual(persist.call_args.kwargs["result_footer"], "✅ ⏱️ 5s · 🪙 1.2k tok")
 
-    async def test_notify_persisted_only_on_successful_send(self):
-        controller = _StubController(platform="slack")
-        dispatcher = ConsolidatedMessageDispatcher(controller)
-        context = MessageContext(user_id="U1", channel_id="C1", platform="slack")
-        with mock.patch("core.message_dispatcher.persist_agent_message") as persist:
-            await dispatcher.emit_agent_message(context, "notify", "heads up")
-        persist.assert_called_once()
-        self.assertEqual(persist.call_args.args[1], "notify")
+    async def test_notify_receipt_tracks_the_visible_destination(self):
+        """HFR-454. A Web stream ID alone cannot acknowledge a notice. An IM ID can."""
+        from core.agent_output import AgentError, emit_output
+        from core.delivery_evidence import STAGE_PERSIST
+
+        for platform, saved, expected in (
+            ("avibe", False, None), ("avibe", True, "row-1"),
+            ("slack", False, "msg-1"), ("slack", True, "msg-1"),
+        ):
+            with self.subTest(platform=platform, saved=saved):
+                controller = _StubController(platform=platform)
+                dispatcher = ConsolidatedMessageDispatcher(controller)
+                context = MessageContext(user_id="U1", channel_id="C1", platform=platform)
+                evidence = DeliveryEvidence()
+                row = {"id": "row-1"} if saved else None
+
+                async def save(*args, error_sink, **kwargs):
+                    if not saved:
+                        error_sink.append(OSError("write failed"))
+                    return row
+
+                with (
+                    mock.patch("core.message_dispatcher.persist_agent_message", side_effect=save) as persist,
+                    mock.patch("core.message_dispatcher._stream_chunk") as stream,
+                ):
+                    receipt = await emit_output(dispatcher, context, AgentError("heads up", delivery=evidence))
+                persist.assert_awaited_once()
+                self.assertEqual(persist.call_args.args[1], "notify")
+                self.assertEqual(stream.await_args.kwargs["message_id"], "msg-1")
+                self.assertEqual(receipt.message_id, expected)
+                self.assertEqual(evidence.delivered, receipt.delivered)
+                self.assertIs(evidence.persisted_row, row)
+                self.assertTrue(evidence.send_returned)
+                self.assertEqual(evidence.error_stage, None if saved else STAGE_PERSIST)
+                self.assertEqual(len(controller.im_client.sent_messages), 1)
 
     async def test_output_is_delivered_and_persisted_without_settling(self):
         controller = _StubController(platform="slack")

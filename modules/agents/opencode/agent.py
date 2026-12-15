@@ -3972,6 +3972,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                         "Failed to confirm durable Turn=%s terminal settlement; preserving poll",
                                         logical_turn_id,
                                     )
+                                    # A retry can find the terminal turn and only delete
+                                    # the poll. The completed reply already went out.
+                                    if unpublished:
+                                        await self._warn_unpublished_followup(poll_info, logical_turn_id)
                                     await self._release_binding(binding)
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
