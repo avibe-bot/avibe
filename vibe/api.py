@@ -17757,7 +17757,6 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             if (
                 has_v2_creds
                 and auth_result.get("ok")
-                and not auth_result.get("removed", True)
                 and await asyncio.to_thread(
                     _has_active_v2_opencode_credential,
                     pid,
@@ -18507,7 +18506,6 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
                 removed_auth = bool(result.get("removed", True))
                 if (
                     has_v2_creds
-                    and not removed_auth
                     and await asyncio.to_thread(
                         _has_active_v2_opencode_credential,
                         pid,

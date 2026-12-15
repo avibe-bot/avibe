@@ -1708,3 +1708,72 @@ async def test_r3_registered_non_default_project_dot_opencode_alias_blocks_both_
     assert res_auth["ok"] is False
     assert res_custom["ok"] is False
     assert user_cfg.read_bytes() == before_bytes
+
+    # Even when BOTH alias-ID and canonical target have active logins and native DELETE removes only
+    # the alias-ID row (returning removed=True), both public deletes must still fail closed and keep
+    # user_cfg + the untouched canonical login intact.
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+
+    def _seed_both() -> None:
+        c = sqlite3.connect(db_path)
+        c.execute("DELETE FROM credential")
+        c.executemany(
+            "INSERT INTO credential (id, integration_id, active) VALUES (?, ?, 1)",
+            [("c_alias", "custom-proj-alias"), ("c_oai", "openai")],
+        )
+        c.commit()
+        c.close()
+
+    def _remaining() -> list[tuple[str, str, int]]:
+        c = sqlite3.connect(db_path)
+        rows = c.execute("SELECT id, integration_id, active FROM credential ORDER BY id").fetchall()
+        c.close()
+        return rows
+
+    def _make_live_client() -> OpenCodeV2ServerClient:
+        cli = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+        async def _req(method: str, path: str, **_kw):
+            if path == "/api/provider":
+                return {
+                    "data": [
+                        {"id": "custom-proj-alias", "integrationID": "custom-proj-alias"},
+                        {"id": "openai", "integrationID": "openai"},
+                    ]
+                }
+            if path == "/api/config":
+                return {"data": {"providers": {"custom-proj-alias": {}}}}
+            if path == "/api/integration":
+                return {
+                    "data": [
+                        {"id": "custom-proj-alias", "methods": [{"type": "key"}]},
+                        {"id": "openai", "methods": [{"type": "env", "names": ["OPENAI_API_KEY"]}]},
+                    ]
+                }
+            if path == "/api/credential":
+                return {"data": [{"id": r[0], "integrationID": r[1]} for r in _remaining()]}
+            if method == "DELETE" and path.startswith("/api/credential/"):
+                cid = path.rsplit("/", 1)[-1]
+                c = sqlite3.connect(db_path)
+                c.execute("DELETE FROM credential WHERE id = ?", (cid,))
+                c.commit()
+                c.close()
+                return {}
+            raise AssertionError(f"Unexpected {method} {path}")
+
+        cli._request_json = _req  # type: ignore[method-assign]
+        return cli
+
+    monkeypatch.setattr(api, "restart_backend", lambda *_a, **_kw: {"ok": True})
+    for fn in (api.delete_opencode_provider_auth_async, api.delete_opencode_custom_provider_async):
+        _seed_both()
+        user_cfg.write_bytes(before_bytes)
+        monkeypatch.setattr(
+            api,
+            "_opencode_lease",
+            AsyncMock(return_value=SimpleNamespace(server=_make_live_client(), release=AsyncMock())),
+        )
+        res = await fn("custom-proj-alias")
+        assert res["ok"] is False
+        assert _remaining() == [("c_oai", "openai", 1)]
+        assert user_cfg.read_bytes() == before_bytes
