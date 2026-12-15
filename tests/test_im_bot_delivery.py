@@ -238,6 +238,60 @@ async def test_thread_root_and_audio_stay_with_admitted_input(app, store, platfo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["slack", "lark"])
+async def test_scheduled_agent_thread_does_not_address_bound_bot(store, monkeypatch, platform):
+    from config.v2_config import SlackConfig, LarkConfig
+    from modules.im.slack import SlackBot
+    from modules.im.feishu import FeishuBot
+    from tests.test_slack_dm_mentions import _OfflineWebClient
+
+    im = SettingsManager(platform=platform)
+    im.sessions = SimpleNamespace(is_thread_active_for_user=Mock(return_value=True))
+    patch({**CHANNEL, "platform": platform, "id": "C1"}, enabled=True, require_bind=False,
+          require_mention=True, routing={"bot_handle": "main"})
+    received = AsyncMock()
+    if platform == "slack":
+        monkeypatch.setattr("modules.im.slack.AsyncWebClient", _OfflineWebClient)
+        bot = SlackBot(SlackConfig(require_mention=True))
+        bot.set_settings_manager(im)
+        bot.register_callbacks(on_message=received)
+        await bot._handle_event({"authorizations": [{"user_id": "U_BOT"}], "event": {
+            "type": "message", "channel": "C1", "user": "U1", "text": "hello", "ts": "3", "thread_ts": "2",
+        }})
+    else:
+        bot = FeishuBot(LarkConfig(require_mention=True))
+        bot._bot_open_id = "ou_bot"
+        bot.set_settings_manager(im)
+        bot.on_message_callback = received
+        await bot._async_handle_message({
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "U1"}},
+            "message": {"chat_id": "C1", "chat_type": "group", "message_id": "3", "root_id": "2",
+                        "message_type": "text", "content": '{"text":"hello"}', "mentions": []},
+        })
+    im.sessions.is_thread_active_for_user.assert_called_once_with("scheduled", "C1", "2")
+    received.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rerun_clears_crashed_turn_reaction_without_starting_another(app, store):
+    from storage import message_deliveries as deliveries
+
+    await send(app)
+    manager = app.session_turns
+    turn, _, _ = accept_start(manager)
+    with store._service.engine.connect() as conn:
+        row = deliveries.get_turn(conn, turn)
+        inputs = deliveries.initial_deliveries_for_turn(conn, turn)
+    resumed = _build_session_context("ses_main")
+    manager._prepare_turn_dispatch(resumed, row, inputs)
+    resumed.platform_specific["vibey_resume"] = True
+    async with bot_im_indicators(app, resumed):
+        app.im_client.add_reaction.assert_not_called()
+    target, msg, reaction = app.im_client.remove_reaction.await_args.args
+    assert (target.channel_id, msg, reaction) == ("chat", "7", "👀")
+
+
+@pytest.mark.asyncio
 async def test_discord_reference_does_not_address_a_bot(app, store):
     client = object.__new__(DiscordBot)
     client._controller = None

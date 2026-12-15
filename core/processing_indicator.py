@@ -186,10 +186,19 @@ async def bot_im_indicators(controller, context: MessageContext):
     handles = []
     try:
         spec = context.platform_specific or {}
-        if service and not spec.get("vibey_resume"):
-            for origin in spec.get("bot_im_origins", ()):
+        if service:
+            # A restart restores an accepted singleton's origin from its Message,
+            # not its spent snapshot. Retire a dead runner's reaction on finish.
+            resume = spec.get("vibey_resume")
+            origins = [spec["im_origin"]] if resume and spec.get("im_origin") else spec.get("bot_im_origins", ())
+            for origin in origins:
                 try:
-                    handle = await service.start(im_receipt_context(origin), "vibey")
+                    native = im_receipt_context(origin)
+                    if resume:
+                        native.platform_specific["vibey_resume"] = True
+                        handles.append(ProcessingIndicatorHandle(context=native))
+                        continue
+                    handle = await service.start(native, "vibey")
                     handles.append(handle)
                     await service.promote_reaction_to_running(handle)
                 except Exception:

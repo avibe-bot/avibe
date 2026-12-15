@@ -83,7 +83,7 @@ def admit_bot_im_input(
     address, native_id = bot_im_identity(context)
     sender = context.user_id
     message_id = context.message_id
-    ids = [sender, message_id, address.scope_id]
+    ids = [sender, message_id, address.scope_id, context.channel_id]
     if address.thread_id is not None:
         ids.append(address.thread_id)
     if address.platform not in IM_PLATFORMS or not all(

@@ -46,6 +46,8 @@ def register_im_files(
 def _still_bound(conn: Connection, context: MessageContext, handle: str) -> bool:
     """A download or name lookup may have raced a rebind, disable, or revocation."""
     platform = resolve_context_platform(context)
+    if platform == "feishu":
+        platform = "lark"
     sender = make_scope_id(platform, "user", context.user_id)
     dm = (context.platform_specific or {}).get("is_dm")
     room = sender if dm else make_scope_id(platform, "channel", context.channel_id)

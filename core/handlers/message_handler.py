@@ -1816,6 +1816,8 @@ class MessageHandler(BaseHandler):
                 await self.controller.agent_service.handle_message("claude", request)
 
             elif callback_data.startswith("quick_reply:"):
+                if await self._skip_bot_room(context):
+                    return
                 # Quick-reply button: treat the button text as a new user message
                 reply_text = callback_data[len("quick_reply:") :]
                 if reply_text:
