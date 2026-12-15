@@ -3412,6 +3412,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if isinstance(steering_snapshot, dict)
                 else ""
             )
+            turns = self.controller.session_turns
             verification_unknown = False
             binding: RuntimeBinding | None = None
             server: OpenCodeGeneration | None = None
@@ -3608,7 +3609,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 if empty_upgrade:
                     try:
-                        empty_upgrade = await self._read_durable_turn_status(logical_turn_id) == ("starting", None)
+                        empty_upgrade = await turns.read_turn_status_async(logical_turn_id) == ("starting", None)
                     except Exception:
                         logger.exception("Deferring OpenCode restore after start receipt read failed for %s", session_id)
                         await self._release_binding(binding)
@@ -3663,16 +3664,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
                         inbox_only_start_cancelled = False
-                        record_cancel_fn = getattr(
-                            self.controller.session_turns,
-                            "record_accepted_steer_inbox_cancellation_async",
-                            None,
-                        )
-                        has_pending_cancel_fn = getattr(
-                            self.controller.session_turns,
-                            "has_pending_inbox_cancellation_async",
-                            None,
-                        )
                         if missing_start:
                             if server is not None:
                                 try:
@@ -3684,7 +3675,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                         current = await asyncio.to_thread(self.sessions.get_active_poll, session_id)
                                         if (
                                             not current or self._poll_owner(current) != self._poll_owner(poll_info)
-                                            or await self._read_durable_turn_status(logical_turn_id) != ("starting", None)
+                                            or await turns.read_turn_status_async(logical_turn_id) != ("starting", None)
                                         ):
                                             raise RuntimeError("OpenCode start owner or receipt changed during recovery")
                                     else:
@@ -3711,14 +3702,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     await self._release_binding(binding)
                                     self._polls_awaiting_restore.add(session_id)
                                     continue
-                            if (
-                                readonly_replacement
-                                and logical_turn_id
-                                and start_attempt_id
-                                and callable(has_pending_cancel_fn)
-                            ):
+                            if readonly_replacement and logical_turn_id and start_attempt_id:
                                 try:
-                                    has_pending_cancel = await has_pending_cancel_fn(
+                                    has_pending_cancel = await turns.has_pending_inbox_cancellation_async(
                                         logical_turn_id, start_attempt_id
                                     )
                                 except Exception:
@@ -3732,21 +3718,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             else:
                                 has_pending_cancel = False
                             if has_pending_cancel:
-                                if callable(record_cancel_fn):
-                                    try:
-                                        await record_cancel_fn(
-                                            logical_turn_id,
-                                            start_attempt_id,
-                                            disposition="undelivered_cancelled",
-                                        )
-                                    except Exception:
-                                        logger.exception(
-                                            "Failed to finalize start inbox cancellation for Turn=%s; preserving poll",
-                                            logical_turn_id,
-                                        )
-                                        await self._release_binding(binding)
-                                        self._polls_awaiting_restore.add(session_id)
-                                        continue
+                                try:
+                                    await turns.record_accepted_steer_inbox_cancellation_async(
+                                        logical_turn_id,
+                                        start_attempt_id,
+                                        disposition="undelivered_cancelled",
+                                    )
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to finalize start inbox cancellation for Turn=%s; preserving poll",
+                                        logical_turn_id,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
                                 inbox_only_start_cancelled = True
                             else:
                                 if await self._retire_missing_restored_poll(
@@ -3772,12 +3757,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 self._polls_awaiting_restore.add(session_id)
                                 continue
                             try:
-                                turn_status = await self._read_durable_turn_status(logical_turn_id)
+                                turn_status = await turns.read_turn_status_async(logical_turn_id)
                                 start_already_accepted = (
                                     turn_status is not None and turn_status[0] == "active"
                                 )
-                                if start_already_accepted and callable(record_cancel_fn):
-                                    await record_cancel_fn(
+                                if start_already_accepted:
+                                    await turns.record_accepted_steer_inbox_cancellation_async(
                                         logical_turn_id,
                                         start_attempt_id,
                                         disposition="pending_delete",
@@ -3828,9 +3813,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 is not None
                             )
                             if post_messages != messages or still_in_inbox:
-                                if consumed_start and start_already_accepted and callable(record_cancel_fn):
+                                if consumed_start and start_already_accepted:
                                     try:
-                                        await record_cancel_fn(
+                                        await turns.record_accepted_steer_inbox_cancellation_async(
                                             logical_turn_id,
                                             start_attempt_id,
                                             disposition="consumed",
@@ -3858,22 +3843,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 ):
                                     await self._remove_settled_poll(poll_info)
                                 continue
-                            if callable(record_cancel_fn):
-                                try:
-                                    await record_cancel_fn(
-                                        logical_turn_id,
-                                        start_attempt_id,
-                                        disposition="undelivered_cancelled",
-                                        inbox_id=start_in_inbox_id,
-                                    )
-                                except Exception:
-                                    logger.exception(
-                                        "Failed to finalize start inbox cancellation for Turn=%s; deferring restore",
-                                        logical_turn_id,
-                                    )
-                                    await self._release_binding(binding)
-                                    self._polls_awaiting_restore.add(session_id)
-                                    continue
+                            try:
+                                await turns.record_accepted_steer_inbox_cancellation_async(
+                                    logical_turn_id,
+                                    start_attempt_id,
+                                    disposition="undelivered_cancelled",
+                                    inbox_id=start_in_inbox_id,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to finalize start inbox cancellation for Turn=%s; deferring restore",
+                                    logical_turn_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                             inbox_only_start_cancelled = True
                         try:
                             legacy = {}
@@ -3888,7 +3872,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             ):
                                 # A restart can lose the in-memory delete retry after
                                 # terminal settlement. Never emit a second notice.
-                                durable = await self._read_durable_turn_status(logical_turn_id)
+                                durable = await turns.read_turn_status_async(logical_turn_id)
                                 if durable and durable[0] == "terminal":
                                     await self._release_binding(binding)
                                     await self._remove_settled_poll(poll_info, retry=True)
@@ -3966,7 +3950,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 continue
                             if logical_turn_id:
                                 try:
-                                    settled_status = await self._read_durable_turn_status(logical_turn_id)
+                                    settled_status = await turns.read_turn_status_async(logical_turn_id)
                                 except Exception:
                                     logger.exception(
                                         "Failed to confirm durable Turn=%s terminal settlement; preserving poll",
@@ -3984,27 +3968,21 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     and settled_status is not None
                                     and settled_status[0] in {"starting", "active"}
                                 ):
-                                    fail_turn_async = getattr(
-                                        self.controller.session_turns,
-                                        "fail_restored_backend_turn_async",
-                                        None,
-                                    )
-                                    if callable(fail_turn_async):
-                                        try:
-                                            await fail_turn_async(
-                                                logical_turn_id,
-                                                backend="opencode",
-                                                reason="offline_backend_error",
-                                            )
-                                            settled_status = await self._read_durable_turn_status(logical_turn_id)
-                                        except Exception:
-                                            logger.exception(
-                                                "Failed to terminalize offline-errored OpenCode Turn=%s; preserving poll",
-                                                logical_turn_id,
-                                            )
-                                            await self._release_binding(binding)
-                                            self._polls_awaiting_restore.add(session_id)
-                                            continue
+                                    try:
+                                        await turns.fail_restored_backend_turn_async(
+                                            logical_turn_id,
+                                            backend="opencode",
+                                            reason="offline_backend_error",
+                                        )
+                                        settled_status = await turns.read_turn_status_async(logical_turn_id)
+                                    except Exception:
+                                        logger.exception(
+                                            "Failed to terminalize offline-errored OpenCode Turn=%s; preserving poll",
+                                            logical_turn_id,
+                                        )
+                                        await self._release_binding(binding)
+                                        self._polls_awaiting_restore.add(session_id)
+                                        continue
                                 if settled_status is not None and settled_status[0] in {"starting", "active"}:
                                     logger.warning(
                                         "Preserving OpenCode poll %s because durable Turn=%s remained %s after offline settlement",
@@ -4066,26 +4044,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             self._polls_awaiting_restore.add(session_id)
                             continue
                         if logical_turn_id:
-                            fail_turn_async = getattr(
-                                self.controller.session_turns,
-                                "fail_restored_backend_turn_async",
-                                None,
-                            )
-                            if callable(fail_turn_async):
-                                try:
-                                    await fail_turn_async(
-                                        logical_turn_id,
-                                        backend="opencode",
-                                        reason="opencode_identity_unknown" if identity_unknown else "original_generation_lost",
-                                    )
-                                except Exception:
-                                    logger.exception(
-                                        "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement; preserving poll",
-                                        logical_turn_id,
-                                    )
-                                    await self._release_binding(binding)
-                                    self._polls_awaiting_restore.add(session_id)
-                                    continue
+                            try:
+                                await turns.fail_restored_backend_turn_async(
+                                    logical_turn_id,
+                                    backend="opencode",
+                                    reason="opencode_identity_unknown" if identity_unknown else "original_generation_lost",
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to terminalize interrupted OpenCode Turn=%s after read-only settlement; preserving poll",
+                                    logical_turn_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                         await self._release_binding(binding)
                         await self._remove_settled_poll(poll_info)
                         continue
@@ -4266,7 +4238,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         continue
                     workbench_session_id = self._workbench_session_id_for_poll(handoff.poll_info)
                     if workbench_session_id:
-                        self.controller.session_turns.restore_running(workbench_session_id)
+                        turns.restore_running(workbench_session_id)
                     restored_count += 1
                 finally:
                     handoff.published.set()
@@ -4679,19 +4651,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         if not logical_turn_id:
             return True, False, False
-        reconcile_steers = getattr(
-            self.controller.session_turns,
-            "reconcile_restored_steer_attempts_async",
-            None,
-        )
-        accepted_ids_fn = getattr(
-            self.controller.session_turns,
-            "accepted_steer_attempt_ids_for_turn_async",
-            None,
-        )
-        if not callable(reconcile_steers) and not callable(accepted_ids_fn):
-            return True, False, False
 
+        turns = self.controller.session_turns
         is_v2_dead_idle = bool(
             allow_v2_dead_generation_resolution
             and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
@@ -4921,21 +4882,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 backend=self.name,
             )
 
-        if callable(reconcile_steers):
-            workbench_session_id = self._workbench_session_id_for_poll(poll_info)
-            unresolved_ok = bool(
-                await reconcile_steers(
-                    workbench_session_id,
-                    target_turn_id=logical_turn_id,
-                    resolve_attempt=_resolve_attempt,
-                )
+        workbench_session_id = self._workbench_session_id_for_poll(poll_info)
+        unresolved_ok = bool(
+            await turns.reconcile_restored_steer_attempts_async(
+                workbench_session_id,
+                target_turn_id=logical_turn_id,
+                resolve_attempt=_resolve_attempt,
             )
-            if not unresolved_ok or fresh_consumption_observed:
-                return False, has_unanswered_inbox_steer, False
+        )
+        if not unresolved_ok or fresh_consumption_observed:
+            return False, has_unanswered_inbox_steer, False
 
         unpublished = False
-        if is_v2_dead_idle and callable(accepted_ids_fn):
-            accepted_ids = await accepted_ids_fn(logical_turn_id)
+        if is_v2_dead_idle:
+            accepted_ids = await turns.accepted_steer_attempt_ids_for_turn_async(logical_turn_id)
             unconsumed_accepted = [
                 aid for aid in accepted_ids if _find_in_messages(messages, aid) is None
             ]
@@ -4943,20 +4903,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 items = await _ensure_inbox_and_fresh_messages()
                 if items is None:
                     return False, has_unanswered_inbox_steer, False
-                record_cancel_fn = getattr(
-                    self.controller.session_turns,
-                    "record_accepted_steer_inbox_cancellation_async",
-                    None,
-                )
                 for accepted_aid in unconsumed_accepted:
                     if _find_in_messages(current_messages, accepted_aid) is not None:
-                        if callable(record_cancel_fn):
-                            await record_cancel_fn(
-                                logical_turn_id,
-                                accepted_aid,
-                                disposition="consumed",
-                                only_if_pending=True,
-                            )
+                        await turns.record_accepted_steer_inbox_cancellation_async(
+                            logical_turn_id,
+                            accepted_aid,
+                            disposition="consumed",
+                            only_if_pending=True,
+                        )
                         fresh_consumption_observed = True
                         continue
                     pending_id = match_pending_inbox_item_id(inbox_items or [], accepted_aid)
@@ -4967,32 +4921,29 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         continue
                     has_unanswered_inbox_steer = True
                     if not pending_id:
-                        if callable(record_cancel_fn):
-                            await record_cancel_fn(
-                                logical_turn_id,
-                                accepted_aid,
-                                disposition="undelivered_cancelled",
-                            )
-                        continue
-                    if callable(record_cancel_fn):
-                        await record_cancel_fn(
+                        await turns.record_accepted_steer_inbox_cancellation_async(
                             logical_turn_id,
                             accepted_aid,
-                            disposition="pending_delete",
-                            inbox_id=str(pending_id),
+                            disposition="undelivered_cancelled",
                         )
+                        continue
+                    await turns.record_accepted_steer_inbox_cancellation_async(
+                        logical_turn_id,
+                        accepted_aid,
+                        disposition="pending_delete",
+                        inbox_id=str(pending_id),
+                    )
                     outcome, _ = await _cancel_and_verify_inbox_steer(accepted_aid, pending_id)
                     if outcome == "cancelled":
-                        if callable(record_cancel_fn):
-                            await record_cancel_fn(
-                                logical_turn_id,
-                                accepted_aid,
-                                disposition="undelivered_cancelled",
-                                inbox_id=str(pending_id),
-                            )
+                        await turns.record_accepted_steer_inbox_cancellation_async(
+                            logical_turn_id,
+                            accepted_aid,
+                            disposition="undelivered_cancelled",
+                            inbox_id=str(pending_id),
+                        )
                     else:
-                        if outcome == "consumed" and callable(record_cancel_fn):
-                            await record_cancel_fn(
+                        if outcome == "consumed":
+                            await turns.record_accepted_steer_inbox_cancellation_async(
                                 logical_turn_id,
                                 accepted_aid,
                                 disposition="consumed",
@@ -5034,14 +4985,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         if not logical_turn_id:
             return True
-        schedule_start = getattr(
-            self.controller.session_turns,
-            "schedule_native_start",
-            None,
-        )
-        if callable(schedule_start) and (start_attempt_found or not start_attempt_id):
+        turns = self.controller.session_turns
+        if start_attempt_found or not start_attempt_id:
             restored_context = restored_context_from_poll_info(poll_info)
-            start_task = schedule_start(
+            start_task = turns.schedule_native_start(
                 restored_context,
                 backend=self.name,
                 runtime_key=f"{poll_info.base_session_id}:{poll_info.working_path}",
@@ -5049,7 +4996,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
             if start_task is not None:
                 await start_task
-        durable_status = await self._read_durable_turn_status(logical_turn_id)
+        durable_status = await turns.read_turn_status_async(logical_turn_id)
         if (
             durable_status is not None
             and durable_status[0] == "starting"
@@ -5062,39 +5009,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
             return False
         return True
-
-    async def _read_durable_turn_status(
-        self,
-        logical_turn_id: str,
-    ) -> tuple[str, str | None] | None:
-        """Read durable state and native start outcome off-loop, excluding the restart placeholder."""
-
-        if not logical_turn_id:
-            return None
-        session_turns = getattr(self.controller, "session_turns", None)
-        schema_available = getattr(session_turns, "_durable_schema_available", None)
-        sqlite_engine = getattr(session_turns, "_sqlite_engine", None)
-        if not (callable(schema_available) and callable(sqlite_engine)):
-            return None
-        def _query() -> tuple[str, str | None] | None:
-            if not schema_available():
-                return None
-            from storage import message_deliveries as delivery_store
-
-            with sqlite_engine().connect() as conn:
-                turn = delivery_store.get_turn(conn, logical_turn_id)
-            if turn is None:
-                return None
-            outcome = turn.get("start_receipt_outcome")
-            # The startup sweep marks a deferred poll unknown even when no
-            # native receipt arrived. Only that exact placeholder is empty.
-            if outcome == "unknown" and delivery_store._start_receipt(turn) == {
-                "reason": "restart_without_native_evidence"
-            }:
-                outcome = None
-            return str(turn.get("state") or ""), outcome
-
-        return await asyncio.to_thread(_query)
 
     async def _retire_missing_restored_poll(
         self,
@@ -5127,7 +5041,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 return False
             if retired is False:
                 try:
-                    turn_status = await self._read_durable_turn_status(logical_turn_id)
+                    turn_status = await self.controller.session_turns.read_turn_status_async(logical_turn_id)
                 except Exception:
                     logger.exception(
                         "Failed to read durable Turn=%s status after missing-start refusal; preserving poll",

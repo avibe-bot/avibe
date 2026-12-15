@@ -201,6 +201,12 @@ def _build_restore_harness(
     controller = SimpleNamespace(
         config=SimpleNamespace(language="en"),
         session_turns=SimpleNamespace(
+            read_turn_status_async=AsyncMock(return_value=None),
+            schedule_native_start=lambda *a, **k: None,
+            reconcile_restored_steer_attempts_async=AsyncMock(return_value=True),
+            accepted_steer_attempt_ids_for_turn_async=AsyncMock(return_value=set()),
+            has_pending_inbox_cancellation_async=AsyncMock(return_value=False),
+            record_accepted_steer_inbox_cancellation_async=AsyncMock(return_value=None),
             restore_running=lambda sid: restore_running_calls.append(sid),
             fail_restored_backend_turn=lambda *a, **k: fail_turn_calls.append((a, k)) or True,
             fail_restored_backend_turn_async=AsyncMock(
@@ -1007,7 +1013,7 @@ def test_offline_completed_reconciles_unaccepted_start_before_retiring_poll(
                 durable_state["state"] = "completed"
 
             h.agent.controller.session_turns.schedule_native_start = _schedule_start
-            h.agent._read_durable_turn_status = _read_status  # type: ignore[method-assign]
+            h.agent.controller.session_turns.read_turn_status_async = _read_status  # type: ignore[method-assign]
             h.agent.emit_result_message = _emit_and_terminalize  # type: ignore[method-assign]
 
             assert await h.agent.restore_active_polls() == 0
@@ -1027,7 +1033,7 @@ def test_offline_completed_reconciles_unaccepted_start_before_retiring_poll(
             )
             h2 = _build_restore_harness({"oc_unacc": poll2}, client, monkeypatch)
             h2.agent.controller.session_turns.schedule_native_start = lambda *_a, **_k: None
-            h2.agent._read_durable_turn_status = AsyncMock(return_value=("starting", None))  # type: ignore[method-assign]
+            h2.agent.controller.session_turns.read_turn_status_async = AsyncMock(return_value=("starting", None))  # type: ignore[method-assign]
 
             assert await h2.agent.restore_active_polls() == 0
             assert h2.results_emitted == []
@@ -1041,7 +1047,7 @@ def test_offline_completed_reconciles_unaccepted_start_before_retiring_poll(
             )
             h3 = _build_restore_harness({"oc_unacc": poll3}, client, monkeypatch)
             h3.agent.controller.session_turns.schedule_native_start = lambda *_a, **_k: None
-            h3.agent._read_durable_turn_status = AsyncMock(return_value=("active", "accepted"))  # type: ignore[method-assign]
+            h3.agent.controller.session_turns.read_turn_status_async = AsyncMock(return_value=("active", "accepted"))  # type: ignore[method-assign]
 
             assert await h3.agent.restore_active_polls() == 0
             assert [txt for txt, _ in h3.results_emitted] == ["Offline answer"]
@@ -2191,15 +2197,15 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
                 _complete_on_emit(h, session_turns, turn_id)
             if unpublished:
                 if case == "post_result_read":
-                    read = h.agent._read_durable_turn_status
+                    read = h.agent.controller.session_turns.read_turn_status_async
 
                     async def fail_after_result(tid):
                         if h.results_emitted:
-                            h.agent._read_durable_turn_status = read
+                            h.agent.controller.session_turns.read_turn_status_async = read
                             raise OSError("database is locked")
                         return await read(tid)
 
-                    h.agent._read_durable_turn_status = fail_after_result
+                    h.agent.controller.session_turns.read_turn_status_async = fail_after_result
                 elif case == "failed_result":
                     emit = h.agent.emit_result_message
                     h.agent.emit_result_message = AsyncMock(side_effect=OSError("send failed"))
@@ -3725,15 +3731,8 @@ def test_legacy_wrapped_id_repair_rebind_stop_aborts_final_session() -> None:
 # Storage failure isolation and event-loop responsiveness
 
 
-def test_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
-    """Contract: _read_durable_turn_status executes _durable_schema_available() inside
-    the worker thread (asyncio.to_thread) so synchronous SQLite reflection/lock waits
-    cannot stall the controller asyncio event loop.
-
-    Regression: Calling schema_available() before asyncio.to_thread ran synchronous
-    SQLite connection + dialect.has_table calls on the controller loop.
-    Gap: Existing restore tests stubbed _read_durable_turn_status directly.
-    """
+def test_read_turn_status_runs_schema_check_off_event_loop(monkeypatch) -> None:
+    """A slow schema check must not stall other turns; restore fakes skip this read."""
     import threading
     import time
 
@@ -3746,13 +3745,10 @@ def test_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
         time.sleep(0.12)
         return False
 
-    agent = OpenCodeAgent.__new__(OpenCodeAgent)
-    agent.controller = SimpleNamespace(
-        session_turns=SimpleNamespace(
-            _durable_schema_available=_slow_schema_check,
-            _sqlite_engine=lambda: None,
-        )
-    )
+    from core.session_turns import SessionTurnManager
+
+    turns = SessionTurnManager()
+    monkeypatch.setattr(turns, "_durable_schema_available", _slow_schema_check)
 
     async def _run() -> None:
         nonlocal ticks
@@ -3763,7 +3759,7 @@ def test_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
                 await asyncio.sleep(0.02)
                 ticks += 1
 
-        read_task = asyncio.create_task(agent._read_durable_turn_status("turn_slow_1"))
+        read_task = asyncio.create_task(turns.read_turn_status_async("turn_slow_1"))
         tick_task = asyncio.create_task(_ticker())
         result, _ = await asyncio.gather(read_task, tick_task)
         assert result is None
@@ -4191,7 +4187,7 @@ def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaini
                     session_turns, "record_accepted_steer_inbox_cancellation_async", _flaky_rec
                 )
             elif failure_site in {"refused_retire_status_read", "empty_upgrade_read"}:
-                orig_read = h.agent._read_durable_turn_status
+                orig_read = h.agent.controller.session_turns.read_turn_status_async
                 read_calls = 0
 
                 async def _flaky_read(tid: str) -> Any:
@@ -4203,7 +4199,7 @@ def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaini
                         raise RuntimeError("sqlite busy on restore status read")
                     return await orig_read(tid)
 
-                h.agent._read_durable_turn_status = _flaky_read  # type: ignore[method-assign]
+                h.agent.controller.session_turns.read_turn_status_async = _flaky_read  # type: ignore[method-assign]
 
             # Pass 1: poll A fails transiently -> contained (re-queued + binding released),
             # while poll B in the same batch MUST still settle!
