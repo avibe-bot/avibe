@@ -17833,38 +17833,16 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
             read_opencode_provider_auth_entries,
             logger_instance=logger,
         )
-        has_v2_creds = await asyncio.to_thread(
-            _has_active_v2_opencode_credential,
-            pid,
-            include_any_active=True,
-            strict=True,
+        auth_result = await _revoke_opencode_native_login(
+            pid, has_v1_entry=pid in auth_entries, include_any_active=True
         )
-        if pid in auth_entries or has_v2_creds:
-            auth_result = await _delete_opencode_provider_auth_async(pid)
-            if not auth_result.get("ok") and not auth_result.get("shared_integration"):
-                return {
-                    "ok": False,
-                    "provider_id": pid,
-                    "message": auth_result.get("message") or "Provider auth removal failed",
-                }
-            if (
-                has_v2_creds
-                and auth_result.get("ok")
-                and await asyncio.to_thread(
-                    _has_active_v2_opencode_credential,
-                    pid,
-                    include_any_active=False,
-                    strict=True,
-                )
-            ):
-                return {
-                    "ok": False,
-                    "provider_id": pid,
-                    "message": backend_t(
-                        "command.setup.opencodeDisconnectUnconfirmed",
-                        _configured_backend_language(),
-                    ),
-                }
+        # A shared integration belongs to its owner; removing this provider leaves it signed in.
+        if not auth_result.get("ok") and not auth_result.get("shared_integration"):
+            return {
+                "ok": False,
+                "provider_id": pid,
+                "message": auth_result.get("message") or "Provider auth removal failed",
+            }
         await asyncio.to_thread(
             remove_opencode_custom_provider,
             pid,
@@ -18052,125 +18030,87 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
+def _opencode_project_roots() -> list[Path]:
+    """Project roots whose OpenCode config may alias a provider: default cwd, registered projects, cwd."""
+    from config import paths as _paths
+
+    roots: list[Path] = []
+    try:
+        cfg = load_config()
+        default_cwd = getattr(getattr(cfg, "runtime", None), "default_cwd", None)
+        if isinstance(default_cwd, str) and default_cwd.strip():
+            roots.append(Path(default_cwd).expanduser())
+    except Exception:
+        pass
+    try:
+        if _paths.get_sqlite_state_path().exists():
+            from storage.db import get_cached_sqlite_engine
+            from storage.projects_service import list_projects
+            from vibe.authorization import instance_owner_context
+
+            with get_cached_sqlite_engine().connect() as connection:
+                for proj in list_projects(
+                    connection,
+                    include_archived=True,
+                    authorization_context=instance_owner_context(),
+                ):
+                    folder_path = proj.get("folder_path") if isinstance(proj, dict) else None
+                    if isinstance(folder_path, str) and folder_path.strip():
+                        roots.append(Path(folder_path).expanduser())
+    except Exception:
+        logger.debug("Could not list registered OpenCode project roots", exc_info=True)
+    roots.append(Path.cwd())
+    return roots
+
+
 def _has_active_v2_opencode_credential(
     provider_id: str,
     *,
     include_any_active: bool = False,
     strict: bool = False,
 ) -> bool:
-    """Return True if OpenCode V2 SQLite may hold an active credential for ``provider_id``.
+    """Return True if OpenCode V2 may hold an active login for ``provider_id``; see ``may_hold_native_login``."""
+    from modules.agents.opencode.credentials import may_hold_native_login
 
-    When ``include_any_active`` is True (used when deleting a provider that has no
-    local ``opencode.json`` key), any active V2 credential triggers a live lookup
-    so disabled or runtime-only aliases (including reserved IDs) fail closed.
+    return may_hold_native_login(
+        provider_id,
+        project_roots=_opencode_project_roots,
+        include_any_active=include_any_active,
+        strict=strict,
+    )
+
+
+async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool, include_any_active: bool) -> dict:
+    """Ask OpenCode to remove a login that offline evidence says may exist, then re-check the 2.x store.
+
+    Returns ``{"ok": True, "attempted": False}`` when no login is indicated. Otherwise returns
+    the removal result; a removal that left the provider's own 2.x login active is unconfirmed.
     """
-    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
-    from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
-
-    pid = str(provider_id or "").strip()
-    if not pid:
-        return False
-    rows = read_v2_credential_metadata_sync(strict=strict)
-    active_ids = {
-        str(row.get("integration_id") or "").strip()
-        for row in rows
-        if row.get("active", True) and str(row.get("integration_id") or "").strip()
-    }
-    if not active_ids:
-        return False
-    target_ids = {pid}
-    try:
-        probe = load_first_opencode_user_config(logger_instance=logger)
-        if probe is not None and isinstance(probe.config, dict):
-            provider_cfg = iter_opencode_config_providers(probe.config).get(pid)
-            if isinstance(provider_cfg, dict):
-                declared = str(provider_cfg.get("integrationID") or "").strip()
-                if declared:
-                    target_ids.add(declared)
-    except Exception:
-        logger.debug("Could not inspect opencode.json integrationID for %s", pid, exc_info=True)
-    if target_ids & active_ids:
-        return True
-    # Also inspect project-level opencode.json(c) under known project roots
-    # (default_cwd, registered SQLite projects, and cwd, including .opencode/)
-    # so a project-only alias cannot silently report disconnected while an active
-    # V2 credential exists. Project config only forces fail-closed / live lookup;
-    # it never grants authority to delete another provider's credential.
-    try:
-        from config import paths as _paths
-        from vibe.opencode_config import parse_jsonc_object
-
-        project_dirs: list[Path] = []
-        try:
-            cfg = load_config()
-            default_cwd = getattr(getattr(cfg, "runtime", None), "default_cwd", None)
-            if isinstance(default_cwd, str) and default_cwd.strip():
-                project_dirs.append(Path(default_cwd).expanduser())
-        except Exception:
-            pass
-        try:
-            if _paths.get_sqlite_state_path().exists():
-                from storage.db import get_cached_sqlite_engine
-                from storage.projects_service import list_projects
-                from vibe.authorization import instance_owner_context
-
-                with get_cached_sqlite_engine().connect() as connection:
-                    for proj in list_projects(
-                        connection,
-                        include_archived=True,
-                        authorization_context=instance_owner_context(),
-                    ):
-                        folder_path = proj.get("folder_path") if isinstance(proj, dict) else None
-                        if isinstance(folder_path, str) and folder_path.strip():
-                            project_dirs.append(Path(folder_path).expanduser())
-        except Exception:
-            logger.debug("Could not list registered project roots for %s", pid, exc_info=True)
-        project_dirs.append(Path.cwd())
-        seen_dirs: set[Path] = set()
-        unreadable_project_config = False
-        for base_dir in project_dirs:
-            try:
-                resolved_dir = base_dir.resolve()
-            except OSError:
-                continue
-            if resolved_dir in seen_dirs:
-                continue
-            seen_dirs.add(resolved_dir)
-            for rel in (
-                "opencode.json",
-                "opencode.jsonc",
-                ".opencode/opencode.json",
-                ".opencode/opencode.jsonc",
-            ):
-                proj_cfg_path = resolved_dir / rel
-                if not proj_cfg_path.is_file():
-                    continue
-                try:
-                    parsed = parse_jsonc_object(proj_cfg_path.read_text(encoding="utf-8"))
-                except Exception:
-                    unreadable_project_config = True
-                    logger.debug(
-                        "Skipping unreadable project OpenCode config %s while checking %s",
-                        proj_cfg_path,
-                        pid,
-                        exc_info=True,
-                    )
-                    continue
-                if not isinstance(parsed, dict):
-                    continue
-                proj_provider_cfg = iter_opencode_config_providers(parsed).get(pid)
-                if isinstance(proj_provider_cfg, dict):
-                    declared = str(proj_provider_cfg.get("integrationID") or "").strip()
-                    if declared:
-                        target_ids.add(declared)
-    except Exception:
-        logger.debug("Could not inspect project opencode.json integrationID for %s", pid, exc_info=True)
-        unreadable_project_config = True
-    if target_ids & active_ids:
-        return True
-    if not include_any_active:
-        return unreadable_project_config and strict
-    return True
+    has_v2_creds = await asyncio.to_thread(
+        _has_active_v2_opencode_credential,
+        provider_id,
+        include_any_active=include_any_active,
+        strict=True,
+    )
+    if not (has_v1_entry or has_v2_creds):
+        return {"ok": True, "attempted": False}
+    result = await _delete_opencode_provider_auth_async(provider_id)
+    if (
+        result.get("ok")
+        and has_v2_creds
+        and await asyncio.to_thread(
+            _has_active_v2_opencode_credential,
+            provider_id,
+            include_any_active=False,
+            strict=True,
+        )
+    ):
+        return {
+            "ok": False,
+            "attempted": True,
+            "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
+        }
+    return {**result, "attempted": True}
 
 
 def _attach_opencode_replaced_sign_in_notice(
@@ -18636,44 +18576,23 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         )
         config_api_key_provider_ids = await _read_opencode_config_api_key_provider_ids()
         has_config_key = pid in config_api_key_provider_ids
-        result: dict = {"ok": True}
         removed_auth = False
-        has_v2_creds = await asyncio.to_thread(
-            _has_active_v2_opencode_credential,
-            pid,
-            include_any_active=not has_config_key,
-            strict=True,
+        result = await _revoke_opencode_native_login(
+            pid, has_v1_entry=pid in auth_entries, include_any_active=not has_config_key
         )
-        if pid in auth_entries or has_v2_creds:
-            result = await _delete_opencode_provider_auth_async(pid)
-            if result.get("ok"):
-                removed_auth = bool(result.get("removed", True))
-                if (
-                    has_v2_creds
-                    and await asyncio.to_thread(
-                        _has_active_v2_opencode_credential,
-                        pid,
-                        include_any_active=False,
-                        strict=True,
-                    )
-                ):
-                    return {
-                        "ok": False,
-                        "message": backend_t(
-                            "command.setup.opencodeDisconnectUnconfirmed",
-                            _configured_backend_language(),
-                        ),
-                    }
-            elif result.get("shared_integration") and has_config_key:
-                # Removing this alias's own opencode.json key must not revoke another provider's shared integration.
-                result = {"ok": True}
-            elif result.get("shared_integration"):
-                return {"ok": False, "message": result.get("message") or "Shared OpenCode integration cannot be revoked from an alias"}
-            else:
-                return {
-                    "ok": False,
-                    "message": result.get("message") or "OpenCode auth removal failed",
-                }
+        attempted = result.pop("attempted", False)
+        if result.get("ok"):
+            removed_auth = attempted and bool(result.get("removed", True))
+        elif result.get("shared_integration") and has_config_key:
+            # Removing this alias's own opencode.json key must not revoke another provider's shared integration.
+            result = {"ok": True}
+        elif result.get("shared_integration"):
+            return {"ok": False, "message": result.get("message") or "Shared OpenCode integration cannot be revoked from an alias"}
+        else:
+            return {
+                "ok": False,
+                "message": result.get("message") or "OpenCode auth removal failed",
+            }
         if has_config_key:
             await asyncio.to_thread(
                 remove_opencode_provider_api_key,
