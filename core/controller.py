@@ -59,7 +59,7 @@ from core.blocking import run_blocking
 from vibe.i18n import get_supported_languages, t as i18n_t
 from core.loop_watchdog import EventLoopWatchdog
 from storage.configured_assistants import configured_id
-from storage import loop_writers
+from storage import db as sqlite_db, loop_writers
 from vibe.runtime import current_process_owns_service_instance, mark_service_instance_started
 
 if TYPE_CHECKING:
@@ -210,6 +210,8 @@ def _refresh_status_bubble_config(controller: Any) -> None:
 
 # Idle eviction and the runtime generation sweep run on this cadence.
 _IDLE_SWEEP_INTERVAL_SECONDS = 60
+# Periodic off-loop SQLite WAL truncation runs at most once per 5 minutes.
+_SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS = 5 * 60
 
 
 @contextmanager
@@ -371,6 +373,7 @@ class Controller:
 
         # Background task for cleanup
         self.cleanup_task: Optional[asyncio.Task] = None
+        self._last_sqlite_wal_checkpoint_at: Optional[float] = None
         self.vibey_model_supply_task: Optional[asyncio.Task] = None
         from modules.agents.vibey.recovery import VibeyRecovery
 
@@ -3002,6 +3005,16 @@ class Controller:
             if not await asyncio.to_thread(authorization_required):
                 await self.reconcile_platforms()
 
+    async def _maybe_checkpoint_sqlite_wal(self) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
+        now = time.monotonic()
+        last_run = getattr(self, "_last_sqlite_wal_checkpoint_at", None)
+        if last_run is not None and (now - last_run) < _SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS:
+            return
+        self._last_sqlite_wal_checkpoint_at = now
+        await asyncio.to_thread(sqlite_db.checkpoint_sqlite_wal)
+
     async def periodic_cleanup(self):
         """Sweep idle backend runtime state without interrupting active work.
 
@@ -3086,6 +3099,11 @@ class Controller:
                         await antigravity_agent.evict_idle_transports(antigravity_timeout)
                     except Exception as e:
                         logger.error("Antigravity idle cleanup failed: %s", e, exc_info=True)
+
+                try:
+                    await self._maybe_checkpoint_sqlite_wal()
+                except Exception as e:
+                    logger.error("SQLite WAL checkpoint sweep failed: %s", e, exc_info=True)
         except asyncio.CancelledError:
             logger.info("Idle cleanup loop stopped.")
             raise
