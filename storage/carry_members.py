@@ -224,10 +224,13 @@ def surviving_input(
                 members[i] = event["carry_member"]
             elif "carry_envelope" in event:
                 envelopes[i] = event["carry_envelope"]
+    # As in _segment_dispatch_text, only scheduled batches use section breaks.
+    sources = meta.get("merged_harness_sources") or []
+    im_batch = any(isinstance(source, dict) and source.get("im_origin") for source in sources)
+    sep = "\n\n---\n\n" if sources and not im_batch else "\n"
     if members:
         records = [members[i] for i in ids]
         header = render.get("header", "")
-        sep = "\n\n---\n\n" if meta.get("merged_harness_sources") else "\n"
     else:
         legacy = _legacy(original, content, meta, ids, row["session_id"], digests)
         if legacy is None:
@@ -250,7 +253,6 @@ def surviving_input(
                 )
                 for i in ids
             ]
-            sep = "\n\n---\n\n" if meta.get("merged_harness_sources") else "\n"
             body = sep.join(record["text"] for record in records if record["text"].strip())
             last = original.content[-1]
             if not isinstance(last, TextBlock) or last.text is None or not body or not last.text.endswith(body):
