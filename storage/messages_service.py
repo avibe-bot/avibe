@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, text, update
+from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, text, union_all, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
@@ -1869,6 +1869,20 @@ def _unread_catalog_predicates() -> tuple[Any, ...]:
     )
 
 
+def _workspace_notice_unread_predicate() -> Any | None:
+    if NOTIFY_TYPE in _UNREAD_TYPES:
+        return None
+    return and_(
+        messages.c.author == "agent",
+        messages.c.read_at.is_(None),
+        messages.c.type == NOTIFY_TYPE,
+        messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID,
+        func.json_extract(
+            messages.c.metadata_json, f"$.{WORKSPACE_NOTICE_UNREAD_METADATA_KEY}"
+        ) == 1,
+    )
+
+
 def unread_message_predicates() -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
@@ -1877,16 +1891,9 @@ def unread_message_predicates() -> tuple[Any, ...]:
     reserved Session before inspecting metadata. Consumers sum the branch counts.
     """
     catalog = _unread_catalog_predicates()
-    if NOTIFY_TYPE in _UNREAD_TYPES:
+    workspace = _workspace_notice_unread_predicate()
+    if workspace is None:
         return catalog
-    workspace = and_(
-        messages.c.author == "agent", messages.c.read_at.is_(None),
-        messages.c.type == NOTIFY_TYPE,
-        messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID,
-        func.json_extract(
-            messages.c.metadata_json, f"$.{WORKSPACE_NOTICE_UNREAD_METADATA_KEY}"
-        ) == 1,
-    )
     return (*catalog, workspace)
 
 
@@ -2005,6 +2012,129 @@ def unread_counts_by_session(
         for session_id, count in conn.execute(query.where(predicate)).all():
             counts[session_id] = counts.get(session_id, 0) + int(count)
     return counts
+
+
+_READABLE_SESSION_CHUNK_SIZE = 500
+
+
+def unread_summary(
+    conn: Connection,
+    *,
+    platform: Optional[str] = None,
+    scope_ids: Optional[Iterable[str]] = None,
+    include_visible_bots: bool = False,
+    hidden_session_ids: Optional[Iterable[str]] = None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return ``(unread_counts, unread_counts_by_session)`` from one unread scan.
+
+    Projects both maps with the exact same inclusion semantics as calling
+    :func:`unread_counts` and :func:`unread_counts_by_session` back-to-back:
+
+    - Catalog unread rows scan ``COVERING INDEX ix_messages_unread_scope`` once
+      grouped by ``(scope_id, session_id)`` (or ``(platform, scope_id, session_id)``
+      when ``platform is None``) with ``HAVING _session_not_excluded()`` — zero
+      table heap lookups and zero ``TEMP B-TREE``.
+    - Workspace notices (when ``notify`` is not in ``_UNREAD_TYPES``) are
+      appended via ``UNION ALL`` pinned on ``ix_messages_unread_session`` and
+      contribute only to ``unread_by_session``, matching :func:`unread_counts`.
+    - When ``scope_ids`` is restricted, ``by_scope`` filters on
+      ``messages.scope_id`` (preserving null-session and legacy orphan rows)
+      while ``by_session`` filters the candidate unread session ids against
+      ``agent_sessions`` via primary-key seeks (preserving ``include_visible_bots``
+      and null-scope rows belonging to readable sessions).
+    """
+
+    allowed_scope_ids = list(dict.fromkeys(scope_ids)) if scope_ids is not None else None
+    allowed_scope_set = set(allowed_scope_ids) if allowed_scope_ids is not None else None
+    if allowed_scope_ids == [] and not include_visible_bots:
+        return {}, {}
+
+    hidden = _hidden_ids(hidden_session_ids)
+    hidden_set = set(hidden)
+    hidden_filters = (
+        (or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(hidden)),)
+        if hidden
+        else ()
+    )
+    catalog_group_cols = (
+        (messages.c.scope_id, messages.c.session_id)
+        if platform is not None
+        else (messages.c.platform, messages.c.scope_id, messages.c.session_id)
+    )
+
+    arms = [
+        select(
+            literal(1).label("is_catalog"),
+            messages.c.scope_id.label("scope_id"),
+            messages.c.session_id.label("session_id"),
+            func.count().label("cnt"),
+        )
+        .where(_unread_platform_filter(platform), predicate, *hidden_filters)
+        .group_by(*catalog_group_cols)
+        .having(_session_not_excluded())
+        for predicate in _unread_catalog_predicates()
+    ]
+    workspace_predicate = _workspace_notice_unread_predicate()
+    if workspace_predicate is not None and WORKSPACE_NOTICE_SESSION_ID not in hidden_set:
+        arms.append(
+            select(
+                literal(0).label("is_catalog"),
+                literal(None).label("scope_id"),
+                messages.c.session_id.label("session_id"),
+                func.count().label("cnt"),
+            )
+            .where(_unread_platform_filter(platform), workspace_predicate)
+            .group_by(messages.c.platform, messages.c.session_id)
+            .having(_session_not_excluded())
+        )
+    if not arms:
+        return {}, {}
+
+    stmt = arms[0] if len(arms) == 1 else union_all(*arms)
+    by_scope: dict[str, int] = {}
+    raw_by_session: dict[str, int] = {}
+    for is_catalog, scope_id, session_id, count in conn.execute(stmt).all():
+        cnt = int(count)
+        if is_catalog and scope_id is not None and (
+            allowed_scope_set is None or scope_id in allowed_scope_set
+        ):
+            by_scope[scope_id] = by_scope.get(scope_id, 0) + cnt
+        if session_id is not None:
+            raw_by_session[session_id] = raw_by_session.get(session_id, 0) + cnt
+
+    if allowed_scope_ids is None or not raw_by_session:
+        return by_scope, raw_by_session
+
+    assert allowed_scope_set is not None
+    visible_bots = visible_bot_session_ids(conn) if include_visible_bots else set()
+    candidate_ids = sorted(raw_by_session)
+    readable_ids: set[str] = set()
+    for offset in range(0, len(candidate_ids), _READABLE_SESSION_CHUNK_SIZE):
+        chunk = candidate_ids[offset : offset + _READABLE_SESSION_CHUNK_SIZE]
+        for row in conn.execute(
+            select(
+                agent_sessions.c.id,
+                agent_sessions.c.scope_id,
+                agent_sessions.c.status,
+                agent_sessions.c.visibility,
+            ).where(agent_sessions.c.id.in_(chunk))
+        ):
+            if (
+                row.status is not None
+                and row.status != "archived"
+                and row.visibility in INBOX_SESSION_VISIBILITIES
+                and (
+                    (row.scope_id is not None and row.scope_id in allowed_scope_set)
+                    or row.id in visible_bots
+                )
+            ):
+                readable_ids.add(row.id)
+    by_session = {
+        session_id: count
+        for session_id, count in raw_by_session.items()
+        if session_id in readable_ids
+    }
+    return by_scope, by_session
 
 
 @context_visibility.masked
@@ -2534,6 +2664,63 @@ def get_inbox_session(
     return rows[0] if rows else None
 
 
+def _mark_session_read_filters(
+    conn: Connection,
+    session_id: str,
+    *,
+    until_message_id: Optional[str] = None,
+) -> tuple[Any, ...]:
+    filters: list[Any] = [
+        messages.c.session_id == session_id,
+        messages.c.author == "agent",
+        messages.c.read_at.is_(None),
+    ]
+    if until_message_id:
+        anchor = conn.execute(
+            select(transcript_order_value()).where(messages.c.id == until_message_id)
+        ).scalar_one_or_none()
+        if anchor is not None:
+            order_value = transcript_order_value()
+            # Explicit <= bound lets SQLite range-seek on the expression key of
+            # ix_messages_mark_read before tie-breaking on id <= until_message_id.
+            filters.append(order_value <= anchor)
+            filters.append(
+                or_(
+                    order_value < anchor,
+                    and_(
+                        order_value == anchor,
+                        messages.c.id <= until_message_id,
+                    ),
+                )
+            )
+    return tuple(filters)
+
+
+def has_unread_for_mark_read(
+    conn: Connection,
+    session_id: str,
+    *,
+    until_message_id: Optional[str] = None,
+) -> bool:
+    """Return True when :func:`mark_session_read` would update at least one row.
+
+    Shares the exact ``WHERE`` predicate with :func:`mark_session_read` (all
+    platforms, all agent message types, and ``until_message_id`` cutoff) via
+    covering index ``ix_messages_mark_read`` so callers can skip acquiring a
+    SQLite write lock on no-op mark-read requests with identical semantics.
+    """
+
+    filters = _mark_session_read_filters(
+        conn,
+        session_id,
+        until_message_id=until_message_id,
+    )
+    row = conn.execute(
+        select(literal(1)).select_from(messages).where(*filters).limit(1)
+    ).first()
+    return row is not None
+
+
 def mark_session_read(
     conn: Connection,
     session_id: str,
@@ -2546,29 +2733,16 @@ def mark_session_read(
     """
 
     now = _utc_now_iso()
-    base = (
+    filters = _mark_session_read_filters(
+        conn,
+        session_id,
+        until_message_id=until_message_id,
+    )
+    result = conn.execute(
         update(messages)
-        .where(messages.c.session_id == session_id)
-        .where(messages.c.author == "agent")
-        .where(messages.c.read_at.is_(None))
+        .where(*filters)
         .values(read_at=now, updated_at=now)
     )
-    if until_message_id:
-        anchor = conn.execute(
-            select(transcript_order_value()).where(messages.c.id == until_message_id)
-        ).scalar_one_or_none()
-        if anchor is not None:
-            order_value = transcript_order_value()
-            base = base.where(
-                or_(
-                    order_value < anchor,
-                    and_(
-                        order_value == anchor,
-                        messages.c.id <= until_message_id,
-                    ),
-                )
-            )
-    result = conn.execute(base)
     return result.rowcount or 0
 
 
