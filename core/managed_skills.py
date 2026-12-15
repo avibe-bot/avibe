@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import stat
 import unicodedata
 from contextlib import closing
@@ -1063,14 +1062,20 @@ _COCOON_STATE_META_KEYS = (
 def _experimental_context_switch_enabled() -> bool:
     """Whether Restore points or Context rewrite is enabled in vibe.sqlite.
 
-    Reads ``state_meta`` directly through stdlib ``sqlite3`` in read-only mode
-    so catalog resolution avoids heavy ORM imports, never creates or mutates
-    disk state, and fails closed on missing, unreadable, or damaged databases.
+    Reads ``state_meta`` directly through a lazy stdlib ``sqlite3`` import in
+    read-only mode so module import stays sqlite-free, catalog resolution avoids
+    heavy ORM imports, never creates or mutates disk state, and fails closed on
+    missing, unreadable, or damaged databases.
     """
     try:
         db_path = paths.get_sqlite_state_path()
         if not db_path.is_file():
             return False
+        import sqlite3
+    except (ImportError, OSError, ValueError):
+        return False
+
+    try:
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
             row = conn.execute(
