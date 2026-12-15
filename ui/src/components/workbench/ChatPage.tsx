@@ -1113,6 +1113,7 @@ export const ChatPage: React.FC = () => {
   // place as those.)
   const heldQueue = useMemo(() => queue.filter((row) => !isUnconfirmedRow(row)), [queue]);
   const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const resendingRef = useRef(new Set<string>());
   const unconfirmedRows = useMemo(
     () => queue.filter((row) => isUnconfirmedRow(row) && !resendingIds.has(row.id)),
     [queue, resendingIds],
@@ -1697,6 +1698,12 @@ export const ChatPage: React.FC = () => {
       if (!claimQueueSnapshot()) return null;
       const queued = res.queued ?? [];
       setQueue(queued);
+      // A resent row stays hidden until a read no longer lists it: an older read that lands after its
+      // dismissal still does, and must not bring it back.
+      for (const id of [...resendingRef.current]) {
+        if (!queued.some((row) => row.id === id)) resendingRef.current.delete(id);
+      }
+      setResendingIds(new Set(resendingRef.current));
       showQueuedSends(sessionId, queueRead, queued);
       return queued;
     } catch {
@@ -3436,7 +3443,6 @@ export const ChatPage: React.FC = () => {
   // message (queued or steered by the Session's usual rules), and only once the server has taken
   // that one does the old row go. Until then the row is hidden, not removed: any other outcome
   // (a refused or failed send, a failed read) shows it again, so the words are never in neither place.
-  const resendingRef = useRef(new Set<string>());
   const setResending = useCallback((id: string, on: boolean) => {
     if (on) resendingRef.current.add(id);
     else resendingRef.current.delete(id);
@@ -3469,7 +3475,8 @@ export const ChatPage: React.FC = () => {
         }
         if (dismissed) setQueue((prev) => prev.filter((m) => m.id !== item.id));
       } finally {
-        if (!accepted || dismissed) setResending(item.id, false);
+        // Dismissed: the id stays until a queue read no longer lists the row (see refreshQueue).
+        if (!accepted) setResending(item.id, false);
       }
     },
     [api, sessionId, sendMessage, setResending],

@@ -301,6 +301,28 @@ describe('a steer without a receipt yet', () => {
   });
 });
 
+describe('after the old row was dismissed', () => {
+  it('a queue read that still lists it, landing late, does not bring it back', async () => {
+    mocks.apiFetch.mockResolvedValue({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) });
+    mount([unconfirmed()]);
+
+    await screen.findByText('also add the concurrency limits');
+    await act(async () => sendsAgain().click());
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+
+    // An older read, begun before the DELETE, answers after it: it still lists the row.
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+
+    // A later read without it ends the hiding; the row never shows again.
+    mocks.api.listSessionQueue.mockResolvedValue({ queued: [] });
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+  });
+});
+
 describe('when the server holds the new message but could not confirm its dispatch', () => {
   it('counts it as accepted: the old row goes and is not offered for a second send', async () => {
     mocks.apiFetch.mockResolvedValue({ ok: false, status: 504, json: async () => ({ dispatch_error: 'dispatch_pending', error: 'timeout' }) });
