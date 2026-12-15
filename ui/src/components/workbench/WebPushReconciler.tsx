@@ -5,7 +5,26 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { useNotificationPreferences } from '@/context/NotificationPreferencesContext';
 import { hasNativeCapability } from '@/lib/native';
 import { onPageReactivated, readPageActivity } from '@/lib/pageActivity';
-import { reconcileWebPush, restoreWebPushAfterBinding } from '@/lib/webPush';
+
+type WebPushModule = typeof import('@/lib/webPush');
+
+let loadedWebPush: WebPushModule | null = null;
+let webPushPromise: Promise<WebPushModule> | null = null;
+
+function loadWebPush(): Promise<WebPushModule> {
+  if (loadedWebPush) return Promise.resolve(loadedWebPush);
+  webPushPromise ??= import('@/lib/webPush').then(
+    (mod) => {
+      loadedWebPush = mod;
+      return mod;
+    },
+    (error) => {
+      webPushPromise = null;
+      throw error;
+    },
+  );
+  return webPushPromise;
+}
 
 /**
  * Keeps this device's notifications registered without Settings being open. In the App: its
@@ -21,8 +40,18 @@ export const WebPushReconciler: FC = () => {
 
   const reconcile = useCallback(() => {
     if (!canReconcile) return;
-    if (hasNativeCapability('push')) void reconcileWebPush(api);
-    else void restoreWebPushAfterBinding(api);
+    const isNativePush = hasNativeCapability('push');
+    if (loadedWebPush) {
+      if (isNativePush) void loadedWebPush.reconcileWebPush(api);
+      else void loadedWebPush.restoreWebPushAfterBinding(api);
+      return;
+    }
+    void loadWebPush()
+      .then((mod) => {
+        if (isNativePush) void mod.reconcileWebPush(api);
+        else void mod.restoreWebPushAfterBinding(api);
+      })
+      .catch(() => undefined);
   }, [api, canReconcile]);
 
   useEffect(() => {

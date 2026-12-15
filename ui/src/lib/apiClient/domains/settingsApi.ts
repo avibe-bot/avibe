@@ -1,7 +1,7 @@
-import { configMutationsToPayload, type ConfigMutation } from '../../configMutations';
 import { parseHomePreferences, type HomePreferences, type HomePreferencesPatch } from '../../homePreferences';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
-import { ApiError, CONFIG_CACHE_TTL_MS, type ApiTransport } from '../transport';
+import { ApiError, type ApiTransport } from '../transport';
+import { createInitialSettingsApi } from './initialCoreApi';
 import type {
   DockResponse,
   ScopeSettingsPatchRequest,
@@ -17,53 +17,15 @@ import type {
 export function createSettingsApi(transport: ApiTransport) {
   const {
     getJson,
-    getCachedJson,
     requestJson,
     postJson,
     deleteJson,
     patchJson,
-    deleteReadCacheKey,
-    onConfigChanged,
-    convergeConfig,
   } = transport;
 
-  // Agent Activity is global across chat routes. Keep its writes ordered for the
-  // provider lifetime without making unrelated runtime-backed config saves block chat.
-  let agentActivityConfigMutationTail: Promise<unknown> = Promise.resolve();
-
   return {
-    getConfig: (options?: { cache?: boolean }) => (options?.cache === false
-      ? getJson('/api/config')
-      : getCachedJson('/api/config', CONFIG_CACHE_TTL_MS)),
+    ...createInitialSettingsApi(transport),
     getPlatformCatalog: () => getJson('/api/platforms'),
-    mutateConfig: (mutations: readonly ConfigMutation[]) => {
-      const save = async () => {
-        const config = await postJson('/api/config', configMutationsToPayload(mutations));
-        convergeConfig(config);
-        return config;
-      };
-      const touchesAgentActivity = mutations.some((mutation) => (
-        mutation.kind === 'set'
-        && mutation.path.length <= 2
-        && mutation.path.every((part, index) => part === ['ui', 'show_agent_activity'][index])
-      ));
-      if (!touchesAgentActivity) return save();
-      const mutation = agentActivityConfigMutationTail
-        .catch(() => undefined)
-        .then(save);
-      agentActivityConfigMutationTail = mutation;
-      return mutation;
-    },
-    waitForAgentActivityConfigMutations: async (): Promise<void> => {
-      // Include writes appended while the current tail is settling; return only
-      // when the provider's Agent Activity queue is actually idle.
-      while (true) {
-        const pending = agentActivityConfigMutationTail;
-        await pending.catch(() => undefined);
-        if (pending === agentActivityConfigMutationTail) return;
-      }
-    },
-    onConfigChanged,
     getSettings: (platform?: string) =>
       getJson(platform ? `/api/settings?platform=${encodeURIComponent(platform)}` : '/api/settings'),
     saveSettings: (payload: unknown, platform?: string) =>
@@ -96,12 +58,6 @@ export function createSettingsApi(transport: ApiTransport) {
           ? `/api/users/${encodeURIComponent(userId)}?platform=${encodeURIComponent(platform)}`
           : `/api/users/${encodeURIComponent(userId)}`,
       ),
-    getNotificationPreferences: async (): Promise<NotificationPreferences> => {
-      const path = '/api/notifications/preferences';
-      const preferences = parseNotificationPreferences(await getJson(path, { handleError: false }));
-      if (!preferences) throw new ApiError(`Request failed: ${path}`, 0, null);
-      return preferences;
-    },
     updateNotificationPreferences: async (
       changes: Partial<NotificationPreferences>,
     ): Promise<NotificationPreferences> => {
@@ -114,12 +70,6 @@ export function createSettingsApi(transport: ApiTransport) {
       const saved = res.ok ? parseNotificationPreferences(payloadJson) : null;
       if (!saved) throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
       return saved;
-    },
-    getHomePreferences: async (): Promise<HomePreferences> => {
-      const path = '/api/home/preferences';
-      const preferences = parseHomePreferences(await getJson(path, { handleError: false }));
-      if (!preferences) throw new ApiError(`Request failed: ${path}`, 0, null);
-      return preferences;
     },
     updateHomePreferences: async (changes: HomePreferencesPatch): Promise<HomePreferences> => {
       const path = '/api/home/preferences';
@@ -171,7 +121,6 @@ export function createSettingsApi(transport: ApiTransport) {
       postJson<WebPushTestResult>('/api/web-push/test', payload ?? {}, {
         expectedCodes: ['no_subscription'],
       }),
-    getDock: (): Promise<DockResponse> => getJson<DockResponse>('/api/dock'),
     pinDockShowPage: (sessionId: string): Promise<DockResponse> =>
       postJson<DockResponse>('/api/dock/pins', { session_id: sessionId }),
     unpinDockShowPage: (sessionId: string): Promise<DockResponse> =>
@@ -193,8 +142,6 @@ export function createSettingsApi(transport: ApiTransport) {
       );
       return payloadJson;
     },
-    getWorkbenchPrefs: (): Promise<WorkbenchPrefs> =>
-      getCachedJson<WorkbenchPrefs>('/api/workbench/prefs', 5_000),
     setBackgroundWorkBannerEnabled: async (enabled: boolean): Promise<WorkbenchPrefs> => {
       const { payloadJson } = await requestJson<WorkbenchPrefs>(
         '/api/workbench/prefs',
@@ -205,20 +152,6 @@ export function createSettingsApi(transport: ApiTransport) {
         },
         'PUT /api/workbench/prefs',
       );
-      return payloadJson;
-    },
-    setFastModeDefault: async (enabled: boolean): Promise<WorkbenchPrefs> => {
-      const { payloadJson } = await requestJson<WorkbenchPrefs>(
-        '/api/workbench/prefs',
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fast_mode_default: enabled }),
-        },
-        'PUT /api/workbench/prefs',
-        { handleError: false, clearCache: false },
-      );
-      deleteReadCacheKey('/api/workbench/prefs');
       return payloadJson;
     },
     getBindCodes: () => getJson('/api/bind-codes'),

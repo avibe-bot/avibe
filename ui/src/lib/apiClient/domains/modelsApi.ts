@@ -1,13 +1,13 @@
 import type { PickerAgentCatalog } from '../../../components/settings/models/types';
-import type { AgentBackendId, WebOAuthBackend } from '../../agentBackends';
+import type { WebOAuthBackend } from '../../agentBackends';
 import { withApiDeadline } from '../../apiFetch';
 import type { ApiTransport } from '../transport';
+import { createInitialModelsApi } from './initialCoreApi';
 import type {
   AntigravityAuthPayload,
   AntigravityAuthSaveResult,
   AntigravityAuthState,
   BackendAuthTestResult,
-  BackendConnectionState,
   BackendRestartResult,
   BackendRuntimeInfo,
   ClaudeAuthPayload,
@@ -21,7 +21,6 @@ import type {
   DependencyReadOptions,
   EngineOperationReceipt,
   InstallResult,
-  MacOSLoginSessionStatus,
   OAuthWebMutationResult,
   OAuthWebStartResult,
   OAuthWebStatus,
@@ -103,6 +102,7 @@ export function createModelsApi(transport: ApiTransport) {
   };
 
   return {
+    ...createInitialModelsApi(transport),
     detectCli: async (binary: string, backend?: string): Promise<CliDetectionResult> => {
       if (!backend) {
         return getJson<CliDetectionResult>(
@@ -133,8 +133,6 @@ export function createModelsApi(transport: ApiTransport) {
         getJson<DependenciesResult>(path, { signal: requestSignal }),
       );
     },
-    getMacOSLoginSessionStatus: (): Promise<MacOSLoginSessionStatus> =>
-      getJson<MacOSLoginSessionStatus>('/api/macos/login-session'),
     installDependency: (dep: string): Promise<InstallResult> => startAndPollDependencyInstall(dep),
     engineOperationRequest: (
       action: 'check' | 'update' | { job: string },
@@ -154,8 +152,6 @@ export function createModelsApi(transport: ApiTransport) {
         { enabled },
         { handleError: false },
       ),
-    getBackendConnection: (name: AgentBackendId): Promise<BackendConnectionState> =>
-      getJson<BackendConnectionState>(`/api/backend/${encodeURIComponent(name)}/connection`),
     getBackendRuntime: (name: string, cliPath?: string): Promise<BackendRuntimeInfo> =>
       getJson<BackendRuntimeInfo>(
         `/api/backend/${encodeURIComponent(name)}/runtime${cliPath === undefined ? '' : `?cli_path=${encodeURIComponent(cliPath)}`}`,

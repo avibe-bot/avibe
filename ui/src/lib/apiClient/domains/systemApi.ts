@@ -1,23 +1,21 @@
 import type { UpdateControlRequest } from '../../../components/update/types';
-import { apiFetch, withApiDeadline } from '../../apiFetch';
+import { apiFetch } from '../../apiFetch';
 import { blockBootSessionRecording, settleSignOutBootSession } from '../../bootSession';
 import { forgetLocalSnapshots } from '../../localSnapshots';
 import type { SessionInfo } from '../../sessionInfo';
-import { getExistingWebPushSubscription, getWebPushDeviceId } from '../../webPush';
 import { ApiError, type ApiTransport } from '../transport';
 import type {
   DesktopRemoteUpdateResult,
   LogEntry,
   LogSource,
-  RemoteAccessStatus,
   StorageSlimCompactActionResult,
   StorageSlimOnlineActionResult,
   StorageSlimOnlineJob,
   StorageSlimStatusResponse,
   UpdateControlResult,
   UpgradeResult,
-  VersionInfo,
 } from '../types';
+import { createInitialSystemApi } from './initialCoreApi';
 
 export type SystemApiDeps = {
   transport: ApiTransport;
@@ -27,12 +25,12 @@ export type SystemApiDeps = {
 export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
   const {
     getJson,
-    getCachedJson,
     requestJson,
     postJson,
   } = transport;
 
   return {
+    ...createInitialSystemApi({ transport, readAuthSession }),
     doctor: (options: { deep?: boolean } = {}) =>
       postJson('/api/doctor', options.deep ? { deep: true } : {}),
     getStorageSlimStatus: async (
@@ -142,18 +140,6 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
         '/api/logs',
         source ? { lines, source } : { lines },
       ),
-    getVersion: (
-      options?: { cache?: boolean; background?: boolean; signal?: AbortSignal },
-    ): Promise<VersionInfo> => (options?.background
-      ? withApiDeadline(10_000, options.signal, async (signal) => {
-        const response = await apiFetch('/api/version', { signal });
-        // Reconnect failures belong to the update status, not repeated toasts.
-        if (!response.ok) throw new ApiError('Version read unavailable', response.status, null);
-        const payload = await response.json();
-        if (typeof payload?.current !== 'string') throw new Error('Invalid version response');
-        return payload as VersionInfo;
-      })
-      : getCachedJson<VersionInfo>('/api/version', 10_000, options)),
     requestDesktopUpdate: async (
       targetVersion: string,
       options?: { confirmInterrupt?: boolean },
@@ -229,9 +215,6 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
       getJson('/api/browse/favorites'),
     browseMkdir: (path: string): Promise<{ path: string }> =>
       postJson<{ path: string }>('/api/browse/mkdir', { path }),
-    remoteAccessStatus: (): Promise<RemoteAccessStatus> =>
-      getJson<RemoteAccessStatus>('/api/remote-access/status'),
-    getAuthSession: (): Promise<SessionInfo> => readAuthSession(),
     signOut: async (): Promise<{ ok: boolean }> => {
       // Before the request, so a failed logout leaves nothing of this reader on
       // the device: no boot session for the next cold start (and no guard check
@@ -241,13 +224,20 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
       try {
         await forgetLocalSnapshots();
         let endpoint: string | undefined;
+        let deviceId: string | undefined;
         try {
-          endpoint = (await getExistingWebPushSubscription())?.endpoint;
+          const webPush = await import('../../webPush');
+          try {
+            endpoint = (await webPush.getExistingWebPushSubscription())?.endpoint;
+          } catch {
+            // Logout remains authoritative when Push APIs are unavailable.
+          }
+          deviceId = await webPush.getWebPushDeviceId();
         } catch {
-          // Logout remains authoritative when Push APIs are unavailable.
+          // Logout remains authoritative if the webPush chunk cannot load.
         }
         return await postJson<{ ok: boolean }>('/auth/logout', {
-          device_id: await getWebPushDeviceId(),
+          ...(deviceId ? { device_id: deviceId } : {}),
           ...(endpoint ? { endpoint } : {}),
         });
       } finally {

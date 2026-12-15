@@ -91,7 +91,7 @@ describe('WebPushReconciler', () => {
     render(<WebPushReconciler />);
     reactivate?.();
 
-    expect(reconcile.reconcileWebPush).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(reconcile.reconcileWebPush).toHaveBeenCalledTimes(2));
     expect(underlying).toHaveBeenCalledOnce();
     release?.();
   });
@@ -129,7 +129,7 @@ describe('WebPushReconciler', () => {
       expect(reconcile.restoreWebPushAfterBinding).toHaveBeenCalledWith(api);
 
       reactivate?.();
-      expect(reconcile.restoreWebPushAfterBinding).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(reconcile.restoreWebPushAfterBinding).toHaveBeenCalledTimes(2));
       // The full reconcile stays the notification control's: nothing else changes here.
       expect(reconcile.reconcileWebPush).not.toHaveBeenCalled();
     });
@@ -147,7 +147,7 @@ describe('WebPushReconciler', () => {
       expect(reconcile.restoreWebPushAfterBinding).not.toHaveBeenCalled();
 
       reactivate?.();
-      expect(reconcile.restoreWebPushAfterBinding).toHaveBeenCalledOnce();
+      await waitFor(() => expect(reconcile.restoreWebPushAfterBinding).toHaveBeenCalledOnce());
     });
 
     it.each([
