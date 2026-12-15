@@ -108,6 +108,8 @@ def claude_settings_paths(home: Path | None, projects: tuple[Path, ...]) -> tupl
 
 
 def opencode_config_paths(home: Path | None, projects: tuple[Path, ...]) -> tuple[Path, ...]:
+    from modules.agents.opencode.credentials import PROJECT_CONFIG_NAMES
+
     candidates = get_opencode_config_paths(home)
     if home is None:
         config_home = os.environ.get("XDG_CONFIG_HOME")
@@ -119,10 +121,7 @@ def opencode_config_paths(home: Path | None, projects: tuple[Path, ...]) -> tupl
     paths = [path for candidate in candidates for path in (candidate, candidate.with_suffix(".jsonc"))]
     if home is None and os.environ.get("OPENCODE_CONFIG"):
         paths.append(Path(os.environ["OPENCODE_CONFIG"]).expanduser())
-    paths.extend(
-        root / name for root in projects
-        for name in ("opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc")
-    )
+    paths.extend(root / name for root in projects for name in PROJECT_CONFIG_NAMES)
     return tuple(dict.fromkeys(path.absolute() for path in paths))
 
 
