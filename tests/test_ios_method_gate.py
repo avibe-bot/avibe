@@ -195,6 +195,28 @@ def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_d
     assert rc_with_new['unreviewed_gating'] == [new]
 
 
+def test_ios_ci_timing_weights_stay_aligned_across_manifests_and_balance_rc_shards():
+    """reviewed-tests.tsv and rc-candidate-set.tsv keep identical median_s weights and balance RC shards."""
+    reviewed_seconds = {
+        f'{t}/{c}/{m}': sec
+        for t, c, m, _cat, sec, _why in rows(DATA / 'reviewed-tests.tsv', 'target class method category median_s why')
+    }
+    rc_seconds = {
+        f'{t}/{c}/{m}': sec
+        for t, c, m, _bucket, sec, _ev in rows(DATA / 'rc-candidate-set.tsv', 'target class method bucket median_s evidence')
+    }
+    mismatches = {m: (reviewed_seconds.get(m), sec) for m, sec in rc_seconds.items() if reviewed_seconds.get(m) != sec}
+    assert mismatches == {}
+
+    p = Policy.load()
+    assert all(m in p.tenths and p.tenths[m] >= 0 for m in p.rc_methods)
+    rc = p.select(current_catalog(p), [], 'workflow_dispatch', 'rc')
+    assert max(rc['estimated_tenths']) - min(rc['estimated_tenths']) <= 2
+    shard_of = {m: idx for idx, shard in enumerate(rc['shards']) for m in shard}
+    top4 = sorted(p.rc_methods, key=lambda m: (-p.tenths[m], m))[:4]
+    assert len({shard_of[m] for m in top4}) == 4
+
+
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     """Dormant shipping-flag guard: real Swift flags vs actual RC selection (Linux-executable)."""
     from ios.scripts.method_gate_plan import read_swift_shipping_flag
