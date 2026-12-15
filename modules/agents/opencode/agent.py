@@ -109,6 +109,7 @@ from .server import (
     OpenCodeRuntimeConfigInvalidError,
     list_session_messages,
     native_part_id_for_attempt,
+    writes_stable_v1_message_id,
     other_runtimes_live_records,
 )
 from .session import (
@@ -2198,6 +2199,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             processing_indicator[_PROTOCOL_SNAPSHOT_KEY] = getattr(
                 server, "protocol", PROTOCOL_V1
             )
+
+            if start_attempt_id and writes_stable_v1_message_id(server):
+                processing_indicator["opencode_stable_start_id"] = True
 
             await server.mark_run_active(session_id)
             run_registered = True

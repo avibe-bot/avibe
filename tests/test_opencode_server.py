@@ -488,6 +488,19 @@ class OpenCodeServerTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+        for version in ("1.18.14", "1.18.15", "1.19.6", "1.19.7", None):
+            manager.binary_version = version
+            await manager.prompt_async(
+                session_id="ses-1", directory="/tmp/work", text="hello",
+                attempt_id="atm_1234567890abcdef1234567890abcdef",
+            )
+            sent = fake_session.posts[-1]["json"]
+            self.assertEqual(sent["parts"], body["parts"])
+            if version == "1.19.6":
+                self.assertEqual(sent["messageID"], "msg_1234567890abcdef1234567890abcdef")
+            else:
+                self.assertNotIn("messageID", sent)
+
     def test_durable_attempt_maps_to_opencode_part_evidence(self):
         attempt_id = delivery_store.new_attempt_id()
 
