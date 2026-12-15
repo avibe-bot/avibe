@@ -1,20 +1,22 @@
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { RotateCcw, Trash2 } from 'lucide-react';
+import { Loader2, RotateCcw, Trash2 } from 'lucide-react';
 import clsx from 'clsx';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import { Button } from '../ui/button';
+import { isUnconfirmedRow } from '../../lib/unconfirmedRow';
 import { transcriptRowKey } from './usePendingSends';
 import { QueuedAttachmentGroup, QueuedAttachmentSheet } from './QueuedAttachments';
 
 // ui/design: chat/queue-unconfirmed — a message the person typed into a running Turn whose
-// delivery Avibe never learned the outcome of, after that Turn ended. The row stays until the
+// delivery Avibe has no receipt for. While that Turn may still take it the row reads as sending, with
+// nothing to do. Once the Turn has ended and the delivery is still unconfirmed, the row stays until the
 // person acts: Send again sends it as a new message, Remove drops it. Avibe never sends it itself.
-// It is not part of the queue (it holds nothing back), so it is drawn apart from the queue strip,
-// on the same surface, with no header.
+// Neither is part of the queue proper, so they are drawn apart from the queue strip, on the same
+// surface, with no header.
 
-const UnconfirmedRow: React.FC<{
+const SteerRow: React.FC<{
   item: WorkbenchMessage;
   onSendAgain: (item: WorkbenchMessage) => void;
   onRemove: (id: string) => void;
@@ -23,6 +25,7 @@ const UnconfirmedRow: React.FC<{
   const [expanded, setExpanded] = useState(false);
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const textRef = useRef<HTMLParagraphElement>(null);
+  const ended = isUnconfirmedRow(item);
   const attachments = readMessageAttachments(item.content);
   // A message of files alone: the first file names it, as in the queue strip.
   const words = item.text?.trim()
@@ -42,7 +45,7 @@ const UnconfirmedRow: React.FC<{
   };
   return (
     <div
-      data-unconfirmed-row="true"
+      data-unconfirmed-row={ended ? 'true' : 'sending'}
       className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 rounded-xl border border-cyan/25 bg-cyan/[0.04] px-3.5 py-3 backdrop-blur-xl md:gap-y-0.5 md:py-2.5"
     >
       <p
@@ -64,11 +67,18 @@ const UnconfirmedRow: React.FC<{
       >
         {words}
       </p>
-      <span role="status" className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:text-[11.5px]">
-        <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
-        <span className="min-w-0">{t('chat.queue.unconfirmed.status')}</span>
-      </span>
-      <span className="flex shrink-0 items-center gap-1 md:col-start-2 md:row-span-2 md:row-start-1">
+      {ended ? (
+        <span role="status" className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:col-start-1 md:row-start-2 md:text-[11.5px]">
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
+          <span className="min-w-0">{t('chat.queue.unconfirmed.status')}</span>
+        </span>
+      ) : (
+        <span role="status" className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted md:col-start-1 md:row-start-2 md:text-[11.5px]">
+          <Loader2 aria-hidden className="size-3 shrink-0 animate-spin" />
+          <span className="min-w-0">{t('chat.pendingSend.sending')}</span>
+        </span>
+      )}
+      {ended && <span className="flex shrink-0 items-center gap-1 md:col-start-2 md:row-span-2 md:row-start-1">
         <Button
           type="button"
           variant="text"
@@ -91,7 +101,7 @@ const UnconfirmedRow: React.FC<{
         >
           <Trash2 className="size-3.5" aria-hidden="true" />
         </Button>
-      </span>
+      </span>}
       {attachments.length > 0 && (
         <div className="col-span-2 flex flex-wrap items-center gap-2">
           <QueuedAttachmentGroup
@@ -107,7 +117,7 @@ const UnconfirmedRow: React.FC<{
   );
 };
 
-/** Typed messages whose delivery stayed unconfirmed after their Turn ended, one row each. */
+/** Typed messages without a delivery receipt, one row each: sending while their Turn may still take them, unconfirmed once it ended. */
 export const UnconfirmedRows: React.FC<{
   rows: WorkbenchMessage[];
   onSendAgain: (item: WorkbenchMessage) => void;
@@ -118,7 +128,7 @@ export const UnconfirmedRows: React.FC<{
     <div className="motion-appear shrink-0 px-4 pb-2 md:px-8">
       <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-2">
         {rows.map((item) => (
-          <UnconfirmedRow key={transcriptRowKey(item)} item={item} onSendAgain={onSendAgain} onRemove={onRemove} />
+          <SteerRow key={transcriptRowKey(item)} item={item} onSendAgain={onSendAgain} onRemove={onRemove} />
         ))}
       </div>
     </div>

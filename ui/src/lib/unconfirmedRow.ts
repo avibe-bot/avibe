@@ -5,6 +5,9 @@ import type { MentionReference } from './mentions';
 /** The server's marker for a typed message whose Turn ended with its delivery unconfirmed. */
 export const isUnconfirmedRow = (row: WorkbenchMessage) => row.unconfirmed === true;
 
+/** A steer whose receipt is not known yet: drawn as sending, with nothing to do. */
+export const isSendingRow = (row: WorkbenchMessage) => row.state === 'reconciling_steer';
+
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 /** What Send again sends: the row's words, files and mentions, as the composer would send them. */

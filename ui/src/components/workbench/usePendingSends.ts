@@ -43,8 +43,8 @@ const CLIENT_MESSAGE_ID = 'client_message_id';
 export type PendingSendPlace = 'transcript' | 'queue' | 'undecided';
 
 /** Delivery states of a message the server is steering into the running turn. A steer whose
- *  receipt is unknown (`reconciling_steer`) stays in the queue strip, which says it could not be
- *  confirmed: drawn in the transcript it would look accepted. */
+ *  receipt is unknown (`reconciling_steer`) stays out of the transcript, in the sending row above the
+ *  composer: drawn in the transcript it would look accepted. */
 export const STEERING_STATES: ReadonlySet<string> = new Set(['pending_steer', 'steering']);
 const isUserSteering = (row: WorkbenchMessage) => (
   STEERING_STATES.has(String(row.state ?? '')) && (row.source ?? row.author) === 'user'

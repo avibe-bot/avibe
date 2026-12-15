@@ -91,7 +91,7 @@ import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueueAndActivity';
 import { UnconfirmedRows } from './ChatUnconfirmedRows';
-import { isUnconfirmedRow, resendParts } from '../../lib/unconfirmedRow';
+import { isSendingRow, isUnconfirmedRow, resendParts } from '../../lib/unconfirmedRow';
 import { ChatHeaderBar, ChatRoutePicker, Compose, type TitleFieldHandle } from './ChatHeaderAndCompose';
 import { MAX_RETAINED_MESSAGES, OLDER_PAGE_SIZE, Transcript } from './ChatTranscript';
 import { ChatMissing, MessageRow, ThinkingBubble, type MessageRowProps } from './ChatMessageRow';
@@ -1102,11 +1102,16 @@ export const ChatPage: React.FC = () => {
   // Send-while-busy queue (messages sent while a turn runs, shown above the
   // composer) + the loaded draft to seed the composer with.
   const [queue, setQueue] = useState<WorkbenchMessage[]>([]);
-  // What the server holds apart from the queue proper: typed messages whose delivery stayed
-  // unconfirmed after their Turn ended. They hold nothing back, so nothing below treats them as queued.
+  // What the server holds apart from the queue proper: typed messages whose delivery stayed unconfirmed
+  // after their Turn ended. They hold nothing back, so nothing below treats them as queued. (Rows still
+  // being steered in, with no receipt yet, stay in the queue for its controls, but are drawn in the same
+  // place as those.)
   const heldQueue = useMemo(() => queue.filter((row) => !isUnconfirmedRow(row)), [queue]);
   const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const unconfirmedRows = useMemo(() => queue.filter((row) => isUnconfirmedRow(row) && !resendingIds.has(row.id)), [queue, resendingIds]);
+  const unconfirmedRows = useMemo(
+    () => queue.filter((row) => (isUnconfirmedRow(row) || isSendingRow(row)) && !resendingIds.has(row.id)),
+    [queue, resendingIds],
+  );
   const [sendingQueueNow, setSendingQueueNow] = useState(false);
   // Each send-now invocation owns its completion state. A request can survive
   // navigation away and back to the same session, so the session id alone is
@@ -4474,9 +4479,10 @@ export const ChatPage: React.FC = () => {
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
   // change: Send now still acts on the real queue head.
+  const strip = stripRows.filter((row) => !isSendingRow(row));
   const shownQueueRows = details.harnessMessages
-    ? stripRows
-    : stripRows.filter((row) => chatRowKind(row).kind !== 'harness');
+    ? strip
+    : strip.filter((row) => chatRowKind(row).kind !== 'harness');
 
   return (
     // Fill the viewport so the transcript is the only scrolling region and

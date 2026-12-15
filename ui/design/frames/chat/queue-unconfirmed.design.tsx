@@ -1,5 +1,5 @@
 // A message typed into a running Turn whose delivery Avibe could not confirm, drawn by the shipped ChatPage. While
-// the Turn still runs the queue strip keeps its own look (the reply may still show it). Once the Turn has ended and the
+// the Turn still runs it reads as being sent (发送中…), nothing to do. Once the Turn has ended and the
 // delivery is still unconfirmed, the message is one row on the queue strip's surface: the person's words, 「未确认送达」,
 // and two actions, 再发一次 and 删除. Avibe never sends it again by itself, and the row holds nothing back.
 // Both languages: `npm run design:shot -- chat/queue-unconfirmed --lang en`.
@@ -43,10 +43,10 @@ const PHONE = { width: 390, height: 844 };
 const base = { status: 'shipped' as const, route: chatRoute() };
 
 const designFrames = frames([
-  { ...base, ...DESKTOP, name: 'desktop-running', title: '桌面 · 这一轮还在跑：排队区照旧', fixtures: running, render: chatDesktop },
+  { ...base, ...DESKTOP, name: 'desktop-running', title: '桌面 · 这一轮还在跑：显示「发送中…」，什么都不用做', fixtures: running, render: chatDesktop },
   { ...base, ...DESKTOP, name: 'desktop-ended', title: '桌面 · 这一轮结束了、仍未确认送达：再发一次，或删除', fixtures: ended(), render: chatDesktop },
   { ...base, ...DESKTOP, name: 'desktop-ended-files', title: '桌面 · 带附件', fixtures: ended([withFile]), render: chatDesktop },
-  { ...base, ...PHONE, name: 'phone-running', title: '手机 · 这一轮还在跑：排队区照旧', fixtures: running, render: chatPhone },
+  { ...base, ...PHONE, name: 'phone-running', title: '手机 · 这一轮还在跑：显示「发送中…」，什么都不用做', fixtures: running, render: chatPhone },
   { ...base, ...PHONE, name: 'phone-ended', title: '手机 · 这一轮结束了、仍未确认送达：再发一次，或删除', fixtures: ended(), render: chatPhone },
 ]);
 

@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Info, Loader2, MapPin, MessageSquareQuote, Terminal, Undo2, X } from 'lucide-react';
+import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Terminal, Undo2, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
@@ -520,12 +520,11 @@ export const QueueStrip: React.FC<{
   const noModel = retryRequired && held.every((item) => NO_MODEL_RETRY_REASONS.has(String(item.retry_reason)));
   const offerModels = noModel && held.every((item) => item.retry_reason === 'model_supply_refusal');
   const headFenced = isQueueDeliveryFenced(queue[0]);
-  const reconciling = queue[0].state === 'reconciling_steer';
   const busy = sendingNow || headFenced;
   // Rows still being sent are not the server's yet: with nothing else there,
   // there is nothing to send now.
   const nothingQueued = queue.every((item) => pendingIds.has(item.id));
-  const buttonBusy = sendingNow || (headFenced && !reconciling);
+  const buttonBusy = sendingNow || headFenced;
   const waiting = rows.some((item) => !isQueueDeliveryFenced(item));
   const title = retryRequired
     ? t(noModel ? 'chat.queue.waitingForModel' : 'chat.queue.retryRequired', { count: rows.length })
@@ -553,12 +552,8 @@ export const QueueStrip: React.FC<{
           >
             {busy ? (
               <>
-                {reconciling ? (
-                  <Info className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                )}
-                {t(reconciling ? 'chat.queue.confirmingNow' : 'chat.queue.sendingNow')}
+                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                {t('chat.queue.sendingNow')}
               </>
             ) : (
               t('chat.queue.sendNow')
@@ -566,9 +561,6 @@ export const QueueStrip: React.FC<{
           </Button>
           </span>
         </div>
-        {reconciling && (
-          <p role="status" className="px-1 pb-1.5 text-[11px] text-muted">{t('chat.queue.sendReconciling')}</p>
-        )}
         {retryRequired && (
           <p className="px-1 pb-1.5 text-[11px] text-muted">
             {t(agentUnavailable

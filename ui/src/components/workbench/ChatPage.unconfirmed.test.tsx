@@ -281,6 +281,26 @@ afterEach(async () => {
 
 const sendsAgain = () => screen.getByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ });
 
+describe('a steer without a receipt yet', () => {
+  it('is drawn as sending, with nothing to press and no queue strip', async () => {
+    mount([row('s1', { state: 'reconciling_steer' })]);
+
+    await screen.findByText('also add the concurrency limits');
+    expect(screen.getByText('chat.pendingSend.sending')).toBeTruthy();
+    expect(document.querySelector('[data-unconfirmed-row="sending"]')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.unconfirmed.sendAgain' })).toBeNull();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
+  });
+
+  it('keeps Send now busy while it is the head of a queue with followers', async () => {
+    mount([row('s1', { state: 'reconciling_steer' }), row('q1', { text: 'next step' })]);
+
+    await screen.findByText('next step');
+    expect((screen.getByRole('button', { name: 'chat.queue.sendingNow' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
 describe('an unconfirmed typed message', () => {
   it('is one row with its words, the status and two actions, apart from the queue', async () => {
     mount([unconfirmed({ content: { attachments: files } })]);
