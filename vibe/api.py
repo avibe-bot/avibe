@@ -17751,6 +17751,25 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
                     "provider_id": pid,
                     "message": auth_result.get("message") or "Provider auth removal failed",
                 }
+            if (
+                has_v2_creds
+                and auth_result.get("ok")
+                and not auth_result.get("removed", True)
+                and await asyncio.to_thread(
+                    _has_active_v2_opencode_credential,
+                    pid,
+                    include_any_active=False,
+                    strict=True,
+                )
+            ):
+                return {
+                    "ok": False,
+                    "provider_id": pid,
+                    "message": backend_t(
+                        "command.setup.opencodeDisconnectUnconfirmed",
+                        _configured_backend_language(),
+                    ),
+                }
         await asyncio.to_thread(
             remove_opencode_custom_provider,
             pid,
@@ -18115,11 +18134,7 @@ async def _save_opencode_provider_auth_async(
         logger.warning("OpenCode auth preflight failed for %s: %s", provider_id, exc)
         return {
             "ok": False,
-            "message": backend_t(
-                "command.setup.opencodeUnavailable",
-                _configured_backend_language(),
-                detail=str(exc),
-            ),
+            "message": backend_t("command.setup.opencodeUnavailable", _configured_backend_language()),
         }
 
     try:
@@ -18348,9 +18363,15 @@ async def _delete_opencode_provider_auth_async(provider_id: str) -> dict:
         lease = await _opencode_lease("provider auth removal")
     except Exception as exc:
         logger.warning("No OpenCode generation to remove %s auth: %s", provider_id, exc)
-        return {"ok": False, "message": f"OpenCode is unavailable: {exc}"}
+        return {
+            "ok": False,
+            "message": backend_t("command.setup.opencodeUnavailable", _configured_backend_language()),
+        }
     if lease is None:
-        return {"ok": False, "message": "OpenCode is disabled in V2Config"}
+        return {
+            "ok": False,
+            "message": backend_t("command.setup.opencodeDisabled", _configured_backend_language()),
+        }
     try:
         removed = await lease.server.remove_provider_auth(provider_id)
     except OpenCodeSharedIntegrationError as exc:
@@ -18443,6 +18464,23 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             result = await _delete_opencode_provider_auth_async(pid)
             if result.get("ok"):
                 removed_auth = bool(result.get("removed", True))
+                if (
+                    has_v2_creds
+                    and not removed_auth
+                    and await asyncio.to_thread(
+                        _has_active_v2_opencode_credential,
+                        pid,
+                        include_any_active=False,
+                        strict=True,
+                    )
+                ):
+                    return {
+                        "ok": False,
+                        "message": backend_t(
+                            "command.setup.opencodeDisconnectUnconfirmed",
+                            _configured_backend_language(),
+                        ),
+                    }
             elif result.get("shared_integration") and has_config_key:
                 # Removing this alias's own opencode.json key must not revoke another provider's shared integration.
                 result = {"ok": True}

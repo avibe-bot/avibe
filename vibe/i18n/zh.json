@@ -1104,7 +1104,8 @@
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新地址和 API 密钥。",
       "opencodeCleanupFailed": "OpenCode 已保存新设置，但无法确认旧登录是否已移除。请检查供应商配置后再重试。",
       "opencodeDisabled": "OpenCode 当前在配置中已禁用。",
-      "opencodeUnavailable": "OpenCode 当前不可用：{detail}",
+      "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
+      "opencodeDisconnectUnconfirmed": "无法确认 OpenCode 已移除当前登录，请检查供应商状态后重试。",
       "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"

@@ -1414,7 +1414,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         canonical_builtin_ids.add(iid)
                     if isinstance(item.get("connections"), list) and item.get("connections"):
                         connected_integration_ids.add(iid)
-                    if runtime_ids or not loaded_provider_list or iid in canonical_builtin_ids:
+                    if runtime_ids or not loaded_provider_list or iid in canonical_builtin_ids or iid in connected_integration_ids:
                         _register(iid, iid)
         except OpenCodeV2CredentialReadError:
             raise
@@ -1556,8 +1556,10 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         for cred in creds:
             if (
                 not isinstance(cred, dict)
-                or not str(cred.get("id") or "").strip()
-                or not str(cred.get("integrationID") or "").strip()
+                or not isinstance(cred.get("id"), str)
+                or not cred["id"].strip()
+                or not isinstance(cred.get("integrationID"), str)
+                or not cred["integrationID"].strip()
             ):
                 raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/credential entry")
         if pid not in provider_to_integration:
@@ -1565,17 +1567,29 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 raise OpenCodeV2CredentialReadError(
                     f"Cannot verify OpenCode V2 integration mapping for '{pid}' while credentials are present"
                 )
+            db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
+            if any(row.get("active") for row in db_rows):
+                raise OpenCodeV2CredentialReadError(
+                    f"OpenCode V2 /api/credential returned empty while opencode.db still has active credentials for '{pid}'"
+                )
             return False
         integration_id = provider_to_integration[pid]
         siblings = list(integration_to_providers.get(integration_id) or [pid])
         matching_cred_ids = [
-            str(cred.get("id") or "").strip()
+            cred["id"].strip()
             for cred in creds
-            if isinstance(cred, dict)
-            and str(cred.get("integrationID") or "").strip() == integration_id
-            and str(cred.get("id") or "").strip()
+            if cred["integrationID"].strip() == integration_id
         ]
         if not matching_cred_ids:
+            if not creds:
+                db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
+                if any(
+                    row.get("active") and str(row.get("integration_id") or "").strip() == integration_id
+                    for row in db_rows
+                ):
+                    raise OpenCodeV2CredentialReadError(
+                        f"OpenCode V2 /api/credential returned empty while opencode.db still has an active login for '{integration_id}'"
+                    )
             return False
         other_siblings = [s for s in siblings if s != pid]
         if pid != integration_id and other_siblings:

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit, urlunsplit
 from modules.agents.catalog import NativeCliBackend, display_name_for_backend
 from typing import Any, Awaitable, Callable, Collection, Iterator, Literal, Mapping, Optional, Protocol, cast
 
@@ -1069,12 +1069,79 @@ def _opencode_plaintext_key(value: object) -> Optional[str]:
     return candidate
 
 
+def _collect_opencode_config_secrets(*blocks: dict) -> set[str]:
+    """Collect plaintext API keys and header tokens from raw OpenCode provider blocks (including blocked entries)."""
+    found: set[str] = set()
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        for pcfg in block.values():
+            if not isinstance(pcfg, dict):
+                continue
+            header_maps: list[object] = [pcfg.get("headers")]
+            for skey in ("options", "settings"):
+                opts = pcfg.get(skey)
+                if not isinstance(opts, dict):
+                    continue
+                key_val = _opencode_plaintext_key(opts.get("apiKey"))
+                if key_val:
+                    found.add(key_val)
+                header_maps.append(opts.get("headers"))
+            for hmap in header_maps:
+                if not isinstance(hmap, dict):
+                    continue
+                for hval in hmap.values():
+                    if not isinstance(hval, str):
+                        continue
+                    stripped = hval.strip()
+                    if not stripped:
+                        continue
+                    found.add(stripped)
+                    parts = stripped.split()
+                    if len(parts) >= 2 and parts[-1]:
+                        found.add(parts[-1])
+    return found
+
+
+_SAFE_REVIEW_URL_SEGMENTS = frozenset({
+    "v1", "v1beta", "v2", "v3", "v4", "api", "openai", "anthropic", "google",
+    "gemini", "deepseek", "openrouter", "compat", "compatible", "compatible-mode",
+    "chat", "completions", "responses", "messages", "models", "embeddings",
+    "llm", "ai", "proxy", "gateway", "relay", "router", "coding", "paas",
+})
+
+
+def _mask_review_url_path_tokens(url: str) -> str:
+    """Keep origin and known safe API route components in public review URLs; mask unknown segments."""
+    if not url:
+        return url
+    parsed = urlsplit(url)
+    if not parsed.path or parsed.path == "/":
+        return url
+    segments = parsed.path.split("/")
+    changed = False
+    for idx, seg in enumerate(segments):
+        if not seg:
+            continue
+        if unquote(seg).lower() not in _SAFE_REVIEW_URL_SEGMENTS:
+            segments[idx] = "***"
+            changed = True
+    if not changed:
+        return url
+    return urlunsplit((parsed.scheme, parsed.netloc, "/".join(segments), "", ""))
+
+
 def _review_opencode_destinations(
-    items: list[NativeMigrationItem], v2_providers: set[str], auth_entries: dict,
+    items: list[NativeMigrationItem],
+    v2_providers: set[str],
+    auth_entries: dict,
+    extra_secrets: set[str] | None = None,
 ) -> Iterator[NativeMigrationItem]:
     # Review V2 destinations and any same-name V1 grant individually. An
     # auth-only V1 grant still targets its own builtin/catalog endpoint.
     secrets = {item.secret for item in items if item.secret}
+    if extra_secrets:
+        secrets.update(extra_secrets)
     secrets.update(
         key for entry in auth_entries.values()
         if isinstance(entry, dict) and (key := _opencode_plaintext_key(entry.get("key")))
@@ -1093,14 +1160,15 @@ def _review_opencode_destinations(
                 secret in decoded if len(secret) > 4 else secret in decoded.split("/") for secret in secrets
             ):
                 raise ValueError
+            display_destination = _mask_review_url_path_tokens(destination)
         except ValueError:
             yield replace(
-                item, proposed_action="reauth", selected=False, secret=None, base_url=None,
+                item, proposed_action="reauth", selected=False, secret=None, base_url=None, review_url=None,
                 notes_key="settings.models.migration.blocked.config",
             )
             continue
         yield replace(
-            item, selected=False, review_url=destination or None,
+            item, selected=False, review_url=display_destination or None,
             id=f"mig_{_stable_suffix(item.id, 'review-destination')}",
         )
 
@@ -1126,6 +1194,7 @@ def _opencode_items(
     provider_catalog = _load_opencode_provider_catalog(persisted)
     v1_providers: set[str] = set()
     v2_providers: set[str] = set()
+    config_secrets: set[str] = set()
     for path in opencode_config_paths(home, project_roots):
         if path in persisted.problems:
             items.append(_blocked_item(
@@ -1143,6 +1212,7 @@ def _opencode_items(
                 "opencode", str(path), source_paths=(str(path),), config_blocker=True,
             ))
             continue
+        config_secrets.update(_collect_opencode_config_secrets(provider_configs, v2_provider_configs))
         v1_providers.update(provider_configs)
         relevant_auth = {key: value for key, value in auth_entries.items() if key in provider_configs}
         items.extend(_opencode_candidates(
@@ -1163,7 +1233,7 @@ def _opencode_items(
         persisted=persisted, auth_path=opencode_auth_path(home),
     )
     items = list(_review_opencode_destinations(
-        [*items, *auth_items], v2_providers, auth_entries,
+        [*items, *auth_items], v2_providers, auth_entries, extra_secrets=config_secrets,
     ))
     from modules.agents.opencode.v2_client import (
         OpenCodeV2CredentialReadError,

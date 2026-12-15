@@ -474,3 +474,102 @@ def test_mh_mig_005_relay_opt_in_leaves_legacy_auth_native(monkeypatch, tmp_path
     assert json.loads(path.read_text())["providers"]["openai"] == {}
     [remaining] = service.migration_scan()["items"]
     assert remaining["source_paths"] == [str(auth)] and not remaining.get("base_url")
+
+
+def test_migration_cleanup_preserves_unselected_v1_and_retained_v2_db_base_url(monkeypatch, tmp_path) -> None:
+    """Contract: Selecting auth.json Y@A and V2 X@B with cleanup must not erase unselected V1 X@A,
+    and cleaning a static V2 key must keep baseURL when opencode.db retains an active same-ID login.
+    Regression: PR #5498 comment 7722427073 item 1.
+    Gap: Earlier cleanup keyed carried_opencode without section and omitted opencode.db from retained_auth.
+    """
+    import sqlite3
+
+    home = tmp_path / "home"
+    _isolate_native_home(monkeypatch, home)
+    path = home / ".config" / "opencode" / "opencode.json"
+    auth = home / ".local" / "share" / "opencode" / "auth.json"
+    db_path = home / ".local" / "share" / "opencode" / "opencode.db"
+    _write(
+        path,
+        json.dumps(
+            {
+                "provider": {"openai": {"options": {"apiKey": "key-X-shared", "baseURL": "https://a.example/v1"}}},
+                "providers": {"openai": {"settings": {"apiKey": "key-X-shared", "baseURL": "https://b.example/v1"}}},
+            }
+        ),
+    )
+    _write(auth, json.dumps({"openai": {"type": "api", "key": "key-Y-auth"}}))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_oai', 'openai', 1)")
+    conn.commit()
+    conn.close()
+
+    service, _store, _adapter = _service(tmp_path, migration_home=home)
+    scan_items = service.migration_scan()["items"]
+    # Select auth.json Y@A (masked key-Y) and V2 X@B (base_url https://b.example/v1); leave V1 X@A unselected.
+    pick_y_a = [
+        it for it in scan_items
+        if it.get("proposed_action") == "import"
+        and it.get("base_url") == "https://a.example/v1"
+        and "Y" in str(it.get("masked_credential") or "")
+    ]
+    pick_x_b = [
+        it for it in scan_items
+        if it.get("proposed_action") == "import"
+        and it.get("base_url") == "https://b.example/v1"
+    ]
+    assert len(pick_y_a) == 1 and len(pick_x_b) == 1
+    assert asyncio.run(service.migration_apply([pick_y_a[0]["id"], pick_x_b[0]["id"]], clean_api_keys=True))["applied"] == 2
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    # Unselected V1 X@A (key AND URL) MUST survive intact.
+    assert saved["provider"]["openai"]["options"] == {"apiKey": "key-X-shared", "baseURL": "https://a.example/v1"}
+    # V2 static key was removed, while baseURL stays for the retained opencode.db login.
+    assert saved["providers"]["openai"]["settings"] == {"baseURL": "https://b.example/v1"}
+
+
+def test_migration_scan_masks_blocked_v1_secrets_and_path_relay_tokens(monkeypatch, tmp_path) -> None:
+    """Contract: Blocked V1 options.apiKey/headers values are treated as secrets and opaque path-only
+    relay segments (including short tokens) are masked in public scan base_url before user confirmation.
+    Regression: PR #5498 comment 7722427073 item 2.
+    Gap: Earlier scan only gathered secrets from non-blocked items and emitted path tokens verbatim.
+    """
+    home = tmp_path / "home"
+    _isolate_native_home(monkeypatch, home)
+    path = home / ".config" / "opencode" / "opencode.json"
+    _write(
+        path,
+        json.dumps(
+            {
+                "provider": {
+                    "blocked-hdr": {
+                        "options": {
+                            "apiKey": "blocked-secret-val",
+                            "headers": {"Authorization": "Bearer hdr-secret-tok"},
+                            "baseURL": "https://v1.example/v1",
+                        }
+                    }
+                },
+                "providers": {
+                    "openai": {
+                        "settings": {"baseURL": "https://relay.example/blocked-secret-val/v1"}
+                    },
+                    "anthropic": {
+                        "settings": {"baseURL": "https://relay.example/hdr-secret-tok/v1"}
+                    },
+                    "deepseek": {
+                        "settings": {"baseURL": "https://relay.example/t/a9b2c/v1"}
+                    },
+                },
+            }
+        ),
+    )
+    service, _store, _adapter = _service(tmp_path, migration_home=home)
+    scan_items = service.migration_scan()["items"]
+    serialized = json.dumps(scan_items)
+    assert "blocked-secret-val" not in serialized
+    assert "hdr-secret-tok" not in serialized
+    assert "a9b2c" not in serialized
+    assert any(it.get("base_url") == "https://relay.example/***/***/v1" for it in scan_items)

@@ -1342,17 +1342,31 @@ async def test_v2_credential_metadata_strict_fails_closed_for_delete_picker_and_
         "bad_credential_entry_null",
         "bad_credential_entry_missing_iid",
         "bad_credential_entry_missing_id",
+        "bad_credential_entry_non_string_id",
+        "empty_credentials_while_db_active",
         "missing_mapping_with_creds",
     ],
 )
-async def test_v2_remove_provider_auth_fails_closed_on_inconclusive_api_reads(case: str) -> None:
+async def test_v2_remove_provider_auth_fails_closed_on_inconclusive_api_reads(
+    monkeypatch, tmp_path: Path, case: str
+) -> None:
     """Contract: remove_provider_auth raises OpenCodeV2CredentialReadError on failed /api/provider,
-    failed /api/integration with filtered live alias, malformed /api/credential container or entries,
+    failed /api/integration with filtered live alias, malformed /api/credential container or entries
+    (including non-string fields), empty /api/credential while opencode.db still has an active login,
     or unmapped provider while credentials exist.
-    Regression: release/5489.md #2 & 5498-live.md items 1 & 4.
-    Gap: Existing tests only covered healthy /api/provider, /api/integration, and /api/credential payloads.
+    Regression: release/5489.md #2, 5498-live.md items 1 & 4, and comment 7722427073 item 4.
+    Gap: Existing tests did not cover non-string credential fields or empty /api/credential with active DB row.
     """
     from modules.agents.opencode.v2_client import OpenCodeV2CredentialReadError, OpenCodeV2ServerClient
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    if case == "empty_credentials_while_db_active":
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+        conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('cred_oai', 'openai', 1)")
+        conn.commit()
+        conn.close()
 
     client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
 
@@ -1378,6 +1392,10 @@ async def test_v2_remove_provider_auth_fails_closed_on_inconclusive_api_reads(ca
                 return {"data": [{"id": "cred_oai"}]}
             if case == "bad_credential_entry_missing_id":
                 return {"data": [{"integrationID": "openai"}]}
+            if case == "bad_credential_entry_non_string_id":
+                return {"data": [{"id": 123, "integrationID": "openai"}]}
+            if case == "empty_credentials_while_db_active":
+                return {"data": []}
             return {"data": [{"id": "cred_oai", "integrationID": "openai"}]}
         raise AssertionError(f"Unexpected call {method} {path}")
 
@@ -1466,6 +1484,7 @@ async def test_r3_runtime_alias_url_save_custom_delete_and_disabled_project_alia
         offline_res = await api.delete_opencode_provider_auth_async("runtime-alias")
         assert offline_res["ok"] is False
         assert "disabled" in offline_res["message"].lower()
+        assert "V2Config" not in offline_res["message"]
 
 
 @pytest.mark.asyncio
@@ -1531,3 +1550,23 @@ async def test_r3_key_only_live_canonical_ignores_conflicting_disk_override_and_
     # True independent sole alias (non-canonical custom integration) can delete its own credential.
     assert await client.remove_provider_auth("relay-alias") is True
     assert deleted == ["c_relay"]
+
+    # Connected key-only canonical provider omitted from non-empty /api/provider must still block alias delete.
+    async def fake_hidden_key_only(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "key-alias", "integrationID": "key-canon"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {"key-alias": {}}}}
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "key-canon", "methods": [{"type": "key"}], "connections": [{"id": "c_kc"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_kc", "integrationID": "key-canon"}]}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_hidden_key_only  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client.remove_provider_auth("key-alias")
