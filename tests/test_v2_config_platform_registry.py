@@ -317,6 +317,17 @@ def test_show_tool_calls_defaults_on_and_round_trips() -> None:
     assert api.config_to_payload(config)["ui"]["show_tool_calls"] is False
 
 
+def test_steer_session_messages_defaults_off_and_round_trips() -> None:
+    # Default OFF: a message to an ordinary Session keeps waiting in its queue.
+    payload = api.config_to_payload(_base_config())
+    assert payload["ui"]["steer_session_messages"] is False
+
+    payload["ui"]["steer_session_messages"] = True
+    config = V2Config.from_payload(payload)
+    assert config.ui.steer_session_messages is True
+    assert api.config_to_payload(config)["ui"]["steer_session_messages"] is True
+
+
 def test_ui_switches_resolve_the_side_a_spelling_names_or_refuse_the_value() -> None:
     """A switch stores the side its value names; a value naming none is refused.
 

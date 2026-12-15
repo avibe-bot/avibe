@@ -63,6 +63,9 @@ WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 # This entry sits inside the private resource_user_context envelope. Only the
 # authenticated Web composer sets it; Harness and other callers cannot opt in.
 WEB_BOT_CONVERSATION = "web_bot_conversation"
+# The admission reason of a person's Web message steered into an ordinary Session by
+# ``ui.steer_session_messages``; the steer reads it back from the Delivery's history.
+STEER_SESSION_MESSAGES_REASON = "setting:steer_session_messages"
 
 
 def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -453,6 +456,15 @@ def failure_retry_binding(
         if event.get("kind") == FAILURE_RETRY_HISTORY_KIND:
             return event
     return None
+
+
+def admitted_by_policy_reason(delivery: dict[str, Any], reason: str) -> bool:
+    """Whether the admission decision recorded in the Delivery's history gave this reason."""
+    for event in _history(delivery.get("delivery_history_json"))["events"]:
+        if event.get("kind") == "admission":
+            policy = event.get("policy")
+            return isinstance(policy, dict) and policy.get("reason") == reason
+    return False
 
 
 def failure_retry_state(delivery: dict[str, Any]) -> str:

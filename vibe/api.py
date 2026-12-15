@@ -1676,6 +1676,9 @@ _NON_OWNER_CONFIG_UI_FIELDS = (
     "chat_message_font_size",
     "show_agent_activity",
     "show_tool_calls",
+    # Every role reads it (the composer's wording follows it); only a role that
+    # manages the instance writes it, as any instance setting.
+    "steer_session_messages",
 )
 
 
