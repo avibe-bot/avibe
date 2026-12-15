@@ -1984,35 +1984,42 @@ async def test_r4_hidden_owner_missing_from_api_config_and_unreadable_project_an
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("login", "removed", "restart", "notice"),
-    [
-        ({"type": "api", "key": "other"}, True, {"ok": True}, True),
-        ({"type": "oauth"}, True, {"ok": True}, True),
-        ({"type": "api", "key": "stored"}, True, {"ok": True}, False),
-        ({"type": "oauth"}, False, {"ok": True}, False),
-        ({"type": "oauth"}, True, {"ok": True, "apply_on_next_start": True}, False),
-        ({"type": "oauth"}, True, {"ok": False}, False),
-    ],
-)
-async def test_v1_url_edit_reports_only_removal_of_a_distinct_login_after_refresh(
-    monkeypatch, tmp_path, login, removed, restart, notice,
-):
-    # A config key can coexist with a different login. Testing only the
-    # auth.json-only move missed the notice suppressed by an empty key field.
-    server = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=removed))
-    _setup_auth_save_case(
-        monkeypatch, tmp_path, cli_version="1.19.6", enabled=True, legacy_auth={"groq": login}, server=server,
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("login", [{"type": "api", "key": "other"}, {"type": "oauth"}])
+async def test_v1_url_only_conflict_precedes_any_write_or_lease(monkeypatch, tmp_path, custom, login):
+    # The ordinary route used to remove this login. The custom route left it
+    # in place for native import to send to the new URL after upgrade.
+    server = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=True))
+    _, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version="1.19.6", enabled=True, legacy_auth={"relay": login}, server=server,
     )
-    opencode_config.upsert_opencode_provider_api_key("groq", "stored")
-    monkeypatch.setattr(api, "restart_backend", lambda _backend: restart)
+    old = "https://old.example/v1"
+    config = opencode_config.upsert_opencode_custom_provider(
+        "relay", "Relay", "openai-compatible", old, api_key="stored",
+    )
+    auth = opencode_config.get_opencode_auth_path()
+    before = config.read_bytes(), auth.read_bytes()
+    restart = []
+    monkeypatch.setattr(api, "restart_backend", lambda backend: restart.append(backend) or {"ok": True})
+    monkeypatch.setattr(api, "_validate_opencode_custom_provider_catalog", AsyncMock(return_value=None))
 
-    result = await api.save_opencode_provider_auth_async("groq", {"base_url": "https://relay.example/v1"})
+    async def save(url):
+        if custom:
+            return await api.save_opencode_custom_provider_async({
+                "provider_id": "relay", "name": "Relay", "adapter": "openai-compatible", "base_url": url,
+            })
+        return await api.save_opencode_provider_auth_async("relay", {"base_url": url})
 
-    assert result["ok"]
-    server.remove_provider_auth.assert_awaited_once_with("groq")
-    assert bool(result.get("earlier_sign_in_removed")) is notice
-    assert bool(result.get("message")) is notice
+    refused = await save("https://new.example/v1")
+    assert not refused["ok"] and "Disconnect" in refused["message"]
+    assert (config.read_bytes(), auth.read_bytes()) == before
+    assert not restart
+    lease.assert_not_awaited()
+    api._validate_opencode_custom_provider_catalog.assert_not_awaited()
+    unchanged = await save(old)
+    assert unchanged["ok"] and "earlier_sign_in_removed" not in unchanged
+    assert auth.read_bytes() == before[1]
+    lease.assert_not_awaited()
 
 
 @pytest.mark.asyncio

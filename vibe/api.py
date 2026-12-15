@@ -18224,6 +18224,13 @@ def _opencode_native_destination_conflict(provider_id: str, base_url: str | None
     )
 
 
+def _opencode_destination_conflict_error() -> dict:
+    return {
+        "ok": False,
+        "message": backend_t("command.setup.opencodeDisconnectBeforeMove", _configured_backend_language()),
+    }
+
+
 async def _save_opencode_provider_auth_async(
     provider_id: str,
     api_key: str | None,
@@ -18250,9 +18257,9 @@ async def _save_opencode_provider_auth_async(
     is_same_v1_migrated_key = False
     lease = None
     try:
-        if config_key:
+        if config_key or custom_provider is not None:
             major = await _opencode_cli_major_version_async() if cli_major is None else cli_major
-            if major != 1:
+            if config_key and major != 1:
                 needs_native_cleanup = await asyncio.to_thread(
                     _has_active_v2_opencode_credential,
                     provider_id,
@@ -18265,23 +18272,28 @@ async def _save_opencode_provider_auth_async(
                 ):
                     # Publishing either half first can send a key to the wrong
                     # endpoint. The native store and config cannot commit together.
-                    return {
-                        "ok": False,
-                        "message": backend_t(
-                            "command.setup.opencodeDisconnectBeforeMove", _configured_backend_language()
-                        ),
-                    }
-            if major != 2 and not needs_native_cleanup:
+                    return _opencode_destination_conflict_error()
+            if major != 2 and not needs_native_cleanup and (config_key or major == 1):
                 auth_entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
-                needs_native_cleanup = provider_id in auth_entries
-                if needs_native_cleanup:
-                    existing_entry = auth_entries.get(provider_id)
-                    if (
-                        isinstance(existing_entry, dict)
-                        and existing_entry.get("type") == "api"
-                        and existing_entry.get("key") == config_key
-                    ):
-                        is_same_v1_migrated_key = True
+                existing_entry = auth_entries.get(provider_id)
+                if existing_entry is not None:
+                    # The custom editor leaves an existing config key implicit.
+                    stored_key = config_key or await _read_opencode_config_api_key(provider_id)
+                    is_same_v1_migrated_key = (
+                        existing_entry.get("type") == "api" and existing_entry.get("key") == stored_key
+                    )
+                    if major == 1 and not api_key and stored_key and not is_same_v1_migrated_key:
+                        # V1 uses the static key, but the next V2 import would
+                        # send the other login to the edited address.
+                        from vibe.opencode_config import read_opencode_provider_base_url
+
+                        if (
+                            base_url is not _BASE_URL_UNCHANGED
+                            and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                        ):
+                            return _opencode_destination_conflict_error()
+                        config_key = None
+                    needs_native_cleanup = bool(config_key)
 
         if custom_provider is not None:
             error = await _validate_opencode_custom_provider_catalog(provider_id, custom_provider[0])
@@ -18462,9 +18474,9 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     try:
         result = await _save_opencode_provider_auth_async(
             pid,
-            None,
+            api_key,
             base_url,
-            config_api_key=api_key or (existing_api_key if is_confirmed_v1 else None),
+            config_api_key=existing_api_key if is_confirmed_v1 else None,
             cli_major=cli_major,
         )
     except Exception as exc:
