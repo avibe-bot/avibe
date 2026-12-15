@@ -506,6 +506,9 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 status = resp.status
                 if allow_404 and status == 404:
                     return (404, None) if return_status else None
+                if ignore_2xx_body and status in (200, 201, 202, 204):
+                    await resp.read()
+                    return (status, {}) if return_status else {}
                 ctype = str(resp.headers.get("Content-Type") or "")
                 text = await resp.text()
                 if status not in (200, 201, 202, 204):
@@ -513,7 +516,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                     if return_status:
                         return status, summary
                     raise RuntimeError(f"OpenCode V2 {method} {path} failed: {summary}")
-                if ignore_2xx_body or status == 204 or not text.strip():
+                if status == 204 or not text.strip():
                     return (status, {}) if return_status else {}
                 if "json" not in ctype.lower():
                     raise RuntimeError(f"OpenCode V2 {path} returned non-JSON response ({ctype or 'unknown'})")
@@ -1070,17 +1073,19 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
             raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed payload")
         data = resp["data"]
+        for entry_sid, entry_status in data.items():
+            if not isinstance(entry_sid, str) or not entry_sid.strip():
+                raise RuntimeError("OpenCode V2 GET /api/session/active returned invalid session key")
+            if not isinstance(entry_status, dict):
+                raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed status entry")
+            entry_type = entry_status.get("type")
+            if entry_type not in _VALID_V2_SESSION_STATUS_TYPES:
+                raise RuntimeError(
+                    f"OpenCode V2 GET /api/session/active returned unsupported status type: {entry_type!r}"
+                )
         if session_id not in data:
             return None
-        status = data[session_id]
-        if not isinstance(status, dict):
-            raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed status entry")
-        status_type = status.get("type")
-        if status_type not in _VALID_V2_SESSION_STATUS_TYPES:
-            raise RuntimeError(
-                f"OpenCode V2 GET /api/session/active returned unsupported status type: {status_type!r}"
-            )
-        normalized = dict(status)
+        normalized = dict(data[session_id])
         if normalized.get("type") == "running":
             normalized["type"] = "busy"
         return normalized

@@ -9472,6 +9472,43 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_query)
 
+    async def read_turn_dispatch_texts_async(
+        self,
+        turn_id: str,
+    ) -> tuple[str | None, dict[str, str]]:
+        """Return ``(start_dispatch_text, {attempt_id: steer_dispatch_text})`` off-loop."""
+
+        if not turn_id:
+            return None, {}
+
+        def _query() -> tuple[str | None, dict[str, str]]:
+            if not self._durable_schema_available():
+                return None, {}
+            with self._sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, turn_id)
+                start_text = (
+                    str(turn.get("dispatch_text") or "").strip() or None
+                    if turn is not None
+                    else None
+                )
+                steer_rows = conn.execute(
+                    select(
+                        delivery_rows.c.current_attempt_id,
+                        delivery_rows.c.dispatch_text,
+                    )
+                    .where(delivery_rows.c.current_target_turn_id == turn_id)
+                    .where(delivery_rows.c.current_attempt_kind == "steer")
+                ).all()
+            steer_texts: dict[str, str] = {}
+            for aid, dtext in steer_rows:
+                norm_aid = str(aid or "").strip()
+                norm_text = str(dtext or "").strip()
+                if norm_aid and norm_text:
+                    steer_texts[norm_aid] = norm_text
+            return start_text, steer_texts
+
+        return await asyncio.to_thread(_query)
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 

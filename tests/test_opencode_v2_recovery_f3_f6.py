@@ -2792,8 +2792,8 @@ def test_r3_accepted_inbox_steer_records_crash_safe_disposition_and_explicit_not
             assert h.results_emitted == []
             assert len(h.failures_emitted) == 1
             failure_args = h.failures_emitted[0]
-            assert "follow-up message" in str(failure_args)
-            assert "cancelled" in str(failure_args)
+            assert "not delivered" in str(failure_args)
+            assert "send it again" in str(failure_args)
 
             with engine.connect() as conn:
                 final_steer = delivery_store.get_delivery(conn, "del_steer_r3_cd_1")
@@ -2848,7 +2848,11 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
         init_delivery_id=f"del_init_r3_{case}",
         steer_delivery_id=f"del_steer_r3_{case}",
         steer_attempt_id=steer_attempt_id,
-        steer_text="v1 steer already consumed",
+        steer_text=(
+            "unmatched steer never written"
+            if case == "unknown_writer_no_start_proof"
+            else "v1 steer already consumed"
+        ),
         materialize_accepted=(case == "accepted_v1_steer"),
     )
 
@@ -2915,12 +2919,27 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
                     )
 
                 h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
+            elif case == "unresolved_v1_steer":
+                async def _emit_and_complete_u(_ctx, txt, **kw):
+                    h.results_emitted.append((txt, kw))
+                    session_turns._terminalize_durable_turn(
+                        turn_id,
+                        "completed",
+                        settled_by="terminal_result",
+                        evidence_kind="terminal_result",
+                        evidence={"test": True},
+                    )
+
+                h.agent.emit_result_message = _emit_and_complete_u  # type: ignore[method-assign]
 
             assert await h.agent.restore_active_polls() == 0
-            if case == "accepted_v1_steer":
+            if case in {"accepted_v1_steer", "unresolved_v1_steer"}:
                 assert [txt for txt, _ in h.results_emitted] == ["V1_COMPLETED_REPLY"]
                 assert h.failures_emitted == []
                 assert h.removed == [oc_sid]
+                with engine.connect() as conn:
+                    steer_row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
+                assert steer_row is not None and steer_row["state"] == "accepted"
             else:
                 assert h.removed == []
                 assert oc_sid in h.agent._polls_awaiting_restore
@@ -2982,6 +3001,8 @@ def test_r3_v2_client_rejects_inconclusive_status_inbox_and_message_reads() -> N
                 (client.get_session_status, ("sid", "/tmp"), 200, {"data": []}, False),
                 (client.get_session_status, ("sid", "/tmp"), 200, {"data": {"sid": "bad"}}, False),
                 (client.get_session_status, ("sid", "/tmp"), 200, {"data": {"sid": {"type": "other"}}}, False),
+                (client.get_session_status, ("sid", "/tmp"), 200, {"data": {"other_sid": "bad"}}, False),
+                (client.get_session_status, ("sid", "/tmp"), 200, {"data": {"other_sid": {"type": "weird"}}}, False),
             ]
             for fn, args, st, payload, is_empty in bad_cases:
                 status_to_send = st
@@ -3067,8 +3088,8 @@ def test_r3_5452_item4_prompt_async_ignores_malformed_2xx_body_without_replay() 
             "/api/session/ses_1/prompt",
             lambda _req: web.Response(
                 status=202,
-                text="accepted-not-json",
-                content_type="text/plain",
+                body=b"\xff\xfeaccepted-non-utf8",
+                content_type="application/octet-stream",
             ),
         )
         runner = web.AppRunner(app)
@@ -3231,7 +3252,67 @@ def test_r3_5484_item1_missing_start_keeps_poll_on_refusal_and_never_classifies_
             assert await h2.agent.restore_active_polls() == 0
             # Must NOT call reconcile_start_attempt_not_written (no replay of written V1 user message).
             assert not_written_spy.await_count == 0
-            assert h2.removed == []
+            # Matched durable dispatch_text accepts the V1 user-only start and settles interrupted.
+            assert h2.removed == ["oc_5484_2"]
+            assert len(h2.failures_emitted) == 1
+
+            # Case 3 (cyhhao item 4): V2 poll with stale V1 continuity checkpoint still retires missing_start.
+            turn_id_3 = "turn_r3_v2_stale_v1_ckpt"
+            with engine.begin() as conn:
+                init_del_3 = delivery_store.insert_delivery(
+                    conn,
+                    delivery_id="del_init_5484_3",
+                    session_id=session_id,
+                    priority="p3",
+                    state="queued",
+                    snapshot=delivery_store.message_snapshot(
+                        scope_id=None,
+                        session_id=session_id,
+                        platform="avibe",
+                        author="user",
+                        source="human",
+                        text="v2 unwritten start",
+                    ),
+                    dispatch_text="v2 unwritten start",
+                )
+                assert session_turns._claim_start_batch(
+                    conn,
+                    owner=SimpleNamespace(
+                        session_id=session_id,
+                        backend="opencode",
+                        session_anchor=session_id,
+                        workdir="/tmp/work",
+                        admitted=True,
+                        identity=None,
+                    ),
+                    turn_id=turn_id_3,
+                    session_id=session_id,
+                    backend="opencode",
+                    deliveries=[init_del_3],
+                    dispatch_text="v2 unwritten start",
+                ) is not None
+                t3 = delivery_store.get_turn(conn, turn_id_3)
+                assert t3 is not None
+                t3_start_aid = str(t3["start_attempt_id"])
+            routes_empty_3 = [
+                ("GET", "/api/session/oc_5484_3/message", lambda _r: web.json_response({"data": [], "cursor": {}})),
+                ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+                ("GET", "/api/session/oc_5484_3/inbox", lambda _r: web.json_response({"data": []})),
+            ]
+            async with _loopback_v2_client(routes_empty_3, generation_id="ocg_v2_rep3") as client3:
+                poll3 = _make_poll(
+                    opencode_session_id="oc_5484_3",
+                    base_session_id=session_id,
+                    generation_id="ocg_dead_v2_3",
+                    attempt_id=t3_start_aid,
+                    logical_turn_id=turn_id_3,
+                )
+                poll3.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+                h3 = _build_restore_harness({"oc_5484_3": poll3}, client3, monkeypatch)
+                h3.agent.controller.session_turns = session_turns
+                h3.agent._restored_poll_continuity_checkpoint = lambda _p: {"protocol": PROTOCOL_V1}  # type: ignore[method-assign]
+                assert await h3.agent.restore_active_polls() == 0
+                assert h3.removed == ["oc_5484_3"]
 
     asyncio.run(_run())
 
@@ -3576,7 +3657,7 @@ def test_r3_accepted_inbox_only_start_crash_after_delete_resumes_interrupted_set
             assert h.removed == ["oc_asr_1"]
             assert h.results_emitted == []
             assert len(h.failures_emitted) == 1
-            assert "cancelled" in str(h.failures_emitted[0])
+            assert "not delivered" in str(h.failures_emitted[0])
 
             with engine.connect() as conn:
                 final_turn = delivery_store.get_turn(conn, turn_id)

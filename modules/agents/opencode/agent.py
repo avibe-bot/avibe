@@ -3280,7 +3280,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     else PROTOCOL_V1
                 )
                 cross_version_v1_on_v2 = server_protocol == PROTOCOL_V2 and (
-                    poll_protocol == PROTOCOL_V1 or checkpoint_protocol == PROTOCOL_V1
+                    poll_protocol == PROTOCOL_V1
+                    or (poll_protocol is None and checkpoint_protocol == PROTOCOL_V1)
                 )
                 unproved_v2_start_with_user = (
                     server_protocol == PROTOCOL_V2
@@ -3549,6 +3550,51 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 )
                             inbox_only_start_cancelled = True
                         try:
+                            writer_proved_v2 = bool(
+                                readonly_replacement
+                                and server_protocol == PROTOCOL_V2
+                                and (
+                                    poll_protocol == PROTOCOL_V2
+                                    or (
+                                        poll_protocol is None
+                                        and checkpoint_protocol != PROTOCOL_V1
+                                        and start_attempt_found
+                                    )
+                                )
+                            )
+                            writer_proved_v1 = bool(
+                                readonly_replacement
+                                and server_protocol == PROTOCOL_V1
+                                and poll_protocol != PROTOCOL_V2
+                            )
+                            cross_version_v1_steer_texts: dict[str, str] = {}
+                            effective_start_attempt_found = start_attempt_found
+                            if (
+                                readonly_replacement
+                                and server_protocol == PROTOCOL_V2
+                                and not writer_proved_v2
+                                and logical_turn_id
+                            ):
+                                read_texts_fn = getattr(
+                                    self.controller.session_turns,
+                                    "read_turn_dispatch_texts_async",
+                                    None,
+                                )
+                                if callable(read_texts_fn):
+                                    v1_start_text, cross_version_v1_steer_texts = (
+                                        await read_texts_fn(logical_turn_id)
+                                    )
+                                    if (
+                                        not effective_start_attempt_found
+                                        and v1_start_text
+                                        and self._match_post_baseline_user_text(
+                                            messages,
+                                            baseline_message_ids,
+                                            v1_start_text,
+                                        )
+                                        is not None
+                                    ):
+                                        effective_start_attempt_found = True
                             start_reconciled = (
                                 True
                                 if inbox_only_start_cancelled
@@ -3556,27 +3602,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     poll_info,
                                     logical_turn_id=logical_turn_id,
                                     start_attempt_id=start_attempt_id,
-                                    start_attempt_found=start_attempt_found,
+                                    start_attempt_found=effective_start_attempt_found,
                                 )
                             )
                             if start_reconciled:
-                                writer_proved_v2 = bool(
-                                    readonly_replacement
-                                    and server_protocol == PROTOCOL_V2
-                                    and (
-                                        poll_protocol == PROTOCOL_V2
-                                        or (
-                                            poll_protocol is None
-                                            and checkpoint_protocol != PROTOCOL_V1
-                                            and start_attempt_found
-                                        )
-                                    )
-                                )
-                                writer_proved_v1 = bool(
-                                    readonly_replacement
-                                    and server_protocol == PROTOCOL_V1
-                                    and poll_protocol != PROTOCOL_V2
-                                )
                                 (
                                     steers_reconciled,
                                     has_unanswered_inbox_steer,
@@ -3587,6 +3616,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     logical_turn_id=logical_turn_id,
                                     allow_v2_dead_generation_resolution=writer_proved_v2,
                                     allow_v1_dead_generation_resolution=writer_proved_v1,
+                                    cross_version_v1_steer_texts=cross_version_v1_steer_texts,
                                 )
                                 if inbox_only_start_cancelled:
                                     has_unanswered_inbox_steer = True
@@ -4234,6 +4264,36 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         await run_owned_in_thread(self.sessions.remove_active_poll, session_id)
 
+    @staticmethod
+    def _match_post_baseline_user_text(
+        candidate_messages: list[Dict[str, Any]],
+        baseline_ids: set[str] | None,
+        target_text: str,
+    ) -> Optional[str]:
+        """Match a post-baseline native user message by exact durable dispatch text."""
+        needle = target_text.strip()
+        if not needle:
+            return None
+        excluded = baseline_ids or set()
+        for message in candidate_messages:
+            info = message.get("info") if isinstance(message, dict) else None
+            parts = message.get("parts") if isinstance(message, dict) else None
+            if not isinstance(info, dict) or info.get("role") != "user":
+                continue
+            msg_id = str(info.get("id") or "")
+            if msg_id and msg_id in excluded:
+                continue
+            if not isinstance(parts, list):
+                continue
+            rendered = "\n".join(
+                str(part.get("text") or "")
+                for part in parts
+                if isinstance(part, dict) and part.get("type") == "text"
+            ).strip()
+            if rendered and (rendered == needle or rendered.endswith(needle)):
+                return msg_id
+        return None
+
     async def _reconcile_readonly_steer_attempts(
         self,
         poll_info,
@@ -4243,6 +4303,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         logical_turn_id: str,
         allow_v2_dead_generation_resolution: bool = False,
         allow_v1_dead_generation_resolution: bool = False,
+        cross_version_v1_steer_texts: Optional[dict[str, str]] = None,
     ) -> tuple[bool, bool]:
         """Reconcile unresolved and accepted steer receipts for a read-only restored Turn.
 
@@ -4432,6 +4493,23 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         reason="dead_generation_v1_attempt_not_written",
                         backend=self.name,
                     )
+                if (
+                    cross_version_v1_steer_texts
+                    and attempt_id in cross_version_v1_steer_texts
+                ):
+                    matched_v1_msg_id = self._match_post_baseline_user_text(
+                        messages,
+                        baseline_stop_ids,
+                        cross_version_v1_steer_texts[attempt_id],
+                    )
+                    if matched_v1_msg_id is not None:
+                        return steer_result(
+                            SteerOutcome.ACCEPTED,
+                            reason="cross_version_v1_user_text_matched",
+                            backend=self.name,
+                            native_message_id=matched_v1_msg_id,
+                            native_part_id=native_part_id,
+                        )
                 if callable(find_pending):
                     try:
                         pending_id = await find_pending(

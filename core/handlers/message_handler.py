@@ -262,9 +262,8 @@ class MessageHandler(BaseHandler):
                     context
                 ):
                     return None
-                # A refused Stop is still a control input. Never submit it as a prompt.
-                await self._handle_inline_stop(context)
-                return None
+                if await self._handle_inline_stop(context):
+                    return None
 
             if not self.session_handler:
                 raise RuntimeError("Session handler not initialized")
@@ -1847,7 +1846,7 @@ class MessageHandler(BaseHandler):
                 self.formatter.format_error(self._t("error.processActionFailed", error=str(e))),
             )
 
-    async def _handle_inline_stop(self, context: MessageContext) -> None:
+    async def _handle_inline_stop(self, context: MessageContext) -> bool:
         """Route inline 'stop' messages to the active agent."""
         try:
             if not self.session_handler:
@@ -1869,30 +1868,33 @@ class MessageHandler(BaseHandler):
                     ).strip()
             if session_id and callable(cancel):
                 result = await cancel(session_id)
-                if isinstance(result, dict) and result.get("ok"):
-                    return
-                reason = result.get("code") if isinstance(result, dict) else None
-            else:
-                request = AgentRequest(
-                    context=context,
-                    message="stop",
-                    user_message="",
-                    working_path=working_path,
-                    base_session_id=base_session_id,
-                    composite_session_id=composite_key,
-                    session_key=session_key,
-                )
-                try:
-                    if await self.controller.agent_service.handle_stop(agent_name, request):
-                        return
-                except KeyError:
-                    await self._handle_missing_agent(context, agent_name)
-                    return
-                reason = request.stop_failure_reason
-        except Exception:
-            logger.exception("Error handling inline stop")
-            reason = "stop_unknown"
-        await self._send_stop_failure_notice(context, reason)
+                handled = bool(isinstance(result, dict) and result.get("ok"))
+                if not handled:
+                    await self._get_im_client(context).send_message(
+                        context,
+                        f"ℹ️ {self._t('command.stop.noActiveSession')}",
+                    )
+                return handled
+            request = AgentRequest(
+                context=context,
+                message="stop",
+                user_message="",
+                working_path=working_path,
+                base_session_id=base_session_id,
+                composite_session_id=composite_key,
+                session_key=session_key,
+            )
+            try:
+                handled = await self.controller.agent_service.handle_stop(agent_name, request)
+            except KeyError:
+                await self._handle_missing_agent(context, agent_name)
+                return False
+            if not handled:
+                await self._get_im_client(context).send_message(context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
+            return handled
+        except Exception as e:
+            logger.error(f"Error handling inline stop: {e}", exc_info=True)
+            return False
 
     async def _configured_failure_reason(self, context, target, *, backend_missing=False):
         """Render the admitted route, not the raw backend key or archive label."""

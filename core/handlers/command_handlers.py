@@ -1098,6 +1098,7 @@ class CommandHandlers(BaseHandler):
     async def handle_stop(self, context: MessageContext, args: str = ""):
         """Handle /stop command - send interrupt message to the active agent"""
         try:
+            im_client = self._get_im_client(context)
             session_handler = self.controller.session_handler
             base_session_id, working_path, composite_key = session_handler.get_session_info(context)
             payload = context.platform_specific or {}
@@ -1139,11 +1140,19 @@ class CommandHandlers(BaseHandler):
                 if context.platform_specific is None:
                     context.platform_specific = {}
                 context.platform_specific["stop_failure_reason"] = request.stop_failure_reason
-        except Exception:
-            logger.exception("Error sending stop command")
-            await self._send_stop_failure_notice(context, "stop_unknown")
-            return False
+            if not handled and not payload.get("suppress_stop_no_active_notice"):
+                channel_context = self._get_channel_context(context)
+                await im_client.send_message(channel_context, f"ℹ️ {self._t('command.stop.noActiveSession')}")
+            # Return whether the backend actually interrupted a turn, so callers
+            # like web ``send-now`` can confirm the stop before cutting in a queued
+            # turn (a falsy result means nothing was interrupted).
+            return bool(handled)
 
-        if not handled:
-            await self._send_stop_failure_notice(self._get_channel_context(context), request.stop_failure_reason)
-        return bool(handled)
+        except Exception as e:
+            logger.error(f"Error sending stop command: {e}", exc_info=True)
+            # For errors, still use original context to maintain thread consistency
+            await im_client.send_message(
+                context,  # Use original context
+                f"❌ {self._t('error.stopFailed', error=str(e))}",
+            )
+            return False
