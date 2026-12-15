@@ -433,7 +433,13 @@ export const OpencodeProviderConfig: React.FC<{
       }
       setCustomProviderDraft(emptyCustomProviderDraft());
       setShowCustomProviderForm(false);
-      showToast(t('settings.backends.opencodeCustomProviderSaved'), 'success');
+      if (result.restart?.ok === false) {
+        showToast(result.restart.message || t('onboarding.connection.applyFailed'), 'warning');
+      } else if (result.restart?.apply_on_next_start) {
+        showToast(result.restart.message, 'warning');
+      } else {
+        showToast(t('settings.backends.opencodeCustomProviderSaved'), 'success');
+      }
       notifyOpenCodeModelOptionsChanged();
       if (!applyMutationCatalogRefresh(result)) {
         await loadProviders();

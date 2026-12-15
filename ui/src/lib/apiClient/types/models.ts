@@ -172,6 +172,7 @@ export type BackendRuntimeInfo = {
 export type BackendRestartResult = {
   ok: boolean;
   message: string;
+  apply_on_next_start?: boolean;
 };
 
 export type CodexAuthMode = 'oauth' | 'api_key';

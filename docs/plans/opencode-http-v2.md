@@ -54,7 +54,8 @@ including when clearing a previous effort on a reused Session.
   feedback for both built-in and custom providers. Drop the special login
   removal success message and Hub-owned probe detail. Preserve ownership
   errors, reauthentication routing, failure details, restart and catalog
-  results, and authentication safeguards for both CLI versions.
+  results, and authentication safeguards for both CLI versions. Warn when a
+  custom provider save succeeds but refresh fails or waits for the next start.
 - **Migration.** Restore the same grouped consent in setup cards and Settings.
   Both submit every importable row of each selected group. Offer a single
   eligible V1 or V2 grant by default. Coalesce exact matches by provider,
