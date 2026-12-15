@@ -30,7 +30,7 @@ import { EyebrowBadge, PlatformIcon, WizardCard } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
-import { CHANNEL_SCOPE_FIELDS, scopeSettingsChange } from '../../lib/scopeSettingsPatch';
+import { CHANNEL_SCOPE_FIELDS, scopeSettingsChange, type ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
 import { CompactSelect, ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
 import { SearchBox } from '../ui/search-box';
@@ -61,17 +61,12 @@ interface ChannelListProps {
 
 export interface ChannelConfig {
   expected_agent_name?: string | null;
+  expected_bot_handle?: string | null;
+  bot_available?: boolean;
   enabled: boolean;
   show_message_types: string[];
   custom_cwd: string;
-  routing: {
-    agent_name?: string | null;
-    model?: string | null;
-    reasoning_effort?: string | null;
-    opencode_agent?: string | null;
-    claude_agent?: string | null;
-    codex_agent?: string | null;
-  };
+  routing: ScopeRoutingSettings;
   require_mention?: boolean | null;  // null=use global default, true=require, false=don't require
   require_bind?: boolean | null;  // null/false=off, true=only bound users may use this channel
 }
@@ -682,6 +677,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
       opencode_agent: null,
       claude_agent: null,
       codex_agent: null,
+      antigravity_agent: null,
+      bot_handle: null,
     },
     require_mention: null,
     require_bind: null,

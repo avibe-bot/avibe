@@ -57,7 +57,7 @@ from core.run_settlement import (
     SETTLED_BY_STOPPED,
     SETTLED_BY_TERMINAL_RESULT,
 )
-from core.processing_indicator import INTERRUPTED_REACTION_EMOJI
+from core.processing_indicator import INTERRUPTED_REACTION_EMOJI, bot_im_indicators, im_receipt_context
 from core.services.dispatch import SOURCE_HUMAN, SOURCE_SCHEDULED, dispatch_turn_with_outcome
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.services.agent_steering import (
@@ -3317,6 +3317,7 @@ class SessionTurnManager:
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
         harness_sources = _batch_harness_sources(first, payloads)
+        context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         with self._sqlite_engine().connect() as conn:
             specs = resolve_attachment_specs(
@@ -4075,6 +4076,17 @@ class SessionTurnManager:
         context: "MessageContext",
     ) -> DeliveryResult:
         if request.content is None:
+            if request.delivery_id is not None:
+                # Acceptance drops dispatch_text. Redelivering a named input is
+                # a receipt lookup, not the separate empty-P1 Send now command.
+                with self._sqlite_engine().connect() as conn:
+                    existing = delivery_store.get_delivery(conn, request.delivery_id)
+                if existing is None or existing["session_id"] != request.session_id:
+                    raise ValueError("Delivery does not belong to the target Session")
+                return DeliveryResult(
+                    request.delivery_id, existing.get("message_id"), existing["state"],
+                    existing.get("turn_id") or existing.get("current_target_turn_id"),
+                )
             return await self._promote_fifo_head(
                 request.session_id,
                 backend,
@@ -8941,6 +8953,9 @@ class SessionTurnManager:
         platform = str(payload.get("platform") or "")
         native_message_id = str(payload.get("native_message_id") or "").strip()
         target = self._delivery_ack_target(delivery)
+        provenance = delivery_store.scheduled_delivery_provenance(payload)
+        if provenance and (origin := provenance["platform_specific"].get("im_origin")):
+            return im_receipt_context(origin)
         if not platform or platform == "avibe" or not target:
             # Nothing to decorate: only an IM input has a reaction target, and
             # the Workbench composer is P3 (it never reaches a pending steer).
@@ -11796,7 +11811,8 @@ class SessionTurnManager:
                     if lifecycle_snapshot is not None
                     else {}
                 )
-                dispatch = dispatch_turn_with_outcome(
+                dispatch = partial(
+                    dispatch_turn_with_outcome,
                     self.controller,
                     context,
                     text,
@@ -11814,7 +11830,8 @@ class SessionTurnManager:
                 )
                 snapshot_options.clear()
                 lifecycle_snapshot = None
-                outcome = await dispatch
+                async with bot_im_indicators(self.controller, context):
+                    outcome = await dispatch()
                 settled_by = outcome.settled_by
                 definitive_prewrite_exit = outcome.backend_dispatch_attempted is False
                 current = self.in_flight.get(str(session_id or ""))
