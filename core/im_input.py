@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import re
 from typing import Any
 
@@ -33,16 +34,20 @@ def _sender_role(conn: Connection, platform: str, sender: str) -> str:
     return "admin" if str(row.role).lower() in {"admin", "owner"} else "member"
 
 
-def _is_reply(context: MessageContext) -> bool:
+def _is_reply(context: MessageContext, platform: str) -> bool:
     """Thread roots and forum topics are addresses, not necessarily replies."""
     data = context.platform_specific or {}
-    if context.platform == "telegram":
-        return bool((data.get("raw_message") or {}).get("reply_to_message"))
-    if context.platform == "discord":
+    if platform == "telegram":
+        message = data.get("raw_message") or {}
+        parent = message.get("reply_to_message") or {}
+        # Telegram also points ordinary topic posts at the topic creation event.
+        topic = message.get("message_thread_id") or context.thread_id
+        return bool(parent) and (not topic or str(parent.get("message_id")) != str(topic))
+    if platform == "discord":
         return bool(getattr(getattr(data.get("message"), "reference", None), "message_id", None))
-    if context.platform == "wechat":
+    if platform == "wechat":
         return any(item.get("ref_msg") for item in (data.get("message") or {}).get("item_list") or ())
-    if context.platform in {"lark", "feishu"}:
+    if platform == "lark":
         message = (data.get("event") or {}).get("message") or {}
         if message.get("parent_id"):
             return True
@@ -66,6 +71,8 @@ def admit_bot_im_input(
     if not message_deliveries.has_substantive_input(text, has_attachments=bool(attachments)):
         raise ValueError("Message contains no deliverable text or attachment")
     address = build_session_key_for_context(context, include_thread=True)
+    if address.platform == "feishu":
+        address = replace(address, platform="lark")
     sender = context.user_id
     message_id = context.message_id
     ids = [sender, message_id, address.scope_id]
@@ -83,7 +90,7 @@ def admit_bot_im_input(
         "sender_id": sender,
         "sender_name": sender_name,
         "role": _sender_role(conn, address.platform, sender),
-        "is_reply": _is_reply(context),
+        "is_reply": _is_reply(context, address.platform),
         "body_chars": len(text),
     }
     # Both Deliveries and accepted Messages enforce uniqueness. Use the same

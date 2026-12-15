@@ -111,12 +111,16 @@ def recovered_steer_text(metadata: Mapping[str, Any], text: str) -> str:
     """
     provenance = metadata.get("scheduled_provenance")
     spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
-    if not isinstance(spec, Mapping) or not isinstance(spec.get("im_origin"), Mapping):
+    sources = metadata.get("merged_harness_sources") or [spec]
+    origins = [source.get("im_origin") if isinstance(source, Mapping) else None for source in sources]
+    if not any(origins):
         return text
+    if not all(isinstance(origin, Mapping) and origin for origin in origins):
+        # Incomplete attribution: quote the whole batch without guessing boundaries.
+        return "> " + "\n> ".join(text.splitlines())
     parts = []
     offset = 0
-    for source in metadata.get("merged_harness_sources") or [spec]:
-        origin = source["im_origin"]
+    for origin in origins:
         size = origin["body_chars"]
         parts.append(im_dispatch_text(origin, text[offset : offset + size]))
         if size:
@@ -136,11 +140,12 @@ def harness_source(spec: Mapping[str, Any]) -> str:
         # IDs are bounded native tokens checked at admission. Never shorten the room:
         # the model must be able to use it verbatim, including a thread segment.
         name = _token(im.get("sender_name")).translate(str.maketrans({'"': "'", "\\": "/", "=": ":", ";": ","}))
-        name = "".join(char for char in name if unicodedata.category(char) != "Cf")
+        name = "".join(char for char in name if unicodedata.category(char) != "Cf").strip()
+        name = f'"{name}"' if name else ""
         reply = " in_reply=true" if im.get("is_reply") else ""
         return (
             f"IM {im['platform']} room={im['room']} message={im['message_id']}{reply} "
-            f"sender=\"{name}\"<{im['sender_id']}> role={im['role']}"
+            f"sender={name}<{im['sender_id']}> role={im['role']}"
         )
     trigger = _token(spec.get("task_trigger_kind"))
     run_id = _token(spec.get("task_execution_id"))

@@ -3995,6 +3995,17 @@ class SessionTurnManager:
         context: "MessageContext",
     ) -> DeliveryResult:
         if request.content is None:
+            if request.delivery_id is not None:
+                # Acceptance drops dispatch_text. Redelivering a named input is
+                # a receipt lookup, not the separate empty-P1 Send now command.
+                with self._sqlite_engine().connect() as conn:
+                    existing = delivery_store.get_delivery(conn, request.delivery_id)
+                if existing is None or existing["session_id"] != request.session_id:
+                    raise ValueError("Delivery does not belong to the target Session")
+                return DeliveryResult(
+                    request.delivery_id, existing.get("message_id"), existing["state"],
+                    existing.get("turn_id") or existing.get("current_target_turn_id"),
+                )
             return await self._promote_fifo_head(
                 request.session_id,
                 backend,
