@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterator, Mapping
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 
@@ -316,8 +316,8 @@ def upsert_scoped(
     return retry_sqlite_write(_write)
 
 
-def _needs_checked_at_advance(value: Any, checked_at: int) -> bool:
-    return not isinstance(value, int) or isinstance(value, bool) or value < checked_at
+def _needs_checked_at_update(value: Any, checked_at: int) -> bool:
+    return not isinstance(value, int) or isinstance(value, bool) or value != checked_at
 
 
 def _matching_revision_rows(
@@ -345,7 +345,7 @@ def _matching_revision_rows(
         revision = claims.get("vibe_instance_authorization_revision") if claims else None
         if isinstance(revision, int) and not isinstance(revision, bool) and revision == authorization_revision:
             matching_ids.append(row.id)
-            if _needs_checked_at_advance(row.last_checked_at, checked_at) or _needs_checked_at_advance(
+            if _needs_checked_at_update(row.last_checked_at, checked_at) or _needs_checked_at_update(
                 row.updated_at, checked_at
             ):
                 update_ids.append(row.id)
@@ -389,14 +389,8 @@ def mark_matching_revision_checked(
                 update(remote_access_authorizations)
                 .where(remote_access_authorizations.c.id.in_(locked_update_ids))
                 .values(
-                    last_checked_at=func.max(
-                        func.coalesce(remote_access_authorizations.c.last_checked_at, checked_at),
-                        checked_at,
-                    ),
-                    updated_at=func.max(
-                        func.coalesce(remote_access_authorizations.c.updated_at, checked_at),
-                        checked_at,
-                    ),
+                    last_checked_at=checked_at,
+                    updated_at=checked_at,
                 )
             )
             return len(locked_matching_ids)

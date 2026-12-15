@@ -660,6 +660,27 @@ class DeliveryResult:
     # back to the user need that distinction, because a started Turn already
     # owns its own processing indicator while a steered input has none.
     admission: Literal["", "started", "steered"] = ""
+    queue_update_published: bool = field(default=False, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class _StartCompensationOutcome:
+    compensated: bool = False
+    failed: bool = False
+    retired_generation_only: bool = False
+    reloaded_head_version: int | None = None
+
+
+_NO_START_COMPENSATION = _StartCompensationOutcome()
+
+
+def _delivery_still_claimed_for_turn(
+    delivery: dict[str, Any] | None,
+    turn_id: str | None,
+) -> bool:
+    if delivery is None or not turn_id:
+        return False
+    return delivery.get("state") == "claimed" and str(delivery.get("turn_id") or "") == turn_id
 
 
 @dataclass(frozen=True)
@@ -2379,17 +2400,74 @@ class SessionTurnManager:
             )
             return False, None, False
 
-    def _compensate_retired_start_claim(self, turn_id: str) -> None:
-        """Undo a starting Turn whose observed runtime generation retired during commit."""
+    def _admission_fence_state(
+        self,
+        session_id: str,
+        backend: str,
+        inflight: _InFlightAdmission,
+        activation_registry: RuntimeActivationRegistry | None,
+        identity: Any,
+    ) -> tuple[bool, bool]:
+        """Return ``(fenced, retired_generation_only)`` for a post-commit Turn start."""
+        hard_fenced = bool(
+            backend in self._draining_backends
+            or session_id in self._resetting_conversations
+            or getattr(self, "_shutting_down", False)
+            or inflight.shutdown_fenced
+        )
+        generation_retired = bool(
+            activation_registry is not None
+            and identity is not None
+            and not activation_registry.is_current(identity)
+        )
+        return (hard_fenced or generation_retired), bool(generation_retired and not hard_fenced)
+
+    async def _can_wake_retired_generation_start(
+        self,
+        session_id: str,
+        backend: str,
+        inflight: _InFlightAdmission,
+    ) -> bool:
+        """Return True when a fresh runtime generation can start without hitting a hard fence."""
+        if backend in self._draining_backends:
+            self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+            return False
+        if (
+            session_id in self._resetting_conversations
+            or getattr(self, "_shutting_down", False)
+            or inflight.shutdown_fenced
+        ):
+            return False
+        fresh_owner, _ = await self._resolve_off_loop_start_owner(session_id, backend)
+        if backend in self._draining_backends:
+            self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+            return False
+        if (
+            session_id in self._resetting_conversations
+            or getattr(self, "_shutting_down", False)
+            or inflight.shutdown_fenced
+        ):
+            return False
+        return bool(fresh_owner.admitted)
+
+    def _compensate_retired_start_claim(self, turn_id: str) -> bool:
+        """Undo a starting Turn whose observed runtime generation retired during commit.
+
+        Returns True only when the compensating write committed (or confirmed no
+        active starting claim remains); returns False when the starting Turn
+        could not be released.
+        """
         try:
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
                 turn = delivery_store.get_turn(conn, turn_id)
-                if turn is None or turn["state"] != "starting":
-                    return
+                if turn is None or turn["state"] == "terminal":
+                    return True
+                if turn["state"] != "starting":
+                    return False
                 initial_batch = delivery_store.initial_deliveries_for_turn(conn, turn_id)
                 if not initial_batch or any(row["state"] != "claimed" for row in initial_batch):
-                    return
+                    return False
                 for initial in initial_batch:
                     requeued = self._record_definitive_delivery_attempt(
                         conn,
@@ -2410,30 +2488,32 @@ class SessionTurnManager:
                     settled_by="runtime_generation_retired",
                     evidence_kind="runtime_generation_retired_before_claim",
                 )
+            return True
         except Exception:
             logger.exception(
                 "Failed to compensate starting Turn=%s after runtime generation retirement",
                 turn_id,
             )
+            return False
 
     def _compensate_retired_start_claim_and_reload(
         self,
         turn_id: str,
         delivery_id: str | None,
-    ) -> dict[str, Any] | None:
-        self._compensate_retired_start_claim(turn_id)
+    ) -> tuple[bool, dict[str, Any] | None]:
+        compensated = bool(self._compensate_retired_start_claim(turn_id))
         if not delivery_id:
-            return None
+            return compensated, None
         try:
             with self._sqlite_engine().connect() as conn:
-                return delivery_store.get_delivery(conn, delivery_id)
+                return compensated, delivery_store.get_delivery(conn, delivery_id)
         except Exception:
             logger.exception(
                 "Failed to reload Delivery=%s after compensating Turn=%s",
                 delivery_id,
                 turn_id,
             )
-            return None
+            return compensated, None
 
     @contextmanager
     def _runtime_start_owner(
@@ -3753,7 +3833,7 @@ class SessionTurnManager:
         retry_denial: str | None = None
         delivery: dict[str, Any]
         cancelled = False
-        compensated_claim = False
+        comp_outcome = _NO_START_COMPENSATION
 
         async with self._session_delivery_lock(request.session_id):
             inflight_map = getattr(self, "_inflight_admissions", None)
@@ -3781,7 +3861,7 @@ class SessionTurnManager:
                     str | None,
                     bool,
                     str | None,
-                    bool,
+                    _StartCompensationOutcome,
                 ]:
                     owner = start_owner
                     if (
@@ -3800,7 +3880,7 @@ class SessionTurnManager:
                     tx_delivery_turn_id: str | None = None
                     use_caller_context = False
                     tx_retry_denial: str | None = None
-                    tx_compensated = False
+                    tx_comp = _NO_START_COMPENSATION
                     with self._sqlite_engine().begin() as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
@@ -3819,7 +3899,7 @@ class SessionTurnManager:
                                     str(existing["id"]),
                                     reason="session_archived",
                                 )
-                                return DeliveryResult(str(existing["id"]), None, "retired"), None, None, None, False, None, False
+                                return DeliveryResult(str(existing["id"]), None, "retired"), None, None, None, False, None, _NO_START_COMPENSATION
                             raise ValueError("Session is archived")
                         tx_delivery = self._insert_delivery(
                             conn,
@@ -3851,7 +3931,7 @@ class SessionTurnManager:
                                 None,
                                 False,
                                 None,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         if tx_delivery["state"] not in {"queued", "reserved"}:
                             return (
@@ -3871,7 +3951,7 @@ class SessionTurnManager:
                                 None,
                                 False,
                                 None,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         from core.backend_failure_retry import admission_denial
 
@@ -3955,28 +4035,38 @@ class SessionTurnManager:
                                         use_caller_context = True
                                     break
                             break
-                    fenced_during_commit = bool(
-                        tx_turn_id
-                        and (
-                            backend in self._draining_backends
-                            or request.session_id in self._resetting_conversations
-                            or getattr(self, "_shutting_down", False)
-                            or inflight.shutdown_fenced
-                            or (
-                                activation_registry is not None
-                                and owner.identity is not None
-                                and not activation_registry.is_current(owner.identity)
-                            )
+                    fenced_during_commit, tx_retired_generation_only = (
+                        self._admission_fence_state(
+                            request.session_id,
+                            backend,
+                            inflight,
+                            activation_registry,
+                            owner.identity,
                         )
+                        if tx_turn_id
+                        else (False, False)
                     )
                     if fenced_during_commit and tx_turn_id:
-                        self._compensate_retired_start_claim(tx_turn_id)
-                        tx_turn_id = None
-                        tx_delivery_turn_id = None
-                        use_caller_context = False
-                        tx_compensated = True
-                        with self._sqlite_engine().connect() as conn:
-                            tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                        compensated, reloaded = self._compensate_retired_start_claim_and_reload(
+                            tx_turn_id,
+                            str(tx_delivery["id"]),
+                        )
+                        if reloaded is not None:
+                            tx_delivery = reloaded
+                        if compensated and not _delivery_still_claimed_for_turn(tx_delivery, tx_turn_id):
+                            tx_turn_id = None
+                            tx_delivery_turn_id = None
+                            use_caller_context = False
+                            tx_comp = _StartCompensationOutcome(
+                                compensated=True,
+                                retired_generation_only=tx_retired_generation_only,
+                            )
+                        else:
+                            use_caller_context = False
+                            tx_comp = _StartCompensationOutcome(
+                                failed=True,
+                                retired_generation_only=tx_retired_generation_only,
+                            )
                     return (
                         None,
                         tx_delivery,
@@ -3984,7 +4074,7 @@ class SessionTurnManager:
                         tx_delivery_turn_id,
                         use_caller_context,
                         tx_retry_denial,
-                        tx_compensated,
+                        tx_comp,
                     )
 
                 step, cancelled = await land_step(self._run_off_loop(_admit_p3_tx))
@@ -3997,41 +4087,46 @@ class SessionTurnManager:
                     delivery_turn_id,
                     use_caller_context,
                     retry_denial,
-                    compensated_claim,
+                    comp_outcome,
                 ) = step.result()
-                if (
-                    turn_id
-                    and (
-                        backend in self._draining_backends
-                        or request.session_id in self._resetting_conversations
-                        or getattr(self, "_shutting_down", False)
-                        or inflight.shutdown_fenced
-                        or (
-                            activation_registry is not None
-                            and start_owner.identity is not None
-                            and not activation_registry.is_current(start_owner.identity)
-                        )
+                if turn_id and not comp_outcome.failed:
+                    fenced_after_step, step_retired_generation_only = self._admission_fence_state(
+                        request.session_id,
+                        backend,
+                        inflight,
+                        activation_registry,
+                        start_owner.identity,
                     )
-                ):
-                    comp_step, comp_cancelled = await land_step(
-                        self._run_off_loop(
-                            partial(
-                                self._compensate_retired_start_claim_and_reload,
-                                turn_id,
-                                str(committed_delivery["id"]) if committed_delivery is not None else None,
+                    if fenced_after_step:
+                        comp_step, comp_cancelled = await land_step(
+                            self._run_off_loop(
+                                partial(
+                                    self._compensate_retired_start_claim_and_reload,
+                                    turn_id,
+                                    str(committed_delivery["id"]) if committed_delivery is not None else None,
+                                )
                             )
                         )
-                    )
-                    cancelled = cancelled or comp_cancelled
-                    if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
-                        answer_caught_cancellation(comp_step)
-                    reloaded = comp_step.result()
-                    turn_id = None
-                    delivery_turn_id = None
-                    use_caller_context = False
-                    compensated_claim = True
-                    if reloaded is not None:
-                        committed_delivery = reloaded
+                        cancelled = cancelled or comp_cancelled
+                        if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
+                            answer_caught_cancellation(comp_step)
+                        compensated, reloaded = comp_step.result()
+                        if reloaded is not None:
+                            committed_delivery = reloaded
+                        if compensated and not _delivery_still_claimed_for_turn(committed_delivery, turn_id):
+                            turn_id = None
+                            delivery_turn_id = None
+                            use_caller_context = False
+                            comp_outcome = _StartCompensationOutcome(
+                                compensated=True,
+                                retired_generation_only=step_retired_generation_only,
+                            )
+                        else:
+                            use_caller_context = False
+                            comp_outcome = _StartCompensationOutcome(
+                                failed=True,
+                                retired_generation_only=step_retired_generation_only,
+                            )
                 if use_caller_context:
                     start_context = context
             finally:
@@ -4043,14 +4138,73 @@ class SessionTurnManager:
             self._deferred_restart_sessions.setdefault(backend, set()).add(
                 request.session_id
             )
-        if compensated_claim:
-            self._publish_queue_update(request.session_id)
         if early_result is not None:
             if cancelled:
                 rearm_caught_cancellation()
             return early_result
         assert committed_delivery is not None
         delivery = committed_delivery
+        if comp_outcome.failed:
+            if cancelled:
+                rearm_caught_cancellation()
+                return DeliveryResult(
+                    str(delivery["id"]),
+                    str(delivery.get("message_id") or "") or None,
+                    str(delivery["state"]),
+                    delivery_turn_id,
+                    reason=retry_denial,
+                )
+            if comp_outcome.retired_generation_only and await self._can_wake_retired_generation_start(
+                request.session_id,
+                backend,
+                inflight,
+            ):
+                await self._resume_durable_session(request.session_id)
+                return await self._run_off_loop(
+                    partial(
+                        self._committed_delivery_result,
+                        str(delivery["id"]),
+                        attempted_turn_id=turn_id if not retry_denial else None,
+                        reason=retry_denial,
+                    )
+                )
+            return DeliveryResult(
+                str(delivery["id"]),
+                str(delivery.get("message_id") or "") or None,
+                str(delivery["state"]),
+                delivery_turn_id,
+                reason=retry_denial,
+            )
+        if comp_outcome.compensated:
+            if (
+                not cancelled
+                and comp_outcome.retired_generation_only
+                and not request.admission_only
+                and await self._can_wake_retired_generation_start(
+                    request.session_id,
+                    backend,
+                    inflight,
+                )
+            ):
+                if await self.drain_delivery_queue(request.session_id):
+                    return await self._run_off_loop(
+                        partial(
+                            self._committed_delivery_result,
+                            str(delivery["id"]),
+                            reason=retry_denial,
+                        )
+                    )
+            self._publish_queue_update(request.session_id)
+            if cancelled:
+                rearm_caught_cancellation()
+            return DeliveryResult(
+                str(delivery["id"]),
+                str(delivery.get("message_id") or "") or None,
+                str(delivery["state"]),
+                delivery_turn_id,
+                reason=retry_denial,
+                queue_update_published=True,
+            )
         if cancelled:
             rearm_caught_cancellation()
         if turn_id:
@@ -4091,7 +4245,7 @@ class SessionTurnManager:
         steer_backend = backend
         delivery: dict[str, Any]
         cancelled = False
-        compensated_claim = False
+        comp_outcome = _NO_START_COMPENSATION
 
         async with self._session_delivery_lock(request.session_id):
             inflight_map = getattr(self, "_inflight_admissions", None)
@@ -4128,7 +4282,7 @@ class SessionTurnManager:
                     str | None,
                     str | None,
                     str,
-                    bool,
+                    _StartCompensationOutcome,
                 ]:
                     owner = start_owner
                     if (
@@ -4148,7 +4302,7 @@ class SessionTurnManager:
                     tx_turn_id: str | None = None
                     tx_steer_backend = backend
                     claimed_new_turn = False
-                    tx_compensated = False
+                    tx_comp = _NO_START_COMPENSATION
                     with self._sqlite_engine().begin() as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
@@ -4174,7 +4328,7 @@ class SessionTurnManager:
                                     None,
                                     None,
                                     tx_steer_backend,
-                                    False,
+                                    _NO_START_COMPENSATION,
                                 )
                             raise ValueError("Session is archived")
                         current = delivery_store.active_turn(conn, request.session_id)
@@ -4197,7 +4351,7 @@ class SessionTurnManager:
                                 None,
                                 None,
                                 tx_steer_backend,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         same_active = bool(
                             current is not None
@@ -4281,27 +4435,35 @@ class SessionTurnManager:
                                 raise RuntimeError("P1 stale-target fallback claim lost")
                             tx_delivery = claimed
 
-                    fenced_p1_start = bool(
-                        claimed_new_turn
-                        and tx_turn_id
-                        and (
-                            request.session_id in self._resetting_conversations
-                            or backend in self._draining_backends
-                            or getattr(self, "_shutting_down", False)
-                            or inflight.shutdown_fenced
-                            or (
-                                activation_registry is not None
-                                and owner.identity is not None
-                                and not activation_registry.is_current(owner.identity)
-                            )
+                    fenced_p1_start, tx_retired_generation_only = (
+                        self._admission_fence_state(
+                            request.session_id,
+                            backend,
+                            inflight,
+                            activation_registry,
+                            owner.identity,
                         )
+                        if claimed_new_turn and tx_turn_id
+                        else (False, False)
                     )
                     if fenced_p1_start and tx_turn_id:
-                        self._compensate_retired_start_claim(tx_turn_id)
-                        tx_turn_id = None
-                        tx_compensated = True
-                        with self._sqlite_engine().connect() as conn:
-                            tx_delivery = delivery_store.get_delivery(conn, str(tx_delivery["id"])) or tx_delivery
+                        compensated, reloaded = self._compensate_retired_start_claim_and_reload(
+                            tx_turn_id,
+                            str(tx_delivery["id"]),
+                        )
+                        if reloaded is not None:
+                            tx_delivery = reloaded
+                        if compensated and not _delivery_still_claimed_for_turn(tx_delivery, tx_turn_id):
+                            tx_turn_id = None
+                            tx_comp = _StartCompensationOutcome(
+                                compensated=True,
+                                retired_generation_only=tx_retired_generation_only,
+                            )
+                        else:
+                            tx_comp = _StartCompensationOutcome(
+                                failed=True,
+                                retired_generation_only=tx_retired_generation_only,
+                            )
                     return (
                         None,
                         tx_delivery,
@@ -4309,7 +4471,7 @@ class SessionTurnManager:
                         tx_attempt_id,
                         tx_native_id,
                         tx_steer_backend,
-                        tx_compensated,
+                        tx_comp,
                     )
 
                 step, cancelled = await land_step(self._run_off_loop(_admit_p1_tx))
@@ -4322,41 +4484,48 @@ class SessionTurnManager:
                     attempt_id,
                     native_id,
                     steer_backend,
-                    compensated_claim,
+                    comp_outcome,
                 ) = step.result()
                 if (
                     committed_delivery is not None
                     and committed_delivery.get("state") == "claimed"
                     and turn_id
-                    and (
-                        request.session_id in self._resetting_conversations
-                        or backend in self._draining_backends
-                        or getattr(self, "_shutting_down", False)
-                        or inflight.shutdown_fenced
-                        or (
-                            activation_registry is not None
-                            and start_owner.identity is not None
-                            and not activation_registry.is_current(start_owner.identity)
-                        )
-                    )
+                    and not comp_outcome.failed
                 ):
-                    comp_step, comp_cancelled = await land_step(
-                        self._run_off_loop(
-                            partial(
-                                self._compensate_retired_start_claim_and_reload,
-                                turn_id,
-                                str(committed_delivery["id"]),
+                    fenced_after_step, step_retired_generation_only = self._admission_fence_state(
+                        request.session_id,
+                        backend,
+                        inflight,
+                        activation_registry,
+                        start_owner.identity,
+                    )
+                    if fenced_after_step:
+                        comp_step, comp_cancelled = await land_step(
+                            self._run_off_loop(
+                                partial(
+                                    self._compensate_retired_start_claim_and_reload,
+                                    turn_id,
+                                    str(committed_delivery["id"]),
+                                )
                             )
                         )
-                    )
-                    cancelled = cancelled or comp_cancelled
-                    if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
-                        answer_caught_cancellation(comp_step)
-                    reloaded = comp_step.result()
-                    turn_id = None
-                    compensated_claim = True
-                    if reloaded is not None:
-                        committed_delivery = reloaded
+                        cancelled = cancelled or comp_cancelled
+                        if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
+                            answer_caught_cancellation(comp_step)
+                        compensated, reloaded = comp_step.result()
+                        if reloaded is not None:
+                            committed_delivery = reloaded
+                        if compensated and not _delivery_still_claimed_for_turn(committed_delivery, turn_id):
+                            turn_id = None
+                            comp_outcome = _StartCompensationOutcome(
+                                compensated=True,
+                                retired_generation_only=step_retired_generation_only,
+                            )
+                        else:
+                            comp_outcome = _StartCompensationOutcome(
+                                failed=True,
+                                retired_generation_only=step_retired_generation_only,
+                            )
             finally:
                 if inflight_map.get(request.session_id) is inflight:
                     inflight_map.pop(request.session_id, None)
@@ -4366,8 +4535,6 @@ class SessionTurnManager:
             self._deferred_restart_sessions.setdefault(backend, set()).add(
                 request.session_id
             )
-        if compensated_claim:
-            self._publish_queue_update(request.session_id)
 
         if early_result is not None:
             if cancelled:
@@ -4375,6 +4542,61 @@ class SessionTurnManager:
             return early_result
         assert committed_delivery is not None
         delivery = committed_delivery
+        if comp_outcome.failed:
+            if cancelled:
+                rearm_caught_cancellation()
+                return DeliveryResult(
+                    str(delivery["id"]),
+                    str(delivery.get("message_id") or "") or None,
+                    str(delivery["state"]),
+                    turn_id,
+                )
+            if comp_outcome.retired_generation_only and await self._can_wake_retired_generation_start(
+                request.session_id,
+                backend,
+                inflight,
+            ):
+                await self._resume_durable_session(request.session_id)
+                return await self._run_off_loop(
+                    partial(
+                        self._committed_delivery_result,
+                        str(delivery["id"]),
+                        attempted_turn_id=turn_id,
+                    )
+                )
+            return DeliveryResult(
+                str(delivery["id"]),
+                str(delivery.get("message_id") or "") or None,
+                str(delivery["state"]),
+                turn_id,
+            )
+        if comp_outcome.compensated:
+            if (
+                not cancelled
+                and comp_outcome.retired_generation_only
+                and await self._can_wake_retired_generation_start(
+                    request.session_id,
+                    backend,
+                    inflight,
+                )
+            ):
+                if await self.drain_delivery_queue(request.session_id):
+                    return await self._run_off_loop(
+                        partial(
+                            self._committed_delivery_result,
+                            str(delivery["id"]),
+                        )
+                    )
+            self._publish_queue_update(request.session_id)
+            if cancelled:
+                rearm_caught_cancellation()
+            return DeliveryResult(
+                str(delivery["id"]),
+                str(delivery.get("message_id") or "") or None,
+                str(delivery["state"]),
+                turn_id,
+                queue_update_published=True,
+            )
         if cancelled:
             rearm_caught_cancellation()
         if delivery["state"] == "claimed" and turn_id:
@@ -4412,7 +4634,7 @@ class SessionTurnManager:
         steer_backend = backend
         claimed_rows: list[dict[str, Any]] = []
         cancelled = False
-        compensated_claim = False
+        comp_outcome = _NO_START_COMPENSATION
 
         async with self._session_delivery_lock(session_id):
             inflight_map = getattr(self, "_inflight_admissions", None)
@@ -4479,7 +4701,7 @@ class SessionTurnManager:
                     str | None,
                     str,
                     bool,
-                    bool,
+                    _StartCompensationOutcome,
                 ]:
                     owner = start_owner
                     if (
@@ -4514,7 +4736,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         current_head = delivery_store.ordering_head(conn, session_id)
                         if (
@@ -4538,7 +4760,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         if current_head["state"] != "queued":
                             return (
@@ -4549,7 +4771,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         current_segment_payloads = _collect_delivery_segment(
                             delivery_store.claimable_fifo_prefix(conn, session_id)
@@ -4563,7 +4785,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         segment = [
                             delivery_store.get_delivery(conn, candidate_id)
@@ -4578,7 +4800,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         delivery_rows = [row for row in segment if row is not None]
                         current_turn = delivery_store.active_turn(conn, session_id)
@@ -4612,7 +4834,7 @@ class SessionTurnManager:
                                         None,
                                         tx_steer_backend,
                                         False,
-                                        False,
+                                        _NO_START_COMPENSATION,
                                     )
                             else:
                                 tx_claimed_rows = claimed["deliveries"]
@@ -4658,7 +4880,7 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
                         if not tx_claimed_rows:
                             return (
@@ -4669,34 +4891,58 @@ class SessionTurnManager:
                                 None,
                                 tx_steer_backend,
                                 False,
-                                False,
+                                _NO_START_COMPENSATION,
                             )
-                    fenced_promote_start = bool(
-                        claimed_new_turn
-                        and tx_turn_id
-                        and (
-                            session_id in self._resetting_conversations
-                            or backend in self._draining_backends
-                            or getattr(self, "_shutting_down", False)
-                            or inflight.shutdown_fenced
-                            or (
-                                activation_registry is not None
-                                and owner.identity is not None
-                                and not activation_registry.is_current(owner.identity)
-                            )
+                    fenced_promote_start, tx_retired_generation_only = (
+                        self._admission_fence_state(
+                            session_id,
+                            backend,
+                            inflight,
+                            activation_registry,
+                            owner.identity,
                         )
+                        if claimed_new_turn and tx_turn_id
+                        else (False, False)
                     )
                     if fenced_promote_start and tx_turn_id:
-                        self._compensate_retired_start_claim(tx_turn_id)
+                        compensated, reloaded = self._compensate_retired_start_claim_and_reload(
+                            tx_turn_id,
+                            delivery_id,
+                        )
+                        leader_after = reloaded if reloaded is not None else tx_claimed_rows[0]
+                        if compensated and not _delivery_still_claimed_for_turn(leader_after, tx_turn_id):
+                            return (
+                                DeliveryResult(delivery_id, None, "refused", reason="claim_lost"),
+                                [],
+                                None,
+                                None,
+                                None,
+                                tx_steer_backend,
+                                False,
+                                _StartCompensationOutcome(
+                                    compensated=True,
+                                    retired_generation_only=tx_retired_generation_only,
+                                    reloaded_head_version=(
+                                        int(reloaded["version"])
+                                        if reloaded is not None and reloaded.get("version") is not None
+                                        else None
+                                    ),
+                                ),
+                            )
+                        if reloaded is not None:
+                            tx_claimed_rows = [reloaded, *tx_claimed_rows[1:]]
                         return (
-                            DeliveryResult(delivery_id, None, "refused", reason="claim_lost"),
-                            [],
                             None,
-                            None,
-                            None,
+                            tx_claimed_rows,
+                            tx_turn_id,
+                            tx_attempt_id,
+                            tx_native_id,
                             tx_steer_backend,
-                            False,
-                            True,
+                            claimed_new_turn,
+                            _StartCompensationOutcome(
+                                failed=True,
+                                retired_generation_only=tx_retired_generation_only,
+                            ),
                         )
                     return (
                         None,
@@ -4706,7 +4952,7 @@ class SessionTurnManager:
                         tx_native_id,
                         tx_steer_backend,
                         claimed_new_turn,
-                        False,
+                        _NO_START_COMPENSATION,
                     )
 
                 step, cancelled = await land_step(self._run_off_loop(_promote_fifo_head_tx))
@@ -4720,35 +4966,56 @@ class SessionTurnManager:
                     native_id,
                     steer_backend,
                     claimed_new_turn,
-                    compensated_claim,
+                    comp_outcome,
                 ) = step.result()
                 if (
                     early_result is None
                     and claimed_new_turn
                     and turn_id
-                    and (
-                        session_id in self._resetting_conversations
-                        or backend in self._draining_backends
-                        or getattr(self, "_shutting_down", False)
-                        or inflight.shutdown_fenced
-                        or (
-                            activation_registry is not None
-                            and start_owner.identity is not None
-                            and not activation_registry.is_current(start_owner.identity)
-                        )
-                    )
+                    and not comp_outcome.failed
                 ):
-                    comp_step, comp_cancelled = await land_step(
-                        self._run_off_loop(partial(self._compensate_retired_start_claim, turn_id))
+                    fenced_after_step, step_retired_generation_only = self._admission_fence_state(
+                        session_id,
+                        backend,
+                        inflight,
+                        activation_registry,
+                        start_owner.identity,
                     )
-                    cancelled = cancelled or comp_cancelled
-                    if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
-                        answer_caught_cancellation(comp_step)
-                    comp_step.result()
-                    turn_id = None
-                    claimed_rows = []
-                    compensated_claim = True
-                    early_result = DeliveryResult(delivery_id, None, "refused", reason="claim_lost")
+                    if fenced_after_step:
+                        comp_step, comp_cancelled = await land_step(
+                            self._run_off_loop(
+                                partial(
+                                    self._compensate_retired_start_claim_and_reload,
+                                    turn_id,
+                                    delivery_id,
+                                )
+                            )
+                        )
+                        cancelled = cancelled or comp_cancelled
+                        if cancelled and (comp_step.cancelled() or comp_step.exception() is not None):
+                            answer_caught_cancellation(comp_step)
+                        compensated, reloaded = comp_step.result()
+                        leader_after = reloaded if reloaded is not None else (claimed_rows[0] if claimed_rows else None)
+                        if compensated and not _delivery_still_claimed_for_turn(leader_after, turn_id):
+                            turn_id = None
+                            claimed_rows = []
+                            comp_outcome = _StartCompensationOutcome(
+                                compensated=True,
+                                retired_generation_only=step_retired_generation_only,
+                                reloaded_head_version=(
+                                    int(reloaded["version"])
+                                    if reloaded is not None and reloaded.get("version") is not None
+                                    else None
+                                ),
+                            )
+                            early_result = DeliveryResult(delivery_id, None, "refused", reason="claim_lost")
+                        else:
+                            if reloaded is not None and claimed_rows:
+                                claimed_rows = [reloaded, *claimed_rows[1:]]
+                            comp_outcome = _StartCompensationOutcome(
+                                failed=True,
+                                retired_generation_only=step_retired_generation_only,
+                            )
             finally:
                 if inflight_map.get(session_id) is inflight:
                     inflight_map.pop(session_id, None)
@@ -4756,8 +5023,72 @@ class SessionTurnManager:
 
         if backend in self._draining_backends:
             self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
-        if compensated_claim:
+
+        if comp_outcome.failed:
+            leader = claimed_rows[0]
+            if cancelled:
+                rearm_caught_cancellation()
+                return DeliveryResult(
+                    delivery_id,
+                    str(leader.get("message_id") or "") or None,
+                    str(leader["state"]),
+                    turn_id,
+                )
+            if comp_outcome.retired_generation_only and await self._can_wake_retired_generation_start(
+                session_id,
+                backend,
+                inflight,
+            ):
+                await self._resume_durable_session(session_id)
+                return await self._run_off_loop(
+                    partial(
+                        self._committed_delivery_result,
+                        delivery_id,
+                        attempted_turn_id=turn_id,
+                    )
+                )
+            return DeliveryResult(
+                delivery_id,
+                str(leader.get("message_id") or "") or None,
+                str(leader["state"]),
+                turn_id,
+            )
+        if comp_outcome.compensated:
+            if (
+                not cancelled
+                and comp_outcome.retired_generation_only
+                and await self._can_wake_retired_generation_start(
+                    session_id,
+                    backend,
+                    inflight,
+                )
+            ):
+                if (
+                    comp_outcome.reloaded_head_version is not None
+                    and await self.drain_delivery_queue(
+                        session_id,
+                        expected_head_id=delivery_id,
+                        expected_head_version=comp_outcome.reloaded_head_version,
+                    )
+                ):
+                    return await self._run_off_loop(
+                        partial(
+                            self._committed_delivery_result,
+                            delivery_id,
+                        )
+                    )
             self._publish_queue_update(session_id)
+            if cancelled:
+                rearm_caught_cancellation()
+            assert early_result is not None
+            return DeliveryResult(
+                early_result.delivery_id,
+                early_result.message_id,
+                early_result.state,
+                early_result.turn_id,
+                reason=early_result.reason,
+                queue_update_published=True,
+            )
 
         if early_result is not None:
             if cancelled:
@@ -11688,7 +12019,7 @@ class SessionTurnManager:
         )
         result = await self.deliver(request, context=context)
         enqueued = result.state in ENQUEUED_SUBMISSION_STATES
-        if enqueued:
+        if enqueued and not result.queue_update_published:
             from core.inbox_events import bus
 
             bus.publish("queue.updated", {"session_id": session_id})

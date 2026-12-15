@@ -2,8 +2,9 @@
 
 Protects:
 1. ``mark_matching_revision_checked`` acquires zero SQLite write locks on no-op
-   calls (0 matching rows, or matching rows already at/past ``checked_at``) while
-   preserving exact return-count and monotonic timestamp semantics.
+   calls (0 matching rows, or matching rows already at exact ``checked_at``) while
+   preserving exact return-count and clock-rollback reconciliation semantics so
+   organization outage grace (``last_checked_at <= now``) heals immediately.
 2. Every write transaction in ``storage.remote_access_authorization_service``
    acquires ``BEGIN IMMEDIATE`` before any read (eliminating DEFERRED
    read-to-write ``SQLITE_BUSY_SNAPSHOT`` upgrades and CAS TOCTOU races) and
@@ -108,18 +109,11 @@ def test_mark_matching_revision_checked_noop_takes_zero_write_locks_under_live_w
             checked_at=now + 60,
         ) == 0
 
-        # 2. Matching current row already at checked_at -> returns 1 with 0 write locks.
+        # 2. Matching current row already at exact checked_at -> returns 1 with 0 write locks.
         assert svc.mark_matching_revision_checked(
             instance_id="inst_123",
             authorization_revision=41,
             checked_at=now,
-        ) == 1
-
-        # 3. Earlier checked_at (monotonic guard) -> returns 1 with 0 write locks and never regresses timestamps.
-        assert svc.mark_matching_revision_checked(
-            instance_id="inst_123",
-            authorization_revision=41,
-            checked_at=now - 30,
         ) == 1
     finally:
         holder.execute("ROLLBACK")
@@ -130,6 +124,66 @@ def test_mark_matching_revision_checked_noop_takes_zero_write_locks_under_live_w
     assert row is not None
     assert row["last_checked_at"] == now
     assert row["updated_at"] == now
+
+
+def test_mark_matching_revision_checked_heals_future_timestamp_after_clock_rollback(
+    isolated_auth_db: Path,
+) -> None:
+    """A system clock rollback leaves stored last_checked_at in the future (e.g., 1060 vs now=1000).
+    A fresh matching check at 1000 must rewrite last_checked_at/updated_at to 1000 so
+    organization outage grace (_authorization_within_grace) returns True again."""
+    from vibe import remote_access
+
+    _seed_scoped(
+        subject="rolled-back",
+        revision=41,
+        authorization_state="current",
+        last_checked_at=1060,
+        updated_at=1060,
+    )
+    before = svc.load_scoped(
+        instance_id="inst_123",
+        subject="rolled-back",
+        scope_kind="instance",
+        scope_ref="inst_123",
+    )
+    assert before is not None
+    assert before["last_checked_at"] == 1060
+    assert remote_access._authorization_within_grace(before, now=1000) is False
+
+    assert svc.mark_matching_revision_checked(
+        instance_id="inst_123",
+        authorization_revision=41,
+        checked_at=1000,
+    ) == 1
+
+    after = svc.load_scoped(
+        instance_id="inst_123",
+        subject="rolled-back",
+        scope_kind="instance",
+        scope_ref="inst_123",
+    )
+    assert after is not None
+    assert after["last_checked_at"] == 1000
+    assert after["updated_at"] == 1000
+    assert remote_access._authorization_within_grace(after, now=1000) is True
+
+    # Once reconciled to 1000, repeated checks at 1000 take 0 write locks under live contention.
+    engine = db.get_cached_sqlite_engine()
+    _force_zero_busy_timeout(engine)
+    statements = _record_sql_statements(engine)
+    holder = sqlite3.connect(isolated_auth_db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        assert svc.mark_matching_revision_checked(
+            instance_id="inst_123",
+            authorization_revision=41,
+            checked_at=1000,
+        ) == 1
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert not any(stmt.upper().startswith(("BEGIN IMMEDIATE", "UPDATE", "INSERT", "DELETE")) for stmt in statements)
 
 
 def test_mark_matching_revision_checked_retries_under_contention_and_uses_begin_immediate(
@@ -186,7 +240,7 @@ def test_mark_matching_revision_checked_retries_under_contention_and_uses_begin_
     assert row["updated_at"] == now + 60
 
 
-def test_mark_matching_revision_checked_rechecks_under_lock_and_preserves_monotonic_timestamps(
+def test_mark_matching_revision_checked_rechecks_under_lock_and_reconciles_divergent_rows(
     isolated_auth_db: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -231,8 +285,10 @@ def test_mark_matching_revision_checked_rechecks_under_lock_and_preserves_monoto
     assert stale_row["authorization_state"] == "stale"
     assert stale_row["last_checked_at"] == now
 
-    # Mixed rows: one already ahead of checked_at, one behind -> advances only the behind row
-    # without regressing the ahead row, and returns total matching current count.
+    # Mixed rows: one already at checked_at, one ahead (clock rollback), one behind ->
+    # reconciles both divergent rows to checked_at, leaves the exact row unchanged,
+    # and returns total matching current count.
+    _seed_scoped(subject="exact", revision=42, authorization_state="current", last_checked_at=now + 50, updated_at=now + 50)
     _seed_scoped(subject="ahead", revision=42, authorization_state="current", last_checked_at=now + 100, updated_at=now + 100)
     _seed_scoped(subject="behind", revision=42, authorization_state="current", last_checked_at=now, updated_at=now + 80)
 
@@ -240,12 +296,14 @@ def test_mark_matching_revision_checked_rechecks_under_lock_and_preserves_monoto
         instance_id="inst_123",
         authorization_revision=42,
         checked_at=now + 50,
-    ) == 2
+    ) == 3
 
+    exact = svc.load_scoped(instance_id="inst_123", subject="exact", scope_kind="instance", scope_ref="inst_123")
     ahead = svc.load_scoped(instance_id="inst_123", subject="ahead", scope_kind="instance", scope_ref="inst_123")
     behind = svc.load_scoped(instance_id="inst_123", subject="behind", scope_kind="instance", scope_ref="inst_123")
-    assert ahead is not None and ahead["last_checked_at"] == now + 100 and ahead["updated_at"] == now + 100
-    assert behind is not None and behind["last_checked_at"] == now + 50 and behind["updated_at"] == now + 80
+    assert exact is not None and exact["last_checked_at"] == now + 50 and exact["updated_at"] == now + 50
+    assert ahead is not None and ahead["last_checked_at"] == now + 50 and ahead["updated_at"] == now + 50
+    assert behind is not None and behind["last_checked_at"] == now + 50 and behind["updated_at"] == now + 50
 
 
 def test_upsert_scoped_retries_contention_uses_begin_immediate_and_preserves_cas(

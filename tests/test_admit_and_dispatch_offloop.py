@@ -1225,11 +1225,11 @@ def test_recovery_observation_and_start_persisted_turn_join_inflight_admission_b
     allow_comp = threading.Event()
     real_compensate = manager._compensate_retired_start_claim
 
-    def _paused_compensate(turn_id: str) -> None:
+    def _paused_compensate(turn_id: str) -> bool:
         tx_committed_turn_id.append(turn_id)
         comp_entered.set()
         assert allow_comp.wait(timeout=2.0)
-        real_compensate(turn_id)
+        return real_compensate(turn_id)
 
     monkeypatch.setattr(manager, "_compensate_retired_start_claim", _paused_compensate)
 
@@ -1317,5 +1317,350 @@ def test_recovery_observation_and_start_persisted_turn_join_inflight_admission_b
         assert delivery_store.active_turn(conn, session_id) is None
         head = delivery_store.ordering_head(conn, session_id)
     assert head is not None and head["state"] == "queued"
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_failed_compensation_write_during_drain_preserves_turn_id_and_recovers_on_drain_end(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """When a mid-commit fence triggers compensation and the second SQLite write fails,
+    callers must NOT clear turn_id to None, must NOT emit queue.updated, must NOT launch
+    during drain, and must hand the surviving starting Turn to end_backend_drain recovery."""
+    from sqlalchemy.exc import OperationalError
+
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_comp_fail_drain_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    def _fail_compensation_write(*_args, **_kwargs):
+        raise OperationalError("UPDATE", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(manager, "_write_terminal_snapshot", _fail_compensation_write)
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for failed comp drain",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="comp fail p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="comp fail p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        manager.begin_backend_drain("codex")
+        release.set()
+        admit_res = await asyncio.wait_for(admit_task, timeout=2.0)
+
+        assert admit_res.state == "claimed"
+        assert admit_res.turn_id is not None
+        assert started_turns == []
+        assert ("queue.updated", {"session_id": session_id}) not in published
+        assert session_id in manager._deferred_restart_sessions.get("codex", set())
+        with engine.connect() as conn:
+            surviving = delivery_store.active_turn(conn, session_id)
+            row = delivery_store.get_delivery(conn, str(admit_res.delivery_id))
+        assert surviving is not None and surviving["id"] == admit_res.turn_id and surviving["state"] == "starting"
+        assert row is not None and row["state"] == "claimed" and row["turn_id"] == admit_res.turn_id
+
+        await manager.end_backend_drain("codex")
+        return admit_res
+
+    admit_res = asyncio.run(_exercise())
+    assert started_turns == [admit_res.turn_id]
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_failed_compensation_write_on_idle_cleanup_recovers_immediately_on_fresh_generation(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """When compensation fails on a solely retired runtime generation and a fresh generation
+    is already available, the surviving starting Turn is immediately handed to
+    _resume_durable_session instead of returning claimed with turn_id=None."""
+    from sqlalchemy.exc import OperationalError
+
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_comp_fail_idle_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+    current_identity = [identity]
+    ctrl.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda *_args, **_kwargs: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    def _fail_compensation_write(*_args, **_kwargs):
+        raise OperationalError("UPDATE", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(manager, "_write_terminal_snapshot", _fail_compensation_write)
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for failed comp idle",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="idle fail p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="idle fail p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        assert registry.retire_if_current(identity, lambda: True) is True
+        current_identity[0] = None
+        release.set()
+        return await asyncio.wait_for(admit_task, timeout=2.0)
+
+    admit_res = asyncio.run(_exercise())
+    assert admit_res.state == "claimed"
+    assert admit_res.turn_id is not None
+    assert started_turns == [admit_res.turn_id]
+    assert ("queue.updated", {"session_id": session_id}) not in published
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_idle_cleanup_race_compensates_and_immediately_wakes_on_fresh_generation(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """When a human send or Send Now races runtime idle cleanup (the only fence is the
+    retired generation, and cleanup evicts it), compensation releases the retired Turn
+    and drain_delivery_queue immediately launches a fresh Turn without staying stuck queued."""
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_idle_wake_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+    current_identity = [identity]
+    ctrl.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda *_args, **_kwargs: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for idle wake",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    claimed_turn_ids: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+    paused_once = False
+
+    def _paused_claim(*args, **kwargs):
+        nonlocal paused_once
+        result = real_claim(*args, **kwargs)
+        if result is not None and "turn" in result:
+            claimed_turn_ids.append(str(result["turn"]["id"]))
+        if not paused_once:
+            paused_once = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="idle wake p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="idle wake p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        assert registry.retire_if_current(identity, lambda: True) is True
+        current_identity[0] = None
+        release.set()
+        return await asyncio.wait_for(admit_task, timeout=2.0)
+
+    admit_res = asyncio.run(_exercise())
+
+    assert len(claimed_turn_ids) == 2
+    retired_turn_id, fresh_turn_id = claimed_turn_ids
+    assert retired_turn_id != fresh_turn_id
+    assert admit_res.state == "claimed"
+    assert admit_res.turn_id == fresh_turn_id
+    assert started_turns == [fresh_turn_id]
+    assert ("queue.updated", {"session_id": session_id}) not in published
+    with engine.connect() as conn:
+        retired_turn = delivery_store.get_turn(conn, retired_turn_id)
+        active = delivery_store.active_turn(conn, session_id)
+    assert retired_turn is not None and retired_turn["state"] == "terminal"
+    assert active is not None and active["id"] == fresh_turn_id
+
+
+def test_submit_does_not_publish_duplicate_queue_update_after_compensation(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """submit() must publish queue.updated at most once when compensation requeues a delivery."""
+    tmp_path, engine = isolated_admit_census
+    session_id = "ses_submit_single_qpub"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        submit_task = asyncio.create_task(
+            manager.submit(
+                session_id,
+                _context(session_id, backend="codex"),
+                "submit drain race",
+                delivery_intent="steer",
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+        manager.begin_backend_drain("codex")
+        release.set()
+        return await asyncio.wait_for(submit_task, timeout=2.0)
+
+    res = asyncio.run(_exercise())
+    assert res.route == "enqueued"
+    assert published.count(("queue.updated", {"session_id": session_id})) == 1
 
 
