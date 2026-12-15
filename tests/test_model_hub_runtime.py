@@ -88,6 +88,7 @@ from vibe.model_hub_runtime.state import (
 )
 from vibe.model_hub_runtime.supervisor import (
     MODEL_HUB_CONFIG_RELOAD_TIMEOUT_SECONDS,
+    MODEL_HUB_DEFAULT_GOMEMLIMIT,
     MODEL_HUB_STARTUP_TIMEOUT_SECONDS,
     EngineConfigLostError,
     EngineSupervisor,
@@ -5368,6 +5369,7 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
         captured_stdio.update(stdout=kwargs["stdout"], stderr=kwargs["stderr"])
         return subprocess.Popen(*args, **kwargs)
 
+    monkeypatch.delenv("GOMEMLIMIT", raising=False)
     monkeypatch.setenv("MANAGEMENT_PASSWORD", "untrusted-management-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-secret")
     monkeypatch.setenv("GITHUB_TOKEN", "unrelated-github-secret")
@@ -5385,6 +5387,7 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
     assert "HTTP_PROXY" not in captured_env
     marker = captured_env.pop("AVIBE_PROCESS_IDENTITY")
     assert len(marker) == 64
+    assert captured_env.pop("GOMEMLIMIT") == MODEL_HUB_DEFAULT_GOMEMLIMIT == "512MiB"
     assert captured_env == engine_subprocess_environment()
     assert captured_stdio == {
         "stdout": subprocess.DEVNULL,
@@ -5402,6 +5405,49 @@ def test_supervisor_starts_checks_health_and_stops_mock_engine(
     assert second.gateway_token != first.gateway_token
     assert second.management_key != first.management_key
     supervisor.stop()
+
+
+@pytest.mark.parametrize(
+    ("host_gomemlimit", "expected_gomemlimit"),
+    [
+        (None, "512MiB"),
+        ("", "512MiB"),
+        ("   ", "512MiB"),
+        ("1GiB", "1GiB"),
+        (" 768MiB ", "768MiB"),
+        ("off", "off"),
+    ],
+)
+def test_supervisor_sets_default_gomemlimit_and_respects_env_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_gomemlimit: str | None,
+    expected_gomemlimit: str,
+) -> None:
+    """Engine subprocess receives 512MiB GOMEMLIMIT by default, forwards explicit overrides, and keeps env sanitized."""
+    captured_env: dict[str, str] = {}
+
+    def spawn(*args, **kwargs):
+        captured_env.update(kwargs["env"])
+        return subprocess.Popen(*args, **kwargs)
+
+    if host_gomemlimit is None:
+        monkeypatch.delenv("GOMEMLIMIT", raising=False)
+    else:
+        monkeypatch.setenv("GOMEMLIMIT", host_gomemlimit)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-openai-secret")
+
+    supervisor, _store = _fixture_supervisor(tmp_path, process_factory=spawn)
+    try:
+        supervisor.ensure_running()
+    finally:
+        supervisor.stop()
+
+    assert captured_env.pop("GOMEMLIMIT") == expected_gomemlimit
+    assert "OPENAI_API_KEY" not in captured_env
+    marker = captured_env.pop("AVIBE_PROCESS_IDENTITY")
+    assert len(marker) == 64
+    assert captured_env == engine_subprocess_environment()
 
 
 def test_a_verified_engine_serves_calls_with_a_liveness_check_until_its_health_check_expires(
