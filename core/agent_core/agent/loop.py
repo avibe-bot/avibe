@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -141,6 +142,7 @@ from core.agent_core.harness.context import (
     notes_tokens,
     output_tokens,
     request_facts,
+    request_image_tokens,
     request_tokens,
     review_mind,
     rolling_cut,
@@ -1903,6 +1905,34 @@ class Agent:
         """
         return cache_cold(request, self._rows, now=self.context.clock(), last_model_at=self._last_model_at)
 
+    async def _image_sizes(self, request: ModelRequest) -> Mapping[str, int]:
+        """Look up raw stored byte sizes for images in ``request`` off the event loop.
+
+        Returns an empty mapping with zero I/O when images are unsupported, absent,
+        or the host does not expose ``image_sizes``.
+        """
+        if self.context is None or not request.supports_images:
+            return {}
+        tokens = request_image_tokens(request.messages)
+        if not tokens:
+            return {}
+        host = self.context.host
+        lookup = getattr(host, "image_sizes", None) if host is not None else None
+        if not callable(lookup):
+            return {}
+        unique = tuple(dict.fromkeys(tokens))
+        try:
+            if inspect.iscoroutinefunction(lookup):
+                found = await self._scope.call(lambda: lookup(unique))
+            else:
+                found = await self._scope.call(lambda: asyncio.to_thread(lookup, unique))
+        except (_Aborted, asyncio.CancelledError):
+            raise
+        except Exception:
+            logger.warning("Failed to look up context image sizes; using count-only guardrail", exc_info=True)
+            return {}
+        return found if isinstance(found, Mapping) else {}
+
     async def _prepare_conversation(self, system: str, selected: ModelSelection) -> _PreparedConversation:
         """Compose and budget before any context transition; also used by dry_tick."""
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
@@ -1932,7 +1962,13 @@ class Agent:
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )
         plan = (
-            budget(request, selected.capabilities, transcript=view.messages, anchor=anchor)
+            budget(
+                request,
+                selected.capabilities,
+                transcript=view.messages,
+                anchor=anchor,
+                image_sizes=await self._image_sizes(request),
+            )
             if self.context is not None else None
         )
         return _PreparedConversation(request, tools, view, plan)
@@ -1948,7 +1984,7 @@ class Agent:
             plan.est >= CLEAR_SOFT_RATIO * plan.threshold or self._cache_cold(request)
         ) and clearable_results(view):
             return "clear_tool_results"
-        if plan.est >= plan.threshold and not ladder.compacted and not self._stopped:
+        if (plan.est >= plan.threshold or plan.over_image_guardrail) and not ladder.compacted and not self._stopped:
             if normal_cut(view.units, plan.keep, turn_inputs=self._turn_inputs, pinned=view.pinned) is not None:
                 return "checkpoint"
         if plan.fits or ((ladder.summary_failed or self._stopped) and plan.can_fit):
