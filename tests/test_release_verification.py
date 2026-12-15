@@ -1361,6 +1361,12 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
     args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + proof["run"]],
                                    env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
     assert args.splitlines()[3:] == (["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]) + ["gh-v4.2.0rc1"]
+    notes_tooling = _step(jobs["release"], "Checkout release notes tooling for older tags")["with"]
+    assert notes_tooling["sparse-checkout"].split() == [
+        "scripts/release_notes.py",
+        "scripts/release_notes_terms.json",
+    ]
+    assert notes_tooling["sparse-checkout-cone-mode"] is False
 
 
 @pytest.mark.parametrize(("event", "sha", "conclusion", "signal"), [

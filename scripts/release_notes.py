@@ -35,6 +35,7 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 TAG = re.compile(r"(?:gh-)?v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
 SHA = re.compile(r"[0-9a-f]{40}")
 PR = re.compile(r"\(#([0-9]+)\)|^Merge pull request #([0-9]+)\b")
+TERMS_FILE = Path(__file__).with_name("release_notes_terms.json")
 UI_KEYS = (
     "permissions.roles.owner", "permissions.roles.member", "permissions.roles.viewer",
     "settings.experimental.restorePoints.title", "settings.experimental.contextRewrite.title",
@@ -46,8 +47,8 @@ SYSTEM = (
     "Invent no changes. In the final release notes, leave out commits that only change tests, CI, release tooling, "
     "design frames or plans, unless they change how installed Avibe behaves. "
     "Never use our internal build-team words: floor, probe, fixture, gate, harness.\n"
-    "UI role and feature facts (English/Chinese): {names}. "
-    "Use exact names per language; never translate or invent them."
+    "Write product terms as in the product (English/Chinese): {names}.\n"
+    "Merged but not yet usable ({unavailable}): leave out of Highlights; if mentioned, call it groundwork."
 )
 FINAL = """Write Markdown release notes from ALL the supplied summaries. Synthesize themes, don't transcribe.
 - Use ## Highlights for 2–4 concrete user-visible benefits, biggest first; omit for purely internal changes.
@@ -82,6 +83,21 @@ def ui_names(lang):
             raise UINameError(f"Missing or invalid {path}: {key}")
         names[key] = name
     return names
+
+
+def product_terms():
+    # Keep these curated facts with the tooling, even when it runs against an older tag.
+    try:
+        data = json.loads(TERMS_FILE.read_text(encoding="utf-8"))
+        terms, unavailable = data["terms"], data["unavailable"]
+        if (isinstance(terms, dict) and 0 < len(terms) <= 25 - len(UI_KEYS)
+                and isinstance(unavailable, list) and unavailable
+                and all(isinstance(s, str) and s.strip() and s.isprintable()
+                        for s in (*terms, *terms.values(), *unavailable))):
+            return terms, unavailable
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    raise UINameError(f"Missing or invalid {TERMS_FILE.name}")
 
 
 def validate_manual_inputs(model, max_commits):
@@ -206,7 +222,10 @@ class Provider:
     @cached_property
     def system_prompt(self):
         en, zh = ui_names("en"), ui_names("zh")
-        return SYSTEM.format(names=", ".join(f"{en[key]}/{zh[key]}" for key in UI_KEYS))
+        terms, unavailable = product_terms()
+        names = [f"{en[key]}/{zh[key]}" for key in UI_KEYS]
+        names.extend(f"{english}/{chinese}" for english, chinese in terms.items())
+        return SYSTEM.format(names=", ".join(names), unavailable=", ".join(unavailable))
 
     def completion(self, prompt, *, timeout=PART_TIMEOUT, retries=2):
         payload = {"model": self.model,

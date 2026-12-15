@@ -1,0 +1,19 @@
+{
+  "terms": {
+    "Standard": "标准档",
+    "Protected": "保护档",
+    "Settings > Messages": "设置 > 消息",
+    "Deliver right away (steer switch)": "立即送达",
+    "goes straight to it (steer behavior)": "直接送达",
+    "Session": "会话",
+    "Bots": "伙伴",
+    "Bots reply while working": "伙伴中途回复",
+    "Direct Messages": "私聊",
+    "Groups": "群组",
+    "Direct": "直连",
+    "Relay": "中继",
+    "App Lock": "App 锁",
+    "Computer Use": "电脑操作"
+  },
+  "unavailable": ["Android app"]
+}
