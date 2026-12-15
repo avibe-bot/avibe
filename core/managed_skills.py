@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import unicodedata
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence, TypeVar
@@ -1052,12 +1053,52 @@ def _source_filter_enabled() -> bool:
     return web_search.get("source_filter") is True
 
 
+_COCOON_STATE_META_KEYS = (
+    "experimental.restore_points.enabled",
+    "experimental.context_rewrite.enabled",
+)
+
+
+def _experimental_context_switch_enabled() -> bool:
+    """Whether Restore points or Context rewrite is enabled in vibe.sqlite.
+
+    Reads ``state_meta`` directly through a lazy stdlib ``sqlite3`` import in
+    read-only mode so module import stays sqlite-free, catalog resolution avoids
+    heavy ORM imports, never creates a database or changes database state, and
+    fails closed on missing, unreadable, or damaged databases.
+    """
+    try:
+        db_path = paths.get_sqlite_state_path()
+        if not db_path.is_file():
+            return False
+        import sqlite3
+    except (ImportError, OSError, ValueError):
+        return False
+
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM state_meta WHERE key IN (?, ?) AND value_json = 'true' LIMIT 1",
+                _COCOON_STATE_META_KEYS,
+            ).fetchone()
+            return row is not None
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+
+
+def _cocoon_enabled() -> bool:
+    """Whether any Information cocoon / Context rewrite / Restore points switch is enabled."""
+    return _source_filter_enabled() or _experimental_context_switch_enabled()
+
+
 #: Capabilities a built-in Skill may declare with ``requires:``. An unmet or unknown
 #: requirement keeps the Skill loadable by name but out of every advertised catalog;
 #: the check runs whenever a catalog is resolved, so a prompt built for the next Turn
 #: reflects configuration changes.
 BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {
     "source-filter": _source_filter_enabled,
+    "cocoon": _cocoon_enabled,
 }
 
 
