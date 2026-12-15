@@ -76,6 +76,167 @@ struct DirectPathUseConnection: Equatable, Sendable {
     }
 }
 
+/// One completed foreground-return visit (from `willEnterForeground` until the
+/// next background, runtime end, or account change), metadata only: monotonic
+/// milliseconds since the return, closed alphabets, and clamped integers.
+/// No wall clock, IDs, URLs, cookies, bodies, or host names.
+struct DirectReturnRecord: Equatable, Sendable {
+    static let maxAgeSeconds = 86_400
+    static let maxMilliseconds = 600_000
+
+    enum BackgroundFailover: String, Equatable, Sendable {
+        case off
+        case kept
+        case reopened
+    }
+
+    /// Why a return's held `direct.status()` batch was released.
+    /// Raw values match the instance parser's `reason` alphabet.
+    enum ReleaseReason: String, Equatable, Sendable {
+        case bind = "bind"
+        case preference = "pref"
+        case negative = "negative"
+        case deadline = "deadline"
+        case stale = "stale"
+        case none = "none"
+    }
+
+    enum Backend: String, Equatable, Sendable {
+        case `public` = "public"
+        case direct = "direct"
+        case none = "none"
+    }
+
+    enum Result: String, Equatable, Sendable {
+        case direct = "direct"
+        case otherOnly = "other_only"
+        case idle = "idle"
+        case unknown = "unknown"
+    }
+
+    let ageSeconds: Int
+    let bg: BackgroundFailover
+    let offMs: Int
+    let bindMs: Int
+    let onMs: Int
+    let selectMs: Int
+    let usableMs: Int
+    let prefMs: Int
+    let releaseMs: Int
+    let reason: ReleaseReason
+    let oldPublic: Int
+    let connectMs: Int
+    let backend: Backend
+    let firstMs: Int
+    let endMs: Int
+    let result: Result
+
+    static func clampAgeSeconds(_ value: Int) -> Int {
+        min(max(value, 0), maxAgeSeconds)
+    }
+
+    static func clampObservedMs(_ delta: Int64) -> Int {
+        Int(min(max(delta, 0), Int64(maxMilliseconds)))
+    }
+
+    static func clampMs(_ value: Int) -> Int {
+        value < 0 ? -1 : min(value, maxMilliseconds)
+    }
+
+    static func clampOldPublic(_ value: Int) -> Int {
+        (value == 0 || value == 1) ? value : -1
+    }
+
+    /// Strict App build string accepted by `vibe/direct_rendezvous.py`
+    /// (`^[0-9.]{1,32}$`), or `nil` (omitted on the wire so the instance logs
+    /// `app=unknown`).
+    static func acceptedAppVersion(_ build: String) -> String? {
+        let bytes = Array(build.utf8)
+        guard
+            (1...32).contains(bytes.count),
+            bytes.allSatisfy({ (0x30...0x39).contains($0) || $0 == 0x2e })
+        else {
+            return nil
+        }
+        return build
+    }
+
+    init(
+        ageSeconds: Int,
+        bg: BackgroundFailover,
+        offMs: Int = -1,
+        bindMs: Int = -1,
+        onMs: Int = -1,
+        selectMs: Int = -1,
+        usableMs: Int = -1,
+        prefMs: Int = -1,
+        releaseMs: Int = -1,
+        reason: ReleaseReason = .none,
+        oldPublic: Int = -1,
+        connectMs: Int = -1,
+        backend: Backend = .none,
+        firstMs: Int = -1,
+        endMs: Int = -1,
+        result: Result
+    ) {
+        self.ageSeconds = Self.clampAgeSeconds(ageSeconds)
+        self.bg = bg
+        self.offMs = Self.clampMs(offMs)
+        self.bindMs = Self.clampMs(bindMs)
+        self.onMs = Self.clampMs(onMs)
+        self.selectMs = Self.clampMs(selectMs)
+        self.usableMs = Self.clampMs(usableMs)
+        self.prefMs = Self.clampMs(prefMs)
+        self.releaseMs = Self.clampMs(releaseMs)
+        self.reason = reason
+        self.oldPublic = Self.clampOldPublic(oldPublic)
+        self.connectMs = Self.clampMs(connectMs)
+        self.backend = backend
+        self.firstMs = Self.clampMs(firstMs)
+        self.endMs = Self.clampMs(endMs)
+        self.result = result
+    }
+
+    var isValid: Bool {
+        (0...Self.maxAgeSeconds).contains(ageSeconds)
+            && (-1...1).contains(oldPublic)
+            && (-1...Self.maxMilliseconds).contains(offMs)
+            && (-1...Self.maxMilliseconds).contains(bindMs)
+            && (-1...Self.maxMilliseconds).contains(onMs)
+            && (-1...Self.maxMilliseconds).contains(selectMs)
+            && (-1...Self.maxMilliseconds).contains(usableMs)
+            && (-1...Self.maxMilliseconds).contains(prefMs)
+            && (-1...Self.maxMilliseconds).contains(releaseMs)
+            && (-1...Self.maxMilliseconds).contains(connectMs)
+            && (-1...Self.maxMilliseconds).contains(firstMs)
+            && (-1...Self.maxMilliseconds).contains(endMs)
+    }
+
+    /// Fixed-order JSON matching `vibe/direct_rendezvous.py` `_return_fields`.
+    func json(app: String?) -> String {
+        let appField = app.flatMap(Self.acceptedAppVersion).map { ",\"app\":\"\($0)\"" } ?? ""
+        return "{\"client\":\"ios\""
+            + ",\"age_s\":\(Self.clampAgeSeconds(ageSeconds))"
+            + ",\"bg\":\"\(bg.rawValue)\""
+            + ",\"off_ms\":\(Self.clampMs(offMs))"
+            + ",\"bind_ms\":\(Self.clampMs(bindMs))"
+            + ",\"on_ms\":\(Self.clampMs(onMs))"
+            + ",\"select_ms\":\(Self.clampMs(selectMs))"
+            + ",\"usable_ms\":\(Self.clampMs(usableMs))"
+            + ",\"pref_ms\":\(Self.clampMs(prefMs))"
+            + ",\"release_ms\":\(Self.clampMs(releaseMs))"
+            + ",\"reason\":\"\(reason.rawValue)\""
+            + ",\"old_public\":\(Self.clampOldPublic(oldPublic))"
+            + ",\"connect_ms\":\(Self.clampMs(connectMs))"
+            + ",\"backend\":\"\(backend.rawValue)\""
+            + ",\"first_ms\":\(Self.clampMs(firstMs))"
+            + ",\"end_ms\":\(Self.clampMs(endMs))"
+            + ",\"result\":\"\(result.rawValue)\""
+            + appField
+            + "}"
+    }
+}
+
 /// The App's account of which leg carried its pages' connections, per
 /// minute and per direct path present in it, for the instance's log
 /// (`path_use` on the rendezvous request, docs/plans/remote-direct-rendezvous.md
@@ -254,6 +415,14 @@ final class DirectPathUse: @unchecked Sendable {
         let json: [String]
     }
 
+    /// The most completed foreground return records kept and reported.
+    static let returnLimit = 8
+
+    private struct PendingReturn {
+        let scope: Scope
+        let record: DirectReturnRecord
+    }
+
     /// The most entries one request carries; the instance ignores a longer
     /// list whole.
     static let reportLimit = 10
@@ -342,11 +511,15 @@ final class DirectPathUse: @unchecked Sendable {
     /// entry's `app`; nil when it is unknown or not what the instance
     /// accepts (1–32 printable ASCII characters).
     let app: String?
+    /// Strictly `[0-9.]{1,32}` build number for return records.
+    private let returnApp: String?
     private var entries: [Key: Entry] = [:]
     private var guards: [GuardKey: GuardEntry] = [:]
     /// In the order they were answered.
     private var handovers: [Handover] = []
     private var nextHandoverID = 0
+    /// Completed foreground-return visits, oldest first, capped at `returnLimit`.
+    private var returns: [PendingReturn] = []
 
     /// `seconds`: whole seconds on a clock that never goes back and keeps
     /// counting while the device sleeps.
@@ -356,6 +529,7 @@ final class DirectPathUse: @unchecked Sendable {
     ) {
         self.seconds = seconds
         self.app = app.flatMap(Self.acceptedBuild)
+        self.returnApp = app.flatMap(DirectReturnRecord.acceptedAppVersion)
     }
 
     /// The build as the instance accepts it, or nil.
@@ -614,12 +788,49 @@ final class DirectPathUse: @unchecked Sendable {
         }
     }
 
+    /// Records one completed foreground-return visit for `scope`, bounded to
+    /// the newest `returnLimit` records (oldest dropped). Invalid records are
+    /// silently ignored so recording can never fail or disrupt rendezvous.
+    func recordReturn(_ record: DirectReturnRecord, scope: Scope) {
+        guard record.isValid else {
+            return
+        }
+        lock.withLock {
+            returns.append(PendingReturn(scope: scope, record: record))
+            if returns.count > Self.returnLimit {
+                returns.removeFirst(returns.count - Self.returnLimit)
+            }
+        }
+    }
+
+    /// Atomically claims and removes `scope`'s pending foreground-return
+    /// records (oldest first, capped at `returnLimit`) before a rendezvous
+    /// request suspends. Each record is best effort and attempted at most
+    /// once: an overlapping replacement request cannot take the same rows,
+    /// and a failed or cancelled request never reattaches them.
+    func takePendingReturns(for scope: Scope) -> [String] {
+        lock.withLock {
+            let matching = returns.indices.filter { returns[$0].scope == scope }
+            guard !matching.isEmpty else {
+                return []
+            }
+            let taken = matching.suffix(Self.returnLimit).map {
+                returns[$0].record.json(app: returnApp)
+            }
+            for index in matching.reversed() {
+                returns.remove(at: index)
+            }
+            return taken
+        }
+    }
+
     /// The account changes: nothing counted so far is ever sent.
     func removeAll() {
         lock.withLock {
             entries.removeAll()
             handovers.removeAll()
             guards.removeAll()
+            returns.removeAll()
         }
     }
 

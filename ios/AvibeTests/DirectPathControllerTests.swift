@@ -4839,9 +4839,12 @@ private extension Harness {
     /// has armed on `probationTime`.
     func enterForegroundToDetachedStatusWait(
         rebindElapsedMs: Int64 = 0,
+        awayMs: Int64 = 0,
         whileRebinding: (() -> Void)? = nil
     ) async throws -> (held: Recorder<DirectPathStatus?>, target: DirectTarget) {
-        let held = try await enterForegroundWhileRebinding()
+        let held = try await enterForegroundWhileRebinding(
+            beforeReturn: awayMs > 0 ? { self.probationTime.advance(awayMs) } : nil
+        )
         let selectionsBefore = transport.selections.count
         if rebindElapsedMs > 0 {
             XCTAssertEqual(controller.listenerState, .rebinding)
@@ -5579,5 +5582,376 @@ extension DirectPathControllerTests {
         XCTAssertEqual(negLeadHeld.values.count, 1)
         XCTAssertEqual(firstNegAnswers.count, 1)
         XCTAssertEqual(secondNegAnswers.count, 1)
+    }
+}
+
+private extension Harness {
+    /// Claims and decodes the completed foreground-return JSON records
+    /// currently queued in `pathUse` for `host` under this harness's account
+    /// store.
+    func pendingReturnObjects(for host: String) throws -> [[String: Any]] {
+        let scope = DirectPathUse.Scope(store: websiteDataStore.identifier, host: host)
+        return try pathUse.takePendingReturns(for: scope).map { row in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
+        }
+    }
+
+    /// Drains any completed return records queued from setup or fast-bind
+    /// retry cycles before inspecting the currently open measured visit.
+    func clearPendingReturns(for host: String) {
+        let scope = DirectPathUse.Scope(store: websiteDataStore.identifier, host: host)
+        _ = pathUse.takePendingReturns(for: scope)
+    }
+
+    /// Waits on the `@MainActor` serial executor until the `Task { @MainActor in }`
+    /// enqueued by `plan.connectionSettled` has run.
+    func drainReturnSettlement() async {
+        await Task { @MainActor in }.value
+    }
+}
+
+extension DirectPathControllerTests {
+    // MARK: Foreground return records
+
+    /// A warm automatic return records monotonic timings (`age_s`, `bg`,
+    /// `off_ms`, `bind_ms`, `on_ms`, `select_ms`, `usable_ms`, `pref_ms`,
+    /// `release_ms`, `reason`, `old_public`, `connect_ms`, `backend`,
+    /// `first_ms`, `end_ms`, `result`), is never queued while the visit is
+    /// still open, and distinguishes `bg = off | kept | reopened`.
+    @MainActor
+    func testForegroundReturnRecordsTimingsReasonHandoverAndDirectConnectOnlyAfterVisitEnds() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let scope = DirectPathUse.Scope(store: harness.websiteDataStore.identifier, host: one)
+        let authority = try XCTUnwrap(DirectAuthority(host: one))
+
+        // Stay 1: bg == "off", 42 s away (re-applied on any fast-bind retry).
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let (held, target) = try await harness.enterForegroundToDetachedStatusWait(
+            rebindElapsedMs: 45,
+            awayMs: 42_000
+        )
+        // Isolate the measured open visit from any fast-bind retry cycles.
+        harness.clearPendingReturns(for: one)
+        // Still open: nothing queued for rendezvous yet.
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+
+        // First CONNECT at +52 ms settles on public origin.
+        harness.probationTime.advance(7)
+        let publicPlan = try XCTUnwrap(harness.controller.plan(for: authority))
+        publicPlan.connectionSettled?(.publicOrigin)
+        await harness.drainReturnSettlement()
+
+        // Direct becomes usable + authorised at +355 ms, releasing held status.
+        harness.probationTime.advance(303)
+        harness.transport.report(.usable(generation: "g-rec-1"), for: target)
+        XCTAssertEqual(held.values.count, 1)
+        XCTAssertEqual(held.values.first??.preferred, .direct)
+
+        // Quiet handover runs with 0 public relays -> old_public == 0.
+        let handoverDone = Recorder<DirectHandoverOutcome>()
+        harness.controller.handover(for: harness.origin("instance-1"), other: .sole) {
+            handoverDone.record($0)
+        }
+        try await eventually { handoverDone.values.count == 1 }
+
+        // Second CONNECT at +360 ms settles on direct -> first_ms == 360.
+        harness.probationTime.advance(5)
+        let directPlan = try XCTUnwrap(harness.controller.plan(for: authority))
+        directPlan.connectionSettled?(.direct)
+        await harness.drainReturnSettlement()
+
+        // Still open before background -> still not queued.
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+
+        // End visit 1 at +1_000 ms total.
+        harness.probationTime.advance(640)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let records1 = try harness.pendingReturnObjects(for: one)
+        XCTAssertEqual(records1.count, 1)
+        let rec1 = try XCTUnwrap(records1.first)
+        XCTAssertEqual(rec1["client"] as? String, "ios")
+        XCTAssertGreaterThanOrEqual(rec1["age_s"] as? Int ?? -1, 42)
+        XCTAssertEqual(rec1["bg"] as? String, "off")
+        XCTAssertEqual(rec1["off_ms"] as? Int, 0)
+        XCTAssertEqual(rec1["bind_ms"] as? Int, 45)
+        XCTAssertEqual(rec1["on_ms"] as? Int, 45)
+        XCTAssertEqual(rec1["select_ms"] as? Int, 45)
+        XCTAssertEqual(rec1["usable_ms"] as? Int, 355)
+        XCTAssertEqual(rec1["pref_ms"] as? Int, 355)
+        XCTAssertEqual(rec1["release_ms"] as? Int, 355)
+        XCTAssertEqual(rec1["reason"] as? String, "pref")
+        XCTAssertEqual(rec1["old_public"] as? Int, 0)
+        XCTAssertEqual(rec1["connect_ms"] as? Int, 52)
+        XCTAssertEqual(rec1["backend"] as? String, "public")
+        XCTAssertEqual(rec1["first_ms"] as? Int, 360)
+        XCTAssertEqual(rec1["end_ms"] as? Int, 1_000)
+        XCTAssertEqual(rec1["result"] as? String, "direct")
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+
+        // Stay 2: background App request reopens failover -> bg == "reopened".
+        harness.controller.beginAppRequest()()
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let rec2 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec2["bg"] as? String, "reopened")
+        XCTAssertEqual(rec2["result"] as? String, "idle")
+        harness.clearPendingReturns(for: one)
+
+        // Stay 3: App request in flight when entering background -> bg == "kept".
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        let endAppRequest = harness.controller.beginAppRequest()
+        harness.enterBackground()
+        endAppRequest()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        harness.clearPendingReturns(for: one)
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let rec4 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec4["bg"] as? String, "kept")
+    }
+
+    /// Replanned fenced CONNECTs preserve the original acceptance timestamp
+    /// and identity across replacement plans even when a later CONNECT settles
+    /// first, and an accepted CONNECT that never settles before background
+    /// records `result = "other_only"` with `backend = "none"` (not `"idle"`).
+    @MainActor
+    func testForegroundReturnRecordsOutOfOrderConnectSettlementsAndOtherOnlyResult() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let authority = try XCTUnwrap(DirectAuthority(host: one))
+
+        // Sub-case 1: C1 accepted at +20 ms, C2 accepted at +80 ms and settles
+        // first (.publicOrigin at +90 ms), then C1 is fenced and replanned at
+        // +300 ms (same connectID) and settles (.direct at +310 ms).
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.clearPendingReturns(for: one)
+
+        let firstConnectID = UUID()
+        let secondConnectID = UUID()
+        harness.probationTime.advance(20)
+        _ = try XCTUnwrap(harness.controller.plan(for: authority, connectID: firstConnectID))
+        harness.probationTime.advance(60)
+        let secondPlan = try XCTUnwrap(harness.controller.plan(for: authority, connectID: secondConnectID))
+
+        // C2 settles first as public at +90 ms.
+        harness.probationTime.advance(10)
+        secondPlan.connectionSettled?(.publicOrigin)
+        await harness.drainReturnSettlement()
+
+        // C1 is fenced and replanned at +300 ms under the same connectID, then
+        // settles on direct at +310 ms.
+        harness.probationTime.advance(210)
+        let firstReplan = try XCTUnwrap(harness.controller.plan(for: authority, connectID: firstConnectID))
+        harness.probationTime.advance(10)
+        firstReplan.connectionSettled?(.direct)
+        await harness.drainReturnSettlement()
+
+        harness.probationTime.advance(40)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let rec1 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec1["connect_ms"] as? Int, 20, "replan preserves earliest accepted CONNECT timestamp")
+        XCTAssertEqual(rec1["backend"] as? String, "direct", "backend reflects C1, not earlier-settling C2")
+        XCTAssertEqual(rec1["first_ms"] as? Int, 310)
+        XCTAssertEqual(rec1["result"] as? String, "direct")
+        harness.clearPendingReturns(for: one)
+
+        // Sub-case 2: CONNECT accepted at +35 ms, then backgrounded before
+        // settlement -> result == "other_only", backend == "none" (not "idle").
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.probationTime.advance(35)
+        _ = try XCTUnwrap(harness.controller.plan(for: authority))
+        harness.probationTime.advance(65)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let rec2 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec2["connect_ms"] as? Int, 35)
+        XCTAssertEqual(rec2["backend"] as? String, "none")
+        XCTAssertEqual(rec2["first_ms"] as? Int, -1)
+        XCTAssertEqual(rec2["result"] as? String, "other_only")
+        harness.clearPendingReturns(for: one)
+
+        // Sub-case 3: public-only settled CONNECT -> result == "other_only".
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.probationTime.advance(40)
+        let pubOnly = try XCTUnwrap(harness.controller.plan(for: authority))
+        pubOnly.connectionSettled?(.publicOrigin)
+        await harness.drainReturnSettlement()
+        harness.probationTime.advance(100)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let rec3 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec3["connect_ms"] as? Int, 40)
+        XCTAssertEqual(rec3["backend"] as? String, "public")
+        XCTAssertEqual(rec3["first_ms"] as? Int, -1)
+        XCTAssertEqual(rec3["result"] as? String, "other_only")
+    }
+
+    /// Idle returns emit `result = "idle"`, visits ended by `runtimeDidStop()`
+    /// before any CONNECT emit `result = "unknown"`, and account/store change
+    /// drops both the active visit and all pending return records.
+    @MainActor
+    func testForegroundReturnRecordsIdleAndUnknownEndingsAndDropsOnAccountChange() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let scope = DirectPathUse.Scope(store: harness.websiteDataStore.identifier, host: one)
+
+        // 1. Idle return (no CONNECT, no held status).
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(250)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let idleRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(idleRec["connect_ms"] as? Int, -1)
+        XCTAssertEqual(idleRec["backend"] as? String, "none")
+        XCTAssertEqual(idleRec["first_ms"] as? Int, -1)
+        XCTAssertEqual(idleRec["release_ms"] as? Int, -1)
+        XCTAssertEqual(idleRec["reason"] as? String, "none")
+        XCTAssertEqual(idleRec["end_ms"] as? Int, 250)
+        XCTAssertEqual(idleRec["result"] as? String, "idle")
+
+        // 2. Visit ended by `runtimeDidStop()` during post-bind wait ->
+        // `result == "unknown"` and `reason == "stale"`.
+        let (stopHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 100)
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(50)
+        harness.controller.runtimeDidStop()
+        XCTAssertEqual(stopHeld.values, [nil])
+
+        let recordsAfterStop = try harness.pendingReturnObjects(for: one)
+        XCTAssertEqual(recordsAfterStop.count, 1)
+        let stopRec = try XCTUnwrap(recordsAfterStop.first)
+        XCTAssertEqual(stopRec["reason"] as? String, "stale")
+        XCTAssertEqual(stopRec["release_ms"] as? Int, 150)
+        XCTAssertEqual(stopRec["end_ms"] as? Int, 150)
+        XCTAssertEqual(stopRec["result"] as? String, "unknown")
+
+        // 3. Account change drops both queued records and any active visit.
+        try await harness.select("instance-1")
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        _ = try await harness.enterForegroundToDetachedStatusWait()
+        await harness.websiteDataStore.rotate()
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+        let newScope = DirectPathUse.Scope(store: harness.websiteDataStore.identifier, host: one)
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: newScope), [])
+    }
+
+    /// The controller records the matching `reason` and `release_ms` on return
+    /// records across `bind`, `negative`, `deadline`, and `stale` releases.
+    @MainActor
+    func testForegroundReturnRecordsReleaseReasonsAcrossBindNegativeDeadlineAndStale() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+
+        // 1. `negative` (`.answeredWithoutLink`)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let (negHeld, negTarget) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 100)
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(80)
+        harness.transport.report(.answeredWithoutLink, for: negTarget)
+        XCTAssertEqual(negHeld.values.count, 1)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let negRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(negRec["reason"] as? String, "negative")
+        XCTAssertEqual(negRec["release_ms"] as? Int, 180)
+        harness.clearPendingReturns(for: one)
+
+        // 2. `deadline` (remaining 1 s elapsed)
+        let (deadHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 250)
+        harness.clearPendingReturns(for: one)
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+        harness.probationTime.advance(750)
+        try await eventually { deadHeld.values.count == 1 }
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let deadRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(deadRec["reason"] as? String, "deadline")
+        XCTAssertEqual(deadRec["release_ms"] as? Int, 1_000)
+        harness.clearPendingReturns(for: one)
+
+        // 3. `stale` (background bounce during post-bind wait)
+        let (staleHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 120)
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(30)
+        harness.enterBackground()
+        XCTAssertEqual(staleHeld.values, [nil])
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let staleRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(staleRec["reason"] as? String, "stale")
+        XCTAssertEqual(staleRec["release_ms"] as? Int, 150)
+        harness.clearPendingReturns(for: one)
+
+        // 4. `bind` (strict host settles immediately at re-bind)
+        let strictURL = try XCTUnwrap(URL(string: "https://\(one)"))
+        harness.controller.setDirectOnly(true, forInstanceURL: strictURL)
+        let strictHeld = try await harness.enterForegroundWhileRebinding()
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(60)
+        try await eventually { harness.controller.listenerState == .ready }
+        XCTAssertEqual(strictHeld.values.count, 1)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let bindRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(bindRec["reason"] as? String, "bind")
+        XCTAssertEqual(bindRec["release_ms"] as? Int, 60)
+        XCTAssertEqual(bindRec["on_ms"] as? Int, -1, "strict host never writes failover ON")
     }
 }
