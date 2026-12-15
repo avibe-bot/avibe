@@ -1,4 +1,4 @@
-"""Deadlines for Harness inputs whose Delivery never acquired a Turn."""
+"""Deadlines for unconfirmed steers and unstarted Harness tasks."""
 from __future__ import annotations
 
 import json
@@ -19,22 +19,23 @@ from storage.models import agent_runs, session_turns
 
 STEER_GRACE = timedelta(minutes=1)
 TASK_IDLE_LIMIT = timedelta(minutes=5)
-STEER_UNCONFIRMED = "steer_unconfirmed"
+STEER_UNCONFIRMED = deliveries.STEER_UNCONFIRMED
 TASK_NOT_STARTED = "scheduled_input_expired"
 
 
-def _fail(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: str) -> None:
-    # No synthetic Turn or negative receipt. Retain the original unknown in
-    # history, and make its action notice durable in the very same commit.
+def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: str) -> None:
+    # No synthetic Turn or negative receipt. Typed inputs keep their snapshot;
+    # only Harness inputs have Runs and owe a failure notice.
     if not deliveries.record_definitive_attempt(
         conn, row["id"], expected_version=row["version"], expected_states=(row["state"],),
         outcome=reason, next_state="retired",
     ):
-        raise RuntimeError("Harness retirement lost its Delivery")
-    settle_agent_runs_for_turn_in_connection(
-        conn, run_ids, ok=False, error=reason,
-        delivery_failure={"reason": reason, "sent_time": row["current_attempt_opened_at"] or row["submitted_at"]},
-    )
+        raise RuntimeError("Retirement lost its Delivery")
+    if run_ids:
+        settle_agent_runs_for_turn_in_connection(
+            conn, run_ids, ok=False, error=reason,
+            delivery_failure={"reason": reason, "sent_time": row["current_attempt_opened_at"] or row["submitted_at"]},
+        )
     _defer_queue_updated_from_connection(conn, row["session_id"])
 
 
@@ -57,11 +58,16 @@ def retire_unknown_steer(engine: Engine, observed: dict[str, Any], *, lost_runti
         result = []
         for row in batch:
             if (row["state"] != "reconciling_steer" or row["current_receipt_outcome"] != "unknown"
-                    or row["current_target_turn_id"] != turn["id"] or row["session_id"] != turn["session_id"]
-                    or deliveries.delivery_payload(row).get("source") != "harness"):
+                    or row["current_target_turn_id"] != turn["id"] or row["session_id"] != turn["session_id"]):
                 return []
-            runs = deliveries.agent_run_ids_for_delivery(conn, row)
-            if not runs:
+            source = deliveries.delivery_payload(row).get("source")
+            if source == "user":
+                runs = []
+            elif source == "harness":
+                runs = deliveries.agent_run_ids_for_delivery(conn, row)
+                if not runs:
+                    return []
+            else:
                 return []
             result.append((row, runs))
         return result
@@ -73,7 +79,7 @@ def retire_unknown_steer(engine: Engine, observed: dict[str, Any], *, lost_runti
         reserve_write_lock(conn)
         rows = eligible(conn)
         for row, runs in rows:
-            _fail(conn, row, runs, STEER_UNCONFIRMED)
+            _retire(conn, row, runs, STEER_UNCONFIRMED)
         return bool(rows)
 
 
@@ -116,7 +122,7 @@ def expire_idle_task(
             agent_runs.c.cancel_requested == 0,
         )).first():
             return False
-        _fail(conn, row, [run["id"]], TASK_NOT_STARTED)
+        _retire(conn, row, [run["id"]], TASK_NOT_STARTED)
         return True
 
 
