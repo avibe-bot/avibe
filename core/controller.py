@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections.abc import Mapping, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional
 from config import paths
 from config.atomic_io import read_snapshot
@@ -212,6 +213,130 @@ def _refresh_status_bubble_config(controller: Any) -> None:
 _IDLE_SWEEP_INTERVAL_SECONDS = 60
 # Periodic off-loop SQLite WAL truncation runs at most once per 5 minutes.
 _SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS = 5 * 60
+# Bounded off-loop disk retention for agent_core/jobs and agent_core/prompts.
+_AGENT_CORE_DISK_RETENTION_INTERVAL_SECONDS = 30 * 60
+_AGENT_CORE_DISK_RETENTION_BACKLOG_INTERVAL_SECONDS = 5 * 60
+
+
+def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] = frozenset()) -> bool:
+    """Run one bounded off-loop retention pass for ``agent_core/jobs`` and ``agent_core/prompts``.
+
+    Returns ``True`` when either store reports remaining backlog so the caller can
+    drain smoothly on the shorter backlog cadence without spiking disk I/O.
+    """
+    from sqlalchemy import select
+
+    from core.agent_core.tools.jobs import call_instance, prune_finished_jobs
+    from modules.agents.vibey.prompt_snapshot import prune_prompt_snapshots
+    from storage.agent_transcript import call_instance_result
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.models import agent_sessions
+
+    state_dir = paths.get_state_dir()
+    jobs_dir = state_dir / "agent_core" / "jobs"
+    prompts_dir = state_dir / "agent_core" / "prompts"
+    has_jobs = jobs_dir.is_dir() and not jobs_dir.is_symlink()
+    has_prompts = prompts_dir.is_dir() and not prompts_dir.is_symlink()
+    if not has_jobs and not has_prompts:
+        return False
+
+    db_path = paths.get_sqlite_state_path()
+    engine = None
+    db_present = False
+    try:
+        resolved_db = sqlite_db.resolve_sqlite_path(db_path)
+        db_present = resolved_db.is_file()
+    except Exception:
+        logger.warning("Agent-core disk retention deferred: could not resolve SQLite state path", exc_info=True)
+        return False
+
+    if db_present:
+        try:
+            engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=True)
+        except Exception:
+            logger.warning("Agent-core disk retention deferred: could not open read-only SQLite engine", exc_info=True)
+            return False
+
+    has_more = False
+
+    if has_jobs and engine is not None:
+        try:
+            watches = SQLiteBackgroundTaskStore(db_path=db_path, read_only=True, track_changes=False)
+
+            def _settled(meta: Any) -> bool:
+                call = call_instance(meta)
+                if call is None:
+                    return False
+                with engine.connect() as conn:
+                    return call_instance_result(conn, call.session_id, call.response_seq, call.tool_call_id) is not None
+
+            job_stats = prune_finished_jobs(
+                jobs_dir,
+                settled=_settled,
+                unsettled_watches=watches.unsettled_job_watches,
+            )
+            has_more = has_more or job_stats.has_more
+            if job_stats.deleted or job_stats.has_more:
+                logger.info(
+                    "Agent-core job retention pass scanned=%d deleted=%d bytes_reclaimed=%d "
+                    "skipped_live=%d skipped_recent=%d skipped_unsettled=%d skipped_watch_owned=%d "
+                    "skipped_invalid=%d has_more=%s",
+                    job_stats.scanned,
+                    job_stats.deleted,
+                    job_stats.bytes_reclaimed,
+                    job_stats.skipped_live,
+                    job_stats.skipped_recent,
+                    job_stats.skipped_unsettled,
+                    job_stats.skipped_watch_owned,
+                    job_stats.skipped_invalid,
+                    job_stats.has_more,
+                )
+        except Exception:
+            logger.warning("Agent-core job retention pass failed; preserving jobs", exc_info=True)
+
+    if has_prompts:
+        protected_sessions = set(in_flight_sessions)
+        prompts_safe = True
+        if engine is not None:
+            try:
+                with engine.connect() as conn:
+                    protected_sessions.update(
+                        conn.execute(
+                            select(agent_sessions.c.id).where(agent_sessions.c.agent_status == "running")
+                        ).scalars()
+                    )
+                    protected_sessions.update(
+                        conn.execute(
+                            select(agent_sessions.c.id).where(agent_sessions.c.pinned == 1)
+                        ).scalars()
+                    )
+            except Exception:
+                logger.warning("Agent-core prompt retention skipped: could not query active sessions", exc_info=True)
+                prompts_safe = False
+        if prompts_safe:
+            try:
+                prompt_stats = prune_prompt_snapshots(
+                    prompts_dir,
+                    active_session_ids=protected_sessions,
+                )
+                has_more = has_more or prompt_stats.has_more
+                if prompt_stats.deleted or prompt_stats.has_more:
+                    logger.info(
+                        "Agent-core prompt retention pass scanned=%d deleted=%d bytes_reclaimed=%d "
+                        "skipped_active=%d skipped_recent=%d skipped_kept=%d skipped_invalid=%d has_more=%s",
+                        prompt_stats.scanned,
+                        prompt_stats.deleted,
+                        prompt_stats.bytes_reclaimed,
+                        prompt_stats.skipped_active,
+                        prompt_stats.skipped_recent,
+                        prompt_stats.skipped_kept,
+                        prompt_stats.skipped_invalid,
+                        prompt_stats.has_more,
+                    )
+            except Exception:
+                logger.warning("Agent-core prompt retention pass failed; preserving snapshots", exc_info=True)
+
+    return has_more
 
 
 @contextmanager
@@ -374,6 +499,8 @@ class Controller:
         # Background task for cleanup
         self.cleanup_task: Optional[asyncio.Task] = None
         self._last_sqlite_wal_checkpoint_at: Optional[float] = None
+        self._last_agent_core_disk_retention_at: Optional[float] = None
+        self._agent_core_disk_retention_has_more: bool = False
         self.vibey_model_supply_task: Optional[asyncio.Task] = None
         from modules.agents.vibey.recovery import VibeyRecovery
 
@@ -3015,6 +3142,37 @@ class Controller:
         self._last_sqlite_wal_checkpoint_at = now
         await asyncio.to_thread(sqlite_db.checkpoint_sqlite_wal)
 
+    def _collect_in_flight_vibey_sessions(self) -> frozenset[str]:
+        agent_service = getattr(self, "agent_service", None)
+        agents = getattr(agent_service, "agents", None)
+        if not isinstance(agents, Mapping):
+            return frozenset()
+        vibey = agents.get("vibey")
+        runtimes = getattr(vibey, "_runtimes", None)
+        if not isinstance(runtimes, Mapping):
+            return frozenset()
+        return frozenset(str(session_id) for session_id in runtimes)
+
+    async def _maybe_prune_agent_core_disk(self) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
+        now = time.monotonic()
+        last_run = getattr(self, "_last_agent_core_disk_retention_at", None)
+        interval = (
+            _AGENT_CORE_DISK_RETENTION_BACKLOG_INTERVAL_SECONDS
+            if getattr(self, "_agent_core_disk_retention_has_more", False)
+            else _AGENT_CORE_DISK_RETENTION_INTERVAL_SECONDS
+        )
+        if last_run is not None and (now - last_run) < interval:
+            return
+        self._last_agent_core_disk_retention_at = now
+        in_flight_sessions = self._collect_in_flight_vibey_sessions()
+        has_more = await asyncio.to_thread(
+            _run_agent_core_disk_retention_pass,
+            in_flight_sessions=in_flight_sessions,
+        )
+        self._agent_core_disk_retention_has_more = bool(has_more)
+
     async def periodic_cleanup(self):
         """Sweep idle backend runtime state without interrupting active work.
 
@@ -3104,6 +3262,13 @@ class Controller:
                     await self._maybe_checkpoint_sqlite_wal()
                 except Exception as e:
                     logger.error("SQLite WAL checkpoint sweep failed: %s", e, exc_info=True)
+
+                try:
+                    await self._maybe_prune_agent_core_disk()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error("Agent-core disk retention sweep failed: %s", e, exc_info=True)
         except asyncio.CancelledError:
             logger.info("Idle cleanup loop stopped.")
             raise
