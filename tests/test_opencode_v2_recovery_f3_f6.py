@@ -5179,7 +5179,7 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
 @pytest.mark.parametrize(
     ("protocol", "steer_mode"),
     [(protocol, mode) for protocol in (PROTOCOL_V1, PROTOCOL_V2)
-     for mode in ("timed_out_ack", "accepted_steer", "late_publish", "second_idle", "busy_again", "unwritten")]
+     for mode in ("timed_out_ack", "accepted_steer", "late_publish", "second_idle", "busy_again", "unwritten", "retry_error", "final_error")]
     + [(PROTOCOL_V2, "inbox"), (PROTOCOL_V2, "inbox_error"), (PROTOCOL_V2, "inbox_recovers"), (PROTOCOL_V2, "consuming")],
 )
 def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_timeout(
@@ -5257,6 +5257,11 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                 # Ensure poll loop's network I/O never holds state.lock.
                 if asyncio.current_task() is poll_task:
                     assert not state.lock.locked(), "poll list_messages held state.lock"
+                if steer_mode in {"retry_error", "final_error"} and post_write_status_reads >= 2 and not published:
+                    return [*new_messages[:-1], {
+                        "info": {"id": "err", "role": "assistant", "error": {"name": "RateLimit"},
+                                 "time": {"completed": 150}}, "parts": [],
+                    }]
                 return list(new_messages) if published else list(old_messages)
 
             async def find_pending_attempt(self, sid, directory, attempt):
@@ -5276,6 +5281,9 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                     assert not state.lock.locked()
                 if steer_written:
                     post_write_status_reads += 1
+                if steer_mode == "retry_error" and post_write_status_reads == 3:
+                    published = True
+                    return {"type": "retry"}
                 if steer_mode == "busy_again" and post_write_status_reads == 2:
                     # The follow-up has started, but history still ends in the primary reply.
                     return {"type": "busy"}
@@ -5336,15 +5344,22 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
         )
         wrapper = _SteeringAwareOpenCodeServer(server, state)
 
-        if steer_mode == "inbox_error":
+        if steer_mode in {"retry_error", "final_error", "inbox_error"}:
             poll = _make_poll(opencode_session_id=oc_sid, base_session_id=base_sid,
                               working_path="/tmp", logical_turn_id="turn_r4_1")
             h = _build_restore_harness({oc_sid: poll}, server, monkeypatch)
-            h.agent.controller.session_turns = turns
-            turns.controller._session_id_from_context = lambda _ctx: base_sid
-            assert await h.agent._reconcile_readonly_start_acceptance(
-                poll, logical_turn_id="turn_r4_1", start_attempt_id=ATTEMPT_ID, start_attempt_found=True,
-            )
+            if steer_mode == "retry_error":
+                # A successful follow-up also delivers the earlier, superseded reply.
+                async def delivered(_controller, _ctx, output):
+                    h.outputs_emitted.append(output)
+                    return SimpleNamespace(delivered=True)
+                monkeypatch.setattr(poll_loop_mod, "emit_output", delivered)
+            if steer_mode == "inbox_error":
+                h.agent.controller.session_turns = turns
+                turns.controller._session_id_from_context = lambda _ctx: base_sid
+                assert await h.agent._reconcile_readonly_start_acceptance(
+                    poll, logical_turn_id="turn_r4_1", start_attempt_id=ATTEMPT_ID, start_attempt_found=True,
+                )
             poll_task = asyncio.create_task(h.agent._poll_loop.run_restored_poll_loop(poll, wrapper))
         else:
             poll_task = asyncio.create_task(wrapper.list_messages(oc_sid, "/tmp"))
@@ -5389,6 +5404,13 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
         release_stale_status.set()
         result_messages = await asyncio.wait_for(poll_task, timeout=2.0)
         assert prompt_calls == 1
+        if steer_mode in {"retry_error", "final_error"}:
+            if steer_mode == "retry_error":
+                assert [text for text, _ in h.results_emitted] == ["NEW_ANSWER"]
+                assert not h.failures_emitted
+            else:
+                assert len(h.failures_emitted) == 1 and not h.results_emitted
+            return
         if steer_mode == "unwritten":
             assert result_messages[-1]["info"]["id"] == "msg_a1"
             assert state.closing
@@ -5409,17 +5431,15 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
                 assert row["current_receipt_outcome"] == "unknown"
                 assert row["current_attempt_id"] == "atm_" + "ab" * 16
             assert not starts
-            # The existing delivery owner can still ask for the exact attempt.
-            from core.services.agent_steering import SteerReconcileRequest
-
+            # Restoration has released the runtime target. Exercise the production dispatcher.
             agent._session_generations = {base_sid: server}
             agent.sessions = h.sessions
-            query = SteerReconcileRequest(base_sid, "turn_r4_1", state.native_turn_id, "atm_" + "ab" * 16)
-            target = ActiveSteerTarget(runtime_key=base_sid, logical_turn_id="turn_r4_1",
-                                       context=None, agent_request=None, agent=agent)
-            assert (await agent.reconcile_steer_attempt(query, target)).outcome is SteerOutcome.UNKNOWN
+            agent._steering_states.clear()
+            turns.controller.agent_service = SimpleNamespace(agents={"opencode": agent}, _turn_gates={})
             server.find_pending_attempt = AsyncMock(return_value="msg_pending")
-            assert (await agent.reconcile_steer_attempt(query, target)).outcome is SteerOutcome.ACCEPTED
+            await turns._recover_steer_attempts(base_sid, terminal_only=True)
+            with engine.connect() as conn:
+                assert delivery_store.get_delivery(conn, "follow")["state"] == "accepted"
             assert prompt_calls == 1
             return
         assert result_messages[-1]["info"]["id"] == "msg_a2", (
@@ -5428,6 +5448,90 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
         assert list_calls >= 2
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("evidence", ["late", "unavailable", "successor"])
+def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatch, evidence):
+    """A lost human receipt after ordinary completion must not fence the next queued message.
+    The live poll test retains its request session, which a controller restart loses.
+    """
+    from core.services.agent_steering import SteerOutcome, result
+    from storage import message_deliveries as store
+
+    turns, restarted, engine, _, starts = managers
+    sid, native, turn = "ses_fsm", "oc_prior", "turn_prior"
+    _seed_durable_turn_with_steer(
+        turns, engine, session_id=sid, turn_id=turn, oc_sid=native, init_delivery_id="initial",
+        steer_delivery_id="follow", steer_attempt_id=ATTEMPT_ID, steer_text="same",
+    )
+
+    async def run():
+        server = SimpleNamespace(protocol=PROTOCOL_V1, generation_id="new", active_run_sessions=set())
+        server.list_messages = AsyncMock(return_value=[
+            {"info": {"id": ATTEMPT_MSG_ID, "role": "user"}, "parts": []},
+        ])
+        if evidence == "unavailable":
+            server.list_messages.side_effect = TimeoutError()
+        h = _build_restore_harness({}, server, monkeypatch)
+        agent = h.agent
+        agent.controller.session_turns = turns
+        turns.controller._session_id_from_context = lambda _ctx: sid
+        assert await agent._reconcile_readonly_start_acceptance(
+            _make_poll(opencode_session_id=native, base_session_id=sid, logical_turn_id=turn),
+            logical_turn_id=turn, start_attempt_id="atm_" + "c" * 32, start_attempt_found=True,
+        )
+        await turns._finish_steer("follow", result(SteerOutcome.UNKNOWN, reason="lost_ack"), context=None)
+        turns._terminalize_durable_turn(
+            turn, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
+            evidence={"result_text": "original"},
+        )
+        with engine.begin() as conn:
+            store.insert_delivery(
+                conn, delivery_id="later", session_id=sid, priority="p3", state="queued",
+                snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform="avibe",
+                                                author="user", source="user", text="later"),
+                dispatch_text="later",
+            )
+            assert store.ordering_head(conn, sid)["id"] == "follow"
+        agent._runtime = SimpleNamespace(current=lambda: server)
+        agent._session_manager.get_request_session = lambda _sid: None
+        agent.sessions.get_agent_session_by_id = lambda _sid: {
+            "native_session_id": "oc_other" if evidence == "successor" else native,
+            "agent_backend": "opencode", "workdir": "/tmp/work",
+        }
+        restarted.controller.agent_service = SimpleNamespace(agents={"opencode": agent}, _turn_gates={})
+        notify = restarted.controller.emit_agent_message = AsyncMock(return_value="notice")
+        from sqlalchemy import update
+        from storage.models import session_turns
+        if evidence != "late":
+            await restarted._recover_steer_attempts(sid, service_restart=True)
+            notify.assert_not_awaited()
+        with engine.begin() as conn:
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(
+                terminal_at="2020-01-03T01:00:10Z",
+            ))
+        obs = restarted.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())[0][0]
+        assert await restarted.recover_runtime_delivery_observation(obs)
+        assert not await restarted.recover_runtime_delivery_observation(obs)
+        with engine.connect() as conn:
+            row = store.get_delivery(conn, "follow")
+            assert row["state"] == ("accepted" if evidence == "late" else "retired")
+            assert store.get_turn(conn, turn)["state"] == "terminal"
+            if evidence != "late":
+                assert "unknown" in row["delivery_history_json"] and row["dispatch_text"] == "same"
+            assert store.get_delivery(conn, "later")["state"] in {"queued", "claimed"}
+            if not starts:
+                assert store.claimable_fifo_head(conn, sid)["id"] == "later"
+        assert all(text == "later" for _, text in starts)
+        if evidence == "successor":
+            server.list_messages.assert_not_awaited()
+        if evidence == "late":
+            notify.assert_not_awaited()
+        else:
+            notify.assert_awaited_once()
+            assert "wasn’t resent automatically" in notify.await_args.args[2]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("kind", ["backend", "fork"])

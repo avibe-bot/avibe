@@ -645,6 +645,10 @@ class _SteeringAwareOpenCodeServer:
                             self._server, session_id, directory, stop_at_ids=stop_at_ids
                         )
                         final_snapshot = self._is_final_assistant_snapshot(messages)
+                        if self._last_is_completed_error(messages):
+                            # A retry can start with the newly published error.
+                            # Only that snapshot needs a newer activity observation.
+                            status = await self._server.get_session_status(session_id, directory)
                 except Exception as exc:
                     status_exc = exc
                     status_fetched = True
@@ -2846,6 +2850,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             runner_generation=native_turn_id,
         )
 
+    def reconciliation_steer_target(self, request: SteerReconcileRequest) -> ActiveSteerTarget:
+        """Route a receipt lookup even after the original runner has released its gate."""
+        return ActiveSteerTarget(
+            runtime_key=request.target_session_id, logical_turn_id=request.expected_logical_turn_id,
+            context=None, agent_request=None, agent=self,
+        )
+
     async def reconcile_steer_attempt(
         self,
         request: SteerReconcileRequest,
@@ -2867,12 +2878,14 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         )
         request_session = self._session_manager.get_request_session(base_session_id)
         if request_session is None:
-            return steer_result(
-                SteerOutcome.UNKNOWN,
-                reason="native_session_unavailable",
-                backend=self.name,
-            )
-        native_session_id, directory, _session_key = request_session
+            # The request binding is gone after terminal delivery or restart.
+            # Never borrow a successor's directory or native history.
+            row = await asyncio.to_thread(self.sessions.get_agent_session_by_id, request.target_session_id)
+            if not row or row.get("agent_backend") != self.name or not row.get("workdir"):
+                return steer_result(SteerOutcome.UNKNOWN, reason="native_session_unavailable", backend=self.name)
+            native_session_id, directory = row["native_session_id"], row["workdir"]
+        else:
+            native_session_id, directory, _session_key = request_session
         if not request.expected_native_turn_id.startswith(f"opencode:{native_session_id}:"):
             return steer_result(
                 SteerOutcome.UNKNOWN,
