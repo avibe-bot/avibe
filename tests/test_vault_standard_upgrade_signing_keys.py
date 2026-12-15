@@ -1453,3 +1453,86 @@ def test_signing_key_legacy_record_attests_only_on_phase2_commit(tmp_path, monke
         assert after_setup["attested_from"] == "legacy-record"
         assert after_setup["attested_challenge_id"] == vctx["verifyChallengeId"]
 
+
+def test_signing_key_legacy_root_drift_rejected_at_rebox_and_stage(tmp_path, monkeypatch):
+    """GPT R1 P1-1 (keypair): rotating sole Protected root A -> B (same cred) between challenge->rebox or rebox->stage rejects with root_mismatch."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"key-drift-owner-cred")
+    ed_seed = bytes(range(210, 242))
+    ed_pk = _ed25519_pubkey_hex(ed_seed)
+    wm_a = _protected_key_envelope(cred, record_meta={"kind": "static"}, ct_len=32, tag=1)["wrap_meta"]
+    wm_b_obj = json.loads(wm_a)
+    wm_b_obj["copies"][0]["prf_salt"] = base64.b64encode(b"\xaa" * 32).decode("ascii")
+    wm_b = json.dumps(wm_b_obj, separators=(",", ":"))
+
+    with api._vault_engine().begin() as conn:
+        options = vault_service.create_webauthn_registration_options(conn, rp_id=RP, origin=ORIGIN)
+        reg = cred.registration_payload(
+            challenge_id=options["challenge_id"],
+            challenge_b64=options["webauthn"]["challenge"],
+        )
+        factor_id = str(vault_service.register_webauthn_factor(conn, reg, rp_id=RP, origin=ORIGIN, establishment=True)["factor"]["id"])
+        vault_service.create_secret(
+            conn, name="KEY_DRIFT_PROT", kind="static", protection="protected",
+            sealed=Sealed(ciphertext=base64.b64encode(b"a" * 32).decode("ascii"), nonce=base64.b64encode(b"n" * 12).decode("ascii"), wrap_meta=wm_a),
+        )
+        vault_service.create_secret(
+            conn,
+            name="KEY_DRIFT_STD",
+            kind="keypair",
+            signer_kind="local",
+            protection="standard",
+            sealed=_std_sealed("KEY_DRIFT_STD"),
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
+        )
+
+    # Rotate A -> B between challenge and rebox
+    ch1 = api.create_vault_standard_upgrade_challenge(
+        "KEY_DRIFT_STD", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-kd"
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.rotate_secret(
+            conn, "KEY_DRIFT_PROT",
+            Sealed(ciphertext=base64.b64encode(b"b" * 32).decode("ascii"), nonce=base64.b64encode(b"m" * 12).decode("ascii"), wrap_meta=wm_b),
+        )
+    with pytest.raises(api.VaultApiError) as err1:
+        api.rebox_vault_standard_upgrade(
+            "KEY_DRIFT_STD",
+            {"context": ch1["context"], "recipient_public_key": SANDBOX_PUBKEY, "authorization": _authorize_phase1(cred, factor_id, ch1)},
+            origin=ORIGIN,
+            owner_session_binding="sess-kd",
+        )
+    assert err1.value.code == "vault_standard_upgrade_root_mismatch"
+
+    # Rotate B -> A between rebox and stage
+    ch2 = api.create_vault_standard_upgrade_challenge(
+        "KEY_DRIFT_STD", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-kd"
+    )
+    reb2 = api.rebox_vault_standard_upgrade(
+        "KEY_DRIFT_STD",
+        {"context": ch2["context"], "recipient_public_key": SANDBOX_PUBKEY, "authorization": _authorize_phase1(cred, factor_id, ch2)},
+        origin=ORIGIN,
+        owner_session_binding="sess-kd",
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.rotate_secret(
+            conn, "KEY_DRIFT_PROT",
+            Sealed(ciphertext=base64.b64encode(b"c" * 32).decode("ascii"), nonce=base64.b64encode(b"k" * 12).decode("ascii"), wrap_meta=wm_a),
+        )
+    with pytest.raises(api.VaultApiError) as err2:
+        api.stage_vault_standard_upgrade(
+            "KEY_DRIFT_STD",
+            {
+                "commit_token": reb2["commit_token"],
+                "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+                "envelope": _protected_key_envelope(cred, record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"}, ct_len=48, tag=88),
+            },
+            origin=ORIGIN,
+            owner_session_binding="sess-kd",
+        )
+    assert err2.value.code == "vault_standard_upgrade_root_mismatch"
+
+

@@ -1411,7 +1411,9 @@ export const VaultsPage: React.FC = () => {
         || outcome.reason === 'changed'
         || outcome.reason === 'root_mismatch'
         || outcome.reason === 'commit_invalid'
-        || outcome.reason === 'already_protected';
+        || outcome.reason === 'already_protected'
+        || outcome.reason === 'factor_unavailable'
+        || outcome.reason === 'legacy_registration';
       if (dropStaged && active.staged) {
         void cancelStandardKeyUpgrade(api, active.staged.secretName, active.staged.verifyContext.verifyChallengeId);
       }

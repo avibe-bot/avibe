@@ -1476,3 +1476,263 @@ def test_legacy_ineligible_shapes_3_to_6_and_factor_disable_before_commit_fail_c
         assert vault_service._require_row(conn, "STD_S3")["protection"] == "standard"
 
 
+def _two_copy_wrap_meta(cred_a: WebAuthnTestCredential, cred_b: WebAuthnTestCredential, *, salt_byte: int = 1) -> str:
+    return json.dumps(
+        {
+            "v": 1,
+            "rp_id": RP,
+            "copies": [
+                {
+                    "kind": "passkey",
+                    "kdf": "webauthn-prf-hkdf-sha256",
+                    "credential_id": cred_a.credential_id_b64,
+                    "prf_salt": base64.b64encode(bytes([salt_byte]) * 32).decode("ascii"),
+                    "nonce": base64.b64encode(bytes([salt_byte + 1]) * 12).decode("ascii"),
+                    "wrapped": base64.b64encode(bytes([salt_byte + 2]) * 48).decode("ascii"),
+                },
+                {
+                    "kind": "passkey",
+                    "kdf": "webauthn-prf-hkdf-sha256",
+                    "credential_id": cred_b.credential_id_b64,
+                    "prf_salt": base64.b64encode(bytes([salt_byte + 3]) * 32).decode("ascii"),
+                    "nonce": base64.b64encode(bytes([salt_byte + 4]) * 12).decode("ascii"),
+                    "wrapped": base64.b64encode(bytes([salt_byte + 5]) * 48).decode("ascii"),
+                },
+            ],
+            "scheme": "machine-aesgcm-v1",
+            "record_meta": {"kind": "static"},
+            "dek_nonce": base64.b64encode(bytes([salt_byte + 6]) * 12).decode("ascii"),
+            "wrapped_dek": base64.b64encode(bytes([salt_byte + 7]) * 48).decode("ascii"),
+        },
+        separators=(",", ":"),
+    )
+
+
+def test_r2_root_binding_member_exclusion_concurrent_promotion_and_malformed_provenance(tmp_path, monkeypatch):
+    """Covers GPT R1 P1-1 (root drift), P1-2 (Member synthetic record copying Owner cred_id), P1-3 (concurrent promotion + factor revocation/conflict), P2 (malformed metadata), and Shape 4 (orphan factor)."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    owner_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"r2-owner-cred")
+    member_ctx = _member_context()
+
+    # Shape 4: orphaned factor (0 Protected records, 0 vault.setup.v1) -> factor_unavailable
+    with api._vault_engine().begin() as conn:
+        owner_factor = _seed_legacy_factor(conn, owner_cred)
+        vault_service.create_secret(
+            conn, name="STD_R2", kind="static", protection="standard", sealed=_std_sealed("STD_R2"),
+        )
+    with pytest.raises(api.VaultApiError) as err_orphan:
+        api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert err_orphan.value.code == "vault_standard_upgrade_factor_unavailable"
+
+    # P1-2: Member creates a synthetic Protected record copying the OWNER's credential_id -> refused BOTH live AND after Member delete!
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name="MEMBER_SPOOF_PROT",
+            kind="static",
+            protection="protected",
+            sealed=_protected_sealed(owner_cred, "MEMBER_SPOOF_PROT", "m_spoof"),
+            user_context=member_ctx,
+        )
+    with pytest.raises(api.VaultApiError) as err_m_live:
+        api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert err_m_live.value.code == "vault_standard_upgrade_factor_unavailable"
+
+    with api._vault_engine().begin() as conn:
+        vault_service.delete_secret(conn, "MEMBER_SPOOF_PROT", user_context=member_ctx)
+        preserved_m = vault_service._read_vault_setup(conn)
+        assert preserved_m is not None and preserved_m.get("source") == "legacy-record"
+        assert preserved_m.get("preserved_from_member") is True
+    with pytest.raises(api.VaultApiError) as err_m_del:
+        api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert err_m_del.value.code == "vault_standard_upgrade_factor_unavailable"
+
+    # P1-1: Root drift via rotate_secret (same credential_id, different prf_salt/wrapped) between challenge->rebox and rebox->commit MUST fail with root_mismatch!
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
+        root_a = _protected_sealed(owner_cred, "OWNER_PROT_A", "a1")
+        vault_service.create_secret(conn, name="OWNER_PROT_A", kind="static", protection="protected", sealed=root_a)
+
+    # Change root A -> B between challenge and rebox
+    ch_drift1 = api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert ch_drift1.get("requires_root_attestation") is True
+    root_b_meta = json.loads(root_a.wrap_meta)
+    root_b_meta["copies"][0]["prf_salt"] = base64.b64encode(b"\x99" * 32).decode("ascii")
+    root_b_sealed = Sealed(
+        ciphertext=base64.b64encode(b"B" * 32).decode("ascii"),
+        nonce=base64.b64encode(b"N" * 12).decode("ascii"),
+        wrap_meta=json.dumps(root_b_meta, separators=(",", ":")),
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.rotate_secret(conn, "OWNER_PROT_A", root_b_sealed)
+    with pytest.raises(api.VaultApiError) as err_drift1:
+        api.rebox_vault_standard_upgrade(
+            "STD_R2",
+            _upgrade_assertion_payload(ch_drift1["context"], owner_cred, owner_factor),
+            origin=ORIGIN,
+            owner_session_binding="local:owner",
+        )
+    assert err_drift1.value.code == "vault_standard_upgrade_root_mismatch"
+
+    # Change root B -> A between rebox and commit
+    ch_drift2 = api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    reboxed_drift2 = api.rebox_vault_standard_upgrade(
+        "STD_R2",
+        _upgrade_assertion_payload(ch_drift2["context"], owner_cred, owner_factor),
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.rotate_secret(conn, "OWNER_PROT_A", root_a)
+    with pytest.raises(api.VaultApiError) as err_drift2:
+        api.commit_vault_standard_upgrade(
+            "STD_R2",
+            {
+                "commit_token": reboxed_drift2["commit_token"],
+                "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+                "envelopes": [{"field": "value", "name": "STD_R2", "envelope": {
+                    "ciphertext": root_a.ciphertext,
+                    "nonce": root_a.nonce,
+                    "wrap_meta": root_a.wrap_meta,
+                }}],
+            },
+            origin=ORIGIN,
+            owner_session_binding="local:owner",
+        )
+    assert err_drift2.value.code == "vault_standard_upgrade_root_mismatch"
+    with api._vault_engine().connect() as conn:
+        assert vault_service._read_vault_setup(conn) is None
+
+    # P2: Malformed durable attestation metadata (v: true, v: 1.0, attested_from: [], nonexistent factor_id) all return typed factor_unavailable!
+    base_good = json.loads(json.dumps(vault_setup.base_wrap_meta(root_a.wrap_meta)))
+    malformed_rows = [
+        {"v": True, "wrap_meta": json.dumps(base_good), "source": "legacy-record"},
+        {"v": 1.0, "wrap_meta": json.dumps(base_good), "source": "legacy-record"},
+        {
+            "v": 1,
+            "wrap_meta": json.dumps(base_good),
+            "source": "legacy-attested",
+            "factor_id": owner_factor,
+            "attested_challenge_id": "vuc_abcdefgh1234",
+            "attested_from": ["legacy-record"],
+        },
+        {
+            "v": 1,
+            "wrap_meta": json.dumps(base_good),
+            "source": "legacy-attested",
+            "factor_id": "vaf_does_not_exist",
+            "attested_challenge_id": "vuc_abcdefgh1234",
+            "attested_from": "legacy-record",
+        },
+    ]
+    for bad in malformed_rows:
+        with api._vault_engine().begin() as conn:
+            conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
+            conn.execute(
+                state_meta.insert().values(
+                    key=vault_setup.META_KEY,
+                    value_json=json.dumps(bad),
+                    updated_at="2026-12-15T10:00:00Z",
+                )
+            )
+        with pytest.raises(api.VaultApiError) as err_bad:
+            api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+        assert err_bad.value.code == "vault_standard_upgrade_factor_unavailable"
+
+    # P1-3: Concurrent promotion by factor B on a two-copy root must NOT bypass revocation of factor A or legacy unanimity for A's pending commit!
+    cred_b = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"r2-owner-cred-b")
+    two_copy_wm = _two_copy_wrap_meta(owner_cred, cred_b)
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
+        conn.execute(
+            vault_auth_factors.update()
+            .where(vault_auth_factors.c.id == owner_factor)
+            .values(sign_count=0)
+        )
+        # Enroll second active factor cred_b directly
+        conn.execute(
+            vault_auth_factors.insert().values(
+                id="vaf_second_b",
+                kind="webauthn",
+                rp_id=RP,
+                credential_id=cred_b.credential_id_b64,
+                public_key=base64.b64encode(cred_b.public_key_cose()).decode("ascii"),
+                alg=-7,
+                sign_count=0,
+                created_at="2026-12-15T09:00:00Z",
+                updated_at="2026-12-15T09:00:00Z",
+            )
+        )
+        vault_service.rotate_secret(
+            conn,
+            "OWNER_PROT_A",
+            Sealed(
+                ciphertext=base64.b64encode(b"2" * 32).decode("ascii"),
+                nonce=base64.b64encode(b"3" * 12).decode("ascii"),
+                wrap_meta=two_copy_wm,
+            ),
+        )
+        vault_service.create_secret(conn, name="STD_RACE_A", kind="static", protection="standard", sealed=_std_sealed("STD_RACE_A"))
+        vault_service.create_secret(conn, name="STD_RACE_B", kind="static", protection="standard", sealed=_std_sealed("STD_RACE_B"))
+
+    # Factor A starts and reboxes STD_RACE_A
+    ch_a = api.create_vault_standard_upgrade_challenge("STD_RACE_A", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    reb_a = api.rebox_vault_standard_upgrade(
+        "STD_RACE_A",
+        _upgrade_assertion_payload(ch_a["context"], owner_cred, owner_factor),
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+    # Factor B races ahead and commits STD_RACE_B, promoting vault.setup.v1 to legacy-attested
+    ch_b = api.create_vault_standard_upgrade_challenge("STD_RACE_B", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    reb_b = api.rebox_vault_standard_upgrade(
+        "STD_RACE_B",
+        _upgrade_assertion_payload(ch_b["context"], cred_b, "vaf_second_b"),
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+    com_b = api.commit_vault_standard_upgrade(
+        "STD_RACE_B",
+        {
+            "commit_token": reb_b["commit_token"],
+            "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+            "envelopes": [{"field": "value", "name": "STD_RACE_B", "envelope": {
+                "ciphertext": base64.b64encode(b"4" * 32).decode("ascii"),
+                "nonce": base64.b64encode(b"5" * 12).decode("ascii"),
+                "wrap_meta": two_copy_wm,
+            }}],
+        },
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+    assert com_b["ok"] is True
+
+    # Now disable factor A -> A's pending commit MUST STILL FAIL CLOSED even though B promoted the root!
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            vault_auth_factors.update()
+            .where(vault_auth_factors.c.id == owner_factor)
+            .values(disabled_at="2026-12-15T10:05:00Z")
+        )
+    with pytest.raises(api.VaultApiError) as err_race_a:
+        api.commit_vault_standard_upgrade(
+            "STD_RACE_A",
+            {
+                "commit_token": reb_a["commit_token"],
+                "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+                "envelopes": [{"field": "value", "name": "STD_RACE_A", "envelope": {
+                    "ciphertext": base64.b64encode(b"6" * 32).decode("ascii"),
+                    "nonce": base64.b64encode(b"7" * 12).decode("ascii"),
+                    "wrap_meta": two_copy_wm,
+                }}],
+            },
+            origin=ORIGIN,
+            owner_session_binding="local:owner",
+        )
+    assert err_race_a.value.code == "vault_standard_upgrade_factor_unavailable"
+
+
+

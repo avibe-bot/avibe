@@ -3823,7 +3823,12 @@ def _read_vault_setup(conn: Connection) -> dict[str, Any] | None:
         return None
     try:
         stored = json.loads(raw)
-        if not isinstance(stored, dict) or stored.get("v") != 1 or not isinstance(stored.get("wrap_meta"), str):
+        if (
+            not isinstance(stored, dict)
+            or type(stored.get("v")) is not int
+            or stored["v"] != 1
+            or not isinstance(stored.get("wrap_meta"), str)
+        ):
             raise ValueError("invalid durable Vault setup")
         vault_setup.base_wrap_meta(stored["wrap_meta"])
         return stored
@@ -3865,7 +3870,12 @@ def _persist_vault_setup(conn: Connection, base: dict[str, Any], **creation: Any
     return stored
 
 
-def _preserve_legacy_vault_setup(conn: Connection) -> dict[str, Any] | None:
+def _preserve_legacy_vault_setup(
+    conn: Connection,
+    *,
+    preserved_from_member: bool = False,
+    owner_subject: str | None = None,
+) -> dict[str, Any] | None:
     """Keep a valid old root before deleting records, without declaring enrollment.
 
     A factorless root stays factorless. Discovery/read does not promote; writers
@@ -3879,14 +3889,26 @@ def _preserve_legacy_vault_setup(conn: Connection) -> dict[str, Any] | None:
         return None
     if stored is not None:
         return stored
-    raw = _legacy_protected_vmk_wrap_meta(conn)
-    if raw is None:
+    source_row = conn.execute(
+        select(vault_secrets.c.id, vault_secrets.c.wrap_meta)
+        .where(vault_secrets.c.protection == "protected", vault_secrets.c.wrap_meta.is_not(None))
+        .order_by(vault_secrets.c.updated_at.desc(), vault_secrets.c.created_at.desc())
+        .limit(1)
+    ).mappings().first()
+    if source_row is None or source_row.get("wrap_meta") is None:
         return None
+    raw = str(source_row["wrap_meta"])
     try:
         base = vault_setup.base_wrap_meta(raw)
     except vault_setup.SetupMetadataError:
         return None  # Old/corrupt envelopes remain untouched; deletion stays ordinary.
-    return _persist_vault_setup(conn, base, factor_id=None, registration_sha256=None, source="legacy-record")
+    from_member = bool(preserved_from_member) or bool(
+        _secret_ids_with_non_owner_policy(conn, [str(source_row["id"])], owner_subject=owner_subject)
+    )
+    extra: dict[str, Any] = {}
+    if from_member:
+        extra["preserved_from_member"] = True
+    return _persist_vault_setup(conn, base, factor_id=None, registration_sha256=None, source="legacy-record", **extra)
 
 
 def _establish_vault_setup(
@@ -4717,32 +4739,84 @@ def _require_standard_upgrade_entries(
     return sorted_fields, entries
 
 
+_LEGACY_ATTESTED_CHALLENGE_RE = re.compile(r"^(?:vuc|vfy)_[A-Za-z0-9_-]{8,64}$")
+
+
 @dataclass(frozen=True)
 class _StandardUpgradeRootState:
     wrap_meta: str
     factors: list[dict[str, str]]
     requires_root_attestation: bool
     canonical_base_json: str
+    root_sha256: str
     attested_from: str | None = None
+
+
+def _secret_ids_with_non_owner_policy(
+    conn: Connection,
+    secret_ids: list[str],
+    *,
+    owner_subject: str | None,
+) -> set[str]:
+    """Return any secret_ids whose resource_access_policies row was created/owned by a non-owner Member."""
+    if not secret_ids:
+        return set()
+    from storage.models import resource_access_policies
+
+    rows = conn.execute(
+        select(
+            resource_access_policies.c.resource_id,
+            resource_access_policies.c.owner_user_id,
+            resource_access_policies.c.created_by_user_id,
+        ).where(
+            resource_access_policies.c.resource_kind == "vault_secret",
+            resource_access_policies.c.resource_id.in_(secret_ids),
+        )
+    ).mappings().all()
+    non_owner: set[str] = set()
+    for policy_row in rows:
+        owners = {
+            str(val).strip()
+            for val in (policy_row.get("owner_user_id"), policy_row.get("created_by_user_id"))
+            if isinstance(val, str) and val.strip()
+        }
+        if not owners:
+            continue
+        if owner_subject is None or any(actor != owner_subject for actor in owners):
+            non_owner.add(str(policy_row["resource_id"]))
+    return non_owner
 
 
 def _collect_unanimous_protected_root(
     conn: Connection,
     *,
     rp_id: str,
+    owner_subject: str | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Return the single unanimous Protected root across all Protected records, or None if none exist.
 
-    Inspects both each Protected row's primary `wrap_meta` and every extra field's `wrap_meta`.
-    Raises `StandardUpgradeError("factor_unavailable")` if any Protected record has missing/corrupt
-    root metadata, a mismatched `rp_id`, or if Protected records disagree on their base root.
+    Inspects every Protected row's ownership policy, primary `wrap_meta`, and every extra field's
+    `wrap_meta`. Refuses fail-closed if any Protected record is owned/created by a non-owner Member,
+    has missing/corrupt root or field metadata, a mismatched `rp_id`, or if Protected records
+    disagree on their base root.
     """
     rows = conn.execute(
-        select(vault_secrets.c.wrap_meta, vault_secrets.c.fields)
+        select(vault_secrets.c.id, vault_secrets.c.wrap_meta, vault_secrets.c.fields)
         .where(vault_secrets.c.protection == "protected")
     ).mappings().all()
     if not rows:
         return None
+    member_owned = _secret_ids_with_non_owner_policy(
+        conn,
+        [str(row["id"]) for row in rows],
+        owner_subject=owner_subject,
+    )
+    if member_owned:
+        raise StandardUpgradeError(
+            "factor_unavailable",
+            "Stored Protected records include non-owner entries and cannot establish a legacy Vault root",
+            status=409,
+        )
     canonical_root: str | None = None
     first_base: dict[str, Any] | None = None
     for row in rows:
@@ -4757,7 +4831,15 @@ def _collect_unanimous_protected_root(
                     status=409,
                 )
             for item in parsed_fields:
-                if not isinstance(item, dict):
+                if (
+                    not isinstance(item, dict)
+                    or not isinstance(item.get("name"), str)
+                    or not item["name"].strip()
+                    or not isinstance(item.get("ciphertext"), str)
+                    or not item["ciphertext"].strip()
+                    or not isinstance(item.get("nonce"), str)
+                    or not item["nonce"].strip()
+                ):
                     raise StandardUpgradeError(
                         "factor_unavailable",
                         "Stored Protected records have unreadable field metadata",
@@ -4850,18 +4932,21 @@ def _resolve_standard_upgrade_root_and_factors(
     conn: Connection,
     *,
     rp_id: str,
+    owner_subject: str | None = None,
 ) -> _StandardUpgradeRootState:
     """Resolve the active Passkey Vault root and matching factors for Standard->Protected conversion.
 
     - Proven roots (`source="setup"` with `factor_id` + `registration_sha256`, or `source="legacy-attested"`
-      with `factor_id` + `attested_challenge_id` + `attested_from`) proceed directly.
-    - Pre-v3.2.6 legacy roots (`source="legacy-record"` preserved on delete, or no `vault.setup.v1`
-      row with a single unanimous root across all Protected records) are eligible for one-time
+      with real registered `factor_id` for this root + valid `attested_challenge_id` + `attested_from`)
+      proceed directly.
+    - Pre-v3.2.6 legacy roots (`source="legacy-record"` preserved by Owner, or no `vault.setup.v1`
+      row with a single unanimous Owner root across all Protected records) are eligible for one-time
       Owner Passkey attestation (`requires_root_attestation=True`) ONLY when an active,
       server-verifiable factor matches the root's `credential_id` and every Protected record agrees
       on that single root. Promotion is written atomically only at `/commit`.
     - Pre-v3.0.5rc5 factorless vaults, orphaned factors without Protected records, disabled/mismatched
-      factors, conflicting multi-root records, and corrupt setup rows fail closed.
+      factors, Member-owned/Member-preserved legacy records, conflicting multi-root records, and
+      corrupt setup rows fail closed.
     """
     try:
         setup = _read_vault_setup(conn)
@@ -4870,7 +4955,7 @@ def _resolve_standard_upgrade_root_and_factors(
         raise StandardUpgradeError(short, str(exc), status=exc.status) from exc
 
     if setup is None:
-        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id)
+        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, owner_subject=owner_subject)
         if unanimous is None:
             if _has_any_webauthn_factor(conn):
                 raise StandardUpgradeError(
@@ -4895,6 +4980,7 @@ def _resolve_standard_upgrade_root_and_factors(
             factors=matching_factors,
             requires_root_attestation=True,
             canonical_base_json=canonical_base_json,
+            root_sha256=hashlib.sha256(canonical_base_json.encode("utf-8")).hexdigest(),
             attested_from="legacy-secret",
         )
 
@@ -4925,22 +5011,53 @@ def _resolve_standard_upgrade_root_and_factors(
         requires_attestation = False
         attested_from = None
     elif source == "legacy-attested":
+        attested_factor_id = setup.get("factor_id")
+        attested_challenge_id = setup.get("attested_challenge_id")
+        attested_from_val = setup.get("attested_from")
         if (
-            not isinstance(setup.get("factor_id"), str)
-            or not setup["factor_id"].strip()
-            or not isinstance(setup.get("attested_challenge_id"), str)
-            or not setup["attested_challenge_id"].strip()
-            or setup.get("attested_from") not in {"legacy-record", "legacy-secret"}
+            not isinstance(attested_factor_id, str)
+            or not attested_factor_id.strip()
+            or not isinstance(attested_challenge_id, str)
+            or _LEGACY_ATTESTED_CHALLENGE_RE.fullmatch(attested_challenge_id) is None
+            or not isinstance(attested_from_val, str)
+            or attested_from_val not in {"legacy-record", "legacy-secret"}
         ):
             raise StandardUpgradeError(
                 "factor_unavailable",
                 "Stored shared Vault root lacks valid legacy attestation metadata",
                 status=409,
             )
+        # Historical attestation evidence must correspond to a real registered factor for this root.
+        hist_factor = conn.execute(
+            select(vault_auth_factors).where(
+                vault_auth_factors.c.id == attested_factor_id,
+                vault_auth_factors.c.kind == "webauthn",
+                vault_auth_factors.c.rp_id == rp_id,
+            )
+        ).mappings().first()
+        try:
+            hist_cred_matches = (
+                hist_factor is not None
+                and vault_webauthn.b64decode(str(hist_factor["credential_id"])) in root_cred_ids
+            )
+        except (ValueError, TypeError, vault_webauthn.WebAuthnVerificationError):
+            hist_cred_matches = False
+        if not hist_cred_matches:
+            raise StandardUpgradeError(
+                "factor_unavailable",
+                "Stored shared Vault root references an unknown attestation factor",
+                status=409,
+            )
         requires_attestation = False
         attested_from = None
     elif source == "legacy-record":
-        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id)
+        if setup.get("preserved_from_member"):
+            raise StandardUpgradeError(
+                "factor_unavailable",
+                "Stored legacy Vault root was preserved from a non-owner record and cannot be attested",
+                status=409,
+            )
+        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, owner_subject=owner_subject)
         if unanimous is not None and unanimous[1] != canonical_base_json:
             raise StandardUpgradeError(
                 "factor_unavailable",
@@ -4967,8 +5084,51 @@ def _resolve_standard_upgrade_root_and_factors(
         factors=matching_factors,
         requires_root_attestation=requires_attestation,
         canonical_base_json=canonical_base_json,
+        root_sha256=hashlib.sha256(canonical_base_json.encode("utf-8")).hexdigest(),
         attested_from=attested_from,
     )
+
+
+def _assert_standard_upgrade_root_continuity(
+    conn: Connection,
+    *,
+    root_state: _StandardUpgradeRootState,
+    issued_root_sha256: str,
+    issued_requires_attestation: bool,
+    rp_id: str,
+    owner_subject: str | None,
+    factor_id: str | None = None,
+    check_legacy_unanimity: bool = False,
+) -> None:
+    """Enforce root continuity, attestation-intent continuity, exact factor validity, and legacy unanimity."""
+    if root_state.root_sha256 != issued_root_sha256:
+        raise StandardUpgradeError(
+            "root_mismatch",
+            "Active Vault root changed after conversion was authorized",
+            status=409,
+        )
+    if not issued_requires_attestation and root_state.requires_root_attestation:
+        raise StandardUpgradeError(
+            "root_mismatch",
+            "Vault root provenance changed after conversion was authorized",
+            status=409,
+        )
+    if factor_id is not None:
+        valid_factor_ids = {str(item["factorId"]) for item in root_state.factors}
+        if not isinstance(factor_id, str) or not factor_id.strip() or factor_id not in valid_factor_ids:
+            raise StandardUpgradeError(
+                "factor_unavailable",
+                "Verified authorization factor is no longer active for this Vault root",
+                status=409,
+            )
+    if check_legacy_unanimity and issued_requires_attestation:
+        unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, owner_subject=owner_subject)
+        if unanimous is not None and unanimous[1] != root_state.canonical_base_json:
+            raise StandardUpgradeError(
+                "factor_unavailable",
+                "Stored Protected records conflict with the authorized legacy Vault root",
+                status=409,
+            )
 
 
 def _require_standard_upgrade_root_and_factors(
@@ -5089,21 +5249,58 @@ def _standard_upgrade_key_state_hash(row: dict[str, Any]) -> str:
     return hashlib.sha256(vault_policy.canonical_json(snapshot).encode("utf-8")).hexdigest()
 
 
-def _standard_upgrade_key_challenge_stamp(row: dict[str, Any], session_binding: str) -> str:
-    return f"k1:{row['updated_at']}|{_standard_upgrade_key_state_hash(row)}|{session_binding}"
+def _standard_upgrade_static_stamp(updated_at: str, root_sha256: str, requires_attestation: bool) -> str:
+    return f"s1:{updated_at}|{root_sha256}|{'1' if requires_attestation else '0'}"
 
 
-def _standard_upgrade_key_stage_stamp(row: dict[str, Any]) -> str:
-    return f"k1:{row['updated_at']}|{_standard_upgrade_key_state_hash(row)}"
-
-
-def _parse_standard_upgrade_key_challenge_stamp(raw: Any) -> tuple[str, str, str] | None:
-    if not isinstance(raw, str) or not raw.startswith("k1:"):
+def _parse_standard_upgrade_static_stamp(raw: Any) -> tuple[str, str, bool] | None:
+    if not isinstance(raw, str) or not raw.startswith("s1:"):
         return None
     parts = raw[3:].split("|")
-    if len(parts) != 3 or not all(parts):
+    if len(parts) != 3 or not parts[0] or not parts[1] or parts[2] not in {"0", "1"}:
         return None
-    return parts[0], parts[1], parts[2]
+    return parts[0], parts[1], parts[2] == "1"
+
+
+def _standard_upgrade_key_challenge_stamp(
+    row: dict[str, Any],
+    session_binding: str,
+    root_sha256: str,
+    requires_attestation: bool,
+) -> str:
+    return (
+        f"k2:{row['updated_at']}|{_standard_upgrade_key_state_hash(row)}|"
+        f"{session_binding}|{root_sha256}|{'1' if requires_attestation else '0'}"
+    )
+
+
+def _standard_upgrade_key_stage_stamp(
+    row: dict[str, Any],
+    root_sha256: str,
+    requires_attestation: bool,
+) -> str:
+    return (
+        f"k2:{row['updated_at']}|{_standard_upgrade_key_state_hash(row)}|"
+        f"{root_sha256}|{'1' if requires_attestation else '0'}"
+    )
+
+
+def _parse_standard_upgrade_key_challenge_stamp(raw: Any) -> tuple[str, str, str, str, bool] | None:
+    if not isinstance(raw, str) or not raw.startswith("k2:"):
+        return None
+    parts = raw[3:].split("|")
+    if len(parts) != 5 or not all(parts[:4]) or parts[4] not in {"0", "1"}:
+        return None
+    return parts[0], parts[1], parts[2], parts[3], parts[4] == "1"
+
+
+def _parse_standard_upgrade_key_stage_stamp(raw: Any) -> tuple[str, str, str, bool] | None:
+    if not isinstance(raw, str) or not raw.startswith("k2:"):
+        return None
+    parts = raw[3:].split("|")
+    if len(parts) != 4 or not all(parts[:3]) or parts[3] not in {"0", "1"}:
+        return None
+    return parts[0], parts[1], parts[2], parts[3] == "1"
 
 
 def purge_expired_standard_upgrade_staged(
@@ -5278,7 +5475,7 @@ def create_standard_upgrade_challenge(
         conn.execute(text("PRAGMA secure_delete = ON"))
         _purge_expired_standard_upgrade_staged(conn)
         key_info = _require_standard_upgrade_key_target(conn, row)
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
         wrap_meta, factors = root_state.wrap_meta, root_state.factors
 
         now = datetime.now(timezone.utc)
@@ -5307,7 +5504,9 @@ def create_standard_upgrade_challenge(
                 operation=vault_standard_upgrade.KEY_OPERATION,
                 secret_name=str(row["name"]),
                 secret_id=row["id"],
-                secret_updated_at=_standard_upgrade_key_challenge_stamp(row, session_binding),
+                secret_updated_at=_standard_upgrade_key_challenge_stamp(
+                    row, session_binding, root_state.root_sha256, root_state.requires_root_attestation
+                ),
                 challenge_hash=digest,
                 rp_id=rp_id,
                 origin=origin,
@@ -5327,7 +5526,7 @@ def create_standard_upgrade_challenge(
         return result
 
     sorted_fields, _ = _require_standard_upgrade_entries(conn, row)
-    root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+    root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
     wrap_meta, factors = root_state.wrap_meta, root_state.factors
 
     now = datetime.now(timezone.utc)
@@ -5359,7 +5558,9 @@ def create_standard_upgrade_challenge(
             operation=vault_standard_upgrade.OPERATION,
             secret_name=str(row["name"]),
             secret_id=row["id"],
-            secret_updated_at=row["updated_at"],
+            secret_updated_at=_standard_upgrade_static_stamp(
+                str(row["updated_at"]), root_state.root_sha256, root_state.requires_root_attestation
+            ),
             challenge_hash=digest,
             rp_id=rp_id,
             origin=origin,
@@ -5414,7 +5615,8 @@ def _verify_standard_upgrade_key_authorization(
         key_info = _require_standard_upgrade_key_target(conn, row)
         if context["target"] != key_info["target"]:
             raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
-        wrap_meta, _ = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        wrap_meta = root_state.wrap_meta
 
         try:
             challenge = _challenge_row(conn, context["challengeId"], operation=vault_standard_upgrade.KEY_OPERATION)
@@ -5441,16 +5643,24 @@ def _verify_standard_upgrade_key_authorization(
         parsed_stamp = _parse_standard_upgrade_key_challenge_stamp(challenge["secret_updated_at"])
         live_state_hash = _standard_upgrade_key_state_hash(row)
         if parsed_stamp is None:
-            if challenge["secret_updated_at"] != row["updated_at"]:
-                raise StandardUpgradeError("state_changed", "Signing key changed before conversion completed")
-        else:
-            issued_updated_at, issued_state_hash, issued_session_binding = parsed_stamp
-            if not hmac.compare_digest(issued_session_binding, session_binding):
-                raise StandardUpgradeError(
-                    "authz_invalid", "Conversion challenge does not match this session", status=403
-                )
-            if issued_updated_at != str(row["updated_at"]) or not hmac.compare_digest(issued_state_hash, live_state_hash):
-                raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion completed")
+            raise StandardUpgradeError("authz_invalid", "Conversion challenge stamp is invalid", status=403)
+        issued_updated_at, issued_state_hash, issued_session_binding, issued_root_sha256, issued_requires_attestation = parsed_stamp
+        if not hmac.compare_digest(issued_session_binding, session_binding):
+            raise StandardUpgradeError(
+                "authz_invalid", "Conversion challenge does not match this session", status=403
+            )
+        if issued_updated_at != str(row["updated_at"]) or not hmac.compare_digest(issued_state_hash, live_state_hash):
+            raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion completed")
+        _assert_standard_upgrade_root_continuity(
+            conn,
+            root_state=root_state,
+            issued_root_sha256=issued_root_sha256,
+            issued_requires_attestation=issued_requires_attestation,
+            rp_id=rp_id,
+            owner_subject=owner_ctx.subject,
+            factor_id=authorization["factor_id"],
+            check_legacy_unanimity=True,
+        )
 
         descriptor = next((f for f in context["factors"] if f["factorId"] == authorization["factor_id"]), None)
         factor = conn.execute(
@@ -5514,6 +5724,8 @@ def _verify_standard_upgrade_key_authorization(
             rp_id=rp_id,
             origin=origin,
             secret_state_hash=live_state_hash,
+            root_sha256=issued_root_sha256,
+            requires_root_attestation=issued_requires_attestation,
         )
         conn.execute(
             vault_operation_challenges.insert().values(
@@ -5521,7 +5733,9 @@ def _verify_standard_upgrade_key_authorization(
                 operation=vault_standard_upgrade.KEY_COMMIT_OPERATION,
                 secret_name=str(row["name"]),
                 secret_id=row["id"],
-                secret_updated_at=_standard_upgrade_key_stage_stamp(row),
+                secret_updated_at=_standard_upgrade_key_stage_stamp(
+                    row, issued_root_sha256, issued_requires_attestation
+                ),
                 challenge_hash=commit_hash,
                 rp_id=rp_id,
                 origin=origin,
@@ -5609,7 +5823,8 @@ def verify_standard_upgrade_authorization(
         sorted_fields, entries = _require_standard_upgrade_entries(conn, row)
         if sorted_fields != context["target"]["fields"]:
             raise StandardUpgradeError("state_changed", "Secret fields changed before conversion completed")
-        wrap_meta, _ = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        wrap_meta = root_state.wrap_meta
 
         try:
             challenge = _challenge_row(conn, context["challengeId"], operation=vault_standard_upgrade.OPERATION)
@@ -5631,12 +5846,26 @@ def verify_standard_upgrade_authorization(
             raise StandardUpgradeError(
                 "authz_invalid", "Conversion context does not match the issued authorization", status=403
             )
+        parsed_static_stamp = _parse_standard_upgrade_static_stamp(challenge["secret_updated_at"])
+        if parsed_static_stamp is None:
+            raise StandardUpgradeError("authz_invalid", "Conversion challenge stamp is invalid", status=403)
+        issued_updated_at, issued_root_sha256, issued_requires_attestation = parsed_static_stamp
         if (
             challenge["secret_name"] != row["name"]
             or challenge["secret_id"] != row["id"]
-            or challenge["secret_updated_at"] != row["updated_at"]
+            or issued_updated_at != str(row["updated_at"])
         ):
             raise StandardUpgradeError("state_changed", "Secret changed before conversion completed")
+        _assert_standard_upgrade_root_continuity(
+            conn,
+            root_state=root_state,
+            issued_root_sha256=issued_root_sha256,
+            issued_requires_attestation=issued_requires_attestation,
+            rp_id=rp_id,
+            owner_subject=owner_ctx.subject,
+            factor_id=authorization["factor_id"],
+            check_legacy_unanimity=True,
+        )
 
         descriptor = next((f for f in context["factors"] if f["factorId"] == authorization["factor_id"]), None)
         factor = conn.execute(
@@ -5696,6 +5925,8 @@ def verify_standard_upgrade_authorization(
             owner_session_binding=session_binding,
             rp_id=rp_id,
             origin=origin,
+            root_sha256=issued_root_sha256,
+            requires_root_attestation=issued_requires_attestation,
         )
         conn.execute(
             vault_operation_challenges.insert().values(
@@ -5703,7 +5934,9 @@ def verify_standard_upgrade_authorization(
                 operation=vault_standard_upgrade.COMMIT_OPERATION,
                 secret_name=str(row["name"]),
                 secret_id=row["id"],
-                secret_updated_at=row["updated_at"],
+                secret_updated_at=_standard_upgrade_static_stamp(
+                    str(row["updated_at"]), issued_root_sha256, issued_requires_attestation
+                ),
                 challenge_hash=commit_hash,
                 rp_id=rp_id,
                 origin=origin,
@@ -5865,7 +6098,7 @@ def commit_standard_upgrade(
     with conn.begin_nested():
         row = _require_row(conn, name)
         sorted_fields, old_entries = _require_standard_upgrade_entries(conn, row)
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
         current_root_wrap_meta = root_state.wrap_meta
 
         try:
@@ -5877,12 +6110,16 @@ def commit_standard_upgrade(
         expires_at = _parse_iso_datetime(commit_row["expires_at"])
         if expires_at is None or expires_at <= datetime.now(timezone.utc):
             raise StandardUpgradeError("commit_expired", "This conversion commit token expired")
+        parsed_commit_stamp = _parse_standard_upgrade_static_stamp(commit_row["secret_updated_at"])
+        if parsed_commit_stamp is None:
+            raise StandardUpgradeError("commit_invalid", "Conversion commit stamp is invalid", status=403)
+        issued_updated_at, issued_root_sha256, issued_requires_attestation = parsed_commit_stamp
         if (
             commit_row["rp_id"] != rp_id
             or commit_row["origin"] != origin
             or commit_row["secret_name"] != row["name"]
             or commit_row["secret_id"] != row["id"]
-            or commit_row["secret_updated_at"] != row["updated_at"]
+            or issued_updated_at != str(row["updated_at"])
         ):
             raise StandardUpgradeError("state_changed", "Secret changed before conversion committed")
 
@@ -5895,11 +6132,23 @@ def commit_standard_upgrade(
             owner_session_binding=session_binding,
             rp_id=rp_id,
             origin=origin,
+            root_sha256=issued_root_sha256,
+            requires_root_attestation=issued_requires_attestation,
         )
         if not hmac.compare_digest(str(commit_row["challenge_hash"]), expected_commit_hash):
             raise StandardUpgradeError(
                 "commit_invalid", "Conversion commit token does not match this session or key binding", status=403
             )
+        _assert_standard_upgrade_root_continuity(
+            conn,
+            root_state=root_state,
+            issued_root_sha256=issued_root_sha256,
+            issued_requires_attestation=issued_requires_attestation,
+            rp_id=rp_id,
+            owner_subject=owner_ctx.subject,
+            factor_id=commit_row.get("factor_id"),
+            check_legacy_unanimity=True,
+        )
 
         now = _now()
         consumed = conn.execute(
@@ -6248,7 +6497,8 @@ def stage_standard_upgrade_key(
         _purge_expired_standard_upgrade_staged(conn)
         row = _require_row(conn, name)
         key_info = _require_standard_upgrade_key_target(conn, row)
-        current_root_wrap_meta, _ = _require_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        current_root_wrap_meta = root_state.wrap_meta
 
         try:
             commit_row = _challenge_row(conn, commit_id, operation=vault_standard_upgrade.KEY_COMMIT_OPERATION)
@@ -6259,14 +6509,19 @@ def stage_standard_upgrade_key(
         expires_at = _parse_iso_datetime(commit_row["expires_at"])
         if expires_at is None or expires_at <= datetime.now(timezone.utc):
             raise StandardUpgradeError("commit_expired", "This conversion commit token expired")
+        parsed_stage_stamp = _parse_standard_upgrade_key_stage_stamp(commit_row["secret_updated_at"])
+        if parsed_stage_stamp is None:
+            raise StandardUpgradeError("commit_invalid", "Conversion commit stamp is invalid", status=403)
+        issued_updated_at, issued_state_hash, issued_root_sha256, issued_requires_attestation = parsed_stage_stamp
         live_state_hash = _standard_upgrade_key_state_hash(row)
-        live_stage_stamp = _standard_upgrade_key_stage_stamp(row)
+        live_stage_stamp = _standard_upgrade_key_stage_stamp(row, issued_root_sha256, issued_requires_attestation)
         if (
             commit_row["rp_id"] != rp_id
             or commit_row["origin"] != origin
             or commit_row["secret_name"] != row["name"]
             or commit_row["secret_id"] != row["id"]
-            or commit_row["secret_updated_at"] != live_stage_stamp
+            or issued_updated_at != str(row["updated_at"])
+            or not hmac.compare_digest(issued_state_hash, live_state_hash)
         ):
             raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion staged")
 
@@ -6283,11 +6538,23 @@ def stage_standard_upgrade_key(
             rp_id=rp_id,
             origin=origin,
             secret_state_hash=live_state_hash,
+            root_sha256=issued_root_sha256,
+            requires_root_attestation=issued_requires_attestation,
         )
         if not hmac.compare_digest(str(commit_row["challenge_hash"]), expected_commit_hash):
             raise StandardUpgradeError(
                 "commit_invalid", "Conversion commit token does not match this session, key state, or key binding", status=403
             )
+        _assert_standard_upgrade_root_continuity(
+            conn,
+            root_state=root_state,
+            issued_root_sha256=issued_root_sha256,
+            issued_requires_attestation=issued_requires_attestation,
+            rp_id=rp_id,
+            owner_subject=owner_ctx.subject,
+            factor_id=commit_row.get("factor_id"),
+            check_legacy_unanimity=True,
+        )
 
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
@@ -6619,18 +6886,33 @@ def commit_standard_upgrade_key(
         # Guardrail #4: Read live Standard row & OLD public keys inside the SAME write transaction.
         row = _require_row(conn, name)
         key_info = _require_standard_upgrade_key_target(conn, row)
-        live_stage_stamp = _standard_upgrade_key_stage_stamp(row)
+        parsed_staged_stamp = _parse_standard_upgrade_key_stage_stamp(staged["secret_updated_at"])
+        if parsed_staged_stamp is None:
+            raise StandardUpgradeError("commit_invalid", "Staged verification stamp is invalid", status=403)
+        issued_updated_at, issued_state_hash, issued_root_sha256, issued_requires_attestation = parsed_staged_stamp
+        live_state_hash = _standard_upgrade_key_state_hash(row)
         if (
             row["id"] != staged["secret_id"]
             or key_info["mode"] != staged["mode"]
-            or live_stage_stamp != str(staged["secret_updated_at"])
+            or issued_updated_at != str(row["updated_at"])
+            or not hmac.compare_digest(issued_state_hash, live_state_hash)
             or int(row["use_count"] or 0) != int(staged["secret_use_count"])
             or row.get("last_used_at") != staged.get("secret_last_used_at")
         ):
             raise StandardUpgradeError("state_changed", "Signing key changed or was used before conversion completed")
 
-        # Confirm active durable Vault root still matches the staged envelope root.
-        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
+        # Confirm active durable Vault root still matches the authorized root, exact factor, and staged envelope.
+        root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id, owner_subject=owner_ctx.subject)
+        _assert_standard_upgrade_root_continuity(
+            conn,
+            root_state=root_state,
+            issued_root_sha256=issued_root_sha256,
+            issued_requires_attestation=issued_requires_attestation,
+            rp_id=rp_id,
+            owner_subject=owner_ctx.subject,
+            factor_id=staged.get("factor_id"),
+            check_legacy_unanimity=True,
+        )
         current_root_wrap_meta = root_state.wrap_meta
         try:
             if not vault_protected_hd.same_root(current_root_wrap_meta, str(staged["wrap_meta"])):
@@ -8295,17 +8577,34 @@ def delete_secret(
     _reserve_vault_setup(conn)
     context = resolve_resource_access_context(user_context)
     row = _require_secret_resource_management(conn, _require_row(conn, name), context)
-    _delete_secret_row(conn, row, cache=cache, reason="owner_deleted")
+    _delete_secret_row(
+        conn,
+        row,
+        cache=cache,
+        reason="owner_deleted",
+        deleter_is_member=not context.is_instance_owner,
+        owner_subject=context.subject if context.is_instance_owner else None,
+    )
 
 
 def _delete_secret_row(
-    conn: Connection, row: dict[str, Any], *, reason: str, cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
+    conn: Connection,
+    row: dict[str, Any],
+    *,
+    reason: str,
+    cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
+    deleter_is_member: bool = False,
+    owner_subject: str | None = None,
 ) -> None:
     from storage import resource_access_service
 
     name = row["name"]
     if row.get("protection") == "protected":
-        _preserve_legacy_vault_setup(conn)
+        _preserve_legacy_vault_setup(
+            conn,
+            preserved_from_member=deleter_is_member,
+            owner_subject=owner_subject,
+        )
     audit_snapshot = _build_audit_access_snapshot(conn, [name])
     pending_delete_ids: list[str] = []
     pending_rows = conn.execute(

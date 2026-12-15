@@ -302,7 +302,7 @@ export async function upgradeStandardSecret(
       // and bind a fresh challenge only when the sandbox is not already locked.
       try {
         const currentState = typeof sandbox.status === 'function' ? (await sandbox.status())?.state : undefined;
-        if (currentState !== 'locked') {
+        if (currentState !== 'locked' && currentState !== 'needs-setup') {
           await sandbox.lock();
           session = await sandbox.beginStandardUpgrade();
           challenge = await requestChallenge(session.recipientPublicKey);
@@ -531,7 +531,7 @@ export async function stageStandardKeyUpgrade(
     if (challenge.requires_root_attestation && typeof sandbox.lock === 'function') {
       try {
         const currentState = typeof sandbox.status === 'function' ? (await sandbox.status())?.state : undefined;
-        if (currentState !== 'locked') {
+        if (currentState !== 'locked' && currentState !== 'needs-setup') {
           await sandbox.lock();
           session = await sandbox.beginStandardUpgradeKey();
           challenge = await requestChallenge(session.recipientPublicKey);
