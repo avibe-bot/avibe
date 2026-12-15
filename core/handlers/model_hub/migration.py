@@ -1072,9 +1072,6 @@ def _opencode_plaintext_key(value: object) -> Optional[str]:
 _SECRET_HEADER_KEYWORDS = (
     "auth", "key", "token", "secret", "cookie", "credential", "password", "access", "bearer",
 )
-_NON_SECRET_METADATA_HEADERS = frozenset({
-    "x-provider", "user-agent", "accept", "content-type", "x-title", "http-referer", "referer", "accept-language",
-})
 
 
 def _collect_opencode_config_secrets(*blocks: dict) -> tuple[set[str], set[str]]:
@@ -1113,10 +1110,14 @@ def _collect_opencode_config_secrets(*blocks: dict) -> tuple[set[str], set[str]]
                         secrets.add(stripped)
                         if tail:
                             secrets.add(tail)
-                    elif lower_name not in _NON_SECRET_METADATA_HEADERS:
+                    else:
                         for candidate in (stripped, tail):
-                            if candidate:
-                                host_tokens.add(candidate.lower())
+                            if not candidate:
+                                continue
+                            cand_lower = candidate.lower()
+                            if lower_name == "x-provider" and cand_lower in _SAFE_REVIEW_URL_SEGMENTS:
+                                continue
+                            host_tokens.add(cand_lower)
     return secrets, host_tokens
 
 
@@ -1128,6 +1129,14 @@ _SAFE_REVIEW_URL_SEGMENTS = frozenset({
 })
 
 
+def _label_matches_token(label_lower: str, token_lower: str) -> bool:
+    if label_lower == token_lower:
+        return True
+    if len(token_lower) >= 3 and token_lower in label_lower:
+        return True
+    return token_lower in re.split(r"[-_]", label_lower)
+
+
 def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None = None) -> str:
     """Keep origin and known safe API route components in public review URLs; mask secret host labels and unknown path segments."""
     if not url:
@@ -1136,23 +1145,33 @@ def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None 
     netloc = parsed.netloc
     changed = False
     if blocked_host_tokens and parsed.hostname:
+        host_lower = parsed.hostname.lower()
         labels = parsed.hostname.split(".")
         lower_labels = [lbl.lower() for lbl in labels]
         masked_labels = list(labels)
+        label_spans: list[tuple[int, int]] = []
+        pos = 0
+        for lbl in lower_labels:
+            label_spans.append((pos, pos + len(lbl)))
+            pos += len(lbl) + 1
         for tok in blocked_host_tokens:
             if not tok:
                 continue
             if "." in tok:
-                tok_parts = tok.split(".")
-                span = len(tok_parts)
-                for idx in range(len(lower_labels) - span + 1):
-                    if lower_labels[idx : idx + span] == tok_parts:
-                        for offset in range(span):
-                            masked_labels[idx + offset] = "***"
-                        changed = True
+                start = 0
+                while True:
+                    found = host_lower.find(tok, start)
+                    if found == -1:
+                        break
+                    end = found + len(tok)
+                    for idx, (l_start, l_end) in enumerate(label_spans):
+                        if l_start < end and l_end > found:
+                            masked_labels[idx] = "***"
+                            changed = True
+                    start = found + 1
             else:
                 for idx, lbl in enumerate(lower_labels):
-                    if lbl == tok or (len(tok) > 4 and tok in lbl):
+                    if _label_matches_token(lbl, tok):
                         masked_labels[idx] = "***"
                         changed = True
         if changed:
@@ -1187,19 +1206,13 @@ def _destination_contains_secret(decoded: str, secrets: set[str]) -> bool:
         if not secret:
             continue
         secret_lower = secret.lower()
-        if "." in secret_lower and host_labels:
-            tok_parts = secret_lower.split(".")
-            span = len(tok_parts)
-            if any(
-                host_labels[idx : idx + span] == tok_parts
-                for idx in range(len(host_labels) - span + 1)
-            ):
-                return True
+        if "." in secret_lower and host_lower and secret_lower in host_lower:
+            return True
         if len(secret) > 4:
             if secret in decoded:
                 return True
         else:
-            if secret in path_segments or secret_lower in host_labels:
+            if secret in path_segments or any(_label_matches_token(lbl, secret_lower) for lbl in host_labels):
                 return True
     return False
 

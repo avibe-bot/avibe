@@ -2101,6 +2101,30 @@ async def test_r5_key_replacement_reports_earlier_sign_in_removed_only_when_actu
     assert res_no_login["ok"] is True
     assert "earlier_sign_in_removed" not in res_no_login
 
+    # Negative: URL-only save on V1 migrating auth.json key into opencode.json must NOT claim sign-in removed.
+    auth_path = opencode_config.get_opencode_auth_path()
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_path.write_text(json.dumps({"groq": {"type": "api", "key": "sk-v1-migrated"}}), encoding="utf-8")
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=1))
+    monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "message": "restarted"})
+    monkeypatch.setattr(api, "_opencode_lease", _lease_with_remove(True))
+    res_v1_url_only = await api.save_opencode_provider_auth_async("groq", {"base_url": "https://groq-relay.example/v1"})
+    assert res_v1_url_only["ok"] is True
+    assert "earlier_sign_in_removed" not in res_v1_url_only
+    assert "message" not in res_v1_url_only
+
+    # Negative: V2 URL-only save with unreadable project config + unrelated login must still say api_key is required.
+    bad_proj = tmp_path / "corrupt_proj"
+    bad_proj.mkdir(parents=True, exist_ok=True)
+    (bad_proj / "opencode.json").write_text("{bad json", encoding="utf-8")
+    cfg = V2Config.load()
+    cfg.runtime.default_cwd = str(bad_proj)
+    cfg.save()
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    res_missing_key = await api.save_opencode_provider_auth_async("mistral", {"base_url": "https://mistral.example/v1"})
+    assert res_missing_key["ok"] is False
+    assert "api_key is required" in str(res_missing_key.get("message") or "")
+
     # V1 OpenCodeServerManager.remove_provider_auth returns True on 204 and False on 404.
     class _FakeResp:
         def __init__(self, status: int) -> None:
@@ -2187,6 +2211,48 @@ async def test_r5_single_side_connected_alias_pair_and_disabled_reserved_alias_p
         with pytest.raises(OpenCodeSharedIntegrationError):
             await client.remove_provider_auth("prov-q")
         assert deleted == []
+
+    # Narrow alias order: stripped Q (no integrationID in /api/provider), disk R->T listed BEFORE Q->R,
+    # only T connected -> disconnecting Q must NOT delete R's credential.
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "prov-r": {"integrationID": "prov-t"},
+                    "prov-q": {"integrationID": "prov-r"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    deleted_order: list[str] = []
+    client_order = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+    async def _fake_stripped_order(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "prov-q"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {"prov-q": {}}}}
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "prov-r", "methods": [{"type": "key"}], "connections": []},
+                    {"id": "prov-t", "methods": [{"type": "key"}], "connections": [{"id": "c_t"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_r", "integrationID": "prov-r"}, {"id": "c_t", "integrationID": "prov-t"}]}
+        if method == "DELETE":
+            deleted_order.append(path)
+            return {}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client_order._request_json = _fake_stripped_order  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client_order.remove_provider_auth("prov-q")
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client_order.remove_provider_auth("prov-r")
+    assert deleted_order == []
 
     # Disabled reserved-ID provider and disabled custom provider both fail closed when active V2 creds exist.
     _write_v2_credential_db(

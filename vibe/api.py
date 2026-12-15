@@ -18079,10 +18079,8 @@ def _has_active_v2_opencode_credential(
         unreadable_project_config = True
     if target_ids & active_ids:
         return True
-    if unreadable_project_config:
-        return True
     if not include_any_active:
-        return False
+        return unreadable_project_config and strict
     return True
 
 
@@ -18160,6 +18158,7 @@ async def _save_opencode_provider_auth_async(
 
     config_key = config_api_key or api_key
     needs_native_cleanup = False
+    is_same_v1_migrated_key = False
     lease = None
     try:
         if config_key:
@@ -18186,6 +18185,14 @@ async def _save_opencode_provider_auth_async(
             if major != 2 and not needs_native_cleanup:
                 auth_entries = await asyncio.to_thread(read_opencode_provider_auth_entries, logger_instance=logger)
                 needs_native_cleanup = provider_id in auth_entries
+                if needs_native_cleanup:
+                    existing_entry = auth_entries.get(provider_id)
+                    if (
+                        isinstance(existing_entry, dict)
+                        and existing_entry.get("type") == "api"
+                        and existing_entry.get("key") == config_key
+                    ):
+                        is_same_v1_migrated_key = True
 
         if custom_provider is not None:
             error = await _validate_opencode_custom_provider_catalog(provider_id, custom_provider[0])
@@ -18237,7 +18244,7 @@ async def _save_opencode_provider_auth_async(
         if lease is not None:
             try:
                 removed = await lease.server.remove_provider_auth(provider_id)
-                earlier_sign_in_removed = removed is True
+                earlier_sign_in_removed = removed is True and not is_same_v1_migrated_key
             except OpenCodeSharedIntegrationError:
                 # The alias has its own static key. Keep its siblings signed in.
                 pass
@@ -18397,7 +18404,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     result["catalog_refresh"] = await _refresh_opencode_provider_catalog_async(pid)
     return _attach_opencode_replaced_sign_in_notice(
         result,
-        earlier_sign_in_removed=result.get("earlier_sign_in_removed") is True,
+        earlier_sign_in_removed=bool(api_key) and result.get("earlier_sign_in_removed") is True,
         restart=result.get("restart"),
     )
 

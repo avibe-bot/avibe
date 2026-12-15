@@ -692,10 +692,12 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
                         "options": {
                             "headers": {
                                 "X-Access": "abcd",
+                                "X-Access-Short": "a9b2",
                                 "X-Custom-Dotted": "tok.123",
                                 "X-Custom-Root": "rootlbl",
                                 "X-Custom-Tld": "tldlbl",
                                 "X-Provider": "openai",
+                                "User-Agent": "opaque913",
                             },
                             "baseURL": "https://v1.example/v1",
                         }
@@ -704,6 +706,7 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
                         "options": {
                             "headers": {
                                 "X-Access-Key": "anthropic",
+                                "X-Provider": "opaque777",
                             },
                             "baseURL": "https://v1b.example/v1",
                         }
@@ -712,11 +715,14 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
                 "providers": {
                     "openai": {"settings": {"baseURL": "https://abcd.relay.example/v1"}},
                     "anthropic": {"settings": {"baseURL": "https://relay.abcd/v1"}},
-                    "deepseek": {"settings": {"baseURL": "https://tok.123.relay.example/v1"}},
+                    "deepseek": {"settings": {"baseURL": "https://gw-tok.123-end.relay.example/v1"}},
                     "openrouter": {"settings": {"baseURL": "https://api.tok.123/v1"}},
                     "google": {"settings": {"baseURL": "https://rootlbl.tldlbl/v1"}},
                     "groq": {"settings": {"baseURL": "https://api.anthropic.com/v1"}},
                     "mistral": {"settings": {"baseURL": "https://api.openai.com/v1"}},
+                    "xai": {"settings": {"baseURL": "https://gw-a9b2.relay.example/v1"}},
+                    "cohere": {"settings": {"baseURL": "https://opaque913.relay.example/v1"}},
+                    "perplexity": {"settings": {"baseURL": "https://opaque777.relay.example/v1"}},
                 },
             }
         ),
@@ -724,11 +730,11 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
     service, _store, _adapter = _service(tmp_path, migration_home=home)
     scan_items = service.migration_scan()["items"]
     serialized = json.dumps(scan_items)
-    for leaked in ("abcd", "tok.123", "rootlbl", "tldlbl", "api.anthropic.com"):
+    for leaked in ("abcd", "a9b2", "tok.123", "rootlbl", "tldlbl", "api.anthropic.com", "opaque913", "opaque777"):
         assert leaked not in serialized
 
     by_vendor = {it.get("vendor"): it for it in scan_items if it.get("vendor") in {
-        "openai", "anthropic", "deepseek", "openrouter", "google", "groq", "mistral",
+        "openai", "anthropic", "deepseek", "openrouter", "google", "groq", "mistral", "xai", "cohere", "perplexity",
     }}
     assert by_vendor["openai"]["proposed_action"] == "reauth"
     assert by_vendor["openai"].get("base_url") is None
@@ -736,10 +742,14 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
     assert by_vendor["anthropic"].get("base_url") is None
     assert by_vendor["groq"]["proposed_action"] == "reauth"
     assert by_vendor["groq"].get("base_url") is None
+    assert by_vendor["xai"]["proposed_action"] == "reauth"
+    assert by_vendor["xai"].get("base_url") is None
 
     assert by_vendor["deepseek"]["base_url"] == "https://***.***.relay.example/v1"
     assert by_vendor["openrouter"]["base_url"] == "https://api.***.***/v1"
     assert by_vendor["google"]["base_url"] == "https://***.***/v1"
+    assert by_vendor["cohere"]["base_url"] == "https://***.relay.example/v1"
+    assert by_vendor["perplexity"]["base_url"] == "https://***.relay.example/v1"
     assert by_vendor["mistral"]["base_url"] == "https://api.openai.com/v1"
 
     # Internal routing (item.base_url) stays intact for masked items while blocked items clear base_url.
@@ -747,7 +757,9 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
         it.vendor: it
         for it in scan_native_configs(_store.load(), home=home, mask_credential=lambda _: "***")
     }
-    assert raw_items["deepseek"].base_url == "https://tok.123.relay.example/v1"
+    assert raw_items["deepseek"].base_url == "https://gw-tok.123-end.relay.example/v1"
     assert raw_items["openrouter"].base_url == "https://api.tok.123/v1"
     assert raw_items["google"].base_url == "https://rootlbl.tldlbl/v1"
+    assert raw_items["cohere"].base_url == "https://opaque913.relay.example/v1"
     assert raw_items["openai"].base_url is None
+    assert raw_items["xai"].base_url is None
