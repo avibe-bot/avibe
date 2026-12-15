@@ -127,3 +127,18 @@ def test_chat_open_report_refuses_an_oversized_body():
         headers={**csrf_headers(client), "content-length": "999999"},
     )
     assert response.status_code in {400, 413}
+
+
+def test_chat_open_report_refuses_a_big_document_whatever_the_length_header_says(caplog):
+    client = app.test_client()
+    # Valid fields plus a large ignored one, and no declared length at all.
+    with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
+        response = client.post(
+            "/api/ui/chat-open",
+            json=_report(padding="x" * 50_000),
+            headers=csrf_headers(client),
+        )
+    assert response.status_code == 413
+    assert not any(r.message.startswith("chat_open_anomaly") for r in caplog.records)
+    # Refused reports do not spend the day's budget.
+    assert len(ui_chat_open_routes._logged_at) == 0

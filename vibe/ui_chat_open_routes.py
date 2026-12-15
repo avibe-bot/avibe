@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from collections import deque
 from typing import Any
@@ -24,6 +25,7 @@ MIN_GAP_SECONDS = 60.0
 MAX_PER_DAY = 5
 _DAY_SECONDS = 86_400.0
 _logged_at: deque[float] = deque(maxlen=MAX_PER_DAY)
+_budget_lock = threading.Lock()
 
 _MAX_WRITES = 16
 _MAX_FLAGS = 12
@@ -159,26 +161,33 @@ def sanitize_chat_open(payload: Any) -> dict[str, Any]:
 
 
 def _admit(now: float) -> bool:
-    """One report a minute and five a day, whoever sends them."""
-    while _logged_at and now - _logged_at[0] >= _DAY_SECONDS:
-        _logged_at.popleft()
-    if _logged_at and now - _logged_at[-1] < MIN_GAP_SECONDS:
-        return False
-    if len(_logged_at) >= MAX_PER_DAY:
-        return False
-    _logged_at.append(now)
-    return True
+    """One report a minute and five a day, whoever sends them (the route runs on a thread pool)."""
+    with _budget_lock:
+        while _logged_at and now - _logged_at[0] >= _DAY_SECONDS:
+            _logged_at.popleft()
+        if _logged_at and now - _logged_at[-1] < MIN_GAP_SECONDS:
+            return False
+        if len(_logged_at) >= MAX_PER_DAY:
+            return False
+        _logged_at.append(now)
+        return True
 
 
 def chat_open_report():
     """Log one anomalous chat open, numbers and names only."""
     from vibe import __version__
 
+    # The framework has read and parsed the body by now, as it does for every JSON route, so the bound
+    # here is on what this route accepts: whatever the length header says (or omits, as a chunked
+    # body does), the parsed document must fit.
     declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+    payload = request.json
+    if (declared.isdigit() and int(declared) > MAX_BODY_BYTES) or (
+        isinstance(payload, (dict, list)) and len(json.dumps(payload, separators=(",", ":"))) > MAX_BODY_BYTES
+    ):
         return jsonify({"error": "too_large"}), 413
     try:
-        sanitized = sanitize_chat_open(request.json)
+        sanitized = sanitize_chat_open(payload)
     except _Invalid as err:
         return jsonify({"error": "invalid_field", "field": err.field}), 400
     if not _admit(time.monotonic()):

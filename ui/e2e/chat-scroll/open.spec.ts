@@ -513,7 +513,8 @@ test('the same upward scroll right after the person\'s own wheel ends the follow
 
   await page.evaluate(() => {
     const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
-    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true, cancelable: true }));
+    // The reader's input, with no movement of its own: the page must tell the scroll that follows is theirs.
+    window.__scrollLab.reader();
     el.scrollTop -= 900;
   });
   await page.waitForTimeout(300);

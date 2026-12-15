@@ -499,6 +499,8 @@ export const Transcript = memo(function Transcript({
   const geometryRef = useRef({ sh: 0, ch: 0, changedAt: Number.NEGATIVE_INFINITY });
   const noteGeometry = useCallback((el: HTMLElement) => {
     const g = geometryRef.current;
+    // The transcript came back into view (a Show Page closed, a surface shown): it is opening again.
+    if (g.ch === 0 && el.clientHeight > 0) openedAtRef.current = performance.now();
     if (g.sh !== el.scrollHeight || g.ch !== el.clientHeight) {
       g.sh = el.scrollHeight;
       g.ch = el.clientHeight;
@@ -1014,7 +1016,7 @@ export const Transcript = memo(function Transcript({
       && bottomGap > 1
       && !bottomBounceRef.current
       && !takebackRef.current) {
-      setFollowingTail(false, 'person-scroll');
+      setFollowingTail(false, personDriving() ? 'person-scroll' : 'scroll-without-input');
       captureAnchor();
     }
     if (pinnedRef.current) {
@@ -1237,8 +1239,9 @@ export const Transcript = memo(function Transcript({
   useEffect(() => {
     const count = (event: TouchEvent) => {
       touchesRef.current = event.touches.length;
-      // A touch starting or ending is the reader's: what scrolls after it is theirs.
-      notePersonInput();
+      // A touch starting or ending on the transcript is the reader's: what scrolls after it is
+      // theirs. One elsewhere (the composer, the header) is not.
+      if (event.target instanceof Node && scrollRef.current?.contains(event.target)) notePersonInput();
       // A finger on the screen takes over from any rubber band, and from the
       // glide to the latest message.
       if (event.type === 'touchstart') {
@@ -1250,15 +1253,21 @@ export const Transcript = memo(function Transcript({
     const types = ['touchstart', 'touchend', 'touchcancel'] as const;
     for (const type of types) document.addEventListener(type, count, { capture: true, passive: true });
     const release = () => {
+      if (pointerHeldRef.current === 0) return;
       pointerHeldRef.current = 0;
       personInputAtRef.current = performance.now();
     };
+    const drop = () => { pointerHeldRef.current = 0; };
     document.addEventListener('pointerup', release, true);
     document.addEventListener('pointercancel', release, true);
+    window.addEventListener('blur', drop);
+    window.addEventListener('contextmenu', drop, true);
     return () => {
       for (const type of types) document.removeEventListener(type, count, { capture: true });
       document.removeEventListener('pointerup', release, true);
       document.removeEventListener('pointercancel', release, true);
+      window.removeEventListener('blur', drop);
+      window.removeEventListener('contextmenu', drop, true);
     };
   }, [notePersonInput, stopGlideToLatest]);
   // Unmounting releases every wait: the page's own guards discard what it read.
@@ -1480,6 +1489,7 @@ export const Transcript = memo(function Transcript({
   useLayoutEffect(() => {
     if (lastSessionRef.current === session.id) return;
     lastSessionRef.current = session.id;
+    beginOpenRecord(session.id, measureOpen);
     stopGlideToLatest();
     setFollowingTail(true, 'open');
     anchorRef.current = null;
@@ -1506,7 +1516,6 @@ export const Transcript = memo(function Transcript({
     personInputAtRef.current = Number.NEGATIVE_INFINITY;
     personScrollAtRef.current = Number.NEGATIVE_INFINITY;
     pointerHeldRef.current = 0;
-    beginOpenRecord(session.id, measureOpen);
     if (jumpTarget) noteOpenDeliberate();
     const el = scrollRef.current;
     openedAtRef.current = performance.now();
@@ -1979,9 +1988,9 @@ export const Transcript = memo(function Transcript({
           holdTouchedRow(event.target);
           motion.noteDisclosure(event.target);
         }}
-        onPointerDown={() => {
+        onPointerDown={(event) => {
           lastInputAtRef.current = performance.now();
-          pointerHeldRef.current = performance.now();
+          if (event.button === 0) pointerHeldRef.current = performance.now();
           notePersonInput();
           stopGlideToLatest();
           pagingGestureRef.current = { kind: 'pointer', consumed: false, at: 0 };
