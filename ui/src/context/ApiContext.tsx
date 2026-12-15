@@ -3,11 +3,13 @@ import { useTranslation } from 'react-i18next';
 import type { BotsAgentsApi } from '../lib/apiClient/domains/botsAgentsApi';
 import type { HarnessApi } from '../lib/apiClient/domains/harnessApi';
 import {
+  createAgentActivityConfigMutationQueue,
   createInitialBotsAgentsApi,
   createInitialModelsApi,
   createInitialSettingsApi,
   createInitialSystemApi,
   createInitialVaultApi,
+  touchesAgentActivityConfig,
   type InitialBotsAgentsApi,
   type InitialModelsApi,
   type InitialSettingsApi,
@@ -48,7 +50,6 @@ export type ApiContextType =
 const SETTINGS_DEFERRED_METHODS: Record<keyof Omit<SettingsApi, keyof InitialSettingsApi>, true> = {
   getPlatformCatalog: true,
   mutateConfig: true,
-  waitForAgentActivityConfigMutations: true,
   getSettings: true,
   saveSettings: true,
   saveThreadSettings: true,
@@ -316,12 +317,21 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     emitLocalSessionActivity = workbenchEvents.emitLocalSessionActivity;
 
+    const agentActivityQueue = createAgentActivityConfigMutationQueue();
+    const lazySettings = createLazyApiDomain<Omit<SettingsApi, keyof InitialSettingsApi>>(
+      () => import('../lib/apiClient/domains/settingsApi').then((m) =>
+        m.createSettingsApi(transport, { queueAgentActivity: false })),
+      SETTINGS_DEFERRED_METHODS,
+    );
+
     const value: ApiContextType = {
-      ...createLazyApiDomain<Omit<SettingsApi, keyof InitialSettingsApi>>(
-        () => import('../lib/apiClient/domains/settingsApi').then((m) => m.createSettingsApi(transport)),
-        SETTINGS_DEFERRED_METHODS,
+      ...lazySettings,
+      ...createInitialSettingsApi(transport, { agentActivityQueue }),
+      mutateConfig: (mutations) => (
+        touchesAgentActivityConfig(mutations)
+          ? agentActivityQueue.enqueue(() => lazySettings.mutateConfig(mutations))
+          : lazySettings.mutateConfig(mutations)
       ),
-      ...createInitialSettingsApi(transport),
       ...createLazyApiDomain<Omit<SystemApi, keyof InitialSystemApi>>(
         () => import('../lib/apiClient/domains/systemApi').then((m) =>
           m.createSystemApi({ transport, readAuthSession: workbenchEvents.readAuthSession })),
