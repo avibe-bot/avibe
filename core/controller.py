@@ -3134,14 +3134,12 @@ class Controller:
     async def _maybe_cleanup_vault_wal(self) -> None:
         if getattr(self, "_shutdown_requested", False):
             return
-
-        def sweep() -> None:
+        try:
+            # Import on the loop thread before entering to_thread so startup
+            # never imports vibe.api concurrently inside a worker thread.
             from vibe import api
 
-            api.run_pending_vault_wal_cleanup()
-
-        try:
-            await asyncio.to_thread(sweep)
+            await asyncio.to_thread(api.run_pending_vault_wal_cleanup)
         except Exception:
             # A missing/uninitialized database must not stop the idle sweep.
             logger.debug("Vault WAL cleanup sweep deferred")

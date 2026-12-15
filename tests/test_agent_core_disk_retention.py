@@ -409,6 +409,7 @@ def test_controller_periodic_cleanup_runs_disk_retention_off_loop_with_adaptive_
     )
     vibey_stub = SimpleNamespace(_runtimes={"ses_in_flight": object()})
     controller.agent_service = SimpleNamespace(agents={"vibey": vibey_stub}, retry_pending=AsyncMock())
+    controller._maybe_cleanup_vault_wal = AsyncMock()
 
     # Sweep 1 (t=100): runs -> returns has_more=True (switches to 5m backlog cadence)
     # Sweep 2 (t=350): +250s < 300s -> skipped
@@ -477,6 +478,7 @@ def test_controller_disk_retention_skips_shutdown_and_propagates_cancellation(mo
         reap_orphaned_claude_sessions=AsyncMock(),
     )
     controller.agent_service = SimpleNamespace(agents={}, retry_pending=AsyncMock())
+    controller._maybe_cleanup_vault_wal = AsyncMock()
     monkeypatch.setattr(sqlite_db, "checkpoint_sqlite_wal", lambda: None)
 
     async def _fake_sleep(_seconds):
