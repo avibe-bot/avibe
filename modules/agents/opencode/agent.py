@@ -3304,6 +3304,24 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     continue
 
                 server_protocol = getattr(server, "protocol", PROTOCOL_V1)
+                if poll_protocol == PROTOCOL_V2:
+                    try:
+                        await run_owned_in_thread(
+                            mark_session_v2_touched,
+                            self.sessions,
+                            agent_session_id,
+                            session_id,
+                            backend=self.name,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to persist opencode_v2_touched before restoring V2 poll %s; deferring",
+                            session_id,
+                        )
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
+
                 if not can_reattach or server_protocol != poll_protocol:
                     reason = (
                         "cross_version_restart"
@@ -3314,8 +3332,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         poll_info,
                         binding=binding,
                         server=server,
-                        agent_session_id=agent_session_id,
-                        poll_protocol=poll_protocol,
                         server_protocol=server_protocol,
                         logical_turn_id=logical_turn_id,
                         start_attempt_id=start_attempt_id,
@@ -4017,8 +4033,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         *,
         binding: RuntimeBinding,
         server: OpenCodeGeneration,
-        agent_session_id: Optional[str],
-        poll_protocol: str,
         server_protocol: str,
         logical_turn_id: str,
         start_attempt_id: str,
@@ -4032,24 +4046,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if existing_task is not None and not existing_task.done():
                 await self._release_binding(binding)
                 return
-
-            if poll_protocol == PROTOCOL_V2:
-                try:
-                    await run_owned_in_thread(
-                        mark_session_v2_touched,
-                        self.sessions,
-                        agent_session_id,
-                        session_id,
-                        backend=self.name,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed to persist opencode_v2_touched before retiring legacy V2 poll %s; deferring",
-                        session_id,
-                    )
-                    await self._release_binding(binding)
-                    self._polls_awaiting_restore.add(session_id)
-                    return
 
             if logical_turn_id:
                 try:

@@ -473,6 +473,7 @@ async def test_live_same_protocol_restore_reattaches_and_delivers(monkeypatch, p
         assert h.removed == [sid]
         assert h.fail_turn_calls == []
         client.prompt_async.assert_not_awaited()
+        assert is_session_v2_touched(h.sessions, "ses_wb", sid) is (protocol == PROTOCOL_V2)
 
 
 def test_adopted_live_v2_idle_unfinished_reconciles_boundedly_without_hang(monkeypatch):
