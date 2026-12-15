@@ -38,11 +38,13 @@ node --test tests/native-bridge.test.mjs
 
 `AUTH-SETUP-947` drives the bundled Android account page through sign-in,
 instance discovery, and selection into the built Workbench. The loopback
-server fails the first discovery after it establishes the session. Each
-variant retries from the same form, and the authenticator variant still
-completes its second factor. The built Workbench verifies the synthetic
-account's session on its `/api/session` route. Ordinary Python CI skips
-this opt-in scenario.
+server can fail discovery after a password, email code, authenticator code,
+or recovery code has been accepted. The tests retry from the same form and
+check that the App reads the session without resending the credentials.
+Cases with missing cookies and required enrollment exercise the states
+that still need user action. The built Workbench verifies the synthetic
+account's session on its `/api/session` route. Ordinary Python CI skips this
+opt-in scenario.
 
 From the repository root, build the Web UI and fixture APK, then start the
 loopback server with Node.js 22.18 or newer:
@@ -61,7 +63,7 @@ package=bot.avibe.android.fixture
 adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/fixture/app-fixture.apk
 adb -s "$ANDROID_SERIAL" reverse tcp:48651 tcp:48651
 adb -s "$ANDROID_SERIAL" reverse tcp:48652 tcp:48652
-for variant in password mfa code; do
+for variant in password code mfa totp recovery lost-proof lost-code enroll normal stale; do
   adb -s "$ANDROID_SERIAL" shell pm clear "$package"
   adb -s "$ANDROID_SERIAL" shell am start -W -n "$package/bot.avibe.android.MainActivity"
   pid=$(adb -s "$ANDROID_SERIAL" shell pidof "$package")

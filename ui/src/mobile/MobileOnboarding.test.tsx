@@ -13,6 +13,8 @@ import type {
 
 const mobile = vi.hoisted(() => ({
   platform: vi.fn<() => 'android' | 'ios'>(),
+  canResume: vi.fn<() => boolean>(),
+  resume: vi.fn<(id: string, email: string | null) => Promise<MobilePasswordSignInResult>>(),
   bootstrap: vi.fn<() => Promise<MobileSessionState>>(),
   dismiss: vi.fn<() => Promise<null>>(),
   logout: vi.fn<() => Promise<MobileSessionState>>(),
@@ -27,7 +29,7 @@ const mobile = vi.hoisted(() => ({
   signInWithPassword: vi.fn<
     (email: string, password: string) => Promise<MobilePasswordSignInResult>
   >(),
-  verifyOtp: vi.fn<() => Promise<MobileSessionState>>(),
+  verifyOtp: vi.fn<(email: string, code: string, attemptId?: string) => Promise<MobileSessionState>>(),
   verifyPasskey: vi.fn<() => Promise<MobileSessionState>>(),
   verifySecondFactor: vi.fn<(method: string, code: string) => Promise<MobileSessionState>>(),
 }));
@@ -38,6 +40,8 @@ vi.mock('./bridge', async (importOriginal) => ({
   ACCOUNT_SECURITY_URL: 'https://avibe.bot/app/account/security',
   bootstrapMobileSession: mobile.bootstrap,
   mobilePlatform: mobile.platform,
+  canResumeMobileSignIn: mobile.canResume,
+  resumeMobileSignIn: mobile.resume,
   dismissMobileSheet: mobile.dismiss,
   logoutMobileSession: mobile.logout,
   openMobileExternal: mobile.openExternal,
@@ -135,6 +139,8 @@ const resetMobileMocks = () => {
   appLicenses.load.mockResolvedValue(null);
   mobile.bootstrap.mockReset();
   mobile.platform.mockReset().mockReturnValue('ios');
+  mobile.canResume.mockReset().mockReturnValue(false);
+  mobile.resume.mockReset();
   mobile.dismiss.mockReset();
   mobile.dismiss.mockResolvedValue(null);
   mobile.logout.mockReset();
@@ -1510,6 +1516,38 @@ describe('mobile onboarding', () => {
     fireEvent.change(screen.getByLabelText('mobileApp.twoFactor.recoveryLabel'), { target: { value: 'fixture-recovery' } });
     fireEvent.click(screen.getByRole('button', { name: 'mobileApp.twoFactor.verify' }));
     await waitFor(() => expect(mobile.verifySecondFactor).toHaveBeenCalledWith('recovery', 'fixture-recovery'));
+  });
+
+  it.each(['android', 'ios'] as const)('handles an uncertain email code on %s using its bridge capability', async (platform) => {
+    mobile.platform.mockReturnValue(platform);
+    mobile.canResume.mockReturnValue(platform === 'android');
+    mobile.verifyOtp.mockRejectedValueOnce({
+      code: platform === 'android' ? 'result_uncertain' : 'network',
+      message: 'The response was lost.',
+    });
+    mobile.resume.mockResolvedValue(signedIn());
+    mobile.bootstrap.mockResolvedValueOnce({ status: 'signedOut' });
+    render(<MobileOnboarding />);
+    fireEvent.click(await screen.findByRole('button', { name: 'mobileApp.welcome.continueWithEmail' }));
+    fireEvent.change(screen.getByLabelText('mobileApp.email.label'), { target: { value: 'alex@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'mobileApp.email.send' }));
+    const code = await screen.findByLabelText('mobileApp.code.label');
+    fireEvent.change(code, { target: { value: '123456' } });
+    await screen.findByRole('alert');
+    expect((code as HTMLInputElement).value).toBe('');
+    if (platform === 'android') {
+      const [, , id] = mobile.verifyOtp.mock.calls[0];
+      fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+      expect(await screen.findByRole('button', { name: /Personal Avibe/ })).toBeTruthy();
+      expect(mobile.resume).toHaveBeenCalledWith(id, 'alex@example.com');
+      expect(mobile.verifyOtp).toHaveBeenCalledTimes(1);
+    } else {
+      expect(screen.queryByRole('button', { name: 'common.retry' })).toBeNull();
+      fireEvent.change(code, { target: { value: '123456' } });
+      expect(await screen.findByRole('button', { name: /Personal Avibe/ })).toBeTruthy();
+      expect(mobile.verifyOtp).toHaveBeenLastCalledWith('alex@example.com', '123456');
+      expect(mobile.resume).not.toHaveBeenCalled();
+    }
   });
 
   it('AUTH-SETUP-947 gives Android passkey-only and enrollment accounts a way to continue', async () => {

@@ -6,7 +6,9 @@ import android.os.Looper
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -18,6 +20,17 @@ internal class MobileAccountSession(context: Context) {
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var profileName = preferences.getString("profile", null) ?: newProfileName()
+    private data class Attempt(
+        val id: String,
+        val profile: String,
+        val step: String,
+        val email: String,
+        val formEmail: String?,
+        val accountId: String?,
+        var weakPassword: JSONArray? = null,
+    )
+    private var attempt: Attempt? = null
+    private var challengeEmail: String? = null
 
     init {
         check(preferences.edit().putString("profile", profileName).commit())
@@ -32,14 +45,19 @@ internal class MobileAccountSession(context: Context) {
     fun profile(): Profile = ProfileStore.getInstance().getOrCreateProfile(profileName)
 
     fun submit(method: String, params: JSONObject, restore: Boolean, complete: (Result<Answer>) -> Unit) {
+        val submittedProfile = profileName
         executor.execute {
             val answer = runCatching {
+                if (profileName != submittedProfile) throw AccountError("stale_session")
                 val task = java.util.concurrent.FutureTask { profile().cookieManager }
                 main.post(task)
                 val transport = MobileAccountTransport(task.get(5, java.util.concurrent.TimeUnit.SECONDS), BuildConfig.LOCAL_FIXTURE)
                 perform(transport, method, params, restore)
             }
-            main.post { complete(answer) }
+            val completedProfile = profileName
+            main.post {
+                complete(if (profileName == completedProfile) answer else Result.failure(AccountError("stale_session")))
+            }
         }
     }
 
@@ -51,26 +69,41 @@ internal class MobileAccountSession(context: Context) {
             }
             "auth.requestOtp" -> {
                 requireSignedOut(transport)
+                attempt = null
                 transport.requestOtp(email(params)).let(::Answer)
             }
-            "auth.verifyOtp" -> {
+            "auth.verifyOtp", "auth.signInWithPassword" -> {
                 val address = email(params)
-                val digits = code(params, "email")
-                Answer(signIn(transport, address) { transport.verifyOtp(address, digits) })
+                val password = method == "auth.signInWithPassword"
+                val secret = if (password) value(params, "password", 1024) else code(params, "email")
+                requireSignedOut(transport)
+                val submitted = newAttempt(params, method, address, address)
+                Answer(submitAttempt(transport, submitted) {
+                    if (password) transport.password(address, secret) else transport.verifyOtp(address, secret)
+                })
             }
-            "auth.signInWithPassword" -> {
-                val address = email(params)
-                val password = value(params, "password", 1024)
-                Answer(signIn(transport, address) { transport.password(address, password) })
+            "auth.resume" -> {
+                val pending = attempt?.takeIf { it.profile == profileName && it.id == attemptId(params) }
+                    ?: throw AccountError("stale_session")
+                if (!sameEmail(pending.formEmail, formEmail(params))) throw AccountError("resume_account_mismatch")
+                Answer(reconcile(transport, pending))
             }
             "auth.verifySecondFactor" -> {
-                val current = adopt(transport.discover())
+                val factor = value(params, "method", 10)
+                if (factor != "totp" && factor != "recovery") throw AccountError("invalid_argument")
+                val secret = code(params, factor)
+                val current = transport.discover()
                 if (current.optString("status") != "twoFactorRequired" || current.optString("gate") != "challenge") {
                     throw AccountError("invalid")
                 }
-                val factor = value(params, "method", 10)
-                if (factor != "totp" && factor != "recovery") throw AccountError("invalid_argument")
-                Answer(adopt(transport.secondFactor(factor, code(params, factor))))
+                val address = current.opt("email") as? String
+                if (!sameEmail(address, formEmail(params))) throw AccountError("resume_account_mismatch")
+                val subject = address ?: challengeEmail ?: return Answer(rotate())
+                val submitted = newAttempt(params, factor, subject, address)
+                Answer(submitAttempt(transport, submitted) {
+                    transport.secondFactor(factor, secret)
+                    null
+                })
             }
             "session.selectInstance", "app.returnToInstance", "app.dismiss" -> {
                 val discovered = adopt(transport.discover())
@@ -90,6 +123,7 @@ internal class MobileAccountSession(context: Context) {
                 Answer(if (method == "session.selectInstance") JSONObject().put("instance", record) else JSONObject.NULL, selected)
             }
             "session.logout" -> {
+                attempt = null
                 runCatching { transport.endSession() }
                 val account = preferences.getString("account", null)
                 if (account != null) preferences.edit().remove(selectionKey(account)).apply()
@@ -105,29 +139,88 @@ internal class MobileAccountSession(context: Context) {
         if (profileName != before) throw AccountError("network")
     }
 
-    /** The callback may have established cookies even if the following discovery failed. */
-    private fun signIn(
+    private fun newAttempt(params: JSONObject, step: String, email: String, formEmail: String?): Attempt {
+        val id = attemptId(params)
+        if (attempt?.id == id) throw AccountError("result_uncertain")
+        return Attempt(id, profileName, step, email, formEmail, preferences.getString("account", null))
+            .also { attempt = it }
+    }
+
+    private fun submitAttempt(
         transport: MobileAccountTransport,
-        email: String,
-        authenticate: () -> JSONObject,
+        pending: Attempt,
+        write: () -> JSONArray?,
     ): JSONObject {
-        val before = profileName
-        val discovered = transport.discover()
-        val discoveredEmail = when (discovered.optString("status")) {
-            "signedIn" -> discovered.optJSONObject("account")?.optString("email")
-            "twoFactorRequired" -> discovered.opt("email") as? String
-            else -> null
+        try {
+            pending.weakPassword = write()
+        } catch (e: AccountError) {
+            if (e.code == "network") throw AccountError("result_uncertain")
+            attempt = null
+            throw e
+        } catch (_: IOException) {
+            throw AccountError("result_uncertain")
+        } catch (_: JSONException) {
+            throw AccountError("result_uncertain")
         }
-        if (discovered.optString("status") != "signedOut" && !email.equals(discoveredEmail, ignoreCase = true)) {
-            throw AccountError("invalid_argument")
+        if (pending.step == "auth.signInWithPassword" || pending.step == "auth.verifyOtp") challengeEmail = pending.email
+        return reconcile(transport, pending, acceptedWrite = true)
+    }
+
+    private fun reconcile(
+        transport: MobileAccountTransport, pending: Attempt, acceptedWrite: Boolean = false,
+    ): JSONObject {
+        if (pending.profile != profileName || attempt !== pending) throw AccountError("stale_session")
+        val discovered = try {
+            transport.discover()
+        } catch (e: AccountError) {
+            if (e.code != "network") throw e
+            throw AccountError("result_uncertain")
+        } catch (_: IOException) {
+            throw AccountError("result_uncertain")
+        } catch (_: JSONException) {
+            throw AccountError("result_uncertain")
+        }
+        val status = discovered.optString("status")
+        if (status == "signedOut") {
+            if (acceptedWrite) throw AccountError("result_uncertain")
+            return adopt(discovered)
+        }
+        val account = discovered.optJSONObject("account")
+        val address = if (status == "signedIn") account?.optString("email") else discovered.opt("email") as? String
+        val knownChallenge = status == "twoFactorRequired" && address == null &&
+            (acceptedWrite || sameEmail(challengeEmail, pending.email))
+        // A challenge with no email can only continue an already bound challenge. Signed-in
+        // results always need the server to identify the account.
+        if ((!knownChallenge && !sameEmail(address, pending.email)) ||
+            (status == "signedIn" && pending.accountId != null && account?.optString("id") != pending.accountId)
+        ) {
+            throw AccountError("resume_account_mismatch")
         }
         val current = adopt(discovered)
-        if (profileName != before) throw AccountError("network")
-        // Carry forward the server's current status, including any unmet second factor.
-        return if (current.optString("status") == "signedOut") adopt(authenticate()) else current
+        if (current.optString("status") != "signedOut") {
+            pending.weakPassword?.let { current.put("weak_password", JSONObject().put("reasons", it)) }
+        }
+        return current
+    }
+
+    private fun attemptId(params: JSONObject): String = value(params, "attemptId", 36).also {
+        if (!it.matches(ATTEMPT_ID)) throw AccountError("invalid_argument")
+    }
+
+    private fun sameEmail(left: String?, right: String?): Boolean =
+        if (left == null) right == null else left.equals(right, ignoreCase = true)
+
+    private fun formEmail(params: JSONObject): String? = when (val raw = params.opt("email")) {
+        is String -> raw.trim()
+        JSONObject.NULL -> null
+        else -> throw AccountError("invalid_argument")
     }
 
     private fun adopt(discovered: JSONObject): JSONObject {
+        when (discovered.optString("status")) {
+            "twoFactorRequired" -> (discovered.opt("email") as? String)?.let { challengeEmail = it }
+            else -> challengeEmail = null
+        }
         val account = discovered.optJSONObject("account")?.getString("id")
         val previous = preferences.getString("account", null)
         if (previous != null && (account != null && account != previous || discovered.optString("status") == "signedOut")) {
@@ -145,6 +238,8 @@ internal class MobileAccountSession(context: Context) {
     }
 
     private fun rotate(): JSONObject {
+        attempt = null
+        challengeEmail = null
         val old = profileName
         val next = newProfileName()
         check(preferences.edit().remove("account").putString("profile", next).commit())
@@ -186,6 +281,7 @@ internal class MobileAccountSession(context: Context) {
 
     companion object {
         private const val PROFILE_PREFIX = "avibe-account-"
+        private val ATTEMPT_ID = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
         private var session: MobileAccountSession? = null
         fun get(context: Context): MobileAccountSession = session ?: MobileAccountSession(context.applicationContext)
             .also { session = it }

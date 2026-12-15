@@ -25,10 +25,15 @@
     // The native browser activity answers on return or cancellation.
     const timeout = method === 'app.openPage' ? null : window.setTimeout(() => {
       pending.delete(id);
-      reject({ code: 'network', message: 'The mobile account request timed out.' });
+      reject({
+        code: params.attemptId ? 'result_uncertain' : 'network',
+        message: 'The mobile account request timed out.',
+      });
     }, 90000);
     pending.set(id, { resolve, reject, timeout });
     port.postMessage(request);
   });
-  Object.defineProperty(window, 'avibeMobile', { value: Object.freeze({ contract: 1, platform: 'android', call }) });
+  Object.defineProperty(window, 'avibeMobile', {
+    value: Object.freeze({ contract: 1, platform: 'android', authResume: true, call }),
+  });
 })();

@@ -46,25 +46,24 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
         return JSONObject().put("cooldown_seconds", 60)
     }
 
-    fun verifyOtp(email: String, code: String): JSONObject = establish(providerRequest(
+    fun verifyOtp(email: String, code: String): JSONArray? = establish(providerRequest(
         "/auth/v1/verify", JSONObject().put("email", email).put("token", code).put("type", "email"),
     ), password = false)
 
-    fun password(email: String, password: String): JSONObject = establish(providerRequest(
+    fun password(email: String, password: String): JSONArray? = establish(providerRequest(
         "/auth/v1/token?grant_type=password", JSONObject().put("email", email).put("password", password),
     ), password = true)
 
-    fun secondFactor(method: String, code: String): JSONObject {
+    fun secondFactor(method: String, code: String) {
         val response = controlRequest("POST", "/api/two-factor/verify", JSONObject().put("method", method).put("code", code))
         if (response.status == 400) throw AccountError("invalid")
         response.requireSuccess()
         if (!response.body.optBoolean("ok")) throw AccountError("network")
-        return discover()
     }
 
     fun endSession() { controlRequest("DELETE", "/api/mobile/session").requireSuccess() }
 
-    private fun establish(response: Response, password: Boolean): JSONObject {
+    private fun establish(response: Response, password: Boolean): JSONArray? {
         if (response.status in setOf(400, 401, 422)) {
             val code = response.body.optString("error_code", response.body.optString("code"))
             if (password && code in setOf("invalid_credentials", "email_not_confirmed")) throw AccountError(code)
@@ -74,14 +73,11 @@ internal class MobileAccountTransport(private val cookies: CookieManager, privat
         val callback = JSONObject().put("access_token", response.body.getString("access_token"))
             .put("refresh_token", response.body.getString("refresh_token"))
         controlRequest("POST", "/auth/callback", callback).requireSuccess()
-        val session = discover()
-        if (session.optString("status") == "signedOut") throw AccountError("network")
-        response.body.optJSONObject("weak_password")?.optJSONArray("reasons")?.let { reasons ->
-            val known = (0 until reasons.length()).map { reasons.optString(it) }
+        return response.body.optJSONObject("weak_password")?.optJSONArray("reasons")?.let { reasons ->
+            val known = (0 until reasons.length()).map(reasons::optString)
                 .filter { it in setOf("length", "characters", "pwned") }
-            if (known.isNotEmpty()) session.put("weak_password", JSONObject().put("reasons", JSONArray(known)))
+            known.takeIf { it.isNotEmpty() }?.let(::JSONArray)
         }
-        return session
     }
 
     private fun providerRequest(path: String, body: JSONObject): Response {

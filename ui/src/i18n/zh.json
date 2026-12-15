@@ -497,6 +497,10 @@
     },
     "errors": {
       "network": "暂时连不上 avibe.bot。检查网络后重试。",
+      "resultUncertain": "未能确认结果。请重试以查看登录状态。",
+      "resumeAccountMismatch": "请输入本次登录使用的邮箱，然后重试。",
+      "requestNewCode": "登录未完成。请重新获取邮箱验证码后继续。",
+      "enterNewFactor": "仍需完成两步验证。请输入新的验证码后继续。",
       "localRecords": "无法读取或保存此 iPhone 上的闹钟和提醒记录。请重试。"
     },
     "licenses": {

@@ -11,13 +11,23 @@ const rows = [
   { id: 'away', name: 'Offline workstation', host: '127.0.0.1', url: 'http://127.0.0.1:48654', relationship: 'owner', owner_email: null, available: false },
 ];
 const account = (kind) => ({ id: `account-${kind}`, email: `${kind}@example.test` });
-const testAccounts = new Set(['code', 'password', 'mfa', 'recovery', 'empty', 'passkey', 'enroll', 'weak']);
+const testAccounts = new Set([
+  'code', 'password', 'mfa', 'recovery', 'empty', 'passkey', 'enroll', 'weak',
+  'totp', 'lost-proof', 'lost-code', 'normal',
+]);
 const accountFromEmail = (email) => typeof email === 'string' && email.endsWith('@example.test')
   && testAccounts.has(email.split('@')[0]) ? email.split('@')[0] : null;
 const sessions = new Map();
-const sessionKeyFor = (req) => req.headers.cookie?.match(/(?:^|; )fixture_account=([^;]+)/)?.[1];
+const cookie = (req, name) => req.headers.cookie?.split('; ').find((value) => value.startsWith(`${name}=`))?.slice(name.length + 1);
+const sessionKeyFor = (req) => cookie(req, 'fixture_account');
+const verified = (req, session) => session && (!session.needsFactor || cookie(req, 'fixture_proof') === session.proof);
+const storedCookie = (name, value, age = 3600) => `${name}=${value}; HttpOnly; SameSite=Lax; Max-Age=${age}; Path=/`;
 const failAfterCallback = process.argv.includes('--fail-first-discovery');
-const observations = { grants: 0, callbacks: 0, discoveryFailures: 0 };
+const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
+const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
+const failSecondFactor = new Set(['totp', 'recovery']);
+const observations = { grants: 0, callbacks: 0, discoveryFailures: 0, reads: 0, factorPosts: 0, sends: 0, signOuts: 0 };
+const sentCodes = new Set();
 let nextSession = 0;
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, origin).pathname;
@@ -54,42 +64,54 @@ const server = createServer(async (req, res) => {
   if (path === '/api/config/auth' && req.method === 'GET') {
     return finish(200, { supabase_url: origin, supabase_anon_key: 'fixture-public-key' });
   }
-  if (path === '/auth/v1/otp' && accountFromEmail(body.email)) return finish(200, {});
+  if (path === '/auth/v1/otp' && accountFromEmail(body.email)) {
+    observations.sends++;
+    sentCodes.add(body.email);
+    return finish(200, {});
+  }
   if (path === '/auth/v1/verify' || path === '/auth/v1/token') {
+    observations.grants++;
     const kind = accountFromEmail(body.email);
-    if (!kind || (path.endsWith('/verify') ? body.token !== '123456' : body.password !== 'fixture-password')) {
+    if (!kind || (path.endsWith('/verify')
+      ? body.token !== '123456' || !sentCodes.delete(body.email)
+      : body.password !== 'fixture-password')) {
       return finish(400, { error_code: path.endsWith('/verify') ? 'otp_expired' : 'invalid_credentials' });
     }
-    observations.grants++;
     return finish(200, {
       access_token: `fixture-${kind}`, refresh_token: 'fixture-refresh',
       ...(kind === 'weak' ? { weak_password: { reasons: ['length'] } } : {}),
     });
   }
   if (path === '/auth/callback' && req.method === 'POST') {
+    observations.callbacks++;
     const kind = typeof body.access_token === 'string' ? body.access_token.slice('fixture-'.length) : '';
     if (!testAccounts.has(kind) || body.refresh_token !== 'fixture-refresh') return finish(401, {});
     const key = String(++nextSession);
-    observations.callbacks++;
     sessions.set(key, {
-      kind, verified: !['mfa', 'recovery', 'passkey', 'enroll'].includes(kind),
-      failDiscovery: failAfterCallback,
+      kind,
+      needsFactor: factorAccounts.has(kind),
+      proof: `proof-${key}`,
+      factorUsed: false,
+      failReads: failAfterCallback && failFirstFactor.has(kind) ? (kind === 'code' ? 2 : 1) : 0,
     });
-    return finish(200, {}, { 'Set-Cookie': `fixture_account=${key}; HttpOnly; SameSite=Lax; Max-Age=3600; Path=/` });
+    if (failAfterCallback && kind === 'lost-code') return finish(503, {});
+    return finish(200, {}, { 'Set-Cookie': storedCookie('fixture_account', key) });
   }
   if (path === '/api/mobile/session' && req.method === 'DELETE') {
+    observations.signOuts++;
     if (req.headers.origin !== origin) return finish(403, {});
     sessions.delete(sessionKey);
-    return finish(200, { ok: true }, { 'Set-Cookie': 'fixture_account=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/' });
+    return finish(200, { ok: true }, { 'Set-Cookie': [storedCookie('fixture_account', '', 0), storedCookie('fixture_proof', '', 0)] });
   }
   if (path === '/api/mobile/session' && req.method === 'GET') {
+    observations.reads++;
     if (!session) return finish(401, {});
-    if (session.failDiscovery) {
-      session.failDiscovery = false;
+    if (session.failReads > 0) {
+      session.failReads--;
       observations.discoveryFailures++;
       return finish(503, {});
     }
-    if (!session.verified) {
+    if (!verified(req, session)) {
       const gate = session.kind === 'enroll' ? 'enroll' : 'challenge';
       const methods = session.kind === 'passkey' ? ['passkey'] : gate === 'enroll' ? [] : ['totp', 'passkey'];
       return finish(403, { error: 'two_factor_required', gate, methods, email: account(session.kind).email });
@@ -97,12 +119,16 @@ const server = createServer(async (req, res) => {
     return finish(200, { account: account(session.kind), instances: session.kind === 'empty' ? [] : rows });
   }
   if (path === '/api/two-factor/verify' && req.method === 'POST') {
+    observations.factorPosts++;
     if (!session || session.kind === 'enroll' || req.headers.origin !== origin) return finish(403, {});
     if (body.method === 'totp' ? body.code !== '654321' : body.method !== 'recovery' || body.code !== 'fixture-recovery') {
       return finish(400, { error: 'invalid' });
     }
-    session.verified = true;
-    return finish(200, { ok: true });
+    if (session.factorUsed && body.method === 'recovery') return finish(400, { error: 'invalid' });
+    session.factorUsed = true;
+    if (failAfterCallback && session.kind === 'lost-proof') return finish(503, {});
+    if (failAfterCallback && failSecondFactor.has(session.kind)) session.failReads = 1;
+    return finish(200, { ok: true }, { 'Set-Cookie': storedCookie('fixture_proof', session.proof) });
   }
   return finish(404, {});
 });
@@ -134,7 +160,7 @@ if (process.argv.includes('--workbench')) {
     if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
     if (path === '/api/session') {
       const session = sessions.get(sessionKeyFor(req));
-      if (!session?.verified || session.kind === 'empty') {
+      if (!verified(req, session) || session.kind === 'empty') {
         return json({ authenticated: false }, 401);
       }
       return json({ remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner' });

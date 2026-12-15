@@ -497,6 +497,10 @@
     },
     "errors": {
       "network": "Could not reach avibe.bot. Check your connection and retry.",
+      "resultUncertain": "We couldn’t confirm the result. Try again to check your sign-in.",
+      "resumeAccountMismatch": "Enter the email you used for this sign-in, then try again.",
+      "requestNewCode": "Sign-in didn’t finish. Request a new email code to continue.",
+      "enterNewFactor": "Two-step verification is still required. Enter a new code to continue.",
       "localRecords": "Avibe couldn't read or save alarm and reminder records on this iPhone. Try again."
     },
     "licenses": {

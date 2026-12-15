@@ -51,11 +51,13 @@ export type SignInBusyAction =
   | 'provider'
   | 'passkey'
   | 'primaryPasskey'
+  | 'resume'
   | 'refresh';
 
 type CooldownSource = 'client' | 'provider' | null;
 type CooldownScope = 'send' | 'all' | null;
 type SecondFactorSession = Extract<SignInStep, { status: 'secondFactor' }>;
+type SignInAttempt = { id: string; step: 'password' | 'code' | 'secondFactor' };
 
 /** How a session the flow obtained reached the shell. */
 export type SignInSessionOrigin = {
@@ -118,6 +120,7 @@ export function useSignInFlow<Session, Action extends string>({
   const [factorRetryMinutes, setFactorRetryMinutes] = useState(SECOND_FACTOR_RETRY_MINUTES);
   // Seconds before Sign in is offered again after a password rate limit.
   const [passwordRetry, setPasswordRetry] = useState(0);
+  const [pending, setPending] = useState<SignInAttempt | null>(null);
   const providerCooldownActive = cooldownScope === 'all' && cooldown > 0;
 
   useEffect(() => {
@@ -138,12 +141,18 @@ export function useSignInFlow<Session, Action extends string>({
   const android = adapter.platform === 'android';
 
   /** The flow's step for a step the native side reports; setters only, so it is stable. */
-  const showStep = useCallback((next: SignInStep) => {
+  const showStep = useCallback((next: SignInStep, preserveFactor = false) => {
     if (next.status === 'secondFactor') {
       setSecondFactor(next);
-      setFactorStep(firstSecondFactorStep(android
+      const initial = firstSecondFactorStep(android
         ? { ...next, methods: next.methods.filter((method) => method !== 'passkey') }
-        : next));
+        : next);
+      setFactorStep((previous) => {
+        if (preserveFactor && next.gate === 'challenge') {
+          if (previous === 'recovery' || (previous === 'totp' && next.methods.includes('totp'))) return previous;
+        }
+        return initial;
+      });
       setFactorCode('');
       setScreen('secondFactor');
     } else if (next.status === 'codeSent') {
@@ -173,8 +182,58 @@ export function useSignInFlow<Session, Action extends string>({
 
   const failure = (raw: unknown): SignInError => normalizeSignInError(raw);
 
+  const makeAttempt = (step: SignInAttempt['step']): SignInAttempt | null =>
+    adapter.resume ? { id: window.crypto.randomUUID(), step } : null;
+
+  const handleUncertain = (error: SignInError, attempt: SignInAttempt | null): boolean => {
+    if (error.code !== 'result_uncertain' || !attempt) return false;
+    setPending(attempt);
+    setCode('');
+    setFactorCode('');
+    setErrorKey('mobileApp.errors.resultUncertain');
+    return true;
+  };
+
+  const resume = async () => {
+    if (!pending || !adapter.resume) return;
+    const token = beginOperation('resume');
+    if (token === null) return;
+    setErrorKey(null);
+    let after: (() => void) | void = undefined;
+    try {
+      const next = await adapter.resume(pending.id, pending.step === 'secondFactor' ? secondFactor?.email ?? null : email.trim());
+      if (!ownsOperation(token)) return;
+      setPending(null);
+      showStep(next.step, pending.step === 'secondFactor');
+      if (next.step.status === 'signedOut' && pending.step === 'code') {
+        setScreen('code');
+        setCooldown(0);
+        setCooldownSource(null);
+        setCooldownScope(null);
+        setErrorKey('mobileApp.errors.requestNewCode');
+      } else if (next.step.status === 'signedOut' && pending.step === 'password') {
+        setScreen('email');
+      } else if (next.step.status === 'secondFactor' && pending.step === 'secondFactor' && next.step.gate === 'challenge') {
+        setErrorKey('mobileApp.errors.enterNewFactor');
+      }
+      after = onSession(next.session, {
+        kind: pending.step === 'secondFactor' ? 'secondFactor' : 'firstFactor',
+        weakPassword: next.weakPassword,
+      });
+    } catch (rawError) {
+      if (!ownsOperation(token)) return;
+      const error = failure(rawError);
+      setErrorKey(error.code === 'resume_account_mismatch'
+        ? 'mobileApp.errors.resumeAccountMismatch'
+        : 'mobileApp.errors.resultUncertain');
+    } finally {
+      finishOperation(token);
+    }
+    after?.();
+  };
+
   const requestOtp = async (resend: boolean) => {
-    if (cooldown > 0) return;
+    if (pending || cooldown > 0) return;
     const normalizedEmail = email.trim();
     if (!EMAIL_PATTERN.test(normalizedEmail)) {
       setErrorKey('mobileApp.email.invalid');
@@ -227,17 +286,19 @@ export function useSignInFlow<Session, Action extends string>({
   };
 
   const verifyOtp = async (candidate: string = code) => {
-    if (providerCooldownActive || !CODE_PATTERN.test(candidate)) return;
+    if (pending || providerCooldownActive || !CODE_PATTERN.test(candidate)) return;
     const token = beginOperation('verify');
     if (token === null) return;
     setErrorKey(null);
+    const attempt = makeAttempt('code');
     let after: (() => void) | void = undefined;
     try {
-      const next = await adapter.verifyCode(email, candidate);
+      const next = await adapter.verifyCode(email, candidate, ...(attempt ? [attempt.id] : []));
       after = applyOutcome(token, next, false, { kind: 'firstFactor' });
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
+      if (handleUncertain(error, attempt)) return;
       const nextErrorKey = pageErrorKey(error, 'verify');
       setErrorKey(nextErrorKey);
       if (nextErrorKey === 'mobileApp.errors.network') setCode('');
@@ -254,7 +315,7 @@ export function useSignInFlow<Session, Action extends string>({
   };
 
   const signInWithPassword = async (password: string) => {
-    if (isOperationLocked() || passwordRetry > 0 || password.length === 0) return;
+    if (pending || isOperationLocked() || passwordRetry > 0 || password.length === 0) return;
     // Switching to password mode never asks for the email; Sign in checks it.
     const normalizedEmail = email.trim();
     if (!EMAIL_PATTERN.test(normalizedEmail)) {
@@ -266,9 +327,10 @@ export function useSignInFlow<Session, Action extends string>({
     setEmail(normalizedEmail);
     setErrorKey(null);
     onBeginSignIn?.();
+    const attempt = makeAttempt('password');
     let after: (() => void) | void = undefined;
     try {
-      const next = await adapter.signInWithPassword(normalizedEmail, password);
+      const next = await adapter.signInWithPassword(normalizedEmail, password, ...(attempt ? [attempt.id] : []));
       if (!ownsOperation(token)) return;
       // A new password sign-in owes its own second factor.
       if (next.step.status !== 'signedOut') secondFactorRetryAt.current = 0;
@@ -279,6 +341,7 @@ export function useSignInFlow<Session, Action extends string>({
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
+      if (handleUncertain(error, attempt)) return;
       setErrorKey(pageErrorKey(error, 'password'));
       if (error.code === 'rate_limited') {
         setPasswordRetry(
@@ -362,7 +425,7 @@ export function useSignInFlow<Session, Action extends string>({
   };
 
   const verifySecondFactorCode = async (candidate: string = factorCode) => {
-    if (factorStep !== 'totp' && factorStep !== 'recovery') return;
+    if (pending || factorStep !== 'totp' && factorStep !== 'recovery') return;
     const method = factorStep;
     if (method === 'totp' ? !CODE_PATTERN.test(candidate) : candidate.trim().length === 0) {
       return;
@@ -370,13 +433,17 @@ export function useSignInFlow<Session, Action extends string>({
     const token = beginOperation('verify');
     if (token === null) return;
     setErrorKey(null);
+    const attempt = makeAttempt('secondFactor');
     let after: (() => void) | void = undefined;
     try {
-      const next = await adapter.verifySecondFactor(method, candidate);
+      const next = attempt
+        ? await adapter.verifySecondFactor(method, candidate, attempt.id, secondFactor?.email ?? null)
+        : await adapter.verifySecondFactor(method, candidate);
       after = applyOutcome(token, next, true, { kind: 'secondFactor' });
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       const error = failure(rawError);
+      if (handleUncertain(error, attempt)) return;
       recordSecondFactorFailure(error);
       setErrorKey(pageErrorKey(error, method));
     } finally {
@@ -445,6 +512,7 @@ export function useSignInFlow<Session, Action extends string>({
 
   /** Restart sign-in, optionally returning to the password form with an empty password. */
   const reset = useCallback((passwordEmail?: string) => {
+    setPending(null);
     setEmail(passwordEmail ?? '');
     setCode('');
     setEmailMode(passwordEmail ? 'password' : 'code');
@@ -495,7 +563,8 @@ export function useSignInFlow<Session, Action extends string>({
           cooldown={cooldown}
           errorKey={errorKey}
           retryIn={passwordRetry}
-          onBack={showStart}
+          onResume={pending ? () => void resume() : undefined}
+          onBack={pending ? onDifferentAccount : showStart}
           onEmailChange={(value) => {
             if (isOperationLocked()) return;
             setEmail(value);
@@ -554,7 +623,8 @@ export function useSignInFlow<Session, Action extends string>({
           cooldown={cooldown}
           providerCooldownActive={providerCooldownActive}
           resent={resent}
-          onBack={showEmail}
+          onResume={pending ? () => void resume() : undefined}
+          onBack={pending ? onDifferentAccount : showEmail}
           onCodeChange={(value) => {
             if (isOperationLocked()) return;
             const complete = completesCode(value, code);
@@ -578,6 +648,7 @@ export function useSignInFlow<Session, Action extends string>({
         locked={locked}
         errorKey={errorKey}
         retryMinutes={factorRetryMinutes}
+        onResume={pending ? () => void resume() : undefined}
         onStep={(step) => {
           if (isOperationLocked()) return;
           setFactorStep(step);

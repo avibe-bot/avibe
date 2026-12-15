@@ -198,8 +198,10 @@ internal class MobileOnboardingView(
             "session.bootstrap" to emptySet(), "session.refresh" to emptySet(),
             "session.selectInstance" to setOf("id"), "session.logout" to emptySet(),
             "auth.providers" to emptySet(), "auth.requestOtp" to setOf("email"),
-            "auth.verifyOtp" to setOf("email", "code"), "auth.signInWithPassword" to setOf("email", "password"),
-            "auth.verifySecondFactor" to setOf("method", "code"),
+            "auth.verifyOtp" to setOf("email", "code", "attemptId"),
+            "auth.signInWithPassword" to setOf("email", "password", "attemptId"),
+            "auth.verifySecondFactor" to setOf("method", "code", "attemptId", "email"),
+            "auth.resume" to setOf("attemptId", "email"),
             "app.openExternal" to setOf("url"), "app.dismiss" to emptySet(), "app.returnToInstance" to emptySet(),
             "app.openPage" to setOf("page"),
         )
