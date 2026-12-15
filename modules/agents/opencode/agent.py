@@ -3302,6 +3302,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     await self._release_binding(binding)
                     self._polls_awaiting_restore.add(session_id)
                     continue
+                except Exception as err:
+                    logger.warning(
+                        "Failed to check downgrade guard for OpenCode session %s; deferring: %s",
+                        session_id,
+                        err,
+                    )
+                    await self._release_binding(binding)
+                    self._polls_awaiting_restore.add(session_id)
+                    continue
 
                 server_protocol = getattr(server, "protocol", PROTOCOL_V1)
                 if poll_protocol == PROTOCOL_V2:
