@@ -2840,7 +2840,7 @@ export const ChatPage: React.FC = () => {
       attachments?: ComposerAttachment[],
       metadata?: Record<string, unknown>,
       references?: MentionReference[],
-      { fromComposer = false, onAccepted }: { fromComposer?: boolean; onAccepted?: () => void } = {},
+      { fromComposer = false, onAccepted, keepDraft = false }: { fromComposer?: boolean; onAccepted?: () => void; keepDraft?: boolean } = {},
     ) => {
       if (!writable) return false;
       // NB: no ``working`` guard — sending WHILE a turn runs is the queue
@@ -2971,6 +2971,8 @@ export const ChatPage: React.FC = () => {
           text,
           ...(content ? { content } : {}),
           metadata: sentMetadata,
+          // Not the composer's submit: what the person is typing there stays saved.
+          ...(keepDraft ? { keep_draft: true } : {}),
         };
         // This POST does not wait for the header's route writes, so a prompt sent
         // in the same breath as a model pick can be admitted on the route the row
@@ -3444,20 +3446,30 @@ export const ChatPage: React.FC = () => {
       const { text, attachments, references } = resendParts(item);
       setResending(item.id, true);
       let accepted = false;
+      let dismissed = false;
       try {
-        await sendMessage(text, attachments, undefined, references, { onAccepted: () => { accepted = true; } });
+        await sendMessage(text, attachments, undefined, references, {
+          keepDraft: true,
+          onAccepted: () => { accepted = true; },
+        });
         if (!accepted) return;
-        try {
-          await api.removeQueuedMessage(sid, item.id);
-          setQueue((prev) => prev.filter((m) => m.id !== item.id));
-        } catch {
-          if (sessionIdRef.current === sid) void refreshQueue();
+        // The new message is in. Dismiss the old row, trying a few times: if every try fails the row
+        // stays hidden here (a reload shows it again), never offered for a second send in this page.
+        for (let attempt = 0; attempt < 3 && !dismissed; attempt += 1) {
+          if (attempt) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+          try {
+            await api.removeQueuedMessage(sid, item.id);
+            dismissed = true;
+          } catch {
+            /* try again */
+          }
         }
+        if (dismissed) setQueue((prev) => prev.filter((m) => m.id !== item.id));
       } finally {
-        setResending(item.id, false);
+        if (!accepted || dismissed) setResending(item.id, false);
       }
     },
-    [api, sessionId, sendMessage, refreshQueue, setResending],
+    [api, sessionId, sendMessage, setResending],
   );
 
   // Pull a queued message back into the composer (to edit / resend) and drop it

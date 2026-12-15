@@ -126,7 +126,7 @@ export const UnconfirmedRows: React.FC<{
   if (rows.length === 0) return null;
   return (
     <div className="motion-appear shrink-0 px-4 pb-2 md:px-8">
-      <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-2">
+      <div className="mx-auto flex max-h-[40vh] w-full max-w-[1080px] flex-col gap-2 overflow-y-auto">
         {rows.map((item) => (
           <SteerRow key={transcriptRowKey(item)} item={item} onSendAgain={onSendAgain} onRemove={onRemove} />
         ))}

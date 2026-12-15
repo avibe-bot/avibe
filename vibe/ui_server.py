@@ -13992,6 +13992,8 @@ async def sessions_messages_create(session_id: str):
     # A quick-reply click tags the row with the agent message it answers.
     quick_reply_for = (payload.get("metadata") or {}).get("quick_reply_for")
     answer_action = bool(quick_reply_for or payload.get("in_reply_to"))
+    # Send again on an unconfirmed message is not a composer submit: what the person is typing stays.
+    keep_draft = payload.get("keep_draft") is True
     message_kind = workbench_message_kind(payload, quick_reply_for)
     if retry_for:
         message_kind = "quick_reply"
@@ -14268,13 +14270,13 @@ async def sessions_messages_create(session_id: str):
                 row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
-            if not answer_action and not retry_for:
+            if not (answer_action or retry_for or keep_draft):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id)
             workbench_sessions_service.touch_session(conn, session_id)
         result = message_deliveries.public_delivery_payload(row)
         result["draft"] = _session_draft_payload(draft)
-        result["draft_advanced"] = not bool(answer_action or retry_for)
+        result["draft_advanced"] = not bool(answer_action or retry_for or keep_draft)
         return result
 
     # Reserve the row FIRST (pending), then decide by the dispatch outcome.

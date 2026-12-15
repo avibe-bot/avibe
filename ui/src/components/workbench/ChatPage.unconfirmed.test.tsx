@@ -301,6 +301,27 @@ describe('a steer without a receipt yet', () => {
   });
 });
 
+describe('when the old row cannot be dismissed after the resend was accepted', () => {
+  it('stays hidden, never offered for a second send', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mocks.apiFetch.mockResolvedValue({ ok: true, status: 202, json: async () => ({ id: 'new1', queued: true, state: 'queued' }) });
+      mocks.api.removeQueuedMessage.mockRejectedValue(new Error('offline'));
+      mount([unconfirmed()]);
+
+      await screen.findByText('also add the concurrency limits');
+      await act(async () => sendsAgain().click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+
+      expect(mocks.api.removeQueuedMessage).toHaveBeenCalledTimes(3);
+      expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('the steer rows and the rest of the page', () => {
   it("draws another source's steer in the strip, not as the person's sending row", async () => {
     mount([row('h1', { state: 'reconciling_steer', source: 'harness', author: 'harness', type: 'harness', text: 'watch result' })]);
@@ -387,6 +408,8 @@ describe('an unconfirmed typed message', () => {
     expect(url).toBe(`/api/sessions/${SESSION}/messages`);
     const body = JSON.parse(String(init.body));
     expect(body.text).toBe('also add the concurrency limits');
+    // Not the composer's submit: the draft typed there stays.
+    expect(body.keep_draft).toBe(true);
     expect(body.content.attachments).toEqual([
       expect.objectContaining({ token: 'tok1', name: 'limits.png', mime: 'image/png', kind: 'image', url: '/api/media/tok1' }),
     ]);
