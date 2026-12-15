@@ -30,11 +30,16 @@ history repair and replace a healthy session.
   If there is no successor, the settled tip is still current. A missing saved
   idle fails the fork. The optional ID travels through existing request and
   session metadata. Older reservations retain their existing behavior.
-- [x] On V1, follow the active Turn's original attempt even before its message
-  is materialized. For IM or a missing part, use the active poll's pre-prompt
-  message IDs. When a snapshot is empty, exclude history older than the poll.
-  Without either source, preserve earlier inputs and completed replies unless
-  the assistant output overlaps the next input.
+- [x] On V1, use the original start part for a Turn even across a completed
+  reply and a steer (MESSAGE-DELIVERY-334). A claim alone cannot identify a
+  native input. Carry an unresolved attempt in the reservation so a later
+  lookup can find the same part even after polling stops.
+- [x] Read the active poll at reservation and on a delayed lookup. A V2 poll
+  may precede its first V2 continuity checkpoint. Use its protocol when
+  recorded. For older polls the V1 scan can only cut after the latest known
+  prior row and no earlier than poll start. This also covers empty snapshots.
+  Without attempt, poll or overlapping output, a completed reply followed by
+  a steer looks like a separate turn. Keep the earlier reply in this case.
 - [x] Repair wrapped message ordering only for a known runtime older than
   1.18.15. If V1 health omits its version, use the serving generation's binary
   version. A missing V2 version never triggers legacy repair.
@@ -47,5 +52,6 @@ history repair and replace a healthy session.
 See the [original report](https://github.com/avibe-bot/avibe/pull/5488#issuecomment-7720912514),
 [fork follow-up](https://github.com/avibe-bot/avibe/pull/5488#issuecomment-7721493553),
 [version probe item 5](https://github.com/avibe-bot/avibe/pull/5452#issuecomment-7721490293),
-[mixed settings report](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7721937645)
-and [version and fork review](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7722272002).
+[mixed settings report](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7721937645),
+[version and fork review](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7722272002)
+and [upgrade and delayed fork review](https://github.com/avibe-bot/avibe/pull/5499#issuecomment-7722700803).

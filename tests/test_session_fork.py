@@ -614,6 +614,101 @@ def test_opencode_im_fork_uses_pre_prompt_history_without_an_attempt(
         sessions.close()
 
 
+@pytest.mark.parametrize("poll_protocol", [None, "v2"])
+def test_opencode_upgrade_bounded_poll_keeps_users_before_v1_checkpoint(tmp_path, monkeypatch, poll_protocol):
+    from types import SimpleNamespace
+
+    from modules.agents.opencode.session import OpenCodeSessionManager
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "vibe.sqlite"
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    _seed_opencode_messages(tmp_path, "thread-source", ["user", "assistant"])
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            checkpoint = {"protocol": "v1", "native_session_id": "thread-source", "last_completed_message_id": "oc-msg-2"}
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == source).values(
+                metadata_json=json.dumps({"opencode_continuity": checkpoint}),
+            ))
+    finally:
+        engine.dispose()
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT)")
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('thread-source', ?, ?, ?, '{}')",
+            [(1, "oc-msg-1", "user"), (2, "oc-msg-2", "assistant"), (3, "oc-msg-3", "user")],
+        )
+    sessions = SQLiteSessionsService(db)
+    try:
+        # V2 stops its pre-prompt read at the last completed assistant.
+        sessions.upsert_active_poll({
+            "opencode_session_id": "thread-source", "started_at": 0.003, "baseline_message_ids": ["oc-msg-2"],
+            "processing_indicator": {"opencode_protocol": poll_protocol} if poll_protocol else {},
+        })
+        result = reserve_forked_session(source_session_id=source, db_path=db, trim_latest_running_turn=True)
+    finally:
+        sessions.close()
+    if poll_protocol:
+        # The serving poll knows the new protocol before the first V2 settlement.
+        assert result.fork.opencode_fork_message_id == "oc-msg-3"
+    manager = OpenCodeSessionManager(SimpleNamespace(), "opencode")
+    assert asyncio.run(manager._resolve_running_fork_point(
+        SimpleNamespace(protocol="v2"), "thread-source", str(tmp_path), result.fork.to_metadata(),
+    )) == (True, "oc-msg-3")
+
+
+def test_opencode_claimed_start_keeps_interrupted_history_until_native_part_exists(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from config import paths
+    from modules.agents.opencode.session import OpenCodeSessionManager
+    from storage.importer import ensure_sqlite_state
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    db = paths.get_sqlite_state_path()
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    scope = _source_scope(db, source)
+    _seed_opencode_messages(tmp_path, "thread-source", ["user", "assistant", "user"])
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            messages_service.append(
+                conn, scope_id=scope, session_id=source, platform="avibe", author="agent",
+                message_type="result", text="interrupted",
+            )
+            turn = _seed_started_delivery(
+                conn, scope_id=scope, session_id=source, text="new", backend="opencode", materialize=False,
+            )
+            attempt = conn.execute(
+                select(session_turns.c.start_attempt_id).where(session_turns.c.id == turn)
+            ).scalar_one()
+    finally:
+        engine.dispose()
+    result = reserve_forked_session(source_session_id=source, db_path=db)
+    fork = fork_metadata_from_session_metadata(_fork_metadata(db, result.session_id))
+    assert fork == fork_metadata_from_request({"session_fork": result.fork.to_metadata()})
+    assert fork_source_state(fork).anchor_is_terminal_agent_output
+    manager = OpenCodeSessionManager(SimpleNamespace(), "opencode")
+
+    def resolve():
+        return asyncio.run(
+            manager._resolve_running_fork_point(SimpleNamespace(protocol="v1"), "thread-source", str(tmp_path), fork)
+        )
+
+    assert resolve() == (True, None)
+    # Even after the poll disappears, the original claimed input is still the boundary.
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        for index, role in enumerate(["user", "assistant", "user"], start=4):
+            part = "prt_" + attempt.removeprefix("atm_") if index == 4 else f"part-{index}"
+            conn.execute("INSERT INTO message VALUES (?, ?)", (f"oc-msg-{index}", json.dumps({"role": role})))
+            conn.execute("INSERT INTO part VALUES (?, 'thread-source', ?, ?, '{}')", (part, f"oc-msg-{index}", index))
+    assert resolve() == (True, "oc-msg-4")
+
+
 @pytest.mark.parametrize("outcome", ["interrupted", "failed"])
 def test_opencode_v2_fork_keeps_settled_history_until_queued_input_lands(tmp_path, monkeypatch, outcome):
     from types import SimpleNamespace

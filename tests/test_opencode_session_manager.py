@@ -585,6 +585,29 @@ def test_v1_fork_without_a_saved_boundary_only_groups_overlapping_output(tmp_pat
     assert decision == (True, boundary)
 
 
+@pytest.mark.parametrize("finish", ["tool-calls", "stop"])
+def test_v1_delayed_fork_uses_active_poll_across_completed_step(tmp_path, monkeypatch, finish):
+    from config.v2_sessions import ActivePollInfo
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    _seed_opencode_messages(tmp_path, "oc-source", ["user", "assistant", "user", "assistant", "user"])
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        conn.execute(
+            "UPDATE message SET data=? WHERE id='oc-msg-4'",
+            (json.dumps({"role": "assistant", "finish": finish, "time": {"completed": 4}}),),
+        )
+    poll = ActivePollInfo.from_dict({
+        "opencode_session_id": "oc-source", "baseline_message_ids": ["oc-msg-1", "oc-msg-2"], "started_at": 0.003,
+    })
+    sessions = SimpleNamespace(get_active_poll=Mock(return_value=poll))
+    manager = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
+    decision = asyncio.run(manager._resolve_running_fork_point(
+        SimpleNamespace(protocol="v1"), "oc-source", "/repo", {"trim_latest_running_turn": True},
+    ))
+    assert decision == (True, "oc-msg-3")
+    sessions.get_active_poll.assert_called_once_with("oc-source")
+
+
 def test_opencode_tool_call_turn_without_persisted_point_rechecks_native_boundary(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

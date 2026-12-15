@@ -273,6 +273,7 @@ class OpenCodeSessionManager:
             self._current_running_fork_point,
             source_session_id,
             protocol=getattr(server, "protocol", None),
+            start_attempt_id=fork.get("opencode_fork_start_attempt_id"),
         )
         if point.available:
             return (False, None) if point.empty_history else (True, point.message_id)
@@ -298,11 +299,17 @@ class OpenCodeSessionManager:
         source_session_id: str,
         *,
         protocol: Optional[str] = None,
+        start_attempt_id: Optional[str] = None,
     ):
+        sessions = getattr(self._settings_manager, "sessions", self._settings_manager)
+        get_poll = getattr(sessions, "get_active_poll", None)
+        poll = get_poll(source_session_id) if protocol != PROTOCOL_V2 and callable(get_poll) else None
         return OpenCodeNativeSessionProvider().running_fork_point_before_latest_user(
             source_session_id,
             include_completed_assistant_tail=False,
             protocol=protocol,
+            start_attempt_id=start_attempt_id,
+            poll=poll,
         )
 
     def ensure_agent_session_id(self, request: AgentRequest, session_anchor: str) -> Optional[str]:

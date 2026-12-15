@@ -5,6 +5,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .base import (
     NativeSessionProvider,
@@ -15,6 +16,9 @@ from .base import (
     parse_json_blob,
 )
 from .types import BackendSessionTitle, NativeResumeSession
+
+if TYPE_CHECKING:
+    from config.v2_sessions import ActivePollInfo
 
 logger = logging.getLogger(__name__)
 
@@ -337,10 +341,16 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         *,
         include_completed_assistant_tail: bool,
         start_attempt_id: str | None = None,
-        poll_baseline: tuple[set[str], int] | None = None,
+        poll: ActivePollInfo | None = None,
     ) -> OpenCodeForkPoint:
         # V1 has no idle marker. A durable Turn can span a completed answer
         # and a steer, so prefer its original prompt's exact native part.
+        if poll:
+            poll_attempt = poll.processing_indicator.get("delivery_start_attempt_id")
+            if start_attempt_id and poll_attempt and start_attempt_id != poll_attempt:
+                poll = None  # A later Turn cannot supply the reserved Turn's baseline.
+            else:
+                start_attempt_id = start_attempt_id or poll_attempt
         if start_attempt_id:
             from modules.agents.opencode.server import native_part_id_for_attempt
 
@@ -356,6 +366,10 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                 ).fetchone()
                 if row and row[0] and parse_json_blob(row[1]).get("role") == "user":
                     return OpenCodeForkPoint(available=True, message_id=row[0])
+            if poll is None:
+                # A claim alone is not evidence that the last native user
+                # belongs to it. Preserve the previous interrupted turn.
+                return OpenCodeForkPoint(available=False)
 
         cursor = conn.execute(
             """
@@ -368,17 +382,21 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
             """,
             (native_session_id,),
         )
-        if poll_baseline is not None:
-            # An IM poll records the prior IDs before sending any input. A
-            # failed V1 snapshot also leaves an empty list, so exclude rows
-            # already present before the poll started in that case.
-            prior_ids, start_ms = poll_baseline
+        if poll is not None:
+            # During an upgrade the last completed checkpoint can still be
+            # V1 while the poll only contains the tail of V2 history. Nothing
+            # before a known prior row is part of this prompt.
+            prior_ids = set(poll.baseline_message_ids)
+            start_ms = int(poll.started_at * 1000)
+            found_baseline = start_ms > 0
+            first_user = None
             for message_id, blob, first_seen in cursor:
-                if message_id in prior_ids or (not prior_ids and first_seen < start_ms):
-                    continue
-                if parse_json_blob(blob).get("role") == "user":
-                    return OpenCodeForkPoint(available=True, message_id=message_id)
-            return OpenCodeForkPoint(available=False)
+                if message_id in prior_ids or first_seen < start_ms:
+                    found_baseline = True
+                    first_user = None
+                elif found_baseline and first_user is None and parse_json_blob(blob).get("role") == "user":
+                    first_user = message_id
+            return OpenCodeForkPoint(available=bool(first_user), message_id=first_user)
 
         messages = [
             (str(message_id or "").strip(), parse_json_blob(message_blob))
@@ -416,7 +434,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         include_completed_assistant_tail: bool = False,
         protocol: str | None = None,
         start_attempt_id: str | None = None,
-        poll_baseline: tuple[set[str], int] | None = None,
+        poll: ActivePollInfo | None = None,
         busy_timeout_ms: int | None = None,
         raise_on_busy: bool = False,
     ) -> OpenCodeForkPoint:
@@ -447,7 +465,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                         conn,
                         native_session_id,
                         start_attempt_id=start_attempt_id,
-                        poll_baseline=poll_baseline,
+                        poll=poll,
                         include_completed_assistant_tail=include_completed_assistant_tail,
                     )
                 if has_v2:
@@ -466,7 +484,7 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
                         conn,
                         native_session_id,
                         start_attempt_id=start_attempt_id,
-                        poll_baseline=poll_baseline,
+                        poll=poll,
                         include_completed_assistant_tail=include_completed_assistant_tail,
                     )
         except sqlite3.OperationalError as exc:
