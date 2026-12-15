@@ -73,6 +73,41 @@ def test_authorization_uses_exact_live_scope(engine, bot):
         resolve("slack::user::A")
 
 
+@pytest.mark.parametrize("steer", [False, True], ids=["start", "steer"])
+def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bot, steer):
+    sid = bot[0].session_id
+    bind(engine, "lark::channel::C2")
+    with engine.begin() as conn:
+        def admit(channel, thread, mid):
+            context = MessageContext("A", channel, "lark", thread, mid)
+            return admit_bot_im_input(conn, context, session_id=sid, sender_name="Pat", text="hi").delivery
+
+        start = [admit("C0", "T0", "M0")] if steer else [admit("C1", "T1", "M1"), admit("C2", "T2", "M2")]
+        message_deliveries.claim_start_batch(
+            conn, turn_id="turn_im", session_id=sid, backend="vibey", deliveries=start, dispatch_text="hi",
+        )
+        turn = message_deliveries.get_turn(conn, "turn_im")
+        assert message_deliveries.bind_native_start(
+            conn, "turn_im", expected_version=turn["version"], runtime_key="runtime",
+            runtime_turn_id="turn_im", native_turn_id="native",
+        )
+        accepted = message_deliveries.materialize_start_acceptance(conn, turn_id="turn_im", evidence={})
+        if steer:
+            batch = [admit("C1", "T1", "M1"), admit("C2", "T2", "M2")]
+            assert message_deliveries.open_steer_attempt_batch(
+                conn, deliveries=batch, turn_id="turn_im", attempt_id="att_im", expected_native_turn_id="native",
+            )
+            accepted = message_deliveries.materialize_steer_acceptance(
+                conn, leader_delivery_id=batch[0]["id"], expected_attempt_id="att_im", turn_id="turn_im", evidence={},
+            )
+        first, later = accepted
+        assert first["message_id"] == later["message_id"] and later["snapshot_json"] is None
+    room = parse_room("lark::channel::C2::thread::T2")
+    assert destination(engine, sid, room, "M2").thread_id == "T2"
+    with pytest.raises(Refused, match="unknown_reply_to"):
+        destination(engine, sid, room, "M1")
+
+
 @pytest.fixture
 async def send(bot, engine, tmp_path, published):
     research, _ = bot

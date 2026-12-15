@@ -62,10 +62,18 @@ def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None) -
     if not row:
         return False
     payload = execution_delivery_payload(conn, dict(row))
+    if payload.get("author") != "harness":
+        return False
     metadata = payload.get("metadata") or {}
-    origin = metadata.get("scheduled_provenance", {}).get("platform_specific", {}).get("im_origin", {})
-    return (payload.get("author") == "harness" and origin.get("room") == room.to_key()
-            and (not message_id or origin.get("message_id") == message_id))
+    # Accepted batch members point at one Message. Match the full address and
+    # message id on one stored origin, never across different batch members.
+    first = (metadata.get("scheduled_provenance") or {}).get("platform_specific")
+    for source in (first, *(metadata.get("merged_harness_sources") or [])):
+        origin = source.get("im_origin") if isinstance(source, dict) else None
+        if isinstance(origin, dict) and origin.get("room") == room.to_key():
+            if message_id is None or origin.get("message_id") == message_id:
+                return True
+    return False
 
 
 def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
