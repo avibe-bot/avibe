@@ -87,4 +87,14 @@ Addresses all four items from PR #5490 review comment `#7720913629` without new 
 4. **Safe `inbox_id` path segment validation** (`modules/agents/opencode/v2_client.py`):
    - `match_pending_inbox_item_id` never fabricates `expected_id` when a metadata-matched item lacks a valid `id` (raises `ValueError`).
    - `cancel_pending_inbox_item` validates `inbox_id` as a single safe path segment before issuing `DELETE`.
+5. **Malformed 2xx `prompt_async` steer acknowledgement (#5452 item 4)** (`modules/agents/opencode/v2_client.py`):
+   - `_send_prompt(..., as_prompt_async=True)` ignores 2xx response bodies (`ignore_2xx_body=True`) so non-JSON 2xx replies are treated as accepted instead of raising and replaying the steer.
+6. **Missing-start retirement refusal & V1 user-only protection (#5484 item 1)** (`modules/agents/opencode/agent.py`):
+   - `_retire_missing_restored_poll` preserves the poll when `reconcile_start_attempt_not_written` returns `False` on a non-terminal Turn.
+   - Require writer-format proof before classifying a start as missing (preventing V1 user-only turns on V2 replacements from being classed as missing) and re-verify status, inbox, and history inside `session_lock` before retiring a missing start.
+7. **Inbox-only start cancellation (#5490 item 3) & V1 dead-generation steer recovery (#5490 item 4)** (`modules/agents/opencode/agent.py`):
+   - Inbox-only starts on dead+idle V2 cancel the exact start inbox item and requeue via `reconcile_start_attempt_not_written` when unaccepted (or emit the explicit resend notice if already accepted).
+   - Dead+idle V1-on-V1 restores re-read post-baseline `/message` inside `session_lock` and settle provably unwritten steers via `NOT_ACTIVE -> queued` without stalling the Session.
+8. **Explicit Stop supervision & native abort ownership (#5486)** (`modules/agents/opencode/agent.py`):
+   - Explicit Stop cancels the bound request and emits `STOPPED` only after native `abort_session` succeeds; declined/failed interrupts return `refused`, keeping polling, generation binding, and retryable identity intact. Natural completion winning the race stays authoritative without appending `STOPPED`, and failed V2 continuity snapshot reads do not block abort.
 
