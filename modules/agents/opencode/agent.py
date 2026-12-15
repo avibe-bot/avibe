@@ -2260,6 +2260,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 server, "protocol", PROTOCOL_V1
             )
 
+            if baseline_messages is None:
+                processing_indicator["opencode_baseline_unavailable"] = True
             if start_attempt_id and writes_stable_v1_message_id(server):
                 processing_indicator["opencode_stable_start_id"] = True
 
@@ -3600,7 +3602,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 missing_start = (
                     not session_still_active
                     and not identity_unknown
-                    and not (migrated and start_attempt_id and user_ids)
+                    and not (migrated and start_attempt_id and (
+                        user_ids or processing_snapshot.get("opencode_baseline_unavailable")
+                    ))
                     and not (readonly_replacement and last_completed_is_terminal)
                 )
                 if missing_start or readonly_replacement:
@@ -3897,6 +3901,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     messages=messages,
                                     logical_turn_id=logical_turn_id,
                                     allow_v2_dead_generation_resolution=allow_v2_resolution,
+                                    migrated=migrated,
                                     allow_v1_dead_generation_resolution=allow_v1_resolution,
                                     legacy=legacy,
                                 )
@@ -4635,6 +4640,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         messages: list[Dict[str, Any]],
         logical_turn_id: str,
         allow_v2_dead_generation_resolution: bool = False,
+        migrated: bool = False,
         allow_v1_dead_generation_resolution: bool = False,
         legacy: Optional[dict[str, str]] = None,
     ) -> tuple[bool, bool]:
@@ -4924,8 +4930,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             )
                         fresh_consumption_observed = True
                         continue
-                    has_unanswered_inbox_steer = True
                     pending_id = match_pending_inbox_item_id(inbox_items or [], accepted_aid)
+                    # A V1 acknowledgement has no V2 inbox lifecycle. Absence
+                    # there cannot cancel it or supersede the original reply.
+                    if migrated and not pending_id:
+                        continue
+                    has_unanswered_inbox_steer = True
                     if not pending_id:
                         if callable(record_cancel_fn):
                             await record_cancel_fn(
@@ -5144,6 +5154,26 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             already_read_is_bounded=bool(baseline_stop_ids),
             backend=self.name,
         )
+        # Old V1 snapshots used [] for both an empty session and a failed
+        # baseline read. Only a unique start can bound the recovered reply.
+        snapshot = poll_info.processing_indicator or {}
+        start = snapshot.get("delivery_start_attempt_id")
+        if (
+            not baseline_stop_ids and start and messages
+            and getattr(server, "protocol", None) == PROTOCOL_V2
+            and snapshot.get(_PROTOCOL_SNAPSHOT_KEY) != PROTOCOL_V2
+        ):
+            try:
+                found, users = _attempt_messages(messages, set())
+                if start not in found and users and not snapshot.get("opencode_stable_start_id"):
+                    legacy = await _legacy_attempts(poll_info.working_path, poll_info.opencode_session_id, [start])
+                    found, _ = _attempt_messages(messages, set(), legacy)
+                if start in found:
+                    for index, row in enumerate(messages):
+                        if row["info"]["id"] == found[start]:
+                            return messages[index:]
+            except _ConflictingIdentity:
+                pass  # Leave conflicting rows visible to the settlement check.
         return messages
 
     async def _acquire_restored_poll_binding(self, poll_info) -> RuntimeBinding:

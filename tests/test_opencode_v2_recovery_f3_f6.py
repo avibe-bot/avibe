@@ -2816,7 +2816,7 @@ def test_r3_accepted_inbox_steer_records_crash_safe_disposition_and_explicit_not
 
 @pytest.mark.parametrize(
     "case",
-    ["accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof"],
+    ["accepted_unpublished", "failed_baseline", "old_empty_baseline", "accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof"],
 )
 def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_replay(
     case: str,
@@ -2847,13 +2847,14 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
             if case == "unknown_writer_no_start_proof"
             else "v1 steer already consumed"
         ),
-        materialize_accepted=(case == "accepted_v1_steer"),
+        materialize_accepted=case in {"accepted_v1_steer", "accepted_unpublished"},
     )
 
     if case != "unknown_writer_no_start_proof":
-        _legacy_attempts(monkeypatch, tmp_path, oc_sid, {
-            ATTEMPT_ID: "msg_v1_init_user", steer_attempt_id: "msg_v1_steer_user",
-        })
+        mapping = {ATTEMPT_ID: "msg_v1_init_user"}
+        if case != "accepted_unpublished":
+            mapping[steer_attempt_id] = "msg_v1_steer_user"
+        _legacy_attempts(monkeypatch, tmp_path, oc_sid, mapping)
 
     # V1 history migrated to V2 has no V2 metadata.avibeAttempt on the user messages.
     rows_desc = [
@@ -2878,6 +2879,16 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
         },
     ]
 
+    # Older snapshots cannot distinguish an empty session from a failed baseline GET.
+    if case in {"failed_baseline", "old_empty_baseline"}:
+        rows_desc.extend([
+            {"id": "prior_reply", "type": "assistant", "finish": "stop",
+             "time": {"created": 1001, "completed": 1002}, "content": [{"type": "text", "text": "OLD"}]},
+            {"id": "prior_user", "type": "user", "time": {"created": 1000}, "text": "initial task"},
+        ])
+    if case == "accepted_unpublished":
+        rows_desc.pop(1)
+
     async def _run() -> None:
         routes = [
             ("GET", f"/api/session/{oc_sid}/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
@@ -2894,6 +2905,8 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
             )
             if case != "unknown_writer_no_start_proof":
                 poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            if case == "failed_baseline":
+                poll.processing_indicator["opencode_baseline_unavailable"] = True
             h = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
             h.agent.controller.session_turns = session_turns
             session_turns.controller._session_id_from_context = (
@@ -2906,7 +2919,7 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
                 start_attempt_id=ATTEMPT_ID,
                 start_attempt_found=True,
             )
-            if case == "accepted_v1_steer":
+            if case != "unknown_writer_no_start_proof":
                 async def _emit_and_complete(_ctx, txt, **kw):
                     h.results_emitted.append((txt, kw))
                     session_turns._terminalize_durable_turn(
@@ -2918,27 +2931,16 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
                     )
 
                 h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
-            elif case == "unresolved_v1_steer":
-                async def _emit_and_complete_u(_ctx, txt, **kw):
-                    h.results_emitted.append((txt, kw))
-                    session_turns._terminalize_durable_turn(
-                        turn_id,
-                        "completed",
-                        settled_by="terminal_result",
-                        evidence_kind="terminal_result",
-                        evidence={"test": True},
-                    )
-
-                h.agent.emit_result_message = _emit_and_complete_u  # type: ignore[method-assign]
-
             assert await h.agent.restore_active_polls() == 0
-            if case in {"accepted_v1_steer", "unresolved_v1_steer"}:
+            if case != "unknown_writer_no_start_proof":
                 assert [txt for txt, _ in h.results_emitted] == ["V1_COMPLETED_REPLY"]
                 assert h.failures_emitted == []
                 assert h.removed == [oc_sid]
                 with engine.connect() as conn:
                     steer_row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
                 assert steer_row is not None and steer_row["state"] == "accepted"
+                assert "undelivered_cancelled" not in steer_row["delivery_history_json"]
+                assert not h.outputs_emitted and not _starts
             else:
                 assert h.removed == [oc_sid]
                 assert len(h.failures_emitted) == 1
