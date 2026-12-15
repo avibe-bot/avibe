@@ -41,6 +41,18 @@ def test_opencode_variants_mirror_the_unified_vocabulary() -> None:
     assert OPENCODE_REASONING_VARIANTS == REASONING_EFFORT_VOCABULARY
 
 
+def test_v2_custom_model_keeps_provider_settings_for_each_variant(tmp_path: Path) -> None:
+    path = get_opencode_config_paths(tmp_path)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"providers": {"relay": {"package": "@ai-sdk/openai-compatible"}}}))
+    upsert_opencode_provider_model("relay", "m1", reasoning_efforts=["low", "high"], home=tmp_path)
+    model = json.loads(path.read_text())["providers"]["relay"]["models"]["m1"]
+    assert model["variants"] == [
+        {"id": "low", "settings": {"reasoningEffort": "low"}},
+        {"id": "high", "settings": {"reasoningEffort": "high"}},
+    ]
+
+
 def test_every_vocabulary_tier_projects_to_an_openai_variant(tmp_path: Path) -> None:
     upsert_opencode_provider_model(
         "deepseek",

@@ -627,9 +627,15 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         if source is None:
             raise RuntimeError(f"OpenCode V2 source session {source_session_id} not found")
         body: Dict[str, Any] = {"before": message_id} if message_id else {}
-        resp = await self._request_json(
-            "POST", f"/api/session/{source_session_id}/fork", directory=target_directory, json_body=body
+        status, resp = await self._request_json(
+            "POST", f"/api/session/{source_session_id}/fork", directory=target_directory, json_body=body,
+            return_status=True,
         )
+        # A bound session can still be empty if the first prompt never landed.
+        if not message_id and status == 400 and resp == f"HTTP 400: Cannot fork empty session: {source_session_id}":
+            return await self.create_session(target_directory)
+        if status >= 300:
+            raise RuntimeError(f"OpenCode V2 POST /api/session/{source_session_id}/fork failed: {resp}")
         forked = dict(resp["data"]) if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else dict(resp)
         _verify_canonical_directory(
             target_directory,
