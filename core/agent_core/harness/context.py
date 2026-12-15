@@ -68,6 +68,8 @@ IMAGE_TOKENS = 1_600
 #: session accumulates enough raw images to exceed provider image-count or request-body limits.
 MAX_CONTEXT_IMAGES = 80
 MAX_CONTEXT_IMAGE_BYTES = 36 * 1024 * 1024
+#: Tail cap on raw image bytes kept by ``normal_cut`` when the image guardrail triggers, matching ``KEEP_RATIO``.
+KEEP_IMAGE_BYTES = math.floor(KEEP_RATIO * MAX_CONTEXT_IMAGE_BYTES)
 #: A replayed response that reports no usage counts its opaque reasoning payloads at their UTF-8 bytes / this (section
 #: 2): the fewest bytes per reasoning token measured, Anthropic signatures 6.3-7.2 and OpenAI Responses items about 17,
 #: so it errs high, up to about 2.9 times on the latter.
@@ -936,11 +938,20 @@ def _moves(counts: Sequence[int], cut: int, pinned: int) -> bool:
 
 
 def normal_cut(
-    units: Sequence[Unit], keep: int, *, turn_inputs: Collection[int] = (), pinned: int = 0
+    units: Sequence[Unit],
+    keep: int,
+    *,
+    turn_inputs: Collection[int] = (),
+    pinned: int = 0,
+    keep_image_bytes: Optional[int] = None,
+    image_sizes: Optional[Mapping[str, int]] = None,
 ) -> Optional[int]:
     """Index of the first kept unit: the longest tail of whole units within ``keep``, at least the last, with the
     in-flight Turn's inputs a cut keeps counted once at their own size (section 5), never inside the ``pinned``
     inputs the latest checkpoint kept.
+
+    When ``keep_image_bytes`` is set (used when the image guardrail triggers), the kept tail plus kept
+    ``turn_inputs`` is also bounded by ``keep_image_bytes`` raw image bytes using ``image_sizes``.
 
     None when nothing but the Turn's inputs would move out.
     """
@@ -949,8 +960,21 @@ def normal_cut(
     sizes = [unit_tokens(unit) for unit in units]
     tails = list(accumulate(reversed(sizes)))[::-1]  # tails[cut]: the tokens of units[cut:]
     counts, kept = _turn(units, turn_inputs)
+    if keep_image_bytes is not None:
+        unit_bytes = [request_image_stats(unit.messages, image_sizes)[1] for unit in units]
+        byte_tails = list(accumulate(reversed(unit_bytes)))[::-1]
+        kept_bytes = [0]
+        for unit, size in zip(units, unit_bytes):
+            is_kept = unit.lead.kind == "input" and unit.seq in turn_inputs
+            kept_bytes.append(kept_bytes[-1] + (size if is_kept else 0))
+    else:
+        byte_tails = kept_bytes = None
     cut = len(units) - 1
-    while cut > max(0, pinned) and tails[cut - 1] + kept[cut - 1] <= keep:
+    while (
+        cut > max(0, pinned)
+        and tails[cut - 1] + kept[cut - 1] <= keep
+        and (byte_tails is None or byte_tails[cut - 1] + kept_bytes[cut - 1] <= keep_image_bytes)
+    ):
         cut -= 1
     return cut if _moves(counts, cut, pinned) else None
 

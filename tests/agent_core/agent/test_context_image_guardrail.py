@@ -28,6 +28,7 @@ from core.agent_core.agent.loop import Agent, _Ladder
 from core.agent_core.agent.models import ModelSelection
 from core.agent_core.ai.provider import Done, ModelCapabilities, ModelRequest
 from core.agent_core.harness.context import (
+    KEEP_IMAGE_BYTES,
     MAX_CONTEXT_IMAGES,
     MAX_CONTEXT_IMAGE_BYTES,
     UNPRODUCTIVE_CHECKPOINTS,
@@ -35,10 +36,13 @@ from core.agent_core.harness.context import (
     ContextConfig,
     StateRequest,
     budget,
+    normal_cut,
     request_image_stats,
     request_image_tokens,
 )
-from core.agent_core.messages import ImageBlock, TextBlock, ToolResultMessage, UserMessage
+from core.agent_core.harness.projection import context_view
+from core.agent_core.messages import ImageBlock, TextBlock, ToolCallBlock, ToolResultMessage, UserMessage
+from core.agent_core.tools.base import ToolResult
 from modules.agents.vibey.context import VibeyContextHost
 from storage.models import media_objects, metadata
 from tests.agent_core.agent.test_compaction import CHECKPOINT, is_checkpoint
@@ -46,6 +50,7 @@ from tests.agent_core.fakes import (
     ENDPOINT,
     FakeJobHost,
     FakeModelRouter,
+    FakeTool,
     InMemoryTranscriptStore,
     ScriptedProvider,
     assistant,
@@ -156,11 +161,12 @@ def _make_agent(
     *,
     selection: ModelSelection = LARGE_VISION,
     host=None,
+    tools=(),
 ) -> Agent:
     return Agent(
         session_id="session",
         models=FakeModelRouter(provider, (selection,)),
-        tools=(),
+        tools=tools,
         hooks=(),
         store=store,
         jobs=FakeJobHost(),
@@ -319,6 +325,111 @@ async def test_byte_guardrail_triggers_normal_checkpoint_with_few_images():
     assert len(provider.requests) == 2
     assert is_checkpoint(provider.requests[0])
     assert len(request_image_tokens(provider.requests[1].messages)) < 20
+    _, post_bytes = request_image_stats(provider.requests[1].messages, host.sizes)
+    assert post_bytes <= KEEP_IMAGE_BYTES
+    assert agent._unproductive == 0
+
+
+async def test_byte_guardrail_compacts_few_large_image_turns_even_below_token_keep():
+    # 10 turns x 5 MiB = 50 MiB raw, but only ~16k tokens (<= KEEP_MAX=20k):
+    # token-only normal_cut returns None, while image-byte-capped normal_cut trims to <= 9 MiB in one pass.
+    store_10 = InMemoryTranscriptStore()
+    tokens_10 = await _seed_image_units(store_10, 10)
+    sizes_10 = {tok: 5 * 1024 * 1024 for tok in tokens_10}
+    view_10 = context_view((await store_10.load_for_preview("session")).entries)
+    assert normal_cut(view_10.units, 20_000) is None  # token-only behavior unchanged
+    cut_10 = normal_cut(view_10.units, 20_000, keep_image_bytes=KEEP_IMAGE_BYTES, image_sizes=sizes_10)
+    assert cut_10 == 17  # 20 units (10 user+assistant turns); keeps tail with only 1 image (5 MiB <= 9 MiB)
+    kept_msgs_10 = tuple(msg for unit in view_10.units[cut_10:] for msg in unit.messages)
+    assert request_image_stats(kept_msgs_10, sizes_10) == (1, 5 * 1024 * 1024)
+
+    host_10 = _ImageSizeHost(sizes_10)
+    provider_10 = ScriptedProvider([[Done(assistant(CHECKPOINT))], [Done(assistant("trimmed 10"))]])
+    agent_10 = _make_agent(provider_10, store_10, host=host_10)
+
+    preview_10 = await agent_10.dry_tick(selected=LARGE_VISION)
+    assert preview_10.status == "needs_context_transition"
+    assert preview_10.transition == "checkpoint"
+    assert preview_10.budget is not None
+    assert preview_10.budget.est < preview_10.budget.keep
+    assert preview_10.budget.image_bytes == 50 * 1024 * 1024
+
+    events_10 = [event async for event in agent_10.run(input_row("in_next", "continue"), turn_id="t1")]
+    assert isinstance(events_10[-1], RunEnded) and events_10[-1].reason == "completed"
+    assert len(provider_10.requests) == 2
+    assert is_checkpoint(provider_10.requests[0])
+    post_count_10, post_bytes_10 = request_image_stats(provider_10.requests[1].messages, sizes_10)
+    assert post_count_10 == 1
+    assert post_bytes_10 == 5 * 1024 * 1024 <= KEEP_IMAGE_BYTES
+    assert agent_10._unproductive == 0
+
+    # 14 turns x 4 MiB = 56 MiB raw (~22.4k tokens): token-only cut would keep 12 turns (48 MiB >= 36 MiB),
+    # whereas keep_image_bytes=9 MiB keeps 2 turns (8 MiB << 36 MiB) in a single pass.
+    store_14 = InMemoryTranscriptStore()
+    tokens_14 = await _seed_image_units(store_14, 14)
+    sizes_14 = {tok: 4 * 1024 * 1024 for tok in tokens_14}
+    host_14 = _ImageSizeHost(sizes_14)
+    provider_14 = ScriptedProvider([[Done(assistant(CHECKPOINT))], [Done(assistant("trimmed 14"))]])
+    agent_14 = _make_agent(provider_14, store_14, host=host_14)
+    events_14 = [event async for event in agent_14.run(input_row("in_next", "continue"), turn_id="t2")]
+    assert isinstance(events_14[-1], RunEnded) and events_14[-1].reason == "completed"
+    assert len(provider_14.requests) == 2
+    assert is_checkpoint(provider_14.requests[0])
+    post_count_14, post_bytes_14 = request_image_stats(provider_14.requests[1].messages, sizes_14)
+    assert post_count_14 == 2
+    assert post_bytes_14 == 8 * 1024 * 1024 <= KEEP_IMAGE_BYTES
+    assert agent_14._unproductive == 0
+
+
+@pytest.mark.parametrize("trigger", ["count", "bytes"])
+async def test_unproductive_image_guardrail_checkpoints_stop_after_cap_in_multi_tool_run(trigger):
+    # Pinned in-flight turn carries images that exceed the guardrail on a 1M-window route (est << threshold).
+    # Across 4 sequential tool calls, checkpoints cannot drop below INEFFECTIVE_RATIO, so _unproductive must
+    # increment and stop compaction cleanly after UNPRODUCTIVE_CHECKPOINTS (2) instead of thrashing every step.
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "old_in", UserMessage((TextBlock(text="old"), _img("old_0"))))
+    await store.append_response("session", assistant("old reply"), final=True)
+
+    if trigger == "count":
+        pinned_images = tuple(_img(f"pin_{i}") for i in range(MAX_CONTEXT_IMAGES))
+        sizes = {"old_0": 1024, **{f"pin_{i}": 1024 for i in range(MAX_CONTEXT_IMAGES)}}
+    else:
+        pinned_images = (_img("pin_huge"),)
+        sizes = {"old_0": 1024, "pin_huge": MAX_CONTEXT_IMAGE_BYTES + 4 * 1024 * 1024}
+
+    tool = FakeTool("noop", result=ToolResult((TextBlock(text="ok"),)))
+    # Expected provider call order:
+    # 1. Step 1: checkpoint #1 (compacts old_in; pinned still over -> _unproductive=1), then model -> call_1
+    # 2. Step 2: [pinned, step1] has no movable unit -> model -> call_2
+    # 3. Step 3: [pinned, step1, step2] -> checkpoint #2 (compacts step1; pinned still over -> _unproductive=2=_stopped),
+    #            then model -> call_3
+    # 4. Step 4: _stopped is True -> NO checkpoint! model -> call_4
+    # 5. Step 5: _stopped is True -> NO checkpoint! model -> final reply
+    scripts = [
+        [Done(assistant(CHECKPOINT))],
+        [Done(assistant("step 1", calls=[ToolCallBlock("c1", "noop", {})]))],
+        [Done(assistant("step 2", calls=[ToolCallBlock("c2", "noop", {})]))],
+        [Done(assistant(CHECKPOINT))],
+        [Done(assistant("step 3", calls=[ToolCallBlock("c3", "noop", {})]))],
+        [Done(assistant("step 4", calls=[ToolCallBlock("c4", "noop", {})]))],
+        [Done(assistant("all steps done"))],
+    ]
+    provider = ScriptedProvider(scripts)
+    agent = _make_agent(provider, store, host=_ImageSizeHost(sizes), tools=(tool,))
+
+    events = [
+        event
+        async for event in agent.run(
+            AgentInput("pinned_in", UserMessage((TextBlock(text="work"), *pinned_images))),
+            turn_id="t_multi",
+        )
+    ]
+    assert isinstance(events[-1], RunEnded) and events[-1].reason == "completed"
+    compactions = [e for e in events if isinstance(e, CompactionFinished)]
+    assert len(compactions) == UNPRODUCTIVE_CHECKPOINTS
+    assert agent._unproductive == UNPRODUCTIVE_CHECKPOINTS
+    assert len(tool.calls) == 4
+    assert [is_checkpoint(req) for req in provider.requests] == [True, False, False, True, False, False, False]
 
 
 async def test_supports_images_false_and_text_only_skip_image_size_lookup():
