@@ -618,6 +618,7 @@ def test_crash_during_commit_rolls_back_atomically_leaving_standard_and_grants_i
 
 def test_refuses_signing_keys_temporary_secrets_protected_and_uninitialized_vault(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.19", "path": "/fake/avault"})
 
     # Uninitialized vault -> setup_required
     with api._vault_engine().begin() as conn:
@@ -654,6 +655,21 @@ def test_refuses_signing_keys_temporary_secrets_protected_and_uninitialized_vaul
             sealed=Sealed(**HD["import_response"]["envelope"]),
             public_meta={"hd_accounts": vault_hd.import_accounts(HD["import_response"]["accounts"])},
         )
+        # External / MPC signing key (not locally held -> refused)
+        vault_service.create_secret(
+            conn,
+            name="SIGN_EXTERNAL",
+            kind="keypair",
+            signer_kind="external",
+            protection="standard",
+            sealed=_std_sealed("SIGN_EXTERNAL"),
+            public_meta={
+                "signing_public_key": {
+                    "curve": "secp256k1",
+                    "public_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                }
+            },
+        )
         # Already Protected
         vault_service.create_secret(
             conn,
@@ -678,9 +694,14 @@ def test_refuses_signing_keys_temporary_secrets_protected_and_uninitialized_vaul
             provision_request_id=temp_req["id"],
         )
 
+    # Convertible local keypair & HD seed now issue key-upgrade challenges
+    local_ch = api.create_vault_standard_upgrade_challenge("SIGN_LOCAL", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert local_ch["upgrade_kind"] == "keypair" and local_ch["mode"] == "keypair-secp256k1"
+    hd_ch = api.create_vault_standard_upgrade_challenge("SIGN_HD", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert hd_ch["upgrade_kind"] == "keypair" and hd_ch["mode"] == "hd-seed"
+
     for name, expected_code in (
-        ("SIGN_LOCAL", "vault_standard_upgrade_kind_unsupported"),
-        ("SIGN_HD", "vault_standard_upgrade_kind_unsupported"),
+        ("SIGN_EXTERNAL", "vault_standard_upgrade_signer_unsupported"),
         ("TEMP_ONE", "vault_standard_upgrade_temporary_unsupported"),
         ("ALREADY_PROT", "vault_standard_upgrade_already_protected"),
     ):

@@ -13,6 +13,7 @@ import {
   transcribeVoiceSegments,
   VOICE_TRANSCRIPTION_TIMEOUT_MS,
   voiceDictationAttemptTimeoutMs,
+  voiceDictationCloudHedgeDelayMs,
   voiceRecordingFileName,
   VoiceTranscriptionError,
 } from './voiceTranscription';
@@ -866,12 +867,20 @@ describe('voice transcription', () => {
         const cloudFetch = vi.fn((_path: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
         }));
+        const localFetch = vi.fn((_path: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        }));
         const blob = minuteOfAudio();
         const segments: VoiceTranscriptionSegment[] = [{ blob, sequence: 0, final: false }];
         const deadline = voiceDictationAttemptTimeoutMs(blob.size, false);
         expect(deadline).toBeLessThan(VOICE_TRANSCRIPTION_TIMEOUT_MS / 3);
 
-        const transcription = transcribeVoiceSegments(segments, { cloudFetch, dictationId: 'dictation-hung', retryDelaysMs: [] });
+        const transcription = transcribeVoiceSegments(segments, {
+          cloudFetch,
+          localFetch,
+          dictationId: 'dictation-hung',
+          retryDelaysMs: [],
+        });
         await vi.advanceTimersByTimeAsync(deadline);
         await transcription;
 
@@ -916,6 +925,622 @@ describe('voice transcription', () => {
       }, { cloudFetch, localFetch, retryDelaysMs: [0] })).resolves.toEqual({ text: 'landed', cleanup: 'success' });
       expect(cloudFetch).toHaveBeenCalledTimes(2);
       expect(localFetch).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('hedged local-relay fallback for slow cloud dictation uploads', () => {
+    const createDeferredFetch = () => {
+      let resolveResponse!: (response: Response) => void;
+      let rejectResponse!: (error: unknown) => void;
+      let signal: AbortSignal | undefined;
+      const fetchFn = vi.fn(
+        (_path: string, init?: AvibeFetchRequestInit) => new Promise<Response>((resolve, reject) => {
+          signal = init?.signal ?? undefined;
+          resolveResponse = resolve;
+          rejectResponse = reject;
+          signal?.addEventListener('abort', () => reject(signal?.reason), { once: true });
+        }),
+      );
+      return {
+        fetchFn,
+        getSignal: () => signal,
+        resolve: (response: Response) => resolveResponse(response),
+        reject: (error: unknown) => rejectResponse(error),
+      };
+    };
+
+    const finalInput = (dictationId: string) => ({
+      dictationId,
+      before: '',
+      after: '',
+    });
+
+    it('sizes cloud hedge delay monotonically and always below attempt timeout', () => {
+      expect(voiceDictationCloudHedgeDelayMs(-100, false)).toBe(7_500);
+      expect(voiceDictationCloudHedgeDelayMs(0, false)).toBe(7_500);
+      expect(voiceDictationCloudHedgeDelayMs(0, true)).toBe(9_000);
+      expect(voiceDictationCloudHedgeDelayMs(320 * 1024, false)).toBe(8_334);
+      expect(voiceDictationCloudHedgeDelayMs(320 * 1024, true)).toBe(9_834);
+      expect(voiceDictationCloudHedgeDelayMs(1_258_291, true)).toBe(12_200);
+      expect(voiceDictationCloudHedgeDelayMs(1_920_044, true)).toBe(13_883);
+      expect(voiceDictationCloudHedgeDelayMs(10_000_000, false)).toBe(18_000);
+      expect(voiceDictationCloudHedgeDelayMs(10_000_000, true)).toBe(18_000);
+
+      const sizes = [0, 32_768, 320 * 1024, 1_206_444, 1_920_044, 5_000_000, 10_000_000];
+      for (const final of [false, true]) {
+        let previous = 0;
+        for (const bytes of sizes) {
+          const hedge = voiceDictationCloudHedgeDelayMs(bytes, final);
+          const timeout = voiceDictationAttemptTimeoutMs(bytes, final);
+          expect(hedge).toBeGreaterThanOrEqual(previous);
+          expect(hedge).toBeLessThan(timeout);
+          previous = hedge;
+        }
+      }
+    });
+
+    const finalHedgeDelayMs = voiceDictationCloudHedgeDelayMs(audioBlob().size, true);
+
+    it('never calls localFetch when cloud responds before the hedge delay', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const localFetch = vi.fn();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-fast-cloud'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch,
+          telemetry,
+          retryDelaysMs: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs - 1);
+        cloud.resolve(Response.json({ text: 'fast cloud', cleanup: 'success' }));
+
+        await expect(task).resolves.toEqual({ text: 'fast cloud', cleanup: 'success' });
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        expect(localFetch).not.toHaveBeenCalled();
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('hedges a hung cloud upload with the local relay, aborts cloud when local wins, and omits cloud cancelled telemetry', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-local-wins'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          retryDelaysMs: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs - 1);
+        expect(local.fetchFn).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(cloud.getSignal()?.aborted).toBe(false);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        local.resolve(Response.json({ text: 'local relay win', cleanup: 'success' }));
+
+        await expect(task).resolves.toEqual({ text: 'local relay win', cleanup: 'success' });
+        expect(cloud.getSignal()?.aborted).toBe(true);
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+            attemptCount: 1,
+          }),
+          expect.objectContaining({
+            path: 'local',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reports refresh stage when hedging a cloud request hung after a 401 token refresh', async () => {
+      vi.useFakeTimers();
+      try {
+        let cloudSignal: AbortSignal | undefined;
+        const cloudFetch = vi.fn(
+          (_path: string, init?: AvibeFetchRequestInit) => new Promise<Response>((_resolve, reject) => {
+            cloudSignal = init?.signal ?? undefined;
+            init?.onAttempt?.({ phase: 'started', attempt: 1 });
+            init?.onAttempt?.({ phase: 'response', attempt: 1, status: 401, elapsedMs: 25 });
+            init?.onAttempt?.({ phase: 'started', attempt: 2 });
+            cloudSignal?.addEventListener('abort', () => reject(cloudSignal?.reason), { once: true });
+          }),
+        );
+        const localFetch = vi.fn(async () => Response.json({ text: 'refreshed hedge win', cleanup: 'success' }));
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-refresh'), {
+          cloudFetch,
+          localFetch,
+          telemetry,
+          retryDelaysMs: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await expect(task).resolves.toEqual({ text: 'refreshed hedge win', cleanup: 'success' });
+        expect(cloudSignal?.aborted).toBe(true);
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'response',
+            outcome: 'failed',
+            httpStatus: 401,
+            attemptCount: 1,
+          }),
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'refresh',
+            outcome: 'fallback',
+            attemptCount: 2,
+          }),
+          expect.objectContaining({
+            path: 'local',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('lets slow-but-working cloud beat hedged local, aborts local, and omits local cancelled telemetry', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-cloud-wins'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          retryDelaysMs: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        cloud.resolve(Response.json({ text: 'slow cloud win', cleanup: 'success' }));
+
+        await expect(task).resolves.toEqual({ text: 'slow cloud win', cleanup: 'success' });
+        expect(local.getSignal()?.aborted).toBe(true);
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps waiting for cloud and succeeds when hedged local fails first', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-local-fails-cloud-wins'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          retryDelaysMs: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        local.reject(new TypeError('Local relay unreachable'));
+        await vi.waitFor(() => expect(telemetry).toHaveBeenCalledTimes(2));
+        expect(cloud.getSignal()?.aborted).toBe(false);
+
+        cloud.resolve(Response.json({ text: 'cloud saved it', cleanup: 'success' }));
+
+        await expect(task).resolves.toEqual({ text: 'cloud saved it', cleanup: 'success' });
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'local',
+            providerStage: 'upload',
+            outcome: 'unavailable',
+          }),
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('rejects with local normalized error when hedged local fails and cloud later fails with TypeError', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-both-fail'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          retryDelaysMs: [],
+        });
+        const assertion = expect(task).rejects.toMatchObject({ code: 'failed', status: 502 });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        local.resolve(Response.json({ error: 'transcription_failed' }, { status: 502 }));
+        await vi.waitFor(() => expect(telemetry).toHaveBeenCalledTimes(2));
+
+        cloud.reject(new TypeError('Load failed'));
+        await assertion;
+
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'local',
+            providerStage: 'response',
+            outcome: 'failed',
+            httpStatus: 502,
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('lets local finish cleanly without duplicate cloud telemetry when cloud fails with TypeError after hedge started', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-cloud-typeerror-local-wins'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          retryDelaysMs: [],
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        cloud.reject(new TypeError('Load failed'));
+        await Promise.resolve();
+        expect(local.getSignal()?.aborted).toBe(false);
+
+        local.resolve(Response.json({ text: 'local finished after cloud dropped', cleanup: 'success' }));
+        await expect(task).resolves.toEqual({
+          text: 'local finished after cloud dropped',
+          cleanup: 'success',
+        });
+
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'local',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      [413, 'file_too_large', 'too_large'],
+      [500, 'transcription_failed', 'failed'],
+    ] as const)(
+      'aborts hedged local and rejects with cloud %s error without local cancelled telemetry',
+      async (status, upstreamCode, expectedCode) => {
+        vi.useFakeTimers();
+        try {
+          const cloud = createDeferredFetch();
+          const local = createDeferredFetch();
+          const telemetry = vi.fn();
+          const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+          const task = finalizeVoiceDictation(segments, finalInput(`hedge-cloud-${status}`), {
+            cloudFetch: cloud.fetchFn,
+            localFetch: local.fetchFn,
+            telemetry,
+            retryDelaysMs: [],
+          });
+          const assertion = expect(task).rejects.toMatchObject({ code: expectedCode, status });
+
+          await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+          await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+          cloud.resolve(Response.json({ error: upstreamCode }, { status }));
+          await assertion;
+
+          expect(local.getSignal()?.aborted).toBe(true);
+          expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+            expect.objectContaining({
+              path: 'cloud',
+              providerStage: 'upload',
+              outcome: 'fallback',
+            }),
+            expect.objectContaining({
+              path: 'cloud',
+              providerStage: 'response',
+              outcome: expectedCode,
+              httpStatus: status,
+            }),
+          ]);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each([
+      ['TypeError', () => new TypeError('Load failed'), 'upload'],
+      ['CloudUnavailableError (token)', () => new CloudUnavailableError(), 'token'],
+      [
+        'CloudUnavailableError (refresh)',
+        () => new CloudUnavailableError('cloud_refresh_unavailable', { uploadStarted: true }),
+        'refresh',
+      ],
+    ] as const)(
+      'falls back immediately on pre-hedge %s without waiting for the hedge delay',
+      async (_label, createError, expectedStage) => {
+        vi.useFakeTimers();
+        try {
+          const cloudFetch = vi.fn().mockRejectedValue(createError());
+          const localFetch = vi.fn(async () => Response.json({ text: 'immediate local', cleanup: 'success' }));
+          const telemetry = vi.fn();
+          const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+          const task = finalizeVoiceDictation(segments, finalInput(`immediate-${expectedStage}`), {
+            cloudFetch,
+            localFetch,
+            telemetry,
+            retryDelaysMs: [],
+          });
+
+          // Resolves without advancing timers at all.
+          await expect(task).resolves.toEqual({ text: 'immediate local', cleanup: 'success' });
+          await vi.advanceTimersByTimeAsync(finalHedgeDelayMs + 5_000);
+          expect(localFetch).toHaveBeenCalledTimes(1);
+          expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+            expect.objectContaining({
+              path: 'cloud',
+              providerStage: expectedStage,
+              outcome: 'fallback',
+            }),
+            expect.objectContaining({
+              path: 'local',
+              providerStage: 'response',
+              outcome: 'success',
+            }),
+          ]);
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it('aborts both cloud and local immediately on user cancellation while both are in-flight', async () => {
+      vi.useFakeTimers();
+      try {
+        const controller = new AbortController();
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-user-cancel'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          signal: controller.signal,
+          telemetry,
+          retryDelaysMs: [],
+        });
+        const assertion = expect(task).rejects.toMatchObject({ code: 'cancelled' });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        controller.abort();
+        await assertion;
+
+        expect(cloud.getSignal()?.aborted).toBe(true);
+        expect(local.getSignal()?.aborted).toBe(true);
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'cancelled',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('aborts both cloud and local when overall timeoutMs expires while both are in-flight', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-overall-timeout'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          timeoutMs: finalHedgeDelayMs + 1_000,
+          retryDelaysMs: [],
+        });
+        const assertion = expect(task).rejects.toMatchObject({ code: 'timeout' });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        await assertion;
+
+        expect(cloud.getSignal()?.aborted).toBe(true);
+        expect(local.getSignal()?.aborted).toBe(true);
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'timeout',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reports cloud timeout when hedged local fails first and overall timeout expires before cloud finishes', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const local = createDeferredFetch();
+        const telemetry = vi.fn();
+        const segments: VoiceTranscriptionSegment[] = [{ blob: audioBlob(), sequence: 0, final: true }];
+
+        const task = finalizeVoiceDictation(segments, finalInput('hedge-local-fail-then-timeout'), {
+          cloudFetch: cloud.fetchFn,
+          localFetch: local.fetchFn,
+          telemetry,
+          timeoutMs: finalHedgeDelayMs + 1_000,
+          retryDelaysMs: [],
+        });
+        const assertion = expect(task).rejects.toMatchObject({ code: 'timeout' });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs);
+        await vi.waitFor(() => expect(local.fetchFn).toHaveBeenCalledTimes(1));
+
+        local.reject(new TypeError('Local relay unreachable'));
+        await vi.waitFor(() => expect(telemetry).toHaveBeenCalledTimes(2));
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        await assertion;
+
+        expect(cloud.getSignal()?.aborted).toBe(true);
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'fallback',
+          }),
+          expect.objectContaining({
+            path: 'local',
+            providerStage: 'upload',
+            outcome: 'unavailable',
+          }),
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'upload',
+            outcome: 'timeout',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('never arms hedge fallback on legacy transcribeVoiceBlob even past the dictation hedge delay', async () => {
+      vi.useFakeTimers();
+      try {
+        const cloud = createDeferredFetch();
+        const localFetch = vi.fn();
+        const telemetry = vi.fn();
+
+        const task = transcribeVoiceBlob(audioBlob(), {
+          cloudFetch: cloud.fetchFn,
+          localFetch,
+          telemetry,
+        });
+
+        await vi.advanceTimersByTimeAsync(finalHedgeDelayMs + 5_000);
+        expect(localFetch).not.toHaveBeenCalled();
+
+        cloud.resolve(Response.json({ text: 'legacy cloud', cleanup: 'success' }));
+        await expect(task).resolves.toBe('legacy cloud');
+        expect(localFetch).not.toHaveBeenCalled();
+        expect(telemetry.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            path: 'cloud',
+            providerStage: 'response',
+            outcome: 'success',
+          }),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

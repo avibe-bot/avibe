@@ -55,11 +55,14 @@ export interface ComposeProps {
   readOnlyReason: SessionReadOnlyReason | null;
   /** A Bot's conversation: the Bot's name, for the "working" placeholder. */
   botName?: string | null;
+  /** A message sent while the Session works reaches it at once (the steer setting), as in a Bot's
+   *  conversation, so the composer promises no queue. */
+  sendsNow?: boolean;
   /** Who a message spoken by holding the composer goes to. */
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -106,9 +109,12 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
                 : undefined
         }
         // A Bot takes the user's message into the Turn it is on (docs/plans/bots.md
-        // D4), so its conversation names who is working and promises no queue.
-        busyPlaceholder={botName ? t('bots.conversation.working', { name: botName }) : undefined}
-        busySendsNow={botName != null}
+        // D4), so its conversation names who is working and promises no queue. Any
+        // Session says the same, without a name, while the steer setting is on.
+        busyPlaceholder={botName
+          ? t('bots.conversation.working', { name: botName })
+          : sendsNow ? t('chat.compose.placeholderBusySteer') : undefined}
+        busySendsNow={botName != null || sendsNow === true}
         // Where a hold would record, the Bot's line also names the gesture.
         holdPlaceholder={botName ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
         voiceTarget={voiceTarget}

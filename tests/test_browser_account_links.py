@@ -117,7 +117,7 @@ def test_devices_list_localizes_browser_links_without_editing_rows(evidence, mon
 
 def test_browser_account_migration_round_trip_leaves_existing_registry_data(tmp_path):
     path = tmp_path / "browser-migration.sqlite"
-    parent, revision = "20261214_0117", "20261215_0118"
+    parent, revision = "20261215_0118", "20261215_0119"
     migrations.run_migrations(path, revision=parent)
     with sqlite3.connect(path) as conn:
         conn.execute("insert into device_channel_digests (digest, state) values ('existing-link', 'installed')")

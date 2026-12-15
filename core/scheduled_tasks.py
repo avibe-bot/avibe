@@ -2820,6 +2820,13 @@ class ScheduledTaskService:
         } | {run_id: now + _FAILURE_NOTICE_RECHECK_SECONDS}
         self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _FAILURE_NOTICE_RECHECK_SECONDS)
 
+    @staticmethod
+    def _notice_needs_recovery_gate(pending: TaskExecutionRequest) -> bool:
+        return is_watch_failure_report(pending.request_type, pending.metadata) or (
+            is_failure_notice_run(pending.source_kind, pending.source_actor)
+            and not is_outage_action_run(pending.source_kind, pending.source_actor)
+        )
+
     async def _failure_notice_waits_for_model(self, session_id: str | None, run_id: str) -> bool:
         if not session_id:
             return False
@@ -2873,9 +2880,9 @@ class ScheduledTaskService:
         registration = self._runtime_work_tokens.get(RuntimeWorkLane.REQUESTS)
         self._request_capacity_reservations.add(pending.id)
         try:
-            if is_failure_notice_run(pending.source_kind, pending.source_actor) and not is_outage_action_run(
-                pending.source_kind, pending.source_actor,
-            ) and await self._failure_notice_waits_for_model(pending.session_id, pending.id):
+            if self._notice_needs_recovery_gate(pending) and await self._failure_notice_waits_for_model(
+                pending.session_id, pending.id,
+            ):
                 # Keep the durable Run queued. The next scan advances past it
                 # without making later requests take this Session's backoff.
                 self._defer_failure_notice(pending.id)
@@ -3008,9 +3015,9 @@ class ScheduledTaskService:
                 # keeps waiting and must not look sweepable while it does.
                 self.request_store.record_skip_reason(pending.id, reason=SKIP_REASON_SESSION_BUSY)
                 continue
-            if is_failure_notice_run(pending.source_kind, pending.source_actor) and not is_outage_action_run(
-                pending.source_kind, pending.source_actor,
-            ) and await self._failure_notice_waits_for_model(pending.session_id, pending.id):
+            if self._notice_needs_recovery_gate(pending) and await self._failure_notice_waits_for_model(
+                pending.session_id, pending.id,
+            ):
                 continue
             request = self._claim_pending_request(pending)
             if request is None:
@@ -3193,7 +3200,13 @@ class ScheduledTaskService:
         # failure streak would suppress distinct repeat incidents and explicit
         # per-fire reports, including a failed escalation's own fallback.
         action = _delivery_action(run)
-        streak_definition_id = None if action or policy in {"agent", "auto"} or run_type == "task_escalation" else definition_id
+        # A waiter report already represents one incident. Two separate streaks
+        # can have no intervening Run (quiet cycles have no hook).
+        watch_report = is_watch_failure_report(origin_kind, origin_run.get("metadata"))
+        streak_definition_id = (
+            None if watch_report or action or policy in {"agent", "auto"} or run_type == "task_escalation"
+            else definition_id
+        )
         if streak_definition_id and not failure_notices.bypasses_suppression(notice):
             earlier_unsettled = await self._run_runtime_sync(
                 store.earliest_unsettled_run_before,
@@ -3435,6 +3448,11 @@ class ScheduledTaskService:
             return
 
         error_text = evidence.error_text or "failure notice delivery produced no evidence"
+        if watch_report and retry_after is None:
+            # This is the final, local Workspace receipt for an unaccepted
+            # owner handoff. Keep the same failure_id and durable outbox claim
+            # across restarts; never resurrect the prompt or spawn a child.
+            retry_after = failure_notices.BACKOFF_SECONDS[-1]
         if retry_after is None:
             # Dead letter, carrying the raised exception's own message rather than a
             # generic string. Visible rather than silently retrying forever.

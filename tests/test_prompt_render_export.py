@@ -98,10 +98,9 @@ _PREVIOUS_PREFERENCES_CONTEXT = (
 )
 _PROJECT_CONTEXT = (
     "## Project Context and History\n"
-    "Project lessons, conventions, architecture, workflows, and pointers go to the nearest relevant `AGENTS.md`, "
-    "which future Agents load early.\n\n"
-    "`AGENTS.md` is an index, not a log. Keep high-level principles there, point to local detail files when needed, "
-    "and update by consolidating and abstracting instead of merely appending.\n\n"
+    "Project lessons, conventions, architecture, workflows, and pointers go to the nearest relevant `AGENTS.md`.\n\n"
+    "`AGENTS.md` is injected into every Agent's context: keep only the current state there (principles, how things "
+    "stand, pointers to detail files). No change log, no retired rules; a file it points to may keep the log.\n\n"
 )
 # The Bots and Agents roster (docs/plans/bots.md "Prompt drafts") and what it replaced, with no Bots listed.
 _BOTS_ROSTER_INTRO = (

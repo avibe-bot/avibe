@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.7
+version: 0.3.8
 ---
 
 # Use Avibe Harness
@@ -47,7 +47,7 @@ Add `--no-reply` to an existing `--session-id` or `--bot` message: receiver sees
 `vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot, not an explicit pause. Check `enabled` and `next_run_at`.
 Tasks and Watches default to this Session. Use named cron weekdays (`mon-fri`), not numbers. Failures go to `--session-id` or the creating Session for its Agent to handle; the user gets a plain notice only when no Session can. Recurring commands report the second matching failure once (success resets), one-shots the first. `--on-failure agent` reports every failure; `none` only records it.
 
-Watch waiter contract: exit `0` only for one new reportable event, a retry code (default `75`) while still waiting, and `64` with `avibe-watch: no-event` on stderr for a quiet cycle with no Agent Run, which retires a once Watch and re-arms a forever one. A forever Watch needs a durable cursor, state transition, or cooldown so a condition that persists is not reported again; Avibe pauses a Watch that reports six events within 60 seconds.
+Watch waiter contract: `0` = one new event; retry code (default `75`) = waiting; `64` + `avibe-watch: no-event` on stderr = quiet cycle (retires once, re-arms forever). Errors (bare `64`, unconfigured `124`, launch/cwd) stop once/job Watches; forever Watches retry with backoff (no stop code), notifying once at 3 consecutive failures until `0`/quiet/retry resets. Forever waiters need cursors or edges; six events in 60s pauses the Watch.
 
 ### Steering and queues
 `--session-id` and `--bot` join the running Turn (steer), or start one if idle; `--queue` waits for the running Turn instead. Steer when the message changes what the Session is doing now, and queue when its current work should finish first; weigh the dependency, urgency, and cost of disruption. `vibe session send-now --session-id <id>` sends the oldest queued message now without adding one; a refused steer stays queued and never stops the Turn. To drop an obsolete queued message, run `vibe session queue list --session-id <id>` first and remove the returned id with `vibe session queue remove <message-id> --session-id <id>`; never guess an id.

@@ -906,6 +906,23 @@ def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
         return None
 
 
+def _steer_session_messages_enabled() -> bool:
+    """``ui.steer_session_messages`` as the config reads, recovered sections included.
+
+    Read-only (nothing is persisted), and the same value ``GET /api/config`` shows: a flag the
+    person saved holds while an unrelated section is being recovered. A missing or unreadable
+    config leaves it off, which is today's queue.
+    """
+    try:
+        config_path = paths.get_config_path()
+        if not config_path.exists():
+            return False
+        return bool(V2Config.load(config_path, persist_migrations=False).ui.steer_session_messages)
+    except Exception:
+        logger.warning("Could not read the steer-session-messages setting; leaving it off", exc_info=True)
+        return False
+
+
 def _has_cloudflare_forwarded_metadata() -> bool:
     return any(
         request.headers.get(header)
@@ -3027,14 +3044,9 @@ def enforce_instance_role_capabilities():
             raise InstanceAuthorizationError(minimum_role)
         require_instance_role(context, minimum_role)
     except InstanceAuthorizationError:
-        return jsonify(
-            {
-                "ok": False,
-                "error": "instance_access_forbidden",
-                **({"code": "not_owner"} if _context_owner_path(request.path) else {}),
-                "required_role": minimum_role,
-            }
-        ), 403
+        if _context_owner_path(request.path):
+            return _editor_refusal("not_owner", error="instance_access_forbidden", required_role=minimum_role)
+        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": minimum_role}), 403
     return None
 
 
@@ -5741,6 +5753,40 @@ _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 
 
+# Fixed English guidance for Agents using the Web API. The UI localizes by code.
+_EDITOR_OFF = {
+    _EDIT_SETTING: "Context rewrite is off. It is turned on in Settings › Experimental › Context rewrite. "
+                   "Do not turn it on unless the user asked.",
+    _POINT_SETTING: "Restore points are off. They are turned on in Settings › Experimental › Restore points. "
+                    "Do not turn them on unless the user asked.",
+}
+_EDITOR_REFUSALS = {
+    "needs_restore_points": (
+        "Saving a rewrite needs Restore points on (Settings › Experimental › Restore points): it saves one first.",
+        _POINT_SETTING,
+    ),
+    "busy": (
+        "This conversation is running a Turn. Edits wait until it is idle; you cannot change the conversation "
+        "you are running in.", None,
+    ),
+    "stale_head": ("The conversation changed since you listed it. List it again and redo the change.", None),
+    "not_owner": ("Only the instance owner can do this.", None),
+}
+
+
+def _editor_refusal(code: str, *, setting: str | None = None, **fields):
+    status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
+    if code == "feature_off" and setting is not None:
+        message, switch = _EDITOR_OFF[setting], setting
+    else:
+        message, switch = _EDITOR_REFUSALS.get(code, (None, None))
+    if message:
+        fields["message"] = message
+    if switch:
+        fields["switch"] = switch.rsplit("/", 1)[-1]
+    return jsonify({"ok": False, "code": code, **fields}), status
+
+
 def _context_owner_path(path: str) -> bool:
     return path in {_POINT_SETTING, _EDIT_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
@@ -5759,10 +5805,7 @@ async def context_rewrite_api(starlette_request: FastAPIRequest):
         from storage import context_rewrite
         from vibe import internal_client
 
-        def refuse(code):
-            status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
-            return jsonify({"ok": False, "code": code}), status
-
+        refuse = functools.partial(_editor_refusal, setting=_EDIT_SETTING)
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.is_instance_owner:
             return refuse("not_owner")
@@ -5809,10 +5852,7 @@ async def restore_points_api(starlette_request: FastAPIRequest):
         from storage import restore_points
         from vibe import internal_client
 
-        def refuse(code):
-            status = {"not_owner": 403, "not_found": 404, "unavailable": 503, "invalid_payload": 400}.get(code, 409)
-            return jsonify({"ok": False, "code": code}), status
-
+        refuse = functools.partial(_editor_refusal, setting=_POINT_SETTING)
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.is_instance_owner:
             return refuse("not_owner")
@@ -6703,6 +6743,7 @@ async def vault_standard_upgrade_challenge_post(name: str, starlette_request: Fa
                     request.json,
                     origin=_vault_sandbox_webauthn_origin(),
                     user_context=context,
+                    owner_session_binding=session_binding,
                 )
             )
             resp.headers["Cache-Control"] = "no-store"
@@ -6728,6 +6769,59 @@ async def vault_standard_upgrade_rebox_post(name: str, starlette_request: FastAP
                     name,
                     request.json,
                     origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                    owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/stage", include_in_schema=False)
+async def vault_standard_upgrade_stage_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.stage_vault_standard_upgrade,
+                    name,
+                    request.json,
+                    origin=_vault_sandbox_webauthn_origin(),
+                    user_context=context,
+                    owner_session_binding=session_binding,
+                )
+            )
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        except ValueError as exc:
+            return _vault_no_store_error(exc)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/secrets/{name}/upgrade-protection/cancel", include_in_schema=False)
+async def vault_standard_upgrade_cancel_post(name: str, starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            resp = jsonify(
+                await asyncio.to_thread(
+                    api.cancel_vault_standard_upgrade,
+                    name,
+                    request.json,
                     user_context=context,
                     owner_session_binding=session_binding,
                 )
@@ -14111,6 +14205,8 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 
+        # Read before the writer reservation, never inside it.
+        steer_user_input = _steer_session_messages_enabled()
         with engine.begin() as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
@@ -14202,6 +14298,7 @@ async def sessions_messages_create(session_id: str):
                 metadata=message_metadata,
                 message_kind=message_kind,
                 to_bot=is_bot_session(conn, session_id),
+                steer_user_input=steer_user_input,
             )
             from core.backend_failure_retry import existing_retry
 

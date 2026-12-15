@@ -147,7 +147,7 @@ describe('Getting started reads what the UI already observes (ui/design: home/ho
     await waitFor(() => expect(items()).toEqual(['Turn on notifications', 'Allow Computer Use']));
     await user.click(screen.getByRole('button', { name: '2 more' }));
     expect(items()).toEqual(['Turn on notifications', 'Allow Computer Use', 'Connect a chat app', 'Continue on your phone']);
-    for (const [action, path] of [['Grant', '/settings/computer-use'], ['Connect', '/settings/platforms'], ['Pair', '/settings/remote-access']]) {
+    for (const [action, path] of [['Grant', '/settings/computer-use'], ['Connect', '/settings/platforms'], ['Bind', '/settings/remote-access']]) {
       await user.click(screen.getByRole('button', { name: action }));
       expect(where()).toBe(path);
     }

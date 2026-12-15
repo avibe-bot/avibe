@@ -120,6 +120,39 @@ CASES = [
     ),
     ("a Watch to a Bot", _envelope("harness", trigger="watch", to_bot=True), "p1", "trigger:watch"),
     ("failure retry in a Bot", _envelope("failure_retry", to_bot=True), "p3", "source:failure_retry"),
+    # The instance setting ``ui.steer_session_messages`` gives a person's Web message to an
+    # ordinary Session that delivery; no other source reads it.
+    (
+        "web composer to a Session, setting on",
+        _envelope("web_composer", steer_user_input=True),
+        "p1",
+        "setting:steer_session_messages",
+    ),
+    (
+        "web composer to a Bot, setting on",
+        _envelope("web_composer", to_bot=True, steer_user_input=True),
+        "p1",
+        "bot_conversation",
+    ),
+    ("failure retry, setting on", _envelope("failure_retry", steer_user_input=True), "p3", "source:failure_retry"),
+    (
+        "agent initiated, setting on",
+        _envelope("agent_initiated", steer_user_input=True),
+        "p3",
+        "source:agent_initiated",
+    ),
+    (
+        "scheduled harness, setting on",
+        _envelope("harness", trigger="scheduled", steer_user_input=True),
+        "p3",
+        "trigger:scheduled",
+    ),
+    (
+        "opencode subagent over IM, setting on",
+        _envelope("im", platform="slack", backend="opencode", subagent="reviewer", steer_user_input=True),
+        "p3",
+        "opencode_subagent",
+    ),
 ]
 
 

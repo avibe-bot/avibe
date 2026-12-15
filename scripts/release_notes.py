@@ -337,16 +337,17 @@ def summarize(provider, parts, range_count):
     summaries, accounted = [], 0
     for part_num, part in enumerate(parts, start=1):
         records = pack(part)
+        target = "At most 250 words."
         prompt = (
-            "Summarize every commit. Keep concrete user-facing changes and PR references; group internal work. "
-            'Subjects are primary; PR context explains intent. Return only JSON: {"summary":"brief, nonempty English"}. '
-            f"Keep the JSON string within {SUMMARY_BYTES:,} UTF-8 bytes including quotes and escapes.\nCommit data:\n"
+            "Summarize all commits; group related/internal work. Keep user-facing specifics and PR numbers. "
+            'Subjects lead; PR context explains intent. JSON only: {"summary":"nonempty English"}. '
+            f"String limit: {SUMMARY_BYTES:,} UTF-8 bytes including quotes and escapes.\nCommit data:\n"
             + records
         )
         failures = []
         for attempt in (1, 2):
             try:
-                completion = provider.completion(prompt, retries=2 if attempt == 1 else 0)
+                completion = provider.completion(f"{target} {prompt}", retries=2 if attempt == 1 else 0)
             except ProviderError as exc:
                 completion = Completion(exc.status, outcome=exc.outcome)
             outcome, json_parsed, summary = parse_part(completion)
@@ -359,6 +360,8 @@ def summarize(provider, parts, range_count):
             # In addition to existing transport retries for the first request, allow
             # exactly one resend for unusable data, but never retry a known cut.
             if attempt == 1 and outcome in PART_RESPONSE_RETRY:
+                if outcome == "oversized_summary":
+                    target = "Shorten to 150 words."
                 continue
             facts = "; ".join(failures)
             raise NotesError(f"Part {part_num} (commits={len(part)}, bytes={len(records.encode('utf-8'))}): "

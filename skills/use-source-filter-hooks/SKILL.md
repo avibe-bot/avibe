@@ -1,8 +1,8 @@
 ---
 name: use-source-filter-hooks
 slug: use-source-filter-hooks
-description: Write, debug, test, or explain Avibe's Information cocoon (信息茧房, source filter) for Vibey — the Simple rewriter in Settings or the Advanced (your scripts) Python hooks for web, read, and bash.
-requires: source-filter
+description: Write, debug, test, explain, or operate through the local API Avibe's Information cocoon (信息茧房) for Vibey: Simple rewriter, Advanced Python hooks (web, read, bash), the rewrite log; also Context rewrite (edit what a session's model reads) and Restore points (save a conversation's context, return to it).
+requires: cocoon
 version: 0.1.0
 ---
 
@@ -12,7 +12,7 @@ version: 0.1.0
 
 Information cocoon applies to **Vibey sessions only** and is not a security sandbox. One mode runs at a time; switching keeps both configurations without deleting anything. X search (`x_search`) is covered by Simple mode only — script hooks never see it (do not create `after_x_search.py`).
 
-- **Simple** *(default when newly enabled)*: built-in rewriter in **Settings › Experimental › Information cocoon** (toggle **Use information cocoon**) — tick **Tools to rewrite** (**Web search** `web_search` and **Web fetch** `web_fetch` on by default; **X search** `x_search`, **Read file** `read`, and **Command** `bash`/`powershell` off by default, and `read`/`bash` add seconds to every call), pick a **Rewrite model** and optional **Reasoning effort**, write a **Rewrite instruction** (<= 2,000 chars), choose **Block this call** *(default)* vs. **Pass original text through**, and open the local **Rewrite log** page via **View**. **No code required.** Recommend Simple mode first when the user only wants model-based text rewriting.
+- **Simple** *(default when newly enabled)*: built-in rewriter in **Settings › Experimental › Information cocoon** (toggle **Use information cocoon**; also operable via the local API below) — tick **Tools to rewrite** (**Web search** `web_search` and **Web fetch** `web_fetch` on by default; **X search** `x_search`, **Read file** `read`, and **Command** `bash`/`powershell` off by default, and `read`/`bash` add seconds to every call), pick a **Rewrite model** and optional **Reasoning effort**, write a **Rewrite instruction** (<= 2,000 chars), choose **Block this call** *(default)* vs. **Pass original text through**, and open the local **Rewrite log** page via **View**. **No code required.** Recommend Simple mode first when the user only wants model-based text rewriting.
 - **Advanced (your scripts)**: optional Python hook scripts in the hooks directory. Use when the user needs `before_*` query/URL rewrites or local cache responses (`respond`), fast regex/deterministic rules without a model, conditional rules per domain/command, or multi-step logic.
 
 ## Hook Directory and Setup
@@ -77,6 +77,15 @@ Test with **synthetic input only** on a temporary copy outside `$AVIBE_HOME/hook
    printf '%s\n' '<synthetic-v1-request-json>' | python3 /path/to/dev_copy.py
    ```
    Verify four cases before asking to install: happy path (`replace`/`respond`/`block`), no-op path (`{"action": "pass"}`), error/edge paths (`output.ok: false` + partial search results, image blocks, `is_error: true`, `tool: "powershell"`), and clean streams (exit `0`, one valid JSON object on `stdout`, metadata-only `stderr`). Without a local checkout, schemas, samples, and `run_hook.py` are at `https://github.com/avibe-bot/avibe/tree/master/examples/source-filter`.
+
+## Operate it by API (owner only; no CLI)
+
+- Use `use-avibe`'s `scripts/vibe_api.py` (loopback + CSRF). Act only for the instance owner; otherwise refuse, and on `403 not_owner`, stop and say so. A refusal carries `code`, often a plain `message`, and `switch` when a switch is off: tell the user which one; do not turn a switch on unless they asked for it in this conversation (otherwise point to **Settings › Experimental**).
+- **Simple mode & log:** `GET|PUT /api/settings/experimental/source-filter` — PUT only changed keys: `enabled`, `mode` (`simple`|`scripts`), `scope` (`all`|`selected`), `session_ids`, `simple` (`{tools, model, effort, prompt, on_failure}`; `tools`: `web_search`, `web_fetch`, `x_search`, `read`, `bash`; `on_failure`: `block`|`pass`), then read back. Sessions: `GET /api/settings/experimental/source-filter/sessions`. Models: `vibe agent models vibey`. Log: `GET|DELETE /api/settings/experimental/source-filter/log` (ask before clearing), `GET /api/settings/experimental/source-filter/log/by-call`, `GET|DELETE /api/settings/experimental/source-filter/log/<entry_id>`.
+- **Context rewrite:** switch `GET|PUT /api/settings/experimental/context-rewrite` (`{"enabled": bool}`). Call `POST /api/sessions/<sid>/context-rewrite/{list,detail,preview-edit,save}`: `list` returns `blocks`, `base_head`, `restore_points_enabled`, `save_enabled`; `detail` takes `{id}`; `preview-edit`/`save` take `{base_head, changes}` where each change is `{op:"delete",id}`, `{op:"replace",id,part,text}` (`part` is the integer index in `detail`'s `parts`; only parts with `editable: true` can be replaced), or `{op:"insert",before,role,text}` (`role`: `user`|`assistant`; `before:null` = end).
+- **Restore points:** switch `GET|PUT /api/settings/experimental/restore-points` (`{"enabled": bool}`). Call `GET|POST /api/sessions/<sid>/restore-points` (list, create `{label?}`), `POST /api/sessions/<sid>/restore-points/{preview-return,return}` (`{point_id}`, `{point_id, save_present}` — `save_present` is required: `true` (it saves the present first); use `false` only if the user explicitly says to discard the present conversation), `PATCH|DELETE /api/sessions/<sid>/restore-points/<point_id>` (rename `{label}`, delete).
+- **Running / stale:** You cannot change the conversation you are running in (`409 busy`). Tell the user to do it from another idle Vibey session or Settings; do not edit a different conversation instead. On `409 stale_head`, list again.
+- Change a conversation only when the user asked for that change. Then do it, and tell them in one or two sentences what you changed and that a restore point was saved first (it is the way back). If they wanted something gone for good, say that this hides it and does not erase it. System-prompt blocks are read-only; a return restores the conversation, not the instructions. The preview shows what the next Turn will cost: mention it only when it is large.
 
 ## Do Not
 

@@ -105,7 +105,7 @@
       "computerBody": "Install Avibe Desktop, sign in with the same account, then bind that computer on its Account page.",
       "serverTitle": "On a server or command-line installation",
       "serverBody": "Install Avibe using the installation guide, complete setup, then run this command on that server:",
-      "pairingBody": "Follow the guided pairing flow with the same avibe.bot account. Keep the pairing key on that server; do not enter it here.",
+      "pairingBody": "Follow the guided steps to sign in with the same avibe.bot account and bind that server. Keep the pairing key on that server; do not enter it here.",
       "installGuide": "Open installation guide",
       "done": "Return and refresh",
       "command": "vibe remote"

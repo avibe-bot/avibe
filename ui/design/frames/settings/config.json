@@ -399,6 +399,7 @@
     "open_browser": true,
     "chat_message_font_size": 14,
     "show_agent_activity": false,
+    "steer_session_messages": false,
     "show_tool_calls": true,
     "trusted_public_origins": [],
     "instance_name": "",

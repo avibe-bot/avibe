@@ -4064,6 +4064,12 @@ class UiConfig:
     # ``show_agent_activity`` (which gates the whole panel); this only filters rows
     # within it. Default on so the panel keeps today's full detail unless hidden.
     show_tool_calls: bool = True
+    # When true, a message a person sends from the Web or the App to an ordinary
+    # Session reaches the running Turn at once (P1 steer), as it does in a Bot's
+    # conversation; when false (default) it waits in the Session's queue. Read by
+    # the Web send path at admission and by the Workbench for what it tells the
+    # person. IM, Tasks, Watches and Agent runs never read it.
+    steer_session_messages: bool = False
     trusted_public_origins: List[str] = field(default_factory=list)
     # Display name appended to the browser tab title ("Avibe - <name>"). When
     # blank the UI falls back to the read-only ``default_instance_name`` field

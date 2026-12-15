@@ -233,6 +233,7 @@ HEAD_TABLES = (
         "session_prompt_overrides",
         "device_channel_link_kinds",
         "browser_handover_requests",
+        "vault_standard_upgrade_staged",
         "browser_account_links",
     }
 )

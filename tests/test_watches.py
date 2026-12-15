@@ -910,7 +910,7 @@ def test_managed_watch_service_does_not_enqueue_after_service_lease_loss(tmp_pat
     assert request_store.list_pending() == []
 
 
-def test_managed_watch_service_forever_timeout_disables_and_enqueues_failure(tmp_path: Path) -> None:
+def test_managed_watch_service_forever_timeout_backs_off_without_retiring(tmp_path: Path) -> None:
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
@@ -938,23 +938,15 @@ def test_managed_watch_service_forever_timeout_disables_and_enqueues_failure(tmp
 
     async def _run() -> None:
         await _start_watch_service(service)
-        watch_task = service._active_tasks[watch.id]
         try:
-            await asyncio.wait_for(asyncio.shield(watch_task), timeout=10)
+            await _await_condition(lambda: store.get_watch(watch.id).last_exit_code == 124, "no timeout")
         finally:
             await service.stop()
 
     asyncio.run(_run())
-
     saved = store.get_watch(watch.id)
-
-    pending = request_store.list_pending()
-    assert saved is not None
-    assert len(pending) == 1
-    assert "stopped because the waiter timed out" in pending[0].prompt
-    assert "Check whether the timeout is too short or the waiter is blocked" in pending[0].prompt
-    assert saved.enabled is False
-    assert saved.last_exit_code == 124
+    assert saved.enabled and saved.last_error == 'timed out'
+    assert not request_store.list_pending()
 
 
 def test_managed_watch_service_forever_timeout_retries_when_explicitly_allowed(
@@ -1143,7 +1135,10 @@ def test_waiter_sigterm_during_controller_shutdown_preserves_watch(
             controller.shutdown_requested = shutdown_requested
             os.killpg(pid, signal.SIGTERM)
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=10)
+                if not shutdown_requested and mode == 'forever':
+                    await _await_condition(lambda: store.get_watch(watch.id).last_error, 'missing failure')
+                else:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=10)
             except asyncio.CancelledError:
                 # Reconciliation may notice the same shutdown first and cancel it.
                 assert shutdown_requested
@@ -1154,9 +1149,12 @@ def test_waiter_sigterm_during_controller_shutdown_preserves_watch(
         assert saved is not None
         pending = request_store.list_pending()
         if not shutdown_requested:
+            assert saved.last_exit_code == -signal.SIGTERM
+            if mode == 'forever':
+                assert saved.enabled and saved.retired_at is None and not pending
+                return
             assert not saved.enabled
             assert saved.retired_at is not None
-            assert saved.last_exit_code == -signal.SIGTERM
             assert len(pending) == 1
             assert pending[0].metadata[WATCH_HOOK_OUTCOME_METADATA_KEY] == WATCH_HOOK_OUTCOME_WAITER_FAILURE
             return
@@ -1352,11 +1350,13 @@ def test_managed_watch_service_turns_spawn_error_into_failed_cycle(tmp_path: Pat
     )
 
 
+@pytest.mark.parametrize('mode', ['once', 'forever'])
 @pytest.mark.parametrize("use_shell", [False, True], ids=["exec", "shell"])
-def test_managed_watch_service_stops_and_notifies_when_cwd_was_removed(
+def test_managed_watch_service_handles_missing_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     use_shell: bool,
+    mode: str,
 ) -> None:
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
@@ -1373,7 +1373,7 @@ def test_managed_watch_service_stops_and_notifies_when_cwd_was_removed(
         prefix=None,
         message="PR review activity detected.",
         cwd=str(removed_cwd),
-        mode="forever",
+        mode=mode,
         timeout_seconds=5,
         lifetime_timeout_seconds=0,
         retry_exit_codes=[75],
@@ -1394,7 +1394,12 @@ def test_managed_watch_service_stops_and_notifies_when_cwd_was_removed(
         run_cycle_called = True
         raise AssertionError("waiter must not spawn when its cwd is missing")
 
+    async def backoff(delay):
+        assert 0 < delay <= 30
+        service._running = False
+
     monkeypatch.setattr(service, "_run_cycle", unexpected_run_cycle)
+    monkeypatch.setattr(watches_module, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': backoff}))
     service._running = True
     asyncio.run(service._run_watch(watch.id))
 
@@ -1402,6 +1407,9 @@ def test_managed_watch_service_stops_and_notifies_when_cwd_was_removed(
     pending = request_store.list_pending()
     assert run_cycle_called is False
     assert saved is not None
+    if mode == 'forever':
+        assert saved.enabled and saved.last_exit_code == 1 and not pending
+        return
     assert saved.enabled is False
     assert saved.last_exit_code == 1
     assert saved.last_error == (f"watch working directory no longer exists or is not a directory: {removed_cwd}")
@@ -1482,7 +1490,7 @@ def test_missing_watch_cwd_does_not_stop_other_watches(tmp_path: Path) -> None:
     assert any("healthy completed" in (prompt or "") for prompt in prompts)
 
 
-def test_managed_watch_service_forever_retries_only_allowed_exit_code(tmp_path: Path) -> None:
+def test_managed_watch_service_forever_wait_code_is_not_a_failure(tmp_path: Path) -> None:
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
@@ -1600,14 +1608,17 @@ def test_managed_watch_service_once_retries_until_first_success(
         ),
     ],
 )
+@pytest.mark.parametrize('mode,code', [('once', 75), ('forever', 126)])
 def test_retrying_once_watch_lifetime_bounds_a_long_retry_delay(
     tmp_path: Path,
     monkeypatch,
+    mode: str,
+    code: int,
     language: str,
     expected_prefix: str,
     expected_body: str,
 ) -> None:
-    """HFR-470: the overall lifetime truncates a once Watch retry delay."""
+    """HFR-470: lifetime truncates both a configured wait and a forever failure backoff."""
 
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
@@ -1618,7 +1629,7 @@ def test_retrying_once_watch_lifetime_bounds_a_long_retry_delay(
         shell_command=None,
         prefix=None,
         cwd=None,
-        mode="once",
+        mode=mode,
         timeout_seconds=5,
         lifetime_timeout_seconds=0.05,
         retry_exit_codes=[75],
@@ -1634,7 +1645,7 @@ def test_retrying_once_watch_lifetime_bounds_a_long_retry_delay(
     )
 
     async def fake_run_cycle(*args, **kwargs):
-        return _CycleResult(exit_code=75, stdout="", stderr="not ready", timed_out=False)
+        return _CycleResult(exit_code=code, stdout="", stderr="not ready", timed_out=False)
 
     monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
     service._running = True
@@ -2214,6 +2225,7 @@ def test_changing_watch_cwd_starts_a_fresh_burst_window(tmp_path: Path) -> None:
         metadata={
             RECENT_EVENT_TIMESTAMPS_METADATA_KEY: ["2026-08-10T00:00:00+00:00"],
             FOLLOW_UP_RUN_ID_METADATA_KEY: "run-before-cwd-change",
+            "watch_failure_backoff": {"count": 5},
         },
     )
     lifetime_origin = watch.metadata[LIFETIME_STARTED_AT_METADATA_KEY]
@@ -2241,6 +2253,7 @@ def test_changing_watch_cwd_starts_a_fresh_burst_window(tmp_path: Path) -> None:
     )
 
     assert RECENT_EVENT_TIMESTAMPS_METADATA_KEY not in updated.metadata
+    assert "watch_failure_backoff" not in updated.metadata
     assert updated.metadata[FOLLOW_UP_RUN_ID_METADATA_KEY] == "run-before-cwd-change"
     assert updated.metadata[LIFETIME_STARTED_AT_METADATA_KEY] == lifetime_origin
 
@@ -2393,14 +2406,13 @@ def test_managed_watch_service_treats_an_unmarked_exit_64_as_a_failure(tmp_path:
     """64 is ``sysexits`` EX_USAGE, not a private Avibe signal.
 
     A generic watched command that rejects its own arguments exits 64. Reading that
-    as a quiet cycle would swallow the failure notice the user relies on and, in
-    forever mode, rerun the broken command for as long as the watch lives.
+    as a quiet cycle would swallow the failure notice the user relies on.
     """
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
     watch = store.add_watch(
-        name="Misconfigured forever waiter",
+        name="Misconfigured once waiter",
         session_key="slack::channel::C123",
         command=[
             sys.executable,
@@ -2410,7 +2422,7 @@ def test_managed_watch_service_treats_an_unmarked_exit_64_as_a_failure(tmp_path:
         shell_command=None,
         prefix="Investigate the failure.",
         cwd=None,
-        mode="forever",
+        mode="once",
         timeout_seconds=5,
         lifetime_timeout_seconds=0,
         retry_exit_codes=[75],
@@ -2447,18 +2459,18 @@ def test_managed_watch_service_treats_an_unmarked_exit_64_as_a_failure(tmp_path:
     assert "usage: mytool" in pending[0].prompt
 
 
-def test_managed_watch_service_forever_non_retry_error_disables_and_enqueues_failure(tmp_path: Path) -> None:
+def test_managed_watch_service_once_non_retry_error_disables_and_enqueues_failure(tmp_path: Path) -> None:
     store = ManagedWatchStore(tmp_path / "watches.json")
     request_store = TaskExecutionStore(tmp_path / "task_requests")
     runtime_store = WatchRuntimeStateStore(tmp_path / "watch_runtime.json")
     watch = store.add_watch(
-        name="Broken forever waiter",
+        name="Broken once waiter",
         session_key="slack::channel::C123",
         command=["python3", "-c", "import sys; sys.exit(1)"],
         shell_command=None,
         prefix="Investigate the failure.",
         cwd=None,
-        mode="forever",
+        mode="once",
         timeout_seconds=5,
         lifetime_timeout_seconds=0,
         retry_exit_codes=[75],
@@ -2490,7 +2502,7 @@ def test_managed_watch_service_forever_non_retry_error_disables_and_enqueues_fai
     assert saved.last_exit_code == 1
     assert saved.last_error
     assert len(pending) == 1
-    assert pending[0].prompt.startswith("Investigate the failure.\n\nWatch 'Broken forever waiter' stopped because the waiter exited with code 1.")
+    assert pending[0].prompt.startswith("Investigate the failure.\n\nWatch 'Broken once waiter' stopped because the waiter exited with code 1.")
 
 
 def test_managed_watch_service_backs_off_one_watch_after_its_store_error(
@@ -4203,8 +4215,9 @@ _DEFINITION_EXISTS_SELECT = (
 
 
 @pytest.mark.parametrize("owner", ["explicit", "creator", "absent", "unavailable"])
+@pytest.mark.parametrize("mode", ["once", "forever"])
 def test_terminal_watch_failure_reaches_only_its_owner_or_single_workspace_notice(
-    tmp_path: Path, monkeypatch, owner: str,
+    tmp_path: Path, monkeypatch, owner: str, mode: str,
 ) -> None:
     """The actual failure outbox + replay must never start a success Session or use its IM override."""
     from unittest.mock import AsyncMock
@@ -4223,7 +4236,7 @@ def test_terminal_watch_failure_reaches_only_its_owner_or_single_workspace_notic
     watch = store.add_watch(
         name="CI waiter", session_key="", session_id=explicit,
         session_policy="existing" if explicit else "create_per_run", metadata=metadata,
-        shell_command="exit 7", command=[], prefix="Act on a green build.", cwd=None, mode="once",
+        shell_command="exit 7", command=[], prefix="Act on a green build.", cwd=None, mode=mode,
         timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=0,
         post_to=None, deliver_key="slack::channel::success-feed",
     )
@@ -4231,14 +4244,31 @@ def test_terminal_watch_failure_reaches_only_its_owner_or_single_workspace_notic
                                   runtime_store=WatchRuntimeStateStore(tmp_path / "runtime.json"))
     watcher._running = True
     watcher._requires_service_lease = False
-    monkeypatch.setattr(watcher, "_run_cycle", AsyncMock(return_value=_CycleResult(7, "", "missing input", False)))
-    asyncio.run(watcher._run_watch(watch.id))
+    clock = _ControlledWatchClock(datetime.now(timezone.utc))
+
+    async def check(*args, **kwargs):
+        watcher._running = check_mock.await_count < 3
+        clock.current += timedelta(minutes=2)
+        return _CycleResult(7, "", "missing input", False)
+
+    async def wait(delay):
+        clock.current += timedelta(seconds=delay)
+
+    with monkeypatch.context() as patch:
+        check_mock = AsyncMock(side_effect=check)
+        patch.setattr(watcher, "_run_cycle", check_mock)
+        patch.setattr(watches_module, "datetime", clock)
+        patch.setattr(watches_module, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": wait}))
+        asyncio.run(watcher._run_watch(watch.id))
     [hook] = requests.list_pending()
     persisted = requests.get_run(hook.id)
     assert persisted["session_policy"] == "existing" and persisted["session_id"] == (explicit or creator)
     assert not persisted["deliver_key"] and not persisted["post_to"]
-    assert persisted["metadata"][WATCH_HOOK_OUTCOME_METADATA_KEY] == WATCH_HOOK_OUTCOME_WAITER_FAILURE
-    assert not store.get_watch(watch.id).enabled
+    assert persisted["metadata"][WATCH_HOOK_OUTCOME_METADATA_KEY] == (
+        WATCH_HOOK_OUTCOME_WAITER_FAILURE if mode == "once" else "failure_retry"
+    )
+    assert "missing input" in persisted["metadata"]["watch_failure_detail"]
+    assert store.get_watch(watch.id).enabled == (mode == "forever")
 
     sqlite = requests.sqlite_backend
     controller = _live_turn_dispatcher()[0]
@@ -4272,6 +4302,7 @@ def test_pending_failure_reports_from_before_upgrade_cannot_start_a_new_session(
 
     for run_type, outcome, is_report in (
         ("watch", WATCH_HOOK_OUTCOME_WAITER_FAILURE, True),
+        ("watch", "failure_retry", True),
         ("watch", WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR, True),
         ("task_escalation", None, True),
         ("watch", WATCH_HOOK_OUTCOME_EVENT, False),
@@ -4506,7 +4537,7 @@ _HOOK_BRANCHES: dict[str, dict] = {
     },
     # the waiter overran its per-cycle timeout and 124 is not a retry code.
     "cycle_timeout": {
-        "overrides": {"mode": "forever", "lifetime_timeout_seconds": 0},
+        "overrides": {"mode": "once", "lifetime_timeout_seconds": 0},
         "cycles": [_CycleResult(exit_code=124, stdout="", stderr="", timed_out=True)],
         "occurrence": 2,
         "expect_hook": "the waiter timed out",
@@ -4514,7 +4545,7 @@ _HOOK_BRANCHES: dict[str, dict] = {
     },
     # the waiter exited non-zero with a code outside ``retry_exit_codes``.
     "terminal_failure": {
-        "overrides": {"mode": "forever", "lifetime_timeout_seconds": 0},
+        "overrides": {"mode": "once", "lifetime_timeout_seconds": 0},
         "cycles": [_CycleResult(exit_code=2, stdout="", stderr="boom", timed_out=False)],
         "occurrence": 2,
         "expect_hook": "exited with code 2",
@@ -4536,7 +4567,7 @@ _HOOK_BRANCHES: dict[str, dict] = {
     # is the one hook-producing branch that never runs a cycle. Writes in order:
     # start #1, missing-cwd result #2.
     "missing_cwd": {
-        "overrides": {"mode": "forever", "lifetime_timeout_seconds": 0, "cwd": _MISSING_CWD},
+        "overrides": {"mode": "once", "lifetime_timeout_seconds": 0, "cwd": _MISSING_CWD},
         "cycles": [],
         "occurrence": 2,
         "expect_hook": "working directory is no longer available",
@@ -5986,14 +6017,14 @@ def test_a_pause_while_the_check_ran_refuses_its_retrying_notice_on_sqlite(tmp_p
     assert store.get_watch(watch.id).enabled is False
 
 
-def _sqlite_retrying_watch(tmp_path: Path, anchor: str):
+def _sqlite_retrying_watch(tmp_path: Path, anchor: str, *, delay: int = 0):
     store = ManagedWatchStore()
     request_store = TaskExecutionStore()
     session_id = _bare_watch_session_row(workdir=tmp_path, anchor=anchor)
     watch = store.add_watch(
         name=anchor, session_key="", session_id=session_id, session_policy="existing",
         command=[sys.executable, "wait.py"], shell_command=None, prefix=None, cwd=None, mode="forever",
-        timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=0,
+        timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=delay,
         post_to=None, deliver_key=None,
     )
     service = ManagedWatchService(
@@ -6001,6 +6032,146 @@ def _sqlite_retrying_watch(tmp_path: Path, anchor: str):
         request_store=request_store, runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
     )
     return store, request_store, service, watch
+
+
+@pytest.mark.asyncio
+async def test_forever_watches_survive_volume_outage_and_restart(tmp_path, monkeypatch):
+    """HFR-505: A missing volume for 27 minutes must not retire nine monitors or fence recovery behind notices."""
+    from core.agent_input import format_harness_time
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+    from tests.test_harness_failure_visibility import _execution_service, _live_turn_dispatcher, _persisted_messages
+    start = datetime(2026, 12, 10, 7, 18, tzinfo=timezone.utc)
+    clock = _ControlledWatchClock(start)
+    monkeypatch.setattr(watches_module, 'datetime', clock)
+    requests = TaskExecutionStore()
+    for i in range(9):
+        clock.current = start
+        _, _, _, watch = _sqlite_retrying_watch(tmp_path, f'volume_{i}')
+        attempts = []
+        for stop_after in (2, 3, None):
+            store = ManagedWatchStore()
+            store.load()
+            service = ManagedWatchService(controller=SimpleNamespace(config=SimpleNamespace(language='en')),
+                store=store, request_store=requests, runtime_store=WatchRuntimeStateStore(tmp_path / 'runtime.json'))
+            service._running = True
+            service._requires_service_lease = False
+
+            async def wait(delay):
+                assert 0 < delay <= 300
+                clock.current += timedelta(seconds=delay)
+                assert clock.current <= start + timedelta(minutes=32)
+
+            async def check(current, *, timeout_seconds):
+                elapsed = (clock.current - start).total_seconds()
+                attempts.append(elapsed)
+                if len(attempts) == stop_after or elapsed >= 27 * 60:
+                    service._running = False  # recreate the supervisor immediately after this commit
+                if elapsed < 27 * 60:
+                    return _CycleResult(126, '', 'previous line\nInterrupted system call', False)
+                return _CycleResult(0, 'volume back', '', False)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(watches_module, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': wait}))
+                patch.setattr(service, '_run_cycle', check)
+                await service._run_watch(watch.id)
+            assert store.get_watch(watch.id).enabled
+            notices = [r for r in requests.list_pending() if r.task_id == watch.id]
+            if stop_after == 2:
+                assert not notices
+            elif stop_after == 3:
+                [notice] = notices
+                assert notice.session_id == watch.session_id
+                assert 'exit code 126: Interrupted system call' in notice.prompt
+                assert format_harness_time((start + timedelta(seconds=210)).astimezone()) in notice.prompt
+                assert 'previous line' not in notice.prompt and 'Inspect it.' not in notice.prompt
+        assert attempts == [0, 30, 90, 210, 450, 750, 1050, 1350, 1650]
+        assert len(notices) == 2 and sum('volume back' in r.prompt for r in notices) == 1
+        assert not store.get_watch(watch.id).last_error
+    assert len(requests.list_pending()) == 18
+    # Restart across the transfer to the scheduler. Exercise the real fallback
+    # and its durable receipt; a queued hook alone doesn't establish delivery.
+    reports = [r.id for r in requests.list_pending() if r.is_failure_report]
+    assert len(set(reports)) == 9
+    for report in reports:
+        assert requests.claim(report) and requests.mark_execution_started(report)
+    requests = TaskExecutionStore()
+    requests.recover_processing(interruption_error='interrupted', cancellation_error='canceled')
+    for report in reports:
+        requests.complete(requests.claim(report), ok=False, error='delivery_target_missing')
+    for _ in range(2):
+        requests = TaskExecutionStore()
+        service = _execution_service(tmp_path, _live_turn_dispatcher()[0], requests.sqlite_backend, requests)
+        await service._drain_failure_notices()
+    assert all(requests.sqlite_backend.owed_failure_notice(r)['ack_evidence'] == 'receipt' for r in reports)
+    assert len([m for m in _persisted_messages() if m['session_id'] == WORKSPACE_NOTICE_SESSION_ID]) == 9
+    assert len(requests.list_pending()) == 9
+
+
+@pytest.mark.asyncio
+async def test_forever_watch_healthy_cycles_rearm_the_failure_notice(tmp_path, monkeypatch):
+    store, requests, service, watch = _sqlite_retrying_watch(tmp_path, 'reset')
+    clock = _ControlledWatchClock(datetime.now(timezone.utc))
+    service._running = True
+    service._requires_service_lease = False
+    codes = iter([2, 2, 2, 75, 2, 2, 64, 2, 2, 2, 0])
+    delays = []
+
+    async def wait(delay):
+        delays.append(delay)
+        clock.current += timedelta(seconds=delay)
+
+    async def check(current, *, timeout_seconds):
+        code = next(codes)
+        service._running = code != 0
+        return _CycleResult(code, 'event', NO_EVENT_MARKER if code == 64 else '', False)
+
+    monkeypatch.setattr(watches_module, 'datetime', clock)
+    monkeypatch.setattr(watches_module, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': wait}))
+    monkeypatch.setattr(service, '_run_cycle', check)
+    await service._run_watch(watch.id)
+    assert [d for d in delays if d] == [30, 60, 120, 30, 60, 30, 60, 120]
+    assert len({r.id for r in requests.list_pending() if r.is_failure_report}) == 2
+    assert 'watch_failure_backoff' not in store.get_watch(watch.id).metadata
+
+
+@pytest.mark.parametrize('problem', ['cwd', 'spawn', 'diagnostic'])
+@pytest.mark.asyncio
+async def test_forever_watch_third_failure_reports_only_the_latest_safe_reason(tmp_path, monkeypatch, problem):
+    store, requests, service, watch = _sqlite_retrying_watch(tmp_path, problem, delay=45)
+    clock = _ControlledWatchClock(datetime.now(timezone.utc))
+    monkeypatch.setattr(watches_module, 'datetime', clock)
+    service._running = True
+    service._requires_service_lease = False
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        assert len(delays) <= 3
+        clock.current += timedelta(seconds=delay)
+        if len(delays) == 3:
+            service._running = False
+
+    async def check(current, *, timeout_seconds):
+        if len(delays) == 0:
+            return _CycleResult(2, '', 'previous error', False)
+        if len(delays) == 1:
+            return _CycleResult(124, '', '', True)
+        if problem == 'spawn':
+            raise InterruptedError('sensitive path')
+        return _CycleResult(64, '', 'usage: tool\nfailed token=never-show-this ' + 'x' * 500, False)
+
+    monkeypatch.setattr(watches_module, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': sleep}))
+    monkeypatch.setattr(service, '_run_cycle', check)
+    if problem == 'cwd':
+        monkeypatch.setattr(watches_module, '_missing_watch_cwd_error', lambda _: 'missing sensitive path')
+    await service._run_watch(watch.id)
+    [notice] = requests.list_pending()
+    assert delays == [45, 60, 120] and store.get_watch(watch.id).enabled
+    reason = {'cwd': 'the working directory is missing', 'spawn': 'the command could not start',
+              'diagnostic': 'exit code 64: failed'}[problem]
+    assert reason in notice.prompt
+    assert len(notice.prompt) < 480 and len(notice.prompt.splitlines()) == 1
+    assert not any(s in notice.prompt for s in ('previous error', 'usage:', 'never-show-this', 'sensitive path'))
 
 
 def test_a_same_store_pause_and_resume_during_the_check_gets_no_notice(tmp_path: Path, monkeypatch) -> None:

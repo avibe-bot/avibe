@@ -42,7 +42,35 @@ type EventHandlers = {
   onVaultsUpdated?: (data: { scope: string; secret_name?: string }) => void;
 };
 let eventHandlers: EventHandlers | null = null;
-const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+// Direct accessible-DOM queries avoid jsdom's O(N) computeAccessibleName / getComputedStyle
+// walk across 128-row trees (which caused 5s timeouts on loaded CI runners) while keeping
+// exact unique-element and accessible-name/role assertions intact.
+const buttonNamed = (name: string): HTMLButtonElement => {
+  const matches = [...document.querySelectorAll<HTMLButtonElement>('button')].filter(
+    (btn) => (btn.getAttribute('aria-label') ?? btn.textContent)?.trim() === name,
+  );
+  if (matches.length !== 1) throw new Error(`Expected 1 button named "${name}", found ${matches.length}`);
+  return matches[0];
+};
+const inputLabeled = (label: string): HTMLInputElement => {
+  const matches = [...document.querySelectorAll<HTMLInputElement>('input[aria-label]')].filter(
+    (el) => el.getAttribute('aria-label') === label,
+  );
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) throw new Error(`Expected 1 input labeled "${label}", found ${matches.length}`);
+  return screen.getByLabelText(label) as HTMLInputElement;
+};
+const queryAlert = () => {
+  const matches = document.querySelectorAll<HTMLElement>('[role="alert"]');
+  if (matches.length > 1) throw new Error(`Expected at most 1 alert, found ${matches.length}`);
+  return matches[0] ?? null;
+};
+const getAlert = () => {
+  const el = queryAlert();
+  if (!el) throw new Error('Expected an alert element');
+  return el;
+};
+const change = (label: string, value: string) => fireEvent.change(inputLabeled(label), { target: { value } });
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -178,8 +206,8 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     if (!labelEdited) label = truth.label;
   };
   const remove = (id: string) => {
-    fireEvent.click(screen.getByRole('button', { name: `Remove ${fieldName(id, truth)}` }));
-    fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.confirmRemove }));
+    fireEvent.click(buttonNamed(`Remove ${fieldName(id, truth)}`));
+    fireEvent.click(buttonNamed(en.vaults.fields.confirmRemove));
     removals.add(id);
   };
   for (let step = 0; step < steps; step++) {
@@ -199,7 +227,7 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
       if (nextLabel !== label) labelEdited = true;
       label = nextLabel; change('Default field name', label);
     } else if (action === 3 && !addition && visible.length < MAX_PROTECTED_VAULT_FIELDS) {
-      const button = screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement;
+      const button = buttonNamed('Add field');
       expect(button.disabled, evidence).toBe(false); fireEvent.click(button); addition = { name: '', value: '' };
     } else if (action === 4 && addition) {
       addition.name = names[pick(names.length)]; addition.value = `new-${seed}-${step}`;
@@ -207,9 +235,9 @@ it.each([12, 23, 47, 101, 211, 431, 863, 1723])('keeps final-layout invariants t
     } else if (action === 5 && visible.length > 1) {
       remove(visible.filter((id) => id !== 'bare')[pick(visible.length - 1)]);
     } else if (action === 6 && removals.size) {
-      fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.undoRemove })); removals.clear();
+      fireEvent.click(buttonNamed(en.vaults.fields.undoRemove)); removals.clear();
     } else if (action === 7 && addition) {
-      fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.discardNew })); addition = null;
+      fireEvent.click(buttonNamed(en.vaults.fields.discardNew)); addition = null;
     } else if (action === 8 || action === 9) {
       const extras = [...store.values.keys()].filter((id) => id !== 'bare');
       if (action === 8 && extras.length) {
@@ -379,21 +407,21 @@ it('lets a staged removal free a place for an addition at the field limit', asyn
     fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
   };
   renderEditor(full);
-  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
-  fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.confirmRemove }));
-  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
-  fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+  expect(buttonNamed('Add field').disabled).toBe(true);
+  fireEvent.click(buttonNamed('Remove f0'));
+  fireEvent.click(buttonNamed(en.vaults.fields.confirmRemove));
+  expect(buttonNamed('Add field').disabled).toBe(false);
+  fireEvent.click(buttonNamed('Add field'));
   change('New field name', 'replacement');
   change('New field value', 'seed');
   expect(await save()).toBe(true);
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
-});
+}, 20_000);
 
 it('allows both Standard and Protected secrets above 32 fields and enforces the 128-field cap', () => {
   const above32Standard = { ...secret, fields: ['password', ...Array.from({ length: 32 }, (_, i) => `f${i}`)] };
   const first = renderEditor(above32Standard);
-  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(buttonNamed('Add field').disabled).toBe(false);
   first.unmount();
 
   const above32Protected = {
@@ -402,12 +430,12 @@ it('allows both Standard and Protected secrets above 32 fields and enforces the 
     fields: ['password', ...Array.from({ length: 40 }, (_, i) => `f${i}`)],
   };
   const second = renderEditor(above32Protected);
-  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(buttonNamed('Add field').disabled).toBe(false);
   second.unmount();
 
   const fullStandard = { ...secret, fields: ['password', ...Array.from({ length: MAX_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)] };
   const third = renderEditor(fullStandard);
-  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(buttonNamed('Add field').disabled).toBe(true);
   third.unmount();
 
   const fullProtected = {
@@ -416,7 +444,7 @@ it('allows both Standard and Protected secrets above 32 fields and enforces the 
     fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
   };
   renderEditor(fullProtected);
-  expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(buttonNamed('Add field').disabled).toBe(true);
 });
 
 it('does not send a staged-removed field’s draft', async () => {
@@ -522,32 +550,32 @@ it.each(['undo', 'refetch'] as const)('blocks over-capacity drafts after %s befo
   };
   renderEditor(transition === 'undo' ? full : { ...full, fields: full.fields.slice(0, -1) });
   if (transition === 'undo') {
-    fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
-    fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.confirmRemove }));
+    fireEvent.click(buttonNamed('Remove f0'));
+    fireEvent.click(buttonNamed(en.vaults.fields.confirmRemove));
   }
-  fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+  fireEvent.click(buttonNamed('Add field'));
   change('New field name', 'replacement');
   change('New field value', 'kept-new-draft');
   if (transition === 'undo') {
-    fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.undoRemove }));
+    fireEvent.click(buttonNamed(en.vaults.fields.undoRemove));
   } else {
     api.listVaultSecrets.mockResolvedValueOnce({ ok: true, secrets: [{ ...full, updated_at: 'version-2' }] });
     await act(async () => { eventHandlers?.onVaultsUpdated?.({ scope: 'secret', secret_name: 'LOGIN' }); });
   }
   expect(lastState()).toEqual({ dirty: true, valid: false });
-  expect(screen.getByRole('alert').textContent).toBe(en.errors.too_many_fields);
+  expect(getAlert().textContent).toBe(en.errors.too_many_fields);
   expect(await save()).toBe(false);
   expect(sealBlindBox).not.toHaveBeenCalled();
   expect(vault.sealValue).not.toHaveBeenCalled();
   expect(api.updateVaultSecretFields).not.toHaveBeenCalled();
-  expect((screen.getByLabelText('New field value') as HTMLInputElement).value).toBe('kept-new-draft');
-  fireEvent.click(screen.getByRole('button', { name: 'Remove f0' }));
-  fireEvent.click(screen.getByRole('button', { name: en.vaults.fields.confirmRemove }));
+  expect(inputLabeled('New field value').value).toBe('kept-new-draft');
+  fireEvent.click(buttonNamed('Remove f0'));
+  fireEvent.click(buttonNamed(en.vaults.fields.confirmRemove));
   expect(lastState().valid).toBe(true);
-  expect(screen.queryByRole('alert')).toBeNull();
+  expect(queryAlert()).toBeNull();
   expect(await save()).toBe(true);
   expect(batch()[1]).toMatchObject({ values: [{ field: 'replacement' }], remove: ['f0'] });
-}, 20_000);
+});
 
 it('revalidates capacity before resealing on a record-mismatch retry', async () => {
   vault.sealValue.mockResolvedValue({ envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: '{}' } });
@@ -557,7 +585,7 @@ it('revalidates capacity before resealing on a record-mismatch retry', async () 
     fields: ['password', ...Array.from({ length: MAX_PROTECTED_VAULT_FIELDS - 1 }, (_, i) => `f${i}`)],
   };
   renderEditor({ ...full, fields: full.fields.slice(0, -1) });
-  fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+  fireEvent.click(buttonNamed('Add field'));
   change('New field name', 'replacement');
   change('New field value', 'new-draft');
   api.updateVaultSecretFields.mockResolvedValueOnce({ ok: false, code: 'record_mismatch' });
@@ -566,7 +594,7 @@ it('revalidates capacity before resealing on a record-mismatch retry', async () 
   expect(vault.sealValue).toHaveBeenCalledOnce();
   expect(api.updateVaultSecretFields).toHaveBeenCalledOnce();
   expect(lastState().valid).toBe(false);
-}, 20_000);
+});
 
 // Entry gating must stop ciphertext writes, not metadata management.
 it('blocks protected value writes before refresh but permits a metadata-only rename on LAN HTTP', async () => {

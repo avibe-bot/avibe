@@ -657,6 +657,7 @@ def test_v2_oauth_attempt_id_and_credential_removal_ownership():
 
         async with _v2_client_server(
             [
+                ("GET", "/api/provider", lambda _req: web.json_response({"data": [{"id": "openai", "integrationID": "openai"}]})),
                 ("GET", "/api/integration", integrations),
                 ("POST", "/api/integration/openai/connect/oauth", start_oauth),
                 ("GET", "/api/integration/openai/connect/oauth/att_123", poll_oauth),
@@ -714,6 +715,71 @@ def test_continuity_guard_prevents_v2_to_v1_downgrade_and_stale_v1_overwrite():
         v2_server,
         [{"info": {"id": "msg_v1_a", "role": "assistant"}}, {"info": {"id": "msg_v2_b", "role": "assistant"}}],
     )
+
+
+@pytest.mark.parametrize("first_turn", [False, True])
+def test_running_v2_fork_excludes_entire_steered_turn(tmp_path, first_turn, monkeypatch):
+    # A completed assistant step can precede a steer in the same turn.
+    db = tmp_path / "opencode.db"
+    prior = [] if first_turn else ["user", "assistant", "idle"]
+    events = ["model-switched", *prior, "user", "assistant", "user", "assistant"]
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT)")
+        conn.execute("CREATE UNIQUE INDEX by_seq ON session_message(session_id, seq)")
+        conn.execute("CREATE INDEX by_kind ON session_message(session_id, type, seq)")
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('src', ?, ?, ?, ?)",
+            [(i, f"msg_{i}", kind, '{"time":{"completed":1}}' if i == len(events) - 3 else "{}")
+             for i, kind in enumerate(events)],
+        )
+    provider = OpenCodeNativeSessionProvider(str(db))
+    statements = []
+    connection = provider._connect()
+    connection.set_trace_callback(statements.append)
+    monkeypatch.setattr(provider, "_connect", lambda: connection)
+    point = provider.running_fork_point_before_latest_user("src", protocol="v2")
+    connection.close()
+    with sqlite3.connect(db) as conn:
+        reads = [sql for sql in statements if "FROM session_message" in sql]
+        assert reads
+        for sql in reads:
+            plan = " ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+            assert "SEARCH" in plan and "TEMP B-TREE" not in plan, plan
+    assert point.available
+    assert point.empty_history is first_turn
+    assert point.message_id == (None if first_turn else "msg_4")
+
+
+def test_v2_fork_creates_new_child_only_for_confirmed_empty_source(tmp_path):
+    directory = str(tmp_path.resolve())
+    created = []
+
+    async def source(request):
+        return web.json_response({"id": request.match_info["sid"], "location": {"directory": directory}})
+
+    async def fork(request):
+        detail = "Cannot fork empty session: src" if request.match_info["sid"] == "src" else "Invalid fork"
+        return web.json_response({"message": detail}, status=400)
+
+    async def create(request):
+        created.append(await request.json())
+        return web.json_response({"id": "child", "location": {"directory": directory}})
+
+    async def scenario():
+        async with _v2_client_server([
+            ("GET", "/api/session/{sid}", source),
+            ("POST", "/api/session/{sid}/fork", fork),
+            ("POST", "/api/session", create),
+        ]) as (client, _, _):
+            assert (await client.fork_session("src", directory))["id"] == "child"
+            with pytest.raises(RuntimeError, match="Cannot fork empty session"):
+                await client.fork_session("src", directory, message_id="msg_boundary")
+            with pytest.raises(RuntimeError, match="Invalid fork"):
+                await client.fork_session("other", directory)
+        assert created == [{"location": {"directory": directory}}]
+
+    asyncio.run(scenario())
 
 
 def test_offline_v2_native_provider_fork_points_and_v2_unresolved_boundary_refusal(tmp_path, monkeypatch):
@@ -1559,6 +1625,7 @@ def test_stopped_v2_turn_persists_continuity_evidence_across_mid_poll_pre_poll_a
 
             async def abort_session(self, sid, directory):
                 aborted.append(sid)
+                return True
 
             async def mark_run_inactive(self, sid):
                 return None
@@ -1809,8 +1876,15 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
             assert ("oauth_complete", "openai", "att_alias_1") in state["calls"]
             assert ("oauth_cancel", "openai", "att_alias_1") in state["calls"]
 
-            res_sole = await api.delete_opencode_provider_auth_async("openai-alias")
-            assert res_sole["ok"] is True, res_sole
+            # Filtered /api/provider omitting canonical "openai" (which exists in /api/integration)
+            # must still block deleting openai's shared credential via the alias; disconnecting "openai"
+            # directly succeeds.
+            res_filtered_alias = await api.delete_opencode_provider_auth_async("openai-alias")
+            assert res_filtered_alias["ok"] is False, res_filtered_alias
+            assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
+
+            res_direct = await api.delete_opencode_provider_auth_async("openai")
+            assert res_direct["ok"] is True, res_direct
             assert [c["id"] for c in state["credentials"]] == ["cred_anthropic"]
 
             # 2) Shared alias (openai + openai-alias both -> openai): deleting alias MUST NOT revoke shared cred.
@@ -2382,10 +2456,11 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
     options_dual = asyncio.run(api.opencode_options_async("/tmp/workspace"))
     assert [p["id"] for p in options_dual["data"]["models"]["providers"]] == ["openai"]
 
-    # 2) Post-disconnect on V2: empty V2 connections + inactive V2 DB ignores stale auth.json.
+    # 2) Post-disconnect on V2: native disconnect deletes the credential row;
+    # empty V2 connections + empty V2 DB ignores stale auth.json.
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("UPDATE credential SET active = 0")
+        conn.execute("DELETE FROM credential")
         conn.commit()
     finally:
         conn.close()
@@ -2432,12 +2507,15 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
     monkeypatch.setattr(api, "detect_cli_async", _fake_detect_cli_async)
     monkeypatch.setattr(internal_client, "backend_application", _fake_backend_application)
     monkeypatch.setattr("core.backend_restart.pending_native_backends", lambda *_a, **_k: set())
-    monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": True})
+    monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": True})
 
     # Re-enable V2 OAuth briefly to verify dual-state Readiness picks V2 subscription over stale V1 api_key.
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("UPDATE credential SET active = 1")
+        conn.execute(
+            "INSERT INTO credential (id, integration_id, connector_id, method_id, active) "
+            "VALUES ('cred_oauth_1', 'openai', 'chatgpt-oauth', 'chatgpt-oauth', 1)"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2446,7 +2524,7 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
 
     conn = sqlite3.connect(db_path)
     try:
-        conn.execute("UPDATE credential SET active = 0")
+        conn.execute("DELETE FROM credential")
         conn.commit()
     finally:
         conn.close()

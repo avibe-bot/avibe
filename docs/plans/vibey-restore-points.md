@@ -127,6 +127,8 @@ no return operation can be dispatched on B1. This is not the B2 end-to-end gate.
 
 ## Conversation reads and the return route (B2–B3)
 
+Web refusals keep `code` and may add a fixed English `message` for Agents; `feature_off` also names the `switch` (`restore-points`).
+
 `POST /api/sessions/{session_id}/restore-points/return` accepts only
 `{"point_id":"…","save_present":true}` (or an explicit `false`). It uses the
 same Owner, Experimental and Vibey checks as create. The Web handler and the

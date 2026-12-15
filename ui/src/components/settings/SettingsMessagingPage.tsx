@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Bot, HelpCircle, MessageSquare, Radio, Send, Sparkles, Type } from 'lucide-react';
+import { ArrowRight, Bot, HelpCircle, MessageSquare, Radio, Send, Sparkles, Type, Zap } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -374,6 +374,36 @@ export const SettingsMessagingPage: React.FC = () => {
                 { ...config, show_duration: !config.show_duration },
                 { show_duration: !config.show_duration },
               )}
+            />
+          }
+        />
+      </SettingsPanel>
+
+      {/* ``ui.steer_session_messages``: how the composer's message to a working Session is delivered.
+          An instance setting: a role that manages the instance changes it (Owner, Member); everyone reads it. */}
+      <SettingsPanel
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Zap className="size-3.5 text-gold-ink" />
+            {t('settings.messagingSendTitle')}
+          </span>
+        }
+        description={t('settings.messagingSendDescription')}
+      >
+        <SettingsRow
+          title={t('dashboard.steerSessionMessages')}
+          description={t('dashboard.steerSessionMessagesHint')}
+          control={
+            <ToggleSwitch
+              enabled={config.ui?.steer_session_messages === true}
+              disabled={!canManageInstance}
+              onClick={() => {
+                const next = config.ui?.steer_session_messages !== true;
+                void persist(
+                  { ...config, ui: { ...(config.ui || {}), steer_session_messages: next } },
+                  { ui: { steer_session_messages: next } },
+                );
+              }}
             />
           }
         />

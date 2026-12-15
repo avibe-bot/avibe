@@ -31,7 +31,12 @@ from vibe.opencode_config import get_opencode_auth_path, parse_jsonc_object
 from .caller_context import PLUGIN_FILENAME, PLUGIN_SOURCE
 from .client_manager import _binary_identity, _digest
 from .server import generation_records_dir
-from .v2_client import PROTOCOL_V2, read_v2_credential_metadata_sync, v2_generation_plugin_dir
+from .v2_client import (
+    PROTOCOL_V2,
+    OpenCodeV2CredentialReadError,
+    read_v2_credential_metadata_sync,
+    v2_generation_plugin_dir,
+)
 
 # These native providers have a simple environment API-key credential. Do not
 # infer a provider from an arbitrary *_TOKEN, a helper or a cloud SDK profile.
@@ -107,7 +112,11 @@ def _profile(env: Mapping[str, str]):
     if any(k.startswith("OPENCODE_") and k != "OPENCODE_API_KEY" and v for k, v in env.items()):
         raise ValueError("alternate OpenCode profile")
     home, conf, auth = _roots(env)
-    if any(row.get("active") for row in read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db")):
+    try:
+        v2_rows = read_v2_credential_metadata_sync(db_path=auth.parent / "opencode.db", strict=True)
+    except OpenCodeV2CredentialReadError as exc:
+        raise ValueError("unreadable OpenCode V2 credential metadata") from exc
+    if any(row.get("active") for row in v2_rows):
         raise ValueError("no stable native credential")
     credentials, revision = _credentials(auth)
     # Include endpoint, organization, project, etc. from the same provider

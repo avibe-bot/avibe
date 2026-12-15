@@ -64,6 +64,7 @@ const native = vi.hoisted(() => ({
   notify: vi.fn(),
   selection: vi.fn(),
   permission: vi.fn(),
+  android: vi.fn(() => false),
   capture: vi.fn(() => false),
   prepare: vi.fn(async () => true),
   keepAwake: vi.fn(async (_enabled: boolean) => true),
@@ -144,6 +145,7 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeHapticNotify: native.notify,
   nativeHapticSelection: native.selection,
   nativeVoicePermission: native.permission,
+  isAndroidNativeShell: native.android,
   hasNativeVoiceCapture: native.capture,
   nativeVoiceCapturePrepare: native.prepare,
   nativeVoiceCaptureKeepAwake: native.keepAwake,
@@ -239,6 +241,7 @@ beforeEach(() => {
   native.selection.mockReset().mockResolvedValue(true);
   native.permission.mockReset().mockResolvedValue(null);
   native.capture.mockReset().mockReturnValue(false);
+  native.android.mockReset().mockReturnValue(false);
   native.prepare.mockReset().mockResolvedValue(true);
   native.hold.mockReset().mockReturnValue(false);
   native.surfaces.mockReset().mockResolvedValue('ok');
@@ -1599,6 +1602,17 @@ describe('useHoldToTalk', () => {
     expect(native.permission).toHaveBeenCalled();
     expect(navigator.permissions.query).not.toHaveBeenCalled();
     expect(pipeline.takes).toHaveLength(1);
+  });
+
+  it('lets Android’s recorder own the first hold and its permission prompt', async () => {
+    native.android.mockReturnValue(true);
+    native.capture.mockReturnValue(true);
+    native.permission.mockResolvedValue('prompt');
+    const el = await mount();
+    await holdFor(el);
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toBe(true);
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
   });
 
   it('says the system is asking when its alert takes the press before the microphone opens', async () => {

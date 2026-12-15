@@ -1,12 +1,14 @@
 """Regression tests for the Settings → Backends API-key masker.
 
-Pins the masked-preview format that the Codex and Claude provider pages
+Pins the masked-preview format that the OpenCode, Codex and Claude provider pages
 display in place of the stored API key. The full plaintext key must never
 leak into the response; only the leading prefix (e.g. ``sk-proj-``,
 ``sk-ant-``) plus the trailing four characters survive the mask.
 """
 
 from __future__ import annotations
+
+import pytest
 
 from vibe.api import _mask_api_key
 
@@ -54,3 +56,18 @@ def test_mask_never_leaks_plaintext_middle() -> None:
     assert result is not None
     assert "MIDDLE" not in result
     assert "MUSTNOTLEAK" not in result
+
+
+@pytest.mark.parametrize(
+    ("key", "preview"),
+    [
+        ("x", "••••••"),
+        (" abc4 ", "••••••"),
+        ("1234567", "••••••"),
+        ("abcdefghijklm-1234", "••••••1234"),
+        ("abcdefghijklm-123", "••••••-123"),
+        ("sk-abcdefghijklm-1234", "sk-•••••••••1234"),
+    ],
+)
+def test_preview_bounds_short_keys_and_late_dashes(key: str, preview: str) -> None:
+    assert _mask_api_key(key) == preview

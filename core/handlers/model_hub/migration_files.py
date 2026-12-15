@@ -574,18 +574,25 @@ def plan_native_cleanup(
         shell_values = dict(pair for item in items for pair in item.shell_values)
 
         absent = object()
-        # A key is carried per file and vendor it was read from: equal bytes
-        # read elsewhere never authorize removing this copy.
-        carried_opencode = {
+        # A key is carried per file, section, and vendor it was read from:
+        # equal bytes read elsewhere never authorize removing this copy.
+        carried_opencode_auth = {
             (str(Path(source).absolute()), item.vendor, item.secret.strip())
             for item in items if item.backend == "opencode" and item.secret
             for source in item.source_paths
         }
+        carried_opencode_section = {
+            (str(Path(source).absolute()), section, item.vendor, item.secret.strip())
+            for item in items if item.backend == "opencode" and item.secret
+            for source, section in item.opencode_locations
+        }
 
-        def opencode_carried(path: Path, vendor: str, value: object) -> bool:
-            return isinstance(value, str) and (
-                str(path.absolute()), vendor, value.strip(),
-            ) in carried_opencode
+        def opencode_carried(path: Path, vendor: str, value: object, section: str | None = None) -> bool:
+            if not isinstance(value, str):
+                return False
+            if section is not None:
+                return (str(path.absolute()), section, vendor, value.strip()) in carried_opencode_section
+            return (str(path.absolute()), vendor, value.strip()) in carried_opencode_auth
 
         def auth_entry_retained(vendor: str, entry: object) -> bool:
             # An entry the Hub could not carry (OAuth, a key outside the
@@ -600,26 +607,50 @@ def plan_native_cleanup(
 
         native_auth = read_native_config(opencode_auth_path(home)) or {}
         retained_auth = {
-            vendor for vendor in vendors if auth_entry_retained(vendor, native_auth.get(vendor, absent))
+            ("provider", vendor) for vendor in vendors
+            if auth_entry_retained(vendor, native_auth.get(vendor, absent))
+        }
+        from modules.agents.opencode.v2_client import (
+            OpenCodeV2CredentialReadError,
+            read_v2_credential_metadata_sync,
+        )
+
+        v2_db_path = opencode_auth_path(home).parent / "opencode.db"
+        try:
+            for row in read_v2_credential_metadata_sync(db_path=v2_db_path, strict=True):
+                iid = str(row.get("integration_id") or "").strip()
+                if iid in vendors and row.get("active", True):
+                    retained_auth.add(("providers", iid))
+        except OpenCodeV2CredentialReadError:
+            for vendor in vendors:
+                retained_auth.add(("providers", vendor))
+
+        # References a selected row read: bound to its saved assignment and
+        # section, or proved empty before it selected the auth.json fallback.
+        carried_references_section = {
+            (str(Path(source).absolute()), section, item.vendor, name)
+            for item in items if item.backend == "opencode"
+            for source, section in item.opencode_locations
+            for name in item.shell_variables
         }
 
-        # References a selected row read: bound to its saved assignment, or
-        # proved empty before it selected the auth.json fallback. Any other
-        # reference (unresolved, or never scanned into a selection) stays.
-        carried_references = {
-            name for item in items if item.backend == "opencode" for name in item.shell_variables
+        # Namespace is part of cleanup consent even if the key bytes and
+        # provider id match a different endpoint in the very same file.
+        selected_locations = {
+            (Path(source).absolute(), section, item.vendor)
+            for item in items for source, section in item.opencode_locations
         }
 
-        def api_key_retained(path: Path, vendor: str, value: object) -> bool:
-            if not value or opencode_carried(path, vendor, value):
+        def api_key_retained(path: Path, section: str, vendor: str, value: object) -> bool:
+            if not value or opencode_carried(path, vendor, value, section=section):
                 return False
             return not (
                 isinstance(value, str)
                 and value.startswith("{env:") and value.endswith("}")
-                and value[5:-1] in carried_references
+                and (str(path.absolute()), section, vendor, value[5:-1]) in carried_references_section
                 and (
                     not shell_values.get(value[5:-1])
-                    or shell_values[value[5:-1]].strip() in selected_by_backend.get("opencode", set())
+                    or opencode_carried(path, vendor, shell_values[value[5:-1]], section=section)
                 )
             )
 
@@ -644,9 +675,9 @@ def plan_native_cleanup(
                     has_top_headers = bool(block_key == "providers" and provider.get("headers"))
                     if has_top_headers or (
                         isinstance(options, dict)
-                        and (options.get("headers") or api_key_retained(path, vendor, options.get("apiKey")))
+                        and (options.get("headers") or api_key_retained(path, block_key, vendor, options.get("apiKey")))
                     ):
-                        retained_auth.add(vendor)
+                        retained_auth.add((block_key, vendor))
 
         def clear_providers(path: Path, payload: dict) -> None:
             for block_key, settings_key in (("provider", "options"), ("providers", "settings")):
@@ -656,17 +687,19 @@ def plan_native_cleanup(
                 if not isinstance(providers, dict):
                     raise TakeoverStateError("native configuration cannot be parsed")
                 for vendor in vendors:
+                    if (path.absolute(), block_key, vendor) not in selected_locations:
+                        continue
                     provider = providers.get(vendor)
                     if not isinstance(provider, dict):
                         continue
                     options = provider.get(settings_key)
                     if isinstance(options, dict):
-                        if api_key_retained(path, vendor, options.get("apiKey")):
+                        if api_key_retained(path, block_key, vendor, options.get("apiKey")):
                             continue
                         options.pop("apiKey", None)
-                        if vendor not in retained_auth:
-                            # A retained same-vendor credential, in auth.json or in
-                            # any layer's config, keeps its endpoint.
+                        if (block_key, vendor) not in retained_auth:
+                            # Retained credentials keep their own namespace's
+                            # endpoint. auth.json belongs only to V1.
                             options.pop("baseURL", None)
                         if not options:
                             provider.pop(settings_key, None)
