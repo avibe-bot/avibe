@@ -1064,8 +1064,8 @@ def _experimental_context_switch_enabled() -> bool:
 
     Reads ``state_meta`` directly through a lazy stdlib ``sqlite3`` import in
     read-only mode so module import stays sqlite-free, catalog resolution avoids
-    heavy ORM imports, never creates or mutates disk state, and fails closed on
-    missing, unreadable, or damaged databases.
+    heavy ORM imports, never creates a database or changes database state, and
+    fails closed on missing, unreadable, or damaged databases.
     """
     try:
         db_path = paths.get_sqlite_state_path()
