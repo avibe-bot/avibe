@@ -2089,7 +2089,10 @@ def test_legacy_lookup_reads_wal_by_primary_key_in_the_requested_session(tmp_pat
 
 @pytest.mark.parametrize(
     "case",
-    ["accepted_unpublished", "notice_refused", "failed_baseline", "old_empty_baseline", "accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof"],
+    [
+        "accepted_unpublished", "notice_refused", "post_result_read", "failed_result", "failed_baseline",
+        "old_empty_baseline", "accepted_v1_steer", "unresolved_v1_steer", "unknown_writer_no_start_proof",
+    ],
 )
 def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_replay(
     case: str,
@@ -2100,7 +2103,7 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
     """A migrated start and each follow-up require their own identity, even without a writer marker."""
 
     session_turns, _other, engine, _engine_b, _starts = managers
-    unpublished = case in {"accepted_unpublished", "notice_refused"}
+    unpublished = case in {"accepted_unpublished", "notice_refused", "post_result_read", "failed_result"}
     session_id = "ses_fsm"
     turn_id = f"turn_r3_v1_on_v2_{case}"
     oc_sid = f"oc_r3_v1_{case}"
@@ -2187,11 +2190,25 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
             if case != "unknown_writer_no_start_proof":
                 _complete_on_emit(h, session_turns, turn_id)
             if unpublished:
-                # A lost cleanup write must not replay either visible output.
-                remove = h.sessions.remove_active_poll
-                def fail_delete(_sid):
-                    raise OSError("cleanup busy")
-                h.sessions.remove_active_poll = fail_delete
+                if case == "post_result_read":
+                    read = h.agent._read_durable_turn_status
+
+                    async def fail_after_result(tid):
+                        if h.results_emitted:
+                            h.agent._read_durable_turn_status = read
+                            raise OSError("database is locked")
+                        return await read(tid)
+
+                    h.agent._read_durable_turn_status = fail_after_result
+                elif case == "failed_result":
+                    emit = h.agent.emit_result_message
+                    h.agent.emit_result_message = AsyncMock(side_effect=OSError("send failed"))
+                else:
+                    # A lost cleanup write must not replay either visible output.
+                    remove = h.sessions.remove_active_poll
+                    def fail_delete(_sid):
+                        raise OSError("cleanup busy")
+                    h.sessions.remove_active_poll = fail_delete
                 order = []
                 async def deliver(_controller, _context, event):
                     h.outputs_emitted.append(event)
@@ -2200,7 +2217,11 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
                 monkeypatch.setattr(agent_mod, "emit_output", deliver)
                 assert await h.agent.restore_active_polls() == 0
                 assert not h.removed and oc_sid in h.agent._polls_awaiting_restore
-                h.sessions.remove_active_poll = remove
+                if case == "failed_result":
+                    assert not h.results_emitted and not h.outputs_emitted
+                    h.agent.emit_result_message = emit
+                elif case != "post_result_read":
+                    h.sessions.remove_active_poll = remove
             assert await h.agent.restore_active_polls() == 0
             if case != "unknown_writer_no_start_proof":
                 assert [txt for txt, _ in h.results_emitted] == ["V1_COMPLETED_REPLY"]

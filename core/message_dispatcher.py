@@ -3749,9 +3749,10 @@ class ConsolidatedMessageDispatcher:
                 return None
             if delivery is not None:
                 delivery.send_returned = True
-                delivery.delivered_id = message_id
-            # Record only once delivered (avibe always, via SSE) so a failed
-            # IM send isn't stored as if the user received it.
+                # Web mints a stream ID even with no subscriber. Only an
+                # external transport can acknowledge delivery at this point.
+                delivery.delivered_id = None if persists_without_delivery else message_id
+            # Mirror accepted IM sends and always try to save Web notifications.
             if persists_without_delivery or message_id is not None:
                 persist_errors: list[BaseException] = []
                 persisted_notify = await persist_agent_message(
@@ -3766,12 +3767,12 @@ class ConsolidatedMessageDispatcher:
                 )
                 if delivery is not None:
                     delivery.persisted_row = persisted_notify
-                    if persisted_notify is None and persist_errors:
-                        delivery.error = persist_errors[0]
+                    if persisted_notify is None and (persist_errors or persists_without_delivery):
+                        delivery.error = persist_errors[0] if persist_errors else RuntimeError(
+                            "Web notification returned without a persisted receipt"
+                        )
                         delivery.error_stage = STAGE_PERSIST
-            # Live SSE turn stream for the web Chat page (no-op for IM/CLI). Past
-            # this point the message is delivered; a failure here is recorded for
-            # diagnosis and must not be read as a delivery failure.
+            # Keep the original stream identity independent of the receipt.
             try:
                 await _stream_chunk(
                     self.controller, context, text=notify_text, message_id=message_id, kind="notify"
@@ -3781,6 +3782,8 @@ class ConsolidatedMessageDispatcher:
                 if delivery is not None:
                     delivery.error = err
                     delivery.error_stage = STAGE_STREAM
+            if persists_without_delivery:
+                return (persisted_notify or {}).get("id")
             return message_id
 
         if visible_output_type:
