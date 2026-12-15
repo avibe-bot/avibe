@@ -444,7 +444,7 @@
       "cliBody": "在 Linux 或服务器的终端里运行。Mac 和 Windows 电脑请从 avibe.bot 下载 Avibe 桌面应用。",
       "stepInstall": "1. 安装并完成设置",
       "installCommand": "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'",
-      "stepPair": "2. 用同一账号登录，并绑定那台电脑",
+      "stepPair": "2. 登录并绑定那台电脑",
       "pairCommand": "vibe remote",
       "pairBody": "按终端提示登录相同的 avibe.bot 账号，完成绑定后回到手机刷新。",
       "guide": "安装指南"
