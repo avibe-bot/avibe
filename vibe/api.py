@@ -18677,7 +18677,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     result["catalog_refresh"] = await _refresh_opencode_provider_catalog_async(pid)
     return _attach_opencode_replaced_sign_in_notice(
         result,
-        earlier_sign_in_removed=bool(api_key) and result.get("earlier_sign_in_removed") is True,
+        earlier_sign_in_removed=result.get("earlier_sign_in_removed") is True,
         restart=result.get("restart"),
     )
 

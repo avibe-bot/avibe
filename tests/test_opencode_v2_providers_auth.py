@@ -1984,6 +1984,38 @@ async def test_r4_hidden_owner_missing_from_api_config_and_unreadable_project_an
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("login", "removed", "restart", "notice"),
+    [
+        ({"type": "api", "key": "other"}, True, {"ok": True}, True),
+        ({"type": "oauth"}, True, {"ok": True}, True),
+        ({"type": "api", "key": "stored"}, True, {"ok": True}, False),
+        ({"type": "oauth"}, False, {"ok": True}, False),
+        ({"type": "oauth"}, True, {"ok": True, "apply_on_next_start": True}, False),
+        ({"type": "oauth"}, True, {"ok": False}, False),
+    ],
+)
+async def test_v1_url_edit_reports_only_removal_of_a_distinct_login_after_refresh(
+    monkeypatch, tmp_path, login, removed, restart, notice,
+):
+    # A config key can coexist with a different login. Testing only the
+    # auth.json-only move missed the notice suppressed by an empty key field.
+    server = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=removed))
+    _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version="1.19.6", enabled=True, legacy_auth={"groq": login}, server=server,
+    )
+    opencode_config.upsert_opencode_provider_api_key("groq", "stored")
+    monkeypatch.setattr(api, "restart_backend", lambda _backend: restart)
+
+    result = await api.save_opencode_provider_auth_async("groq", {"base_url": "https://relay.example/v1"})
+
+    assert result["ok"]
+    server.remove_provider_auth.assert_awaited_once_with("groq")
+    assert bool(result.get("earlier_sign_in_removed")) is notice
+    assert bool(result.get("message")) is notice
+
+
+@pytest.mark.asyncio
 async def test_r5_key_replacement_reports_earlier_sign_in_removed_only_when_actually_removed_and_applied(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1993,7 +2025,7 @@ async def test_r5_key_replacement_reports_earlier_sign_in_removed_only_when_actu
        AND backend refresh succeeded without deferred apply_on_next_start.
     2) V1 OpenCodeServerManager.remove_provider_auth returns True on 200/204 and False on 404.
     3) False-success cases (remove returned False, shared integration skip, deferred restart,
-       failed restart, URL-only save, no prior login) never claim removal.
+       failed restart, same-key move, no prior login) never claim removal.
     Regression: PR #5520 comment 7725388590 item 1.
     Gap: Previously _save_opencode_provider_auth_async discarded remove_provider_auth's return
     value and neither public save endpoint reported when an earlier sign-in was removed.
