@@ -9,6 +9,7 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional
 
@@ -362,6 +363,12 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
 
 
 @dataclass(frozen=True)
+class QuotaNotice:
+    source: str
+    reset_at: datetime | None = None
+
+
+@dataclass(frozen=True)
 class TurnOutcomeProjectionInput:
     outcome: str
     discriminator: str
@@ -379,6 +386,7 @@ class TurnOutcomeProjectionInput:
     passthrough_model: str | None = None
     refused_sources: tuple[str, ...] = ()
     unavailable_model: str | None = None
+    quota_notice: QuotaNotice | None = None
 
 
 def turn_outcome_failing_source_id(projection: TurnOutcomeProjectionInput) -> str | None:
@@ -714,6 +722,11 @@ def project_turn_outcome_copy(
     """Project copy from the recorded outcome and its sole matrix discriminator."""
 
     rule = _turn_outcome_rule(projection)
+    quota = projection.quota_notice
+    if quota is not None:
+        if quota.reset_at is None:
+            return TurnOutcomeCopy("modelHub.recovery.quota", {"source": quota.source})
+        return TurnOutcomeCopy("modelHub.recovery.quota_reset", {"source": quota.source, "reset_at": quota.reset_at})
     copy_keys = dict(rule.copy_keys)
     variant = _turn_outcome_variant(projection, rule)
     if variant not in copy_keys:
@@ -750,6 +763,16 @@ def render_turn_outcome_copy(
     copy = project_turn_outcome_copy(projection)
     if copy is None:
         return None
+    if projection.quota_notice is not None:
+        # The notice replaces the entire ending, including any upstream diagnostic.
+        quota = projection.quota_notice
+        if quota.reset_at is None:
+            return i18n_t(copy.key, language, source=quota.source)
+        local = quota.reset_at.astimezone()
+        return i18n_t(
+            copy.key, language, month=local.month if language == "zh" else local.strftime("%b"),
+            day=local.day, time=local.strftime("%H:%M"), source=quota.source,
+        )
     rule = _turn_outcome_rule(projection)
     if projection.passthrough_model and rule.passthrough_model_key is not None:
         # The actionable summary stays short. Attempt statuses, source names and

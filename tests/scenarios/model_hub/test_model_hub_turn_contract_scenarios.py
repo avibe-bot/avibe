@@ -298,6 +298,7 @@ def test_mh_turn_takeover_is_silent_and_provenance_names_the_serving_hop(tmp_pat
     router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
 
     exhausted_first = source("src_exhausted01", [menu_model])
+    exhausted_first.display_name = "Primary"
     exhausted_last = source("src_exhausted02", [menu_model])
     exhausted_store = MemoryModelHubStore(
         config_with_sources(
@@ -394,7 +395,7 @@ def test_mh_turn_takeover_is_silent_and_provenance_names_the_serving_hop(tmp_pat
         "error": {
             "type": "model_hub_recovery_exhausted",
             "code": "model_hub_recovery_exhausted",
-            "message": "Automatic recovery has ended. Try again or choose another model.",
+            "message": "Primary quota used up.",
             "cause": "quota_exhausted",
         },
     }

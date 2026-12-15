@@ -1525,6 +1525,8 @@
       "waiting": "Waiting to retry the model request in about {seconds}s",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
+      "quota": "{source} quota used up.",
+      "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {
