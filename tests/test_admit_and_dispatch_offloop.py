@@ -1,0 +1,827 @@
+"""Focused tests for offloading _admit_p1, _admit_p3, _promote_fifo_head, and _dispatch_async SQLite writes."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from core import internal_server
+from core.controller import Controller
+from core.runtime_activation import RuntimeActivationRegistry, RuntimeActivationResolution
+from core.services.agent_steering import SteerOutcome, result as steer_result
+from core.session_turns import DeliveryRequest, SessionTurnManager
+from modules.agents.service import AgentService
+from modules.agents.vibey.agent import VibeyAgent
+from modules.im import MessageContext
+from storage import loop_writers, message_deliveries as delivery_store, workbench_sessions_service
+from storage.agent_session_rows import create_agent_session_row, reserve_write_lock
+from storage.db import dispose_cached_sqlite_engines, get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from storage.settings_service import upsert_scope
+
+
+@pytest.fixture
+def isolated_admit_census(monkeypatch, tmp_path: Path):
+    """Prepare an isolated SQLite DB and bind loop_writers census to the test asyncio loop thread."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    dispose_cached_sqlite_engines()
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        conn.exec_driver_sql("SELECT 1").scalar_one()
+
+    monkeypatch.setattr(loop_writers, "_totals", {})
+    monkeypatch.setattr(loop_writers, "_changed_since_summary", False)
+    monkeypatch.setattr(loop_writers, "_last_summary_at", float("inf"))
+    monkeypatch.setattr(loop_writers, "_loop_thread", None)
+    loop_writers.bind_loop_thread()
+    try:
+        yield tmp_path, engine
+    finally:
+        loop_writers.unbind_loop_thread()
+        dispose_cached_sqlite_engines()
+
+
+def _seed_session(
+    engine,
+    session_id: str,
+    *,
+    backend: str = "codex",
+    workdir: str = "/tmp",
+    scope_id: str | None = None,
+) -> None:
+    with engine.begin() as conn:
+        create_agent_session_row(
+            conn,
+            session_id=session_id,
+            scope_id=scope_id,
+            session_anchor=f"anchor-{session_id}",
+            agent_backend=backend,
+            agent_variant=backend,
+            workdir=workdir,
+        )
+
+
+def _minimal_controller() -> Controller:
+    ctrl = Controller.__new__(Controller)
+    ctrl.runtime_work_supervisor = None
+    ctrl._agent_status_seq_lock = threading.Lock()
+    ctrl._agent_status_seq = {}
+    ctrl._agent_status_inflight = {}
+    ctrl._pending_session_binds = {}
+    ctrl.config = SimpleNamespace(language="en")
+    ctrl.command_handler = SimpleNamespace(handle_stop=AsyncMock(return_value=True))
+    return ctrl
+
+
+def _context(session_id: str, *, backend: str = "codex") -> MessageContext:
+    return MessageContext(
+        user_id="U_admit_perf",
+        channel_id=session_id,
+        platform="avibe",
+        platform_specific={
+            "workbench_session_id": session_id,
+            "agent_session_id": session_id,
+            "agent_session_target": {
+                "id": session_id,
+                "agent_backend": backend,
+                "session_anchor": f"anchor-{session_id}",
+            },
+        },
+    )
+
+
+def _make_manager(
+    ctrl: Controller,
+    *,
+    backend: str = "codex",
+    with_activation: bool = False,
+) -> tuple[SessionTurnManager, RuntimeActivationRegistry | None, object | None]:
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend=backend))
+    ctrl.session_turns = manager
+    registry: RuntimeActivationRegistry | None = None
+    identity = None
+    if with_activation:
+        registry = RuntimeActivationRegistry()
+        registry.bind_loop_thread()
+        identity = registry.attach(backend, f"resource-{backend}")
+        ctrl.runtime_activation = registry
+    agent_service = AgentService(ctrl, activation_registry=registry)
+    if with_activation:
+        agent_service.runtime_activation_identity_for_session_binding = (
+            lambda *_args, **_kwargs: RuntimeActivationResolution(
+                authoritative=True,
+                identity=identity,
+            )
+        )
+    ctrl.agent_service = agent_service
+    ctrl.register_turn_sink = manager.register_turn_sink
+    ctrl.get_turn_sink = manager.get_turn_sink
+    ctrl.pop_turn_sink = manager.pop_turn_sink
+    return manager, registry, identity
+
+
+def _reserve_delivery(
+    engine,
+    *,
+    session_id: str,
+    scope_id: str | None,
+    text: str,
+    priority: str = "p1",
+    state: str = "reserved",
+) -> dict:
+    with engine.begin() as conn:
+        delivery_id = delivery_store.new_delivery_id()
+        return delivery_store.insert_delivery(
+            conn,
+            delivery_id=delivery_id,
+            session_id=session_id,
+            priority=priority,
+            state=state,
+            snapshot=delivery_store.message_snapshot(
+                scope_id=scope_id,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="user",
+                message_type="user",
+                text=text,
+            ),
+            dispatch_text=text,
+            history_event={"kind": "reserve", "priority": priority, "state": state},
+        )
+
+
+def test_admit_p1_and_p3_with_live_activation_generation_record_zero_loop_writes(
+    isolated_admit_census,
+    monkeypatch,
+    caplog,
+) -> None:
+    """_admit_p1 (fresh start, active steer, pending steer) and _admit_p3 (fresh start, queued)
+    must record ZERO controller-loop SQLite writes even with a live RuntimeActivationRegistry
+    generation attached, and never log an off-loop boundary error."""
+    tmp_path, engine = isolated_admit_census
+    _seed_session(engine, "ses_p1_live", backend="codex", workdir=str(tmp_path))
+    _seed_session(engine, "ses_p3_live", backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    async def _accept_steer(_backend, _req):
+        return steer_result(SteerOutcome.ACCEPTED, reason="steered")
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+    monkeypatch.setattr(manager, "_attempt_steer", _accept_steer)
+
+    with caplog.at_level(logging.ERROR, logger="core.runtime_activation"):
+        loop_writers._totals.clear()
+
+        async def _exercise() -> None:
+            # 1. _admit_p1 fresh turn start with live activation identity (previously took sync hold_if_current!)
+            p1_start = await manager.deliver(
+                DeliveryRequest(session_id="ses_p1_live", priority="p1", content="p1 first"),
+                context=_context("ses_p1_live", backend="codex"),
+            )
+            assert p1_start.state == "claimed"
+            assert p1_start.turn_id
+            assert started_turns == [p1_start.turn_id]
+
+            # 2. _admit_p1 onto starting turn -> _observe_active_delivery_turn_async binds native -> active steer
+            p1_steer = await manager.deliver(
+                DeliveryRequest(session_id="ses_p1_live", priority="p1", content="p1 steer"),
+                context=_context("ses_p1_live", backend="codex"),
+            )
+            assert p1_steer.state == "accepted"
+
+            # 3. _admit_p3 queued behind active turn
+            p3_queued = await manager.deliver(
+                DeliveryRequest(session_id="ses_p1_live", priority="p3", content="p3 queued"),
+                context=_context("ses_p1_live", backend="codex"),
+            )
+            assert p3_queued.state == "queued"
+
+            # 4. _admit_p3 fresh turn start on an idle session with live activation identity
+            p3_start = await manager.deliver(
+                DeliveryRequest(session_id="ses_p3_live", priority="p3", content="p3 first"),
+                context=_context("ses_p3_live", backend="codex"),
+            )
+            assert p3_start.state == "claimed"
+            assert p3_start.turn_id
+            assert started_turns[-1] == p3_start.turn_id
+
+            # 5. _admit_p1 pending steer when active identity is not yet available
+            manager._active_identity = lambda _b, _s, _tid: None
+            p1_pending = await manager.deliver(
+                DeliveryRequest(session_id="ses_p3_live", priority="p1", content="p1 pending"),
+                context=_context("ses_p3_live", backend="codex"),
+            )
+            assert p1_pending.state == "pending_steer"
+
+        asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during _admit_p1/_admit_p3: {loop_writers._totals}"
+    assert "off the controller loop" not in caplog.text
+
+    # Positive control: a real synchronous write on the loop thread IS recorded by loop_writers.
+    with engine.begin() as conn:
+        reserve_write_lock(conn)
+    assert loop_writers._totals, "Positive control expected loop_writers to record a sync loop write"
+
+
+def test_promote_fifo_head_start_and_steer_record_zero_loop_writes(
+    isolated_admit_census,
+    monkeypatch,
+    caplog,
+) -> None:
+    """_promote_fifo_head (via empty P1 / send_now) must record ZERO controller-loop SQLite writes
+    both when promoting a queued head into a fresh Turn (with live activation identity) and when
+    steering an active Turn."""
+    tmp_path, engine = isolated_admit_census
+    _seed_session(engine, "ses_fifo_start", backend="codex", workdir=str(tmp_path))
+    _seed_session(engine, "ses_fifo_steer", backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    async def _accept_steer(_backend, _req):
+        return steer_result(SteerOutcome.ACCEPTED, reason="steered")
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+    monkeypatch.setattr(manager, "_attempt_steer", _accept_steer)
+
+    queued_idle = _reserve_delivery(
+        engine,
+        session_id="ses_fifo_start",
+        scope_id=None,
+        text="promote idle head",
+        priority="p3",
+        state="queued",
+    )
+
+    with caplog.at_level(logging.ERROR, logger="core.runtime_activation"):
+        loop_writers._totals.clear()
+
+        async def _exercise() -> None:
+            # 1. Promote queued head on idle session -> claims & starts a fresh Turn off-loop
+            promoted = await manager.deliver(
+                DeliveryRequest(
+                    session_id="ses_fifo_start",
+                    priority="p1",
+                    content=None,
+                    expected_delivery_id=str(queued_idle["id"]),
+                ),
+                context=_context("ses_fifo_start", backend="codex"),
+            )
+            assert promoted.state == "claimed"
+            assert promoted.turn_id
+            assert started_turns == [promoted.turn_id]
+
+            # 2. Start an active turn on ses_fifo_steer, queue a P3 delivery, then promote via send_now
+            first = await manager.deliver(
+                DeliveryRequest(session_id="ses_fifo_steer", priority="p1", content="running"),
+                context=_context("ses_fifo_steer", backend="codex"),
+            )
+            assert first.state == "claimed" and first.turn_id
+            queued_busy = await manager.deliver(
+                DeliveryRequest(session_id="ses_fifo_steer", priority="p3", content="promote to steer"),
+                context=_context("ses_fifo_steer", backend="codex"),
+            )
+            assert queued_busy.state == "queued"
+
+            send_now_res = await manager.send_now(
+                "ses_fifo_steer",
+                expected_delivery_id=str(queued_busy.delivery_id),
+            )
+            assert send_now_res["ok"] is True
+            assert send_now_res["status"] == "accepted"
+
+        asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during _promote_fifo_head: {loop_writers._totals}"
+    assert "off the controller loop" not in caplog.text
+
+
+def test_dispatch_async_active_queued_and_archived_record_zero_loop_writes(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """POST /internal/dispatch_async must record ZERO controller-loop SQLite writes across:
+    active fresh start, busy queued admission, and archived-session reserved-delivery retirement."""
+    tmp_path, engine = isolated_admit_census
+    with engine.begin() as conn:
+        scope_id = upsert_scope(
+            conn,
+            platform="avibe",
+            scope_type="project",
+            native_id="proj_dispatch_offloop",
+            now="2026-12-15T14:00:00Z",
+        )
+    _seed_session(engine, "ses_disp_active", backend="codex", workdir=str(tmp_path), scope_id=scope_id)
+    _seed_session(engine, "ses_disp_arch", backend="codex", workdir=str(tmp_path), scope_id=scope_id)
+
+    d_start = _reserve_delivery(engine, session_id="ses_disp_active", scope_id=scope_id, text="dispatch first")
+    d_queue = _reserve_delivery(
+        engine, session_id="ses_disp_active", scope_id=scope_id, text="dispatch queued", priority="p3"
+    )
+    d_arch = _reserve_delivery(engine, session_id="ses_disp_arch", scope_id=scope_id, text="dispatch archived")
+    with engine.begin() as conn:
+        workbench_sessions_service.archive_session(conn, "ses_disp_arch")
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    ctrl.config = SimpleNamespace(language="en", runtime=SimpleNamespace(default_cwd=str(tmp_path)))
+    ctrl.message_handler = SimpleNamespace(handle_user_message=AsyncMock(return_value=None))
+    ctrl.emit_agent_message = AsyncMock(return_value=None)
+    ctrl._session_id_from_context = lambda ctx: (
+        str((getattr(ctx, "platform_specific", None) or {}).get("agent_session_id") or "") or None
+    )
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+    monkeypatch.setattr(internal_server, "get_cached_sqlite_engine", lambda: engine)
+
+    app = internal_server.create_app(ctrl)
+    transport = httpx.ASGITransport(app=app)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_start = await client.post(
+                "/internal/dispatch_async",
+                json={
+                    "session_id": "ses_disp_active",
+                    "text": "dispatch first",
+                    "user_message_id": d_start["id"],
+                },
+            )
+            r_queue = await client.post(
+                "/internal/dispatch_async",
+                json={
+                    "session_id": "ses_disp_active",
+                    "text": "dispatch queued",
+                    "user_message_id": d_queue["id"],
+                },
+            )
+            r_arch = await client.post(
+                "/internal/dispatch_async",
+                json={
+                    "session_id": "ses_disp_arch",
+                    "text": "dispatch archived",
+                    "user_message_id": d_arch["id"],
+                },
+            )
+        return r_start, r_queue, r_arch
+
+    r_start, r_queue, r_arch = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during _dispatch_async: {loop_writers._totals}"
+    assert r_start.status_code == 202
+    assert r_start.json()["ok"] is True
+    assert r_start.json()["delivery_state"] == "claimed"
+    assert r_start.json()["queued"] is False
+    assert len(started_turns) == 1
+
+    assert r_queue.status_code == 202
+    assert r_queue.json()["ok"] is True
+    assert r_queue.json()["delivery_state"] == "queued"
+    assert r_queue.json()["queued"] is True
+
+    assert r_arch.status_code == 409
+    assert r_arch.json()["code"] == "session_archived"
+    with engine.connect() as conn:
+        retired = delivery_store.get_delivery(conn, str(d_arch["id"]))
+    assert retired is not None and retired["state"] == "retired"
+
+
+def test_concurrent_same_session_admit_p1_serializes_and_records_zero_loop_writes(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """Two concurrent _admit_p1 calls on the same idle session serialize cleanly:
+    the first starts a Turn and the second becomes a pending_steer, with 0 loop writes."""
+    tmp_path, engine = isolated_admit_census
+    _seed_session(engine, "ses_p1_race", backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    manager._active_identity = lambda _b, _s, _tid: None
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+    paused_once = False
+
+    def _paused_claim(*args, **kwargs):
+        nonlocal paused_once
+        result = real_claim(*args, **kwargs)
+        if not paused_once:
+            paused_once = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> tuple:
+        t1 = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_p1_race", priority="p1", content="first p1"),
+                context=_context("ses_p1_race", backend="codex"),
+            )
+        )
+        await asyncio.to_thread(entered.wait, 2.0)
+        t2 = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_p1_race", priority="p1", content="second p1"),
+                context=_context("ses_p1_race", backend="codex"),
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not t2.done()
+        release.set()
+        return await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+
+    r1, r2 = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during concurrent _admit_p1: {loop_writers._totals}"
+    assert r1.state == "claimed" and r1.turn_id
+    assert r2.state == "pending_steer" and r2.turn_id == r1.turn_id
+    assert started_turns == [r1.turn_id]
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_concurrent_reset_during_offloop_admit_joins_compensates_and_resumes(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """When _reset_bot_conversation starts while an off-loop admission tx is in flight,
+    reset waits for the admission barrier, the admission compensates its newly claimed Turn
+    back to queued without starting it, and reset succeeds and resumes cleanly afterward."""
+    tmp_path, engine = isolated_admit_census
+    session_id = "ses_main"
+    _seed_session(engine, session_id, backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="vibey", with_activation=False)
+
+    fake_vibey = object.__new__(VibeyAgent)
+    reset_calls: list[str] = []
+
+    async def _fake_reset_conversation(sid: str, *, notice: str, stopped_turn_id=None):
+        reset_calls.append(sid)
+        return {
+            "ok": True,
+            "changed": False,
+            "message": {"id": f"msg_reset_{mode}", "created_at": "2026-12-15T14:00:00Z"},
+        }
+
+    fake_vibey.reset_conversation = _fake_reset_conversation
+    ctrl.agent_service.agents["vibey"] = fake_vibey
+
+    started_before_reset: list[str] = []
+    resumed_after_reset: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_before_reset.append(turn_id)
+        return True
+
+    async def _fake_resume(sid: str) -> None:
+        resumed_after_reset.append(sid)
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+    monkeypatch.setattr(manager, "_resume_post_terminal", _fake_resume)
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for reset race",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> tuple:
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="reset race p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="reset race p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="vibey")))
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        reset_task = asyncio.create_task(manager.reset_bot_conversation(session_id, notice="reset"))
+        await asyncio.sleep(0.02)
+        assert not reset_task.done(), "reset must wait on _join_session_delivery_admission"
+
+        release.set()
+        admit_res, reset_res = await asyncio.wait_for(
+            asyncio.gather(admit_task, reset_task),
+            timeout=2.0,
+        )
+        return admit_res, reset_res
+
+    admit_res, reset_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during reset race ({mode}): {loop_writers._totals}"
+    assert reset_res["ok"] is True
+    assert reset_calls == [session_id]
+    assert started_before_reset == []
+    assert resumed_after_reset == [session_id]
+    if mode == "promote_fifo":
+        assert admit_res.state == "refused" and admit_res.reason == "claim_lost"
+    else:
+        assert admit_res.state == "queued" and admit_res.turn_id is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, session_id) is None
+        head = delivery_store.ordering_head(conn, session_id)
+    assert head is not None and head["state"] == "queued"
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_concurrent_shutdown_during_offloop_admit_fences_and_compensates(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """release_for_service_shutdown joins in-flight off-loop admissions with fence_shutdown=True,
+    causing any newly claimed Turn to compensate back to queued without launching."""
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_shut_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for shutdown race",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> tuple:
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="shutdown race p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="shutdown race p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+
+        shutdown_task = asyncio.create_task(manager.release_for_service_shutdown())
+        await asyncio.sleep(0.02)
+        assert not shutdown_task.done(), "release_for_service_shutdown must join in-flight admission"
+
+        release.set()
+        admit_res, released = await asyncio.wait_for(
+            asyncio.gather(admit_task, shutdown_task),
+            timeout=2.0,
+        )
+        return admit_res, released
+
+    admit_res, released = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during shutdown race ({mode}): {loop_writers._totals}"
+    assert released == 0
+    assert started_turns == []
+    assert not manager._inflight_admissions
+    if mode == "promote_fifo":
+        assert admit_res.state == "refused" and admit_res.reason == "claim_lost"
+    else:
+        assert admit_res.state == "queued" and admit_res.turn_id is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, session_id) is None
+        head = delivery_store.ordering_head(conn, session_id)
+    assert head is not None and head["state"] == "queued"
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_concurrent_generation_retirement_during_offloop_admit_compensates_without_blocking(
+    isolated_admit_census,
+    monkeypatch,
+    caplog,
+    mode: str,
+) -> None:
+    """When RuntimeActivationRegistry.retire_if_current runs on the loop while _admit_p1, _admit_p3,
+    or _promote_fifo_head is writing off-loop, retirement completes immediately and the losing claim
+    compensates back to queued without starting a Turn."""
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_retire_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for retire race",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    with caplog.at_level(logging.ERROR, logger="core.runtime_activation"):
+        loop_writers._totals.clear()
+
+        async def _exercise():
+            if mode == "p1":
+                req = DeliveryRequest(session_id=session_id, priority="p1", content="retire race p1")
+            elif mode == "p3":
+                req = DeliveryRequest(session_id=session_id, priority="p3", content="retire race p3")
+            else:
+                req = DeliveryRequest(
+                    session_id=session_id,
+                    priority="p1",
+                    content=None,
+                    expected_delivery_id=queued_id,
+                )
+
+            admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+            await asyncio.to_thread(entered.wait, 2.0)
+
+            # Retirement runs on the loop thread and returns immediately without waiting for SQLite I/O.
+            assert registry.retire_if_current(identity, lambda: True) is True
+            release.set()
+            return await asyncio.wait_for(admit_task, timeout=2.0)
+
+        admit_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during retire race ({mode}): {loop_writers._totals}"
+    assert "off the controller loop" not in caplog.text
+    assert started_turns == []
+    if mode == "promote_fifo":
+        assert admit_res.state == "refused" and admit_res.reason == "claim_lost"
+    else:
+        assert admit_res.state == "queued" and admit_res.turn_id is None
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, session_id) is None
+        head = delivery_store.ordering_head(conn, session_id)
+    assert head is not None and head["state"] == "queued"
+
+
+def test_concurrent_admit_p3_with_live_activation_preserves_fifo_and_zero_loop_writes(
+    isolated_admit_census,
+    monkeypatch,
+) -> None:
+    """Concurrent _admit_p3 admissions on an idle session with live activation preserve FIFO
+    ordering, start exactly one Turn, keep later arrivals queued, and record 0 loop writes."""
+    tmp_path, engine = isolated_admit_census
+    _seed_session(engine, "ses_p3_fifo", backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, _registry, _identity = _make_manager(ctrl, backend="codex", with_activation=True)
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> list:
+        tasks = [
+            asyncio.create_task(
+                manager.deliver(
+                    DeliveryRequest(session_id="ses_p3_fifo", priority="p3", content=f"msg-{idx}"),
+                    context=_context("ses_p3_fifo", backend="codex"),
+                )
+            )
+            for idx in range(4)
+        ]
+        return await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+
+    results = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during concurrent _admit_p3: {loop_writers._totals}"
+    claimed = [r for r in results if r.state == "claimed"]
+    queued = [r for r in results if r.state == "queued"]
+    assert len(claimed) == 1
+    assert len(queued) == 3
+    assert started_turns == [claimed[0].turn_id]
+    with engine.connect() as conn:
+        fifo_prefix = delivery_store.claimable_fifo_prefix(conn, "ses_p3_fifo")
+    assert len(fifo_prefix) == 3
