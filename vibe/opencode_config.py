@@ -915,6 +915,14 @@ def opencode_provider_settings(provider_config: Any) -> Dict[str, Any]:
     return out
 
 
+def _provider_package_adapter(provider_config: Dict[str, Any]) -> Optional[str]:
+    package = provider_config.get("npm") or provider_config.get("package")
+    for adapter, name in _CUSTOM_PROVIDER_ADAPTERS.items():
+        if package == name:
+            return adapter
+    return None
+
+
 def get_opencode_custom_provider_adapter(
     provider_id: str,
     provider_config: Dict[str, Any],
@@ -938,15 +946,7 @@ def get_opencode_custom_provider_adapter(
         if isinstance(adapter, str) and adapter in _CUSTOM_PROVIDER_ADAPTERS:
             return adapter
 
-    npm = provider_config.get("npm") or provider_config.get("package")
-    adapter = next(
-        (
-            adapter_key
-            for adapter_key, package_name in _CUSTOM_PROVIDER_ADAPTERS.items()
-            if npm == package_name
-        ),
-        None,
-    )
+    adapter = _provider_package_adapter(provider_config)
     if adapter is None:
         return None
     options = opencode_provider_settings(provider_config)
@@ -1006,8 +1006,7 @@ def _provider_uses_anthropic_thinking(provider_id: str, provider_config: Dict[st
     meta = provider_config.get(_CUSTOM_PROVIDER_META_KEY)
     if isinstance(meta, dict) and meta.get("adapter") == "anthropic-compatible":
         return True
-    npm = provider_config.get("npm")
-    return isinstance(npm, str) and npm == _CUSTOM_PROVIDER_ADAPTERS["anthropic-compatible"]
+    return _provider_package_adapter(provider_config) == "anthropic-compatible"
 
 
 def _normalize_reasoning_variants(
@@ -1015,6 +1014,7 @@ def _normalize_reasoning_variants(
     *,
     provider_id: str,
     provider_config: Dict[str, Any],
+    v2_model_id: str | None,
 ) -> Dict[str, Dict[str, Any]]:
     if reasoning_efforts is None:
         return {}
@@ -1030,17 +1030,20 @@ def _normalize_reasoning_variants(
             continue
         if effort not in OPENCODE_REASONING_VARIANTS:
             raise ValueError(f"unsupported reasoning effort: {effort}")
-        if uses_anthropic_thinking:
-            # ``none`` is a switch, not a level. Emitting it as
-            # ``{"type": "enabled", "effort": "none"}`` turned thinking ON with a
-            # bogus level; Anthropic disables it with ``{"type": "disabled"}``.
-            variants[effort] = (
-                {"thinking": {"type": "disabled"}}
-                if effort == _NO_REASONING_VARIANT
-                else {"thinking": {"type": "enabled", "effort": effort}}
-            )
-        else:
+        if not uses_anthropic_thinking:
             variants[effort] = {"reasoningEffort": effort}
+        elif effort == _NO_REASONING_VARIANT:
+            variants[effort] = {"thinking": {"type": "disabled"}}
+        elif v2_model_id is None:
+            variants[effort] = {"thinking": {"type": "enabled", "effort": effort}}
+        else:
+            # OpenCode 2.x rejects enabled thinking without a budget before sending the request.
+            from core.agent_core.ai.claude_thinking import legacy_thinking_budget, uses_adaptive_thinking
+
+            if uses_adaptive_thinking(v2_model_id):
+                variants[effort] = {"thinking": {"type": "adaptive"}, "effort": "low" if effort == "minimal" else effort}
+            else:
+                variants[effort] = {"thinking": {"type": "enabled", "budgetTokens": legacy_thinking_budget(effort)}}
     return variants
 
 
@@ -1247,6 +1250,7 @@ def upsert_opencode_provider_model(
             reasoning_efforts,
             provider_id=provider_id,
             provider_config=merged_config or provider_config,
+            v2_model_id=model_id if block_key == "providers" else None,
         )
         models = provider_config.setdefault("models", {})
         if not isinstance(models, dict):

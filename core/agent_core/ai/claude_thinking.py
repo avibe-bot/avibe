@@ -21,6 +21,19 @@ from typing import Final
 # A Claude version in a model ID: ``claude-sonnet-4-5-20250929``, ``claude-3-5-haiku``, ``claude-opus-4``.
 _CLAUDE_VERSION: Final = re.compile(r"claude-(?:[a-z]+-)?(\d+)(?:-(\d{1,2}))?(?![0-9])")
 _FIRST_ADAPTIVE_VERSION: Final = (4, 6)
+_LEGACY_THINKING_BUDGETS = {
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "xhigh": 16384,
+    "max": 16384,
+}
+
+
+def legacy_thinking_budget(effort: str) -> int:
+    """Token budget for enabled thinking on models without adaptive effort."""
+    return _LEGACY_THINKING_BUDGETS.get(effort, _LEGACY_THINKING_BUDGETS["high"])
 
 
 def is_claude_model(model_id: str) -> bool:

@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 
 from core.agent_core.ai import message_threads as threads
-from core.agent_core.ai.claude_thinking import is_claude_model, uses_adaptive_thinking
+from core.agent_core.ai.claude_thinking import is_claude_model, legacy_thinking_budget, uses_adaptive_thinking
 from core.agent_core.ai.hosted import anthropic_hosted_block, citation, reported_counts
 from core.agent_core.ai.image_limits import LoadedImage
 from core.agent_core.ai._common import (
@@ -96,14 +96,6 @@ _PREFIX_TTL = "1h"
 # Routes whose endpoint rejected the field. They keep the default lifetime for the rest of the process.
 _TTL_REJECTED_ROUTES: set[tuple[str, str | None, str | None, str, str]] = set()
 _TTL_REJECTION = re.compile(r"cache_control|\bttl\b", re.IGNORECASE)
-_LEGACY_THINKING_BUDGETS = {
-    "minimal": 1024,
-    "low": 2048,
-    "medium": 8192,
-    "high": 16384,
-    "xhigh": 16384,
-    "max": 16384,
-}
 _KNOWN_STREAM_EVENTS = frozenset(
     {
         "message_start",
@@ -1483,7 +1475,7 @@ def build_messages_payload(
             # 4.5 and older families. The API requires room for the thinking
             # budget and a response, so expand the request ceiling exactly as
             # Pi's adjustMaxTokensForThinking helper does.
-            budget = _LEGACY_THINKING_BUDGETS.get(effort, _LEGACY_THINKING_BUDGETS["high"])
+            budget = legacy_thinking_budget(effort)
             payload["max_tokens"] = max(payload["max_tokens"], budget + 1024)
             payload["thinking"] = {
                 "type": "enabled",
