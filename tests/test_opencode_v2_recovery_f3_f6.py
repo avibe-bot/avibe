@@ -5550,7 +5550,7 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("evidence", ["late", "paged", "unavailable", "successor"])
+@pytest.mark.parametrize("evidence", ["late", "paged", "unavailable", "successor", "offline", "send_failure"])
 def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatch, tmp_path, evidence):
     """A lost human receipt after ordinary completion must not fence the next queued message.
     The live poll test retains its request session, which a controller restart loses.
@@ -5592,7 +5592,7 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
         server.list_messages = AsyncMock(return_value=[
             {"info": {"id": ATTEMPT_MSG_ID, "role": "user"}, "parts": []},
         ])
-        if evidence == "unavailable":
+        if evidence in {"unavailable", "offline", "send_failure"}:
             server.list_messages.side_effect = TimeoutError()
         await recover(server)
 
@@ -5627,6 +5627,13 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
         }
         restarted.controller.agent_service = SimpleNamespace(agents={"opencode": agent}, _turn_gates={})
         notify = restarted.controller.emit_agent_message = AsyncMock(return_value="notice")
+        # A retired input no longer participates in recovery scans. The notice
+        # must still reach a reconnecting transport or retry a failed send.
+        if evidence == "offline":
+            restarted.controller.is_im_transport_ready = lambda platform: False
+        if evidence == "send_failure":
+            restarted.LOST_TURN_RETRY_DELAYS = (0.0,)
+            notify.side_effect = [None, "notice"]
         from sqlalchemy import update
         from storage.models import session_turns
         if not accepted:
@@ -5655,7 +5662,19 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
             notify.assert_not_awaited()
         else:
             _check_unconfirmed(fresh, "follow", "same", attachments)
-            notify.assert_awaited_once()
+            if evidence == "offline":
+                notify.assert_not_awaited()
+                restarted.controller.is_im_transport_ready = lambda platform: True
+                assert await restarted.notify_transport_ready("avibe") == 1
+            if evidence == "send_failure":
+                await asyncio.gather(*restarted._lost_turn_retry_tasks.values())
+                assert notify.await_count == 2
+            else:
+                notify.assert_awaited_once()
+            assert await restarted.notify_transport_ready("avibe") == 0
+            assert {call.kwargs["output"].idempotency_key for call in notify.await_args_list} == {
+                f"backend-failure:opencode-steer:{ATTEMPT_ID}"
+            }
             assert "wasn’t resent automatically" in notify.await_args.args[2]
 
     asyncio.run(run())
