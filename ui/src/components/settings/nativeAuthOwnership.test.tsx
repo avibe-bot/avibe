@@ -229,6 +229,7 @@ describe('native authentication ownership presentation', () => {
         ok: false,
         error: 'native_auth_hub_owned',
         reauth_channel: 'hub',
+        detail: 'Switch OpenCode to Direct mode to test a native provider connection.',
       });
       renderInRouter(
         <Panel providerId="fixture" providerName="Fixture" models={['model']} />,
@@ -246,6 +247,9 @@ describe('native authentication ownership presentation', () => {
     }
 
     expect(await screen.findByText(en.settings.backends.nativeAuthHubOwned)).toBeTruthy();
+    if (providerId) {
+      expect(screen.getByText('Switch OpenCode to Direct mode to test a native provider connection.')).toBeTruthy();
+    }
     expect(screen.getByRole('link', { name: en.settings.backends.openModelHub })).toBeTruthy();
     expect(screen.queryByText('native_auth_hub_owned')).toBeNull();
   });

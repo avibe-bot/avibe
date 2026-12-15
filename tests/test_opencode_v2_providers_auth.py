@@ -781,12 +781,20 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
 
     state = {
         "warmed": False,
+        "models_warmed": False,
         "connected": [],
         "providers": [{"id": "openai-alias", "name": "OpenAI Alias"}],
         "creds": [{"id": "c_oa", "integrationID": "openai"}],
+        "int_mode": "normal",
     }
 
+    async def handle_model(_req):
+        state["models_warmed"] = True
+        return web.json_response({"data": []})
+
     async def handle_provider(_req):
+        if state.get("cold_provider") and not state["models_warmed"]:
+            return web.json_response({"data": []})
         return web.json_response({"data": list(state["providers"])})
 
     async def handle_delete_credential(req):
@@ -814,20 +822,23 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
 
     async def handle_integration(_req):
         state["warmed"] = True
-        return web.json_response(
+        if state["int_mode"] == "empty":
+            return web.json_response({"data": []})
+        if state["int_mode"] == "error":
+            return web.json_response({"error": "down"}, status=500)
+        rows = [
             {
-                "data": [
-                    {
-                        "id": "openai",
-                        "methods": [{"type": "key"}, {"type": "oauth", "id": "oa", "label": "OAuth"}],
-                        "connections": [{"type": "credential", "id": "c_oa"}],
-                    },
-                    {"id": "anthropic", "methods": [{"type": "key"}, {"type": "env", "names": ["ANTHROPIC_API_KEY"]}]},
-                    {"id": "openai-alias", "methods": [{"type": "key", "label": "Manually enter API Key"}]},
-                    {"id": "bogus-alias", "methods": [{"type": "key", "label": "Manually enter API Key"}]},
-                ]
-            }
-        )
+                "id": "openai",
+                "methods": [{"type": "key"}, {"type": "oauth", "id": "oa", "label": "OAuth"}],
+                "connections": [{"type": "credential", "id": "c_oa"}],
+            },
+            {"id": "anthropic", "methods": [{"type": "key"}, {"type": "env", "names": ["ANTHROPIC_API_KEY"]}]},
+            {"id": "openai-alias", "methods": [{"type": "key", "label": "Manually enter API Key"}]},
+            {"id": "bogus-alias", "methods": [{"type": "key", "label": "Manually enter API Key"}]},
+        ]
+        if state["int_mode"] == "reversed":
+            rows.reverse()
+        return web.json_response({"data": rows})
 
     async def handle_connect_key(req):
         if not state["warmed"]:
@@ -841,6 +852,7 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
     runner, base_url = await _start_mock_v2_server(
         {
             "routes": [
+                ("GET", "/api/model", handle_model),
                 ("GET", "/api/provider", handle_provider),
                 ("GET", "/api/config", handle_config),
                 ("GET", "/api/integration", handle_integration),
@@ -857,6 +869,13 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
         assert state["warmed"] is True
         assert state["connected"] == ["anthropic"]
 
+        # Alias inherits canonical OAuth methods regardless of /api/integration order (never overwritten by key-only alias).
+        for mode in ("normal", "reversed"):
+            state["int_mode"] = mode
+            methods = await client.get_provider_auth()
+            assert [m["type"] for m in methods["openai-alias"]] == ["key", "oauth"]
+        state["int_mode"] = "normal"
+
         # Sole alias in Direct mode (canonical "openai" not loaded in /api/provider, even with
         # active /api/integration connections): resolves to openai and CAN delete its own credential.
         iid, siblings = await client._resolve_integration_id("openai-alias")
@@ -864,21 +883,37 @@ async def test_f2_cold_direct_warms_integration_and_resolves_declared_alias_safe
         assert await client.remove_provider_auth("openai-alias") is True
         assert state["creds"] == []
 
-        # Shared alias in Direct mode (both "openai" and "openai-alias" loaded in /api/provider):
-        # resolves to openai and blocks shared-credential removal.
+        # Cold Direct shared alias: /api/provider initially returns [] until /api/model warms it,
+        # then returns both providers and blocks shared-credential removal.
         state["providers"] = [
             {"id": "openai", "name": "OpenAI", "integrationID": "openai"},
             {"id": "openai-alias", "name": "OpenAI Alias"},
         ]
         state["creds"] = [{"id": "c_oa", "integrationID": "openai"}]
-        iid, siblings = await client._resolve_integration_id("openai-alias")
-        assert iid == "openai" and set(siblings) == {"openai", "openai-alias"}
+        state["cold_provider"] = True
+        state["models_warmed"] = False
+        with pytest.raises(OpenCodeSharedIntegrationError):
+            await client.remove_provider_auth("openai-alias")
+        assert state["models_warmed"] is True
+        assert state["creds"] == [{"id": "c_oa", "integrationID": "openai"}]
+        state["cold_provider"] = False
+
+        # Empty /api/provider even after warm still protects shared canonical credential.
+        state["providers"] = []
         with pytest.raises(OpenCodeSharedIntegrationError):
             await client.remove_provider_auth("openai-alias")
         assert state["creds"] == [{"id": "c_oa", "integrationID": "openai"}]
+        state["providers"] = [
+            {"id": "openai", "name": "OpenAI", "integrationID": "openai"},
+            {"id": "openai-alias", "name": "OpenAI Alias"},
+        ]
 
-        # Arbitrary overrides are rejected (built-in canonical hijack, unknown target, unloaded entry).
-        assert (await client._resolve_integration_id("openai"))[0] == "openai"
+        # Arbitrary overrides are rejected (built-in canonical hijack, unknown target, unloaded entry),
+        # including when /api/integration is empty or unavailable.
+        for mode in ("normal", "empty", "error"):
+            state["int_mode"] = mode
+            assert (await client._resolve_integration_id("openai"))[0] == "openai"
+        state["int_mode"] = "normal"
         assert (await client._resolve_integration_id("bogus-alias"))[0] == "bogus-alias"
         assert (await client._resolve_integration_id("unloaded-alias"))[0] == "unloaded-alias"
     finally:
@@ -948,9 +983,29 @@ async def test_f3_5b_offline_url_only_delete_ignores_unrelated_v2_creds_but_keep
     assert res_relevant["ok"] is False
     assert lease.await_count == 2
 
+    # Online (enabled=True) with a local baseURL-only stanza still leases the live daemon
+    # so runtime aliases resolve for both sole deletion and shared-integration protection.
+    cfg = V2Config.load()
+    cfg.agents.opencode.enabled = True
+    cfg.save()
+    opencode_config.upsert_opencode_provider_base_url("relay", "https://relay.example/v1")
+    srv_sole = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=True))
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv_sole, release=AsyncMock())))
+    res_online_sole = await api.delete_opencode_provider_auth_async("relay")
+    assert res_online_sole["ok"] is True
+    srv_sole.remove_provider_auth.assert_awaited_once_with("relay")
+
+    srv_shared = SimpleNamespace(remove_provider_auth=AsyncMock(side_effect=OpenCodeSharedIntegrationError("shared")))
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv_shared, release=AsyncMock())))
+    res_online_shared = await api.delete_opencode_provider_auth_async("relay")
+    assert res_online_shared["ok"] is False
+    srv_shared.remove_provider_auth.assert_awaited_once_with("relay")
+
 
 @pytest.mark.asyncio
-async def test_f3_5c_hub_mode_native_provider_probe_returns_direct_required_without_requests() -> None:
+async def test_f3_5c_hub_mode_native_provider_probe_returns_direct_required_without_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from core.agent_auth_service import AgentAuthService
 
     server = SimpleNamespace(
@@ -969,6 +1024,18 @@ async def test_f3_5c_hub_mode_native_provider_probe_returns_direct_required_with
     server.ensure_directory_ready.assert_not_awaited()
     server.get_native_available_models.assert_not_awaited()
     server.create_session.assert_not_awaited()
+
+    # Public test_opencode_provider_async also surfaces localized Direct-required detail in Hub mode.
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cfg = V2Config.load()
+    cfg.model_hub.agents["opencode"].mode = "hub"
+    cfg.language = "zh"
+    cfg.save()
+    pub_res = await api.test_opencode_provider_async("openai")
+    assert pub_res["ok"] is False
+    assert pub_res["error"] == "native_auth_hub_owned"
+    assert pub_res["reauth_channel"] == "hub"
+    assert "Direct" in pub_res["detail"] and any("\u4e00" <= ch <= "\u9fff" for ch in pub_res["detail"])
 
 
 @pytest.mark.asyncio
@@ -1077,7 +1144,11 @@ def test_f7_1_setup_opencode_permission_round_trips_v2_policies_and_guards_restr
     _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
     cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_jsonc = "// keep user comment\n" + json.dumps(initial_doc, indent=2) + "\n"
+    if isinstance(initial_doc.get("policies"), list) and initial_doc["policies"]:
+        items_text = ",\n  ".join(json.dumps(item) for item in initial_doc["policies"])
+        raw_jsonc = f'{{\n// keep user comment\n"policies": [\n  // keep inline comment\n  {items_text}\n]\n}}\n'
+    else:
+        raw_jsonc = "// keep user comment\n" + json.dumps(initial_doc, indent=2) + "\n"
     cfg_path.write_text(raw_jsonc, encoding="utf-8")
     cli_payload = {"found": True, "status": "ok", "version": cli_version, "path": "opencode"}
     monkeypatch.setattr(api, "detect_cli", lambda *_a, **_kw: cli_payload)
@@ -1086,6 +1157,8 @@ def test_f7_1_setup_opencode_permission_round_trips_v2_policies_and_guards_restr
     assert res["ok"] is expect_ok
     updated_text = cfg_path.read_text(encoding="utf-8")
     assert "// keep user comment" in updated_text
+    if "// keep inline comment" in raw_jsonc:
+        assert "// keep inline comment" in updated_text
     saved = opencode_config.load_first_opencode_user_config().config or {}
     if not expect_ok:
         assert updated_text == raw_jsonc

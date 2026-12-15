@@ -1308,6 +1308,17 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         runtime_ids = set(self._active_model_hub_provider_ids())
         resp = await self._request_json("GET", "/api/provider")
         items = resp.get("data") if isinstance(resp, dict) else resp
+        if not isinstance(items, list) or not items:
+            # A cold Direct V2 server returns an empty /api/provider list until
+            # /api/model initializes the provider catalog. Warm it before reading
+            # so sole-vs-shared alias checks never see a truncated provider list.
+            try:
+                await self._request_json("GET", "/api/model")
+                resp = await self._request_json("GET", "/api/provider")
+                items = resp.get("data") if isinstance(resp, dict) else resp
+            except Exception:
+                logger.debug("Could not warm V2 provider catalog via /api/model", exc_info=True)
+        loaded_provider_list = isinstance(items, list) and bool(items)
         provider_to_integration: Dict[str, str] = {}
         integration_to_providers: Dict[str, List[str]] = {}
 
@@ -1367,16 +1378,17 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         for m in methods
                     ):
                         canonical_builtin_ids.add(iid)
-                    if runtime_ids:
+                    if runtime_ids or not loaded_provider_list:
                         _register(iid, iid)
         except Exception:
             logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
 
         # OpenCode 2.x GET /api/config strips provider `integrationID` fields.
         # Supplement declared aliases from the user's opencode.json only when the
-        # live server loaded that provider, it is not a built-in canonical integration,
-        # and the target integrationID exists in /api/integration.
-        if api_config_provider_ids:
+        # live server loaded that provider, the integration registry is populated,
+        # the provider is not a built-in canonical integration, and the target
+        # integrationID exists in /api/integration.
+        if api_config_provider_ids and known_integration_ids:
             try:
                 from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
 
@@ -1390,7 +1402,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                         declared_iid = str(pcfg.get("integrationID") or "").strip()
                         if not declared_iid or declared_iid == pid:
                             continue
-                        if known_integration_ids and declared_iid not in known_integration_ids:
+                        if declared_iid not in known_integration_ids:
                             continue
                         existing_iid = provider_to_integration.get(pid)
                         if existing_iid is not None and existing_iid != pid:
@@ -1427,11 +1439,11 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def _fetch_provider_auth_methods(self, *, include_form_keys: bool = False) -> Dict[str, List[Dict[str, Any]]]:
         resp = await self._request_json("GET", "/api/integration")
         try:
-            _, integration_to_providers = await self._list_v2_provider_integrations()
+            provider_to_integration, integration_to_providers = await self._list_v2_provider_integrations()
         except Exception:
-            integration_to_providers = {}
+            provider_to_integration, integration_to_providers = {}, {}
         items = resp.get("data") if isinstance(resp, dict) else []
-        methods_by_provider: Dict[str, List[Dict[str, Any]]] = {}
+        methods_by_integration: Dict[str, List[Dict[str, Any]]] = {}
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
@@ -1455,9 +1467,17 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                     ]
                 methods.append(entry)
             if methods:
-                methods_by_provider[iid] = methods
-                for pid in integration_to_providers.get(iid, ()):
-                    methods_by_provider.setdefault(pid, methods)
+                methods_by_integration[iid] = methods
+
+        methods_by_provider: Dict[str, List[Dict[str, Any]]] = dict(methods_by_integration)
+        for iid, methods in methods_by_integration.items():
+            for pid in integration_to_providers.get(iid, ()):
+                methods_by_provider.setdefault(pid, methods)
+        # An alias resolved to a canonical integration must inherit that canonical
+        # integration's auth methods rather than any synthetic key-only entry.
+        for pid, target_iid in provider_to_integration.items():
+            if target_iid in methods_by_integration:
+                methods_by_provider[pid] = methods_by_integration[target_iid]
         return methods_by_provider
 
     async def get_provider_auth(self) -> Dict[str, Any]:

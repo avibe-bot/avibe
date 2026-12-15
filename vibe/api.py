@@ -9455,8 +9455,12 @@ def setup_opencode_permission() -> dict:
                         "message": backend_t("command.setup.opencodePoliciesManualUpdate", lang),
                         "config_path": str(probe.path),
                     }
-                updated_content = set_jsonc_top_level_string_property(
-                    original_content, "policies", candidate_policies  # type: ignore[arg-type]
+                from vibe.opencode_config import append_jsonc_top_level_array_item
+
+                updated_content = append_jsonc_top_level_array_item(
+                    original_content,
+                    "policies",
+                    {"action": "tool.use", "resource": "*", "effect": "allow"},
                 )
                 if probe.config.get("permission") is not None and not _opencode_permission_grants_all(
                     probe.config.get("permission")
@@ -15907,7 +15911,14 @@ async def test_opencode_provider_async(provider_id: str, model: Optional[str] = 
     try:
         return await service.test_opencode_provider(provider_id, model=model)
     except NativeMigrationBlockedError as exc:
-        return _native_write_blocked(exc)
+        blocked = _native_write_blocked(exc)
+        if exc.reason == "native_auth_hub_owned":
+            try:
+                lang = getattr(await asyncio.to_thread(load_config), "language", None) or "en"
+            except Exception:
+                lang = "en"
+            blocked["detail"] = backend_t("command.setup.opencodeProviderTestRequiresDirect", lang)
+        return blocked
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "OpenCode provider test failed for %s: %s",
@@ -17948,15 +17959,19 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
-def _has_active_v2_opencode_credential(provider_id: str, *, include_any_active: bool = False) -> bool:
+def _has_active_v2_opencode_credential(
+    provider_id: str,
+    *,
+    include_any_active: bool = False,
+    skip_if_user_configured: bool = False,
+) -> bool:
     """Return True if OpenCode V2 SQLite may hold an active credential for ``provider_id``.
 
     When ``include_any_active`` is True (used when deleting a provider that has no
     local ``opencode.json`` key), an active V2 credential triggers a live lookup
-    only if ``provider_id`` is NOT explicitly declared in user ``opencode.json``
-    (so a live/project-only alias cannot be misreported as removed offline, while
-    a user-configured URL-only provider whose target integration has no active V2
-    credential is proven unrelated and does not require a daemon).
+    unless ``skip_if_user_configured`` is True (offline/disabled backend) and
+    ``provider_id`` is explicitly declared in user ``opencode.json`` without a
+    matching active integration ID.
     """
     from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
     from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
@@ -17987,7 +18002,9 @@ def _has_active_v2_opencode_credential(provider_id: str, *, include_any_active: 
         logger.debug("Could not inspect opencode.json integrationID for %s", pid, exc_info=True)
     if target_ids & active_ids:
         return True
-    return include_any_active and not configured_in_user_config
+    if not include_any_active:
+        return False
+    return not (skip_if_user_configured and configured_in_user_config)
 
 
 async def _opencode_cli_major_version_async() -> int | None:
@@ -18326,10 +18343,13 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
         has_config_key = pid in config_api_key_provider_ids
         result: dict = {"ok": True}
         removed_auth = False
+        opencode_cfg = getattr(getattr(await asyncio.to_thread(load_config), "agents", None), "opencode", None)
+        opencode_enabled = bool(getattr(opencode_cfg, "enabled", False))
         has_v2_creds = await asyncio.to_thread(
             _has_active_v2_opencode_credential,
             pid,
             include_any_active=not has_config_key,
+            skip_if_user_configured=not opencode_enabled,
         )
         if pid in auth_entries or has_v2_creds:
             result = await _delete_opencode_provider_auth_async(pid)
