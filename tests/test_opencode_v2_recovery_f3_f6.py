@@ -4915,8 +4915,15 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
     )
 
     async def _run() -> None:
-        for case in ("successor_active", "successor_poll_replaced", "stopped_turn_still_owned"):
+        for case in (
+            "successor_active",
+            "successor_poll_replaced",
+            "successor_poll_replaced_lookup_error",
+            "stopped_turn_normal_cleanup",
+            "stopped_turn_still_owned",
+        ):
             server = _StubOpenCodeServer()
+            server.protocol = PROTOCOL_V2
             poll_loop = _BlockingPollLoop()
             agent = _process_message_agent(server, poll_loop)
 
@@ -4941,9 +4948,23 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
             stored_polls: dict[str, Any] = {oc_sid: stopped_poll}
             removed_polls: list[str] = []
             inactive_calls: list[str] = []
+            continuity_calls: list[str] = []
+            get_poll_calls = 0
 
-            agent.sessions.get_active_poll = lambda sid: stored_polls.get(sid)
+            def _get_poll(sid: str) -> Any:
+                nonlocal get_poll_calls
+                get_poll_calls += 1
+                if case == "successor_poll_replaced_lookup_error" and get_poll_calls >= 2:
+                    raise RuntimeError("transient sqlite lock")
+                return stored_polls.get(sid)
+
+            agent.sessions.get_active_poll = _get_poll
             agent.sessions.remove_active_poll = lambda sid: (removed_polls.append(sid), stored_polls.pop(sid, None))
+
+            async def _capture_continuity(**kw: Any) -> None:
+                continuity_calls.append(str(kw.get("native_session_id") or ""))
+
+            agent._capture_stopped_turn_continuity_evidence = _capture_continuity  # type: ignore[method-assign]
 
             async def _mark_inactive(sid: str) -> None:
                 inactive_calls.append(sid)
@@ -4963,24 +4984,33 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
                     successor_task = asyncio.create_task(asyncio.sleep(60))
                     agent._active_requests[base_sid] = successor_task
                     stored_polls[oc_sid] = successor_poll
-                elif case == "successor_poll_replaced":
+                elif case in {"successor_poll_replaced", "successor_poll_replaced_lookup_error"}:
                     # Even if _active_requests was popped, the persisted poll now belongs to successor.
                     agent._active_requests.pop(base_sid, None)
                     stored_polls[oc_sid] = successor_poll
+                elif case == "stopped_turn_normal_cleanup":
+                    # Normal cancelled task retired its own poll before Stop reacquired lock.
+                    stored_polls.pop(oc_sid, None)
                 return True
 
             server.abort_session = _abort_with_race  # type: ignore[method-assign]
 
             stop_req = _process_message_request()
             stop_req.base_session_id = base_sid
-            stop_req.context.platform_specific["delivery_turn_id"] = "turn_old"
+            stop_req.context.platform_specific["turn_token"] = "turn_old"
             try:
                 assert await agent.handle_stop(stop_req) is True
-                if case in {"successor_active", "successor_poll_replaced"}:
+                if case in {"successor_active", "successor_poll_replaced", "successor_poll_replaced_lookup_error"}:
                     assert inactive_calls == [], f"{case}: Stop cleared successor run marker!"
                     assert removed_polls == [], f"{case}: Stop deleted successor poll!"
+                    assert continuity_calls == [], f"{case}: Stop overwrote successor continuity!"
                     assert stored_polls.get(oc_sid) is successor_poll
+                elif case == "stopped_turn_normal_cleanup":
+                    assert continuity_calls == [oc_sid]
+                    assert inactive_calls == []
+                    assert removed_polls == []
                 else:
+                    assert continuity_calls == [oc_sid]
                     assert inactive_calls == [oc_sid]
                     assert removed_polls == [oc_sid]
                     assert oc_sid not in stored_polls

@@ -2964,21 +2964,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         async with lock:
             current_task = self._active_requests.get(request.base_session_id)
             successor_active = current_task is not None and current_task is not task
-
-            if (
-                not successor_active
-                and opencode_session_id
-                and generation is not None
-                and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2
-                and active_poll_before_stop is not None
-            ):
-                await self._capture_stopped_turn_continuity_evidence(
-                    agent_session_id=stop_agent_session_id,
-                    native_session_id=opencode_session_id,
-                    directory=stop_directory,
-                    server=generation,
-                    baseline_message_ids=stop_baseline_ids,
-                )
+            capture_continuity = False
+            should_retire = False
 
             if not successor_active and opencode_session_id and generation is not None:
                 try:
@@ -2992,19 +2979,35 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
                     current_poll = None
                     poll_read_ok = False
-                should_retire = False
-                if not poll_read_ok:
-                    should_retire = True
-                elif current_poll is not None:
-                    should_retire = self._poll_belongs_to_stopped_turn(
+                if poll_read_ok:
+                    if current_poll is None:
+                        # Normal cancelled-task cleanup already retired the stopped poll.
+                        capture_continuity = True
+                    elif self._poll_belongs_to_stopped_turn(
                         current_poll=current_poll,
                         poll_before_stop=active_poll_before_stop,
                         stopped_turn_id=stopped_turn_id,
                         base_session_id=request.base_session_id,
                         generation=generation,
-                    )
-                if should_retire:
-                    await self._retire_active_poll(generation, opencode_session_id)
+                    ):
+                        capture_continuity = True
+                        should_retire = True
+
+            if (
+                capture_continuity
+                and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+                and active_poll_before_stop is not None
+            ):
+                await self._capture_stopped_turn_continuity_evidence(
+                    agent_session_id=stop_agent_session_id,
+                    native_session_id=opencode_session_id,
+                    directory=stop_directory,
+                    server=generation,
+                    baseline_message_ids=stop_baseline_ids,
+                )
+
+            if should_retire:
+                await self._retire_active_poll(generation, opencode_session_id)
 
             # A user-initiated stop is terminal but intentional, so it carries NO
             # user-facing message: a single SILENT result settles the dot to idle +
