@@ -353,6 +353,8 @@ class RawCallOutcome:
     probe_text: ProbeText | None = field(default=None, repr=False)
     # The managed engine's exact pre-egress refusal of the routed model. No upstream code is inferred.
     local_model_unregistered: bool = False
+    # The cap envelope's own reset in Retry-After syntax, distinct from generic retry advice.
+    quota_reset_advice: str | None = field(default=None, repr=False)
 
 
 class ObservationOutcome(str, Enum):
