@@ -444,7 +444,7 @@
       "cliBody": "Run this in a terminal on Linux or a server. On a Mac or Windows PC, download the Avibe desktop app from avibe.bot.",
       "stepInstall": "1. Install and finish setup",
       "installCommand": "bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'",
-      "stepPair": "2. Sign in with the same account and bind that computer",
+      "stepPair": "2. Sign in and bind that computer",
       "pairCommand": "vibe remote",
       "pairBody": "Sign in with the same avibe.bot account when prompted. After binding, return here and refresh.",
       "guide": "Installation guide"
