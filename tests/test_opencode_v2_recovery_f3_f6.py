@@ -4164,6 +4164,27 @@ def test_r3_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_we
     assert OpenCodeAgent._matches_rendered_dispatch_text(
         meta.render("不要继续", cfg), "继续"
     ) is False
+    # Verify Harness headers (with/without [Now: ...] and hints) match ordinary and
+    # literal bracketed bodies while still rejecting suffix matches.
+    cfg_no_time = SimpleNamespace(include_time_info=False, include_user_info=False)
+    harness_meta = AgentInputMetadata(
+        harness_source="Task task_example",
+        harness_hints=("No reply needed.",),
+        workbench_owner=True,
+    )
+    for h_cfg in (cfg, cfg_no_time):
+        assert OpenCodeAgent._matches_rendered_dispatch_text(
+            harness_meta.render("continue", h_cfg), "continue"
+        ) is True
+        assert OpenCodeAgent._matches_rendered_dispatch_text(
+            harness_meta.render("[Bracketed Body]\nkeep", h_cfg), "[Bracketed Body]\nkeep"
+        ) is True
+        assert OpenCodeAgent._matches_rendered_dispatch_text(
+            harness_meta.render("不要继续", h_cfg), "继续"
+        ) is False
+    assert OpenCodeAgent._matches_rendered_dispatch_text(
+        "[Bracketed Body]\nkeep", "keep"
+    ) is False
 
     rows_desc = [
         {

@@ -4464,6 +4464,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 if "\n".join(lines[idx:]).strip() == target:
                     return True
                 idx += 1
+            if "\n".join(lines[idx:]).strip() == target:
+                return True
         if idx < len(lines) and cls._NOW_HEADER_RE.match(lines[idx]):
             idx += 1
             if "\n".join(lines[idx:]).strip() == target:
