@@ -824,10 +824,15 @@ def _accept_reply(caller, turn_id):
         return accepted["id"]
 
 
-@pytest.mark.parametrize("operation", ["wait", "resume"])
-def test_expired_browser_authority_stops_operations_while_refresh_is_pending(account_socket, monkeypatch, operation):
+@pytest.mark.parametrize(("outcome", "public_code"), [
+    (None, None), ((403, "access_denied"), "invalid_link"), ((503, "authorization_unavailable"), "authorization_unavailable"),
+], ids=["refresh-ok", "refresh-403", "refresh-503"])
+def test_review_reply_in_refresh_window_resumes_and_browser_ops_stay_refused(
+    account_socket, monkeypatch, outcome, public_code,
+):
     state = account_socket
     state.refresh_gate = threading.Event()
+    lead = browser_channel.ACCOUNT_RECHECK_LEAD
     monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 10)
     monkeypatch.setattr(browser_channel, "ACCOUNT_REFRESH_TIMEOUT", 12)
     credential = _encoded(bytes(range(32)))
@@ -846,20 +851,22 @@ def test_expired_browser_authority_stops_operations_while_refresh_is_pending(acc
             assert state.refresh_started.wait(2)
             connection, = state.service._by_device.values()
             grant = connection.admission.account
-            if operation == "resume":
-                state.client.portal.call(state.service.wait_for_user, caller, hold_id)
-                assert client.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
-                state.live_turns.add((caller.session_id, next_caller.turn_id))
-                delivery_ids = (_accept_reply(caller, next_caller.turn_id),)
-                assert browser_channel._reply_targets(
-                    connection.admission, caller.session_id, connection.wait,
-                    turn_id=next_caller.turn_id, role="steer", delivery_ids=delivery_ids,
-                ) == {next_caller.turn_id}
-            wait = connection.wait
             expired_at = grant.expires_at + 0.1
-            monkeypatch.setattr(browser_channel, "time", SimpleNamespace(
-                time=time.time, monotonic=lambda: expired_at,
-            ))
+            monkeypatch.setattr(browser_channel, "time", SimpleNamespace(time=time.time, monotonic=lambda: expired_at))
+            # Window: old grant expired, refresh still pending.
+            state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+            assert client.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+            state.live_turns.add((caller.session_id, next_caller.turn_id))
+            delivery_ids = (_accept_reply(caller, next_caller.turn_id),)
+
+            async def resume():
+                await state.service.resume_reply(caller.session_id, next_caller.turn_id, role="steer",
+                                                 delivery_ids=delivery_ids)
+
+            state.client.portal.call(resume)
+            assert client.receive() == {"type": "hold.resumed", "hold_id": hold_id}
+            assert connection.member == next_caller.turn_id and connection.wait is None
+            # Browser-touching operations remain refused in the same window.
             with pytest.raises(MobileError, match="account_changed"):
                 _request_handover(state, next_caller)
             assert state.client.portal.call(state.service.offer_frame, connection, offer["request_id"]) is None
@@ -868,29 +875,29 @@ def test_expired_browser_authority_stops_operations_while_refresh_is_pending(acc
             }
             with settings_writer() as db:
                 assert browser_handover.read(db, offer["request_id"])["state"] == "pending"
-            if operation == "wait":
-                with pytest.raises(MobileError, match="account_changed"):
-                    state.client.portal.call(state.service.wait_for_user, caller, hold_id)
-            else:
-                async def resume():
-                    await state.service.resume_reply(caller.session_id, next_caller.turn_id, role="steer",
-                                                     delivery_ids=delivery_ids)
-
-                state.client.portal.call(resume)
-            client.send({"type": "ping", "seq": 1})
-            assert client.receive() == {"type": "pong", "seq": 1}
-            assert state.authorization_reads == 3 and not state.refresh_gate.is_set()
-            assert connection.admission.account == grant
-            assert connection.hold.id == hold_id and connection.member == caller.turn_id
-            assert connection.wait is wait
-            # Ending a hold remains available while operations are blocked.
-            client.send({"type": "hold.take_back", "hold_id": hold_id, "reason": "taken_back"})
-            assert client.receive() == {"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
+            assert connection.admission.account is grant
         finally:
-            # Prevent a second immediate refresh when the held request completes.
             monkeypatch.setattr(browser_channel, "time", time)
-            monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 2)
+            monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", lead)
+            state.outcome = outcome
             state.refresh_gate.set()
+        if outcome is None:
+            async def wait_for_refreshed_grant():
+                while connection.admission.account is grant and not connection.closed.is_set():
+                    await asyncio.sleep(0.01)
+
+            state.client.portal.call(asyncio.wait_for, wait_for_refreshed_grant(), 2)
+            assert connection.admission.account is not grant
+            assert not connection.closed.is_set()
+            assert connection.hold.id == hold_id and connection.member == next_caller.turn_id
+        else:
+            assert client.receive() == {"type": "error", "code": public_code}
+            with pytest.raises(EOFError):
+                client.receive()
+            assert state.service.holds._ended[hold_id].reason == "device_disconnected"
+            with settings_writer() as db:
+                revoked_at = db.execute(select(registry.links.c.revoked_at)).scalar_one()
+                assert (revoked_at is not None) == (outcome[0] == 403)
 
 
 @pytest.mark.parametrize("slow_denial", [False, True], ids=["read-timeout", "slow-denial"])

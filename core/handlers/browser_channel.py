@@ -348,8 +348,6 @@ class BrowserChannel:
             connection = next((c for c in self._by_device.values() if c.hold and c.hold.id == hold_id), None)
             if connection is None:
                 raise MobileError("hold_inactive", 409)
-            if _account_expired(connection.admission):
-                raise MobileError("account_changed", 409)
             self.holds.authorize(hold_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
             if connection.wait is None:
                 loop = asyncio.get_running_loop()
@@ -399,8 +397,7 @@ class BrowserChannel:
             ):
                 continue
             async with self._lock:
-                if (not _owns_wait(connection, wait) or not self._receiving_turn_live(session_id, turn_id)
-                        or _account_expired(connection.admission)):
+                if not _owns_wait(connection, wait) or not self._receiving_turn_live(session_id, turn_id):
                     continue
                 previous = connection.member
                 if turn_id != previous:
