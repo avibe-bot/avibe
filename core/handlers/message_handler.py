@@ -6,6 +6,7 @@ import inspect
 from dataclasses import replace
 from typing import Any, List, Optional, Tuple
 
+from config.v2_settings import BotRoute
 from core.audio_asr import (
     AudioTranscript,
     append_audio_transcripts_to_message,
@@ -23,6 +24,7 @@ from core.delivery_target import routed_delivery_context
 from core.message_output import HARNESS_PROMPT_ECHO_SPEC_KEY
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.message_context import (
+    bound_bot_handle,
     resolve_context_platform,
     resolve_context_thread_id,
 )
@@ -212,6 +214,10 @@ class MessageHandler(BaseHandler):
                 and self._is_duplicate_human_delivery(context)
             ):
                 return None
+
+            if is_human and not durable_delivery_owned and resolve_context_platform(context) not in {"", "avibe"}:
+                if await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context)):
+                    raise BotRoute("bot_route")
 
             # If message is empty AND no files attached (e.g., user just @mentioned bot without text),
             # trigger the /start command instead of sending empty message to agent
@@ -917,6 +923,9 @@ class MessageHandler(BaseHandler):
             finally:
                 if request.ack_message_id:
                     await self._delete_ack(context.channel_id, request)
+            return None
+        except BotRoute:
+            logger.info("Skipping Agent dispatch for Bot-bound IM scope on %s", resolve_context_platform(context))
             return None
         except Exception as e:
             logger.error(f"Error processing user message: {e}", exc_info=True)

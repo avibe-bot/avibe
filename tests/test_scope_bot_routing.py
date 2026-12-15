@@ -1,0 +1,204 @@
+"""Bot destinations: PATCH is authoritative, not IM or a bulk settings snapshot."""
+
+from types import SimpleNamespace
+
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from sqlalchemy import select, update
+
+from config.v2_settings import RoutingSettings, SettingsStore, parse_settings_payload
+from core.bots import BotService
+from core.services.agent_run_target import resolve_agent_run_target
+from core.vibe_agents import VibeAgentStore
+from modules.im import MessageContext
+from modules.settings_manager import SettingsManager
+from storage.models import agent_sessions, agents
+from storage.settings_service import ScopeAgentIsBotError, ScopeBotUnavailableError, StaleScopeAgentBindingError
+from vibe import api
+from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, instance_owner_context, invocation_authority
+
+OWNER = instance_owner_context()
+MEMBER = AuthorizationContext(instance_role="member")
+CHANNEL = {"platform": "telegram", "scope": "channel", "id": "chat"}
+TOPIC = {**CHANNEL, "scope": "thread", "thread_id": "7"}
+DM = {"platform": "telegram", "scope": "user", "id": "pat"}
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    SettingsStore.reset_instance()
+    agents = VibeAgentStore()
+    agents.ensure_main_bot_agent()
+    agents.create(name="pm", backend="claude")
+    agents.close()
+    store = SettingsStore.get_instance()
+    store.add_user("pat", "Pat", platform="telegram")
+    yield store
+    SettingsStore.reset_instance()
+
+
+def patch(scope, *, context=OWNER, agent=None, bot=None, **changes):
+    return api.patch_scope_settings({
+        **scope, "changes": changes, "expected_agent_name": agent, "expected_bot_handle": bot,
+    }, user_context=context)["settings"]
+
+
+@pytest.mark.parametrize("scope", [CHANNEL, TOPIC, DM])
+def test_bot_replaces_agent_and_its_overrides(store, scope):
+    """TELEGRAM-TOPIC-001: the default belongs to the row that was actually bound."""
+    patch(scope, custom_cwd="/old", routing={"agent_name": "pm", "model": "m", "claude_agent": "native"})
+    saved = patch(scope, agent="pm", routing={"bot_handle": "main"})
+    assert saved["expected_bot_handle"] == "main" and saved["expected_agent_name"] is None
+    assert saved["custom_cwd"] is None
+    assert {k: v for k, v in saved["routing"].items() if v is not None} == {"bot_handle": "main"}
+    if scope == DM:
+        assert "require_bind" not in saved
+        assert saved == api.get_users("telegram")["users"]["pat"]
+    else:
+        rows = api.get_settings("telegram")
+        assert saved == (rows["channels"]["chat"] if scope == CHANNEL else rows["threads"]["chat"]["7"])
+        assert saved["require_bind"] is True
+        patch(scope, require_bind=False)
+        assert patch(scope, bot="main", routing={"bot_handle": "main"})["require_bind"] is False
+    switched = patch(scope, bot="main", routing={"agent_name": "pm"})
+    assert switched["routing"]["bot_handle"] is None and switched["routing"]["agent_name"] == "pm"
+    if scope != DM:
+        assert switched["require_bind"] is False
+
+
+def test_invalid_and_lapsed_bot_bindings_never_resolve_as_agents(store):
+    with BotService() as bots:
+        bot = bots.create_bot(display_name="Receiver", handle="receiver")
+    patch(CHANNEL, routing={"bot_handle": "receiver"})
+    for change in ({"enabled": 0}, {"enabled": 1, "backend": "claude"}, {"backend": "vibey", "archived_at": "2026-01-01"}):
+        with store._service.engine.begin() as conn:
+            conn.execute(update(agents).where(agents.c.id == bot.agent.id).values(**change))
+        assert api.get_settings("telegram")["channels"]["chat"]["bot_available"] is False
+        with pytest.raises(ScopeBotUnavailableError):
+            patch(DM, routing={"bot_handle": "receiver"})
+    revision = store._service.current_revision()
+    with pytest.raises(ScopeBotUnavailableError):
+        patch(DM, routing={"bot_handle": "missing"})
+    with pytest.raises(ScopeAgentIsBotError):
+        patch(DM, routing={"agent_name": "main"})
+    for field in ("agent_name", "model", "reasoning_effort", "codex_agent"):
+        with pytest.raises(api.ScopeSettingsRequestError):
+            patch(DM, routing={"bot_handle": "main", field: "pm"})
+    assert store._service.current_revision() == revision
+    assert patch(CHANNEL, enabled=True)["routing"]["bot_handle"] == "receiver"
+    context = MessageContext(platform="telegram", channel_id="chat", user_id="pat")
+    with pytest.raises(LookupError, match="bot_route"):
+        resolve_agent_run_target(context, controller=SimpleNamespace(sqlite_engine=store._service.engine), base_session_id="anchor")
+    assert patch(CHANNEL, bot="receiver", routing={"bot_handle": None})["require_bind"] is True
+
+
+def test_only_explicit_owner_can_set_replace_or_clear_even_when_bind_gate_is_off(store):
+    with BotService() as bots:
+        bots.create_bot(display_name="Other", handle="other")
+    for previous, next_handle in ((None, "main"), ("main", "other"), ("other", None)):
+        changes = {"routing": {"bot_handle": next_handle}, "require_bind": False}
+        revision = store._service.current_revision()
+        with invocation_authority(OWNER):  # ambient CLI authority is not a Web identity
+            for caller in (MEMBER, None):
+                with pytest.raises(InstanceAuthorizationError, match="owner"):
+                    patch(CHANNEL, context=caller, bot=previous, **changes)
+        assert store._service.current_revision() == revision
+        row = patch(CHANNEL, bot=previous, **changes)
+        assert row["require_bind"] is False and row["routing"]["bot_handle"] == next_handle
+
+
+@pytest.mark.asyncio
+async def test_bot_bound_message_neither_dispatches_nor_allocates_a_session(store, caplog):
+    from core.handlers.message_handler import MessageHandler
+    from modules.im.telegram import TelegramBot
+    from config.v2_config import TelegramConfig
+
+    im = SettingsManager(platform="telegram")
+    patch(CHANNEL, enabled=True, routing={"agent_name": "pm"})
+    patch({**TOPIC, "thread_id": "1"}, agent="pm", routing={"bot_handle": "main"})
+    context = MessageContext(platform="telegram", channel_id="chat", user_id="pat",
+                             platform_specific={"is_forum": True, "chat_type": "supergroup"})
+    client = TelegramBot(TelegramConfig(forum_auto_topic=True))
+    client.set_settings_manager(im)
+    client.start_new_topic_session = AsyncMock()
+    client.send_message = AsyncMock()
+    assert await client._maybe_route_to_forum_topic(context, {}, "hi") is context
+    client.start_new_topic_session.assert_not_called()
+    controller = SimpleNamespace(config=client.config, settings_manager=im, im_client=client,
+                                 session_manager=Mock(), receiver_tasks={}, agent_service=AsyncMock())
+    handler = MessageHandler(controller)
+    handler.set_session_handler(Mock())
+    with store._service.engine.connect() as conn:
+        before = conn.execute(select(agent_sessions.c.id)).all()
+    with caplog.at_level("INFO"):
+        await handler.handle_user_message(context, "hi")
+    assert "Skipping Agent dispatch" in caplog.text
+    handler.session_handler.get_session_info.assert_not_called()
+    controller.agent_service.handle_message.assert_not_called()
+    client.send_message.assert_not_called()
+    with store._service.engine.connect() as conn:
+        assert conn.execute(select(agent_sessions.c.id)).all() == before
+
+
+def test_stale_and_im_routing_saves_are_atomic(store):
+    im = SettingsManager(platform="telegram")
+    with pytest.raises(InstanceAuthorizationError):
+        im.set_channel_routing("chat", RoutingSettings(bot_handle="main"))
+    original = patch(CHANNEL, routing={"bot_handle": "main"}, enabled=True, require_bind=False)
+    with pytest.raises(InstanceAuthorizationError):
+        im.set_channel_routing("chat", RoutingSettings(agent_name="pm"))
+    with pytest.raises(StaleScopeAgentBindingError):
+        api.patch_scope_settings({**CHANNEL, "changes": {"enabled": False, "routing": {"agent_name": "pm"}},
+                                  "expected_agent_name": None}, user_context=OWNER)
+    with pytest.raises(StaleScopeAgentBindingError):
+        patch(CHANNEL, bot="older", routing={"bot_handle": None})
+    assert im.get_channel_routing("chat").bot_handle == "main"
+    assert api.get_settings("telegram")["channels"]["chat"] == original
+
+
+def test_bulk_import_and_bind_code_cannot_install_or_displace_a_bot(store):
+    route = {"routing": {"bot_handle": "main"}, "require_bind": False}
+    imported, _ = parse_settings_payload({"channels": {"C1": route}})
+    assert imported.channels["slack::C1"].routing.bot_handle is None
+    code = store.create_bind_code()
+    assert store.bind_user_with_code("new", "New", code.code, platform="telegram")[0]
+    assert store.get_user("new", platform="telegram").routing.bot_handle is None
+    for data in (route, {"routing": {}}, {"routing": {"agent_name": "pm"}}):
+        for fn, payload in (
+            (api.save_settings, {"channels": {"chat": data}}),
+            (api.save_thread_settings, {"channel_id": "chat", "thread_id": "7", "settings": data}),
+            (api.save_users, {"users": {"pat": {"routing": data.get("routing")}}}),
+        ):
+            for caller, error in ((MEMBER, InstanceAuthorizationError), (OWNER, StaleScopeAgentBindingError)):
+                with pytest.raises(error):
+                    fn({"platform": "telegram", **payload}, user_context=caller)
+        if data is route:
+            for scope in (TOPIC, CHANNEL, DM):
+                patch(scope, routing=route["routing"], **({} if scope == DM else {"require_bind": False}))
+    with pytest.raises(StaleScopeAgentBindingError):
+        api.save_settings({"platform": "telegram", "channels": {}}, user_context=OWNER)
+    for caller in (None, MEMBER):
+        with pytest.raises(InstanceAuthorizationError):
+            api.remove_user("pat", "telegram", user_context=caller)
+    assert api.remove_user("pat", "telegram", user_context=OWNER)["ok"]
+
+
+def test_topic_overrides_cannot_mask_or_expose_a_bot_or_be_removed_by_parent_delete(store):
+    """TELEGRAM-TOPIC-002: a topic without settings inherits the channel's destination."""
+    patch(CHANNEL, routing={"bot_handle": "main"}, require_bind=False)
+    for caller in (None, MEMBER):
+        with pytest.raises(InstanceAuthorizationError):
+            patch(TOPIC, context=caller, enabled=True)
+    patch(TOPIC, bot="main", routing={"agent_name": "pm"})
+    with pytest.raises(InstanceAuthorizationError):
+        api.delete_thread_settings("telegram", "chat", "7", user_context=MEMBER)
+    assert api.delete_thread_settings("telegram", "chat", "7", user_context=OWNER)["removed"]
+    patch(CHANNEL, bot="main", routing={"bot_handle": None})
+    patch(TOPIC, routing={"bot_handle": "main"}, require_bind=False)
+    for caller in (None, MEMBER):
+        with pytest.raises(InstanceAuthorizationError):
+            api.delete_channel_scope("telegram", "chat", user_context=caller)
+    assert api.delete_channel_scope("telegram", "chat", user_context=OWNER)["ok"]
+    assert not store._service.load_state().threads

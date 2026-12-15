@@ -45,6 +45,10 @@ ROUTING_FIELDS = frozenset(field.name for field in fields(RoutingSettings))
 MISSING: Any = object()
 
 
+class InvalidBotRouteError(ValueError):
+    """A Bot destination and Agent overrides cannot coexist."""
+
+
 class ScopeNotFoundError(LookupError):
     """A change names a DM user that is not bound."""
 
@@ -130,6 +134,7 @@ def apply_scope_change(
     thread_id: str = "",
     changes: dict,
     expected_agent_name: Any = MISSING,
+    expected_bot_handle: Optional[str] = None,
     new_topic_require_mention: Optional[bool] = None,
     user_context: Any = None,
 ) -> ChannelSettings | UserSettings:
@@ -141,6 +146,7 @@ def apply_scope_change(
     caller's view of the route was based on (``expected_agent_name``): when the
     stored Agent differs, a model or effort chosen for the old Agent must not
     land, so the change is refused unless it sets the stored Agent itself.
+    A missing Bot token means no Bot, including for pre-Bot clients.
 
     A channel or topic without a row is created; a topic starts from its parent
     channel and keeps the mention gate it inherited, the parent's or else
@@ -154,6 +160,9 @@ def apply_scope_change(
     if unknown:
         raise ValueError(f"unknown {kind} fields: {', '.join(unknown)}")
     routing_patch = changes.get("routing")
+    if routing_patch is not None and routing_patch.get("bot_handle") is not None:
+        if changes.get("custom_cwd") or any(value for key, value in routing_patch.items() if key != "bot_handle"):
+            raise InvalidBotRouteError("routing.bot_handle")
     if routing_patch is not None and expected_agent_name is MISSING:
         raise ValueError("a routing change names the Agent it was based on")
     stored_native_id = make_thread_native_id(native_id, thread_id) if kind == "thread" else native_id
@@ -186,6 +195,8 @@ def apply_scope_change(
         routing_patch = lift_legacy_routing_aliases(
             routing_patch, routing_patch.get("agent_name", stored_routing["agent_name"])
         )
+        if routing_patch.get("agent_name"):
+            routing_patch.setdefault("bot_handle", None)
         normalized = normalize_scope_routing({**stored_routing, **routing_patch})
         routing_changes = {
             name: value
@@ -197,8 +208,18 @@ def apply_scope_change(
         existing = rows(state).get(key)
         source = source_of(state)
         stored_agent = _stored_agent_name(source)
+        stored_bot = source.routing.bot_handle
+        if routing_changes is not None:
+            if stored_bot is not None or routing_patch.get("bot_handle") is not None:
+                from vibe.authorization import InstanceAuthorizationError, require_instance_role
+
+                if user_context is None:
+                    raise InstanceAuthorizationError("owner")
+                require_instance_role(user_context, "owner")
+            if expected_bot_handle != stored_bot:
+                raise StaleScopeAgentBindingError(scope_id=scope_id)
         if routing_changes is not None and expected_agent_name != stored_agent:
-            if routing_patch.get("agent_name", MISSING) != stored_agent:
+            if routing_patch.get("bot_handle") is not None or routing_patch.get("agent_name", MISSING) != stored_agent:
                 raise StaleScopeAgentBindingError(scope_id=scope_id)
         if existing is not None:
             updated = existing
@@ -222,6 +243,13 @@ def apply_scope_change(
         if routing_changes:
             merged = {**routing_to_dict(updated.routing), **routing_changes}
             updated.routing = normalize_routing_settings(RoutingSettings(**merged))
+        bot_handle = updated.routing.bot_handle
+        if bot_handle is not None and (existing is None or bot_handle != stored_bot):
+            # The Bot owns its model, effort, native variant and directory.
+            updated.routing = RoutingSettings(bot_handle=bot_handle)
+            updated.custom_cwd = None
+            if kind != "user":
+                updated.require_bind = changes.get("require_bind") is not False
         if kind == "thread" and existing is None and updated.require_mention is None:
             # An inheriting topic's first override keeps the gate it showed.
             inherited = source.require_mention
