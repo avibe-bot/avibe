@@ -1595,8 +1595,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
         return provider_to_integration, integration_to_providers
 
-    async def _resolve_integration_id(self, provider_id: str) -> tuple[str, List[str]]:
-        """Resolve a provider ID to its V2 integration ID and every provider ID sharing it."""
+    async def lookup_integration_aliases(self, provider_id: str) -> tuple[str, List[str]]:
+        """Best-effort alias lookup. Falls back to the provider ID; never authorizes deletion."""
         pid = str(provider_id or "").strip()
         if not pid:
             return "", []
@@ -1661,7 +1661,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             return {}
 
     async def set_api_key_auth(self, provider_id: str, api_key: str) -> None:
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         encoded = _url_quote(integration_id, safe="")
         await self._request_json("POST", f"/api/integration/{encoded}/connect/key", json_body={"key": api_key})
 
@@ -1747,7 +1747,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         method: int = 0,
         prompt_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         try:
             auth_map = await self._fetch_provider_auth_methods(include_form_keys=True)
         except Exception:
@@ -1800,7 +1800,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         _ = (method, prompt_answers)
         if not attempt_id:
             raise RuntimeError("OpenCode V2 OAuth attempt ID is required")
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         base_path = f"/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}"
@@ -1829,7 +1829,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def cancel_provider_oauth(self, provider_id: str, attempt_id: str) -> None:
         if not attempt_id:
             return
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         await self._request_json(

@@ -625,7 +625,7 @@ async def test_v2_client_catalog_hub_isolation_alias_and_oauth_answer() -> None:
         assert "avibe-openai-responses" not in gp_hub["connected"]
         assert "openai" in hub_ids and "openai" in gp_hub["connected"]
 
-        iid, siblings = await client._resolve_integration_id("openai-alias")
+        iid, siblings = await client.lookup_integration_aliases("openai-alias")
         assert iid == "openai"
         assert set(siblings) == {"openai", "openai-alias"}
         with pytest.raises(OpenCodeSharedIntegrationError):
@@ -853,7 +853,7 @@ async def test_unrelated_and_inactive_v2_credentials_do_not_block_offline_save_o
     monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True, "apply_on_next_start": True})
 
     save_res = await api._save_opencode_provider_auth_async(
-        "openai", None, "https://relay.example/v1", config_api_key="sk-synth-openai"
+        "openai", "sk-synth-openai", "https://relay.example/v1"
     )
     assert save_res == {"ok": True}
     assert lease.await_count == 0
@@ -863,7 +863,7 @@ async def test_unrelated_and_inactive_v2_credentials_do_not_block_offline_save_o
 
     # Omitted base_url keeps existing baseURL; explicit None clears it.
     res_keep = await api._save_opencode_provider_auth_async(
-        "openai", None, api._BASE_URL_UNCHANGED, config_api_key="sk-synth-openai-2"
+        "openai", "sk-synth-openai-2", api._BASE_URL_UNCHANGED
     )
     assert res_keep == {"ok": True}
     cfg = opencode_config.load_first_opencode_user_config().config
@@ -903,7 +903,7 @@ async def test_failed_cleanup_and_write_error_preserve_existing_config_and_unrel
 
     # Active target V2 credential + disabled backend: save fails BEFORE mutating opencode.json.
     save_fail = await api._save_opencode_provider_auth_async(
-        "openai", None, "https://new.example/v1", config_api_key="sk-new-openai"
+        "openai", "sk-new-openai", "https://new.example/v1"
     )
     assert save_fail["ok"] is False
     cfg = opencode_config.load_first_opencode_user_config().config
@@ -920,7 +920,7 @@ async def test_failed_cleanup_and_write_error_preserve_existing_config_and_unrel
     delete_spy = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(api, "_delete_opencode_provider_auth_async", delete_spy)
     bad_url = await api._save_opencode_provider_auth_async(
-        "openai", None, "ftp://bad.example", config_api_key="sk-new-openai"
+        "openai", "sk-new-openai", "ftp://bad.example"
     )
     assert bad_url["ok"] is False
     assert delete_spy.await_count == 0
@@ -944,7 +944,7 @@ async def test_failed_cleanup_and_write_error_preserve_existing_config_and_unrel
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected disk full")),
     )
     write_fail = await api._save_opencode_provider_auth_async(
-        "openai", None, "https://broken.example/v1", config_api_key="sk-should-not-persist"
+        "openai", "sk-should-not-persist", "https://broken.example/v1"
     )
     assert write_fail["ok"] is False and "injected disk full" in write_fail["message"]
     cfg = opencode_config.load_first_opencode_user_config().config
@@ -1184,6 +1184,21 @@ async def test_v2_explicit_replacement_scopes_cleanup_and_protects_shared_aliase
         "baseURL": "https://new.example/v1",
         "apiKey": "replacement",
     }
+
+
+async def test_unknown_cli_save_keeps_v2_destination_guard(monkeypatch, tmp_path):
+    """A second probe must not turn an indeterminate save into a V1-only edit."""
+    _, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version=None,
+        v2_rows=[("cred_1", "openai", 1, None, None, '{"type":"oauth"}')],
+    )
+    api.detect_cli_async.side_effect = [{"version": None}, {"version": "1.19.6"}]
+    result = await api.save_opencode_provider_auth_async(
+        "openai", {"api_key": "replacement", "base_url": "https://new.example/v1"}
+    )
+    assert not result["ok"] and "Disconnect" in result["message"]
+    assert opencode_config.read_opencode_provider_base_url("openai") is None
+    lease.assert_not_awaited()
 
 
 # Sign-in removal and user-visible notices
@@ -1441,7 +1456,7 @@ async def test_cold_direct_warms_integration_and_resolves_declared_alias_safely(
 
         # Non-empty filtered /api/provider omitting canonical "openai" (while canonical "openai"
         # exists in /api/integration) must STILL block deleting openai's shared login via alias.
-        iid, siblings = await client._resolve_integration_id("openai-alias")
+        iid, siblings = await client.lookup_integration_aliases("openai-alias")
         assert iid == "openai" and set(siblings) == {"openai-alias", "openai"}
         with pytest.raises(OpenCodeSharedIntegrationError):
             await client.remove_provider_auth("openai-alias")
@@ -1476,10 +1491,10 @@ async def test_cold_direct_warms_integration_and_resolves_declared_alias_safely(
         # including when /api/integration is empty or unavailable.
         for mode in ("normal", "empty", "error"):
             state["int_mode"] = mode
-            assert (await client._resolve_integration_id("openai"))[0] == "openai"
+            assert (await client.lookup_integration_aliases("openai"))[0] == "openai"
         state["int_mode"] = "normal"
-        assert (await client._resolve_integration_id("bogus-alias"))[0] == "bogus-alias"
-        assert (await client._resolve_integration_id("unloaded-alias"))[0] == "unloaded-alias"
+        assert (await client.lookup_integration_aliases("bogus-alias"))[0] == "bogus-alias"
+        assert (await client.lookup_integration_aliases("unloaded-alias"))[0] == "unloaded-alias"
     finally:
         await client.close_http_session()
         await runner.cleanup()
@@ -1540,7 +1555,7 @@ async def test_key_only_live_canonical_ignores_conflicting_disk_override_and_pre
 
     client._request_json = fake_request  # type: ignore[method-assign]
     # Live canonical P->P ignores conflicting disk integrationID "target-t".
-    iid, _ = await client._resolve_integration_id("key-canon")
+    iid, _ = await client.lookup_integration_aliases("key-canon")
     assert iid == "key-canon"
 
     # True independent sole alias (non-canonical custom integration) can delete its own credential.
@@ -1700,12 +1715,12 @@ async def test_runtime_alias_url_save_custom_delete_and_disabled_project_alias(
     if subcase == "url_only_runtime_alias":
         srv = SimpleNamespace(
             protocol=PROTOCOL_V2,
-            _resolve_integration_id=AsyncMock(return_value=("openai", ["openai", "runtime-alias"])),
+            lookup_integration_aliases=AsyncMock(return_value=("openai", ["openai", "runtime-alias"])),
         )
         monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
         save_res = await api.save_opencode_provider_auth_async("runtime-alias", {"base_url": "http://127.0.0.1:10/v1"})
         assert save_res["ok"] is True
-        srv._resolve_integration_id.assert_awaited_once_with("runtime-alias")
+        srv.lookup_integration_aliases.assert_awaited_once_with("runtime-alias")
     elif subcase == "custom_delete_online":
         srv = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=AsyncMock(return_value=True))
         monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
