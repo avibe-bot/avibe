@@ -7666,11 +7666,13 @@ def save_thread_settings(payload: dict, *, user_context: Any = None) -> dict:
             ),
         )
         store.update_thread(channel_id, thread_id, settings, platform=platform, user_context=user_context)
+        saved = _scope_settings_payload(settings, platform)
+        _annotate_scope_bots(store, [saved])
         return {
             "ok": True,
             "channel_id": channel_id,
             "thread_id": thread_id,
-            "settings": _scope_settings_payload(settings, platform),
+            "settings": saved,
         }
 
 
@@ -7739,6 +7741,15 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
         if problem:
             raise ScopeSettingsRequestError("invalid_changes", f"{name} {problem}")
     expected_agent_name = payload.get("expected_agent_name", scope_settings.MISSING)
+    expected_bot_handle = payload.get("expected_bot_handle")
+    if expected_bot_handle is not None and not isinstance(expected_bot_handle, str):
+        raise ScopeSettingsRequestError("invalid_changes", "expected_bot_handle")
+    routing = changes.get("routing", {})
+    if routing.get("bot_handle") is not None:
+        from config.platform_registry import im_platform_ids
+
+        if platform not in im_platform_ids():
+            raise ScopeSettingsRequestError("invalid_scope", "platform")
     if "routing" in changes and (
         expected_agent_name is scope_settings.MISSING
         or (expected_agent_name is not None and not isinstance(expected_agent_name, str))
@@ -7763,15 +7774,19 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 thread_id=thread_id,
                 changes=changes,
                 expected_agent_name=expected_agent_name,
+                expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
                 user_context=user_context,
             )
+        except scope_settings.InvalidBotRouteError as exc:
+            raise ScopeSettingsRequestError("invalid_changes", str(exc)) from exc
         except scope_settings.ScopeNotFoundError as exc:
             raise ScopeSettingsRequestError("user_not_found", "User not found", status=404) from exc
         if kind == "user":
             settings_payload = _user_settings_payload(saved, platform)
         else:
             settings_payload = _scope_settings_payload(saved, platform)
+        _annotate_scope_bots(store, [settings_payload])
     result = {"ok": True, "platform": platform, "scope": kind, "id": native_id, "settings": settings_payload}
     if kind == "thread":
         result["thread_id"] = thread_id
@@ -8835,6 +8850,20 @@ def _current_platform() -> str:
     return load_config().platform
 
 
+def _annotate_scope_bots(store: SettingsStore, rows) -> None:
+    # Bot removal does not bump the settings revision. Resolve availability
+    # once per response, never from a cached SettingsState.
+    bound = [row for row in rows if row["routing"].get("bot_handle") is not None]
+    if not bound:
+        return
+    from storage.settings_service import available_scope_bots
+
+    with store._service.engine.connect() as conn:
+        available = available_scope_bots(conn)
+    for row in bound:
+        row["bot_available"] = row["routing"]["bot_handle"] in available
+
+
 def _scope_settings_payload(settings: ChannelSettings, platform: str) -> dict:
     return {
         "enabled": settings.enabled,
@@ -8844,6 +8873,7 @@ def _scope_settings_payload(settings: ChannelSettings, platform: str) -> dict:
         "require_bind": settings.require_bind,
         "routing": routing_to_dict(settings.routing),
         "expected_agent_name": _agent_binding_expectation(settings),
+        "expected_bot_handle": settings.routing.bot_handle,
     }
 
 
@@ -8857,6 +8887,7 @@ def _user_settings_payload(settings: UserSettings, platform: str) -> dict:
         "custom_cwd": settings.custom_cwd,
         "routing": routing_to_dict(settings.routing),
         "expected_agent_name": _agent_binding_expectation(settings),
+        "expected_bot_handle": settings.routing.bot_handle,
     }
 
 
@@ -8896,6 +8927,10 @@ def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
     ]
     for user_id, u in store.get_users_for_platform(platform).items():
         payload["users"][user_id] = _user_settings_payload(u, platform)
+    _annotate_scope_bots(store, [
+        *payload["channels"].values(), *payload["users"].values(),
+        *(row for topics in payload["threads"].values() for row in topics.values()),
+    ])
     for bc in store.settings.bind_codes:
         payload["bind_codes"].append(
             {
@@ -18919,6 +18954,7 @@ def get_users(platform: Optional[str] = None) -> dict:
     users = {}
     for user_id, u in store.get_users_for_platform(platform).items():
         users[user_id] = _user_settings_payload(u, platform)
+    _annotate_scope_bots(store, users.values())
     return {"ok": True, "users": users}
 
 
@@ -18971,14 +19007,14 @@ def toggle_admin(user_id: str, is_admin: bool, platform: Optional[str] = None) -
     return {"ok": True}
 
 
-def remove_user(user_id: str, platform: Optional[str] = None) -> dict:
+def remove_user(user_id: str, platform: Optional[str] = None, *, user_context: Any = None) -> dict:
     """Remove a bound user."""
     store = SettingsStore.get_instance()
     platform = platform or _current_platform()
     user = store.get_user(user_id, platform=platform)
     if user is None:
         return {"ok": False, "error": "User not found"}
-    store.remove_user(user_id, platform=platform)
+    store.remove_user(user_id, platform=platform, user_context=user_context)
     return {"ok": True}
 
 

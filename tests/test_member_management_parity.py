@@ -976,6 +976,29 @@ def test_member_channel_and_dm_preferences_preserve_access_state(management_http
     assert not store.get_user("bound", platform="telegram").enabled
 
 
+def test_scope_bot_patch_requires_web_owner(management_http):
+    """PERMISSIONS-013: use the signed role, never an identity in the request body."""
+    from core.vibe_agents import VibeAgentStore
+
+    agents = VibeAgentStore()
+    agents.ensure_main_bot_agent()
+    agents.close()
+    owner, member = management_http("owner"), management_http("member")
+    path = "/api/settings/scope"
+    body = {
+        "platform": "telegram", "scope": "channel", "id": "chat", "expected_agent_name": None,
+        "changes": {"routing": {"bot_handle": "main"}, "require_bind": False},
+    }
+    assert member("PATCH", path, payload=body).status_code == 403
+    missing = owner("PATCH", path, payload={**body, "changes": {"routing": {"bot_handle": "missing"}}})
+    assert missing.status_code == 400 and missing.get_json()["code"] == "bot_not_found"
+    saved = owner("PATCH", path, payload=body).get_json()
+    assert saved["settings"]["bot_available"] is True and "needs_new_session" not in saved
+    clear = {**body, "expected_bot_handle": "main", "changes": {"routing": {"bot_handle": None}}}
+    assert member("PATCH", path, payload=clear).status_code == 403
+    assert owner("PATCH", path, payload=clear).status_code == 200
+
+
 def test_member_scope_patch_preserves_access_state(management_http):
     """PERMISSIONS-013: the single-scope settings PATCH keeps the same Member boundary."""
 
