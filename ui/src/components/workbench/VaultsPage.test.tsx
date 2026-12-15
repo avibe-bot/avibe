@@ -50,6 +50,7 @@ const vaultHookState = vi.hoisted(() => ({ status: 'locked' as 'checking' | 'nee
 const standardRevealSandboxOverride = vi.hoisted(() => ({
   client: null as { authorizeStandardReveal: ReturnType<typeof vi.fn> } | null,
 }));
+const upgradeStandardSecret = vi.hoisted(() => vi.fn());
 const useVaultSandboxWarm = vi.hoisted(() => vi.fn((_enabled: boolean) => true));
 const remoteOwner = {
   remote: true,
@@ -100,6 +101,11 @@ vi.mock('../../lib/vaultSandboxClient', async (loadOriginal) => {
         : original.getVaultSandboxClient(...args),
   };
 });
+
+vi.mock('../../lib/vaultStandardUpgrade', async (loadOriginal) => ({
+  ...await loadOriginal<typeof import('../../lib/vaultStandardUpgrade')>(),
+  upgradeStandardSecret: (...args: unknown[]) => upgradeStandardSecret(...args),
+}));
 
 const testI18n = createInstance();
 void testI18n.use(initReactI18next).init({ lng: 'en', resources: { en: { translation: en }, zh: { translation: zh } }, initAsync: false });
@@ -1234,5 +1240,89 @@ describe('VaultsPage Standard-tier view and copy', () => {
     await waitFor(() => expect(showToast).toHaveBeenCalledWith(unavailableSentence, 'warning'));
     expect(screen.queryByText(en.vaults.standardReveal.setupTitle)).toBeNull();
     await waitFor(() => expect(popup3.close).toHaveBeenCalledOnce());
+  });
+});
+
+describe('VaultsPage Standard to Protected move when the commit answer is lost', () => {
+  const standardSecret: VaultSecret = {
+    name: 'AWS_CHAINBOT_AUTOMATION',
+    tags: [],
+    kind: 'static',
+    protection: 'standard',
+    signer_kind: null,
+    source: 'user',
+    description: 'Standard key',
+    policy: {},
+    last_used_at: null,
+    use_count: 0,
+    created_at: '2026-12-12T00:00:00Z',
+    updated_at: '2026-12-12T00:00:00Z',
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    api.listVaultSecrets.mockResolvedValue({ secrets: [standardSecret] });
+    upgradeStandardSecret.mockResolvedValue({ ok: false, reason: 'commit_uncertain' });
+    stubBlankPopup();
+  });
+
+  afterEach(() => {
+    resetVaultSandboxClient();
+    vi.unstubAllGlobals();
+  });
+
+  async function moveToProtected(lang: 'en' | 'zh' = 'en') {
+    const copy = lang === 'en' ? en : zh;
+    const user = userEvent.setup();
+    renderPage(remoteOwner);
+    const row = (await screen.findByText('AWS_CHAINBOT_AUTOMATION')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: copy.vaults.rowActions }));
+    fireEvent.click(screen.getByRole('menuitem', { name: copy.vaults.standardUpgrade.menuAction }));
+    await user.click(await screen.findByRole('button', { name: copy.vaults.standardUpgrade.confirm }));
+    await waitFor(() => expect(upgradeStandardSecret).toHaveBeenCalledOnce());
+  }
+
+  it('finishes as an ordinary success when the re-read shows the secret is Protected', async () => {
+    // The list loaded as Standard; the re-read after the lost answer shows it committed.
+    upgradeStandardSecret.mockImplementation(async () => {
+      api.listVaultSecrets.mockResolvedValue({ secrets: [{ ...standardSecret, protection: 'protected' }] });
+      return { ok: false, reason: 'commit_uncertain' };
+    });
+    await moveToProtected();
+
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(
+      `${standardSecret.name} moved to Protected`,
+      'success',
+    ));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says the secret is still Standard and leaves the dialog ready to try again', async () => {
+    await moveToProtected();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe(en.vaults.standardUpgrade.errors.commitStillStandard);
+    expect(showToast).not.toHaveBeenCalled();
+    const confirm = screen.getByRole('button', { name: en.vaults.standardUpgrade.confirm }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
+  });
+
+  it('says only that the protection level could not be read when the re-read fails', async () => {
+    await testI18n.changeLanguage('zh');
+    // The list loaded before the move; the re-read after the lost answer is the one that fails.
+    upgradeStandardSecret.mockImplementation(async () => {
+      api.listVaultSecrets.mockRejectedValue(new Error('offline'));
+      return { ok: false, reason: 'commit_uncertain' };
+    });
+    await moveToProtected('zh');
+
+    const alert = await screen.findByText(zh.vaults.standardUpgrade.errors.commitUnreadable);
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).not.toContain('暂时无法确认');
+    expect(showToast).not.toHaveBeenCalledWith(expect.stringContaining('保护档'), 'success');
+    const confirm = screen.getByRole('button', { name: zh.vaults.standardUpgrade.confirm }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
   });
 });

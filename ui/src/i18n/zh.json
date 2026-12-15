@@ -7674,7 +7674,8 @@
         "expired": "验证已超时，密钥仍为标准档且可正常使用，请重试。",
         "changed": "操作期间此密钥已变化，密钥仍为标准档且可正常使用，请刷新后重试。",
         "selfVerifyFailed": "新保护档副本校验未通过，密钥仍为标准档且可正常使用。",
-        "commitUncertain": "暂时无法确认结果。请刷新保险库查看它现在是标准档还是保护档。",
+        "commitStillStandard": "改为保护档未完成，密钥仍是标准档，可正常使用。",
+        "commitUnreadable": "没能读取这个密钥现在的保护级别。",
         "failed": "暂时无法改为保护档，密钥仍为标准档且可正常使用。"
       }
     },
@@ -7684,7 +7685,8 @@
     "edit": {
       "title": "编辑密钥",
       "subtitle": "修改值或访问规则后，需要重新批准",
-      "lockedHint": "名称、类型、保护级别不可修改"
+      "lockedHint": "名称、类型、保护级别不可修改",
+      "lockedHintStandard": "名称、类型不可修改"
     },
     "fields": {
       "title": "字段",
@@ -8039,7 +8041,7 @@
       "previewInvalidPeriod": "刷新周期需在 1 至 300 秒之间。",
       "copyPreviewAria": "复制当前 {{digits}} 位 2FA 动态码",
       "copyFailed": "复制失败，请重试。",
-      "custodyNoticeStandard": "标准档下，原始 2FA 密钥加密保存在本地凭证组件中；Agent 正常调用时只拿到短期有效的动态码。它防不了这台电脑上能运行命令的程序，要紧的账号请用保护档。",
+      "custodyNoticeStandard": "标准档下，原始 2FA 密钥加密保存在本地凭证组件中；Agent 正常调用时只拿到短期有效的动态码。它防不了这台电脑上能运行命令的程序。",
       "custodyNoticeProtected": "保护档下，原始 2FA 密钥由 Passkey 加密保护，仅在 sandbox.avibe.bot 安全窗口内解密；Agent 获取短期动态码前需经你的 Passkey 批准。",
       "tierUnsupportedNotice": "当前保护级别在此设备上不支持 2FA 动态码字段，请切换保护级别或移除该 2FA 字段后再保存。",
       "requireSeedHint": "请填入有效的 otpauth://totp 链接或 Base32 密钥后再保存为 2FA 动态码字段。",

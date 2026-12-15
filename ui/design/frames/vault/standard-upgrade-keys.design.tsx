@@ -10,6 +10,8 @@
 //   7. Refused case for MPC/external signing key (`refused-mpc-*`)
 //   8. Updated truthful Standard-custody copy surfaces requested by Product (`copy-onboarding-vault-*`,
 //      `copy-hd-import-standard-desktop`, `copy-totp-standard-desktop`, `copy-always-ask-help-desktop`)
+//   9. Edit dialog's locked-fields line, Standard vs Protected (`edit-locked-hint-standard-desktop`,
+//      `edit-locked-hint-protected-desktop`)
 import { VaultHdWalletDialog } from '@/components/ui/vault-hd-wallet-detail';
 import { VaultSecretDialog } from '@/components/ui/vault-secret-dialog';
 import { VaultStandardUpgradeDialog } from '@/components/ui/vault-standard-upgrade-dialog';
@@ -43,6 +45,17 @@ const localEthKey = secret('ETH_HOT_KEY', {
   use_count: 3,
 });
 
+const protectedEthKey = secret('ETH_COLD_KEY', {
+  kind: 'keypair',
+  protection: 'protected',
+  signer_kind: 'local',
+  description: '主网冷签名密钥（公开合成测试密钥）',
+  tags: ['crypto'],
+  signing_addresses: syntheticAddresses,
+  bitcoin_address_types: ['p2pkh', 'p2wpkh', 'p2tr'],
+  use_count: 1,
+});
+
 const mpcKey = secret('MPC_TREASURY_KEY', {
   kind: 'keypair',
   protection: 'standard',
@@ -65,6 +78,16 @@ const walletPageFixtures = vaultFixtures({
   '/api/dependencies': {
     deps: [{ id: 'avault', kind: 'tool', required: true, installed: true, version: '0.1.19', status: 'ready' }],
   },
+});
+
+const protectedKeyFixtures = vaultFixtures({
+  ...vaultApi({
+    secrets: [protectedEthKey, localEthKey],
+    grants: [],
+    requests: [],
+    capabilities: { totp_standard: true, totp_protected: true },
+  }),
+  '/api/vault/vmk': { ok: true, exists: true, wrap_meta: '{"v":1}' },
 });
 
 const protectedWalletFixtures = vaultFixtures({
@@ -508,6 +531,36 @@ const designFrames = frames([
       'li:has-text("ETH_HOT_KEY") >> role=button[name="{t:vaults.rowActions}"]',
       'role=menuitem[name="{t:vaults.editSecret}"]',
       'role=dialog >> role=button[name="{t:vaults.dialog.moreInfo}"] >> nth=0',
+    ],
+    render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'edit-locked-hint-standard-desktop',
+    title: '编辑密钥 · 标准档的锁定项说明：名称、类型不可修改 · 桌面',
+    width: 1192,
+    height: 940,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: walletPageFixtures,
+    click: [
+      'li:has-text("ETH_HOT_KEY") >> role=button[name="{t:vaults.rowActions}"]',
+      'role=menuitem[name="{t:vaults.editSecret}"]',
+    ],
+    render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'edit-locked-hint-protected-desktop',
+    title: '编辑密钥 · 保护档的锁定项说明：名称、类型、保护级别不可修改 · 桌面',
+    width: 1192,
+    height: 940,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: protectedKeyFixtures,
+    click: [
+      'li:has-text("ETH_COLD_KEY") >> role=button[name="{t:vaults.rowActions}"]',
+      'role=menuitem[name="{t:vaults.editSecret}"]',
     ],
     render: consolePage(<VaultsPage />),
   },

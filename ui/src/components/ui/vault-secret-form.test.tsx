@@ -572,6 +572,15 @@ it('offers no ask-before-signing edit for protected keys or static secrets', () 
   expect(screen.queryByRole('switch', { name: en.vaults.dialog.alwaysAskSign })).toBeNull();
 });
 
+it('lists protection among the locked fields only when the secret is Protected', () => {
+  const { rerender } = render(form(<VaultSecretForm editSecret={standardKey} onCancel={vi.fn()} onCreated={vi.fn()} />));
+  expect(screen.getByText(en.vaults.edit.lockedHintStandard)).toBeTruthy();
+  expect(screen.queryByText(en.vaults.edit.lockedHint)).toBeNull();
+  rerender(form(<VaultSecretForm editSecret={{ ...standardKey, protection: 'protected' }} onCancel={vi.fn()} onCreated={vi.fn()} />));
+  expect(screen.getByText(en.vaults.edit.lockedHint)).toBeTruthy();
+  expect(screen.queryByText(en.vaults.edit.lockedHintStandard)).toBeNull();
+});
+
 describe('turning ask-before-signing off with a Passkey', () => {
   const context = vectors.vectors[2].context;
   const assertion = {
