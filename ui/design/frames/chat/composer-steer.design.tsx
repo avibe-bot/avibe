@@ -7,7 +7,7 @@
 // strip keeps listing what is really queued (a message the Agent refused, a Task's message).
 // Each state is drawn with the box empty (the busy line) and with text typed (the send button: the plain
 // 「发送」 when on, 「排队发送」 with the clock when off).
-// The wording of the busy line is proposed copy (`chat.compose.placeholderBusySteer`).
+// Approved 2026-12-15 (owner): the busy line 「Agent 处理中，消息会直接送达…」 (`chat.compose.placeholderBusySteer`).
 import en from '@/i18n/en.json';
 
 import { frames, type FrameSpec } from '../../frame';
@@ -29,7 +29,7 @@ const frame = (name: string, title: string, device: 'desktop' | 'phone', steer: 
   title: `${title}${typed ? ' · 已输入文字（看发送按钮）' : ' · 输入框为空（看提示语）'} · ${lang === 'zh' ? '中文' : 'English'}`,
   width: device === 'desktop' ? 1192 : 390,
   height: device === 'desktop' ? 560 : 844,
-  status: 'proposed',
+  status: 'shipped',
   route: chatRoute(),
   fixtures: {
     ...chatFixtures({
