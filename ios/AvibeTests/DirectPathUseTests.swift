@@ -514,4 +514,238 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(use.pending(for: scope), [])
         XCTAssertEqual(use.pending(for: other), [])
     }
+
+    func testReturnRecordsEncodeExactInstanceContractAndClampBounds() throws {
+        let clock = DirectPathUseTestClock()
+        let validAppUse = DirectPathUse(seconds: { clock.now }, app: "92.2")
+        let record = DirectReturnRecord(
+            ageSeconds: 99_999,
+            bg: .reopened,
+            offMs: 0,
+            bindMs: 45,
+            onMs: 46,
+            selectMs: 46,
+            usableMs: 355,
+            prefMs: 356,
+            releaseMs: 356,
+            reason: .preference,
+            oldPublic: 1,
+            connectMs: 52,
+            backend: .public,
+            firstMs: 700_000,
+            endMs: -50,
+            result: .direct
+        )
+        validAppUse.recordReturn(record, scope: scope)
+        let rows = validAppUse.takePendingReturns(for: scope)
+        XCTAssertEqual(rows.count, 1)
+
+        let decoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(rows[0].utf8)) as? [String: Any]
+        )
+        let expectedKeys: Set<String> = [
+            "client", "age_s", "bg", "off_ms", "bind_ms", "on_ms", "select_ms",
+            "usable_ms", "pref_ms", "release_ms", "reason", "old_public",
+            "connect_ms", "backend", "first_ms", "end_ms", "result", "app",
+        ]
+        XCTAssertEqual(Set(decoded.keys), expectedKeys)
+        XCTAssertEqual(decoded["client"] as? String, "ios")
+        XCTAssertEqual(decoded["app"] as? String, "92.2")
+        XCTAssertEqual(decoded["age_s"] as? Int, 86_400)
+        XCTAssertEqual(decoded["bg"] as? String, "reopened")
+        XCTAssertEqual(decoded["off_ms"] as? Int, 0)
+        XCTAssertEqual(decoded["bind_ms"] as? Int, 45)
+        XCTAssertEqual(decoded["on_ms"] as? Int, 46)
+        XCTAssertEqual(decoded["select_ms"] as? Int, 46)
+        XCTAssertEqual(decoded["usable_ms"] as? Int, 355)
+        XCTAssertEqual(decoded["pref_ms"] as? Int, 356)
+        XCTAssertEqual(decoded["release_ms"] as? Int, 356)
+        XCTAssertEqual(decoded["reason"] as? String, "pref")
+        XCTAssertEqual(decoded["old_public"] as? Int, 1)
+        XCTAssertEqual(decoded["connect_ms"] as? Int, 52)
+        XCTAssertEqual(decoded["backend"] as? String, "public")
+        XCTAssertEqual(decoded["first_ms"] as? Int, 600_000)
+        XCTAssertEqual(decoded["end_ms"] as? Int, -1)
+        XCTAssertEqual(decoded["result"] as? String, "direct")
+
+        // Invalid app strings (non-digit/dot, empty, > 32 chars) omit `app`
+        // rather than emitting a value the strict instance parser rejects.
+        for badApp in ["", "92.2-beta", "v92.2", String(repeating: "1", count: 33)] {
+            let badUse = DirectPathUse(seconds: { clock.now }, app: badApp)
+            badUse.recordReturn(DirectReturnRecord(ageSeconds: -5, bg: .off, oldPublic: 9, result: .idle), scope: scope)
+            let row = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(XCTUnwrap(badUse.takePendingReturns(for: scope).first).utf8)) as? [String: Any]
+            )
+            XCTAssertNil(row["app"], "non-conforming app string must be omitted: \(badApp)")
+            XCTAssertEqual(row["age_s"] as? Int, 0)
+            XCTAssertEqual(row["old_public"] as? Int, -1)
+        }
+
+        // Closed alphabets match `vibe/direct_rendezvous.py` `_RETURN_WORDS`.
+        XCTAssertEqual(DirectReturnRecord.BackgroundFailover.off.rawValue, "off")
+        XCTAssertEqual(DirectReturnRecord.BackgroundFailover.kept.rawValue, "kept")
+        XCTAssertEqual(DirectReturnRecord.BackgroundFailover.reopened.rawValue, "reopened")
+        XCTAssertEqual(DirectReturnRecord.ReleaseReason.bind.rawValue, "bind")
+        XCTAssertEqual(DirectReturnRecord.ReleaseReason.preference.rawValue, "pref")
+        XCTAssertEqual(DirectReturnRecord.ReleaseReason.negative.rawValue, "negative")
+        XCTAssertEqual(DirectReturnRecord.ReleaseReason.deadline.rawValue, "deadline")
+        XCTAssertEqual(DirectReturnRecord.ReleaseReason.stale.rawValue, "stale")
+        XCTAssertEqual(DirectReturnRecord.ReleaseReason.none.rawValue, "none")
+        XCTAssertEqual(DirectReturnRecord.Backend.public.rawValue, "public")
+        XCTAssertEqual(DirectReturnRecord.Backend.direct.rawValue, "direct")
+        XCTAssertEqual(DirectReturnRecord.Backend.none.rawValue, "none")
+        XCTAssertEqual(DirectReturnRecord.Result.direct.rawValue, "direct")
+        XCTAssertEqual(DirectReturnRecord.Result.otherOnly.rawValue, "other_only")
+        XCTAssertEqual(DirectReturnRecord.Result.idle.rawValue, "idle")
+        XCTAssertEqual(DirectReturnRecord.Result.unknown.rawValue, "unknown")
+    }
+
+    func testReturnRecordsAreScopedBoundedToEightAndClearedByAckOrAccountChange() throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "92.2")
+        let otherHost = DirectPathUse.Scope(store: scope.store, host: "instance-two.example")
+        let otherStore = DirectPathUse.Scope(store: UUID(), host: scope.host)
+
+        // Cap at 8: oldest dropped, newest 8 kept oldest-first.
+        for idx in 1...10 {
+            use.recordReturn(DirectReturnRecord(ageSeconds: idx, bg: .off, endMs: idx * 100, result: .idle), scope: scope)
+        }
+        // Scoped strictly: taking from other scopes finds nothing and leaves
+        // `scope`'s 8 rows intact.
+        XCTAssertEqual(use.takePendingReturns(for: otherHost), [])
+        XCTAssertEqual(use.takePendingReturns(for: otherStore), [])
+
+        let firstTake = use.takePendingReturns(for: scope)
+        XCTAssertEqual(firstTake.count, DirectPathUse.returnLimit)
+        let ages = try firstTake.map { row -> Int in
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
+            return try XCTUnwrap(obj["age_s"] as? Int)
+        }
+        XCTAssertEqual(ages, Array(3...10))
+        // Claiming drains `scope` atomically so a second take returns nothing.
+        XCTAssertEqual(use.takePendingReturns(for: scope), [])
+
+        // Taking `scope` leaves another scope's records untouched.
+        use.recordReturn(DirectReturnRecord(ageSeconds: 77, bg: .kept, endMs: 500, result: .otherOnly), scope: otherHost)
+        use.recordReturn(DirectReturnRecord(ageSeconds: 78, bg: .off, endMs: 500, result: .idle), scope: scope)
+        XCTAssertEqual(use.takePendingReturns(for: scope).count, 1)
+        XCTAssertEqual(use.takePendingReturns(for: otherHost).count, 1)
+
+        // Account change drops everything.
+        use.recordReturn(DirectReturnRecord(ageSeconds: 88, bg: .reopened, endMs: 500, result: .unknown), scope: otherStore)
+        use.recordReturn(DirectReturnRecord(ageSeconds: 89, bg: .off, endMs: 500, result: .idle), scope: otherHost)
+        use.removeAll()
+        XCTAssertEqual(use.takePendingReturns(for: otherHost), [])
+        XCTAssertEqual(use.takePendingReturns(for: otherStore), [])
+    }
+
+    func testFailedRendezvousFetchDiscardsAttemptedReturnRecordsWithoutRetry() async throws {
+        final class ContinuationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var resumed = false
+
+            func wait() async {
+                await withCheckedContinuation { cont in
+                    let alreadyResumed: Bool = lock.withLock {
+                        if resumed { return true }
+                        continuation = cont
+                        return false
+                    }
+                    if alreadyResumed {
+                        cont.resume()
+                    }
+                }
+            }
+
+            func open() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    resumed = true
+                    let existing = continuation
+                    continuation = nil
+                    return existing
+                }
+                cont?.resume()
+            }
+        }
+
+        final class LateResultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored: [String] = []
+            func set(_ rows: [String]) { lock.withLock { stored = rows } }
+            var value: [String] { lock.withLock { stored } }
+        }
+
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "92.2")
+        let targetScope = scope
+        let otherScope = DirectPathUse.Scope(store: targetScope.store, host: "instance-two.example")
+
+        use.recordReturn(DirectReturnRecord(ageSeconds: 10, bg: .off, endMs: 100, result: .idle), scope: targetScope)
+        use.recordReturn(DirectReturnRecord(ageSeconds: 20, bg: .kept, endMs: 200, result: .direct), scope: targetScope)
+        use.recordReturn(DirectReturnRecord(ageSeconds: 99, bg: .off, endMs: 300, result: .idle), scope: otherScope)
+
+        // Attempt 1 runs through the real `directIrohCall` cancellation gate:
+        // cancelling `callerTask` returns `CancellationError` immediately while
+        // the inner operation stays suspended on `finishInner`, and its late
+        // completion is routed to `discard` once `finishInner` opens.
+        let started = ContinuationGate()
+        let finishInner = ContinuationGate()
+        let lateDone = ContinuationGate()
+        let lateBox = LateResultBox()
+        let callerTask = Task<[String], Error> {
+            try await directIrohCall(
+                allowed: { true },
+                discard: { rows in
+                    lateBox.set(rows)
+                    lateDone.open()
+                }
+            ) {
+                let claimed = use.takePendingReturns(for: targetScope)
+                started.open()
+                await finishInner.wait()
+                return claimed
+            }
+        }
+
+        await started.wait()
+        callerTask.cancel()
+        do {
+            _ = try await callerTask.value
+            XCTFail("Expected caller cancellation while inner fetch is still suspended")
+        } catch is CancellationError {
+            // Expected: caller returned immediately while the inner fetch stays suspended.
+        }
+
+        // A new visit completes while Attempt 1 is still suspended; a
+        // replacement rendezvous must carry ONLY the new visit (no duplicates).
+        use.recordReturn(DirectReturnRecord(ageSeconds: 30, bg: .reopened, endMs: 400, result: .otherOnly), scope: scope)
+        let replacementRows = use.takePendingReturns(for: scope)
+        XCTAssertEqual(replacementRows.count, 1)
+        let replacementObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(replacementRows[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(replacementObj["age_s"] as? Int, 30)
+        XCTAssertEqual(replacementObj["result"] as? String, "other_only")
+
+        // Another visit completes before Attempt 1's late inner operation ends.
+        use.recordReturn(DirectReturnRecord(ageSeconds: 40, bg: .off, endMs: 500, result: .idle), scope: scope)
+
+        // Attempt 1 finishes late: `discard` receives its original 2 rows, and
+        // it neither re-adds them nor removes the newly queued age=40 row.
+        finishInner.open()
+        await lateDone.wait()
+        XCTAssertEqual(lateBox.value.count, 2)
+
+        let afterLateFinish = use.takePendingReturns(for: scope)
+        XCTAssertEqual(afterLateFinish.count, 1)
+        let lateObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(afterLateFinish[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(lateObj["age_s"] as? Int, 40)
+
+        // Nothing left for `scope`; `otherScope` stayed untouched.
+        XCTAssertEqual(use.takePendingReturns(for: scope), [])
+        XCTAssertEqual(use.takePendingReturns(for: otherScope).count, 1)
+    }
 }
