@@ -418,6 +418,7 @@ def test_skill_catalog_row_and_operate_by_api_section_and_live_routes() -> None:
     # Required guidance and exact final caveat bullet; no stale 'save only on yes' wording.
     assert "scripts/vibe_api.py" in section
     assert "vibe agent models vibey" in section
+    assert "save_present: true" in section
     assert "409 busy" in section
     assert (
         "Change a conversation only when the user asked for that change. Then do it, and tell them in one or "
