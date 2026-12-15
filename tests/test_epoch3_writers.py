@@ -263,19 +263,19 @@ async def test_cache_cleanup_also_works_for_bridge_sql(cache_backend, action):
 def test_vault_deduplicates_only_snapshots_preserving_each_request(compact_audit, monkeypatch):
     db, snapshot = compact_audit
     with db.begin() as conn:
-        times = iter(["exact-one", "exact-two", "exact-three"])
+        times = iter(["exact-one", "exact-two", "exact-three", "exact-four"])
         monkeypatch.setattr(vault_service, "_now", lambda: next(times))
-        for name in ("proxied", "proxied", "delivered"):
+        for name in ("proxied", "proxied", "delivered", "created"):
             vault_service.audit(conn, name, secret_name="KEY", requester={"pid": 12},
                                 delivery={"status": 200}, access_snapshot=snapshot)
         rows = list(conn.execute(select(vault_audit).where(vault_audit.c.ts.like("exact-%"))).mappings())
-        assert len({row["id"] for row in rows}) == 3
-        assert [row["ts"] for row in rows] == ["exact-one", "exact-two", "exact-three"]
+        assert len({row["id"] for row in rows}) == 4
+        assert [row["ts"] for row in rows] == ["exact-one", "exact-two", "exact-three", "exact-four"]
         assert all(row["requester"] == '{"pid": 12}' and row["request_id"] is None for row in rows)
         assert len(conn.execute(select(vault_audit_access_snapshots)).all()) == 1
-        assert json.loads(rows[0]["delivery"]) == json.loads(rows[1]["delivery"])
-        assert json.loads(rows[2]["delivery"])["_resource_access_snapshot"] == snapshot
-        assert len([row for row in vault_service.list_audit(conn, user_context=_member()) if row["ts"].startswith("exact-")]) == 3
+        assert json.loads(rows[0]["delivery"]) == json.loads(rows[1]["delivery"]) == json.loads(rows[2]["delivery"])
+        assert json.loads(rows[3]["delivery"])["_resource_access_snapshot"] == snapshot
+        assert len([row for row in vault_service.list_audit(conn, user_context=_member()) if row["ts"].startswith("exact-")]) == 4
 
 
 def test_vault_deleted_id_never_becomes_different_authority(compact_audit):
