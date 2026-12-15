@@ -1882,3 +1882,92 @@ async def test_r4_v2_credential_null_active_upgrade_matches_official_selection_a
     disc_res = await api.delete_opencode_provider_auth_async("demo-relay")
     assert disc_res["ok"] is True
     srv.remove_provider_auth.assert_awaited_once_with("demo-relay")
+
+
+@pytest.mark.asyncio
+async def test_r4_hidden_owner_missing_from_api_config_and_unreadable_project_and_disabled_alias(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Contract:
+    1) Hidden R missing from /api/provider AND /api/config (disk R->T, visible Q->R, connected R & T):
+       neither R nor Q can delete cR or cT.
+    2) An unreadable project config skips only that file (does not abort remaining project roots),
+       and a disabled non-reserved runtime-only alias fails closed instead of reporting ok=True.
+    Regression: PR #5498 comment 7723751509 items 1 & 2.
+    Gap: Prior tests required R in /api/config, had no corrupt project config before a valid one,
+    and allowed skip_if_user_configured on non-reserved disabled aliases.
+    """
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.projects_service import create_project
+    from vibe.authorization import instance_owner_context
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"providers": {"prov-r": {"integrationID": "prov-t"}}}), encoding="utf-8")
+
+    deleted: list[str] = []
+    client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+    async def fake_missing_r(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "prov-q", "integrationID": "prov-r"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {}}}  # R is missing from /api/config too
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "prov-r", "methods": [{"type": "key"}], "connections": [{"id": "c_r"}]},
+                    {"id": "prov-t", "methods": [{"type": "key"}], "connections": [{"id": "c_t"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_r", "integrationID": "prov-r"}, {"id": "c_t", "integrationID": "prov-t"}]}
+        if method == "DELETE":
+            deleted.append(path)
+            return {}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_missing_r  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client.remove_provider_auth("prov-r")
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client.remove_provider_auth("prov-q")
+    assert deleted == []
+
+    # Item 2: unreadable project config in root A must not abort checking root B;
+    # disabled non-reserved runtime-only alias in user config must also fail closed.
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_oai', 'openai', 1)")
+    conn.commit()
+    conn.close()
+
+    ensure_sqlite_state()
+    bad_proj = tmp_path / "a_bad_proj"
+    good_proj = tmp_path / "b_good_proj"
+    bad_proj.mkdir(parents=True, exist_ok=True)
+    (good_proj / ".opencode").mkdir(parents=True, exist_ok=True)
+    (bad_proj / "opencode.json").write_text("{not valid json", encoding="utf-8")
+    (good_proj / ".opencode" / "opencode.json").write_text(
+        json.dumps({"providers": {"proj-alias": {"integrationID": "openai"}}}),
+        encoding="utf-8",
+    )
+    with get_cached_sqlite_engine().begin() as sqla_conn:
+        create_project(sqla_conn, str(bad_proj), authorization_context=instance_owner_context())
+        create_project(sqla_conn, str(good_proj), authorization_context=instance_owner_context())
+
+    cfg_path.write_text(
+        json.dumps({"providers": {"disabled-relay": {"settings": {"baseURL": "http://127.0.0.1:9/v1"}}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+
+    res_proj = await api.delete_opencode_provider_auth_async("proj-alias")
+    assert res_proj["ok"] is False
+    res_disabled_alias = await api.delete_opencode_provider_auth_async("disabled-relay")
+    assert res_disabled_alias["ok"] is False
+    assert "disabled" in res_disabled_alias["message"].lower()

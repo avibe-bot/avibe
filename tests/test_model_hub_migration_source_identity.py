@@ -625,3 +625,45 @@ def test_migration_cleanup_preserves_unselected_v1_env_ref_and_shell_export(monk
     # Unselected V1 {env:RELAY_KEY} and its baseURL AND export line in .zshrc MUST survive intact.
     assert saved["provider"]["openai"]["options"] == {"apiKey": "{env:RELAY_KEY}", "baseURL": "https://a.example/v1"}
     assert 'export RELAY_KEY="key-X-shared"' in zshrc.read_text(encoding="utf-8")
+
+
+def test_migration_scan_masks_host_labels_matching_blocked_headers(monkeypatch, tmp_path) -> None:
+    """Contract: Hostname labels matching blocked header/token values (including X-Access and
+    non-keyword custom headers) are blocked or masked in public scan base_url before confirmation.
+    Regression: PR #5498 comment 7723751509 item 3.
+    Gap: Earlier scan only masked path segments and did not include X-Access or host-label masking.
+    """
+    home = tmp_path / "home"
+    _isolate_native_home(monkeypatch, home)
+    path = home / ".config" / "opencode" / "opencode.json"
+    _write(
+        path,
+        json.dumps(
+            {
+                "provider": {
+                    "blocked-hdr": {
+                        "options": {
+                            "headers": {
+                                "X-Access": "xaccess-secret-val",
+                                "X-Custom-Tenant": "tenant998877",
+                                "X-Provider": "openai",
+                            },
+                            "baseURL": "https://v1.example/v1",
+                        }
+                    }
+                },
+                "providers": {
+                    "openai": {"settings": {"baseURL": "https://xaccess-secret-val.relay.example/v1"}},
+                    "anthropic": {"settings": {"baseURL": "https://tenant998877.relay.example/v1"}},
+                    "deepseek": {"settings": {"baseURL": "https://api.openai.com/v1"}},
+                },
+            }
+        ),
+    )
+    service, _store, _adapter = _service(tmp_path, migration_home=home)
+    scan_items = service.migration_scan()["items"]
+    serialized = json.dumps(scan_items)
+    assert "xaccess-secret-val" not in serialized
+    assert "tenant998877" not in serialized
+    assert any(it.get("base_url") == "https://***.relay.example/v1" for it in scan_items)
+    assert any(it.get("base_url") == "https://api.openai.com/v1" for it in scan_items)

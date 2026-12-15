@@ -1069,12 +1069,18 @@ def _opencode_plaintext_key(value: object) -> Optional[str]:
     return candidate
 
 
-_SECRET_HEADER_KEYWORDS = ("auth", "key", "token", "secret", "cookie", "credential", "password")
+_SECRET_HEADER_KEYWORDS = (
+    "auth", "key", "token", "secret", "cookie", "credential", "password", "access", "bearer",
+)
+_SAFE_VENDOR_HEADER_VALUES = frozenset({
+    "openai", "anthropic", "google", "gemini", "deepseek", "openrouter", "claude", "codex", "opencode",
+})
 
 
-def _collect_opencode_config_secrets(*blocks: dict) -> set[str]:
-    """Collect plaintext API keys and auth/secret header tokens from raw OpenCode provider blocks."""
-    found: set[str] = set()
+def _collect_opencode_config_secrets(*blocks: dict) -> tuple[set[str], set[str]]:
+    """Collect plaintext API keys/auth headers (for blocking) and other header tokens (for host masking)."""
+    secrets: set[str] = set()
+    host_tokens: set[str] = set()
     for block in blocks:
         if not isinstance(block, dict):
             continue
@@ -1088,7 +1094,7 @@ def _collect_opencode_config_secrets(*blocks: dict) -> set[str]:
                     continue
                 key_val = _opencode_plaintext_key(opts.get("apiKey"))
                 if key_val:
-                    found.add(key_val)
+                    secrets.add(key_val)
                 header_maps.append(opts.get("headers"))
             for hmap in header_maps:
                 if not isinstance(hmap, dict):
@@ -1099,14 +1105,22 @@ def _collect_opencode_config_secrets(*blocks: dict) -> set[str]:
                     stripped = hval.strip()
                     if not stripped:
                         continue
-                    is_secret_header = any(kw in hname.lower() for kw in _SECRET_HEADER_KEYWORDS)
-                    if not is_secret_header and not contains_credential_material(stripped):
-                        continue
-                    found.add(stripped)
                     parts = stripped.split()
-                    if len(parts) >= 2 and parts[-1]:
-                        found.add(parts[-1])
-    return found
+                    tail = parts[-1] if len(parts) >= 2 and parts[-1] else None
+                    is_secret_header = any(kw in hname.lower() for kw in _SECRET_HEADER_KEYWORDS)
+                    if is_secret_header or contains_credential_material(stripped):
+                        secrets.add(stripped)
+                        if tail:
+                            secrets.add(tail)
+                    else:
+                        for candidate in (stripped, tail):
+                            if (
+                                candidate
+                                and len(candidate) > 4
+                                and candidate.lower() not in _SAFE_VENDOR_HEADER_VALUES
+                            ):
+                                host_tokens.add(candidate.lower())
+    return secrets, host_tokens
 
 
 _SAFE_REVIEW_URL_SEGMENTS = frozenset({
@@ -1117,24 +1131,38 @@ _SAFE_REVIEW_URL_SEGMENTS = frozenset({
 })
 
 
-def _mask_review_url_path_tokens(url: str) -> str:
-    """Keep origin and known safe API route components in public review URLs; mask unknown segments."""
+def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None = None) -> str:
+    """Keep origin and known safe API route components in public review URLs; mask secret host labels and unknown path segments."""
     if not url:
         return url
     parsed = urlsplit(url)
-    if not parsed.path or parsed.path == "/":
-        return url
-    segments = parsed.path.split("/")
+    netloc = parsed.netloc
     changed = False
-    for idx, seg in enumerate(segments):
-        if not seg:
-            continue
-        if unquote(seg).lower() not in _SAFE_REVIEW_URL_SEGMENTS:
-            segments[idx] = "***"
-            changed = True
+    if blocked_host_tokens and parsed.hostname:
+        labels = parsed.hostname.split(".")
+        if len(labels) >= 3:
+            masked_labels = list(labels)
+            for idx in range(len(labels) - 2):
+                lbl = labels[idx].lower()
+                if lbl in blocked_host_tokens or any(tok in lbl for tok in blocked_host_tokens):
+                    masked_labels[idx] = "***"
+                    changed = True
+            if changed:
+                masked_host = ".".join(masked_labels)
+                netloc = f"{masked_host}:{parsed.port}" if parsed.port else masked_host
+    path = parsed.path
+    if path and path != "/":
+        segments = path.split("/")
+        for idx, seg in enumerate(segments):
+            if not seg:
+                continue
+            if unquote(seg).lower() not in _SAFE_REVIEW_URL_SEGMENTS:
+                segments[idx] = "***"
+                changed = True
+        path = "/".join(segments)
     if not changed:
         return url
-    return urlunsplit((parsed.scheme, parsed.netloc, "/".join(segments), "", ""))
+    return urlunsplit((parsed.scheme, netloc, path, "", ""))
 
 
 def _review_opencode_destinations(
@@ -1142,6 +1170,7 @@ def _review_opencode_destinations(
     v2_providers: set[str],
     auth_entries: dict,
     extra_secrets: set[str] | None = None,
+    blocked_host_tokens: set[str] | None = None,
 ) -> Iterator[NativeMigrationItem]:
     # Review V2 destinations and any same-name V1 grant individually. An
     # auth-only V1 grant still targets its own builtin/catalog endpoint.
@@ -1166,7 +1195,7 @@ def _review_opencode_destinations(
                 secret in decoded if len(secret) > 4 else secret in decoded.split("/") for secret in secrets
             ):
                 raise ValueError
-            display_destination = _mask_review_url_path_tokens(destination)
+            display_destination = _mask_review_url_path_tokens(destination, blocked_host_tokens)
         except ValueError:
             yield replace(
                 item, proposed_action="reauth", selected=False, secret=None, base_url=None, review_url=None,
@@ -1201,6 +1230,7 @@ def _opencode_items(
     v1_providers: set[str] = set()
     v2_providers: set[str] = set()
     config_secrets: set[str] = set()
+    blocked_host_tokens: set[str] = set()
     for path in opencode_config_paths(home, project_roots):
         if path in persisted.problems:
             items.append(_blocked_item(
@@ -1218,7 +1248,9 @@ def _opencode_items(
                 "opencode", str(path), source_paths=(str(path),), config_blocker=True,
             ))
             continue
-        config_secrets.update(_collect_opencode_config_secrets(provider_configs, v2_provider_configs))
+        sec, htoks = _collect_opencode_config_secrets(provider_configs, v2_provider_configs)
+        config_secrets.update(sec)
+        blocked_host_tokens.update(htoks)
         v1_providers.update(provider_configs)
         relevant_auth = {key: value for key, value in auth_entries.items() if key in provider_configs}
         items.extend(_opencode_candidates(
@@ -1239,7 +1271,11 @@ def _opencode_items(
         persisted=persisted, auth_path=opencode_auth_path(home),
     )
     items = list(_review_opencode_destinations(
-        [*items, *auth_items], v2_providers, auth_entries, extra_secrets=config_secrets,
+        [*items, *auth_items],
+        v2_providers,
+        auth_entries,
+        extra_secrets=config_secrets,
+        blocked_host_tokens=blocked_host_tokens,
     ))
     from modules.agents.opencode.v2_client import (
         OpenCodeV2CredentialReadError,

@@ -18039,6 +18039,7 @@ def _has_active_v2_opencode_credential(
             logger.debug("Could not list registered project roots for %s", pid, exc_info=True)
         project_dirs.append(Path.cwd())
         seen_dirs: set[Path] = set()
+        unreadable_project_config = False
         for base_dir in project_dirs:
             try:
                 resolved_dir = base_dir.resolve()
@@ -18056,7 +18057,17 @@ def _has_active_v2_opencode_credential(
                 proj_cfg_path = resolved_dir / rel
                 if not proj_cfg_path.is_file():
                     continue
-                parsed = parse_jsonc_object(proj_cfg_path.read_text(encoding="utf-8"))
+                try:
+                    parsed = parse_jsonc_object(proj_cfg_path.read_text(encoding="utf-8"))
+                except Exception:
+                    unreadable_project_config = True
+                    logger.debug(
+                        "Skipping unreadable project OpenCode config %s while checking %s",
+                        proj_cfg_path,
+                        pid,
+                        exc_info=True,
+                    )
+                    continue
                 if not isinstance(parsed, dict):
                     continue
                 proj_provider_cfg = iter_opencode_config_providers(parsed).get(pid)
@@ -18066,11 +18077,16 @@ def _has_active_v2_opencode_credential(
                         target_ids.add(declared)
     except Exception:
         logger.debug("Could not inspect project opencode.json integrationID for %s", pid, exc_info=True)
+        unreadable_project_config = True
     if target_ids & active_ids:
         return True
     if not include_any_active:
         return False
-    return not (skip_if_user_configured and configured_in_user_config)
+    if unreadable_project_config:
+        return True
+    from vibe.opencode_config import is_reserved_opencode_provider_id
+
+    return not (skip_if_user_configured and configured_in_user_config and is_reserved_opencode_provider_id(pid))
 
 
 async def _opencode_cli_major_version_async() -> int | None:

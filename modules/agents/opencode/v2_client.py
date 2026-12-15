@@ -1457,11 +1457,11 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
 
         # OpenCode 2.x GET /api/config strips provider `integrationID` fields.
-        # Supplement declared aliases from the user's opencode.json only when the
-        # live server loaded that provider, the integration registry is populated,
-        # the provider has no proven live canonical mapping or built-in/connected
-        # integration identity, and the target integrationID exists in /api/integration.
-        if api_config_provider_ids and known_integration_ids:
+        # Supplement declared aliases from the user's opencode.json when the
+        # integration registry is populated, the provider has no proven live
+        # canonical mapping or built-in/visible-connected identity, and the target
+        # integrationID exists in /api/integration.
+        if known_integration_ids:
             try:
                 from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
 
@@ -1470,22 +1470,22 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                     for pid, pcfg in iter_opencode_config_providers(probe.config).items():
                         if not isinstance(pcfg, dict) or not pid or pid in runtime_ids:
                             continue
-                        if (
-                            pid not in api_config_provider_ids
-                            or pid in live_explicit_provider_ids
-                            or pid in canonical_builtin_ids
-                            or (pid in connected_integration_ids and pid in visible_provider_ids)
-                        ):
-                            continue
                         declared_iid = str(pcfg.get("integrationID") or "").strip()
                         if not declared_iid or declared_iid == pid:
                             continue
                         if declared_iid not in known_integration_ids:
                             continue
+                        if (
+                            (pid not in api_config_provider_ids and pid not in connected_integration_ids)
+                            or pid in live_explicit_provider_ids
+                            or pid in canonical_builtin_ids
+                            or (pid in connected_integration_ids and pid in visible_provider_ids)
+                        ):
+                            continue
                         existing_iid = provider_to_integration.get(pid)
                         if existing_iid is not None and existing_iid != pid:
                             continue
-                        if existing_iid == pid:
+                        if existing_iid == pid and pid not in connected_integration_ids:
                             old_siblings = integration_to_providers.get(pid)
                             if old_siblings and pid in old_siblings:
                                 old_siblings.remove(pid)
