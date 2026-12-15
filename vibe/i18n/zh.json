@@ -296,6 +296,10 @@
     },
     "watch": {
       "retryingNotice": "Watch {id} 已连续重试 {elapsed}（最近退出码：{code}），仍在运行。",
+      "failureRetryNotice": "Watch「{name}」（{id}）已连续失败 3 次。最近一次：{reason}。它会继续重试，下次在 {next_time}。如果它该停，请暂停或移除。",
+      "failureRetryExit": "退出码 {code}",
+      "failureRetryCwd": "工作目录不存在",
+      "failureRetryStart": "命令无法启动",
       "elapsedHours": "{hours} 小时 {minutes} 分钟",
       "elapsedMinutes": "{minutes} 分钟",
       "supervisorFailed": "Watch 监控进程失败：{detail}",

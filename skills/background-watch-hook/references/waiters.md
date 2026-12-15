@@ -47,7 +47,7 @@ the queue are not completion signals.
 ## Main Tools
 
 - `vibe watch add`
-  Main entrypoint. Starts a managed background watch and creates a follow-up Agent Run after the waiter succeeds or reaches a terminal failure.
+  Main entrypoint. Starts a managed background watch and creates a follow-up Agent Run on event, once-Watch failure, or forever-Watch failure notice.
 - `vibe watch list`, `vibe watch show`, `vibe watch update`, `vibe watch pause`, `vibe watch resume`, `vibe watch remove`
   Use these to inspect and manage the watch after creation.
 - `scripts/wait_pr.py`
@@ -75,7 +75,7 @@ Default behavior:
 - returns immediately
 - keeps the waiter managed by Avibe
 - lets the agent inspect or stop the watch later
-- creates a follow-up Agent Run after the waiter succeeds or reaches a terminal failure
+- creates a follow-up Agent Run on event, once-Watch failure, or forever-Watch failure notice
 
 Use `--forever` when the same waiter should re-arm after each detected event instead of exiting after one follow-up.
 
@@ -103,24 +103,17 @@ Management commands:
 
 Write waiters to follow this contract:
 
-- `exit 0`: event detected; final summary printed to `stdout`
-- `exit 64` **plus the line `avibe-watch: no-event` on `stderr`**: cycle completed with nothing worth reporting; **no follow-up Agent Run**, the watch ends (`once`) or re-arms (`--forever`)
-- `exit 124`: timeout; still send a timeout follow-up
-- other non-zero: failure; the watch stops and sends a failure follow-up
+- `exit 0`: one new reportable event; summary on `stdout`
+- `exit 75` (or configured `--retry-exit-code`): still waiting; no turn, except one notice after 1h of healthy retries
+- `exit 64` + `avibe-watch: no-event` on `stderr`: quiet cycle, **no Agent Run**; retires `once` or re-arms `--forever`
+- `exit 124` (unconfigured) or other non-zero / launch / missing-cwd error: `once`/`job` Watches stop and notify; `--forever` command Watches retry with backoff (no stop code; see `SKILL.md`) and notify once at 3 consecutive failures until `0`, marked `64`, or a configured retry code (incl. `124`) resets the streak
 
-Exit 64 is the token-saving path. Every other terminal exit costs one Agent turn,
-so a waiter whose normal outcome is uninteresting — green CI, review chatter that
-was filtered out — should end on 64 rather than reporting "nothing to do". It is a
-clean ending, so a `once` watch that retires on 64 reads as completed rather than
-failed, and whatever the waiter wrote to `stderr` is logged beside the watch id.
-
-The marker is not optional. 64 is also BSD `sysexits` EX_USAGE, so a watched command
-that rejects its own arguments exits with it — and it must keep failing loudly rather
-than being read as a quiet cycle and, in `--forever`, rerun indefinitely. A bare 64
-is therefore treated as a failure; only 64 with the marker is a no-event cycle. In
-the bundled waiters, `_github_wait_common.no_event("<summary>")` prints the summary
-and the marker to `stderr` and returns the code, so `return no_event(...)` is the
-only place the contract has to be spelled out.
+Exit `64` saves turns when an outcome is uninteresting (e.g., filtered chatter):
+a `once` watch retires as completed rather than failed, and `stderr` is logged
+beside the watch id. The marker is mandatory because `64` is also BSD `EX_USAGE`:
+a bare `64` is an error (stops `once`, or backs off toward the 3-failure notice in
+`--forever`), never a quiet cycle. Bundled waiters emit it via
+`_github_wait_common.no_event("<summary>")`.
 
 Keep the output split clean:
 
@@ -323,8 +316,8 @@ Without `--coalesce-success`, combined mode retains the activity stream: each PR
 change is reportable and CI reports once all requested workflows have terminal
 runs. Every distinct matching run ID is included in either mode, so an earlier
 failed rerun remains visible. Set the forever Watch's `--timeout 0`: the default
-21600-second per-cycle timeout treats six quiet hours as a terminal failure,
-which is not a meaningful end condition for a PR delivery loop.
+21600-second per-cycle timeout exits `124` after six quiet hours, which counts as a
+failure toward backoff and the 3-failure notice instead of waiting quietly.
 
 The reporting mode is part of cursor ownership. Enable it on a new, pre-action
 seed and Watch with the same arguments; do not append it to an armed activity-mode
@@ -533,11 +526,11 @@ service restart, and for a `once` watch, whose one report is followed by no cycl
 all until the user resumes it. A manual run has no supervisor, and there printing *is*
 the delivery, so it commits straight after reporting. Progress made by filtering — new
 activity that was deliberately not reported — commits immediately either way, since
-there is no delivery to wait for. Three failures are terminal rather than a warning —
+there is no delivery to wait for. Three state-file errors abort the waiter rather than warning —
 a path that cannot be written to (checked before the first poll), a path already owned
-by another watch, and an existing file whose cursors cannot be read — and each stops
-the watch with exit `1` rather than polling on without the cursors it was asked to
-keep, or clobbering another watch's. A corrupt or unrecognised state file is left
+by another watch, and an existing file whose cursors cannot be read — each exiting `1`
+(stopping a `once` watch, or retrying with backoff in `--forever`) rather than polling
+without the cursors it was asked to keep or clobbering another watch's. A corrupt or unrecognised state file is left
 exactly as found: re-baselining from the current PR would skip everything that
 arrived after the cursor it did hold and then overwrite the only evidence of how far
 the watch had got. An empty file is the one exception, since it is a claim caught
