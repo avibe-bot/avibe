@@ -76,6 +76,8 @@ edits. The decoder verifies the stored bytes first, then ignores an unexpected
 
 ## Detached editor API
 
+Web refusals keep `code` and may add a fixed English `message` for Agents; `feature_off` and `needs_restore_points` also name the `switch` (`context-rewrite` and `restore-points`, respectively).
+
 The Owner's boolean opt-in is `GET` or `PUT`
 `/api/settings/experimental/context-rewrite` with `{enabled: bool}`. An absent
 `state_meta` key `experimental.context_rewrite.enabled` is off. No migration,

@@ -411,7 +411,10 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     if role != "owner":
         for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
             response = method(url, **options)
-            assert response.status_code == 403 and response.get_json()["code"] == "not_owner"
+            assert response.status_code == 403 and response.get_json() == {
+                "ok": False, "error": "instance_access_forbidden", "required_role": "owner",
+                "code": "not_owner", "message": "Only the instance owner can do this.",
+            }
         boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
         assert "restore_points" not in boot
         return
@@ -422,8 +425,14 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     }
     ipc = AsyncMock(side_effect=AssertionError("no controller call while off"))
     monkeypatch.setattr(internal_client, "restore_points", ipc)
+    off = {
+        "ok": False, "code": "feature_off", "switch": "restore-points",
+        "message": "Restore points are off. They are turned on in Settings › Experimental › Restore points. "
+                   "Do not turn them on unless the user asked.",
+    }
     for method, url in routes:
-        assert method(url, **options).get_json()["code"] == "feature_off"
+        refused = method(url, **options)
+        assert refused.status_code == 409 and refused.get_json() == off
     ipc.assert_not_called()
     assert client.put(SETTING, json={"enabled": True}, **options).get_json() == {"enabled": True}
     app = create_app(manager.controller)
@@ -446,7 +455,7 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
         assert client.get(path, **options).content == b'{"ok":true,"present_is_point":false,"busy_reason":null,"points":[]}'
         floor.setattr(internal_client, "restore_points", ipc)
         refused = client.post(path + "/return", json={}, **options)
-        assert refused.status_code == 409 and refused.content == b'{"ok":false,"code":"feature_off"}'
+        assert refused.status_code == 409 and refused.get_json() == off
         ipc.assert_not_called()
     _input(engine, session, "private fixture body")
     assert client.post(path, content=b"bad body", **options).status_code == 400
