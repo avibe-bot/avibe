@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -54,6 +54,8 @@ from storage.background import (
     WATCH_CIRCUIT_BREAKER_METADATA_KEY as CIRCUIT_BREAKER_METADATA_KEY,
     WATCH_FOLLOW_UP_RUN_ID_METADATA_KEY as FOLLOW_UP_RUN_ID_METADATA_KEY,
     WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR,
+    WATCH_FAILURE_BACKOFF,
+    WATCH_HOOK_OUTCOME_FAILURE_RETRY,
     WATCH_HOOK_OUTCOME_EVENT,
     WATCH_HOOK_OUTCOME_METADATA_KEY,
     WATCH_HOOK_OUTCOME_RETRYING,
@@ -1127,6 +1129,7 @@ class ManagedWatchStore:
             if waiter_lifecycle_changed:
                 watch.metadata = dict(watch.metadata)
                 watch.metadata.pop(RECENT_EVENT_TIMESTAMPS_METADATA_KEY, None)
+                watch.metadata.pop(WATCH_FAILURE_BACKOFF, None)
             watch.updated_at = _utc_now_iso()
             if not self._write_watch(
                 watch,
@@ -1223,6 +1226,11 @@ class ManagedWatchStore:
                 candidate.last_error = error
             if event_detected:
                 candidate.last_event_at = now
+            if error is None and candidate.metadata.get(WATCH_FAILURE_BACKOFF):
+                # An event, quiet cycle or configured wait proves that the waiter
+                # ran normally again. Do not reset on a supervisor restart.
+                candidate.metadata = dict(candidate.metadata)
+                candidate.metadata.pop(WATCH_FAILURE_BACKOFF)
             if metadata_updates or (event_detected and acknowledge_event):
                 # A NEW dict: ``expect`` above was derived from the stored one and has to
                 # keep describing the row as it was read.
@@ -2684,6 +2692,45 @@ class ManagedWatchService:
             )
         await asyncio.sleep(delay)
 
+    async def _record_waiter_error(
+        self, watch: ManagedWatch, activation: str, code: int, error: str,
+        *, stderr: str = "", startup_reason_key: str | None = None,
+    ) -> bool:
+        """A forever waiter owns its cadence even while its owner cannot receive notices."""
+        now = datetime.now(timezone.utc)
+        prior = _failure_backoff(watch, activation)
+        count = min(prior.get("count", 0) + 1, 5)
+        since = prior.get("since") or now.isoformat()
+        delay = max(watch.retry_delay_seconds, (30, 60, 120, 240, 300)[count - 1])
+        next_at = now + timedelta(seconds=delay)
+        state = {"activation": activation, "count": count, "since": since, "next": next_at.isoformat()}
+        notice = {}
+        if count == 3:
+            from core.agent_input import format_harness_time
+            from core.handlers.model_hub.events import bounded_diagnostic_detail
+
+            if startup_reason_key:
+                reason = self._t(startup_reason_key)
+            else:
+                reason = self._t("harness.watch.failureRetryExit", code=code)
+                lines = stderr.rstrip().splitlines()
+                if lines and (detail := bounded_diagnostic_detail(lines[-1])):
+                    reason += ": " + _squash_error(detail, limit=180)
+            notice = dict(
+                request_id="wfe" + hashlib.sha256(f"{watch.id}\0{activation}\0{since}".encode()).hexdigest()[:29],
+                hook_outcome=WATCH_HOOK_OUTCOME_FAILURE_RETRY,
+                failure_detail=reason,
+                prompt=self._t(
+                    "harness.watch.failureRetryNotice", name=watch.name or watch.id, id=watch.id,
+                    reason=reason, next_time=format_harness_time(next_at.astimezone()),
+                ),
+                follow_up_fence=False,
+            )
+        return await self._commit_cycle_result_async(
+            watch, exit_code=code, error=error, require_activation=activation,
+            metadata_updates={**(_end_retrying(watch) or {}), WATCH_FAILURE_BACKOFF: state}, **notice,
+        )
+
     async def _run_watch(self, watch_id: str) -> None:
         from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE
 
@@ -2754,6 +2801,12 @@ class ManagedWatchService:
             else:
                 cycle_timeout = watch.timeout_seconds
 
+            cycle_activation = str((watch.metadata or {}).get(LIFETIME_STARTED_AT_METADATA_KEY) or "")
+            due = _parse_utc_timestamp(_failure_backoff(watch, cycle_activation).get("next"))
+            if due is not None and (remaining := (due - datetime.now(timezone.utc)).total_seconds()) > 0:
+                await asyncio.sleep(min(remaining, remaining_lifetime) if watch.lifetime_timeout_seconds > 0 else remaining)
+                continue  # Recheck ownership, lifetime and any edits before starting.
+
             # ``guarded=True``: a REFUSED start stamp stops the cycle here, BEFORE
             # ``_run_cycle`` spawns the waiter and before any hook is enqueued. The
             # refusal means a teardown (``/new`` reclaim, archive) committed after this
@@ -2769,28 +2822,28 @@ class ManagedWatchService:
             if watch.job_target is not None:
                 await self._wait_for_job(watch, lifetime_started=lifetime_started)
                 return
-            cwd_error = _missing_watch_cwd_error(watch)
-            if cwd_error:
-                await self._stop_watch_for_missing_cwd_async(
-                    watch,
-                    error_text=cwd_error,
-                )
-                return
             cycle_started_at = _utc_now_iso()
-            # An immutable token: the published Watch object can be updated in place
-            # while the check runs (a pause and resume from this same store).
-            cycle_activation = str((watch.metadata or {}).get(LIFETIME_STARTED_AT_METADATA_KEY) or "")
+            cwd_error = None
             try:
+                cwd_error = _missing_watch_cwd_error(watch)
+                if cwd_error:
+                    raise FileNotFoundError(cwd_error)
                 result = await self._run_cycle(watch, timeout_seconds=cycle_timeout)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if not self._owns_service_instance():
+                    return
+                if watch.mode == "forever":
+                    if not await self._record_waiter_error(
+                        watch, cycle_activation, 1, str(exc) or type(exc).__name__,
+                        startup_reason_key="harness.watch.failureRetryCwd" if cwd_error else "harness.watch.failureRetryStart",
+                    ):
+                        return
+                    continue
                 cwd_error = _missing_watch_cwd_error(watch)
                 if cwd_error:
-                    await self._stop_watch_for_missing_cwd_async(
-                        watch,
-                        error_text=cwd_error,
-                    )
+                    await self._stop_watch_for_missing_cwd_async(watch, error_text=cwd_error)
                     return
                 result = _CycleResult(
                     exit_code=1,
@@ -2876,6 +2929,10 @@ class ManagedWatchService:
                         lifetime_started=lifetime_started,
                     )
                     continue
+                if watch.mode == "forever":
+                    if not await self._record_waiter_error(watch, cycle_activation, 124, error_text, stderr=result.stderr):
+                        return
+                    continue
                 await self._commit_cycle_result_async(
                     watch,
                     exit_code=124,
@@ -2909,6 +2966,12 @@ class ManagedWatchService:
                 continue
 
             error_text = _squash_error(result.stderr) or f"watch command exited with status {result.exit_code}"
+            if watch.mode == "forever":
+                if not await self._record_waiter_error(
+                    watch, cycle_activation, result.exit_code, error_text, stderr=result.stderr,
+                ):
+                    return
+                continue
             await self._commit_cycle_result_async(
                 watch,
                 exit_code=result.exit_code,
@@ -2987,6 +3050,10 @@ class ManagedWatchService:
                 timed_out=True,
             )
 
+        # The worker's own status 1 is not an exit by the waiter, even when
+        # that waiter uses 1 as an ordinary waiting code.
+        if watch.mode == "forever" and result.exit_code == 1 and watch_worker.decode_watch_worker_error(result.stderr):
+            raise RuntimeError(self._localize_watch_worker_error(result.stderr.strip()))
         return _CycleResult(
             exit_code=result.exit_code,
             stdout=result.stdout.strip(),
@@ -3168,8 +3235,10 @@ class ManagedWatchService:
         body: Optional[str] = None,
         follow_up_fence: bool = True,
         request_id: Optional[str] = None,
+        failure_detail: Optional[str] = None,
         retrying_started_at: Optional[str] = None,
         retrying_activation: Optional[str] = None,
+        require_activation: Optional[str] = None,
     ) -> bool:
         """Record a cycle's outcome and queue the hook it authorises, as ONE decision.
 
@@ -3209,8 +3278,6 @@ class ManagedWatchService:
             follow_up_fence = extras.get("follow_up_fence", follow_up_fence)
             request_id = extras.get("request_id", request_id)
             require_activation = extras.get("require_activation")
-        else:
-            require_activation = None
         request = self._hook_request(
             watch,
             event_detected=event_detected,
@@ -3221,6 +3288,8 @@ class ManagedWatchService:
         )
         if request is not None and request_id:
             request.id = request_id
+        if request is not None and failure_detail:
+            request.metadata["watch_failure_detail"] = failure_detail
         return self._persist_cycle_result(
             watch,
             request=request,
@@ -3665,6 +3734,14 @@ def _failure_hook_body(watch: ManagedWatch, *, exit_code: int, error_text: str) 
 
 #: How long a Watch may keep retrying before it says so, once per activation.
 WATCH_RETRY_NOTICE_SECONDS = 3600
+
+
+def _failure_backoff(watch: ManagedWatch, activation: str) -> dict[str, Any]:
+    state = (watch.metadata or {}).get(WATCH_FAILURE_BACKOFF)
+    if (watch.mode == "forever" and isinstance(state, dict) and state.get("activation") == activation
+            and isinstance(state.get("count"), int) and 1 <= state["count"] <= 5):
+        return state
+    return {}
 
 
 def _end_retrying(watch: ManagedWatch) -> dict[str, Any] | None:

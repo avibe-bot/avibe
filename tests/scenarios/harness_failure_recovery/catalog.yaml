@@ -4544,6 +4544,20 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_unreleasable_hold_does_not_pin_outage_summary
+  - id: HFR-505
+    name: nine forever Watches survive a volume outage and restart with one receipt per incident
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_watches.py::test_forever_watches_survive_volume_outage_and_restart
+  - id: HFR-506
+    name: an unknown Watch report start owes one plain fallback without replay or undoing a stop
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_session_delivery_fsm.py::test_watch_notice_unknown_start_owes_one_fallback_without_replay
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor
@@ -4552,5 +4566,6 @@ plans:
   - docs/plans/harness-session-failure-recovery.md
   - docs/plans/agent-run-zombie-settlement.md
   - docs/plans/harness-watch-run-failure-boundary.md
+  - docs/plans/forever-watch-retry.md
   - docs/plans/watch-follow-up-circuit-breaker.md
   - docs/plans/harness-live-anomalies.md

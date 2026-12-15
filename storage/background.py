@@ -95,6 +95,9 @@ from storage.background_failure_notices import (
     WATCH_CIRCUIT_BREAKER_METADATA_KEY as WATCH_CIRCUIT_BREAKER_METADATA_KEY,
     WATCH_FOLLOW_UP_RUN_ID_METADATA_KEY as WATCH_FOLLOW_UP_RUN_ID_METADATA_KEY,
     WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR as WATCH_HOOK_OUTCOME_CIRCUIT_REPAIR,
+    WATCH_FAILURE_BACKOFF as WATCH_FAILURE_BACKOFF,
+    WATCH_HOOK_OUTCOME_FAILURE_RETRY as WATCH_HOOK_OUTCOME_FAILURE_RETRY,
+    WATCH_INFORMATIONAL_HOOKS as WATCH_INFORMATIONAL_HOOKS,
     WATCH_HOOK_OUTCOME_EVENT as WATCH_HOOK_OUTCOME_EVENT,
     WATCH_HOOK_OUTCOME_METADATA_KEY as WATCH_HOOK_OUTCOME_METADATA_KEY,
     WATCH_HOOK_OUTCOME_RETRYING as WATCH_HOOK_OUTCOME_RETRYING,
@@ -6150,6 +6153,21 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     continue
                 if row["pid"] is None:
                     requeued_ids.append(run_id)
+                    continue
+                # An executing Watch report without a Delivery hasn't crossed
+                # Session admission. Resume this same outbox row, not a fresh
+                # hook (and never re-run the waiter or a user's canceled Run).
+                if (is_watch_failure_report(row["run_type"], row_metadata) and row["session_id"]
+                        and not row["cancel_requested"]):
+                    resumed = conn.execute(
+                        update(agent_runs).where(
+                            agent_runs.c.id == run_id, agent_runs.c.pid == row["pid"],
+                            agent_runs.c.status.in_(_status_query_values("running")),
+                            agent_runs.c.delivery_id.is_(None), cancel_not_requested(),
+                        ).values(status="queued", started_at=None, pid=None, updated_at=now)
+                    )
+                    if resumed.rowcount:
+                        _defer_run_ids_updated_from_connection(conn, [run_id])
                     continue
                 status, guards = _cancel_aware_terminal_status(row, "failed")
                 effective_error = (

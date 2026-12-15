@@ -2,7 +2,7 @@
 name: background-watch-hook
 slug: background-watch-hook
 description: Run durable `vibe watch` waits for PR reviews, CI, files or external signals, then resume the Agent in the right Session.
-version: 0.20.6
+version: 0.20.7
 ---
 
 # Background Watch Hook
@@ -16,14 +16,14 @@ acts. A success candidate is not merge authorization.
 | Waiter exit | Meaning |
 | --- | --- |
 | `0` | One **new** reportable event; summary on stdout |
-| `75` (or configured retry code) | Still waiting; no Agent turn, except one notice per activation after an hour of consecutive retries (the Watch keeps checking) |
-| `64` plus `avibe-watch: no-event` on stderr | Quiet completed cycle: retire once, re-arm forever |
-| `124` or other terminal failure | Notify the Agent and stop; a `124` listed as a retry code is a retry instead |
+| `75` / retry code | Still waiting; no turn, except one notice after 1h of retries |
+| `64` + `avibe-watch: no-event` on stderr | Quiet cycle: retire once, re-arm forever |
+| `124` / other error | Once/job: notify & stop (configured `124` retries). Forever: retry any error (no stop code), 30/60/120/240/300s backoff (>= retry delay); one notice at 3 consecutive failures until recovery |
 
-A bare `64` is an error. Keep diagnostics on stderr. A once Watch waiting for its
-first event uses a retry code, not `64`. Forever waiters need durable cursors or
-edge detection; a persistent true condition is not a new event. Avibe serializes
-follow-ups, re-arms after they settle, and pauses rapid repeated events for repair.
+Bare `64`, missing cwd, and launch errors are errors; `0`, marked `64`, or retry
+code (incl. `124`) resets the streak. Keep diagnostics on stderr; once Watches wait
+with a retry code, not `64`. Forever waiters need cursors or edge detection; Avibe
+serializes follow-ups, re-arms after settle, and pauses rapid bursts for repair.
 
 - Read `vibe watch add --help` before first use; inspect/update with
   `vibe watch <list|show|update|pause|resume|remove>`.

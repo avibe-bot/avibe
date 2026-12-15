@@ -296,6 +296,10 @@
     },
     "watch": {
       "retryingNotice": "Watch {id} has been retrying for {elapsed} (last exit code: {code}). It is still running.",
+      "failureRetryNotice": "Watch \"{name}\" ({id}) has failed 3 times in a row. Latest: {reason}. It keeps retrying; next try {next_time}. Pause or remove it if it should stop.",
+      "failureRetryExit": "exit code {code}",
+      "failureRetryCwd": "the working directory is missing",
+      "failureRetryStart": "the command could not start",
       "elapsedHours": "{hours} h {minutes} min",
       "elapsedMinutes": "{minutes} min",
       "supervisorFailed": "Watch worker supervisor failed: {detail}",
