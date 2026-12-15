@@ -158,6 +158,29 @@ def _require_preserved_access_policy(current: SettingsState, candidate: Settings
         raise InstanceAuthorizationError("owner")
 
 
+def scope_agent_for_background_run(conn: Connection, target) -> tuple[str | None, str | None]:
+    """Resolve implicit task/watch placement. A Bot is never the default Agent."""
+    from config.v2_settings import BotRoute
+
+    ids = [target.session_scope]
+    if target.platform == "telegram" and target.scope_type == "channel" and target.thread_id:
+        ids.insert(0, make_scope_id("telegram", "thread", make_thread_native_id(target.scope_id, target.thread_id)))
+    rows = conn.execute(
+        select(scope_settings.c.scope_id, scope_settings.c.agent_name, scope_settings.c.settings_json,
+               agents.c.id.label("agent_id"))
+        .select_from(scope_settings.outerjoin(agents, agents.c.name == scope_settings.c.agent_name))
+        .where(scope_settings.c.scope_id.in_(ids))
+    )
+    by_id = {row.scope_id: row for row in rows}
+    for scope_id in ids:
+        row = by_id.get(scope_id)
+        if row is not None:
+            if (_json_loads(row.settings_json, {}).get("routing") or {}).get("bot_handle") is not None:
+                raise BotRoute(BotRoute.agent_required)
+            return row.agent_name, row.agent_id
+    return None, None
+
+
 def available_scope_bots(conn: Connection) -> set[str]:
     from core.bots import BOT_BACKEND, is_valid_handle, list_bots_in
 

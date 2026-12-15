@@ -122,7 +122,7 @@ from storage.background import (
     task_schedule_generation,
 )
 from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run, is_outage_action_run
-from storage.models import agent_sessions, scope_settings
+from storage.models import agent_sessions
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
 from storage.session_delegations import has_dispatch_pair
 from vibe import runtime
@@ -5724,7 +5724,7 @@ class ScheduledTaskService:
                         self._reserve_runtime_session,
                         agent_name=request.agent_name,
                         agent_id=request.agent_id,
-                        deliver_key=request.deliver_key,
+                        deliver_key=request.deliver_key or request.session_key,
                         metadata=request.metadata,
                         workdir=request.metadata.get("session_workdir") if isinstance(request.metadata, dict) else None,
                         user_context=user_context,
@@ -6660,7 +6660,7 @@ class ScheduledTaskService:
                     self._reserve_runtime_session,
                     agent_name=task.agent_name,
                     agent_id=agent_id,
-                    deliver_key=task.deliver_key,
+                    deliver_key=task.deliver_key or task.session_key,
                     metadata=task.metadata,
                     workdir=task.cwd,
                     user_context=user_context,
@@ -7990,7 +7990,9 @@ class ScheduledTaskService:
         scope_id = ""
         if isinstance(metadata, dict):
             scope_id = str(metadata.get("session_scope_id") or "").strip()
+        routing_key = scope_id
         if not scope_id and deliver_key:
+            routing_key = deliver_key
             # Definitions created before session_scope_id stored placement only
             # in deliver_key. Preserve those recurring definitions while new
             # definitions continue to persist the explicit metadata field.
@@ -8011,7 +8013,7 @@ class ScheduledTaskService:
         agent_store = VibeAgentStore()
         try:
             scope_target = (
-                self._resolve_scope_agent_target(scope_id)
+                self._resolve_scope_agent_target(routing_key)
                 if scope_id and not agent_name and not agent_id
                 else _ScopeAgentTarget(None)
             )
@@ -8403,19 +8405,11 @@ class ScheduledTaskService:
             except ValueError:
                 return _ScopeAgentTarget(None)
         from config import paths as config_paths
-        from storage.settings_service import make_scope_id
+        from storage.settings_service import scope_agent_for_background_run
 
-        scope_id = make_scope_id(target.platform, target.scope_type, target.scope_id)
         with sqlite_engine_scope(config_paths.get_sqlite_state_path()) as engine:
             with engine.connect() as conn:
-                value = conn.execute(
-                    select(scope_settings.c.agent_name)
-                    .where(scope_settings.c.scope_id == scope_id)
-                    .limit(1)
-                ).first()
-        if value is None:
-            return _ScopeAgentTarget(None)
-        agent_name = str(value.agent_name).strip() if value.agent_name else None
+                agent_name, _ = scope_agent_for_background_run(conn, target)
         return _ScopeAgentTarget(agent_name)
 
     async def _execute_request(

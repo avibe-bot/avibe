@@ -25,6 +25,7 @@ from core.message_output import HARNESS_PROMPT_ECHO_SPEC_KEY
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.message_context import (
     bound_bot_handle,
+    implicit_scheduled_agent,
     resolve_context_platform,
     resolve_context_thread_id,
 )
@@ -215,7 +216,8 @@ class MessageHandler(BaseHandler):
             ):
                 return None
 
-            if is_human and not durable_delivery_owned and resolve_context_platform(context) not in {"", "avibe"}:
+            if (not durable_delivery_owned and (is_human or implicit_scheduled_agent(context))
+                    and resolve_context_platform(context) not in {"", "avibe"}):
                 if await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context)):
                     raise BotRoute("bot_route")
 
@@ -926,7 +928,7 @@ class MessageHandler(BaseHandler):
             return None
         except BotRoute:
             logger.info("Skipping Agent dispatch for Bot-bound IM scope on %s", resolve_context_platform(context))
-            return None
+            return None if is_human else BotRoute.agent_required
         except Exception as e:
             logger.error(f"Error processing user message: {e}", exc_info=True)
             # Clean up reaction on any exception

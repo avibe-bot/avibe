@@ -18,6 +18,7 @@ from typing import Any, Mapping, Optional
 from sqlalchemy import Connection, Engine, select, update
 
 from core.message_context import (
+    implicit_scheduled_agent,
     build_context_session_key,
     build_thread_session_anchor,
     build_thread_session_anchor_candidates,
@@ -170,8 +171,9 @@ def resolve_agent_run_target(
         scope_row = _scope_for_context(conn, context, platform, settings_key)
         # A Bot route is terminal even when the Bot has since disappeared.
         # Never resume an older Agent anchor or create a default Agent Session.
-        if source == "human" and _scope_routing_payload(scope_row).get("bot_handle") is not None:
-            raise BotRoute("bot_route")
+        if _scope_routing_payload(scope_row).get("bot_handle") is not None:
+            if source == "human" or implicit_scheduled_agent(context):
+                raise BotRoute(BotRoute.agent_required)
         scope_id = scope_row.get("scope_id") if scope_row else None
 
         anchor_candidates = (anchor,)

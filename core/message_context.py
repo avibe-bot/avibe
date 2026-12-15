@@ -46,6 +46,15 @@ def resolve_context_thread_id(context: MessageContext) -> Optional[str]:
     return None
 
 
+def implicit_scheduled_agent(context: MessageContext) -> bool:
+    payload = context.platform_specific or {}
+    target = payload.get("agent_session_target") or {}
+    return not (
+        payload.get("vibe_agent_name") or payload.get("vibe_agent_id") or payload.get("agent_session_id")
+        or payload.get("workbench_session_id") or (isinstance(target, dict) and target.get("id"))
+    )
+
+
 def bound_bot_handle(context: MessageContext, settings_manager) -> Optional[str]:
     """Read only the actual DM or channel/topic, never a same-ID peer scope."""
     platform = resolve_context_platform(context)

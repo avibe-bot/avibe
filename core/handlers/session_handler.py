@@ -2038,6 +2038,8 @@ class SessionHandler(BaseHandler):
                 message_id=host_message_ts or None,
                 platform_specific={"is_dm": is_dm},
             )
+            if await self._skip_bot_room(context):
+                return
             thread_capable = self._supports_resume_threading(context, is_dm=is_dm)
 
             settings_key = self._get_settings_key(context)

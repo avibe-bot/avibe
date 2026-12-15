@@ -244,12 +244,16 @@ def apply_scope_change(
             merged = {**routing_to_dict(updated.routing), **routing_changes}
             updated.routing = normalize_routing_settings(RoutingSettings(**merged))
         bot_handle = updated.routing.bot_handle
-        if bot_handle is not None and (existing is None or bot_handle != stored_bot):
+        if bot_handle is not None and bot_handle != stored_bot:
             # The Bot owns its model, effort, native variant and directory.
             updated.routing = RoutingSettings(bot_handle=bot_handle)
             updated.custom_cwd = None
             if kind != "user":
                 updated.require_bind = changes.get("require_bind") is not False
+        elif bot_handle is not None and (updated.custom_cwd or updated.routing != RoutingSettings(bot_handle=bot_handle)):
+            # A matching token with an incompatible override is an invalid
+            # edit (400), not an optimistic-concurrency conflict (409).
+            raise InvalidBotRouteError("routing.bot_handle")
         if kind == "thread" and existing is None and updated.require_mention is None:
             # An inheriting topic's first override keeps the gate it showed.
             inherited = source.require_mention

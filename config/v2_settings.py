@@ -134,6 +134,8 @@ def _infer_user_platform(user_id: str) -> str:
 class BotRoute(LookupError):
     """A room bound to a Bot cannot be resolved as an Agent Session."""
 
+    agent_required = "room is bound to a Bot; name an Agent"
+
 
 @dataclass
 class RoutingSettings:
