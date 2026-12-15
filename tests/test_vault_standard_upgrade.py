@@ -1250,6 +1250,7 @@ def test_standard_upgrade_backend_i18n_keys_resolve_in_en_and_zh():
         "tier_unsupported",
         "kind_unsupported",
         "temporary_unsupported",
+        "totp_protected_unsupported",
         "too_many_fields",
         "context_unsupported",
         "authz_invalid",

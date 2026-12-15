@@ -529,6 +529,7 @@
       "key_invalid": "This signing key is missing valid public key metadata and cannot be moved to Protected.",
       "wallet_invalid": "This wallet failed its address check and cannot be moved to Protected.",
       "temporary_unsupported": "Temporary secrets cannot be moved to Protected.",
+      "totp_protected_unsupported": "Protected does not support 2FA fields, so this can't be changed to Protected.",
       "too_many_fields": "This secret has more than 128 fields and cannot be moved to Protected.",
       "context_unsupported": "This secret cannot be moved to Protected in the current authorization context.",
       "authz_invalid": "Could not verify the Passkey authorization. The secret is still Standard.",

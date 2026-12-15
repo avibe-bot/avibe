@@ -529,6 +529,7 @@
       "key_invalid": "这个签名密钥缺少有效的公钥信息，无法改为保护档。",
       "wallet_invalid": "这个钱包的地址核对未通过，无法改为保护档。",
       "temporary_unsupported": "临时密钥不支持改为保护档。",
+      "totp_protected_unsupported": "保护档不支持 2FA 动态码字段，无法改为保护档。",
       "too_many_fields": "这个密钥超过 128 个字段，无法改为保护档。",
       "context_unsupported": "当前授权上下文无法将此密钥改为保护档。",
       "authz_invalid": "无法验证通行密钥授权，密钥仍保持标准档。",
