@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from shutil import disk_usage
@@ -1952,9 +1953,12 @@ def select_latest_prerelease(
 
 
 # Unprompted version reads (every open page polls them) reuse recent release-index
-# and package-metadata reads; failed reads are retried sooner. Checks always read afresh.
+# and package-metadata reads; failed reads are retried sooner. After the fresh TTL
+# expires, valid payloads are served immediately within a bounded stale window while
+# a single background refresh updates the cache. Explicit checks always read afresh.
 _RELEASE_INDEX_TTL_SECONDS = (300.0, 60.0)
 _UPDATE_METADATA_TTL_SECONDS = (300.0, 60.0)
+_REMOTE_FEED_STALE_WINDOW_SECONDS = 3600.0
 _REMOTE_FEED_CACHE_MAX_ENTRIES = 16
 
 
@@ -1980,6 +1984,7 @@ class _InFlightFeedRead:
 _remote_feed_lock = threading.Lock()
 _remote_feed_inflight: dict[tuple[str, str], _InFlightFeedRead] = {}
 _remote_feed_written_seq: dict[tuple[str, str], int] = {}
+_remote_feed_retry_after: dict[tuple[str, str], tuple[float, float]] = {}
 _remote_feed_seq = 0
 
 
@@ -1990,24 +1995,133 @@ def _store_remote_feed(
     seq: int,
     expires: float,
     value: _CachedFeedValue,
-) -> None:
+    *,
+    written_seq: dict[tuple[str, str], int] | None = None,
+    retry_after: dict[tuple[str, str], tuple[float, float]] | None = None,
+) -> bool:
     """Record a feed result unless a newer fetch already populated ``url``."""
+    seq_map = _remote_feed_written_seq if written_seq is None else written_seq
+    retry_map = _remote_feed_retry_after if retry_after is None else retry_after
     key = (cache_name, url)
-    if url in cache and seq < _remote_feed_written_seq.get(key, 0):
-        return
+    if url in cache and seq < seq_map.get(key, 0):
+        return False
     cache.pop(url, None)
     cache[url] = (expires, value)
-    _remote_feed_written_seq[key] = seq
+    seq_map[key] = seq
+    retry_map.pop(key, None)
     if len(cache) > _REMOTE_FEED_CACHE_MAX_ENTRIES:
         now = time.monotonic()
-        expired = [k for k, (exp, _val) in cache.items() if k != url and now >= exp]
+        expired = [
+            k
+            for k, (exp, val) in cache.items()
+            if k != url
+            and now >= (exp + _REMOTE_FEED_STALE_WINDOW_SECONDS if isinstance(val, Mapping) else exp)
+        ]
         for k in expired:
             cache.pop(k, None)
-            _remote_feed_written_seq.pop((cache_name, k), None)
+            seq_map.pop((cache_name, k), None)
+            retry_map.pop((cache_name, k), None)
         while len(cache) > _REMOTE_FEED_CACHE_MAX_ENTRIES:
             oldest = next(iter(cache))
             cache.pop(oldest, None)
-            _remote_feed_written_seq.pop((cache_name, oldest), None)
+            seq_map.pop((cache_name, oldest), None)
+            retry_map.pop((cache_name, oldest), None)
+    return True
+
+
+def _complete_remote_feed_fetch(
+    cache_name: str,
+    url: str,
+    *,
+    cache: dict[str, tuple[float, _CachedFeedValue]],
+    ttls: tuple[float, float],
+    invalid_message: str,
+    seq: int,
+    own_flight: _InFlightFeedRead,
+    inflight: dict[tuple[str, str], _InFlightFeedRead],
+    written_seq: dict[tuple[str, str], int],
+    retry_after: dict[tuple[str, str], tuple[float, float]],
+    background: bool = False,
+) -> Mapping[str, object] | None:
+    flight_key = (cache_name, url)
+    result: Mapping[str, object] | None = None
+    caught: BaseException | None = None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, Mapping):
+            raise ValueError(invalid_message)
+        result = payload
+    except BaseException as exc:
+        caught = exc
+        if not background:
+            raise
+        if isinstance(exc, Exception):
+            logger.debug("Background %s refresh failed for %s: %s", cache_name, url, exc)
+        else:
+            raise
+    finally:
+        with _remote_feed_lock:
+            try:
+                if caught is None:
+                    assert result is not None
+                    own_flight.value = result
+                    _store_remote_feed(
+                        cache_name,
+                        cache,
+                        url,
+                        seq,
+                        time.monotonic() + ttls[0],
+                        result,
+                        written_seq=written_seq,
+                        retry_after=retry_after,
+                    )
+                else:
+                    if isinstance(caught, Exception):
+                        now = time.monotonic()
+                        error_record = _CachedFeedError(str(caught))
+                        own_flight.error = error_record
+                        if background:
+                            existing = cache.get(url)
+                            if (
+                                existing is not None
+                                and isinstance(existing[1], Mapping)
+                                and now < existing[0] + _REMOTE_FEED_STALE_WINDOW_SECONDS
+                                and seq >= written_seq.get(flight_key, 0)
+                            ):
+                                # Preserve the valid stale entry within its bounded window and
+                                # avoid hammering the failing upstream until error TTL elapses.
+                                retry_after[flight_key] = (existing[0], now + ttls[1])
+                            else:
+                                _store_remote_feed(
+                                    cache_name,
+                                    cache,
+                                    url,
+                                    seq,
+                                    now + ttls[1],
+                                    error_record,
+                                    written_seq=written_seq,
+                                    retry_after=retry_after,
+                                )
+                        else:
+                            _store_remote_feed(
+                                cache_name,
+                                cache,
+                                url,
+                                seq,
+                                now + ttls[1],
+                                error_record,
+                                written_seq=written_seq,
+                                retry_after=retry_after,
+                            )
+                    else:
+                        own_flight.error = _CachedFeedError(str(caught) or type(caught).__name__)
+            finally:
+                if inflight.get(flight_key) is own_flight:
+                    inflight.pop(flight_key, None)
+                own_flight.event.set()
+    return result
 
 
 def _fetch_remote_feed(
@@ -2024,23 +2138,68 @@ def _fetch_remote_feed(
     flight_key = (cache_name, url)
     wait_for: _InFlightFeedRead | None = None
     own_flight: _InFlightFeedRead | None = None
+    stale_value: Mapping[str, object] | None = None
     seq = 0
 
     with _remote_feed_lock:
+        inflight = _remote_feed_inflight
+        written_seq = _remote_feed_written_seq
+        retry_after = _remote_feed_retry_after
         if cached:
             expires, kept = cache.get(url, (0.0, None))
-            if kept is not None and time.monotonic() < expires:
-                if isinstance(kept, _CachedFeedError):
-                    raise RuntimeError(kept.message)
-                if isinstance(kept, Exception):
-                    raise RuntimeError(str(kept))
-                return kept
-            wait_for = _remote_feed_inflight.get(flight_key)
-        if wait_for is None:
+            if kept is not None:
+                now = time.monotonic()
+                if now < expires:
+                    if isinstance(kept, _CachedFeedError):
+                        raise RuntimeError(kept.message)
+                    if isinstance(kept, Exception):
+                        raise RuntimeError(str(kept))
+                    return kept
+                if isinstance(kept, Mapping) and now < expires + _REMOTE_FEED_STALE_WINDOW_SECONDS:
+                    stale_value = kept
+                    backoff = retry_after.get(flight_key)
+                    in_backoff = backoff is not None and backoff[0] == expires and now < backoff[1]
+                    if flight_key not in inflight and not in_backoff:
+                        _remote_feed_seq += 1
+                        seq = _remote_feed_seq
+                        own_flight = _InFlightFeedRead()
+                        inflight[flight_key] = own_flight
+            if stale_value is None:
+                wait_for = inflight.get(flight_key)
+        if stale_value is None and wait_for is None:
             _remote_feed_seq += 1
             seq = _remote_feed_seq
             own_flight = _InFlightFeedRead()
-            _remote_feed_inflight[flight_key] = own_flight
+            inflight[flight_key] = own_flight
+
+    if stale_value is not None:
+        if own_flight is not None:
+            try:
+                threading.Thread(
+                    target=_complete_remote_feed_fetch,
+                    args=(cache_name, url),
+                    kwargs={
+                        "cache": cache,
+                        "ttls": ttls,
+                        "invalid_message": invalid_message,
+                        "seq": seq,
+                        "own_flight": own_flight,
+                        "inflight": inflight,
+                        "written_seq": written_seq,
+                        "retry_after": retry_after,
+                        "background": True,
+                    },
+                    name=f"avibe-feed-refresh-{cache_name}",
+                    daemon=True,
+                ).start()
+            except Exception as exc:
+                with _remote_feed_lock:
+                    own_flight.error = _CachedFeedError(str(exc) or type(exc).__name__)
+                    if inflight.get(flight_key) is own_flight:
+                        inflight.pop(flight_key, None)
+                    own_flight.event.set()
+                logger.debug("Failed to start background %s refresh for %s: %s", cache_name, url, exc)
+        return stale_value
 
     if wait_for is not None:
         wait_for.event.wait()
@@ -2050,51 +2209,20 @@ def _fetch_remote_feed(
         return wait_for.value
 
     assert own_flight is not None
-    result: Mapping[str, object] | None = None
-    caught: BaseException | None = None
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": PACKAGE_NAME})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(payload, Mapping):
-            raise ValueError(invalid_message)
-        result = payload
-    except BaseException as exc:
-        caught = exc
-        raise
-    finally:
-        with _remote_feed_lock:
-            try:
-                if caught is None:
-                    assert result is not None
-                    own_flight.value = result
-                    _store_remote_feed(
-                        cache_name,
-                        cache,
-                        url,
-                        seq,
-                        time.monotonic() + ttls[0],
-                        result,
-                    )
-                else:
-                    if isinstance(caught, Exception):
-                        error_record = _CachedFeedError(str(caught))
-                        own_flight.error = error_record
-                        _store_remote_feed(
-                            cache_name,
-                            cache,
-                            url,
-                            seq,
-                            time.monotonic() + ttls[1],
-                            error_record,
-                        )
-                    else:
-                        own_flight.error = _CachedFeedError(str(caught) or type(caught).__name__)
-            finally:
-                if _remote_feed_inflight.get(flight_key) is own_flight:
-                    _remote_feed_inflight.pop(flight_key, None)
-                own_flight.event.set()
-
+    result = _complete_remote_feed_fetch(
+        cache_name,
+        url,
+        cache=cache,
+        ttls=ttls,
+        invalid_message=invalid_message,
+        seq=seq,
+        own_flight=own_flight,
+        inflight=inflight,
+        written_seq=written_seq,
+        retry_after=retry_after,
+        background=False,
+    )
+    assert result is not None
     return result
 
 
@@ -2123,6 +2251,34 @@ def _fetch_update_metadata(*, cached: bool = False) -> Mapping[str, object]:
     )
 
 
+def _should_overlap_version_feeds(*, listed_only: bool) -> bool:
+    if not listed_only:
+        return True
+    index_url = get_release_index_url()
+    metadata_url = get_update_metadata_url()
+    with _remote_feed_lock:
+        now = time.monotonic()
+
+        def _needs_blocking(cache: dict[str, tuple[float, _CachedFeedValue]], url: str) -> bool:
+            expires, kept = cache.get(url, (0.0, None))
+            if kept is None:
+                return True
+            if now < expires:
+                return False
+            return not (isinstance(kept, Mapping) and now < expires + _REMOTE_FEED_STALE_WINDOW_SECONDS)
+
+        if not (
+            _needs_blocking(_release_index_reads, index_url)
+            and _needs_blocking(_update_metadata_reads, metadata_url)
+        ):
+            return False
+        both_inflight = (
+            ("release_index", index_url) in _remote_feed_inflight
+            and ("update_metadata", metadata_url) in _remote_feed_inflight
+        )
+        return not both_inflight
+
+
 def get_latest_version_info(
     current_version: str,
     *,
@@ -2149,13 +2305,41 @@ def get_latest_version_info(
 
     index: Mapping[str, object] | None = None
     index_url = ""
-    if prereleases or announced_only:
+    need_index = prereleases or announced_only
+    data: Mapping[str, object] | None = None
+    metadata_error: Exception | None = None
+
+    if need_index and _should_overlap_version_feeds(listed_only=listed_only):
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="avibe-version-fetch") as pool:
+            index_future = pool.submit(_fetch_release_index, cached=listed_only)
+            try:
+                data = _fetch_update_metadata(cached=listed_only)
+            except Exception as e:
+                metadata_error = e
+            try:
+                index, index_url = index_future.result()
+            except Exception as exc:
+                # Checks keep offering stable releases when the release index is unreachable;
+                # unprompted reads (polled by every open page) offer nothing and log quietly.
+                (logger.debug if listed_only else logger.warning)("Release index check failed: %s", exc)
+    else:
+        if need_index:
+            try:
+                index, index_url = _fetch_release_index(cached=listed_only)
+            except Exception as exc:
+                # Checks keep offering stable releases when the release index is unreachable;
+                # unprompted reads (polled by every open page) offer nothing and log quietly.
+                (logger.debug if listed_only else logger.warning)("Release index check failed: %s", exc)
         try:
-            index, index_url = _fetch_release_index(cached=listed_only)
-        except Exception as exc:
-            # Checks keep offering stable releases when the release index is unreachable;
-            # unprompted reads (polled by every open page) offer nothing and log quietly.
-            (logger.debug if listed_only else logger.warning)("Release index check failed: %s", exc)
+            data = _fetch_update_metadata(cached=listed_only)
+        except Exception as e:
+            metadata_error = e
+
+    if metadata_error is not None:
+        result["error"] = str(metadata_error)
+        return result
+    assert data is not None
+
     listed = release_index_notifications(index) if index is not None else {}
 
     def sees(version: str) -> bool:
@@ -2165,8 +2349,6 @@ def get_latest_version_info(
         return not (announced_only and silent)
 
     try:
-        data = _fetch_update_metadata(cached=listed_only)
-
         latest = select_latest_update_version(data, current_version, sees=sees)
         result["latest"] = latest
 
