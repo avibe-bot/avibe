@@ -657,6 +657,7 @@ def test_v2_oauth_attempt_id_and_credential_removal_ownership():
 
         async with _v2_client_server(
             [
+                ("GET", "/api/provider", lambda _req: web.json_response({"data": [{"id": "openai", "integrationID": "openai"}]})),
                 ("GET", "/api/integration", integrations),
                 ("POST", "/api/integration/openai/connect/oauth", start_oauth),
                 ("GET", "/api/integration/openai/connect/oauth/att_123", poll_oauth),
@@ -1874,8 +1875,15 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
             assert ("oauth_complete", "openai", "att_alias_1") in state["calls"]
             assert ("oauth_cancel", "openai", "att_alias_1") in state["calls"]
 
-            res_sole = await api.delete_opencode_provider_auth_async("openai-alias")
-            assert res_sole["ok"] is True, res_sole
+            # Filtered /api/provider omitting canonical "openai" (which exists in /api/integration)
+            # must still block deleting openai's shared credential via the alias; disconnecting "openai"
+            # directly succeeds.
+            res_filtered_alias = await api.delete_opencode_provider_auth_async("openai-alias")
+            assert res_filtered_alias["ok"] is False, res_filtered_alias
+            assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
+
+            res_direct = await api.delete_opencode_provider_auth_async("openai")
+            assert res_direct["ok"] is True, res_direct
             assert [c["id"] for c in state["credentials"]] == ["cred_anthropic"]
 
             # 2) Shared alias (openai + openai-alias both -> openai): deleting alias MUST NOT revoke shared cred.

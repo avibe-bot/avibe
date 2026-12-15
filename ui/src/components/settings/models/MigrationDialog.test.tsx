@@ -1108,3 +1108,38 @@ describe('MigrationDialog — the setup scope', () => {
     expect(within(dialog).queryByText(/cannot be imported/)).toBeNull();
   });
 });
+
+describe('MH-MIG-004 OpenCode destination consent', () => {
+  const relay: MigrationItem = {
+    ...LEGACY, id: 'relay', selected: false, requires_confirmation: true,
+    config_sections: ['providers'], vendor: 'openai', masked_credential: 'sk-…4567',
+    base_url: 'https://relay.example/v1',
+  };
+  const info: MigrationItem = {
+    ...relay, id: 'info', proposed_action: 'keep_native', requires_confirmation: false,
+    base_url: 'https://unkeyed.example/v1', masked_credential: null, masked_detail: '',
+  };
+
+  it.each(['settings', 'setup'])('keeps relay consent separate from backend selection in %s', async (scope) => {
+    const scan = [LEGACY, relay, info];
+    serve(scan);
+    if (scope === 'settings') renderDialog();
+    else renderSetup({ scan });
+    const user = userEvent.setup();
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(relay.base_url!);
+    expect(dialog.getByText(info.base_url!)).toBeTruthy();
+    const group = dialog.getByRole('checkbox', { name: /自建中转/ });
+    const optional = dialog.getByRole('checkbox', { name: /relay\.example/ });
+    expect(optional.getAttribute('aria-checked')).toBe('false');
+    if (scope === 'settings') await user.click(group);
+    await user.click(group);
+    expect(group.getAttribute('aria-checked')).toBe('true');
+    expect(optional.getAttribute('aria-checked')).toBe('false');
+    await user.click(optional);
+    expect(optional.getAttribute('aria-checked')).toBe('true');
+    await user.click(optional);
+    await user.click(dialog.getByRole('button', { name: 'Start migration' }));
+    await waitFor(() => expect(applied).toEqual([[LEGACY.id]]));
+  });
+});

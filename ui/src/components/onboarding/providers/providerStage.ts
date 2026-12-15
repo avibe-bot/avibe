@@ -16,6 +16,7 @@ import {
   blockedReasonKey,
   groupMigrationCandidates,
   groupSelectable,
+  groupSelectedByDefault,
   requiredBackends,
   takeableImportRows,
   type MigrationGroup,
@@ -298,6 +299,8 @@ export type ProviderSlot = {
    * was never consent to the first.
    */
   backends: AgentBackend[];
+  /** A card cannot display or approve the destination. Open the shared review. */
+  reviewDestination?: boolean;
   /**
    * Why this card's credentials cannot be taken over from here, empty when they
    * can. The migration feature's own reasons, deduped, so the card and the review
@@ -370,6 +373,7 @@ function detectedProviders(scan: MigrationScan | null): ProviderSlot[] {
       const identity = brand ?? row.id;
       const existing = byIdentity.get(identity);
       if (existing) {
+        if (row.requires_confirmation && selectable) existing.reviewDestination = true;
         if (selectable && !existing.backends.includes(group.backend)) existing.backends.push(group.backend);
         for (const reason of reasons) {
           if (!existing.reasons.includes(reason)) existing.reasons.push(reason);
@@ -390,6 +394,7 @@ function detectedProviders(scan: MigrationScan | null): ProviderSlot[] {
         supply: null,
         pending: false,
         backends: selectable ? [group.backend] : [],
+        ...(row.requires_confirmation && selectable ? { reviewDestination: true } : {}),
         // Copied, not shared: two rows of one blocked group are two cards, and a
         // reason later pushed onto one of them is not a reason on the other.
         reasons: [...reasons],
@@ -497,6 +502,7 @@ export const slotSelected = (
   slot: ProviderSlot,
   selected: readonly AgentBackend[],
 ): boolean => slot.kind === 'detected'
+  && !slot.reviewDestination
   && slot.backends.length > 0
   && slot.backends.every((backend) => selected.includes(backend));
 
@@ -553,7 +559,7 @@ export function offeredImportKeys(selection: MigrationSelection): MigrationItem[
 export function defaultSelection(scan: MigrationScan | null): AgentBackend[] {
   const items = scan?.items ?? [];
   return setupGroups(items)
-    .filter((group) => groupSelectable(group) && group.linkedImportRows.every((row) => row.selected))
+    .filter((group) => groupSelectable(group) && groupSelectedByDefault(group))
     .map((group) => group.backend);
 }
 

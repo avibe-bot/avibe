@@ -690,6 +690,62 @@ def set_jsonc_top_level_string_property(source: str, key: str, value: str) -> st
         return updated_source[:insertion_point] + insertion + updated_source[insertion_point:]
 
 
+def append_jsonc_top_level_array_item(source: str, key: str, item: Any) -> str:
+    """Append ``item`` to top-level JSONC array ``key`` without disturbing existing items or comments."""
+    parse_jsonc_object(source)
+    _root_start, _root_end, properties = _scan_jsonc_top_level_properties(source)
+    matching = next((prop for prop in reversed(properties) if prop.key == key), None)
+    if matching is None or source[matching.value_start] != "[":
+        raise ValueError(f"{key} is not an array")
+    array_start = matching.value_start
+    array_end = matching.value_end - 1
+    if array_end <= array_start or source[array_end] != "]":
+        raise ValueError(f"{key} is not an array")
+
+    i = _skip_jsonc_whitespace_and_comments(source, array_start + 1)
+    last_item_end: int | None = None
+    has_trailing_comma = False
+    while i < array_end:
+        item_end = _consume_jsonc_value(source, i)
+        last_item_end = item_end
+        delim_idx = _skip_jsonc_whitespace_and_comments(source, item_end)
+        if delim_idx >= array_end:
+            has_trailing_comma = False
+            break
+        if source[delim_idx] == ",":
+            has_trailing_comma = True
+            i = _skip_jsonc_whitespace_and_comments(source, delim_idx + 1)
+            continue
+        raise ValueError(f"unexpected token in array '{key}'")
+
+    serialized = json.dumps(item)
+    has_multiline = "\n" in source[array_start : array_end + 1]
+    newline = _detect_newline(source)
+    if last_item_end is None:
+        if has_multiline:
+            closing_line_start = _line_start(source, array_end)
+            closing_indent = _indent_slice(source, closing_line_start, array_end)
+            clean_closing = closing_indent if closing_indent.strip() == "" else ""
+            item_indent = clean_closing + "  "
+            prefix = "" if source[closing_line_start:array_end].strip() == "" else newline
+            return source[:array_end] + f"{prefix}{item_indent}{serialized}{newline}{clean_closing}" + source[array_end:]
+        return source[:array_end] + serialized + source[array_end:]
+
+    updated = source
+    insert_at = array_end
+    if not has_trailing_comma:
+        updated = updated[:last_item_end] + "," + updated[last_item_end:]
+        insert_at += 1
+    if has_multiline:
+        closing_line_start = _line_start(updated, insert_at)
+        closing_indent = _indent_slice(updated, closing_line_start, insert_at)
+        clean_closing = closing_indent if closing_indent.strip() == "" else ""
+        item_indent = clean_closing + "  "
+        prefix = "" if updated[closing_line_start:insert_at].strip() == "" else newline
+        return updated[:insert_at] + f"{prefix}{item_indent}{serialized}{newline}{clean_closing}" + updated[insert_at:]
+    return updated[:insert_at] + f" {serialized}" + updated[insert_at:]
+
+
 def remove_jsonc_member(source: str, parent_key: str | tuple[str, ...], key: str) -> str:
     """Drop ``parent_key.key`` from the text, leaving every other byte in place."""
 
@@ -1174,6 +1230,7 @@ def upsert_opencode_custom_provider(
     adapter: str,
     base_url: str,
     *,
+    api_key: str | None = None,
     home: Path | None = None,
     logger_instance: Optional[logging.Logger] = None,
 ) -> Path:
@@ -1208,6 +1265,8 @@ def upsert_opencode_custom_provider(
         else:
             provider_config["npm"] = _CUSTOM_PROVIDER_ADAPTERS[adapter]
         options["baseURL"] = base_url
+        if api_key:
+            options["apiKey"] = api_key
         provider_config[_CUSTOM_PROVIDER_META_KEY] = {
             "custom": True,
             "adapter": adapter,

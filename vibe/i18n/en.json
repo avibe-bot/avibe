@@ -1105,6 +1105,11 @@
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeProviderTestRequiresDirect": "OpenCode is currently routed through Model Hub. Switch OpenCode to Direct mode to test a native provider connection.",
+      "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new base URL and API key together.",
+      "opencodeCleanupFailed": "OpenCode saved the new settings but could not confirm removal of the previous login. Check the provider before retrying.",
+      "opencodeDisabled": "OpenCode is disabled in your settings.",
+      "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
+      "opencodeDisconnectUnconfirmed": "OpenCode could not confirm that the saved login was removed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
