@@ -109,7 +109,17 @@ FINISHED_JOB_RETENTION_S = 72 * 3600
 _PRUNE_SCAN_PAGE = 8192
 _PRUNE_SETTLE_PAGE = 64
 _PRUNE_LOCK = threading.Lock()
-_PRUNE_HOSTS: dict[str, "LocalJobHost"] = {}
+
+
+@dataclass
+class _PruneDiscoveryState:
+    """Shared in-progress directory scan for one canonical ``jobs_dir`` (guarded by ``_PRUNE_LOCK``)."""
+
+    scan: Any = None
+    build_inode: Optional[int] = None
+
+
+_PRUNE_DISCOVERY: dict[str, _PruneDiscoveryState] = {}
 
 STOP_TIMEOUT = "timeout"
 STOP_ABORTED = "aborted"
@@ -352,8 +362,6 @@ class LocalJobHost:
         self._jobs_dir = os.path.realpath(jobs_dir)
         self._on_hand_over = on_hand_over
         self._shell = shell or default_shell()
-        self._prune_scan = None
-        self._prune_build_inode: Optional[int] = None
         # Wrappers this host spawned. Each has a reaper thread, so a finished wrapper never lingers
         # as a zombie (which would keep its process group alive), and an unreaped pid cannot be recycled.
         self._children: dict[str, subprocess.Popen] = {}
@@ -873,26 +881,29 @@ class LocalJobHost:
         if os.path.isfile(worklist):
             self._close_prune_scan()
             return True
-        if self._prune_scan is None:
+        state = _PRUNE_DISCOVERY.get(self._jobs_dir)
+        if state is None or state.scan is None:
             try:
-                self._prune_scan = os.scandir(self._jobs_dir)
+                scan = os.scandir(self._jobs_dir)
             except FileNotFoundError:
                 return True
             try:
                 _write_atomic(building, "")
-                self._prune_build_inode = os.stat(building).st_ino
+                build_inode = os.stat(building).st_ino
             except OSError:
-                self._close_prune_scan()
+                scan.close()
                 raise
+            state = _PruneDiscoveryState(scan=scan, build_inode=build_inode)
+            _PRUNE_DISCOVERY[self._jobs_dir] = state
         try:
             with open(building, "ab") as out:
-                # A superseded adapter may also have started maintenance. Never publish its partial list.
-                if os.fstat(out.fileno()).st_ino != self._prune_build_inode:
+                # Another process or reset may have replaced .prune-build. Never publish a partial list.
+                if os.fstat(out.fileno()).st_ino != state.build_inode:
                     self._close_prune_scan()
                     return False
                 deadline = time.monotonic() + 0.25
                 count = 0
-                for count, entry in enumerate(islice(self._prune_scan, _PRUNE_SCAN_PAGE), 1):
+                for count, entry in enumerate(islice(state.scan, _PRUNE_SCAN_PAGE), 1):
                     if _JOB_ID.fullmatch(entry.name):
                         out.write(entry.name.encode("ascii") + b"\n")
                     if time.monotonic() >= deadline:
@@ -909,9 +920,10 @@ class LocalJobHost:
         return True
 
     def _close_prune_scan(self) -> None:
-        if self._prune_scan is not None:
-            self._prune_scan.close()
-            self._prune_scan = None
+        state = _PRUNE_DISCOVERY.pop(self._jobs_dir, None)
+        if state is not None and state.scan is not None:
+            state.scan.close()
+            state.scan = None
 
     def _prune_paths(self) -> tuple[str, str, str]:
         return (
@@ -1266,20 +1278,21 @@ def _unverified_live_pid(pid_path: str, identity: Optional[PersistedProcessIdent
 def prune_finished_jobs(
     jobs_dir: str | os.PathLike[str],
     *,
+    settled: Settled,
     max_age_seconds: float = FINISHED_JOB_RETENTION_S,
     max_entries_per_pass: int = 500,
     max_time_s: float = 15.0,
-    settled: Optional[Settled] = None,
     unsettled_watches: Optional[Callable[[list[str]], set[str]]] = None,
     now: Optional[float] = None,
 ) -> JobPruneStats:
     """Safely prune up to ``max_entries_per_pass`` finished job directories under ``jobs_dir``.
 
-    Reuses ``LocalJobHost``'s durable worklist and ``_PRUNE_LOCK`` so concurrent callers
-    share progress without duplicating work or racing. Never follows symlinks or deletes
-    live, recent, or unsettled jobs.
+    Reuses ``LocalJobHost``'s durable worklist, shared discovery state, and ``_PRUNE_LOCK`` so
+    concurrent callers share progress without duplicating work or resetting ``.prune-build``.
+    Requires an explicit J5 ``settled`` predicate and fails closed on invalid inputs, symlinks,
+    or live/unsettled jobs.
     """
-    if max_entries_per_pass <= 0 or max_time_s <= 0:
+    if max_entries_per_pass <= 0 or max_time_s <= 0 or not callable(settled):
         return JobPruneStats()
     raw_root = os.fspath(jobs_dir)
     try:
@@ -1293,31 +1306,25 @@ def prune_finished_jobs(
     report = PrunePass()
     started = time.monotonic()
     discovery_deadline = started + min(max_time_s, 2.0)
+    host = LocalJobHost(canonical)
 
     with _PRUNE_LOCK:
-        host = _PRUNE_HOSTS.get(canonical)
-        if host is None:
-            host = LocalJobHost(canonical)
         try:
             ready = host._prepare_prune()
             while not ready and time.monotonic() < discovery_deadline:
                 ready = host._prepare_prune()
         except OSError:
-            _PRUNE_HOSTS.pop(canonical, None)
             return JobPruneStats()
         if not ready:
-            _PRUNE_HOSTS[canonical] = host
             return JobPruneStats(has_more=True)
-        _PRUNE_HOSTS.pop(canonical, None)
 
         remaining_s = max_time_s - (time.monotonic() - started)
         if remaining_s <= 0:
             return JobPruneStats(has_more=True)
 
-        settled_fn = settled if settled is not None else (lambda _meta: True)
         try:
             host._prune(
-                settled_fn,
+                settled,
                 max_age_seconds,
                 max_entries_per_pass,
                 remaining_s,

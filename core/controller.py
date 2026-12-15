@@ -241,8 +241,6 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
         return False
 
     db_path = paths.get_sqlite_state_path()
-    engine = None
-    db_present = False
     try:
         resolved_db = sqlite_db.resolve_sqlite_path(db_path)
         db_present = resolved_db.is_file()
@@ -250,16 +248,18 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
         logger.warning("Agent-core disk retention deferred: could not resolve SQLite state path", exc_info=True)
         return False
 
-    if db_present:
-        try:
-            engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=True)
-        except Exception:
-            logger.warning("Agent-core disk retention deferred: could not open read-only SQLite engine", exc_info=True)
-            return False
+    if not db_present:
+        return False
+
+    try:
+        engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=True)
+    except Exception:
+        logger.warning("Agent-core disk retention deferred: could not open read-only SQLite engine", exc_info=True)
+        return False
 
     has_more = False
 
-    if has_jobs and engine is not None:
+    if has_jobs:
         try:
             watches = SQLiteBackgroundTaskStore(db_path=db_path, read_only=True, track_changes=False)
 
@@ -297,22 +297,21 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
     if has_prompts:
         protected_sessions = set(in_flight_sessions)
         prompts_safe = True
-        if engine is not None:
-            try:
-                with engine.connect() as conn:
-                    protected_sessions.update(
-                        conn.execute(
-                            select(agent_sessions.c.id).where(agent_sessions.c.agent_status == "running")
-                        ).scalars()
-                    )
-                    protected_sessions.update(
-                        conn.execute(
-                            select(agent_sessions.c.id).where(agent_sessions.c.pinned == 1)
-                        ).scalars()
-                    )
-            except Exception:
-                logger.warning("Agent-core prompt retention skipped: could not query active sessions", exc_info=True)
-                prompts_safe = False
+        try:
+            with engine.connect() as conn:
+                protected_sessions.update(
+                    conn.execute(
+                        select(agent_sessions.c.id).where(agent_sessions.c.agent_status == "running")
+                    ).scalars()
+                )
+                protected_sessions.update(
+                    conn.execute(
+                        select(agent_sessions.c.id).where(agent_sessions.c.pinned == 1)
+                    ).scalars()
+                )
+        except Exception:
+            logger.warning("Agent-core prompt retention skipped: could not query active sessions", exc_info=True)
+            prompts_safe = False
         if prompts_safe:
             try:
                 prompt_stats = prune_prompt_snapshots(

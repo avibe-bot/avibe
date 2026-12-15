@@ -17,6 +17,7 @@ from core import controller as controller_module
 from core.agent_core.tools import jobs as jobs_module
 from core.agent_core.tools.jobs import (
     FINISHED_JOB_RETENTION_S,
+    LocalJobHost,
     prune_finished_jobs,
 )
 from core.controller import Controller, _run_agent_core_disk_retention_pass
@@ -163,7 +164,13 @@ def test_prune_finished_jobs_never_follows_symlinks_or_touches_non_job_files(tmp
 
     monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
 
-    stats = prune_finished_jobs(jobs_dir, max_age_seconds=72 * 3600, max_entries_per_pass=50, now=now)
+    stats = prune_finished_jobs(
+        jobs_dir,
+        settled=lambda _meta: True,
+        max_age_seconds=72 * 3600,
+        max_entries_per_pass=50,
+        now=now,
+    )
 
     assert stats.deleted == 1
     assert stats.bytes_reclaimed == valid_bytes
@@ -178,7 +185,7 @@ def test_prune_finished_jobs_never_follows_symlinks_or_touches_non_job_files(tmp
     # Symlinked jobs_dir root itself is refused fail-closed.
     root_link = tmp_path / "jobs_link"
     root_link.symlink_to(outside, target_is_directory=True)
-    link_stats = prune_finished_jobs(root_link, max_age_seconds=0, now=now)
+    link_stats = prune_finished_jobs(root_link, settled=lambda _meta: True, max_age_seconds=0, now=now)
     assert link_stats.deleted == 0
     assert outside_secret.exists()
 
@@ -193,23 +200,110 @@ def test_prune_finished_jobs_caps_per_pass_and_drains_with_has_more(tmp_path: Pa
 
     monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
 
-    pass1 = prune_finished_jobs(jobs_dir, max_age_seconds=72 * 3600, max_entries_per_pass=3, now=now)
+    pass1 = prune_finished_jobs(
+        jobs_dir, settled=lambda _meta: True, max_age_seconds=72 * 3600, max_entries_per_pass=3, now=now
+    )
     assert pass1.scanned == 3
     assert pass1.deleted == 3
     assert pass1.has_more is True
 
-    pass2 = prune_finished_jobs(jobs_dir, max_age_seconds=72 * 3600, max_entries_per_pass=3, now=now)
+    pass2 = prune_finished_jobs(
+        jobs_dir, settled=lambda _meta: True, max_age_seconds=72 * 3600, max_entries_per_pass=3, now=now
+    )
     assert pass2.scanned == 3
     assert pass2.deleted == 3
     assert pass2.has_more is True
 
-    pass3 = prune_finished_jobs(jobs_dir, max_age_seconds=72 * 3600, max_entries_per_pass=3, now=now)
+    pass3 = prune_finished_jobs(
+        jobs_dir, settled=lambda _meta: True, max_age_seconds=72 * 3600, max_entries_per_pass=3, now=now
+    )
     assert pass3.scanned == 1
     assert pass3.deleted == 1
     assert pass3.has_more is False
 
     remaining = [p.name for p in jobs_dir.iterdir() if p.name.startswith("job_")]
     assert remaining == []
+
+
+def test_prune_finished_jobs_requires_settled_predicate_and_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    now = 1_800_000_000.0
+    _make_job_dir(jobs_dir, "job_old01", now - 96 * 3600)
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+
+    with pytest.raises(TypeError):
+        prune_finished_jobs(jobs_dir, max_age_seconds=72 * 3600, now=now)  # type: ignore[call-arg]
+
+    stats = prune_finished_jobs(jobs_dir, settled=None, max_age_seconds=72 * 3600, now=now)  # type: ignore[arg-type]
+    assert stats.deleted == 0
+    assert (jobs_dir / "job_old01").is_dir()
+
+
+def test_interleaved_local_job_host_and_prune_finished_jobs_share_discovery_state(
+    tmp_path: Path, monkeypatch
+) -> None:
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    now = 1_800_000_000.0
+    old_mtime = now - 96 * 3600
+    expected = {f"job_share{idx:02d}" for idx in range(9)}
+    for name in expected:
+        _make_job_dir(jobs_dir, name, old_mtime)
+
+    canonical_root = jobs_dir.resolve()
+    real_scandir = os.scandir
+    root_scandir_calls = 0
+
+    def _counted_scandir(path):
+        nonlocal root_scandir_calls
+        if isinstance(path, (str, Path)) and Path(path) == canonical_root:
+            root_scandir_calls += 1
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _counted_scandir)
+    monkeypatch.setattr(jobs_module, "_PRUNE_SCAN_PAGE", 3)
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+
+    # VibeyAgent-style host starts multi-page discovery (page 1 of 3).
+    host_a = LocalJobHost(str(jobs_dir))
+    assert host_a.prepare_prune() is False
+    build_path = jobs_dir / ".prune-build"
+    assert build_path.is_file()
+    initial_inode = build_path.stat().st_ino
+    assert str(canonical_root) in jobs_module._PRUNE_DISCOVERY
+
+    # A second host instance continues page 2 on the exact same .prune-build inode without resetting it.
+    host_b = LocalJobHost(str(jobs_dir))
+    assert host_b.prepare_prune() is False
+    assert build_path.stat().st_ino == initial_inode
+    assert root_scandir_calls == 1
+
+    # Controller-style prune_finished_jobs finishes discovery using the same shared scanner and drains page 1.
+    pass1 = prune_finished_jobs(
+        jobs_dir,
+        settled=lambda _meta: True,
+        max_age_seconds=72 * 3600,
+        max_entries_per_pass=5,
+        now=now,
+    )
+    assert root_scandir_calls == 1
+    assert str(canonical_root) not in jobs_module._PRUNE_DISCOVERY
+    assert pass1.deleted == 5
+    assert pass1.has_more is True
+
+    # Remaining 4 jobs drain cleanly from the shared worklist.
+    pass2 = prune_finished_jobs(
+        jobs_dir,
+        settled=lambda _meta: True,
+        max_age_seconds=72 * 3600,
+        max_entries_per_pass=5,
+        now=now,
+    )
+    assert root_scandir_calls == 1
+    assert pass2.deleted == 4
+    assert pass2.has_more is False
+    assert [p.name for p in jobs_dir.iterdir() if p.name.startswith("job_")] == []
 
 
 def test_prune_prompt_snapshots_preserves_active_recent_and_keep_recent_sessions(tmp_path: Path) -> None:
@@ -520,3 +614,173 @@ def test_run_agent_core_disk_retention_pass_enforces_j5_and_protects_running_and
     assert (prompts_dir / "ses_running").is_dir()
     assert (prompts_dir / "ses_pinned").is_dir()
     assert (prompts_dir / "ses_in_flight").is_dir()
+
+
+def test_run_agent_core_disk_retention_pass_fails_closed_when_sqlite_missing_or_unreadable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state_dir = tmp_path / "state"
+    jobs_dir = state_dir / "agent_core" / "jobs"
+    prompts_dir = state_dir / "agent_core" / "prompts"
+
+    old_job_mtime = time.time() - 96 * 3600
+    old_prompt_mtime = time.time() - 30 * 86400
+    _make_job_dir(jobs_dir, "job_missingdb01", old_job_mtime)
+    _make_prompt_dir(prompts_dir, "ses_missingdb01", old_prompt_mtime)
+
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+    real_prune_prompts = prune_prompt_snapshots
+    monkeypatch.setattr(
+        "modules.agents.vibey.prompt_snapshot.prune_prompt_snapshots",
+        lambda d, **kw: real_prune_prompts(d, **{**kw, "keep_recent_sessions": 0}),
+    )
+
+    # (a) Missing vibe.sqlite: fail closed with zero deletions for both jobs and prompts.
+    assert _run_agent_core_disk_retention_pass() is False
+    assert (jobs_dir / "job_missingdb01").is_dir()
+    assert (prompts_dir / "ses_missingdb01").is_dir()
+
+    # (b) Present vibe.sqlite but get_cached_sqlite_engine raises: fail closed with zero deletions.
+    db_path = state_dir / "vibe.sqlite"
+    db_path.write_bytes(b"")
+    monkeypatch.setattr(
+        sqlite_db,
+        "get_cached_sqlite_engine",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("db locked")),
+    )
+    assert _run_agent_core_disk_retention_pass() is False
+    assert (jobs_dir / "job_missingdb01").is_dir()
+    assert (prompts_dir / "ses_missingdb01").is_dir()
+
+
+@pytest.mark.parametrize("failure_mode", ["call_instance_result", "unsettled_job_watches", "agent_sessions"])
+def test_run_agent_core_disk_retention_pass_fails_closed_on_mid_pass_query_errors(
+    tmp_path: Path, monkeypatch, failure_mode: str
+) -> None:
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    db_path = state_dir / "vibe.sqlite"
+
+    engine = sqlite_db.create_sqlite_engine(db_path)
+    metadata.create_all(engine)
+    now_iso = "2026-12-15T00:00:00Z"
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.insert().values(
+                id="ses_idle_old",
+                scope_id=None,
+                agent_id=None,
+                agent_name="vibey",
+                agent_backend="vibey",
+                agent_variant="vibey",
+                session_anchor="anchor_ses_idle_old",
+                native_session_id="native_ses_idle_old",
+                status="active",
+                visibility="foreground",
+                pinned=0,
+                agent_status="idle",
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        conn.execute(
+            agent_events.insert().values(
+                id="evt_settled",
+                session_id="ses_idle_old",
+                platform="avibe",
+                context_seq=2,
+                event_type="tool_result",
+                visibility="context",
+                content_json=json.dumps(
+                    {
+                        "version": 1,
+                        "message": {
+                            "role": "tool_result",
+                            "tool_call_id": "call_job_settled01",
+                            "tool_name": "bash",
+                            "content": [],
+                            "is_error": False,
+                        },
+                        "details": {},
+                    }
+                ),
+                metadata_json="{}",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+    engine.dispose()
+
+    jobs_dir = state_dir / "agent_core" / "jobs"
+    prompts_dir = state_dir / "agent_core" / "prompts"
+    _make_job_dir(
+        jobs_dir,
+        "job_settled01",
+        time.time() - 96 * 3600,
+        extra_meta={"session_id": "ses_idle_old", "response_seq": 1, "tool_call_id": "call_job_settled01"},
+    )
+    _make_prompt_dir(prompts_dir, "ses_idle_old", time.time() - 30 * 86400)
+
+    monkeypatch.setattr(jobs_module, "live_job_candidates", lambda _dirs: set())
+    real_prune_prompts = prune_prompt_snapshots
+    monkeypatch.setattr(
+        "modules.agents.vibey.prompt_snapshot.prune_prompt_snapshots",
+        lambda d, **kw: real_prune_prompts(d, **{**kw, "keep_recent_sessions": 0}),
+    )
+
+    if failure_mode == "call_instance_result":
+        monkeypatch.setattr(
+            "storage.agent_transcript.call_instance_result",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("sqlite busy")),
+        )
+    elif failure_mode == "unsettled_job_watches":
+        monkeypatch.setattr(
+            "storage.background.SQLiteBackgroundTaskStore.unsettled_job_watches",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("watch query failed")),
+        )
+    elif failure_mode == "agent_sessions":
+        real_get_engine = sqlite_db.get_cached_sqlite_engine
+
+        class _FailingSessionQueryEngine:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def connect(self):
+                inner_ctx = self._inner.connect()
+
+                class _ConnProxy:
+                    def __enter__(self_inner):
+                        self_inner._conn = inner_ctx.__enter__()
+                        return self_inner
+
+                    def __exit__(self_inner, *exc):
+                        return inner_ctx.__exit__(*exc)
+
+                    def begin_nested(self_inner):
+                        return self_inner._conn.begin_nested()
+
+                    def execute(self_inner, stmt, *args, **kwargs):
+                        if "agent_sessions" in str(stmt):
+                            raise RuntimeError("agent_sessions query failed")
+                        return self_inner._conn.execute(stmt, *args, **kwargs)
+
+                return _ConnProxy()
+
+        monkeypatch.setattr(
+            sqlite_db,
+            "get_cached_sqlite_engine",
+            lambda path, **kw: _FailingSessionQueryEngine(real_get_engine(path, **kw)),
+        )
+
+    try:
+        assert _run_agent_core_disk_retention_pass() is False
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    if failure_mode in ("call_instance_result", "unsettled_job_watches"):
+        assert (jobs_dir / "job_settled01").is_dir()
+    if failure_mode == "agent_sessions":
+        assert (prompts_dir / "ses_idle_old").is_dir()
