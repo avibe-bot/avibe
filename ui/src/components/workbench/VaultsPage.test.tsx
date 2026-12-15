@@ -52,6 +52,9 @@ const standardRevealSandboxOverride = vi.hoisted(() => ({
   client: null as { authorizeStandardReveal: ReturnType<typeof vi.fn> } | null,
 }));
 const upgradeStandardSecret = vi.hoisted(() => vi.fn());
+const stageStandardKeyUpgrade = vi.hoisted(() => vi.fn());
+const verifyAndCommitStandardKeyUpgrade = vi.hoisted(() => vi.fn());
+const cancelStandardKeyUpgrade = vi.hoisted(() => vi.fn());
 const useVaultSandboxWarm = vi.hoisted(() => vi.fn((_enabled: boolean) => true));
 const remoteOwner = {
   remote: true,
@@ -106,6 +109,9 @@ vi.mock('../../lib/vaultSandboxClient', async (loadOriginal) => {
 vi.mock('../../lib/vaultStandardUpgrade', async (loadOriginal) => ({
   ...await loadOriginal<typeof import('../../lib/vaultStandardUpgrade')>(),
   upgradeStandardSecret: (...args: unknown[]) => upgradeStandardSecret(...args),
+  stageStandardKeyUpgrade: (...args: unknown[]) => stageStandardKeyUpgrade(...args),
+  verifyAndCommitStandardKeyUpgrade: (...args: unknown[]) => verifyAndCommitStandardKeyUpgrade(...args),
+  cancelStandardKeyUpgrade: (...args: unknown[]) => cancelStandardKeyUpgrade(...args),
 }));
 
 const testI18n = createInstance();
@@ -1345,4 +1351,59 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
     const confirm = screen.getByRole('button', { name: zh.vaults.standardUpgrade.confirm }) as HTMLButtonElement;
     expect(confirm.disabled).toBe(false);
   });
+
+  it.each(['factor_unavailable', 'legacy_registration'] as const)(
+    'drops staged signing-key state and calls cancelStandardKeyUpgrade when Phase 2 fails with %s',
+    async (reason) => {
+      const standardKeySecret: VaultSecret = {
+        ...standardSecret,
+        name: 'SOL_SIGNING_KEY',
+        kind: 'keypair',
+        signer_kind: 'local',
+        public_meta: { signing_public_key: { curve: 'ed25519', chain: 'solana', public_key: 'aa'.repeat(32) } },
+      } as VaultSecret;
+      api.listVaultSecrets.mockResolvedValue({ secrets: [standardKeySecret] });
+      stageStandardKeyUpgrade.mockReset().mockResolvedValue({
+        ok: true,
+        staged: {
+          secretName: 'SOL_SIGNING_KEY',
+          verifyContext: {
+            v: 1,
+            purpose: 'vault-standard-upgrade-key-verify',
+            verifyChallengeId: 'vfy_drop_staged_1',
+            secretId: 'vlt_1',
+            name: 'SOL_SIGNING_KEY',
+            mode: 'keypair-ed25519',
+            proofNonce: '11'.repeat(32),
+            stagedEnvelopeSha256: '22'.repeat(32),
+            slots: ['local:ed25519'],
+            expectedPublicKey: 'aa'.repeat(32),
+            expiresAt: '2026-12-15T12:00:00Z',
+          },
+          stagedEnvelope: { ciphertext: 'Y3Q=', nonce: 'bm9uY2U=', wrap_meta: '{}' },
+        },
+      });
+      verifyAndCommitStandardKeyUpgrade.mockReset().mockResolvedValue({
+        ok: false,
+        reason,
+        message: 'Refusal from server',
+      });
+      cancelStandardKeyUpgrade.mockReset().mockResolvedValue(undefined);
+
+      const user = userEvent.setup();
+      renderPage(remoteOwner);
+      const row = (await screen.findByText('SOL_SIGNING_KEY')).closest('li')!;
+      await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+      fireEvent.click(screen.getByRole('menuitem', { name: en.vaults.standardUpgrade.menuAction }));
+      await user.click(await screen.findByRole('button', { name: en.vaults.standardUpgrade.confirm }));
+      const step2Btn = await screen.findByRole('button', { name: en.vaults.standardUpgrade.step2Confirm });
+      await user.click(step2Btn);
+
+      await waitFor(() => expect(cancelStandardKeyUpgrade).toHaveBeenCalledWith(api, 'SOL_SIGNING_KEY', 'vfy_drop_staged_1'));
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toBe('Refusal from server');
+      expect(screen.queryByRole('button', { name: en.vaults.standardUpgrade.step2Confirm })).toBeNull();
+      expect(screen.getByRole('button', { name: en.vaults.standardUpgrade.confirm })).toBeTruthy();
+    },
+  );
 });

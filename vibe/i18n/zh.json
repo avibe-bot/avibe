@@ -518,8 +518,8 @@
       "authz_used": "此次验证已使用，请重新发起验证。",
       "state_changed": "验证期间密钥已更改，请刷新后重试。",
       "setup_required": "请先设置通行密钥，再查看或复制标准档的值。",
-      "legacy_registration_missing": "当前通行密钥缺少服务器可验证的注册信息，请在保险库设置中重新注册。",
-      "factor_unavailable": "已保存的通行密钥不可用，请检查保险库设置后重试。"
+      "legacy_registration_missing": "这个保险库的通行密钥来自旧版本，没有可验证的注册记录，不能在这里查看标准档的值。现有密钥未受影响。",
+      "factor_unavailable": "这个保险库的通行密钥记录不完整或已停用，不能在这里查看标准档的值。现有密钥未受影响。"
     },
     "standard_upgrade": {
       "already_protected": "这个密钥已经是保护档了。",
@@ -543,8 +543,8 @@
       "verification_failed": "未能确认标准档副本已清除，未保存任何改动。",
       "state_changed": "转换期间密钥已更改，仍保持标准档，请刷新后重试。",
       "setup_required": "请先设置保险库通行密钥，再将密钥改为保护档。",
-      "legacy_registration_missing": "当前通行密钥缺少服务器可验证的注册信息，请在保险库设置中重新注册。",
-      "factor_unavailable": "已保存的通行密钥不可用，请检查保险库设置后重试。",
+      "legacy_registration_missing": "这个保险库的通行密钥来自旧版本，没有可验证的注册记录，不能改为保护档。它仍是标准档，可正常使用。",
+      "factor_unavailable": "这个保险库的通行密钥记录不完整或已停用，不能改为保护档。它仍是标准档，可正常使用。",
       "owner_only": "只有实例所有者可以执行此保险库操作。"
     },
     "hd": {

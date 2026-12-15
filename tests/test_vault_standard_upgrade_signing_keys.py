@@ -29,8 +29,10 @@ from storage import (
 )
 from storage.models import vault_audit, vault_operation_challenges, vault_requests, vault_secrets, vault_standard_upgrade_staged
 from storage.vault_crypto import Sealed
+from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from tests.test_vault_standard_upgrade import (
     ORIGIN,
+    RP,
     SANDBOX_PUBKEY,
     _setup_durable_passkey,
     _std_sealed,
@@ -1359,3 +1361,178 @@ def test_live_sandbox_signature_result_shape_and_scheme_validation():
             old_hd_accounts=None,
             verified_hd_table=None,
         )
+
+
+def test_signing_key_legacy_record_attests_only_on_phase2_commit(tmp_path, monkeypatch):
+    """Signing-key 2-phase upgrade on Shape 1 (source='legacy-record') keeps vault.setup.v1 untouched at stage and promotes atomically at Phase 2 commit."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"owner-legacy-key-cred")
+    ed_seed = bytes(range(200, 232))
+    ed_pk = _ed25519_pubkey_hex(ed_seed)
+    with api._vault_engine().begin() as conn:
+        options = vault_service.create_webauthn_registration_options(conn, rp_id=RP, origin=ORIGIN)
+        reg = cred.registration_payload(
+            challenge_id=options["challenge_id"],
+            challenge_b64=options["webauthn"]["challenge"],
+        )
+        factor_id = str(vault_service.register_webauthn_factor(conn, reg, rp_id=RP, origin=ORIGIN, establishment=True)["factor"]["id"])
+        vault_service.create_secret(
+            conn, name="OLD_PROT_FOR_KEY", kind="static", protection="protected",
+            sealed=vault_service.Sealed(
+                ciphertext=base64.b64encode(b"x" * 32).decode("ascii"),
+                nonce=base64.b64encode(b"n" * 12).decode("ascii"),
+                wrap_meta=_protected_key_envelope(cred, record_meta={"kind": "static"}, ct_len=32, tag=1)["wrap_meta"],
+            ),
+        )
+        vault_service.delete_secret(conn, "OLD_PROT_FOR_KEY")
+        vault_service.create_secret(
+            conn,
+            name="LEGACY_ED_KEY",
+            kind="keypair",
+            signer_kind="local",
+            protection="standard",
+            sealed=_std_sealed("LEGACY_ED_STD"),
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
+        )
+        before_setup = vault_service._read_vault_setup(conn)
+        assert before_setup is not None and before_setup["source"] == "legacy-record"
+
+    ch = api.create_vault_standard_upgrade_challenge(
+        "LEGACY_ED_KEY", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-leg"
+    )
+    assert ch["ok"] is True
+    assert ch.get("requires_root_attestation") is True
+    reboxed = api.rebox_vault_standard_upgrade(
+        "LEGACY_ED_KEY",
+        {
+            "context": ch["context"],
+            "recipient_public_key": SANDBOX_PUBKEY,
+            "authorization": _authorize_phase1(cred, factor_id, ch),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-leg",
+    )
+    st = api.stage_vault_standard_upgrade(
+        "LEGACY_ED_KEY",
+        {
+            "commit_token": reboxed["commit_token"],
+            "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+            "envelope": _protected_key_envelope(
+                cred, record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"}, ct_len=48, tag=77
+            ),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-leg",
+    )
+    # After Phase 1 stage (before Phase 2 commit), vault.setup.v1 MUST still be source="legacy-record".
+    with api._vault_engine().connect() as conn:
+        mid_setup = vault_service._read_vault_setup(conn)
+        assert mid_setup is not None and mid_setup["source"] == "legacy-record"
+
+    vctx = st["verify_context"]
+    committed = api.commit_vault_standard_upgrade(
+        "LEGACY_ED_KEY",
+        {
+            "verify_challenge_id": vctx["verifyChallengeId"],
+            "actual_envelope_sha256": vctx["stagedEnvelopeSha256"],
+            "signatures": _sign_all_slots(vctx, local_ed_seed=ed_seed),
+        },
+        origin=ORIGIN,
+        owner_session_binding="sess-leg",
+    )
+    assert committed["ok"] is True
+    assert committed["secret"]["protection"] == "protected"
+    with api._vault_engine().connect() as conn:
+        after_setup = vault_service._read_vault_setup(conn)
+        assert after_setup is not None
+        assert after_setup["source"] == "legacy-attested"
+        assert after_setup["factor_id"] == factor_id
+        assert after_setup["attested_from"] == "legacy-record"
+        assert after_setup["attested_challenge_id"] == vctx["verifyChallengeId"]
+
+
+def test_signing_key_legacy_root_drift_rejected_at_rebox_and_stage(tmp_path, monkeypatch):
+    """GPT R1 P1-1 (keypair): rotating sole Protected root A -> B (same cred) between challenge->rebox or rebox->stage rejects with root_mismatch."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox_key", _fake_rebox_key)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"key-drift-owner-cred")
+    ed_seed = bytes(range(210, 242))
+    ed_pk = _ed25519_pubkey_hex(ed_seed)
+    wm_a = _protected_key_envelope(cred, record_meta={"kind": "static"}, ct_len=32, tag=1)["wrap_meta"]
+    wm_b_obj = json.loads(wm_a)
+    wm_b_obj["copies"][0]["prf_salt"] = base64.b64encode(b"\xaa" * 32).decode("ascii")
+    wm_b = json.dumps(wm_b_obj, separators=(",", ":"))
+
+    with api._vault_engine().begin() as conn:
+        options = vault_service.create_webauthn_registration_options(conn, rp_id=RP, origin=ORIGIN)
+        reg = cred.registration_payload(
+            challenge_id=options["challenge_id"],
+            challenge_b64=options["webauthn"]["challenge"],
+        )
+        factor_id = str(vault_service.register_webauthn_factor(conn, reg, rp_id=RP, origin=ORIGIN, establishment=True)["factor"]["id"])
+        vault_service.create_secret(
+            conn, name="KEY_DRIFT_PROT", kind="static", protection="protected",
+            sealed=Sealed(ciphertext=base64.b64encode(b"a" * 32).decode("ascii"), nonce=base64.b64encode(b"n" * 12).decode("ascii"), wrap_meta=wm_a),
+        )
+        vault_service.create_secret(
+            conn,
+            name="KEY_DRIFT_STD",
+            kind="keypair",
+            signer_kind="local",
+            protection="standard",
+            sealed=_std_sealed("KEY_DRIFT_STD"),
+            public_meta={"signing_public_key": {"curve": "ed25519", "chain": "solana", "public_key": ed_pk}},
+        )
+
+    # Rotate A -> B between challenge and rebox
+    ch1 = api.create_vault_standard_upgrade_challenge(
+        "KEY_DRIFT_STD", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-kd"
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.rotate_secret(
+            conn, "KEY_DRIFT_PROT",
+            Sealed(ciphertext=base64.b64encode(b"b" * 32).decode("ascii"), nonce=base64.b64encode(b"m" * 12).decode("ascii"), wrap_meta=wm_b),
+        )
+    with pytest.raises(api.VaultApiError) as err1:
+        api.rebox_vault_standard_upgrade(
+            "KEY_DRIFT_STD",
+            {"context": ch1["context"], "recipient_public_key": SANDBOX_PUBKEY, "authorization": _authorize_phase1(cred, factor_id, ch1)},
+            origin=ORIGIN,
+            owner_session_binding="sess-kd",
+        )
+    assert err1.value.code == "vault_standard_upgrade_root_mismatch"
+
+    # Rotate B -> A between rebox and stage
+    ch2 = api.create_vault_standard_upgrade_challenge(
+        "KEY_DRIFT_STD", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-kd"
+    )
+    reb2 = api.rebox_vault_standard_upgrade(
+        "KEY_DRIFT_STD",
+        {"context": ch2["context"], "recipient_public_key": SANDBOX_PUBKEY, "authorization": _authorize_phase1(cred, factor_id, ch2)},
+        origin=ORIGIN,
+        owner_session_binding="sess-kd",
+    )
+    with api._vault_engine().begin() as conn:
+        vault_service.rotate_secret(
+            conn, "KEY_DRIFT_PROT",
+            Sealed(ciphertext=base64.b64encode(b"c" * 32).decode("ascii"), nonce=base64.b64encode(b"k" * 12).decode("ascii"), wrap_meta=wm_a),
+        )
+    with pytest.raises(api.VaultApiError) as err2:
+        api.stage_vault_standard_upgrade(
+            "KEY_DRIFT_STD",
+            {
+                "commit_token": reb2["commit_token"],
+                "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA,
+                "envelope": _protected_key_envelope(cred, record_meta={"kind": "keypair", "public_key": ed_pk, "curve": "ed25519"}, ct_len=48, tag=88),
+            },
+            origin=ORIGIN,
+            owner_session_binding="sess-kd",
+        )
+    assert err2.value.code == "vault_standard_upgrade_root_mismatch"
+
+

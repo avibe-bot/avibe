@@ -166,6 +166,7 @@ type StandardUpgradeApi = {
     mode?: StandardUpgradeKeyMode;
     context?: StandardUpgradeContext | StandardUpgradeKeyContext;
     wrap_meta?: string;
+    requires_root_attestation?: boolean;
     code?: string;
     message?: string;
   }>;
@@ -241,6 +242,8 @@ type StandardUpgradeApi = {
 };
 
 type StandardUpgradeSandbox = {
+  status?: () => Promise<{ state?: string }>;
+  lock?: () => Promise<unknown>;
   beginStandardUpgrade: () => Promise<StandardUpgradeSessionBegin>;
   authorizeStandardUpgrade: (
     payload: { upgradeSessionId: string; context: StandardUpgradeContext; wrapMeta: string },
@@ -274,19 +277,42 @@ export async function upgradeStandardSecret(
 
   let completedInSandbox = false;
   try {
-    const challenge = await api
-      .createVaultStandardUpgradeChallenge(secretName, {
-        recipient_public_key: session.recipientPublicKey,
-      })
-      .catch((error) => ({
-        ok: false as const,
-        code: errorCode(error),
-        message: errorText(error),
-        context: undefined,
-        wrap_meta: undefined,
-      }));
+    const requestChallenge = (recipientPublicKey: string) =>
+      api
+        .createVaultStandardUpgradeChallenge(secretName, {
+          recipient_public_key: recipientPublicKey,
+        })
+        .catch((error) => ({
+          ok: false as const,
+          code: errorCode(error),
+          message: errorText(error),
+          context: undefined,
+          wrap_meta: undefined,
+          requires_root_attestation: undefined,
+        }));
+
+    let challenge = await requestChallenge(session.recipientPublicKey);
     if (!challenge.ok || !challenge.context || typeof challenge.wrap_meta !== 'string' || !challenge.wrap_meta) {
       return serverFailureOutcome(challenge.code, challenge.message);
+    }
+
+    if (challenge.requires_root_attestation && typeof sandbox.lock === 'function') {
+      // Legacy root attestation requires a fresh live PRF + AES-GCM VMK unwrap in the sandbox.
+      // Calling lock() clears both the cached VMK and the current upgrade session, so re-begin
+      // and bind a fresh challenge only when the sandbox is not already locked.
+      try {
+        const currentState = typeof sandbox.status === 'function' ? (await sandbox.status())?.state : undefined;
+        if (currentState !== 'locked' && currentState !== 'needs-setup') {
+          await sandbox.lock();
+          session = await sandbox.beginStandardUpgrade();
+          challenge = await requestChallenge(session.recipientPublicKey);
+          if (!challenge.ok || !challenge.context || typeof challenge.wrap_meta !== 'string' || !challenge.wrap_meta) {
+            return serverFailureOutcome(challenge.code, challenge.message);
+          }
+        }
+      } catch (error) {
+        return { ok: false, reason: standardUpgradeFailureFromSandbox(error) };
+      }
     }
 
     const context = challenge.context;
@@ -432,6 +458,8 @@ export type StandardKeyUpgradeStageOutcome =
   | { ok: false; reason: StandardUpgradeFailure; message?: string };
 
 type StandardKeyUpgradeSandbox = {
+  status?: () => Promise<{ state?: string }>;
+  lock?: () => Promise<unknown>;
   beginStandardUpgradeKey: () => Promise<StandardUpgradeSessionBegin>;
   authorizeStandardUpgradeKey: (
     payload: { upgradeSessionId: string; context: StandardUpgradeKeyContext; wrapMeta: string },
@@ -481,19 +509,39 @@ export async function stageStandardKeyUpgrade(
   let completedInSandbox = false;
   let shouldResetSandbox = false;
   try {
-    const challenge = await api
-      .createVaultStandardUpgradeChallenge(secretName, {
-        recipient_public_key: session.recipientPublicKey,
-      })
-      .catch((error) => ({
-        ok: false as const,
-        code: errorCode(error),
-        message: errorText(error),
-        context: undefined,
-        wrap_meta: undefined,
-      }));
+    const requestChallenge = (recipientPublicKey: string) =>
+      api
+        .createVaultStandardUpgradeChallenge(secretName, {
+          recipient_public_key: recipientPublicKey,
+        })
+        .catch((error) => ({
+          ok: false as const,
+          code: errorCode(error),
+          message: errorText(error),
+          context: undefined,
+          wrap_meta: undefined,
+          requires_root_attestation: undefined,
+        }));
+
+    let challenge = await requestChallenge(session.recipientPublicKey);
     if (!challenge.ok || !challenge.context || typeof challenge.wrap_meta !== 'string' || !challenge.wrap_meta) {
       return serverFailureOutcome(challenge.code, challenge.message);
+    }
+
+    if (challenge.requires_root_attestation && typeof sandbox.lock === 'function') {
+      try {
+        const currentState = typeof sandbox.status === 'function' ? (await sandbox.status())?.state : undefined;
+        if (currentState !== 'locked' && currentState !== 'needs-setup') {
+          await sandbox.lock();
+          session = await sandbox.beginStandardUpgradeKey();
+          challenge = await requestChallenge(session.recipientPublicKey);
+          if (!challenge.ok || !challenge.context || typeof challenge.wrap_meta !== 'string' || !challenge.wrap_meta) {
+            return serverFailureOutcome(challenge.code, challenge.message);
+          }
+        }
+      } catch (error) {
+        return { ok: false, reason: standardUpgradeFailureFromSandbox(error) };
+      }
     }
 
     const context = challenge.context;

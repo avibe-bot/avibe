@@ -231,6 +231,7 @@ export function createVaultApi(transport: ApiTransport) {
       mode?: StandardUpgradeKeyMode;
       context?: StandardUpgradeContext | StandardUpgradeKeyContext;
       wrap_meta?: string;
+      requires_root_attestation?: boolean;
       code?: string;
       message?: string;
     }> =>
