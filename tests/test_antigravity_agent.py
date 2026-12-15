@@ -572,6 +572,34 @@ async def test_cross_process_resume_and_explicit_missing_resume_failure(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_missing_model_option_on_resume_refreshes_only_on_next_turn(tmp_path: Path) -> None:
+    async with make_agent_harness(tmp_path, record_rpc=True) as h:
+        first = make_request(message="original", workdir=h.workdir)
+        await h.agent.handle_message(first)
+        await h.agent._close_session(h.agent._sessions[first.composite_session_id])
+
+        # A cold resume finds the conversation but cannot fetch the model catalog.
+        healthy = h.state_file.read_text(encoding="utf-8")
+        state = json.loads(healthy)
+        state["sessions"]["sess-1"]["configOptions"] = []
+        h.state_file.write_text(json.dumps(state), encoding="utf-8")
+        failed = make_request(message="never-send", workdir=h.workdir)
+        set_dispatch_phase(failed.context, DISPATCH_PHASE_PREWRITE)
+        await h.agent.handle_message(failed)
+        assert prewrite_failure_evidence(failed.context).get("reason") == "model_option_unavailable"
+        assert len(h.rpcs("session/resume")) == 1
+        assert len(h.rpcs("session/prompt")) == 1  # Only the original.
+
+        h.state_file.write_text(healthy, encoding="utf-8")
+        await h.agent.handle_message(make_request(message="next-turn", workdir=h.workdir))
+        assert len(h.launches()) == 3  # New, incomplete resume, fresh resume.
+        assert [rpc["params"]["sessionId"] for rpc in h.rpcs("session/resume")] == ["sess-1", "sess-1"]
+        _, prompt = h.rpcs("session/prompt")
+        assert prompt["params"]["sessionId"] == "sess-1"
+        assert prompt["params"]["prompt"][0]["text"] == "next-turn"
+
+
+@pytest.mark.asyncio
 async def test_caller_context_session_stable_reuse_replacement_and_sibling_isolation(tmp_path: Path) -> None:
     async with make_agent_harness(tmp_path) as h:
         req_b = make_request(message="sibling-marker", workdir=h.workdir, base_session_id="slack_sibling_B", session_key="slack::channel::CB")
