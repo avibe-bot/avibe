@@ -3670,6 +3670,26 @@ def test_export_is_deprecated_and_does_not_touch_db(capfd):
         assert vault_service.list_secrets(conn) == []
 
 
+@pytest.mark.parametrize("word", ["list", "ls", "requests", "pending", "status", "LIST", "Pending"])
+def test_request_refuses_listing_words_without_creating_card(capfd, word):
+    from sqlalchemy import select
+    from storage.models import vault_requests
+
+    code = cli.cmd_vault_request(_ns(name=word))
+    captured = capfd.readouterr()
+    assert code == 1
+    assert captured.out == ""
+    payload = json.loads(captured.err)
+    assert payload["code"] == "invalid_name"
+    assert "does not list requests" in payload["error"]
+    assert "vibe data query" in payload["hint"]
+    assert "vibe vault await" in payload["hint"]
+    assert "vibe vault list" in payload["hint"]
+    assert "vault_requests" in payload["example"]
+    with cli._open_vault_engine().connect() as conn:
+        assert conn.execute(select(vault_requests)).all() == []
+
+
 def test_request_creates_pending(capfd, monkeypatch):
     monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
     code = cli.cmd_vault_request(_ns(name="WANTED_KEY", reason="need it"))

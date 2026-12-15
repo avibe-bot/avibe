@@ -8879,12 +8879,30 @@ def _vault_provision_success_usage(engine, name: str, *, temporary_request_id: s
     return f" — use it via: vibe vault run --env {name} -- <command>"
 
 
+_VAULT_REQUEST_LISTING_WORDS = frozenset({"list", "ls", "requests", "pending", "status"})
+
+
 def cmd_vault_request(args):
     from storage import vault_crypto, vault_service
 
     help_command = "vibe vault request --help"
     try:
         name = args.name
+        if isinstance(name, str) and name.strip().lower() in _VAULT_REQUEST_LISTING_WORDS:
+            raise TaskCliError(
+                f"'vibe vault request' creates a secure-input card for a missing secret; it does not list requests (refused {name!r})",
+                code="invalid_name",
+                hint=(
+                    "To inspect pending Vault requests, query vault_requests via `vibe data query`. "
+                    "To inspect one request ID, run `vibe vault await <request_id>`. "
+                    "To list stored secrets, run `vibe vault list`."
+                ),
+                example=(
+                    'vibe data query --sql "SELECT id, request_type, secret_name, status, created_at '
+                    "FROM vault_requests WHERE status='pending'\" --format text"
+                ),
+                help_command=help_command,
+            )
         if not vault_crypto.is_valid_secret_name(name):
             raise TaskCliError(f"invalid secret name: {name!r} (use ^[A-Za-z_][A-Za-z0-9_]*$)", code="invalid_name", help_command=help_command)
         spec = _load_vault_request_spec(args, help_command=help_command)
