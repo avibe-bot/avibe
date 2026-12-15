@@ -2841,6 +2841,46 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             backend=self.name,
         )
 
+    @staticmethod
+    def _poll_belongs_to_stopped_turn(
+        *,
+        current_poll: Any,
+        poll_before_stop: Any,
+        stopped_turn_id: Optional[str],
+        base_session_id: str,
+        generation: Any,
+    ) -> bool:
+        """Verify a persisted active poll still belongs to the turn Stop cancelled."""
+        poll_base = getattr(current_poll, "base_session_id", None)
+        if poll_base and poll_base != base_session_id:
+            return False
+        cur_turn = getattr(current_poll, "logical_turn_id", None)
+        cur_started = getattr(current_poll, "started_at", None)
+        cur_ind = getattr(current_poll, "processing_indicator", None)
+        cur_attempt = cur_ind.get("delivery_start_attempt_id") if isinstance(cur_ind, dict) else None
+        cur_gen = getattr(current_poll, "generation_id", None)
+        if poll_before_stop is not None:
+            prev_turn = getattr(poll_before_stop, "logical_turn_id", None)
+            prev_started = getattr(poll_before_stop, "started_at", None)
+            prev_ind = getattr(poll_before_stop, "processing_indicator", None)
+            prev_attempt = prev_ind.get("delivery_start_attempt_id") if isinstance(prev_ind, dict) else None
+            prev_gen = getattr(poll_before_stop, "generation_id", None)
+            if (prev_turn or cur_turn) and prev_turn != cur_turn:
+                return False
+            if (prev_started or cur_started) and prev_started != cur_started:
+                return False
+            if (prev_attempt or cur_attempt) and prev_attempt != cur_attempt:
+                return False
+            if (prev_gen or cur_gen) and prev_gen != cur_gen:
+                return False
+            return True
+        if stopped_turn_id and cur_turn and cur_turn != stopped_turn_id:
+            return False
+        gen_id = getattr(generation, "generation_id", None)
+        if gen_id and cur_gen and cur_gen != gen_id:
+            return False
+        return True
+
     def consume_user_stop_intent(self, base_session_id: str) -> bool:
         """Let the cancelled request coroutine claim its /stop receipt once."""
 
@@ -2870,20 +2910,32 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             stop_baseline_ids: set[str] = set()
             stop_agent_session_id: Optional[str] = None
             stop_directory = req_info[1] if req_info and len(req_info) >= 2 else request.working_path
-            if opencode_session_id and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
-                # A continuity snapshot is optional. The in-memory binding is
-                # sufficient to interrupt the native run even if SQLite is down.
+            steer_state_before_stop = self._steering_states.get(request.base_session_id)
+            stopped_turn_id: Optional[str] = (
+                steer_state_before_stop.logical_turn_id
+                if steer_state_before_stop is not None and steer_state_before_stop.task is task
+                else None
+            ) or (
+                str((getattr(getattr(request, "context", None), "platform_specific", None) or {}).get("turn_token") or "").strip()
+                or None
+            )
+            if opencode_session_id:
+                # A continuity snapshot and poll identity are optional. The in-memory
+                # binding is sufficient to interrupt the native run even if SQLite is down.
                 try:
                     active_poll_before_stop = await asyncio.to_thread(self.sessions.get_active_poll, opencode_session_id)
                 except Exception:
                     logger.warning("Could not read OpenCode poll before Stop for %s", opencode_session_id)
                 if active_poll_before_stop is not None:
-                    stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
-                    stop_agent_session_id = (
-                        self._session_manager.get_agent_session_id(request.base_session_id)
-                        or restored_agent_session_id_from_poll_info(active_poll_before_stop)
-                        or _target_agent_session_id(request)
-                    )
+                    if not stopped_turn_id:
+                        stopped_turn_id = getattr(active_poll_before_stop, "logical_turn_id", None)
+                    if getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
+                        stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
+                        stop_agent_session_id = (
+                            self._session_manager.get_agent_session_id(request.base_session_id)
+                            or restored_agent_session_id_from_poll_info(active_poll_before_stop)
+                            or _target_agent_session_id(request)
+                        )
         # Release session_lock while awaiting native abort and task cancellation
         # so a slow RPC never freezes unrelated operations on this Session.
         try:
@@ -2910,8 +2962,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return False
 
         async with lock:
+            current_task = self._active_requests.get(request.base_session_id)
+            successor_active = current_task is not None and current_task is not task
 
-            if opencode_session_id and generation is not None and active_poll_before_stop is not None:
+            if (
+                not successor_active
+                and opencode_session_id
+                and generation is not None
+                and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2
+                and active_poll_before_stop is not None
+            ):
                 await self._capture_stopped_turn_continuity_evidence(
                     agent_session_id=stop_agent_session_id,
                     native_session_id=opencode_session_id,
@@ -2920,12 +2980,31 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     baseline_message_ids=stop_baseline_ids,
                 )
 
-            if (
-                opencode_session_id
-                and generation is not None
-                and await self._active_poll_is_persisted(opencode_session_id)
-            ):
-                await self._retire_active_poll(generation, opencode_session_id)
+            if not successor_active and opencode_session_id and generation is not None:
+                try:
+                    current_poll = await asyncio.to_thread(self.sessions.get_active_poll, opencode_session_id)
+                    poll_read_ok = True
+                except Exception:
+                    logger.warning(
+                        "Could not verify OpenCode active poll ownership for session %s after Stop",
+                        opencode_session_id,
+                        exc_info=True,
+                    )
+                    current_poll = None
+                    poll_read_ok = False
+                should_retire = False
+                if not poll_read_ok:
+                    should_retire = True
+                elif current_poll is not None:
+                    should_retire = self._poll_belongs_to_stopped_turn(
+                        current_poll=current_poll,
+                        poll_before_stop=active_poll_before_stop,
+                        stopped_turn_id=stopped_turn_id,
+                        base_session_id=request.base_session_id,
+                        generation=generation,
+                    )
+                if should_retire:
+                    await self._retire_active_poll(generation, opencode_session_id)
 
             # A user-initiated stop is terminal but intentional, so it carries NO
             # user-facing message: a single SILENT result settles the dot to idle +

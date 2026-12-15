@@ -4894,3 +4894,102 @@ def test_r3_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments
             assert s2 is not None and s2["state"] == "reconciling_steer"
 
     asyncio.run(_run())
+
+
+def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> None:
+    """Contract: Because handle_stop releases session_lock across native abort and
+    task cancellation, reacquiring session_lock MUST revalidate that no successor
+    took over the base session and that any persisted active poll still belongs to
+    the stopped turn before calling _retire_active_poll (mark_run_inactive + delete).
+
+    Regression: handle_stop only checked `_active_poll_is_persisted(oc_sid)`, so a
+    successor that reused the same native session during the abort wait had its
+    newly persisted poll deleted and run marker cleared by the finishing Stop.
+    Gap: No test raced a successor reusing the native session against handle_stop.
+    """
+    from tests.test_opencode_stop_receipt import (
+        _BlockingPollLoop,
+        _StubOpenCodeServer,
+        _process_message_agent,
+        _process_message_request,
+    )
+
+    async def _run() -> None:
+        for case in ("successor_active", "successor_poll_replaced", "stopped_turn_still_owned"):
+            server = _StubOpenCodeServer()
+            poll_loop = _BlockingPollLoop()
+            agent = _process_message_agent(server, poll_loop)
+
+            oc_sid = "oc-session"
+            base_sid = "base_stop_race"
+            stopped_poll = _make_poll(
+                opencode_session_id=oc_sid,
+                base_session_id=base_sid,
+                generation_id=getattr(server, "generation_id", "gen"),
+                attempt_id="atm_" + ("11" * 16),
+                logical_turn_id="turn_old",
+            )
+            successor_poll = _make_poll(
+                opencode_session_id=oc_sid,
+                base_session_id=base_sid,
+                generation_id=getattr(server, "generation_id", "gen"),
+                attempt_id="atm_" + ("22" * 16),
+                logical_turn_id="turn_successor",
+            )
+            successor_poll.started_at = stopped_poll.started_at + 5.0
+
+            stored_polls: dict[str, Any] = {oc_sid: stopped_poll}
+            removed_polls: list[str] = []
+            inactive_calls: list[str] = []
+
+            agent.sessions.get_active_poll = lambda sid: stored_polls.get(sid)
+            agent.sessions.remove_active_poll = lambda sid: (removed_polls.append(sid), stored_polls.pop(sid, None))
+
+            async def _mark_inactive(sid: str) -> None:
+                inactive_calls.append(sid)
+
+            server.mark_run_inactive = _mark_inactive  # type: ignore[method-assign]
+
+            old_task = asyncio.create_task(asyncio.sleep(60))
+            agent._active_requests[base_sid] = old_task
+            agent._session_manager.set_request_session(base_sid, oc_sid, "/tmp", "key")
+            agent._session_generations[base_sid] = server
+
+            successor_task: asyncio.Task[Any] | None = None
+
+            async def _abort_with_race(sid: str, directory: str) -> bool:
+                nonlocal successor_task
+                if case == "successor_active":
+                    successor_task = asyncio.create_task(asyncio.sleep(60))
+                    agent._active_requests[base_sid] = successor_task
+                    stored_polls[oc_sid] = successor_poll
+                elif case == "successor_poll_replaced":
+                    # Even if _active_requests was popped, the persisted poll now belongs to successor.
+                    agent._active_requests.pop(base_sid, None)
+                    stored_polls[oc_sid] = successor_poll
+                return True
+
+            server.abort_session = _abort_with_race  # type: ignore[method-assign]
+
+            stop_req = _process_message_request()
+            stop_req.base_session_id = base_sid
+            stop_req.context.platform_specific["delivery_turn_id"] = "turn_old"
+            try:
+                assert await agent.handle_stop(stop_req) is True
+                if case in {"successor_active", "successor_poll_replaced"}:
+                    assert inactive_calls == [], f"{case}: Stop cleared successor run marker!"
+                    assert removed_polls == [], f"{case}: Stop deleted successor poll!"
+                    assert stored_polls.get(oc_sid) is successor_poll
+                else:
+                    assert inactive_calls == [oc_sid]
+                    assert removed_polls == [oc_sid]
+                    assert oc_sid not in stored_polls
+            finally:
+                if successor_task is not None and not successor_task.done():
+                    successor_task.cancel()
+                    try:
+                        await successor_task
+                    except asyncio.CancelledError:
+                        pass
+
+    asyncio.run(_run())
