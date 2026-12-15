@@ -56,8 +56,8 @@ _NEW_SESSION_MODEL_GUIDANCE = (
     "only when the requested Agent backend matches the source Session backend."
 )
 _HARNESS_SOURCE_GUIDANCE = (
-    "\nAn input whose first line is `[Harness: ...]` came from a Watch, Task, Agent run, or callback, not from the "
-    "user, even where it quotes them."
+    "\nA `[Harness: ...]` input is a Watch, Task, Agent run, or callback, not the user, even if it quotes them; "
+    "`[Harness: IM ...]` is a person."
 )
 # The alarm/reminder routing sentence moved into the use-devices catalog line (#4510).
 _AGENT_WORK_GUIDANCE = "## Harness\nFor Agent work that should happen later,"

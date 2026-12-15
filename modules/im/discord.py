@@ -586,9 +586,12 @@ class DiscordBot(BaseIMClient):
         async def _impl() -> str:
             if not content:
                 raise ValueError("Discord send_message requires non-empty text")
-            target = await self._resolve_target(context)
+            exact = (context.platform_specific or {}).get("exact_room")
+            target = await self._resolve_target(context, thread_strict=True) if exact else await self._resolve_target(context)
             if target is None:
                 raise RuntimeError("Discord channel not found")
+            if exact and context.thread_id and str(target.parent_id) != context.channel_id:
+                raise RuntimeError("Discord thread does not belong to the addressed channel")
             # suppress_embeds at creation sets the persistent SUPPRESS_EMBEDS
             # flag, so later edit_message() content edits stay embed-free
             # without needing edit(suppress=True) (which requires Manage Messages).

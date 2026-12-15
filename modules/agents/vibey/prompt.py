@@ -71,6 +71,11 @@ INSTRUCTIONS_RULE = (
     "and `vibe bot list` for agents, or `vibe project list` for projects; tools and settings need no reading and "
     "update when the instructions reload."
 )
+BOT_REPLY_RULE = (
+    "Only your final reply is reliably shown to the user, never to IM; put anything the user must see in it. "
+    "`[Harness: IM ...]` is a person in a room bound to you: answer by `reply` to that room, now, later or never; "
+    "it never answers Web."
+)
 FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it"
 #: Avibe's: the loop runs a response's neighbouring read and bash calls at the same time (C-3 loop-control.md section 2).
 CONCURRENT_CALLS_RULE = (
@@ -111,7 +116,8 @@ def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) ->
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, FINAL_REPLY_RULE]
+    final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
+    rules += ["Show file paths clearly when working with files", INSTRUCTIONS_RULE, final_rule]
     return (
         preamble(builtin_agent),
         f"Available tools:\n{tools}",

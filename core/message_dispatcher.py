@@ -2829,6 +2829,14 @@ class ConsolidatedMessageDispatcher:
     def _split_result_text_for_context(self, context: MessageContext, text: str) -> list[str]:
         return self._plan_result_split_for_context(context, text).chunks
 
+    def split_room_reply(self, context: MessageContext, text: str) -> list[str]:
+        """Text only: no document fallback. Leave room for Lark's card markup."""
+        if context.platform == "telegram":
+            return self._split_result_text(text, 4000)
+        if context.platform == "lark":
+            return self._split_result_text_by_bytes(text, 24_000)
+        return self._split_result_text_for_context(context, text)
+
     def _truncate_consolidated(self, text: str, max_bytes: int) -> str:
         if self._get_text_byte_length(text) <= max_bytes:
             return text

@@ -25,21 +25,24 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
     assert sha256(system.encode()).hexdigest() == digest
 
 
-async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published, tmp_path):
+@pytest.mark.parametrize("value", ["true", "false"])
+async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published, tmp_path, value):
     key = "experimental.bot_replies.enabled"
     store = _agent_store(engine)
     try:
         bot = BotService(store).create_bot(handle="research", display_name="Research")
         with engine.begin() as conn:
-            conn.execute(state_meta.insert().values(key=key, value_json="true", updated_at=datetime.now(timezone.utc).isoformat()))
+            conn.execute(state_meta.insert().values(key=key, value_json=value, updated_at=datetime.now(timezone.utc).isoformat()))
         h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Done"))]], session_id=bot.session_id)
         h.controller.vibe_agent_store = store
         request = _as_agent(h.request("Continue"), bot.agent)
         request.working_path = str(bot.directory)
         await h.agent.handle_message(request)
         [sent] = h.provider.requests
-        assert "reply" not in {tool.name for tool in sent.tools}
+        [reply] = [tool for tool in sent.tools if tool.name == "reply"]
+        assert reply.input_schema["required"] == ["room", "text"]
+        assert not reply.input_schema["additionalProperties"]
         with engine.connect() as conn:
-            assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key)) == "true"
+            assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key)) == value
     finally:
         store.close()

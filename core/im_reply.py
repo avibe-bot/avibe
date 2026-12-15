@@ -1,0 +1,124 @@
+"""Room authorization and at-most-once ownership for a Bot's IM send."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+from sqlalchemy import func, select
+from sqlalchemy.engine import Connection, Engine
+
+from config.v2_settings import make_thread_native_id
+from core.agent_core.tools.base import CallInstance
+from core.bots import bot_handle_for_session_id
+from core.im_input import _NATIVE_ID
+from core.input_source import IM_PLATFORMS
+from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
+from modules.im import MessageContext
+from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
+from storage.models import message_deliveries, messages, scope_settings
+from storage.settings_service import make_scope_id
+
+
+class Refused(Exception):
+    pass
+
+
+def parse_room(room: str) -> ParsedSessionKey:
+    try:
+        key = parse_session_key(room)
+    except ValueError:
+        raise Refused("invalid_room") from None
+    if (key.to_key() != room or key.platform not in IM_PLATFORMS - {"feishu"}
+            or not _NATIVE_ID.fullmatch(key.scope_id) or (key.thread_id and not _NATIVE_ID.fullmatch(key.thread_id))
+            or (key.platform == "wechat" and not key.is_dm)
+            or (key.thread_id and key.is_dm and key.platform not in {"slack", "lark"})
+            or (key.thread_id and key.platform == "telegram" and not re.fullmatch(r"[1-9][0-9]*", key.thread_id))):
+        raise Refused("invalid_room")
+    return key
+
+
+def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None) -> bool:
+    """One indexed SL identity, or the first in the exact room's prefix range.
+
+    Lark addresses a reply by message alone. Never let an arbitrary message id
+    redirect an otherwise authorized send. Body text isn't evidence.
+    """
+    platform = room.platform
+    native = native_dedupe_key(platform, message_id or "x", scope_id=room.to_key())
+    key = native_dedupe_key("avibe", native)
+    column = message_deliveries.c.dedupe_key
+    query = select(message_deliveries)
+    if message_id:
+        query = query.where(column == key)
+    else:
+        # Replace the final ':' with its ASCII successor for the exclusive upper bound.
+        query = query.where(column >= key[:-1], column < key[:-2] + ";").order_by(column)
+    row = conn.execute(query.limit(1)).mappings().first()
+    if not row:
+        return False
+    payload = execution_delivery_payload(conn, dict(row))
+    metadata = payload.get("metadata") or {}
+    origin = metadata.get("scheduled_provenance", {}).get("platform_specific", {}).get("im_origin", {})
+    return (payload.get("author") == "harness" and origin.get("room") == room.to_key()
+            and (not message_id or origin.get("message_id") == message_id))
+
+
+def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
+    """Read through to the persisted route, including General (even if the suffix was omitted)."""
+    platform = room.platform
+    thread = room.thread_id
+    ids = [room.session_scope]
+    if platform == "telegram" and not room.is_dm:
+        ids.insert(0, make_scope_id(platform, "thread", make_thread_native_id(room.scope_id, thread or "1")))
+    with engine.connect() as conn:
+        handle = bot_handle_for_session_id(session_id)
+        if not handle or not visible_bot_session_agent_id(conn, session_id):
+            raise Refused("bot_unavailable")
+        rows = {r.scope_id: r for r in conn.execute(select(scope_settings).where(scope_settings.c.scope_id.in_(ids)))}
+        row = next((rows[i] for i in ids if i in rows), None)
+        if not row or not row.enabled or row.agent_name:
+            raise Refused("not_bound")
+        settings = json.loads(row.settings_json)
+        if (settings.get("routing") or {}).get("bot_handle") != handle:
+            raise Refused("not_bound")
+        channel = settings.get("dm_chat_id") if room.is_dm else room.scope_id
+        if not channel or not _NATIVE_ID.fullmatch(channel) or (platform == "wechat" and channel != room.scope_id):
+            raise Refused("not_bound")
+        if platform in {"slack", "lark"}:
+            if thread and not _witness(conn, room, None):
+                raise Refused("unknown_thread")
+            if reply_to and not _witness(conn, room, reply_to):
+                raise Refused("unknown_reply_to")
+        elif platform == "telegram":
+            if reply_to and not _witness(conn, room, reply_to):
+                raise Refused("unknown_reply_to")
+            # Telegram addresses General by omitting message_thread_id.
+            if thread == "1":
+                thread = None
+    return MessageContext(user_id=room.scope_id if room.is_dm else "", channel_id=channel, platform=platform,
+                          thread_id=thread, platform_specific={"is_dm": room.is_dm, "exact_room": True})
+
+
+def claim(engine: Engine, call: CallInstance, receipt: dict | None = None) -> dict | None:
+    """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
+
+    Provider ids can repeat across responses. Keep the claim on the committed
+    response itself, not a synthetic Web result or a separate global ledger.
+    """
+    path = "$.im_send_" + hashlib.sha256(call.tool_call_id.encode()).hexdigest()
+    meta = messages.c.metadata_json
+    owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
+             messages.c.context_seq == call.response_seq, messages.c.author == "agent")
+    previous = func.json_extract(meta, path)
+    value = json.dumps(receipt or {"ok": False, "code": "uncertain"})
+    with engine.begin() as conn:
+        write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
+        if receipt is None:
+            write = write.where(previous.is_(None))
+        if conn.execute(write).rowcount == 1:
+            return None
+        saved = conn.scalar(select(previous).where(*owner))
+        return json.loads(saved) if saved else {"ok": False, "code": "bot_unavailable"}

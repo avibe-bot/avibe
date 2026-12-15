@@ -620,7 +620,8 @@ class WeChatBot(BaseIMClient):
         user_id = _require_outbound_recipient(context)
         context_token = self._get_context_token(context)
 
-        formatted = self.format_markdown(text)
+        # Exact room sends already ran the formatter before byte splitting.
+        formatted = text if (context.platform_specific or {}).get("exact_room") else self.format_markdown(text)
         item_list = [{"type": 1, "text_item": {"text": formatted}}]
         # An inbound message may replace the cached context while the POST is in flight.
         observed_at = (

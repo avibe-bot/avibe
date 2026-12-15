@@ -601,6 +601,8 @@ class SlackBot(BaseIMClient):
             return await self._chat_post_message(**kwargs)
         except SlackApiError as err:
             error_code = err.response.get("error") if getattr(err, "response", None) else None
+            if (context.platform_specific or {}).get("exact_room"):
+                raise
             if error_code != "channel_not_found" or not self._is_dm_context(context) or not context.user_id:
                 raise
 
