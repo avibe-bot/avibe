@@ -81,6 +81,7 @@ logger = logging.getLogger(__name__)
 SKILL_TAG_PREFIX = "skill:"
 VAULT_SETTINGS_META_KEY = "vault_settings"
 WAL_CLEANUP_OWED_META_KEY = "vault.wal_cleanup_owed.v1"
+WAL_CLEANUP_GENERATION_META_KEY = "vault.wal_cleanup_generation.v1"
 PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY = "vault_protected_establishment_lock"
 WEBAUTHN_USER_HANDLE_META_KEY = "vault.webauthn_user_handle.v1"
 WEBAUTHN_USER_HANDLE_BYTES = 32
@@ -821,6 +822,8 @@ def read_wal_cleanup_owed(conn: Connection, *, for_update: bool = False) -> dict
         return None
     if not isinstance(state, dict) or type(state.get("v")) is not int or state["v"] != 1:
         return None
+    if type(state.get("generation")) is not int or state["generation"] < 1:
+        return None
     names = state.get("secrets")
     if not isinstance(names, list) or not names or not all(
         isinstance(n, str) and vault_crypto.is_valid_secret_name(n) for n in names
@@ -847,9 +850,9 @@ def read_wal_cleanup_owed(conn: Connection, *, for_update: bool = False) -> dict
     return state
 
 
-def _save_wal_cleanup_owed(conn: Connection, state: dict) -> None:
-    values = {"value_json": json.dumps(state), "updated_at": _now()}
-    stmt = sqlite_insert(state_meta).values(key=WAL_CLEANUP_OWED_META_KEY, **values)
+def _save_wal_cleanup_meta(conn: Connection, key: str, value: dict | int) -> None:
+    values = {"value_json": json.dumps(value), "updated_at": _now()}
+    stmt = sqlite_insert(state_meta).values(key=key, **values)
     conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
 
 
@@ -857,11 +860,22 @@ def mark_wal_cleanup_owed(conn: Connection, secret_name: str, *, now: datetime |
     state = read_wal_cleanup_owed(conn, for_update=True)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     if state is None:
-        state = {"v": 1, "secrets": [], "owed_since": stamp, "attempt_count": 0, "warned_at_24h": False}
+        # Keep the counter across full clears: another checkpoint can still be
+        # in flight when the next debt record is created, even for the same name.
+        last = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == WAL_CLEANUP_GENERATION_META_KEY))
+        generation = 0 if last is None else _loads(last)
+        if type(generation) is not int or generation < 0:
+            raise VaultServiceError("Invalid Vault WAL cleanup generation")
+        state = {
+            "v": 1, "generation": generation, "secrets": [], "owed_since": stamp,
+            "attempt_count": 0, "warned_at_24h": False,
+        }
+    state["generation"] += 1
+    _save_wal_cleanup_meta(conn, WAL_CLEANUP_GENERATION_META_KEY, state["generation"])
     if secret_name not in state["secrets"]:
         state["secrets"].append(secret_name)
     state.update(last_busy=True, last_attempt_at=stamp)
-    _save_wal_cleanup_owed(conn, state)
+    _save_wal_cleanup_meta(conn, WAL_CLEANUP_OWED_META_KEY, state)
     return state
 
 
@@ -878,7 +892,7 @@ def record_wal_cleanup_attempt(
     should_warn = not state["warned_at_24h"] and age >= timedelta(days=1)
     if should_warn:
         state["warned_at_24h"] = True
-    _save_wal_cleanup_owed(conn, state)
+    _save_wal_cleanup_meta(conn, WAL_CLEANUP_OWED_META_KEY, state)
     return state, should_warn
 
 
@@ -892,7 +906,7 @@ def clear_wal_cleanup_owed(conn: Connection, *, secret_names: Iterable[str] | No
     if cleared:
         state["secrets"] = [n for n in names if n not in verified]
         if state["secrets"]:
-            _save_wal_cleanup_owed(conn, state)
+            _save_wal_cleanup_meta(conn, WAL_CLEANUP_OWED_META_KEY, state)
         else:
             conn.execute(state_meta.delete().where(state_meta.c.key == WAL_CLEANUP_OWED_META_KEY))
     return cleared

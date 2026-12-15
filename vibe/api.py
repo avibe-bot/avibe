@@ -4584,9 +4584,16 @@ def _truncate_vault_wal(
                 try:
                     row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 finally:
-                    conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
-            if row is not None and len(row) >= 3 and int(row[0]) == 0 and int(row[1]) == int(row[2]):
-                return True
+                    try:
+                        conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
+                    except Exception:
+                        # Never lend a connection with the reduced timeout to other writers.
+                        conn.invalidate()
+            if row is not None and len(row) >= 3:
+                busy, frames, checkpointed = map(int, row[:3])
+                # SQLite returns (0, -1, -1) when no checkpoint ran.
+                if busy == 0 and frames >= 0 and frames == checkpointed:
+                    return True
         except Exception:
             return False
         if attempt + 1 < attempts:
@@ -4596,7 +4603,7 @@ def _truncate_vault_wal(
 
 def _acknowledge_vault_wal_checkpoint(engine, snapshot: dict | None, *, target: str | None = None) -> set[str]:
     """Return unverified names. Never clear a post-TRUNCATE conversion."""
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
     from storage import vault_service
     from storage.models import vault_secrets
@@ -4609,11 +4616,13 @@ def _acknowledge_vault_wal_checkpoint(engine, snapshot: dict | None, *, target: 
         current = vault_service.read_wal_cleanup_owed(conn, for_update=True)
         names = set(current["secrets"]) if current else set()
         check = names | {target} if target else names
-        standard = select(vault_secrets.c.name).where(
-            vault_secrets.c.name.in_(check), vault_secrets.c.protection != "protected",
+        folded = func.lower(vault_secrets.c.name)
+        standard = select(folded).where(
+            folded.in_({name.lower() for name in check}), vault_secrets.c.protection != "protected",
         )
-        remaining = set(conn.scalars(standard))
-        if current and current == snapshot:
+        surviving = set(conn.scalars(standard))
+        remaining = {name for name in check if name.lower() in surviving}
+        if current and snapshot and current["generation"] == snapshot["generation"]:
             cleared = vault_service.clear_wal_cleanup_owed(conn, secret_names=names - remaining)
     for name in cleared:
         if name != target:  # The request publishes its own target once.
@@ -4649,28 +4658,54 @@ def run_pending_vault_wal_cleanup(engine=None) -> dict:
 _VAULT_WAL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
 _vault_wal_retry_lock = threading.Lock()
 _vault_wal_retry_worker: threading.Thread | None = None
+_vault_wal_retry_reschedule = False
+_vault_wal_retry_engine = None
+
+
+def _retry_vault_wal_cleanup(engine) -> None:
+    global _vault_wal_retry_worker, _vault_wal_retry_reschedule, _vault_wal_retry_engine
+
+    while True:
+        for delay in _VAULT_WAL_RETRY_DELAYS:
+            time.sleep(delay)
+            with _vault_wal_retry_lock:
+                if engine is not _vault_wal_retry_engine:
+                    break  # The active database changed while this worker slept.
+            try:
+                if not run_pending_vault_wal_cleanup(engine)["pending"]:
+                    break
+            except Exception:
+                logger.debug("Vault WAL cleanup retry deferred")
+
+        # Hand off or retire under the same lock as scheduling. A conversion
+        # arriving during the last attempt must still get a full retry ladder.
+        with _vault_wal_retry_lock:
+            if _vault_wal_retry_reschedule:
+                _vault_wal_retry_reschedule = False
+                engine = _vault_wal_retry_engine
+            else:
+                _vault_wal_retry_worker = None
+                _vault_wal_retry_engine = None
+                return
 
 
 def schedule_vault_wal_cleanup_retry(engine) -> None:
     """One short retry ladder per UI process; the controller owns long-term retries."""
-    global _vault_wal_retry_worker
-
-    def retry() -> None:
-        for delay in _VAULT_WAL_RETRY_DELAYS:
-            time.sleep(delay)
-            try:
-                if not run_pending_vault_wal_cleanup(engine)["pending"]:
-                    return
-            except Exception:
-                logger.debug("Vault WAL cleanup retry deferred")
+    global _vault_wal_retry_worker, _vault_wal_retry_reschedule, _vault_wal_retry_engine
 
     with _vault_wal_retry_lock:
-        if _vault_wal_retry_worker is not None and _vault_wal_retry_worker.is_alive():
+        _vault_wal_retry_engine = engine
+        if _vault_wal_retry_worker is not None:
+            _vault_wal_retry_reschedule = True
             return
-        _vault_wal_retry_worker = threading.Thread(target=retry, name="vault-wal-cleanup", daemon=True)
+        _vault_wal_retry_worker = threading.Thread(
+            target=_retry_vault_wal_cleanup, args=(engine,), name="vault-wal-cleanup", daemon=True,
+        )
         try:
             _vault_wal_retry_worker.start()
         except RuntimeError:
+            _vault_wal_retry_worker = None
+            _vault_wal_retry_engine = None
             logger.debug("Vault WAL cleanup deferred to the controller")
 
 

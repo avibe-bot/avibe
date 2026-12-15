@@ -1095,7 +1095,7 @@ def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_
             raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == "vault.wal_cleanup_owed.v1"))
             owed = json.loads(raw)
             assert owed == {
-                "v": 1, "secrets": ["STRICT_ENV"], "owed_since": owed["last_attempt_at"],
+                "v": 1, "generation": 1, "secrets": ["STRICT_ENV"], "owed_since": owed["last_attempt_at"],
                 "attempt_count": 0, "last_attempt_at": owed["last_attempt_at"], "last_busy": True,
                 "warned_at_24h": False,
             }
@@ -1117,7 +1117,47 @@ def test_rejects_incomplete_protected_envelopes_retained_ciphertext_and_reports_
         assert "wal_cleanup_pending" not in vault_service.get_secret_meta(conn, "STRICT_ENV")
 
 
+def test_skipped_vault_checkpoint_does_not_clear_debt(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+    engine = api._vault_engine()
+    engine.dispose()
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=DELETE").scalar_one() == "delete"
+        assert tuple(conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").one()) == (0, -1, -1)
+        vault_service.mark_wal_cleanup_owed(conn, "SKIPPED")
+    assert not api._truncate_vault_wal(engine, attempts=1)
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"]
+    with engine.connect() as conn:
+        assert vault_service.read_wal_cleanup_owed(conn)["secrets"] == ["SKIPPED"]
+
+
+def test_vault_checkpoint_invalidates_pool_connection_on_timeout_restore_failure(tmp_path, monkeypatch):
+    from sqlalchemy import event
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine = api._vault_engine()
+    with engine.connect() as conn:
+        previous = conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+        original = conn.connection.driver_connection
+
+    def fail_restore(conn, cursor, statement, *args):
+        if statement == f"PRAGMA busy_timeout = {previous}":
+            raise sqlite3.OperationalError("timeout restore failed")
+
+    event.listen(engine, "before_cursor_execute", fail_restore)
+    try:
+        assert api._truncate_vault_wal(engine, attempts=1)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_restore)
+    with engine.connect() as conn:
+        assert conn.connection.driver_connection is not original
+        assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == previous
+
+
 def test_wal_backoff_deduplicates_and_publishes_after_reader_releases(tmp_path, monkeypatch):
+    from storage.db import create_sqlite_engine
+
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     events = []
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: events.append(kwargs))
@@ -1146,24 +1186,34 @@ def test_wal_backoff_deduplicates_and_publishes_after_reader_releases(tmp_path, 
     calls = []
 
     def gated_run(engine):
-        calls.append(threading.current_thread())
+        result = run(engine)
+        calls.append((threading.current_thread(), engine))
         started.set()
         resume.wait(5)
-        return run(engine)
+        return result
 
     monkeypatch.setattr(api, "run_pending_vault_wal_cleanup", gated_run)
     monkeypatch.setattr(api, "_VAULT_WAL_RETRY_DELAYS", (0, 0))
-    api.schedule_vault_wal_cleanup_retry(engine)
+    latest = create_sqlite_engine()
     try:
-        assert started.wait(5)
-        worker = calls[0]
-        assert worker.daemon
         api.schedule_vault_wal_cleanup_retry(engine)
+        try:
+            assert started.wait(5)
+            worker = calls[0][0]
+            assert worker.daemon
+            # The in-flight pass has already observed no remaining debt. A new
+            # conversion before thread exit must restart on the latest engine.
+            with latest.begin() as conn:
+                vault_service.mark_wal_cleanup_owed(conn, "NEXT")
+            api.schedule_vault_wal_cleanup_retry(engine)
+            api.schedule_vault_wal_cleanup_retry(latest)
+        finally:
+            resume.set()
+        worker.join(5)
+        assert not worker.is_alive() and calls == [(worker, engine), (worker, latest)]
     finally:
-        resume.set()
-    worker.join(5)
-    assert not worker.is_alive() and calls == [worker]
-    assert events == [{"scope": "secret", "secret_name": "PINNED"}]
+        latest.dispose()
+    assert events == [{"scope": "secret", "secret_name": n} for n in ("PINNED", "NEXT")]
     assert marker.ciphertext.encode() not in wal.read_bytes()
     with engine.connect() as conn:
         assert vault_service.read_wal_cleanup_owed(conn) is None
@@ -1214,7 +1264,7 @@ def test_controller_recovers_small_wal_before_first_sleep_and_on_throttled_sweep
     assert len(threads) == 2 and threading.get_ident() not in threads
 
 
-def test_cleanup_only_acknowledges_verified_names_from_before_the_checkpoint(tmp_path, monkeypatch):
+def test_cleanup_only_acknowledges_verified_names_including_case_folded_reuse(tmp_path, monkeypatch):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     events = []
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: events.append(kwargs))
@@ -1225,7 +1275,7 @@ def test_cleanup_only_acknowledges_verified_names_from_before_the_checkpoint(tmp
             vault_service.create_secret(
                 conn, name=name, kind="static", protection="protected", sealed=_protected_sealed(cred, name, name),
             )
-        vault_service.create_secret(conn, name="REUSED", kind="static", protection="standard", sealed=_std_sealed("REUSED"))
+        vault_service.create_secret(conn, name="Reused", kind="static", protection="standard", sealed=_std_sealed("REUSED"))
         for name in ("READY", "REUSED", "READY"):
             vault_service.mark_wal_cleanup_owed(conn, name)
         assert [s["name"] for s in vault_service.list_secrets(conn) if s.get("wal_cleanup_pending")] == ["READY"]
@@ -1235,20 +1285,41 @@ def test_cleanup_only_acknowledges_verified_names_from_before_the_checkpoint(tmp
         remaining = vault_service.read_wal_cleanup_owed(conn)
         assert remaining["secrets"] == ["REUSED"] and remaining["last_busy"] is False
         assert all("wal_cleanup_pending" not in s for s in vault_service.list_secrets(conn))
-        vault_service.delete_secret(conn, "REUSED")
-    truncate = api._truncate_vault_wal
-
-    def overlap(engine):
-        assert truncate(engine)
-        with engine.begin() as conn:
-            vault_service.mark_wal_cleanup_owed(conn, "REUSED")
-        return True
-
-    monkeypatch.setattr(api, "_truncate_vault_wal", overlap)
-    assert api.run_pending_vault_wal_cleanup(engine)["pending"] is True
-    monkeypatch.setattr(api, "_truncate_vault_wal", truncate)
+        vault_service.delete_secret(conn, "Reused")
     assert api.run_pending_vault_wal_cleanup(engine)["pending"] is False
     assert events[-1] == {"scope": "secret", "secret_name": "REUSED"}
+
+
+@pytest.mark.parametrize("overlap", ["attempt", "remark", "clear_and_remark"])
+def test_cleanup_generation_only_invalidated_by_new_conversions(tmp_path, monkeypatch, overlap):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    events = []
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: events.append(kwargs))
+    engine = api._vault_engine()
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        vault_service.mark_wal_cleanup_owed(conn, "SAME", now=now)
+    truncate = api._truncate_vault_wal
+
+    def interleave(engine):
+        assert truncate(engine)
+        with engine.begin() as conn:
+            if overlap == "attempt":
+                vault_service.record_wal_cleanup_attempt(conn, busy=True)
+            else:
+                if overlap == "clear_and_remark":
+                    vault_service.clear_wal_cleanup_owed(conn)
+                vault_service.mark_wal_cleanup_owed(conn, "SAME", now=now)
+        return True
+
+    monkeypatch.setattr(api, "_truncate_vault_wal", interleave)
+    assert api.run_pending_vault_wal_cleanup(engine)["pending"] == (overlap != "attempt")
+    with engine.connect() as conn:
+        owed = vault_service.read_wal_cleanup_owed(conn)
+    if overlap == "attempt":
+        assert owed is None and events == [{"scope": "secret", "secret_name": "SAME"}]
+    else:
+        assert owed["generation"] == 2 and not events
 
 
 def test_long_owed_cleanup_warns_once_and_preserves_age_across_conversions(tmp_path, monkeypatch, caplog):
