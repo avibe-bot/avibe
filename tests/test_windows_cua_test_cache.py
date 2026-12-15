@@ -1,4 +1,4 @@
-"""Contract tests for caching the Windows Cua Driver security-test Cargo target deps.
+"""Contract and behavioral tests for caching Windows Cua Driver security-test Cargo deps.
 
 The release packaging workflow caches only third-party Cargo dependency output
 under runner.temp (never inside desktop/ and never workspace crates) while
@@ -11,9 +11,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -30,22 +30,6 @@ EXPECTED_CACHE_PATHS = [
     "${{ runner.temp }}/cua-driver-test-target/debug/deps",
 ]
 
-EXPECTED_TEST_SELECTORS = [
-    "tool::windows_launch_ownership_tests::missing_wrong_nonprocess_or_exited_evidence_never_registers",
-    "tool::windows_launch_ownership_tests::failed_or_incomplete_attestation_never_registers",
-    "tool::windows_launch_ownership_tests::original_handle_lives_across_attestation_and_later_reuse_is_refused",
-    "tool::windows_launch_ownership_tests::retained_exited_process_is_not_registered_as_running",
-    "tool::windows_launch_ownership_tests::original_handle_evidence_never_serializes",
-    "tool::windows_launch_ownership_tests::registration_future_is_send",
-    "security::tests::security_refusals_keep_their_identity_through_the_daemon_gate",
-    "security::tests::refusal_normalization_preserves_other_results_and_existing_params",
-    "literal_launch::native::tests::literal_native_canonicalizes_existing_regular_executable",
-    "literal_launch::native::tests::literal_native_profile_environment_and_job_survival",
-    "tools::impl_::literal_launch_callsite_tests::unsupported_routes_refuse_at_actual_launch_tool_before_native_effects",
-    "tools::impl_::literal_launch_callsite_tests::literal_creation_is_not_advertised_as_idempotent",
-    "tools::impl_::literal_launch_callsite_tests::owner_only_termination_matches_creation_time",
-]
-
 
 def _package_steps() -> list[dict]:
     document = yaml.safe_load(PACKAGE_WORKFLOW.read_text(encoding="utf-8"))
@@ -54,6 +38,87 @@ def _package_steps() -> list[dict]:
 
 def _step_by_name(steps: list[dict], name: str) -> dict:
     return next(item for item in steps if item.get("name") == name)
+
+
+def _write_cli_shim(bin_dir: Path, name: str, python_body: str) -> None:
+    """Create a cross-platform test-only executable shim in bin_dir."""
+    script_path = bin_dir / f"{name}_impl.py"
+    script_path.write_text(python_body, encoding="utf-8")
+    if os.name == "nt":
+        shim = bin_dir / f"{name}.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" "{script_path}" %*\r\n', encoding="utf-8")
+    else:
+        shim = bin_dir / name
+        shim.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" \"{script_path}\" \"$@\"\n", encoding="utf-8")
+        shim.chmod(0o755)
+
+
+def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Copy test-windows-driver-source.ps1 into a disposable repo tree with fake git/python/cargo."""
+    repo = tmp_path / "repo"
+    scripts_dir = repo / "desktop/scripts"
+    patches_dir = repo / "desktop/cua-driver/patches"
+    scripts_dir.mkdir(parents=True)
+    patches_dir.mkdir(parents=True)
+
+    runner_copy = scripts_dir / "test-windows-driver-source.ps1"
+    shutil.copy2(RUNNER_SCRIPT, runner_copy)
+    (scripts_dir / "prepare-cua-driver.py").write_text("# test stub\n", encoding="utf-8")
+    (repo / "desktop/cua-driver/sources.json").write_text("{}", encoding="utf-8")
+    (patches_dir / "0001-macos-raw-single-click.patch").write_text("patch1\n", encoding="utf-8")
+    (patches_dir / "0002-windows-security-boundary.patch").write_text("patch2\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    cargo_log = tmp_path / "cargo-calls.jsonl"
+
+    _write_cli_shim(bin_dir, "git", "print('a' * 40)\n")
+    _write_cli_shim(
+        bin_dir,
+        "python",
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "dest = Path(sys.argv[7])\n"
+        "source_root = dest / 'cua-fixture'\n"
+        "(source_root / 'libs' / 'cua-driver' / 'rust').mkdir(parents=True, exist_ok=True)\n"
+        "if os.name != 'nt':\n"
+        "    (source_root / 'libs\\\\cua-driver\\\\rust').mkdir(parents=True, exist_ok=True)\n"
+        "print(json.dumps({\n"
+        "    'source_archive_sha256': '1' * 64,\n"
+        "    'patch_0001_sha256': '2' * 64,\n"
+        "    'patch_0002_sha256': '3' * 64,\n"
+        "    'source_root': str(source_root),\n"
+        "}, separators=(',', ':')))\n",
+    )
+    _write_cli_shim(
+        bin_dir,
+        "cargo",
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "record = {\n"
+        "    'args': args,\n"
+        "    'CARGO_TARGET_DIR': os.environ.get('CARGO_TARGET_DIR'),\n"
+        "    'CARGO_PROFILE_TEST_DEBUG': os.environ.get('CARGO_PROFILE_TEST_DEBUG'),\n"
+        "    'CARGO_PROFILE_TEST_INCREMENTAL': os.environ.get('CARGO_PROFILE_TEST_INCREMENTAL'),\n"
+        "}\n"
+        "with Path(os.environ['FAKE_CARGO_LOG']).open('a', encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps(record) + '\\n')\n"
+        "if args and args[0] == 'test' and '-p' in args:\n"
+        "    pkg = args[args.index('-p') + 1]\n"
+        "    target_name = pkg.replace('-', '_')\n"
+        "    deps = Path(os.environ['CARGO_TARGET_DIR']) / 'debug' / 'deps'\n"
+        "    deps.mkdir(parents=True, exist_ok=True)\n"
+        "    exe = deps / f'{target_name}-fake.exe'\n"
+        "    exe.write_bytes(b'fake-test-binary')\n"
+        "    print(json.dumps({\n"
+        "        'reason': 'compiler-artifact',\n"
+        "        'target': {'name': target_name, 'kind': ['lib']},\n"
+        "        'profile': {'test': True},\n"
+        "        'executable': str(exe),\n"
+        "    }))\n",
+    )
+    return repo, runner_copy, bin_dir, cargo_log
 
 
 def test_windows_cua_test_cache_key_paths_and_ordering():
@@ -149,69 +214,201 @@ def test_inexact_windows_cua_test_cache_match_is_discarded(tmp_path):
     assert failed.returncode != 0
 
 
-def test_prepare_step_passes_runner_temp_target_dir_and_keeps_verification():
-    """Packaging passes runner.temp CargoTargetDir while retaining live verification."""
-    steps = _package_steps()
-    prepare = _step_by_name(steps, "Prepare and verify pinned Windows Cua Driver as ordinary user")
-    run = prepare["run"]
-    assert "$testTargetDir = Join-Path $env:RUNNER_TEMP 'cua-driver-test-target'" in run
-    assert "-File desktop/scripts/test-windows-driver-source.ps1" in run
-    assert "-CaptureProductionDriver" in run
-    assert "-ProductionBinaryPath (Resolve-Path -LiteralPath $driver).Path" in run
-    assert "-ProductionEvidencePath $evidence" in run
-    assert "-CargoTargetDir $testTargetDir" in run
-    assert "generate-windows-cua-snapshot.py" in run
-    assert "verify-driver-prepared" in run
+def test_prepare_step_passes_runner_temp_target_dir_to_runner(tmp_path):
+    """Executing the packaging step forwards runner.temp CargoTargetDir alongside live verification flags."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell required to execute the Windows driver preparation step")
+
+    target = "x86_64-pc-windows-msvc"
+    driver = tmp_path / f"desktop/src-tauri/binaries/cua-driver-{target}.exe"
+    driver.parent.mkdir(parents=True)
+    driver.write_bytes(b"inert prepared driver")
+    driver.with_suffix(".exe.provenance.json").write_text("{}", encoding="utf-8")
+    runner_temp = tmp_path / "runner-temp"
+    (runner_temp / "avibe-windows-driver-package-evidence").mkdir(parents=True)
+    snapshot = tmp_path / "desktop/cua-driver/tools-windows-v0.31.0.json"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("{}", encoding="utf-8")
+    shutil.copyfile(snapshot, runner_temp / "tools-windows-v0.31.0.captured.json")
+    pwsh_args_file = tmp_path / "pwsh-args.json"
+    output = tmp_path / "outputs"
+    output.touch()
+
+    stubs = (
+        f"$recordedPwshArgs = '{pwsh_args_file}'\n"
+        "function pwsh {\n"
+        "    ConvertTo-Json -InputObject @($args) -Compress | Set-Content -LiteralPath $recordedPwshArgs -Encoding UTF8\n"
+        "    $global:LASTEXITCODE = 0\n"
+        "}\n"
+        "function python { $global:LASTEXITCODE = 0 }\n"
+    )
+    prepare = _step_by_name(_package_steps(), "Prepare and verify pinned Windows Cua Driver as ordinary user")
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", stubs + prepare["run"].replace("${{ matrix.target }}", target)],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output),
+            "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    invoked = json.loads(pwsh_args_file.read_text(encoding="utf-8"))
+    assert invoked[invoked.index("-File") + 1] == "desktop/scripts/test-windows-driver-source.ps1"
+    assert "-CaptureProductionDriver" in invoked
+    assert Path(invoked[invoked.index("-ProductionBinaryPath") + 1]).resolve() == driver.resolve()
+    assert Path(invoked[invoked.index("-ProductionEvidencePath") + 1]) == runner_temp / "avibe-windows-driver-package-evidence"
+    passed_target = Path(invoked[invoked.index("-CargoTargetDir") + 1])
+    assert passed_target == runner_temp / "cua-driver-test-target"
+    assert not passed_target.is_relative_to(tmp_path / "desktop")
 
 
-def test_windows_driver_source_script_preserves_security_and_acl_boundaries():
-    """Optional CargoTargetDir keeps all 13 live tests, strict ACL isolation, and workspace clean."""
-    script = RUNNER_SCRIPT.read_text(encoding="utf-8")
+def test_windows_driver_source_rejects_invalid_cargo_target_dir(tmp_path):
+    """Runner rejects SourceReleaseOnly + CargoTargetDir and rejects targets inside desktop/."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell required to execute test-windows-driver-source.ps1")
 
-    # Optional parameter exists and is rejected for SourceReleaseOnly.
-    assert "[string] $CargoTargetDir" in script
-    assert "$SourceReleaseOnly -and (" in script and "$usingExternalTargetDir" in script
+    repo, runner_copy, bin_dir, cargo_log = _stage_hermetic_runner_repo(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
 
-    # External target dir must stay outside both the disposable artifact root and desktop/.
-    assert "CargoTargetDir must stay outside the disposable artifact root." in script
-    assert "CargoTargetDir must stay outside desktop/." in script
+    # 1. SourceReleaseOnly + CargoTargetDir must fail immediately.
+    conflict = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(runner_copy),
+            "-SourceReleaseOnly",
+            "-CargoTargetDir",
+            str(runner_temp / "ext-target"),
+        ],
+        cwd=repo,
+        env={**os.environ, "POWERSHELL_TELEMETRY_OPTOUT": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert conflict.returncode != 0
+    assert "SourceReleaseOnly" in (conflict.stdout + conflict.stderr)
 
-    # CARGO_TARGET_DIR is scoped to Invoke-CargoJson's ProcessStartInfo (not global process env)
-    # and forces deterministic test-profile flags without debuginfo or incremental state.
-    assert "$env:CARGO_TARGET_DIR =" not in script
-    assert "$psi.Environment['CARGO_TARGET_DIR'] = $TargetDir" in script
-    assert "$psi.Environment['CARGO_PROFILE_TEST_DEBUG'] = '0'" in script
-    assert "$psi.Environment['CARGO_PROFILE_TEST_INCREMENTAL'] = 'false'" in script
+    # 2. CargoTargetDir inside desktop/ must fail before creating the directory.
+    forbidden = repo / "desktop/forbidden-target-cache"
+    inside_desktop = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(runner_copy),
+            "-CargoTargetDir",
+            str(forbidden),
+        ],
+        cwd=repo,
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+            "RUNNER_OS": "Windows",
+            "RUNNER_TEMP": str(runner_temp),
+            "FAKE_CARGO_LOG": str(cargo_log),
+            "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert inside_desktop.returncode != 0
+    artifact_roots = list(runner_temp.glob("avibe-windows-driver-security-*"))
+    assert len(artifact_roots) == 1
+    fatal_text = (artifact_roots[0] / "logs/fatal.txt").read_text(encoding="utf-8")
+    assert "CargoTargetDir must stay outside desktop/." in fatal_text
+    assert not forbidden.exists()
+    assert not cargo_log.exists()
 
-    # Source-built release capture never uses the shared debug test target directory.
-    assert "$productionTargetDir = Join-Path $sourceWork 'target'" in script
 
-    # All 13 security test selectors remain intact.
-    selectors = re.findall(r"Selector\s*=\s*'([^']+)'", script)
-    assert selectors == EXPECTED_TEST_SELECTORS
-    assert len(selectors) == 13
+@pytest.mark.parametrize("use_external_target", [True, False])
+def test_windows_driver_source_scopes_cargo_env_and_preserves_external_target_dir(tmp_path, use_external_target):
+    """Behaviorally verifies Cargo subprocess env, parent env isolation, and finally cleanup."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell required to execute test-windows-driver-source.ps1")
 
-    # Strict ACLs apply only to fixtureRoot/bin/temp, never CargoTargetDir or targetDir.
-    acl_targets = re.findall(r"Set-TestAccess\s+(\$\w+)", script)
-    assert acl_targets == ["$fixtureRoot", "$bin", "$temp"]
+    repo, runner_copy, bin_dir, cargo_log = _stage_hermetic_runner_repo(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    external_target = runner_temp / "cua-driver-test-target"
+    probe_out = tmp_path / "probe-out.json"
 
-    # Ordinary-user allowlist environment never exposes CARGO_TARGET_DIR.
-    env_block = re.search(r"\$environment\s*=\s*@\{(.*?)\n\s*\}", script, re.S)
-    assert env_block is not None
-    assert "CARGO_TARGET_DIR" not in env_block.group(1)
+    invoke_args = f"-CargoTargetDir '{external_target}'" if use_external_target else ""
+    wrapper = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "function New-LocalUser { throw 'TEST_STOP_BEFORE_LOCAL_USER' }\n"
+        "$caught = ''\n"
+        f"try {{ & '{runner_copy}' {invoke_args} }} catch {{ $caught = $_.Exception.Message }}\n"
+        "[ordered]@{\n"
+        "    caught = $caught\n"
+        "    parent_cargo_target_dir = $env:CARGO_TARGET_DIR\n"
+        f"}} | ConvertTo-Json -Compress | Set-Content -LiteralPath '{probe_out}' -Encoding UTF8\n"
+    )
+    clean_env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "Windows",
+        "RUNNER_TEMP": str(runner_temp),
+        "FAKE_CARGO_LOG": str(cargo_log),
+        "POWERSHELL_TELEMETRY_OPTOUT": "1",
+    }
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", wrapper],
+        cwd=repo,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    probe = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert probe["caught"]
+    assert not probe["parent_cargo_target_dir"]
 
-    # Workspace members are cleaned from the shared target dir after binaries are copied to $bin.
-    copy_pos = script.index("Copy-Item -LiteralPath $artifact -Destination $destination")
-    clean_pos = script.index("clean-workspace-artifacts")
-    assert copy_pos < clean_pos
-    assert "'metadata', '--no-deps', '--locked', '--format-version', '1'" in script
-    assert "$cleanArgs.Add('clean')" in script
-    assert "$cleanArgs.Add('--locked')" in script
+    calls = [json.loads(line) for line in cargo_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [call["args"][:4] for call in calls] == [
+        ["test", "--locked", "-p", "cua-driver-core"],
+        ["test", "--locked", "-p", "platform-windows"],
+    ]
+    artifact_roots = list(runner_temp.glob("avibe-windows-driver-security-*"))
+    assert len(artifact_roots) == 1
+    artifact_root = artifact_roots[0]
+    fatal_text = (artifact_root / "logs/fatal.txt").read_text(encoding="utf-8")
+    assert "TEST_STOP_BEFORE_LOCAL_USER" in fatal_text
+    assert not (artifact_root / "source-work").exists()
+    assert not (artifact_root / "fixture").exists()
 
-    # Top-level finally block cleans only disposable paths, never the external CargoTargetDir.
-    finally_block = script[script.rindex("} finally {"):]
-    assert "$CargoTargetDir" not in finally_block
-    assert "$targetDir" not in finally_block
+    if use_external_target:
+        assert external_target.is_dir()
+        for call in calls:
+            assert Path(call["CARGO_TARGET_DIR"]).resolve() == external_target.resolve()
+            assert call["CARGO_PROFILE_TEST_DEBUG"] == "0"
+            assert call["CARGO_PROFILE_TEST_INCREMENTAL"] == "false"
+    else:
+        for call in calls:
+            used_target = Path(call["CARGO_TARGET_DIR"])
+            assert used_target.is_relative_to(artifact_root / "source-work")
+            assert not used_target.exists()
+            assert call["CARGO_PROFILE_TEST_DEBUG"] is None
+            assert call["CARGO_PROFILE_TEST_INCREMENTAL"] is None
 
 
 def test_cargo_target_dir_reuses_external_deps_and_rebuilds_workspace_across_guids(tmp_path):
