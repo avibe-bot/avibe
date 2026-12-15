@@ -18,22 +18,40 @@ export type BindBot = { handle: string; name: string; role: string; avatar: BotA
 const label = 'text-xs font-medium uppercase text-muted';
 
 /** 绑定到: two exclusive targets, a Bot first (the recommended one, unmarked), then an Agent. */
-function TargetSwitch({ target, readOnly }: { target: 'bot' | 'agent'; readOnly?: boolean }) {
+function TargetSwitch({ target, readOnly, botLocked, recommend }: { target: 'bot' | 'agent'; readOnly?: boolean; botLocked?: boolean; recommend?: boolean }) {
   return (
     <div className={clsx('inline-flex rounded-lg border border-edge bg-field p-0.5', readOnly && 'opacity-60')}>
       {(['bot', 'agent'] as const).map((each) => (
         <span
           key={each}
           className={clsx(
-            'rounded-md px-3 py-1 text-[12px] font-medium',
+            'inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium',
             target === each ? 'bg-surface text-foreground shadow-elevation-1' : 'text-muted',
+            each === 'bot' && botLocked && 'opacity-60',
           )}
         >
+          {each === 'bot' && botLocked && <Lock size={11} />}
           {each === 'bot' ? '伙伴' : 'Agent'}
+          {each === 'bot' && recommend && (
+            <span className="rounded-full bg-mint-soft px-1.5 py-px text-[10px] font-semibold text-mint-ink">推荐</span>
+          )}
         </span>
       ))}
     </div>
   );
+}
+
+/** The sentence at the binding, true under the room's own switches: who reaches the Bot, then who counts as you. */
+export function bindSentence(o: { length: 's' | 'm'; bot: string; place?: string; bind: boolean; mention: boolean }) {
+  const { length, bot, place = '这个群', bind, mention } = o;
+  if (length === 's') {
+    const who = bind ? '绑定用户' : '任何人';
+    return mention ? `${who} @ ${bot}的话都进它的同一个对话；管理员被当作你。` : `${who}的话都进${bot}的同一个对话；管理员被当作你。`;
+  }
+  const who = bind ? `绑定用户在${place}里` : `${place}里任何人`;
+  return mention
+    ? `${who} @ ${bot}的话，都进它的同一个对话；标为管理员的用户会被当作你本人。`
+    : `${who}说的话，都进${bot}的同一个对话；标为管理员的用户会被当作你本人。`;
 }
 
 /** The closed Bot picker: the chosen Bot's face, name and role, or the prompt to choose one. */
@@ -101,6 +119,14 @@ export type BindPanelProps = {
   menuOpen?: boolean;
   unavailable?: boolean;
   readOnly?: boolean;
+  /** A member who is not the owner: an Agent room stays editable with the 伙伴 side locked; a Bot room is locked whole. */
+  member?: boolean;
+  /** The small 推荐 mark on the 伙伴 side. */
+  recommend?: boolean;
+  /** The sentence's length (it follows 仅绑定用户 and 需要 @提及), and an optional clause after it. */
+  length?: 's' | 'm';
+  clause?: string;
+  place?: string;
   /** Groups and topics show 需要 @提及 and 仅绑定用户; a DM user has neither. */
   room?: boolean;
   requireMention?: boolean;
@@ -117,10 +143,15 @@ export type BindPanelProps = {
 
 /** The room's settings, choice first: 绑定到 伙伴 | Agent, then who may talk and where it works. */
 export function BindPanel({
-  target, bot = null, bots = [], menuOpen, unavailable, readOnly, room = true, requireMention = true, requireBind,
+  target, bot = null, bots = [], menuOpen, unavailable, readOnly: lockedProp, member, recommend, length, clause, place, room = true, requireMention = true, requireBind,
   bindTurnedOn, sentence, agent = 'vibey', cwd = '/Users/demo/dev/avibe-bot-backend', className = 'border-t border-border/60 px-5 py-4', phone,
 }: BindPanelProps) {
   const isBot = target === 'bot';
+  const readOnly = lockedProp || (member && isBot);
+  const botLocked = member && !isBot;
+  const line = sentence ?? (isBot && bot && length
+    ? bindSentence({ length, bot: bot.name, place, bind: !!requireBind, mention: requireMention }) + (clause ?? '')
+    : null);
   const phoneRow = (name: string, value: ReactNode, note?: ReactNode) => (
     <div className="py-3">
       <div className="flex items-center justify-between gap-3"><span className="text-[13px] text-foreground">{name}</span>{value}</div>
@@ -133,9 +164,9 @@ export function BindPanel({
       <div className="space-y-1.5">
         <div className="flex items-center gap-3">
           <label className={clsx(label, 'flex items-center gap-1.5')}><BotIcon size={12} />绑定到</label>
-          <TargetSwitch target={target} readOnly={readOnly} />
-          {readOnly && (
-            <span className="inline-flex items-center gap-1 text-[12px] text-muted"><Lock size={12} />只有所有者能改</span>
+          <TargetSwitch target={target} readOnly={readOnly} botLocked={botLocked} recommend={recommend} />
+          {(readOnly || botLocked) && (
+            <span className="inline-flex items-center gap-1 text-[12px] text-muted">{!botLocked && <Lock size={12} />}{botLocked ? "绑定伙伴只有所有者能改" : "只有所有者能改"}</span>
           )}
         </div>
         <div className="grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-[minmax(0,40%)_1fr]">
@@ -148,10 +179,10 @@ export function BindPanel({
               <Info size={14} className="mt-0.5 shrink-0" />
               <span>这个伙伴已归档，这里的消息不会送达。{readOnly ? '' : '换一个伙伴，或改回 Agent。'}</span>
             </p>
-          ) : isBot && sentence ? (
+          ) : isBot && line ? (
             <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-foreground/80">
               <Info size={14} className="mt-0.5 shrink-0 text-gold-ink" />
-              <span>{sentence}</span>
+              <span>{line}</span>
             </p>
           ) : null}
         </div>
@@ -161,7 +192,7 @@ export function BindPanel({
         <div className="divide-y divide-border/60 border-t border-border/60">
           {phoneRow('工作目录', <span className="text-[13px] text-muted">跟随伙伴</span>)}
           {room && phoneRow('需要 @提及', <ToggleSwitch enabled={requireMention} disabled={readOnly} onClick={() => {}} />)}
-          {room && phoneRow('仅绑定用户', <ToggleSwitch enabled={!!requireBind} disabled={readOnly} onClick={() => {}} />,
+          {room && phoneRow('仅绑定用户', <ToggleSwitch enabled={!!requireBind} disabled={readOnly || member} onClick={() => {}} />,
             bindTurnedOn && <div className="pt-1 text-[12px] text-mint-ink">绑定伙伴时已打开，可以关</div>)}
         </div>
       )}
@@ -189,7 +220,7 @@ export function BindPanel({
           <div className="space-y-1">
             <label className={label}>仅绑定用户</label>
             <div className="flex h-9 items-center gap-2.5">
-              <ToggleSwitch enabled={!!requireBind} disabled={readOnly} onClick={() => {}} />
+              <ToggleSwitch enabled={!!requireBind} disabled={readOnly || member} onClick={() => {}} />
               {bindTurnedOn && <span className="text-[12px] text-mint-ink">绑定伙伴时已打开，可以关</span>}
             </div>
           </div>

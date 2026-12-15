@@ -19,11 +19,8 @@ const research: BindBot = { handle: 'research', name: '市场研究员', role: '
 const ledger: BindBot = { handle: 'ledger', name: '记账员', role: '每月账单', avatar: { kind: 'emoji', emoji: '📒', hue: 120 } };
 const bots = [orange, pm, cso, research];
 
-/** The sentence at the binding, in three lengths, and the two optional clauses Product decides on. */
-export const sentences = {
-  s: '群里能发言的人都在和阿橙说话；标为管理员的用户会被当作你。',
-  m: '这个群里能发言的人，说的话都进阿橙的同一个对话；标为管理员的用户会被当作你本人。',
-  l: '这个群里过了「需要 @提及」和「仅绑定用户」的人，说的话都进阿橙的同一个对话，它在群里说的话人人可见；标为管理员的用户会被当作你本人。',
+/** The optional clause after the sentence (one owner decision, the same as the Bot's own clause). */
+export const clauses = {
   a: '对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
   b: '对其他人，它只回答，不替他们动手。',
 };
@@ -42,7 +39,8 @@ const route = '/settings/platforms/groups';
 const fixtures = settingsFixtures();
 const D = { width: 1440, height: 1000, route, fixtures, status: 'proposed' as const };
 
-const withBot = (sentence: ReactNode) => groups(botMeta(orange), <BindPanel target="bot" bot={orange} requireBind bindTurnedOn sentence={sentence} />);
+const withBot = (length: 's' | 'm', clause?: string, requireBind = true) =>
+  groups(botMeta(orange), <BindPanel target="bot" bot={orange} requireBind={requireBind} bindTurnedOn={requireBind} length={length} clause={clause} />);
 
 const conflictKey = 'channelList.routeChangedElsewhere';
 
@@ -52,12 +50,16 @@ const designFrames: FrameSpec[] = frames([
     ...D, name: 'groups-choose', title: '群组 · 选了「伙伴」，还没选是谁：列出你的伙伴（归档的不在里面）',
     render: groups('vibey', <BindPanel target="bot" bot={null} bots={bots} menuOpen requireBind={false} />),
   },
-  // 2. Bound: the sentence beside the Bot, three lengths; 仅绑定用户 turned on by the binding.
-  { ...D, name: 'groups-bot-s', title: '群组 · 已绑定伙伴 · 提示句：短', render: withBot(sentences.s) },
-  { ...D, name: 'groups-bot-m', title: '群组 · 已绑定伙伴 · 提示句：中', render: withBot(sentences.m) },
-  { ...D, name: 'groups-bot-l', title: '群组 · 已绑定伙伴 · 提示句：长', render: withBot(sentences.l) },
-  { ...D, name: 'groups-bot-m-a', title: '群组 · 提示句：中 + 可选的一句（A：帮忙但不用你的凭据）', render: withBot(`${sentences.m}${sentences.a}`) },
-  { ...D, name: 'groups-bot-m-b', title: '群组 · 提示句：中 + 可选的一句（B：只回答）', render: withBot(`${sentences.m}${sentences.b}`) },
+  {
+    ...D, name: 'groups-choose-recommend', title: '群组 · 同上，「伙伴」一侧带一个小小的「推荐」',
+    render: groups('vibey', <BindPanel target="bot" bot={null} bots={bots} menuOpen recommend requireBind={false} />),
+  },
+  // 2. Bound: the sentence beside the Bot follows the room's 仅绑定用户 and 需要 @提及; 仅绑定用户 turned on by the binding.
+  { ...D, name: 'groups-bot-s', title: '群组 · 已绑定伙伴 · 提示句：短', render: withBot('s') },
+  { ...D, name: 'groups-bot-m', title: '群组 · 已绑定伙伴 · 提示句：中', render: withBot('m') },
+  { ...D, name: 'groups-bot-m-open', title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：提示句跟着变', render: withBot('m', undefined, false) },
+  { ...D, name: 'groups-bot-m-a', title: '群组 · 提示句：中 + 可选的一句（A：帮忙但不用你的凭据）', render: withBot('m', clauses.a) },
+  { ...D, name: 'groups-bot-m-b', title: '群组 · 提示句：中 + 可选的一句（B：只回答）', render: withBot('m', clauses.b) },
   // 3. The Agent side: as today, the choice moved to the top.
   {
     ...D, name: 'groups-agent', title: '群组 · 绑定到 Agent：和今天一样，只是「绑定到」放在最上面',
@@ -68,10 +70,15 @@ const designFrames: FrameSpec[] = frames([
     ...D, name: 'groups-unavailable', title: '群组 · 绑定的伙伴已归档：说清楚，消息不送达，不悄悄改成 Agent',
     render: groups(botMeta(ledger, true), <BindPanel target="bot" bot={ledger} unavailable requireBind />),
   },
-  // 5. A member who is not the owner: the same panel, locked, one reason.
+  // 5. A member who is not the owner: a room bound to a Bot is locked whole (even back to an Agent); an Agent
+  //    room stays as editable as today, with only the 伙伴 side locked.
   {
-    ...D, name: 'groups-member', title: '群组 · 成员（非所有者）看到的：同样内容，锁住，一句原因',
-    render: groups(botMeta(orange), <BindPanel target="bot" bot={orange} readOnly requireBind sentence={sentences.m} />),
+    ...D, name: 'groups-member', title: '群组 · 成员（非所有者）· 已绑伙伴的群：整块锁住，一句原因',
+    render: groups(botMeta(orange), <BindPanel target="bot" bot={orange} member requireBind length="m" />),
+  },
+  {
+    ...D, name: 'groups-member-agent', title: '群组 · 成员（非所有者）· 绑 Agent 的群：和今天一样能改，只有「伙伴」锁住',
+    render: groups('vibey', <BindPanel target="agent" member requireBind={false} />),
   },
   // 6. Saved over a change made elsewhere (409): the shipped toast pattern, the panel reloaded with what is stored.
   {
@@ -80,7 +87,7 @@ const designFrames: FrameSpec[] = frames([
       copy: { [conflictKey]: { zh: '这个群的设置已在别处变更，已重新加载，请再选一次。', en: 'This group was changed elsewhere. Reloaded; choose again.' } },
       toasts: [{ key: conflictKey as never, type: 'error' }],
     }),
-    render: groups(botMeta(pm), <BindPanel target="bot" bot={pm} requireBind sentence={sentences.m.replace('阿橙', '产品经理')} />),
+    render: groups(botMeta(pm), <BindPanel target="bot" bot={pm} requireBind length="m" />),
   },
   // 7. A Telegram topic: the same choice in the topic's editor.
   {
@@ -102,7 +109,7 @@ const designFrames: FrameSpec[] = frames([
                 onSetEnabled={() => {}}
                 renderEditor={() => (
                   <BindPanel target="bot" bot={research} requireBind bindTurnedOn
-                    sentence={sentences.m.replace('这个群', '这个话题').replace('阿橙', '市场研究员')}
+                    length="m" place="这个话题"
                     className="border-t border-cyan/20 bg-background/35 px-5 py-4" />
                 )}
               />
@@ -131,7 +138,7 @@ const designFrames: FrameSpec[] = frames([
   // 9. Phone: the same panel stacked.
   {
     ...D, width: 390, height: 960, name: 'phone-groups-bot', title: '手机 · 群组 · 已绑定伙伴',
-    render: groups(botMeta(orange), <BindPanel phone target="bot" bot={orange} requireBind bindTurnedOn sentence={sentences.m} />, true),
+    render: groups(botMeta(orange), <BindPanel phone target="bot" bot={orange} requireBind bindTurnedOn length="m" />, true),
   },
 ]);
 
