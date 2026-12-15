@@ -389,8 +389,9 @@ async def test_spawn_uses_the_stable_supervisor_entrypoint(tmp_path: Path, monke
     )
 
     assert result.exit_code == 0
-    executable, supervisor = captured["args"]
+    executable, flag_s, flag_b, supervisor = captured["args"]
     assert executable == os.path.abspath(sys.executable)
+    assert (flag_s, flag_b) == ("-S", "-B")
     # The runner's own copy of the supervisor, outside the installed package.
     assert Path(supervisor).is_relative_to(paths.get_runtime_dir())
     assert Path(supervisor).read_bytes() == Path(watch_worker.__file__).read_bytes()

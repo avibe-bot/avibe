@@ -13765,10 +13765,10 @@ def _remote_access_result_status(result: dict) -> str:
     if result.get("running"):
         return "running"
     if result.get("paired"):
-        return "paired"
+        return "bound"
     if result.get("enabled"):
         return "enabled"
-    return "not paired"
+    return "not bound"
 
 
 def _print_remote_status(result: dict) -> None:
@@ -13778,7 +13778,7 @@ def _print_remote_status(result: dict) -> None:
     if public_url:
         print(f"  URL: {public_url}")
     if result.get("paired") is not None:
-        print(f"  Paired: {'yes' if result.get('paired') else 'no'}")
+        print(f"  Bound: {'yes' if result.get('paired') else 'no'}")
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if result.get("running") is not None:
@@ -13824,7 +13824,7 @@ _REMOTE_START_BINDING_REFUSALS = {
 
 
 _REMOTE_DISABLED_AFTER_PAIRING = (
-    "Pairing saved. Remote access is disabled in this computer's settings and stays disabled."
+    "Binding saved. Remote access is disabled in this computer's settings and stays disabled."
 )
 
 
@@ -13998,7 +13998,7 @@ def _print_remote_pair_failure(result: dict) -> None:
 def _print_remote_start_failure(start_result: dict) -> None:
     error_code = str(start_result.get("error") or "unknown_error")
     if error_code != "remote_access_disabled":
-        print("Remote access is paired, but the tunnel did not start.", file=sys.stderr)
+        print("This computer is bound, but the tunnel did not start.", file=sys.stderr)
     if error_code == "cloudflared_install_failed":
         print("Avibe could not install cloudflared automatically.", file=sys.stderr)
     elif error_code == "cloudflared_spawn_failed":
@@ -14022,7 +14022,7 @@ def _print_remote_start_failure(start_result: dict) -> None:
 def _print_remote_pair_success(result: dict, start_result: dict) -> None:
     print("")
     if not start_result.get("ok"):
-        print("Step 3: Pairing saved")
+        print("Step 3: Binding saved")
         _print_remote_start_failure(start_result)
         return
     print("Step 3: Remote access is ready")
@@ -14038,7 +14038,7 @@ def _print_remote_pair_success(result: dict, start_result: dict) -> None:
     print("Useful commands:")
     print("  vibe remote status   Check the remote URL and tunnel status")
     print("  vibe remote start    Start the tunnel again after a reboot or stop")
-    print("  vibe remote stop     Stop remote access without deleting the pairing")
+    print("  vibe remote stop     Stop remote access without deleting the binding")
 
 
 def _print_remote_already_configured(result: dict) -> None:
@@ -14150,7 +14150,7 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         return 0
     if kept_off:
         print("")
-        print("Pairing saved. Remote access was off on this computer and stays off.")
+        print("Binding saved. Remote access was off on this computer and stays off.")
         print("Turn it on with:")
         print("  vibe remote start")
         return 0
@@ -16307,7 +16307,7 @@ def build_parser():
     remote_status_parser = remote_subparsers.add_parser(
         "status",
         help="Show remote-access status",
-        description="Show pairing, tunnel, and cloudflared status for Avibe Cloud remote access.",
+        description="Show binding, tunnel, and cloudflared status for Avibe Cloud remote access.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote status --help",
     )
@@ -16316,7 +16316,7 @@ def build_parser():
     remote_start_parser = remote_subparsers.add_parser(
         "start",
         help="Start the remote-access tunnel",
-        description="Start the managed cloudflared tunnel for the saved Avibe Cloud pairing.",
+        description="Start the managed cloudflared tunnel for the saved Avibe Cloud binding.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote start --help",
     )
@@ -16325,7 +16325,7 @@ def build_parser():
     remote_stop_parser = remote_subparsers.add_parser(
         "stop",
         help="Stop the remote-access tunnel",
-        description="Stop the managed cloudflared tunnel without deleting the saved pairing.",
+        description="Stop the managed cloudflared tunnel without deleting the saved binding.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe remote stop --help",
     )

@@ -1,0 +1,13 @@
+@import "../../../ui/src/index.css";
+@source "./";
+@source "../../../ui/src/components/ui";
+
+html,
+body,
+#root {
+  min-height: 0;
+}
+
+body {
+  width: 380px;
+}

@@ -25,7 +25,7 @@ from storage.settings_service import SQLiteSettingsService
 
 
 def test_configure_service_gc_raises_default_threshold_and_preserves_warm_freeze_baseline() -> None:
-    """Fresh CPython startup raises (700, 10, 10) to SERVICE_GC_THRESHOLD without affecting warm_gc_baseline."""
+    """Fresh CPython startup raises stock defaults (3.10-3.15+) without affecting warm_gc_baseline."""
     repo_root = str(Path(__file__).resolve().parents[1])
     code = (
         "import gc, sys\n"
@@ -37,15 +37,53 @@ def test_configure_service_gc_raises_default_threshold_and_preserves_warm_freeze
         "changed = main.configure_service_gc()\n"
         "after = gc.get_threshold()\n"
         "assert can_freeze() is True, 'warm freeze baseline broke'\n"
-        "if before == (700, 10, 10):\n"
+        "if before in {(700, 10, 10), (2000, 10, 10), (2000, 10, 0)}:\n"
+        "    expected = (10_000, 10, 0) if before[2] == 0 else (10_000, 10, 10)\n"
         "    assert changed is True\n"
-        "    assert after == main.SERVICE_GC_THRESHOLD == (10_000, 10, 10)\n"
+        "    assert after == expected\n"
         "    assert main.configure_service_gc() is False\n"
         "else:\n"
         "    assert changed is False\n"
         "    assert after == before\n"
     )
     subprocess.run([sys.executable, "-I", "-c", code], check=True, timeout=20)
+
+
+@pytest.mark.parametrize(
+    ("stock_default", "expected_target"),
+    [
+        ((700, 10, 10), (10_000, 10, 10)),
+        ((2000, 10, 10), (10_000, 10, 10)),
+        ((2000, 10, 0), (10_000, 10, 0)),
+    ],
+)
+def test_configure_service_gc_tunes_stock_cpython_defaults_and_is_idempotent(
+    monkeypatch,
+    stock_default: tuple[int, int, int],
+    expected_target: tuple[int, int, int],
+) -> None:
+    """CPython 3.10-3.15+ stock defaults (including incremental-GC gen2=0) are tuned once and preserved."""
+    import sysconfig
+
+    current = stock_default
+    calls: list[tuple[int, int, int]] = []
+
+    def _set_threshold(*args: int) -> None:
+        nonlocal current
+        assert len(args) == 3
+        current = (args[0], args[1], args[2])
+        calls.append(current)
+
+    monkeypatch.setattr(service_main.sys, "implementation", SimpleNamespace(name="cpython"))
+    monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 0 if name == "Py_GIL_DISABLED" else None)
+    monkeypatch.setattr(service_main.gc, "isenabled", lambda: True)
+    monkeypatch.setattr(service_main.gc, "get_threshold", lambda: current)
+    monkeypatch.setattr(service_main.gc, "set_threshold", _set_threshold)
+
+    assert service_main.configure_service_gc() is True
+    assert calls == [expected_target]
+    assert service_main.configure_service_gc() is False
+    assert calls == [expected_target]
 
 
 def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threaded_and_non_cpython(
@@ -59,16 +97,19 @@ def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threade
     monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 0 if name == "Py_GIL_DISABLED" else None)
 
     monkeypatch.setattr(service_main.gc, "isenabled", lambda: True)
-    monkeypatch.setattr(service_main.gc, "get_threshold", lambda: (1234, 5, 5))
-    assert service_main.configure_service_gc() is False
-    assert calls == []
+    for custom in ((1234, 5, 5), (700, 10, 0), (10_000, 10, 10), (10_000, 10, 0)):
+        monkeypatch.setattr(service_main.gc, "get_threshold", lambda _c=custom: _c)
+        assert service_main.configure_service_gc() is False
+        assert calls == []
 
     monkeypatch.setattr(service_main.gc, "isenabled", lambda: False)
-    monkeypatch.setattr(service_main.gc, "get_threshold", lambda: (700, 10, 10))
-    assert service_main.configure_service_gc() is False
-    assert calls == []
+    for default in ((700, 10, 10), (2000, 10, 10), (2000, 10, 0)):
+        monkeypatch.setattr(service_main.gc, "get_threshold", lambda _d=default: _d)
+        assert service_main.configure_service_gc() is False
+        assert calls == []
 
     monkeypatch.setattr(service_main.gc, "isenabled", lambda: True)
+    monkeypatch.setattr(service_main.gc, "get_threshold", lambda: (2000, 10, 10))
     monkeypatch.setattr(service_main.sys, "implementation", SimpleNamespace(name="pypy"))
     assert service_main.configure_service_gc() is False
     assert calls == []
@@ -80,7 +121,7 @@ def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threade
 
     monkeypatch.setattr(sysconfig, "get_config_var", lambda name: 0 if name == "Py_GIL_DISABLED" else None)
     assert service_main.configure_service_gc() is True
-    assert calls == [service_main.SERVICE_GC_THRESHOLD]
+    assert calls == [(10_000, 10, 10)]
 
 
 @pytest.mark.parametrize(

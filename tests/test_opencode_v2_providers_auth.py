@@ -81,11 +81,13 @@ async def test_f10_unrelated_and_inactive_v2_credentials_do_not_block_offline_sa
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    # Real OpenCode 2.0.32 deletes disconnected rows rather than leaving active=0;
+    # an active=0 row is only inactive when shadowed by a higher-ranked row for the same integration.
     _write_v2_credential_db(
         db_path,
         [
             ("cred_gh", "github-copilot", 1, "github-copilot", "device", '{"type":"oauth"}'),
-            ("cred_oa_old", "openai", 0, None, None, '{"type":"key","key":"SYNTH_OLD"}'),
+            ("cred_gh_old", "github-copilot", 0, "github-copilot", "device", '{"type":"oauth"}'),
         ],
     )
     lease = AsyncMock(return_value=None)
@@ -1777,3 +1779,195 @@ async def test_r3_registered_non_default_project_dot_opencode_alias_blocks_both_
         assert res["ok"] is False
         assert _remaining() == [("c_oai", "openai", 1)]
         assert user_cfg.read_bytes() == before_bytes
+
+
+@pytest.mark.asyncio
+async def test_r4_v2_credential_null_active_upgrade_matches_official_selection_across_consumers(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Contract: read_v2_credential_metadata_sync mirrors OpenCode 2.0.32 Credential.all/l7()
+    (NULL < 0 < 1, tie-broken by time_created, id) so native 1.19.6->2.0.32 upgraded NULL rows
+    are active across readiness, destination-conflict refusal, disconnect without auth.json, and picker.
+    Regression: Native 1.19.6->2.0.32 upgrade writes active IS NULL; bool(NULL) caused readiness=none,
+    leaked old key to new URL on paired save, and reported disconnect ok without deleting the DB row.
+    Gap: Prior tests only seeded active=1 or manually updated active=0.
+    """
+    from modules.agents.opencode.picker_inventory import _profile
+    from modules.agents.opencode.v2_client import read_v2_credential_metadata_sync
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER, time_created INTEGER, value TEXT)"
+    )
+    key_val = json.dumps({"type": "key", "key": "sk-synth"})
+    conn.executemany(
+        "INSERT INTO credential (id, integration_id, active, time_created, value) VALUES (?, ?, ?, ?, ?)",
+        [
+            ("c_null_1", "int_two_nulls", None, 100, key_val),
+            ("c_null_2", "int_two_nulls", None, 200, key_val),
+            ("c_zn_0", "int_zero_null", 0, 100, key_val),
+            ("c_zn_n", "int_zero_null", None, 200, key_val),
+            ("c_z_only", "int_all_zero", 0, 100, key_val),
+            ("c_10_0", "int_one_zero", 0, 200, key_val),
+            ("c_10_1", "int_one_zero", 1, 100, key_val),
+            ("c_two_1a", "int_two_ones", 1, 100, key_val),
+            ("c_two_1b", "int_two_ones", 1, 200, key_val),
+            ("c_empty_iid", "", 1, 100, key_val),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    rows = {r["id"]: r["active"] for r in read_v2_credential_metadata_sync(db_path=db_path, strict=True)}
+    assert rows == {
+        "c_null_1": False,
+        "c_null_2": True,
+        "c_zn_0": True,
+        "c_zn_n": False,
+        "c_z_only": True,
+        "c_10_0": False,
+        "c_10_1": True,
+        "c_two_1a": False,
+        "c_two_1b": True,
+        "c_empty_iid": False,
+    }
+
+    # Single upgraded NULL row for demo-relay (no auth.json): picker fails closed, paired save refuses,
+    # and disconnect invokes the live daemon.
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM credential")
+    conn.execute(
+        "INSERT INTO credential (id, integration_id, active, time_created, value) VALUES (?, ?, ?, ?, ?)",
+        ("c_upg", "demo-relay", None, 100, key_val),
+    )
+    conn.commit()
+    conn.close()
+
+    user_cfg = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(
+        json.dumps({"provider": {"demo-relay": {"options": {"baseURL": "http://127.0.0.1:9/v1"}}}}),
+        encoding="utf-8",
+    )
+    before_bytes = user_cfg.read_bytes()
+
+    with pytest.raises(ValueError, match="no stable native credential"):
+        _profile(
+            {
+                "HOME": str(tmp_path / "home"),
+                "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
+                "XDG_DATA_HOME": str(tmp_path / "data"),
+            }
+        )
+
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    save_res = await api.save_opencode_provider_auth_async(
+        "demo-relay", {"api_key": "sk-new-12345678", "base_url": "http://127.0.0.1:10/v1"}
+    )
+    assert save_res["ok"] is False
+    assert user_cfg.read_bytes() == before_bytes
+
+    async def _delete_and_clear(_pid: str) -> bool:
+        c = sqlite3.connect(db_path)
+        c.execute("DELETE FROM credential WHERE id = 'c_upg'")
+        c.commit()
+        c.close()
+        return True
+
+    srv = SimpleNamespace(remove_provider_auth=AsyncMock(side_effect=_delete_and_clear))
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
+    monkeypatch.setattr(api, "restart_backend", lambda *_a, **_kw: {"ok": True})
+    disc_res = await api.delete_opencode_provider_auth_async("demo-relay")
+    assert disc_res["ok"] is True
+    srv.remove_provider_auth.assert_awaited_once_with("demo-relay")
+
+
+@pytest.mark.asyncio
+async def test_r4_hidden_owner_missing_from_api_config_and_unreadable_project_and_disabled_alias(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Contract:
+    1) Hidden R missing from /api/provider AND /api/config (disk R->T, visible Q->R, connected R & T):
+       neither R nor Q can delete cR or cT.
+    2) An unreadable project config skips only that file (does not abort remaining project roots),
+       and a disabled non-reserved runtime-only alias fails closed instead of reporting ok=True.
+    Regression: PR #5498 comment 7723751509 items 1 & 2.
+    Gap: Prior tests required R in /api/config, had no corrupt project config before a valid one,
+    and allowed skip_if_user_configured on non-reserved disabled aliases.
+    """
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.projects_service import create_project
+    from vibe.authorization import instance_owner_context
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=False)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps({"providers": {"prov-r": {"integrationID": "prov-t"}}}), encoding="utf-8")
+
+    deleted: list[str] = []
+    client = OpenCodeV2ServerClient("http://127.0.0.1:1", auth_secret="s")
+
+    async def fake_missing_r(method: str, path: str, **_kw):
+        if path == "/api/provider":
+            return {"data": [{"id": "prov-q", "integrationID": "prov-r"}]}
+        if path == "/api/config":
+            return {"data": {"providers": {}}}  # R is missing from /api/config too
+        if path == "/api/integration":
+            return {
+                "data": [
+                    {"id": "prov-r", "methods": [{"type": "key"}], "connections": [{"id": "c_r"}]},
+                    {"id": "prov-t", "methods": [{"type": "key"}], "connections": [{"id": "c_t"}]},
+                ]
+            }
+        if path == "/api/credential":
+            return {"data": [{"id": "c_r", "integrationID": "prov-r"}, {"id": "c_t", "integrationID": "prov-t"}]}
+        if method == "DELETE":
+            deleted.append(path)
+            return {}
+        raise AssertionError(f"Unexpected {method} {path}")
+
+    client._request_json = fake_missing_r  # type: ignore[method-assign]
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client.remove_provider_auth("prov-r")
+    with pytest.raises(OpenCodeSharedIntegrationError):
+        await client.remove_provider_auth("prov-q")
+    assert deleted == []
+
+    # Item 2: unreadable project config in root A must not abort checking root B;
+    # disabled non-reserved runtime-only alias in user config must also fail closed.
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_oai', 'openai', 1)")
+    conn.commit()
+    conn.close()
+
+    ensure_sqlite_state()
+    bad_proj = tmp_path / "a_bad_proj"
+    good_proj = tmp_path / "b_good_proj"
+    bad_proj.mkdir(parents=True, exist_ok=True)
+    (good_proj / ".opencode").mkdir(parents=True, exist_ok=True)
+    (bad_proj / "opencode.json").write_text("{not valid json", encoding="utf-8")
+    (good_proj / ".opencode" / "opencode.json").write_text(
+        json.dumps({"providers": {"proj-alias": {"integrationID": "openai"}}}),
+        encoding="utf-8",
+    )
+    with get_cached_sqlite_engine().begin() as sqla_conn:
+        create_project(sqla_conn, str(bad_proj), authorization_context=instance_owner_context())
+        create_project(sqla_conn, str(good_proj), authorization_context=instance_owner_context())
+
+    cfg_path.write_text(
+        json.dumps({"providers": {"disabled-relay": {"settings": {"baseURL": "http://127.0.0.1:9/v1"}}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+
+    res_proj = await api.delete_opencode_provider_auth_async("proj-alias")
+    assert res_proj["ok"] is False
+    res_disabled_alias = await api.delete_opencode_provider_auth_async("disabled-relay")
+    assert res_disabled_alias["ok"] is False
+    assert "disabled" in res_disabled_alias["message"].lower()

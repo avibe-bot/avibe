@@ -128,7 +128,7 @@ vibe
 vibe remote
 ```
 
-它会引导用户登录 avibe.bot、完成配对并启动安全 tunnel。这个能力用于访问 Web UI，不是把 agent runtime 直接暴露到公网。
+它会引导用户登录 avibe.bot、完成绑定并启动安全 tunnel。这个能力用于访问 Web UI，不是把 agent runtime 直接暴露到公网。
 
 ## 第 6 步：冒烟测试
 

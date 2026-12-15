@@ -235,6 +235,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/vault/authz/factors/webauthn"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/rebox"),
+    ("POST", "/api/vault/secrets/{name}/upgrade-protection/stage"),
+    ("POST", "/api/vault/secrets/{name}/upgrade-protection/cancel"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/commit"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/cleanup"),
 }
@@ -360,7 +362,7 @@ def test_complete_registered_api_management_inventory():
     # + 2 Viewer media derivative reads (GET /api/media/{token}/thumb and /preview; handler enforces per-token media ACL).
     # + 1 Owner-only read-only resident avault helper status route (GET /api/vault/agent/status).
     # + 4 Owner-only Standard->Protected Vault conversion routes (challenge, rebox, commit, cleanup).
-    assert len(endpoints) == 468
+    assert len(endpoints) == 470
     assert ("GET", "/api/vault/agent/status") in endpoints
     assert http_authorization_policy("GET", "/api/vault/agent/status").minimum_role == "owner"
     assert ("GET", "/api/media/{token}/thumb") in endpoints
@@ -467,6 +469,8 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/rebox"),
+        ("POST", "/api/vault/secrets/{name}/upgrade-protection/stage"),
+        ("POST", "/api/vault/secrets/{name}/upgrade-protection/cancel"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/commit"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/cleanup"),
     ):

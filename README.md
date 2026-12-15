@@ -78,7 +78,7 @@ The iPhone app is a public beta.
 bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'
 ```
 
-This installs the `vibe` command, starts Avibe, and opens setup in your browser. On a machine with no screen, run `vibe remote` to pair it with your avibe.bot account and open it from another device. The script is open source: read [install.sh](https://github.com/avibe-bot/avibe/blob/install-stable/install.sh) first if you like (the short URL redirects to the `install-stable` tag, the same file). More in the [install guide](https://docs.avibe.bot/get-started/install).
+This installs the `vibe` command, starts Avibe, and opens setup in your browser. On a machine with no screen, run `vibe remote` to bind it to your avibe.bot account and open it from another device. The script is open source: read [install.sh](https://github.com/avibe-bot/avibe/blob/install-stable/install.sh) first if you like (the short URL redirects to the `install-stable` tag, the same file). More in the [install guide](https://docs.avibe.bot/get-started/install).
 
 <details>
 <summary>Prefer the command line on Windows or macOS?</summary>
@@ -222,7 +222,7 @@ vibe status     # Check the service and its configuration
 vibe stop       # Stop the local service
 vibe upgrade    # Upgrade a command-line install
 vibe doctor     # Diagnose setup problems; "vibe doctor repair" applies safe fixes
-vibe remote     # Pair with avibe.bot and manage remote access
+vibe remote     # Bind to avibe.bot and manage remote access
 vibe agent      # Run and manage Agents
 vibe task       # Schedule work
 vibe watch      # Wait on a condition, then act

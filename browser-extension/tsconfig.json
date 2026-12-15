@@ -1,0 +1,10 @@
+{
+  "extends": "./.wxt/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "jsx": "react-jsx",
+    "types": ["chrome", "node", "wxt/vite-builder-env"],
+    "paths": { "@/*": ["../ui/src/*"] }
+  },
+  "include": [".wxt/wxt.d.ts", "**/*.ts", "**/*.tsx", "../ui/src/vite-env.d.ts"]
+}
