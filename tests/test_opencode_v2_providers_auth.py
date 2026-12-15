@@ -1643,3 +1643,68 @@ async def test_r3_key_only_live_canonical_ignores_conflicting_disk_override_and_
     client._request_json = fake_delete_404  # type: ignore[method-assign]
     with pytest.raises(OpenCodeV2CredentialReadError):
         await client.remove_provider_auth("openai")
+
+
+@pytest.mark.asyncio
+async def test_r3_registered_non_default_project_dot_opencode_alias_blocks_both_deletes(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Contract: A registered non-default project root (from storage.projects_service) with
+    .opencode/opencode.json declaring integrationID prevents both delete_opencode_provider_auth_async
+    and delete_opencode_custom_provider_async from reporting success or deleting config while the login stays active.
+    Regression: PR #5498 comment 7722740470 item 3 — V2Config has no projects field.
+    Gap: Earlier test only checked default_cwd, not a registered non-default project in SQLite.
+    """
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.projects_service import create_project
+    from vibe.authorization import instance_owner_context
+
+    db_path = _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_oai', 'openai', 1)")
+    conn.commit()
+    conn.close()
+
+    # Register a non-default project in the real SQLite project store with .opencode/opencode.json alias.
+    ensure_sqlite_state()
+    other_proj = tmp_path / "registered-other-project"
+    (other_proj / ".opencode").mkdir(parents=True, exist_ok=True)
+    (other_proj / ".opencode" / "opencode.json").write_text(
+        json.dumps({"providers": {"custom-proj-alias": {"integrationID": "openai"}}}),
+        encoding="utf-8",
+    )
+    with get_cached_sqlite_engine().begin() as sqla_conn:
+        create_project(sqla_conn, str(other_proj), authorization_context=instance_owner_context())
+
+    user_cfg = tmp_path / "home" / ".config" / "opencode" / "opencode.json"
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "custom-proj-alias": {
+                        "name": "Custom Proj Alias",
+                        "npm": "@ai-sdk/openai-compatible",
+                        "settings": {"baseURL": "http://127.0.0.1:9/v1"},
+                        "models": {"m1": {"name": "M1"}},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    before_bytes = user_cfg.read_bytes()
+
+    # Even when native removal returns removed=False, both public delete entrypoints must fail closed
+    # and preserve user_cfg because the registered project root links custom-proj-alias -> openai.
+    srv_false = SimpleNamespace(remove_provider_auth=AsyncMock(return_value=False))
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv_false, release=AsyncMock())))
+
+    res_auth = await api.delete_opencode_provider_auth_async("custom-proj-alias")
+    res_custom = await api.delete_opencode_custom_provider_async("custom-proj-alias")
+    assert res_auth["ok"] is False
+    assert res_custom["ok"] is False
+    assert user_cfg.read_bytes() == before_bytes

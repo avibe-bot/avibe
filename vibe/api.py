@@ -18002,12 +18002,15 @@ def _has_active_v2_opencode_credential(
                     target_ids.add(declared)
     except Exception:
         logger.debug("Could not inspect opencode.json integrationID for %s", pid, exc_info=True)
+    if target_ids & active_ids:
+        return True
     # Also inspect project-level opencode.json(c) under known project roots
-    # (default_cwd, configured project roots, and cwd, including .opencode/)
+    # (default_cwd, registered SQLite projects, and cwd, including .opencode/)
     # so a project-only alias cannot silently report disconnected while an active
     # V2 credential exists. Project config only forces fail-closed / live lookup;
     # it never grants authority to delete another provider's credential.
     try:
+        from config import paths as _paths
         from vibe.opencode_config import parse_jsonc_object
 
         project_dirs: list[Path] = []
@@ -18016,14 +18019,25 @@ def _has_active_v2_opencode_credential(
             default_cwd = getattr(getattr(cfg, "runtime", None), "default_cwd", None)
             if isinstance(default_cwd, str) and default_cwd.strip():
                 project_dirs.append(Path(default_cwd).expanduser())
-            projects_cfg = getattr(cfg, "projects", None)
-            if isinstance(projects_cfg, list):
-                for proj in projects_cfg:
-                    p_cwd = getattr(proj, "cwd", None) or (proj.get("cwd") if isinstance(proj, dict) else None)
-                    if isinstance(p_cwd, str) and p_cwd.strip():
-                        project_dirs.append(Path(p_cwd).expanduser())
         except Exception:
             pass
+        try:
+            if _paths.get_sqlite_state_path().exists():
+                from storage.db import get_cached_sqlite_engine
+                from storage.projects_service import list_projects
+                from vibe.authorization import instance_owner_context
+
+                with get_cached_sqlite_engine().connect() as connection:
+                    for proj in list_projects(
+                        connection,
+                        include_archived=True,
+                        authorization_context=instance_owner_context(),
+                    ):
+                        folder_path = proj.get("folder_path") if isinstance(proj, dict) else None
+                        if isinstance(folder_path, str) and folder_path.strip():
+                            project_dirs.append(Path(folder_path).expanduser())
+        except Exception:
+            logger.debug("Could not list registered project roots for %s", pid, exc_info=True)
         project_dirs.append(Path.cwd())
         seen_dirs: set[Path] = set()
         for base_dir in project_dirs:
