@@ -131,12 +131,13 @@ def test_chat_open_report_refuses_an_oversized_body():
 
 def test_chat_open_report_refuses_a_big_document_whatever_the_length_header_says(caplog):
     client = app.test_client()
-    # Valid fields plus a large ignored one, and no declared length at all.
+    # Valid fields plus a large ignored one, under a length header that says the body is small: only
+    # the parsed document's size can refuse it.
     with caplog.at_level(logging.INFO, logger="vibe.ui_server"):
         response = client.post(
             "/api/ui/chat-open",
             json=_report(padding="x" * 50_000),
-            headers=csrf_headers(client),
+            headers={**csrf_headers(client), "content-length": "100"},
         )
     assert response.status_code == 413
     assert not any(r.message.startswith("chat_open_anomaly") for r in caplog.records)
