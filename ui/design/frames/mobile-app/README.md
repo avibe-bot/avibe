@@ -109,7 +109,7 @@ Web-rendered frames draw the shipped views exported by
 | `EmailEntryScreen`, `CodeEntryScreen` | `ui/src/mobile/MobileOnboarding.tsx` (`EmailEntryView`, `CodeEntry` in `ui/src/sign-in/screens.tsx`) | Email/password form and six-cell OTP verification in `MobileSignInFrame` |
 | `SecondFactorScreen`, `PasskeySignInScreen` | `ui/src/mobile/MobileOnboarding.tsx` (`SecondFactor`, `PasskeySignIn` in `ui/src/sign-in/screens.tsx`) | Two-step verification (passkey, TOTP, recovery, setup) and primary passkey sign-in |
 | `ForgotPasswordScreen`, `WeakPasswordNoticeScreen` | `ui/src/mobile/MobileOnboarding.tsx` (`ForgotPassword`, `WeakPasswordNotice` in `ui/src/sign-in/screens.tsx`) | Forgot-password handoff and one-time weak-password notice |
-| `EmptyInstancesScreen` | `ui/src/mobile/MobileOnboarding.tsx` | Desktop and CLI installation/pairing guidance, plus new-account sign-out hint |
+| `EmptyInstancesScreen` | `ui/src/mobile/MobileOnboarding.tsx` | Desktop and CLI installation/binding guidance, plus new-account sign-out hint |
 | `AccountPage`, `AccountDataPage`, `LicensesPage` | `ui/src/mobile/MobileOnboarding.tsx`, `ui/src/mobile/LicensesPage.tsx` | Full-page Account (with wrapped email, current instance, switch action, Account and data, About) and Open-source licenses |
 | `NativeInstanceError`, `NativeWindowTopBar` | `ui/design/kit/mobile-instance-sheet.tsx` | Native iOS stand-ins for SwiftUI/UIKit failure screen and child-window top bar (no web component) |
 
@@ -161,7 +161,7 @@ localized copy from `ui/src/i18n/{en,zh}.json` via `copyFor(...)`.
   are transient. Cached rows remain visible during refresh. No cached data means
   skeleton, and a failed load gives retry in that region.
 - No instances: desktop first, CLI second. Commands preserve the repository's
-  install + `vibe remote` flow. Pair the same account, return and refresh.
+  install + `vibe remote` flow. Sign in with the same account and bind that computer, return and refresh.
 - Account uses the shipped `AccountPage` (`Account` in `MobileOnboarding.tsx`)
   with its own sign-out section and full-width switch or choose-instance action
   (**owner-approved**). Delete account leads to avibe.bot via `app.openPage`

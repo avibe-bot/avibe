@@ -105,7 +105,7 @@
       "computerBody": "安装 Avibe Desktop，用同一账号登录，再在那台电脑的「账号」页绑定它。",
       "serverTitle": "在服务器或命令行安装中",
       "serverBody": "按安装指南安装 Avibe 并完成设置，然后在那台服务器上运行：",
-      "pairingBody": "按照引导，使用同一 avibe.bot 账号完成配对。配对密钥只在那台服务器上使用，不要填到这里。",
+      "pairingBody": "按照引导，使用同一 avibe.bot 账号登录，并绑定那台服务器。配对密钥只在那台服务器上使用，不要填到这里。",
       "installGuide": "打开安装指南",
       "done": "返回并刷新",
       "command": "vibe remote"

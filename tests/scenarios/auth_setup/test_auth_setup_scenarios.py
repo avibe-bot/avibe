@@ -318,7 +318,7 @@ def test_terminal_rebind_resets_on_a_typed_yes_then_binds_the_accepted_account(b
     before = V2Config.load().remote_access.vibe_cloud
     old_identity, old_session = desktop_local_instance._installation_id(), before.session_secret
     code, shown = vibe("remote", "status")
-    assert code == 0 and "Paired: yes" in shown.out and "Binding:" not in shown.out
+    assert code == 0 and "Bound: yes" in shown.out and "Binding:" not in shown.out
 
     # Declining first: the same command, nothing discarded, no request to avibe.bot.
     bound_terminal.answers = [""]

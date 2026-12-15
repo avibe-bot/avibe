@@ -78,7 +78,7 @@ iPhone App 目前是公开测试版。
 bash -o pipefail -c 'curl -fsSL https://avibe.bot/install.sh | bash -s -- --launch'
 ```
 
-这条命令会装好 `vibe` 命令、启动 Avibe，并在浏览器里打开设置向导。没有屏幕的机器，运行 `vibe remote` 把它和你的 avibe.bot 账号配对，就能从别的设备打开。脚本是开源的，不放心可以先读一遍 [install.sh](https://github.com/avibe-bot/avibe/blob/install-stable/install.sh)（短链会重定向到 `install-stable` 标签下的同一个文件）。更多说明见[安装指南](https://docs.avibe.bot/zh/get-started/install)。
+这条命令会装好 `vibe` 命令、启动 Avibe，并在浏览器里打开设置向导。没有屏幕的机器，运行 `vibe remote` 把它绑定到你的 avibe.bot 账号，就能从别的设备打开。脚本是开源的，不放心可以先读一遍 [install.sh](https://github.com/avibe-bot/avibe/blob/install-stable/install.sh)（短链会重定向到 `install-stable` 标签下的同一个文件）。更多说明见[安装指南](https://docs.avibe.bot/zh/get-started/install)。
 
 <details>
 <summary>想在 Windows 或 macOS 上用命令行？</summary>
@@ -222,7 +222,7 @@ vibe status     # 查看服务和配置状态
 vibe stop       # 停止本地服务
 vibe upgrade    # 升级命令行安装的 Avibe
 vibe doctor     # 诊断设置问题；"vibe doctor repair" 执行安全的修复
-vibe remote     # 与 avibe.bot 配对并管理远程访问
+vibe remote     # 绑定到 avibe.bot 并管理远程访问
 vibe agent      # 运行和管理 Agent
 vibe task       # 安排定时任务
 vibe watch      # 等待某个条件，然后执行
