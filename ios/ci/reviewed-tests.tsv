@@ -15,11 +15,11 @@ AvibeSheetFixtureTests	HoldTouchUITests	testSlidingUpAndReleasingCancels	NIGHTLY
 AvibeSheetFixtureTests	HoldTouchUITests	testTheButtonBesideTheInputTakesShortAndLongPresses	NIGHTLY	27.8	class default
 AvibeSheetFixtureTests	HoldTouchUITests	testTheFirstTapAfterAColdLaunchFocusesTheInputWithNoSurfaceNamed	NIGHTLY	39.9	class default
 AvibeSheetFixtureTests	HoldTouchUITests	testTheFirstTapAfterAColdLaunchIsNoHold	NIGHTLY	74.2	class default
-AvibeSheetFixtureTests	InstanceSheetGestureUITests	testColdRealBundleNeedsItsOwnWebContentAfterNativeReadiness	GATING	19.3	launch + page load on the real bundle
+AvibeSheetFixtureTests	InstanceSheetGestureUITests	testColdRealBundleNeedsItsOwnWebContentAfterNativeReadiness	GATING	29.1	launch + page load on the real bundle
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testFastFlickAtTheTopDismissesTheSheet	NIGHTLY	25.3	class default
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testMidListDownwardDragScrollsBeforeTheSheetDismisses	NIGHTLY	25.9	class default
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testOpenFailedSelectionReportsNativeRejectionAndRendersRowError	NIGHTLY	20.5	class default
-AvibeSheetFixtureTests	InstanceSheetGestureUITests	testReadinessMutationGuardsRejectMissingReceipts	GATING	0.2	0.2 s guard
+AvibeSheetFixtureTests	InstanceSheetGestureUITests	testReadinessMutationGuardsRejectMissingReceipts	GATING	2.4	0.2 s guard
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testSheetSurvivesCompactHeightRotation	NIGHTLY	20.2	class default
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testSwitchingPageCurrentBlockReopensTheSelectedInstance	NIGHTLY	46.1	class default
 AvibeSheetFixtureTests	InstanceSheetGestureUITests	testTopDownwardDragDismissesTheSheet	NIGHTLY	21.3	class default
@@ -32,8 +32,8 @@ AvibeTests	AppLockCapabilityTests	testOnlyAMissingPasscodeLetsTheLockStandDown	G
 AvibeTests	AppLockControllerTests	testACancelledOrFailedChangeKeepsTheChoice	GATING	0.0	class default
 AvibeTests	AppLockControllerTests	testAChangeIsSavedOnlyAfterVerification	GATING	0.0	class default
 AvibeTests	AppLockControllerTests	testStatusIsTheContractShape	GATING	0.0	class default
-AvibeTests	AppLockControllerTests	testTheLockWindowCoversEverythingAndNeverTakesKey	GATING	0.8	class default
-AvibeTests	AppLockControllerTests	testThePageReadsAndChangesThePolicyThroughTheBridge	GATING	6.0	class default
+AvibeTests	AppLockControllerTests	testTheLockWindowCoversEverythingAndNeverTakesKey	GATING	0.4	class default
+AvibeTests	AppLockControllerTests	testThePageReadsAndChangesThePolicyThroughTheBridge	GATING	4.4	class default
 AvibeTests	AppLockControllerTests	testTheSameChoiceOrNoPasscodeAsksNothing	GATING	0.0	class default
 AvibeTests	AppLockMachineTests	testAGlanceAwayWithoutBackgroundOnlyCoversForAMoment	GATING	0.0	class default
 AvibeTests	AppLockMachineTests	testAVoiceTakeDefersTheAutomaticPromptWithoutSpendingIt	GATING	0.0	class default
@@ -70,9 +70,9 @@ AvibeTests	DeviceChannelWireContractTests	testTheRedeemReplyIsAnOpaqueStringEpoc
 AvibeTests	DeviceChannelWireContractTests	testTheRequestPushesAreReadByTheExtensionsParser	NIGHTLY	0.0	class default
 AvibeTests	DeviceChannelWireContractTests	testTheTypedRefusalsOfAResultSettleIt	NIGHTLY	0.0	class default
 AvibeTests	DeviceDescriptionTests	testARestoredInstanceIsDescribedBeforeTheAccountCheckConfirms	NIGHTLY	12.5	device page text: visible in an RC
-AvibeTests	DeviceDescriptionTests	testDescribeAnswersOnlyTheInstanceMainFrame	GATING	1.1	Opus read: boundary (see opus-classification-read.md (A))
-AvibeTests	DeviceDescriptionTests	testDescribeAsksForAHealthBindingTicketOnlyWhenTheReportDoes	GATING	1.1	Opus read: boundary (see opus-classification-read.md (A))
-AvibeTests	DeviceDescriptionTests	testTheAppDescribesItselfOnlyToTheSelectedInstance	GATING	6.7	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DeviceDescriptionTests	testDescribeAnswersOnlyTheInstanceMainFrame	GATING	2.7	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DeviceDescriptionTests	testDescribeAsksForAHealthBindingTicketOnlyWhenTheReportDoes	GATING	6.2	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DeviceDescriptionTests	testTheAppDescribesItselfOnlyToTheSelectedInstance	GATING	15.5	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DeviceDescriptionTests	testTheBodyNamesOnlyTheIdentifiersItHas	NIGHTLY	0.0	device page text: visible in an RC
 AvibeTests	DeviceDescriptionTests	testTheInstallationIDIsDerivedPerInstance	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DeviceDescriptionTests	testTheModelNameComesFromTheHardwareIdentifier	NIGHTLY	0.0	device page text: visible in an RC
@@ -107,7 +107,7 @@ AvibeTests	DeviceLinkTests	testAdoptionCarriesTheHealthBearer	NIGHTLY	0.0	class 
 AvibeTests	DeviceLinkTests	testAnAmbiguousFailureAfterACommitKeepsTheCandidate	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnAnswerForAnotherInstanceIsNotTrusted	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnAttemptIsRedeemedOnceAndANewerChallengeRetiresTheOlder	NIGHTLY	0.0	class default
-AvibeTests	DeviceLinkTests	testAnEarlierAddressLinkIsRetiredLocallyWithoutSendingDelete	GATING	0.0	credential boundary: earlier-address link retires locally without sending DELETE to an unlisted origin
+AvibeTests	DeviceLinkTests	testAnEarlierAddressLinkIsRetiredLocallyWithoutSendingDelete	GATING	0.1	credential boundary: earlier-address link retires locally without sending DELETE to an unlisted origin
 AvibeTests	DeviceLinkTests	testAnEndedLinkTheInstanceNoLongerKnowsIsRetired	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnInstanceHealthIsPairedWithIsNotLinkedYet	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testAnOversizedAnswerIsNoAnswer	NIGHTLY	0.0	class default
@@ -118,7 +118,7 @@ AvibeTests	DeviceLinkTests	testAnUpdateRotatesTheLinkWithTheCurrentBearer	NIGHTL
 AvibeTests	DeviceLinkTests	testAnotherInstallationsLinkIsWithdrawnBeforeAnythingNew	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testClosingARotationsLastCandidateEndsItsEpoch	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testDefiniteRefusalsMapToReasonsAndDropTheCandidate	NIGHTLY	0.0	class default
-AvibeTests	DeviceLinkTests	testDeleteRetiresLocallyWithoutSendingWhenOriginDiffersAbsentOrUnconfirmed	GATING	0.0	credential boundary: DELETE and redeem send no bearer when listed origin differs, is absent, or is unconfirmed
+AvibeTests	DeviceLinkTests	testDeleteRetiresLocallyWithoutSendingWhenOriginDiffersAbsentOrUnconfirmed	GATING	0.1	credential boundary: DELETE and redeem send no bearer when listed origin differs, is absent, or is unconfirmed
 AvibeTests	DeviceLinkTests	testEndEvidenceStaysWhileAReceiptNeedsIt	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testNoInstallationIDMeansNothingToLink	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testNothingIsUsedUntilTheAccountIsConfirmedAfterLaunch	NIGHTLY	0.0	class default
@@ -127,7 +127,7 @@ AvibeTests	DeviceLinkTests	testOnlyTheExactAnswersEndAWithdrawal	NIGHTLY	0.0	cla
 AvibeTests	DeviceLinkTests	testSignOutEndsEveryLinkButKeepsTheV1Marks	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testTheAccountsAnswerEndsOtherAccountsAndUnlistedInstances	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testTheBridgeChecksParamsThenAdmissionAndPassesOutcomesThrough	NIGHTLY	1.1	class default
-AvibeTests	DeviceLinkTests	testTheBridgeOffersTheMethodsOnlyWhenTheBuildShipsThem	GATING	1.1	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DeviceLinkTests	testTheBridgeOffersTheMethodsOnlyWhenTheBuildShipsThem	GATING	5.3	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DeviceLinkTests	testTheChallengeIsPinnedV1BeforeAnythingElseEvenWhenItCannotGoOn	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testTheRecordedRedeemReplyInstallsTheLinkWithItsOpaqueEpoch	NIGHTLY	0.0	class default
 AvibeTests	DeviceLinkTests	testTheStoreIsOneThisDeviceOnlyItemThatSaysWhenItIsLocked	NIGHTLY	0.0	class default
@@ -231,10 +231,10 @@ AvibeTests	DeviceRequestsTests	testAnUnavailableRouteSendsNothingAndWaits	NIGHTL
 AvibeTests	DeviceRequestsTests	testAnUnhandledClaimIsHeldBackNoLongerThanItsLease	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testAnUnreadableReceiptStoreNeitherClaimsNorSpins	NIGHTLY	0.2	class default
 AvibeTests	DeviceRequestsTests	testAnotherInstancesReceiptIsNotHeldBackByAFailingManifest	NIGHTLY	0.1	class default
-AvibeTests	DeviceRequestsTests	testCredentialsGoOnlyToConfirmedListedOriginAndWaitWhileUnconfirmed	GATING	0.1	credential boundary: device-channel requests send only to confirmed listed origin and wait on cold-start unconfirmed list
+AvibeTests	DeviceRequestsTests	testCredentialsGoOnlyToConfirmedListedOriginAndWaitWhileUnconfirmed	GATING	0.2	credential boundary: device-channel requests send only to confirmed listed origin and wait on cold-start unconfirmed list
 AvibeTests	DeviceRequestsTests	testHealthDaysGoOverTheLinkUnderItsFloors	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testListChangeBetweenCheckAndSendSendsNothing	GATING	0.0	credential boundary: synchronous list check immediately before client.send stops sends when the list flips
-AvibeTests	DeviceRequestsTests	testListedOriginGuardLogsClosedAlphabetWithNoTokenOrOrigin	GATING	0.0	credential boundary: listed-origin guard emits closed-alphabet logs with no bearer, origin, or identifier
+AvibeTests	DeviceRequestsTests	testListedOriginGuardLogsClosedAlphabetWithNoTokenOrOrigin	GATING	0.1	credential boundary: listed-origin guard emits closed-alphabet logs with no bearer, origin, or identifier
 AvibeTests	DeviceRequestsTests	testManifestsGoOnlyInFrontAndAnswerForThemselves	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testNoClaimOrReceiptUsesALinkItsInstanceHasNotConfirmed	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testOnlyAHealthConnectCarriesItsDisplayID	NIGHTLY	0.0	class default
@@ -247,7 +247,7 @@ AvibeTests	DeviceRequestsTests	testTheManifestOffersOnlyWhatAHandlerCarriesOut	N
 AvibeTests	DeviceRequestsTests	testTheManifestReplyGivesHealthItsGrantAndFrontier	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testTheSameBodyIsTheSameBytes	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testTransientFailuresWaitBeforeTheNextClaim	NIGHTLY	1.5	class default
-AvibeTests	DeviceRequestsTests	testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff	GATING	0.1	credential boundary: untyped 401/410 or any reply from an unlisted address ends resending without backoff
+AvibeTests	DeviceRequestsTests	testUntypedRefusalOrAnswerFromUnlistedAddressEndsResendingWithoutBackoff	GATING	0.7	credential boundary: untyped 401/410 or any reply from an unlisted address ends resending without backoff
 AvibeTests	DirectConnectListenerTests	testABindCancelledAtAnyMomentSettlesItsOwnGeneration	GATING	0.1	class default
 AvibeTests	DirectConnectListenerTests	testABindOfAPortInUseFailsAsInUseAndSucceedsOnceThePortIsFree	GATING	1.1	class default
 AvibeTests	DirectConnectListenerTests	testABindOnAPortSomeoneElseHoldsFails	GATING	0.0	class default
@@ -465,26 +465,26 @@ AvibeTests	DirectMeasureTests	testTheWholeMeasurementsBoundEndsALegWhateverItsRe
 AvibeTests	DirectPathAppTests	testACachedPageStaysCoveredUntilItsInstanceAnswers	NIGHTLY	7.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAChangedStoredSelectionDuringTheOpenReturnsToTheList	NIGHTLY	8.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAChangedStoredSelectionStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	16.2	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink	GATING	7.8	restored to gate (#4795): device link main flow: an alarm the instance asks for is created only after the person confirms it, and is settled over the current link
-AvibeTests	DirectPathAppTests	testAColdStartOpensTheLastInstanceBeforeTheAccountIsChecked	GATING	63.2	cold start opens the last instance
-AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvibeBotBeforeOpening	GATING	37.7	session lifetime: asks before opening
+AvibeTests	DirectPathAppTests	testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink	GATING	15.6	restored to gate (#4795): device link main flow: an alarm the instance asks for is created only after the person confirms it, and is settled over the current link
+AvibeTests	DirectPathAppTests	testAColdStartOpensTheLastInstanceBeforeTheAccountIsChecked	GATING	110.7	cold start opens the last instance
+AvibeTests	DirectPathAppTests	testAColdStartPastTheConfirmationsLifetimeAsksAvibeBotBeforeOpening	GATING	26.0	session lifetime: asks before opening
 AvibeTests	DirectPathAppTests	testADifferentInstanceOpenedMeanwhileRefusesTheLateRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	28.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropOverASignInPageReopensOnlyWhenTheInstanceIsBack	NIGHTLY	30.3	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testADropUnderDirectOnlyReopensTheInstanceOnceAndKeepsTheChoice	NIGHTLY	27.5	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	GATING	7.0	restored to gate (#4795): never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
+AvibeTests	DirectPathAppTests	testAFailedOpenNeverLocksTheUserOutAndRetryTriesEveryWayIn	GATING	5.8	restored to gate (#4795): never locked out of an instance by a connection choice: a failed open under direct-only goes back to automatic and opens again, and each Retry on the failure screen tries another way in (the listener, then WebKit's own path)
 AvibeTests	DirectPathAppTests	testAHandOverActsOnlyWhileTheHostsPathIsUsableAndOnlyForTheSoleDocument	NIGHTLY	6.0	other functional flow
 AvibeTests	DirectPathAppTests	testAHeldFirstLoadIsMadeOnceByTheReturnAndNeverForAReplacedRuntime	NIGHTLY	7.2	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenIsEndedByANewerOpenOrASignOut	NIGHTLY	12.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenReleasedDuringANonKeepingOperationReturnsToTheList	NIGHTLY	11.0	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAHeldOpenSettlesAcrossThePushUpdateOnTheReturnToTheForeground	NIGHTLY	10.1	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAKeptRetryIsDroppedWhenAnotherInstanceIsOpened	NIGHTLY	17.6	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testALapseDuringAClaimedConfirmationSettlesNothing	GATING	23.6	restored to gate (#4795): account fence: while the account owes a second factor, link use is suspended: a confirmation creates and settles nothing, and the same claim is asked again after sign-in
+AvibeTests	DirectPathAppTests	testALapseDuringAClaimedConfirmationSettlesNothing	GATING	25.6	restored to gate (#4795): account fence: while the account owes a second factor, link use is suspended: a confirmation creates and settles nothing, and the same claim is asked again after sign-in
 AvibeTests	DirectPathAppTests	testALateClaimedCancelLeavesAPendingConfirmationUp	NIGHTLY	7.9	App-level repeat of the RC unit test SystemScheduleTests.testALateClaimedCancelLeavesAnOutstandingCreateAlone: a late cancel answers expired and the open confirmation stays up; the decision is pinned in the RC set
 AvibeTests	DirectPathAppTests	testALateControllerForAnOlderAttemptOfTheSameRuntimeLeavesTheRetryAlone	NIGHTLY	5.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testALateControllerForAnOlderRuntimeLeavesTheNewerSelectionAlone	NIGHTLY	6.0	other functional flow
 AvibeTests	DirectPathAppTests	testALaunchOpensAnInstanceListedOfflineOnlyForItsCachedPage	NIGHTLY	51.5	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAMarkedCachedPageShowsUncoveredAndKeepsItsContentOutOfTime	NIGHTLY	5.9	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testANewSignInDuringTheOpenReturnsToTheList	GATING	10.6	sign-in during open
+AvibeTests	DirectPathAppTests	testANewSignInDuringTheOpenReturnsToTheList	GATING	13.0	sign-in during open
 AvibeTests	DirectPathAppTests	testAReplacementAnswerCountsTheDirectRelayOnTheIrohTransportsPathOnce	DELETE	7.8	counts a path under host timing (bind 2.8 s > 2 s wait failed it on CI); the count is covered by DirectIrohTransportTests
 AvibeTests	DirectPathAppTests	testARestoredInstanceOpensAcrossThePushUpdateItStartsWithATransport	NIGHTLY	12.9	other functional flow
 AvibeTests	DirectPathAppTests	testARestoredInstanceOpensAcrossThePushUpdateItStartsWithoutATransport	NIGHTLY	11.2	restore race: the open stands while a push update runs; the cold-start restore main path is in the RC set (testColdStartRestoresLastInstanceWithNotificationsOn); the tapped-open sibling is NIGHTLY too
@@ -493,7 +493,7 @@ AvibeTests	DirectPathAppTests	testAReturnThatCannotBindItsPortKeepsThePageSaysSo
 AvibeTests	DirectPathAppTests	testARevertOverASignInPageLeavesThePage	NIGHTLY	5.7	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testARoutedOpenAndRetryAreHeldUntilTheReturnSettles	NIGHTLY	5.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testARuntimeAbandonedAtRegistrationEndsItsDirectSelection	NIGHTLY	12.1	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testASignOutDuringTheOpenReturnsToTheList	GATING	10.1	sign-out during open
+AvibeTests	DirectPathAppTests	testASignOutDuringTheOpenReturnsToTheList	GATING	13.0	sign-out during open
 AvibeTests	DirectPathAppTests	testASignOutStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	11.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAStatusWithNothingCurrentToAnswerForIsAnErrorNotATunnel	NIGHTLY	1.3	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATapOnARemovalClaimsItsOwnRequestOnly	NIGHTLY	7.7	notification-tap routing the person sees: a removal tap claims its own request with no wait and no second question; the removal decision is pinned in the RC set
@@ -506,13 +506,13 @@ AvibeTests	DirectPathAppTests	testAccountCoversTheRuntimeAndReturnsToItWhileAPus
 AvibeTests	DirectPathAppTests	testAccountOperationEndingAfterSelectionChangedPublishesNothing	NIGHTLY	27.0	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAccountOperationEndingWhileTransportIsNotUsablePublishesNothing	NIGHTLY	26.0	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAccountReopenedDuringRefreshPushCleanupBootstrapsSignedOut	NIGHTLY	14.7	other functional flow
-AvibeTests	DirectPathAppTests	testActualAccountAndSheetSignoutFinishWhileScheduleWriteFails	GATING	49.9	sign-out completes (50 s)
-AvibeTests	DirectPathAppTests	testAnAccountChangeDuringTheOpenReturnsToTheList	GATING	12.2	account change during open
+AvibeTests	DirectPathAppTests	testActualAccountAndSheetSignoutFinishWhileScheduleWriteFails	GATING	49.3	sign-out completes (50 s)
+AvibeTests	DirectPathAppTests	testAnAccountChangeDuringTheOpenReturnsToTheList	GATING	21.6	account change during open
 AvibeTests	DirectPathAppTests	testAnAccountSwitchStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight	NIGHTLY	22.6	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testAnAccountsCachedPagesGoWithASignOut	GATING	10.4	data does not cross sign-out
-AvibeTests	DirectPathAppTests	testAnAddressTheAccountNoLongerListsLosesWhatTheAppKeptForIt	GATING	12.4	cross-instance data
-AvibeTests	DirectPathAppTests	testAnAlarmSetOverOneLinkIsCancelledOverTheNext	GATING	7.9	restored to gate (#4795): account fence: the alarm ledger belongs to the account, so a re-link (new bearer and epoch) can still cancel it, over the new link only
-AvibeTests	DirectPathAppTests	testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst	GATING	51.6	session lifetime: asks before opening
+AvibeTests	DirectPathAppTests	testAnAccountsCachedPagesGoWithASignOut	GATING	18.8	data does not cross sign-out
+AvibeTests	DirectPathAppTests	testAnAddressTheAccountNoLongerListsLosesWhatTheAppKeptForIt	GATING	22.6	cross-instance data
+AvibeTests	DirectPathAppTests	testAnAlarmSetOverOneLinkIsCancelledOverTheNext	GATING	12.9	restored to gate (#4795): account fence: the alarm ledger belongs to the account, so a re-link (new bearer and epoch) can still cancel it, over the new link only
+AvibeTests	DirectPathAppTests	testAnAppAlivePastTheConfirmationsLifetimeClosesItsPageAndAsksFirst	GATING	58.1	session lifetime: asks before opening
 AvibeTests	DirectPathAppTests	testAnAppRequestInTheBackgroundReopensFailoverForTheCurrentStoreOnly	NIGHTLY	5.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens	NIGHTLY	2.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnEarlierVersionsFaultNoteIsRemovedUnreadAndOnlyWithATransport	NIGHTLY	10.1	direct-path behaviour/timing
@@ -532,14 +532,14 @@ AvibeTests	DirectPathAppTests	testChoosingDirectOnlyKeepsItAndOpensTheInstanceAg
 AvibeTests	DirectPathAppTests	testClaimedCreateKeepsDeviceResultAfterDeadlineCrosses	NIGHTLY	6.1	page-bridge create (no claim) whose OS result arrives past the deadline still answers scheduled; the person sees the alarm; the deadline decisions are pinned in the RC set
 AvibeTests	DirectPathAppTests	testColdBootstrapFailurePreservesScheduleOwnerAndManagedRecord	NIGHTLY	5.1	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWhenItsProviderUpdateIsInFlightAtRegistration	NIGHTLY	11.6	other functional flow
-AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWithNotificationsOn	GATING	14.4	cold start restore
+AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWithNotificationsOn	GATING	89.6	cold start restore
 AvibeTests	DirectPathAppTests	testColdStartRestoresLastInstanceWithNotificationsOnWithATransport	NIGHTLY	14.4	other functional flow
-AvibeTests	DirectPathAppTests	testCompletedDeletionWithFailedReadbackAndDetachCannotAuthorizeCachedAccount	GATING	24.0	deleted account cannot authorise cache
+AvibeTests	DirectPathAppTests	testCompletedDeletionWithFailedReadbackAndDetachCannotAuthorizeCachedAccount	GATING	22.5	deleted account cannot authorise cache
 AvibeTests	DirectPathAppTests	testContinuousRuntimeOpenTimerUsesTheScheduleCallAsItsDeadlineOrigin	NIGHTLY	0.2	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testCorruptSystemScheduleStoreReturnsTheLocalStateErrorThroughTheBridge	NIGHTLY	5.9	alarm/reminder flow
-AvibeTests	DirectPathAppTests	testCrossOperationCommitFailureCannotSwallowCapturedOrBridgeCancelControl	GATING	11.3	nothing scheduled twice / cancel control
+AvibeTests	DirectPathAppTests	testCrossOperationCommitFailureCannotSwallowCapturedOrBridgeCancelControl	GATING	371.5	nothing scheduled twice / cancel control
 AvibeTests	DirectPathAppTests	testDeferredColdLogoutRemainsUnmanagedThroughAppRecoveryAndAccountReopen	NIGHTLY	20.9	other functional flow
-AvibeTests	DirectPathAppTests	testDetachReopenRequiresRealAuthenticationAcrossEveryRestartOutcome	GATING	127.9	sign-in really requires authentication (128 s: fix the test, do not move it)
+AvibeTests	DirectPathAppTests	testDetachReopenRequiresRealAuthenticationAcrossEveryRestartOutcome	GATING	204.6	sign-in really requires authentication (128 s: fix the test, do not move it)
 AvibeTests	DirectPathAppTests	testDirectHandoverIsVersionTwoTakesNoParametersAndPassesTheSoleDocument	NIGHTLY	1.1	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testDirectOnlyGoesBackToAutomaticAfterTwoUnlinkedAnswers	NIGHTLY	5.6	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testDirectOnlyGoesBackToAutomaticWhenItsOpenRunsOutOfTime	NIGHTLY	7.1	direct-path behaviour/timing
@@ -553,16 +553,16 @@ AvibeTests	DirectPathAppTests	testGoogleRedirectPausesTheRealAttemptPastItsOrigi
 AvibeTests	DirectPathAppTests	testInstanceSwitchEndsPendingScheduleWithoutCallingTheSystem	NIGHTLY	6.4	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testLatePermissionReturnCannotCreateForAReplacedRuntime	NIGHTLY	6.3	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testLegacyDocumentFinishEndsTheAutomaticBudgetWithoutClaimingReady	NIGHTLY	4.9	open-flow timing the person sees: a finished legacy document ends the automatic budget without claiming ready; no boundary
-AvibeTests	DirectPathAppTests	testLogoutDuringClaimedCreateDetachesThenCleansUpLateOSSuccessLocally	GATING	11.0	restored to gate (#4795): sign-out fence: a sign-out during a create detaches its record, and the late OS success is cancelled locally and answered stale_context
+AvibeTests	DirectPathAppTests	testLogoutDuringClaimedCreateDetachesThenCleansUpLateOSSuccessLocally	GATING	12.7	restored to gate (#4795): sign-out fence: a sign-out during a create detaches its record, and the late OS success is cancelled locally and answered stale_context
 AvibeTests	DirectPathAppTests	testNamedInstanceEntryKeepsOneSheetAndReadsTheCurrentCatalogName	NIGHTLY	29.6	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testNativeCleanupRetriesOnLaunchForegroundAndBridgeClaims	GATING	6.4	restored to gate (#4795): sign-out/withdraw fence: cleanup of a removed alarm is retried at launch, foreground and bridge claim, and never removes a retained alarm
+AvibeTests	DirectPathAppTests	testNativeCleanupRetriesOnLaunchForegroundAndBridgeClaims	GATING	6.8	restored to gate (#4795): sign-out/withdraw fence: cleanup of a removed alarm is retried at launch, foreground and bridge claim, and never removes a retained alarm
 AvibeTests	DirectPathAppTests	testNonOverlappingAccountOperationDoesNotRepublishDirectPreference	NIGHTLY	25.0	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testPendingScheduleRetryUsesOperationIntentInsteadOfRequestID	GATING	5.9	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	DirectPathAppTests	testPendingScheduleRetryUsesOperationIntentInsteadOfRequestID	GATING	8.7	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	DirectPathAppTests	testPolicyCancellationFailsOnlyAnUnfinishedDocument	NIGHTLY	4.6	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testPolicyHandoffEndsAutomaticTimingWithoutHandingOffAnEmptyDocument	NIGHTLY	4.5	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testPrimaryDownloadEndsTimingWithoutASecondCancellationSettlement	NIGHTLY	11.0	alarm/reminder flow
-AvibeTests	DirectPathAppTests	testPrimaryNavigationAwayRevokesPendingScheduleAuthority	GATING	8.3	native authority revoked on navigation
-AvibeTests	DirectPathAppTests	testProvisionalNavigationRevokesScheduleAuthorityBeforeURLChanges	GATING	6.6	native authority revoked on navigation
+AvibeTests	DirectPathAppTests	testPrimaryNavigationAwayRevokesPendingScheduleAuthority	GATING	9.1	native authority revoked on navigation
+AvibeTests	DirectPathAppTests	testProvisionalNavigationRevokesScheduleAuthorityBeforeURLChanges	GATING	34.8	native authority revoked on navigation
 AvibeTests	DirectPathAppTests	testRetryBindsTheListenersPortAtOnceWhenItIsFreeAgain	NIGHTLY	20.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testRuntimeCancelClosesPendingAndSubmittedConfirmation	NIGHTLY	6.9	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testRuntimeControllerRegistrationSurvivesOrdinaryAccountWork	NIGHTLY	10.2	open/recovery flow the owner meets in an RC
@@ -588,8 +588,8 @@ AvibeTests	DirectPathAppTests	testRuntimeOpenNavigationStillSettlesDuringOrdinar
 AvibeTests	DirectPathAppTests	testRuntimeOpenRetryDuringOrdinaryAccountWorkCreatesAndRegistersANewAttempt	NIGHTLY	11.5	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testRuntimeOpenTimeoutNoticeOffersNoSecondReopenAndLeavesThePageTopUncovered	NIGHTLY	14.5	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testRuntimeOpeningCopyIsApprovedInBothLocales	NIGHTLY	0.0	open/recovery flow the owner meets in an RC
-AvibeTests	DirectPathAppTests	testSameOriginPopupCannotUsePrimaryRuntimeScheduleAuthority	GATING	3.1	page cannot use native functions it was not granted
-AvibeTests	DirectPathAppTests	testSameOriginReturnDoesNotReviveARequestRevokedAtProvisionalStart	GATING	65.1	revoked request stays revoked (65 s)
+AvibeTests	DirectPathAppTests	testSameOriginPopupCannotUsePrimaryRuntimeScheduleAuthority	GATING	2.8	page cannot use native functions it was not granted
+AvibeTests	DirectPathAppTests	testSameOriginReturnDoesNotReviveARequestRevokedAtProvisionalStart	GATING	142.9	revoked request stays revoked (65 s)
 AvibeTests	DirectPathAppTests	testScheduleDenialAndExpiredConfirmationNeverCallTheSystem	NIGHTLY	7.6	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testSettingTheChoiceReopensTheInstanceWhereThePageWas	NIGHTLY	5.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testTenConsecutiveSwitchesOpenWhenEachProviderUpdateIsInFlightAtRegistration	NIGHTLY	70.6	other functional flow
@@ -618,7 +618,7 @@ AvibeTests	DirectPathAppTests	testWebContentRestartResumesOnlyAStoppedAuthentica
 AvibeTests	DirectPathAppTests	testWebViewControllerReportsInstancePageLoadsByReasonAndForegroundState	NIGHTLY	1.1	other functional flow
 AvibeTests	DirectPathAppTests	testWithATransportTheRouteIsWrittenBeforeTheFirstLoadAndTheStatusReachesThePage	NIGHTLY	13.4	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testWithTheChannelOffNothingIsClaimed	NIGHTLY	14.1	checks the injected-off switch (nothing is claimed), which no shipped build takes; the same test also runs the channel-on half (a claim is made); the claimed-alarm flow itself is pinned by testAClaimedAlarmIsConfirmedNativelyAndSettledOverItsLink in the RC set
-AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	GATING	12.6	restored to gate (#4795): device-link admission: with the channel on, the old bridge refuses a marked binding and a document that was never verified
+AvibeTests	DirectPathAppTests	testWithTheChannelOnTheOldBridgeNeedsAVerifiedLegacyDocument	GATING	13.1	restored to gate (#4795): device-link admission: with the channel on, the old bridge refuses a marked binding and a document that was never verified
 AvibeTests	DirectPathAppTests	testWithoutATransportHasNoDirectCapabilityNoListenerAndNoRouteWrite	NIGHTLY	13.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testWithoutATransportNoRendezvousWebViewIsHandedOut	NIGHTLY	7.5	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testWithoutATransportNothingIsGated	NIGHTLY	6.4	direct-path behaviour/timing
@@ -772,7 +772,7 @@ AvibeTests	FormAccessoryBarTests	testHidingTwiceKeepsTheSameSubclass	NIGHTLY	0.0
 AvibeTests	FormAccessoryBarTests	testInstanceWebViewsShowNoFormAccessoryBar	NIGHTLY	0.0	keyboard bar: visible in an RC
 AvibeTests	FormAccessoryBarTests	testTheSignInPageKeepsWebKitsDefaultAccessory	NIGHTLY	0.0	keyboard bar: visible in an RC
 AvibeTests	FormAccessoryBarTests	testVoiceConsentMarkerIsReadFromTheInstancePage	NIGHTLY	7.0	keyboard bar: visible in an RC
-AvibeTests	HealthDataReaderTests	testARealShapedUploadIsTheCheckedInContractFixture	GATING	0.0	App/instance upload contract: the App's real-shaped upload must equal the fixture the instance contract accepts (the 78.1 fractional-steps miss)
+AvibeTests	HealthDataReaderTests	testARealShapedUploadIsTheCheckedInContractFixture	GATING	0.1	App/instance upload contract: the App's real-shaped upload must equal the fixture the instance contract accepts (the 78.1 fractional-steps miss)
 AvibeTests	HealthDataReaderTests	testActivityRequiresBothQuantitiesAndUsesTheirRealLatestSampleEnd	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testHeartAverageIsClampedBeforeBuildingTheUploadPayload	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testHeartDailySummariesPreserveEmptyRealZeroAndSampleFreshness	GATING	0.0	class default
@@ -798,30 +798,30 @@ AvibeTests	HealthDataReaderTests	testUnspecifiedSleepFromAnotherSourceDoesNotSup
 AvibeTests	HealthDataReaderTests	testWorkoutActivityNamesIncludeModernTypesAndUnknownFallback	GATING	0.0	class default
 AvibeTests	HealthDataReaderTests	testWorkoutsBelongToTheirStartDayAndKeepMissingOptionalQuantitiesAbsent	GATING	0.0	class default
 AvibeTests	HealthSyncTests	testA422IsTriedAgainAtTheNextWakeWhileA426StillSuspends	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testABindingTicketComesOnlyFromTheConnectedPairingInFront	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
-AvibeTests	HealthSyncTests	testAConnectForAnotherInstanceAccountOrOriginShowsNoSheet	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testABindingTicketComesOnlyFromTheConnectedPairingInFront	GATING	0.2	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	HealthSyncTests	testAConnectForAnotherInstanceAccountOrOriginShowsNoSheet	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAConsentThatWasNotSentLeavesNoIntent	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testADefiniteConsentAnswerIsNeverSentAgain	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testADefiniteFailureAfterAllowIsToldAndAnOvertakenDecisionIsNot	NIGHTLY	0.4	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testADifferentDeviceIsReplacedOnlyOnceTheGrantIsInHand	GATING	0.1	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testADifferentDeviceIsReplacedOnlyOnceTheGrantIsInHand	GATING	1.5	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAFirstConnectOnTheLinkMakesALinkOnlyDeviceAndReceiptsItsRecentWindow	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAFloorBeyondTheProofEndsTheRetryAtOnce	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
-AvibeTests	HealthSyncTests	testAHealthKitWakeAfterTheOriginLeftTheListSendsNothing	GATING	0.3	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAFloorBeyondTheProofEndsTheRetryAtOnce	GATING	0.2	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAHealthKitWakeAfterTheOriginLeftTheListSendsNothing	GATING	0.5	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAHeldManifestHoldsTheOutboxOfItsPass	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALapsingProofStopsTheRetryAndFallsBackToTodaysHandling	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALateConsentReplyChangesNothingOnAReplacedLink	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALaterNotSentDoesNotEraseTheEvidenceOfAnEarlierLostReply	NIGHTLY	0.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testALaterResumeKeepsPollingOnlyWhenItCarriesTheRealForegroundState	NIGHTLY	0.4	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testALegacyConnectSheetCarriesNoDecisionIdOrReplacedPhone	GATING	0.0	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testALegacyDeviceOfThisInstanceIsNotReplacedByAConsent	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testALegacyConnectSheetCarriesNoDecisionIdOrReplacedPhone	GATING	0.3	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testALegacyDeviceOfThisInstanceIsNotReplacedByAConsent	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testALinkAdoptsOnlyThisAccountsPairedDevice	GATING	0.0	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testALinkOnlyDeviceNeverReachesALegacyEndpoint	GATING	0.1	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testALinkOrAccountChangedBetweenAttemptsEndsTheRetryAndChangesNothing	GATING	0.3	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testALinkOnlyDeviceNeverReachesALegacyEndpoint	GATING	0.7	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testALinkOrAccountChangedBetweenAttemptsEndsTheRetryAndChangesNothing	GATING	0.4	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testALinkRefusalKeepsTheHealthDevice	NIGHTLY	40.1	real-time retry waits (40 s): host-timing sensitive
 AvibeTests	HealthSyncTests	testALinkThatNamesNoGrantAdoptsNothing	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAListedOriginOrAnUnknownListKeepsTheConnection	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAListedOriginOrAnUnknownListKeepsTheConnection	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testALostConsentAnswerIsRecoveredByClaimingTheRequestAgain	NIGHTLY	0.2	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testALostConsentReplyIsSentAgainAndTheGrantIsCommittedOnce	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testALostConsentReplyIsSentAgainAndTheGrantIsCommittedOnce	GATING	0.1	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testANewGrantIncarnationIsNotWidenedByTheOldScopeOrItsBackfill	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testANotYetSentConsentWaitsItsScheduleAndThenSucceeds	NIGHTLY	0.4	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAPageThatSaysTheDecisionWasOvertakenClaimsAgainAndApprovesNothing	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -831,15 +831,15 @@ AvibeTests	HealthSyncTests	testAProofThatLapsesDuringAWaitIsNotSent	NIGHTLY	0.2	
 AvibeTests	HealthSyncTests	testAReadInFlightWhenItsGrantIsRefusedSendsNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARefreshIsReceiptedAfterItsRecentWindowAndOnlyWithinTheGrant	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARefusedHistorySliceIsReadAgainInTheNextWakeNotThisOne	GATING	0.3	history on the link: a rejected slice must neither stop the walk nor be uploaded again in a loop within one wake
-AvibeTests	HealthSyncTests	testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testARefusedLegacyUploadReadsAgainUnderTheCurrentGrant	GATING	0.4	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARefusedRefreshUploadOnTheLegacyRouteKeepsItsReadStates	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testARefusedUploadIsDroppedAloneAndTheNextDeliveryUploadsAgain	GATING	0.1	upload boundary: a rejected upload must not silence Health for good (App 1.0 (78.1) on the owner's phone)
 AvibeTests	HealthSyncTests	testARenameAnsweredWhileIdleEndsTheDeviceBeforeASignOutCouldRevokeIt	GATING	0.3	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAReplacementThatCannotSaveItsIdentityKeepsItsRecoveryRecord	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAResumeArrivingDuringRestorationStillConverges	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testARetiredGrantStopsTheHistoryWalkUntilANewGrant	GATING	0.3	restored to gate (#4795): history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
+AvibeTests	HealthSyncTests	testARetiredGrantStopsTheHistoryWalkUntilANewGrant	GATING	0.4	restored to gate (#4795): history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
 AvibeTests	HealthSyncTests	testARetiredPollLoopCannotClearTheNextLoopsHandle	NIGHTLY	0.8	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testARevokedDeviceReconnectedInTheSameForegroundPollsAgain	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testARevokedDeviceReconnectedInTheSameForegroundPollsAgain	GATING	0.6	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testARoundTripThroughTheBackgroundDuringAWaitEndsTheRetry	NIGHTLY	0.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testASecondConnectWhileASheetIsUpIsLeftToItsLease	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testASecondFailedReadNeverTurnsIntoAReplacement	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -851,21 +851,21 @@ AvibeTests	HealthSyncTests	testATransientHealthKitDeliveryFailureRetriesThePendi
 AvibeTests	HealthSyncTests	testATransientManifestFailureStillDeliversResultsAndRetriesOnceAtTheEndOfThePass	NIGHTLY	31.0	real-time retry waits (31 s): host-timing sensitive
 AvibeTests	HealthSyncTests	testATransientPollingFailureRetriesThePendingResult	NIGHTLY	5.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testATransientUploadFailureWithoutRetryAfterDoesNotRetransmitImmediately	NIGHTLY	5.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAccountDiscoveryInterruptionDuringHeartConsentPreservesTheExistingDeviceAndOutbox	GATING	0.1	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testAcknowledgedUploadSurvivesAccountAuthorizationGatesWithoutRetransmission	GATING	0.2	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testAnAccountLeftWithNoInstanceEndsAnIdleDeviceWithoutARevoke	GATING	0.3	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAccountDiscoveryInterruptionDuringHeartConsentPreservesTheExistingDeviceAndOutbox	GATING	0.7	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAcknowledgedUploadSurvivesAccountAuthorizationGatesWithoutRetransmission	GATING	0.6	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAnAccountLeftWithNoInstanceEndsAnIdleDeviceWithoutARevoke	GATING	0.4	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnAdoptionInterruptedBeforeItsReconciliationFinishesItAtLaunch	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnAuthorizationLapseDuringAConsentKeepsTheExistingDevice	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnExpansionApprovedAgainAfterALostReplyKeepsWhatIsStillConfirmed	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnExpansionOnAnAdoptedLinkKeepsTheDeviceAndWidensOnlyByTheApproval	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAnIgnoredSignOutLeavesTheConsentRecord	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAnIgnoredSignOutLeavesTheConsentRecord	GATING	0.1	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnOlderInstanceIsNotAskedAgainWhileOtherFailuresAreAfterTheirWait	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnOlderManifestResponseCannotUndoApprovedHeartConsent	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnOnLinkSuspensionAnOlderBuildLeftIsLiftedAtTheNextLaunch	GATING	0.1	upload boundary: a phone an older build left suspended on the link after a rejected upload must recover by itself
-AvibeTests	HealthSyncTests	testAnOriginTheConfirmedListNoLongerHasIsDisconnectedWithoutAnyRequest	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAnOriginTheConfirmedListNoLongerHasIsDisconnectedWithoutAnyRequest	GATING	0.4	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAnOvertakenDecisionLeavesNoDeviceAndIsClaimedAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAnUnansweredHealthKitSheetIsReleasedByTheDeadline	NIGHTLY	0.6	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testAnUnreadableCredentialNeverReplacesAnExistingDevice	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testAnUnreadableCredentialNeverReplacesAnExistingDevice	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testApprovedHeartExpansionHonorsTheSharedRetryDelayWithoutRetryAfter	NIGHTLY	30.1	real-time retry waits (30 s): host-timing sensitive
 AvibeTests	HealthSyncTests	testApprovedHeartExpansionOutlivesTheNativeReplyDeadline	NIGHTLY	0.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testApprovedHeartExpansionRetriesWithoutResumeOrRestart	NIGHTLY	5.1	Health flow the owner walks in an RC
@@ -879,10 +879,10 @@ AvibeTests	HealthSyncTests	testBeforeTheGrantIsKnownAStampedOutboxIsKept	NIGHTLY
 AvibeTests	HealthSyncTests	testBootstrapRevalidatesAlreadyLoadedIdentityWhileEarlierResumeIsSuspended	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testClaimReconcilesExpandedServerScopeBeforeQueryingIt	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testCleanupOfAnAbsentDirectoryCompletes	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testColdAuthenticationRestoresOnceAndCoalescesEventsDuringRestore	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
-AvibeTests	HealthSyncTests	testColdAuthenticationRetainsOnePassBehindActiveRestoreAndLogoutRetiresIt	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testColdAuthenticationRestoresOnceAndCoalescesEventsDuringRestore	GATING	0.4	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testColdAuthenticationRetainsOnePassBehindActiveRestoreAndLogoutRetiresIt	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testColdCleanupRetainsMarkerUntilSystemDeliveryDisableCompletes	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testColdCompletionAccountsForTheDurableHeadWithoutAccountOrKeychain	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testColdCompletionAccountsForTheDurableHeadWithoutAccountOrKeychain	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testColdCompletionBeforeHeldManifestDoesNotRetransmitAfterRestoration	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testColdCompletionRejectsUncommittedNonHeadWrongSequenceAnd409	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testColdCompletionWithUnavailableStorageKeepsTheOutbox	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -896,7 +896,7 @@ AvibeTests	HealthSyncTests	testCredentialItemsArePrivateDeviceOnlyAndLogoutKeeps
 AvibeTests	HealthSyncTests	testDecliningHeartExpansionAndItsAuthorizationTimeoutKeepLegacySync	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testDecliningNativeConsentDoesNotAuthorizeReadOrPair	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testDecliningTheSheetSettlesDeclinedAndLeavesNothing	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testDeviceClientUsesJSONBearerWithoutCookiesAndDoesNotFollowRedirects	GATING	0.2	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	HealthSyncTests	testDeviceClientUsesJSONBearerWithoutCookiesAndDoesNotFollowRedirects	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	HealthSyncTests	testDeviceResponsesPreserveUnauthorizedAndRetryAfter	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testDeviceTargetsRejectRemoteHTTPOriginComponentsAndEscapingPaths	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testEnqueueAndAckPersistTheResultDependencyInTheSameStateTransition	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -908,7 +908,7 @@ AvibeTests	HealthSyncTests	testExhaustedSequenceAndOversizedPayloadDoNotMutateDu
 AvibeTests	HealthSyncTests	testExpiredAuthorizationCannotPairAheadOfTheQueuedTimeoutCallback	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testExplicitCleanupOfUnreadableStorageCompletesOnlyOnceTheDirectoryIsGone	GATING	0.1	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testExplicitCleanupRemovesUndecodableStorageAndAllowsReconnection	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testFailedLogoutCleanupCannotRestoreEvenForTheSameAccountAfterRelaunch	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testFailedLogoutCleanupCannotRestoreEvenForTheSameAccountAfterRelaunch	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testFailedSetupCleanupRetriesAfterRelaunch	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testFirstConnectionOffersOptionalHelpOnlyForACompleteEmptyStepWindow	NIGHTLY	0.6	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testForegroundRestorationPollsDespiteTheManifestAndRetriesAFailedManifest	NIGHTLY	6.1	Health flow the owner walks in an RC
@@ -922,17 +922,17 @@ AvibeTests	HealthSyncTests	testHeartExpansionKeepsTheDeviceAndBackfillsOnlyNewMe
 AvibeTests	HealthSyncTests	testHistoryConsentWordingFollowsTheSystemSheet	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHistorySlicesWalkBackToTheOldestSample	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHistoryWalksBackOneAcknowledgedSliceAtATime	GATING	0.3	restored to gate (#4795): history on the link: upload must not continue after access is withdrawn / the same days must not be uploaded twice (converted to a linked device, #4795)
-AvibeTests	HealthSyncTests	testInstanceAndShowPageBridgeOnlyExposeConnectStateAndRejectSubframes	GATING	13.1	Opus read: boundary (see opus-classification-read.md (A))
-AvibeTests	HealthSyncTests	testInvalidatedRuntimeWebViewRejectsHealthConnectAfterAccountTransition	GATING	1.2	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testInstanceAndShowPageBridgeOnlyExposeConnectStateAndRejectSubframes	GATING	3.3	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	HealthSyncTests	testInvalidatedRuntimeWebViewRejectsHealthConnectAfterAccountTransition	GATING	1.6	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testKeychainReadKeepsProtectionDistinctFromMissingAndOtherFailures	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLateAuthorizationCannotPairAfterTheSetupDeadline	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLatePairResponseCannotCommitOrClearAReplacementConnection	NIGHTLY	3.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testLinkFailureNoticeAndSharedFailureNoticeInBothLanguages	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testLogoutClearsCredentialsFilesAndCancelsUnacknowledgedUpload	GATING	0.1	credential/upload boundary by name
-AvibeTests	HealthSyncTests	testLogoutDuringPairDoesNotRestoreCredentialsWhenTheResponseArrives	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testLogoutClearsCredentialsFilesAndCancelsUnacknowledgedUpload	GATING	0.2	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testLogoutDuringPairDoesNotRestoreCredentialsWhenTheResponseArrives	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testMismatchedUploadAckKeepsTheDurableDependencyUntilAValidAck	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testNoTicketAnswerChangesTheHealthConnection	NIGHTLY	0.6	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testNoTicketIsAskedForAPausedDelistedOrOtherAccountsPairing	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testNoTicketIsAskedForAPausedDelistedOrOtherAccountsPairing	GATING	0.2	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testObserverChangesDuringAnActiveQueryWaitForAFreshDurablePayload	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testObserverWakesDuringAQueryShareOneFollowUpQuery	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testObserversAreRegisteredEvenIfTheFirstManifestFails	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -940,7 +940,7 @@ AvibeTests	HealthSyncTests	testOldConnectionAckCannotConsumeNewConnectionPayload
 AvibeTests	HealthSyncTests	testOldInstanceCapabilityFallbackNeverUploadsHeartMetrics	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testOldSetupFailureCannotClearANewerCommittedConnection	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testOnALinkNotUsableYetNothingIsSent	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testOnTheLinkA426DoesNotSuspendHealthAndSignOutSendsNoLegacyRevoke	GATING	0.1	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testOnTheLinkA426DoesNotSuspendHealthAndSignOutSendsNoLegacyRevoke	GATING	0.4	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testOnTheLinkNothingGoesToTheLegacyPaths	NIGHTLY	40.3	real-time retry waits (40 s): host-timing sensitive
 AvibeTests	HealthSyncTests	testOnTheLinkWithoutAGrantNothingIsReadOrSent	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testOverTheLinkOnlyHealthDaysGoOutAndAnswersMapAsBefore	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -949,21 +949,21 @@ AvibeTests	HealthSyncTests	testPausingSameAccountRetainsBindingAndCatalogRemoval
 AvibeTests	HealthSyncTests	testPendingUploadStaysCommittedBeyondTheBoundedAttemptWithoutSuccess	NIGHTLY	41.1	real-time retry waits (41 s): host-timing sensitive
 AvibeTests	HealthSyncTests	testPresentedConsentHostDismissesBeforeAuthorizingHealth	NIGHTLY	2.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testPreviouslyDeterminedAuthorizationCanConnectWithEmptyReadResults	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testProtectedStartupWaitsForUnlockedAuthoritativeAccountBeforeBindingComparison	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testProtectedStartupWaitsForUnlockedAuthoritativeAccountBeforeBindingComparison	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testReadableCorruptStateClearsCapturedCredentialWithoutQuerying	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRealUploadDelegateFinishesSystemEventsAfterLocalAckWithoutWaitingForNetwork	NIGHTLY	1.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testReconcileAfterAdoptionDiscardsTheLegacyOutboxAndSendsOneFreshWindow	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testReconcileAfterAdoptionDiscardsTheLegacyOutboxAndSendsOneFreshWindow	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testReconnectingReplacesADelistedDeviceWithoutRevokingItAtItsOldOrigin	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRepeatedClaimsUseTheDurableResultWithoutQueryingAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testRestartReconcilesAnApprovedExpansionAfterItsManifestResponseWasLost	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testRestoreQueriesAnInterruptedReservationAndWaitsForTheNewPayloadAck	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testRestoreReplaysDurablePayloadWithoutRequeryAndConsumesItsAck	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testResumeDoesNotCleanActiveProvisionalConnect	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testRevokedSuspendedPausedOrBackgroundContinuationsSendNothingFurther	GATING	6.7	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testRevokedSuspendedPausedOrBackgroundContinuationsSendNothingFurther	GATING	6.8	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRollbackWithAHeldSystemCallbackReturnsFailureAndKeepsCleanupPending	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testSequenceAndOutboxSurviveReopenAndAreExcludedFromBackup	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testSetupFailuresRollbackBeforeObserversOrUpload	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testSignOutRemovesAnUnansweredConsentsRecord	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
+AvibeTests	HealthSyncTests	testSignOutRemovesAnUnansweredConsentsRecord	GATING	0.3	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testStaleHTTPResponseNeverSynthesizesAnAckOrSuccessfulResult	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testStateWrittenBeforeHistoryDecodes	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testSuccessWaitsForUploadAckAndReportsOnlyClaimedMetricStates	NIGHTLY	0.1	Health flow the owner walks in an RC
@@ -973,7 +973,7 @@ AvibeTests	HealthSyncTests	testTheClientRefusesALinkOnlyMarkerOnTheLegacyPaths	G
 AvibeTests	HealthSyncTests	testTheDeadlineStillReleasesAnAllowedSheetThatIsNotDismissed	NIGHTLY	0.4	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testTheDecisionIsBoundedByTheRequestsDeadlineNotTheLease	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testTheFirstConsentIsAdmittedLikeTheOthers	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testTheFirstLinkManifestAdoptsTheDeviceAndLiftsALegacySuspension	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testTheFirstLinkManifestAdoptsTheDeviceAndLiftsALegacySuspension	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testTheForegroundPollStopsOnceTheOriginLeftTheList	GATING	0.5	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testTheFreshWindowOwedAfterAdoptionIsQueuedAtTheNextLaunch	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testTheIssueAnswerMustCarryAWellFormedUnexpiredTicket	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -991,7 +991,7 @@ AvibeTests	HealthSyncTests	testTheSheetWithdrawsWhenTheRequestEnds	NIGHTLY	0.3	H
 AvibeTests	HealthSyncTests	testTransientResultFailureRetriesOnceForTheResultAndTheNextPayload	GATING	6.1	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testTransientResultFailureWithAnEmptyOutboxStillRetriesTheResult	NIGHTLY	5.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUnauthorizedDeviceClearsLocalStateWithoutTryingToRevokeAgain	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testUncommittedAndDifferentWebsiteStoreCredentialsFailClosed	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testUncommittedAndDifferentWebsiteStoreCredentialsFailClosed	GATING	0.3	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testUnknown403RetainsCommittedOutboxAndCredential	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testUnknownAccountNeverRestoresAndLaterAccountWithoutSelectionRejectsOldCredentials	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testUnreadableStorageWithoutCleanupIntentIsRetained	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -1003,33 +1003,33 @@ AvibeTests	InstanceSessionCopyTests	testAClientTakesTheSessionOfASignInMadeSince
 AvibeTests	InstanceSessionCopyTests	testAnAnswerThatDoesNotComeInTimeIsNoAnswer	GATING	0.1	class default
 AvibeTests	InstanceSessionCopyTests	testOnlyTheInstancesOwnSessionCookieForThatHostIsTheSession	GATING	0.0	class default
 AvibeTests	InstanceSessionCopyTests	testTheClientAsksFromAStoreOfItsOwnAndCopiesTheSessionOnceMoreOnA401	GATING	11.9	class default
-AvibeTests	InstanceSessionCopyTests	testTheSessionAloneIsCopiedAndTheAccountsStoreKeepsWhatItHad	GATING	0.1	the copy boundary through recording stores, no WebKit
+AvibeTests	InstanceSessionCopyTests	testTheSessionAloneIsCopiedAndTheAccountsStoreKeepsWhatItHad	GATING	0.0	the copy boundary through recording stores, no WebKit
 AvibeTests	InstanceSessionCopyTests	testWebKitsStoresCarryTheSessionAsTheInstanceSetIt	NIGHTLY	11.4	WebKit cookie round trip of the gated copy; CI simulator cookie IPC stalls for minutes
 AvibeTests	MobileAuthTransportIntegrationTests	testAnOperationTellsTheDirectPathBeforeAnythingReachesTheControlPlane	NIGHTLY	6.7	order of the direct-path hook (DirectAppRequests.begin): the path is told before the first byte of an App-initiated control-plane request, so a background request gets route fail-over; a miss costs only that fail-over, no account, credential or data boundary, so it stays NIGHTLY
-AvibeTests	MobileAuthTransportIntegrationTests	testCallbackTokensDoNotFollowACrossOriginRedirect	GATING	5.8	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testCookieHandoffRotationDeletionAndMutationOrigin	GATING	6.0	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testDelayedOldStoreResponseCannotRestoreCookiesAfterRotation	GATING	1.2	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testCallbackTokensDoNotFollowACrossOriginRedirect	GATING	4.9	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testCookieHandoffRotationDeletionAndMutationOrigin	GATING	5.7	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testDelayedOldStoreResponseCannotRestoreCookiesAfterRotation	GATING	11.3	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testFailureMappingIsStageAccurateForEveryOperation	GATING	0.1	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testHangingLogoutStillRotatesTheLocalStore	GATING	7.2	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testHangingLogoutStillRotatesTheLocalStore	GATING	8.1	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testHangingReadinessLoadTimesOut	NIGHTLY	3.1	timeout mapping: a readiness load with no answer ends as a network error; visible error, no boundary
 AvibeTests	MobileAuthTransportIntegrationTests	testHangingSessionReadTimesOut	NIGHTLY	6.1	timeout mapping: a session read with no answer ends as a network error; visible error, no boundary
 AvibeTests	MobileAuthTransportIntegrationTests	testMalformedSessionPayloadMapsToNetwork	NIGHTLY	5.8	error mapping: a malformed session payload ends as a network error; visible error, no boundary
 AvibeTests	MobileAuthTransportIntegrationTests	testOTPRequestAsksForTheAppsCodeOnlyEmail	NIGHTLY	5.8	contract of the sign-in code request: redirect_to selects the code-only email; a wrong value shows on the first sign-in, so it is not an RC boundary
 AvibeTests	MobileAuthTransportIntegrationTests	testPasskeySignInScriptsKeepTheBindingAndTheSessionInThisStore	GATING	5.1	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testPasswordDoesNotFollowACrossOriginGrantRedirect	GATING	5.6	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testPasswordSignInFailuresMapByStageWithoutEchoingThePassword	GATING	6.2	class default
-AvibeTests	MobileAuthTransportIntegrationTests	testPasswordSignInSendsThePasswordOnlyInTheGrantAndPassesOnTheSecondFactor	GATING	6.4	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testPasswordDoesNotFollowACrossOriginGrantRedirect	GATING	5.5	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testPasswordSignInFailuresMapByStageWithoutEchoingThePassword	GATING	6.6	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testPasswordSignInSendsThePasswordOnlyInTheGrantAndPassesOnTheSecondFactor	GATING	5.5	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testProviderStartAndExchangesPostTheAgreedJSONAndReadTheSessionInThisStore	GATING	6.5	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testPushManagementPreservesInt64ResponseTokensAcrossTransport	NIGHTLY	6.0	JSON number fidelity of push-management answers (provider generation as Int64); push registration detail, no boundary
-AvibeTests	MobileAuthTransportIntegrationTests	testReadinessRejectsCrossOriginRedirect	GATING	1.1	class default
+AvibeTests	MobileAuthTransportIntegrationTests	testReadinessRejectsCrossOriginRedirect	GATING	1.0	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testSecondFactorIsReadAndPassedInsideTheAccountStore	GATING	5.8	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testTheTransportsWebViewIsNoOtherDocumentOfAnInstance	GATING	0.0	class default
 AvibeTests	MobileAuthTransportIntegrationTests	testVerifyOTPReportsAccountCreatedOnlyWhenUserTimestampsIndicateANewAccount	GATING	6.0	class default
-AvibeTests	MobileOnboardingTests	testABackgroundSweepRemovesNothingOnceANewerTransitionRecordsARetainedView	GATING	3.5	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testABackgroundSweepRemovesNothingOnceANewerTransitionRecordsARetainedView	GATING	3.6	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAFailedSessionCheckKeepsTheAccountItsDataAndPush	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testALateCleanupKeepsTheNewerAccountsPushRecord	GATING	0.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testALatePasskeyAssertionAfterSigningOutIsDropped	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
-AvibeTests	MobileOnboardingTests	testALateSessionReadAfterAnAcceptedPasskeyAndASignOutIsDropped	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	MobileOnboardingTests	testALatePasskeyAssertionAfterSigningOutIsDropped	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	MobileOnboardingTests	testALateSessionReadAfterAnAcceptedPasskeyAndASignOutIsDropped	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testALaterSweepLeavesAStoreAViewStillHolds	GATING	1.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testALaunchSweepIsStartedWithoutWaiting	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAPasskeyVerifyThatIsNotAcceptedRetiresTheStore	GATING	0.0	sign-in / account / store-removal boundary
@@ -1042,46 +1042,46 @@ AvibeTests	MobileOnboardingTests	testASignOutDoesNotWaitForAStoreRemovalWebKitHa
 AvibeTests	MobileOnboardingTests	testASignOutsSweepStillRemovesTheStoreAfterALaterSignIn	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testASignedOutPushRequestDoesNotHoldUpASignIn	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testASlowStoreRemovalIsKeptForTheNextRendezvous	GATING	1.2	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testATransportAskedForWhileTheStoreRotatesIsMadeOnTheNewStore	GATING	1.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testAccountDeletionPageSharesTheSignedInStoreAndHoldsItsCleanup	GATING	1.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testATransportAskedForWhileTheStoreRotatesIsMadeOnTheNewStore	GATING	1.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testAccountDeletionPageSharesTheSignedInStoreAndHoldsItsCleanup	GATING	1.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountOverARuntimeKeepsRefreshAndReleasesForLogout	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAccountSwitchInvalidatesADelayedRuntimeOpen	GATING	0.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testAccountTransitionReleasesARealPopupBeforeStoreRemoval	GATING	2.9	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testAccountTransitionReleasesARealPopupBeforeStoreRemoval	GATING	6.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnAcceptedPasskeySignInWhoseSessionIsGoneRetiresTheStore	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnAcceptedPasskeySignInWhoseSessionReadFailsKeepsItsStoreAndReadsItAgain	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnAvibePageIsNoOtherDocumentOfAnInstance	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testAnEdgeSwipePressesTheShownBackAndNothingWithoutOne	NIGHTLY	5.6	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testAnExchangeThatFailsRotatesTheStoreAndIsNeverRetried	GATING	0.2	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testAnOlderCleanupDoesNotSuppressANewerAccountsCleanup	GATING	0.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testAnOpenProviderAttemptHoldsTheCoordinatorAndItsLateResultLeavesTheNewerStore	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testAnExchangeThatFailsRotatesTheStoreAndIsNeverRetried	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testAnOlderCleanupDoesNotSuppressANewerAccountsCleanup	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testAnOpenProviderAttemptHoldsTheCoordinatorAndItsLateResultLeavesTheNewerStore	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnOwedSecondFactorKeepsPushOnlyForTheSameAccount	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAnUpdateLaunchThatOwesTheSecondFactorKeepsNotifications	NIGHTLY	0.7	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testAppDismissIsStrictAndReturnsNullFromTheSheet	NIGHTLY	10.0	sheet dismissal behaviour the person sees; no boundary
 AvibeTests	MobileOnboardingTests	testAppleSignInSendsTheHashedServerNonceAndPostsTheTokenAndCode	GATING	0.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testAppleSignInThatDoesNotSignInRotatesTheStoreAndNeverExchanges	GATING	0.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testAppleSignInThatDoesNotSignInRotatesTheStoreAndNeverExchanges	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAuthenticatedAccountWaitsWhenScheduleOwnerCommitFails	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testAvibePagesOpenOnlyTheirFixedControlPlaneAddresses	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testAvibePagesStayOnTheControlPlaneAndOnlyDeletionFinishesAtDone	GATING	0.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testBridgeRequestDescriptionsNameParametersWithoutValues	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
+AvibeTests	MobileOnboardingTests	testBridgeRequestDescriptionsNameParametersWithoutValues	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testBundledOriginAndResourcePathStayClosed	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testBundledPageFillsItsContainerAndUsesTheKeyboardViewportOwner	NIGHTLY	0.1	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testBundledPageInstallsTheMobileBridgeAtItsTrustedOrigin	NIGHTLY	1.6	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testBundledPageLoadsItsReactApplicationThroughTheAppScheme	NIGHTLY	1.3	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testBundledPageReachesTheWindowEdgesAndPadsEachSafeAreaOnce	NIGHTLY	1.9	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testBundledPageReceivesNewAccountHintAfterEmailCodeSignIn	GATING	2.5	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testBundledPageSendsACompletedAuthenticatorCodeThroughTheBridge	GATING	2.7	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testBundledPageSignsInWithThePasswordThroughTheBridge	GATING	3.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testColdLaunchSecondFactorKeepsTheSelectionForTheSameAccount	GATING	0.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testColdSecondFactorAuthenticationRestoresSavedHealthWithoutForegroundEntry	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testBundledPageSendsACompletedAuthenticatorCodeThroughTheBridge	GATING	2.8	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testBundledPageSignsInWithThePasswordThroughTheBridge	GATING	3.4	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testColdLaunchSecondFactorKeepsTheSelectionForTheSameAccount	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testColdSecondFactorAuthenticationRestoresSavedHealthWithoutForegroundEntry	GATING	0.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testColdStartDifferentAccountDetachesThePersistedDepartingAccount	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testColdStartSecondFactorPreservesThePersistedScheduleOwner	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testColdStartSignedOutPreservesThePersistedScheduleOwner	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testColdStartStaleSelectionUsesAuthenticatedAccountOwnerFence	GATING	0.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testConfirmedListedOriginStaysUnconfirmedOnColdRestoreUntilControlPlaneAnswers	GATING	0.0	credential boundary: cold-start cached snapshot stays unconfirmed until avibe.bot answers in this process
+AvibeTests	MobileOnboardingTests	testConfirmedListedOriginStaysUnconfirmedOnColdRestoreUntilControlPlaneAnswers	GATING	0.1	credential boundary: cold-start cached snapshot stays unconfirmed until avibe.bot answers in this process
 AvibeTests	MobileOnboardingTests	testDebugControlPlaneOverrideIsBuildBounded	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testDetachFailureStillCompletesLogoutAfterImmediateRevocation	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testEachAccountPushRevokeNamesItsReason	GATING	0.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testEmailCodeSignInSetsNewAccountHintOnlyForNewAccountsAndRetiresOnTransitions	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testEnableNotificationsAfterSignOutAndSignInInSameSessionSucceeds	GATING	0.9	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testExplicitLogoutDetachesEvenWithoutSnapshotOrSelection	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testExternalURLAllowlistAddsOnlyTheAccountSecurityAndDownloadPages	GATING	0.2	sign-in / account / store-removal boundary
@@ -1093,24 +1093,24 @@ AvibeTests	MobileOnboardingTests	testInstancesRemovedWhileUnseenAreReconciledOnc
 AvibeTests	MobileOnboardingTests	testInvalidatedRuntimeControllerDoesNotRecreateAStoreWebView	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testLaunchSweepIgnoresUnownedStoresAndPreservesTheCurrentStore	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testLogoutAllowsReplacementBootstrapDuringReset	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testLogoutReservesAuthorityBeforeAnOlderRefreshReturns	GATING	0.3	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testLogoutReservesAuthorityBeforeAnOlderRefreshReturns	GATING	0.2	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testLogoutRevokesAndDetachesBeforeAwaitingPushCleanup	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testLogoutRevokesRuntimeAdmissionBeforeTheFirstSuspension	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testLogoutRotatesStoreAndRejectsLateResultsEvenWhenRemoteLogoutFails	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testManyInstancesScrollsTheLastCardFullyIntoViewAndSelectsIt	NIGHTLY	2.1	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testMobileBridgeMethodSurfaceIsClosed	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testNamedStoreRemovalFailurePersistsUntilALaterSweep	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testNamedStoreRemovalFailurePersistsUntilALaterSweep	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testNativeSheetUsesOneLargeDetentAndTheDocumentScrollView	NIGHTLY	9.4	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testNoAccountIsSettledWhileASignedOutReadRevokesPush	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testNoAccountIsSettledWhileASignedOutReadRevokesPush	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testNoInstanceOpensWhileTheAccountPageIsOpen	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testOTPActionRemainsReachableInAReducedHeightWebView	NIGHTLY	2.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testOpenPageAcceptsOnlyANamedPage	NIGHTLY	1.8	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testOpenPagePresentsTheDeletionPageAndAnswersOnceForEachClose	GATING	2.7	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testOtherAccountBootstrapUsesTheSamePushLogoutPreparation	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testOpenPagePresentsTheDeletionPageAndAnswersOnceForEachClose	GATING	3.7	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testOtherAccountBootstrapUsesTheSamePushLogoutPreparation	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasskeyExchangeStaysBetweenTransportAndNativeCode	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testPasskeyOptionsAndAssertionUseWebAuthnJSON	GATING	0.5	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testPasskeySignInIsDiscoverableAndKeepsOneStoreThroughVerify	GATING	0.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testPasskeySignInThatDoesNotSignInCancelsItsFlowAndRotatesTheStore	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testPasskeyOptionsAndAssertionUseWebAuthnJSON	GATING	0.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testPasskeySignInIsDiscoverableAndKeepsOneStoreThroughVerify	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testPasskeySignInThatDoesNotSignInCancelsItsFlowAndRotatesTheStore	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasskeySignInThatIsOffSaysSoWithoutOpeningTheSheet	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasswordSignInIsPublishedOnlyWhenTheCurrentStoreHoldsTheSession	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testPasswordSignInRotatesTheStoreAfterEveryFailureAndKeepsItOnSuccess	GATING	0.0	sign-in / account / store-removal boundary
@@ -1123,7 +1123,7 @@ AvibeTests	MobileOnboardingTests	testRefreshAccountChangeStillReleasesSelectedRu
 AvibeTests	MobileOnboardingTests	testRefreshAfterSheetDismissReleasesHiddenTransportWhenOperationEnds	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testRefreshFromAccountToAnotherAccountLogsOutPushWithoutSelection	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testRefreshNetworkFailureKeepsSelectedRuntimeAndSnapshot	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testRefreshPushCleanupCannotOverwriteLogoutOrANewerAccount	GATING	0.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testRefreshPushCleanupCannotOverwriteLogoutOrANewerAccount	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testRefreshPushLogoutKeepsTheOuterTransportOwner	NIGHTLY	0.2	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testRefreshRemovingSelectedOriginReleasesRuntimeButKeepsAccount	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testRefreshSameAccountKeepsSelectedRuntimeAndAppliesCatalogChanges	GATING	0.0	sign-in / account / store-removal boundary
@@ -1131,29 +1131,29 @@ AvibeTests	MobileOnboardingTests	testRefreshSecondFactorRevokesTheLiveSelectionW
 AvibeTests	MobileOnboardingTests	testRefreshSignedOutAnswerLogsOutPushBeforeStoreReplacement	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testRefreshWithoutAnAccountPageReleasesItsTemporaryTransport	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testReopeningSheetCancelsDeferredTransportRelease	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testReplacementBootstrapReadsTheAuthoritativeResultDuringPushCleanup	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testReplacementBootstrapReadsTheAuthoritativeResultDuringPushCleanup	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testRuntimeBridgeKeepsCapabilityMethodsAndInternalHistorySignalClosed	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testRuntimeConfigurationUsesTheAccountWebsiteDataStore	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSecondFactorKeepsTheSignInStoreUntilItPasses	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSecondFactorSignedOutAnswerReplacesTheStore	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSelectionRestoresOnlyForTheSameAuthorizedAccount	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSessionJSONUsesExplicitNulls	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testSheetRejectsAuthMethodsWithoutMutatingTheRuntime	GATING	9.8	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testSheetRejectsAuthMethodsWithoutMutatingTheRuntime	GATING	9.4	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSignInWithProviderAcceptsOnlyGoogleGitHubOrApple	GATING	1.7	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testSignInsThatCannotRepeatFailClosedWhenTheStoreDoesNotHoldTheSession	GATING	0.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testSignInsThatCannotRepeatFailClosedWhenTheStoreDoesNotHoldTheSession	GATING	0.1	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSignedOutBootstrapPreparesPushLogoutBeforeStoreReplacement	GATING	0.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testSigningOutWhileTheSignInWindowIsOpenClosesItAndDropsTheAttempt	GATING	0.1	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testSigningOutWhileTheSignInWindowIsOpenClosesItAndDropsTheAttempt	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSingleFlightRejectsDuplicateOTPRequests	GATING	0.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testSingleFlightRejectsDuplicateOTPVerificationWithoutStalingTheFirst	GATING	0.1	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testStoreRemovalWaitIsBoundedAndDefersCleanupForARetainedWebView	GATING	2.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testSingleFlightRejectsDuplicateOTPVerificationWithoutStalingTheFirst	GATING	0.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testStoreRemovalWaitIsBoundedAndDefersCleanupForARetainedWebView	GATING	4.6	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testSurfaceRefreshInterleavingsUseOneTransportOwner	NIGHTLY	0.2	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testTheAccountPageReadsTheSessionWhileAPushRequestRuns	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testTheAdvertisedListIsReadWithinItsBoundOrTheLastOneServes	NIGHTLY	0.1	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testTheAppOpensOnlyTheControlPlaneLaunchRoute	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testTheBackgroundTakeHasNoTargetPastTheConfirmationsLifetime	NIGHTLY	0.0	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testTheBundledPageReachesPasskeySignInOnlyWithNoArgumentsAndNeverFromTheSheet	GATING	1.5	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testTheBundledPageReachesPasskeySignInOnlyWithNoArgumentsAndNeverFromTheSheet	GATING	3.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testTheCallbackIsReadOnlyInItsExactShapeAndState	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
-AvibeTests	MobileOnboardingTests	testTheFirstLaunchOfThisBuildRemembersThePushAccount	GATING	0.2	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testTheFirstLaunchOfThisBuildRemembersThePushAccount	GATING	0.0	sign-in / account / store-removal boundary
 AvibeTests	MobileOnboardingTests	testTheLastGoodSessionOpensFirstOnlyWithinItsConfirmationsLifetime	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testTheLastGoodSessionRestoresTheSelectionAndGoesWithASignOut	GATING	0.1	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	MobileOnboardingTests	testTheListsOpenAnswersBusyAtOnceForAnOperationThatDoesNotKeepTheSelection	NIGHTLY	0.0	sheet layout / scrolling / gesture
@@ -1161,8 +1161,8 @@ AvibeTests	MobileOnboardingTests	testTheListsOpenAnswersBusyWhenThePushRequestOu
 AvibeTests	MobileOnboardingTests	testTheListsOpenIsDroppedWhenItsPageClosesDuringTheWait	NIGHTLY	0.0	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testTheListsOpenWaitsForAPushRequestAndOpensOnceItEnds	NIGHTLY	0.1	sheet layout / scrolling / gesture
 AvibeTests	MobileOnboardingTests	testTheListsOpenWaitsThroughPushRequestsRunBackToBack	NIGHTLY	0.2	sheet layout / scrolling / gesture
-AvibeTests	MobileOnboardingTests	testWelcomeAfterSignOutShowsTheAdvertisedSignInsBeforeTheFreshStoreAnswers	GATING	4.0	sign-in / account / store-removal boundary
-AvibeTests	MobileOnboardingTests	testWelcomeOnAColdStartShowsTheLastAdvertisedSignInsWhenTheReadFails	GATING	2.0	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testWelcomeAfterSignOutShowsTheAdvertisedSignInsBeforeTheFreshStoreAnswers	GATING	4.8	sign-in / account / store-removal boundary
+AvibeTests	MobileOnboardingTests	testWelcomeOnAColdStartShowsTheLastAdvertisedSignInsWhenTheReadFails	GATING	3.0	sign-in / account / store-removal boundary
 AvibeTests	NativeBadgeTests	testBadgeSetReachesTheAppOnlyFromTheInstanceMainFrame	NIGHTLY	1.3	badge: visible in an RC
 AvibeTests	NativeBadgeTests	testBadgeSetTakesExactlyOneCountNumber	NIGHTLY	0.0	badge: visible in an RC
 AvibeTests	NativeBadgeTests	testNothingIsSetWhileTheUserDoesNotAllowBadges	NIGHTLY	0.1	badge: visible in an RC
@@ -1219,8 +1219,8 @@ AvibeTests	NativeHoldCaptureTests	testLeavingTheFrontEndsAPressButNotATakeItsPag
 AvibeTests	NativeHoldCaptureTests	testNoPressIsFollowedWithoutThePermissionInTheBackgroundOrUnderAnActionButtonTake	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testNoTakeStartsWithoutThePermissionOrWhileTheActionButtonRecords	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testOnlyItsOwnWebViewTakesOrRefusesAHold	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
-AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnDocumentReachesTheMicrophone	GATING	4.6	class default
-AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnMainFrameNamesSurfacesAndTakesAHold	GATING	4.4	class default
+AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnDocumentReachesTheMicrophone	GATING	3.4	class default
+AvibeTests	NativeHoldCaptureTests	testOnlyTheInstancesOwnMainFrameNamesSurfacesAndTakesAHold	GATING	5.5	class default
 AvibeTests	NativeHoldCaptureTests	testOtherAudioOrABluetoothRoutePreparesNothingAtTouchDown	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testPrepareSetsTheSessionUpWithoutStartingAnything	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
 AvibeTests	NativeHoldCaptureTests	testStartingAtTouchDownDropsATapsAudioAndKeepsAHolds	NIGHTLY	0.0	cut to reach the 10 minute gate: class default
@@ -1262,8 +1262,8 @@ AvibeTests	NativePushCoordinatorTests	testInvalidNotificationTapUsesInstanceReco
 AvibeTests	NativePushCoordinatorTests	testLiveActivityRegistrationIsBoundToActiveAccountOriginAndGeneration	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testLogoutAndAPNsCallbackPreserveTheNewestProviderTuple	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testLogoutKeepsAPendingRevokesFirstReason	GATING	0.0	class default
-AvibeTests	NativePushCoordinatorTests	testLogoutLeavesBulkRevokePendingWhenCreateCannotBeReconciled	GATING	0.0	class default
-AvibeTests	NativePushCoordinatorTests	testLogoutReconcilesPendingCreatesBeforeBulkRevoke	GATING	0.0	class default
+AvibeTests	NativePushCoordinatorTests	testLogoutLeavesBulkRevokePendingWhenCreateCannotBeReconciled	GATING	0.1	class default
+AvibeTests	NativePushCoordinatorTests	testLogoutReconcilesPendingCreatesBeforeBulkRevoke	GATING	0.1	class default
 AvibeTests	NativePushCoordinatorTests	testLogoutRemovesAnAlertWhoseRetiredKeyAlreadyExpired	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testLogoutRemovesNotificationsForTheFormerAccount	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testLostCreateResponseReturnsTheRecoveredRegistration	GATING	0.0	class default
@@ -1297,8 +1297,8 @@ AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetriesThePersistedConcrete
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeRetryingAPendingRevokeKeepsItsReason	GATING	0.0	class default
 AvibeTests	NativePushCoordinatorTests	testUnsubscribeScopesTheRecordToAccountAndInstanceOrigin	GATING	0.0	class default
 AvibeTests	NavigationPolicyTests	testACachedPageEnforcesTheCSPItWasServedWith	NIGHTLY	2.6	navigation/appearance flow
-AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	GATING	0.1	main path / document-trust boundary
-AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	GATING	19.4	restored to gate (#4795): device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
+AvibeTests	NavigationPolicyTests	testADepartedAddressIsRemovedOnlyAfterTwoAnswersADayApart	GATING	0.0	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testALiveDocumentCountsOnlyOnPositiveEvidence	GATING	16.0	restored to gate (#4795): device-link admission: a document is live only on positive evidence (200 for a Workbench URL, no redirect, no service worker)
 AvibeTests	NavigationPolicyTests	testALiveLoadKeepsItsPageOnlyWhenItsSecurityHeadersMatch	NIGHTLY	13.6	page-cache family stays NIGHTLY as a whole: a live load keeps its page only when its security headers match; cached-page behaviour, not the device-link admission
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWaitsOutAnUnreachableInstance	NIGHTLY	7.6	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testAMarkedCachedPageWithoutAReplayedShellLoadsLive	NIGHTLY	6.9	navigation/appearance flow
@@ -1308,7 +1308,7 @@ AvibeTests	NavigationPolicyTests	testAReplacementHeldPastItsWindowIsGivenUp	NIGH
 AvibeTests	NavigationPolicyTests	testAStaleCachedPageIsReplacedOnceThroughTheLoadGate	NIGHTLY	6.9	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testATapPendingDuringBootstrapOpensBeforeHealthRestorationFinishes	NIGHTLY	6.5	B: demoted (not main path / not a boundary): main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testAccountBridgeTransitionDoesNotRecreateReleasedRuntimeWebView	NIGHTLY	4.1	B: demoted (not main path / not a boundary): main path / document-trust boundary
-AvibeTests	NavigationPolicyTests	testAccountCoversTheRuntimeUntilASwitchOrLogoutReleasesIt	GATING	31.2	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testAccountCoversTheRuntimeUntilASwitchOrLogoutReleasesIt	GATING	27.8	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testAccountFallbackTracksRegistrationAndPrimaryNavigationLifecycle	NIGHTLY	9.0	B: demoted (not main path / not a boundary): main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testAccountRootArgumentsRequireTheDeclaredCapabilityAndExactShape	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testAppInfoWithholdsIdentityUntilTheEnvelopeCommits	NIGHTLY	1.1	navigation/appearance flow
@@ -1318,7 +1318,7 @@ AvibeTests	NavigationPolicyTests	testBlobDownloadsRequireTheEmbeddedInstanceOrig
 AvibeTests	NavigationPolicyTests	testBrowserInternalURLsUseWebKitDefaultsAtTopLevel	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testBrowserRouteLetsThePrimaryWebViewReachTheWindowTopAndBottom	NIGHTLY	7.9	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testChildBrowsingContextsCanOpenFurtherChildBrowsingContexts	NIGHTLY	0.0	navigation/appearance flow
-AvibeTests	NavigationPolicyTests	testColdLaunchPushTapWaitsForAccountBootstrap	GATING	5.9	restored to gate (4-shard review P1): main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testColdLaunchPushTapWaitsForAccountBootstrap	GATING	5.7	restored to gate (4-shard review P1): main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testConfiguredInstanceOriginStaysInWebView	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testConfiguredOriginRequiresHTTPSAndCanonicalizesToOrigin	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	NavigationPolicyTests	testDataDownloadsRequireAnInstanceSourceFrame	NIGHTLY	0.0	navigation/appearance flow
@@ -1341,7 +1341,7 @@ AvibeTests	NavigationPolicyTests	testMainBotShortcutKeepsTheCurrentScreenWhenNot
 AvibeTests	NavigationPolicyTests	testMainBotShortcutOpensTheSelectedInstanceAtTheMainBotConversation	NIGHTLY	7.9	B: demoted (not main path / not a boundary): main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testMainBotShortcutWaitsForASelectionKeepingRefresh	NIGHTLY	24.3	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testNativeBridgeConfigurationInjectsOnlyAtMainFrameDocumentStart	NIGHTLY	0.0	navigation/appearance flow
-AvibeTests	NavigationPolicyTests	testNativeBridgeIsDiscoverableOnlyInTheInstanceMainFrame	GATING	3.7	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testNativeBridgeIsDiscoverableOnlyInTheInstanceMainFrame	GATING	2.8	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testNativeBridgeKeepsOnlyTheLatestQueuedTapAndDeduplicatesItsID	NIGHTLY	1.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testNativeBridgePolicyRequiresTheInstanceMainFrame	GATING	0.0	Opus read: boundary (see opus-classification-read.md (A))
 AvibeTests	NavigationPolicyTests	testNativeBridgeQueuesPushOpenedUntilTheWebListenerSubscribes	NIGHTLY	1.0	navigation/appearance flow
@@ -1350,8 +1350,8 @@ AvibeTests	NavigationPolicyTests	testNativeExternalURLRequiresAnAbsoluteSupporte
 AvibeTests	NavigationPolicyTests	testNavigatorShareIsAvailableInTheSimulatorWebView	NIGHTLY	0.9	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testNewWindowsKeepBrowserInternalURLsAndRouteClosedListExceptions	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testNewWindowsUseChildWebViewsForEveryWebOrigin	NIGHTLY	0.0	navigation/appearance flow
-AvibeTests	NavigationPolicyTests	testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive	GATING	14.7	restored to gate (#4795): device-link admission: only a live commit, or a cached page the instance served again with the same bytes, counts as live
-AvibeTests	NavigationPolicyTests	testOnlyTheDepartedAddressesStorageIsRemoved	GATING	14.3	main path / document-trust boundary
+AvibeTests	NavigationPolicyTests	testOnlyALiveOrPositivelyMatchedDocumentCountsAsLive	GATING	13.6	restored to gate (#4795): device-link admission: only a live commit, or a cached page the instance served again with the same bytes, counts as live
+AvibeTests	NavigationPolicyTests	testOnlyTheDepartedAddressesStorageIsRemoved	GATING	12.5	main path / document-trust boundary
 AvibeTests	NavigationPolicyTests	testOtherWebOriginsOpenExternallyAndApplicationSchemesLeaveWebKit	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testOuterScrollLockWorksPerWebViewAndResetsOnItsCommit	NIGHTLY	0.0	navigation/appearance flow
 AvibeTests	NavigationPolicyTests	testPageSchemeDrivesTheStatusBarWhileTheWebViewKeepsTheSystemAppearance	NIGHTLY	3.2	navigation/appearance flow
@@ -1384,7 +1384,7 @@ AvibeTests	PushNotificationTests	testMainAppBundleContainsFallbackLocalization	G
 AvibeTests	PushNotificationTests	testNSEKeepsFallbackForExpiredRetiringKey	GATING	0.0	class default
 AvibeTests	PushNotificationTests	testNSEKeepsFallbackForPendingRegistrationKey	GATING	0.0	class default
 AvibeTests	PushNotificationTests	testNSEKeepsFallbackForPendingRetireKey	GATING	0.0	class default
-AvibeTests	PushNotificationTests	testNSEKeepsFallbackWhenGenerationDoesNotMatch	GATING	0.0	class default
+AvibeTests	PushNotificationTests	testNSEKeepsFallbackWhenGenerationDoesNotMatch	GATING	0.1	class default
 AvibeTests	PushNotificationTests	testNSERetiringKeyDecryptsBeforeDeadline	GATING	0.0	class default
 AvibeTests	PushNotificationTests	testNativePayloadAcceptsMissingOptionalPresentationFields	GATING	0.0	class default
 AvibeTests	PushNotificationTests	testNativeSubscriptionUsesX963PublicKeyEncoding	GATING	0.0	class default
@@ -1406,7 +1406,7 @@ AvibeTests	ShowShareTests	testCompletedExportKeepsFiveMinuteLeaseAndDuplicateRep
 AvibeTests	ShowShareTests	testCrossOriginFrameAndWrongCurrentRouteAreRejected	NIGHTLY	1.4	Show feature: owner walks it in an RC
 AvibeTests	ShowShareTests	testDefaultPresenterShowsActualSystemActivityController	NIGHTLY	6.7	Show feature: owner walks it in an RC
 AvibeTests	ShowShareTests	testHiddenOverlaidAndMismatchedFramesAreRejectedInRealDOM	NIGHTLY	2.5	Show feature: owner walks it in an RC
-AvibeTests	ShowShareTests	testHomeScreenBridgeRereadsAccessAndServerAddressInIsolatedWorld	GATING	1.7	Opus read: boundary (Show home-screen origin/credential check)
+AvibeTests	ShowShareTests	testHomeScreenBridgeRereadsAccessAndServerAddressInIsolatedWorld	GATING	1.8	Opus read: boundary (Show home-screen origin/credential check)
 AvibeTests	ShowShareTests	testHomeScreenRejectsCredentialsAndNonShowAddresses	GATING	0.0	Opus read: boundary (Show home-screen origin/credential check)
 AvibeTests	ShowShareTests	testLifecycleCancellationInvalidatesPendingAndPresentedOperations	NIGHTLY	1.4	Show feature: owner walks it in an RC
 AvibeTests	ShowShareTests	testLoadingCurrentFrameCannotBeExported	NIGHTLY	1.3	Show feature: owner walks it in an RC
@@ -1414,7 +1414,7 @@ AvibeTests	ShowShareTests	testOriginalLinksAndPermissionsSurviveAuthenticatedIso
 AvibeTests	ShowShareTests	testPresentationFailureCleansPreparedFileAndAllowsRetryWithNewOperation	NIGHTLY	1.5	Show feature: owner walks it in an RC
 AvibeTests	ShowShareTests	testRealPNGAndPDFContainOnlyCurrentVisibleFrameDimensions	NIGHTLY	1.6	Show feature: owner walks it in an RC
 AvibeTests	ShowShareTests	testTemporaryFilesAreBoundedAndOrphansAreRemovedByAge	NIGHTLY	0.0	Show feature: owner walks it in an RC
-AvibeTests	SystemScheduleClaimsTests	testACancelUsesTheOriginalBoundItem	GATING	0.1	class default
+AvibeTests	SystemScheduleClaimsTests	testACancelUsesTheOriginalBoundItem	GATING	0.0	class default
 AvibeTests	SystemScheduleClaimsTests	testACreateBecomesTheSameRequestThePageHandedOver	GATING	0.0	class default
 AvibeTests	SystemScheduleClaimsTests	testACreateNeedsExactlyItsArgs	GATING	0.0	class default
 AvibeTests	SystemScheduleClaimsTests	testOnlyAReceiptThatSaysWhatHappenedSettlesTheRequest	GATING	0.0	class default
@@ -1424,25 +1424,25 @@ AvibeTests	SystemScheduleClaimsTests	testTheOldBridgeNeverActsForAMarkedBindingO
 AvibeTests	SystemScheduleTests	testACancelAfterALapseFencesTheCreateAcrossARestart	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testAClaimedCancelFencesAQueuedCreateDurablyAtOnce	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testAClaimedCancelInTimeIsAdmittedAtItsLedgerWrite	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testAClaimedCancelIsDecidedWhenItsSlotIsInstalled	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testAClaimedCancelIsDecidedWhenItsSlotIsInstalled	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testAClaimedCancelReadsTheClockAfterItsChecks	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testAClaimedRemovalIsDurableInTheTurnItIsDecided	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testAFailedAdmissionWriteIsNeverPromotedLater	GATING	0.1	class default
-AvibeTests	SystemScheduleTests	testALateClaimedCancelLeavesAnOutstandingCreateAlone	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testALateClaimedCancelLeavesNoSlotForAConfirmedCreateToJoin	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testALateClaimedCancelLeavesAnOutstandingCreateAlone	GATING	0.1	class default
+AvibeTests	SystemScheduleTests	testALateClaimedCancelLeavesNoSlotForAConfirmedCreateToJoin	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testALateClaimedCancelStartsNothing	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testAcceptedItemRecommitsKnownFinalCandidateWithoutDuplicateCreate	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testAcceptedItemRecommitsKnownFinalCandidateWithoutDuplicateCreate	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testAccessibilityAnnouncerMovesFocusAndReportsBothScreenChanges	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testAmbiguousLegacyAndPreferenceOnlyEvidenceNeverInitializeOrOverwrite	GATING	0.1	class default
+AvibeTests	SystemScheduleTests	testAmbiguousLegacyAndPreferenceOnlyEvidenceNeverInitializeOrOverwrite	GATING	0.2	class default
 AvibeTests	SystemScheduleTests	testAnAdmissionThatFailedAfterItsRenameIsWrittenBack	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testAnAdmittedClaimedRemovalIsCompletedAfterItsDeadline	GATING	0.1	class default
-AvibeTests	SystemScheduleTests	testBootstrapWithholdsUncommittedIdentityAcrossEveryWriterPhaseAndColdOpen	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testBootstrapWithholdsUncommittedIdentityAcrossEveryWriterPhaseAndColdOpen	GATING	0.2	class default
 AvibeTests	SystemScheduleTests	testCancelParserRequiresPurposeAndKeepsTheProductSurfaceClosed	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testCancelRevokesBeforeSuspendedPermissionReturns	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testCleanupCommitFailureFansOutAndRestartRecoversDurablePending	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testCleanupCommitFailureFansOutAndRestartRecoversDurablePending	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testCleanupFailureRetainsIdentityAndLifecycleRetryRemovesIt	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testCleanupTerminalCommitFailureReachesCreateReceipt	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testColdOpenFailureThenLogoutNeverDeletesPreviouslyCompletedSystemItem	GATING	0.1	class default
+AvibeTests	SystemScheduleTests	testColdOpenFailureThenLogoutNeverDeletesPreviouslyCompletedSystemItem	GATING	0.3	class default
 AvibeTests	SystemScheduleTests	testConclusiveAbsenceClosesRecoveryWithoutAnotherCreate	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testConcurrentRetryJoinsIssuedCreateWithoutRecoveryLookup	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testConfirmationSheetFollowsAvibePageColorScheme	NIGHTLY	2.4	sheet layout / scrolling / gesture
@@ -1466,20 +1466,20 @@ AvibeTests	SystemScheduleTests	testLiveCapabilitiesExposeEverySupportedKindForTh
 AvibeTests	SystemScheduleTests	testLogoutCreateCleanupFailureStaysDetachedAcrossReloginAndRetries	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testLogoutDuringRecoveryLookupPreservesIdentityForLocalCleanup	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testLogoutWithoutReadableImageBlocksOwnersUntilRecoveredDetachCommits	GATING	0.1	class default
-AvibeTests	SystemScheduleTests	testOwnerFailureAndLogoutDoNotPromoteUncommittedManagedSuccess	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testOwnerFailureAndLogoutDoNotPromoteUncommittedManagedSuccess	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testPlatformIdentityIncludesOwnerEpochAndInstance	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testReminderDatesHaveAStartMatchingTheDueDate	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testReminderDispatchReachesTheEventKitAuthorityFenceWithoutAnOSWrite	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testReminderDispatchReachesTheEventKitAuthorityFenceWithoutAnOSWrite	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testRemoveCompletionIsSharedByCancelAndForegroundCleanup	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testRequestParserRequiresTheClosedVersionOneShape	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testRequiredIntentCommitFailurePreventsDependentOSWrites	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testRequiredIntentCommitFailurePreventsDependentOSWrites	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testReservationIsDurableBeforeThePlatformWrite	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testReservedCancelAndPlatformNoEffectFailuresUseTheSameCommitBarrier	GATING	0.1	class default
+AvibeTests	SystemScheduleTests	testReservedCancelAndPlatformNoEffectFailuresUseTheSameCommitBarrier	GATING	0.2	class default
 AvibeTests	SystemScheduleTests	testSameOperationIDIsScopedByInstance	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testScheduleAndUserCancellationAreIdempotent	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testSharedContractVectorsCoverSwiftParsersAndEveryTerminalReceipt	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testTerminalPlatformFailurePersistsObservedAuthorization	GATING	0.0	class default
-AvibeTests	SystemScheduleTests	testUniqueV1MigrationPreservesAllLifecyclesAndImmutableProvenance	GATING	0.0	class default
+AvibeTests	SystemScheduleTests	testUniqueV1MigrationPreservesAllLifecyclesAndImmutableProvenance	GATING	0.1	class default
 AvibeTests	SystemScheduleTests	testUnknownRecoveryKeepsCreatingUnknownAndItsIdentity	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testUserCancelTargetsTheExactInstanceRecord	GATING	0.0	class default
 AvibeTests	SystemScheduleTests	testUserCancelWhilePlatformCreateIsInFlightRemovesTheCreatedItem	GATING	0.0	class default
@@ -1565,16 +1565,16 @@ AvibeTests	VoiceCaptureTests	testAKeptTakeSurvivesAnExpiredSession	GATING	0.0	cl
 AvibeTests	VoiceCaptureTests	testALateWaitNeverEndsTheProcess	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testALeftoverNeverTouchesTheTakeThisProcessHolds	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testALostAnswerIsSentAgainWhereTheInstanceTakesARepeat	GATING	0.0	class default
-AvibeTests	VoiceCaptureTests	testALostAnswerPastTheWindowIsNotSentAgainByRetry	GATING	0.0	class default
+AvibeTests	VoiceCaptureTests	testALostAnswerPastTheWindowIsNotSentAgainByRetry	GATING	0.1	class default
 AvibeTests	VoiceCaptureTests	testAMessagePostWithNoDocumentSaysItWasNotSent	GATING	2.7	class default
 AvibeTests	VoiceCaptureTests	testAMessageWhosePostFailedIsNeverSentAgain	GATING	0.1	class default
 AvibeTests	VoiceCaptureTests	testANewPressKeepsTheUnsentTakeAndBothAreSentInOrder	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testANoDeletesTheTakesFileAndTheLaunchSweepClearsLeftovers	GATING	0.0	class default
-AvibeTests	VoiceCaptureTests	testANoGivenSinceStopsWithoutRetry	GATING	0.0	class default
+AvibeTests	VoiceCaptureTests	testANoGivenSinceStopsWithoutRetry	GATING	0.1	class default
 AvibeTests	VoiceCaptureTests	testANoInFrontIsSaidInTheApp	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testANonSystemErrorShowsItsName	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testAPostBegunLongerAgoThanTheInstancesWindowIsNotMadeAgain	GATING	0.0	class default
-AvibeTests	VoiceCaptureTests	testAPostBegunWhenTheAppEndedIsMadeAgainWhereTheInstanceTakesARepeat	GATING	0.0	class default
+AvibeTests	VoiceCaptureTests	testAPostBegunWhenTheAppEndedIsMadeAgainWhereTheInstanceTakesARepeat	GATING	0.1	class default
 AvibeTests	VoiceCaptureTests	testAPostOnItsWayWhenItsTakeIsDiscardedIsRecorded	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testAPostThatWasNeverMadeIsKeptAndSentAgain	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testAPressBeforeTheOutboxWasReadDoesNotJumpTheQueue	GATING	0.0	class default
@@ -1587,7 +1587,7 @@ AvibeTests	VoiceCaptureTests	testARecorderThatWouldNotRecordShowsNoMadeUpCode	GA
 AvibeTests	VoiceCaptureTests	testARefusedBackgroundTryGoesOnInFrontAndRecords	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testARefusedRecordInTheBackgroundRecordsWithTheEngineOnTheSameSession	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testARepeatRefusedAfterItsWindowKeepsItsPostMarker	GATING	0.0	class default
-AvibeTests	VoiceCaptureTests	testARepeatThatWasNeverMadeStaysARepeat	GATING	0.0	class default
+AvibeTests	VoiceCaptureTests	testARepeatThatWasNeverMadeStaysARepeat	GATING	0.1	class default
 AvibeTests	VoiceCaptureTests	testARequestToAnInstanceTellsTheDirectPathNothing	GATING	1.4	class default
 AvibeTests	VoiceCaptureTests	testASecondRunRightAfterAFailedStartPostsNoSecondNotice	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testASendingLeftoverSaysItMayHaveArrived	GATING	0.0	class default
@@ -1639,7 +1639,7 @@ AvibeTests	VoiceCaptureTests	testInstanceErrorsMapToWhatTheUserCanDo	GATING	0.0	
 AvibeTests	VoiceCaptureTests	testInterruptionsAndRouteChangesDuringATakeAreInItsTiming	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testLaunchEndsALeftoverIsland	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testMissingPrerequisitesSendTheUserToTheApp	GATING	0.0	class default
-AvibeTests	VoiceCaptureTests	testNoPostWithoutItsMarkerOnDisk	GATING	0.0	class default
+AvibeTests	VoiceCaptureTests	testNoPostWithoutItsMarkerOnDisk	GATING	0.1	class default
 AvibeTests	VoiceCaptureTests	testNoRecordingSignalWithoutCapture	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testOneSendOfATakeAtATimeHoweverItIsAsked	GATING	0.0	class default
 AvibeTests	VoiceCaptureTests	testOnlyTheLastFewLinesAreKeptEachCutShort	GATING	0.0	class default
