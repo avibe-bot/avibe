@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { AlertTriangle, ChevronRight, Loader2, RotateCcw, RotateCw } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Loader2, RotateCw } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
@@ -30,7 +30,7 @@ import { useMainBotRoute, useNoModel } from './useMainBot';
 
 const MAIN_BOT_PATH = botSessionPath({ session_id: MAIN_BOT_SESSION_ID });
 
-function HomeGuideChunkLoadFallback({ onRetry }: { onRetry: () => void }) {
+function HomeGuideChunkLoadFallback() {
   const { t } = useTranslation();
   const [reloading, setReloading] = useState(false);
   const reload = () => {
@@ -56,11 +56,7 @@ function HomeGuideChunkLoadFallback({ onRetry }: { onRetry: () => void }) {
           <p className="mt-0.5 text-xs text-muted">{t('errorBoundary.chunkLoadBody')}</p>
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-2 pl-11 sm:pl-0">
-        <Button type="button" size="sm" variant="outline" className="gap-1.5" onClick={onRetry} disabled={reloading}>
-          <RotateCcw className="size-3.5" />
-          {t('errorBoundary.retry')}
-        </Button>
+      <div className="flex shrink-0 items-center pl-11 sm:pl-0">
         <Button
           type="button"
           size="sm"
@@ -140,35 +136,6 @@ export function MainBotHome() {
   useEffect(() => {
     if (surfaceActive && sent) navigate(MAIN_BOT_PATH);
   }, [navigate, sent, surfaceActive]);
-
-  // Recover a failed LazyHomeGuide boundary when connectivity returns, when the user returns from
-  // the Settings overlay, or on active home navigation — without extra renders while healthy or
-  // hidden behind Settings.
-  const guideFailureRef = useRef<'chunk' | 'other' | null>(null);
-  const [guideRetryKey, setGuideRetryKey] = useState(0);
-  const prevSurfaceActiveRef = useRef(surfaceActive);
-  const prevLocationKeyRef = useRef(location.key);
-  useEffect(() => {
-    const onOnline = () => {
-      if (guideFailureRef.current !== 'chunk') return;
-      guideFailureRef.current = null;
-      LazyHomeGuide.reset();
-      setGuideRetryKey((count) => count + 1);
-    };
-    window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
-  }, []);
-  useEffect(() => {
-    const wasActive = prevSurfaceActiveRef.current;
-    prevSurfaceActiveRef.current = surfaceActive;
-    const locationChanged = prevLocationKeyRef.current !== location.key;
-    prevLocationKeyRef.current = location.key;
-    if (surfaceActive && (!wasActive || locationChanged) && guideFailureRef.current) {
-      guideFailureRef.current = null;
-      LazyHomeGuide.reset();
-      setGuideRetryKey((count) => count + 1);
-    }
-  }, [location.key, surfaceActive]);
 
   const send = async (
     text: string,
@@ -278,21 +245,9 @@ export function MainBotHome() {
       <HomeGreeting bot={mainBot} name={name} introduce={noModel} />
       <ErrorBoundary
         variant="inline"
-        resetKeys={[guideRetryKey]}
-        onError={(caught) => {
-          guideFailureRef.current = isChunkLoadError(caught) ? 'chunk' : 'other';
-          LazyHomeGuide.reset();
-        }}
-        fallback={({ error: caught, reset }) => (
-          isChunkLoadError(caught) ? (
-            <HomeGuideChunkLoadFallback
-              onRetry={() => {
-                guideFailureRef.current = null;
-                LazyHomeGuide.reset();
-                reset();
-              }}
-            />
-          ) : null
+        onError={LazyHomeGuide.reset}
+        fallback={({ error: caught }) => (
+          isChunkLoadError(caught) ? <HomeGuideChunkLoadFallback /> : null
         )}
       >
         <Suspense fallback={null}>

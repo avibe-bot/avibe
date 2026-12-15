@@ -28,6 +28,7 @@ vi.mock('../lib/apiClient/domains/vaultApi', () => ({
   createVaultApi: (...args: unknown[]) => mocks.createVaultApi(...args),
 }));
 
+import { isChunkLoadError } from '../lib/chunkLoadError';
 import { ApiProvider, useApi } from './ApiContext';
 
 let capturedApi: ReturnType<typeof useApi> | null = null;
@@ -82,11 +83,13 @@ describe('ApiProvider deferred domain chunk-load recovery', () => {
       render(<ApiProvider><CaptureApi /></ApiProvider>);
       await waitFor(() => expect(capturedApi).not.toBeNull());
 
-      // First failure (Chromium wording): rejects with localized Error (not raw JS TypeError) and shows reload toast.
+      // First failure (Chromium wording): rejects with localized Error (not raw JS TypeError),
+      // preserves isChunkLoadError() classification via Error.cause, and shows reload toast.
       const firstErr = await capturedApi!.doUpgrade().catch((err: unknown) => err);
       expect(firstErr).toBeInstanceOf(Error);
       expect((firstErr as Error).message).toBe('errorBoundary.chunkLoadBody');
       expect((firstErr as Error).cause).toBe(chromiumError);
+      expect(isChunkLoadError(firstErr)).toBe(true);
       expect(mocks.showToast).toHaveBeenCalledTimes(1);
       expect(mocks.showToast).toHaveBeenCalledWith(
         'errorBoundary.chunkLoadBody',
@@ -111,6 +114,7 @@ describe('ApiProvider deferred domain chunk-load recovery', () => {
       expect(burstErr).toBeInstanceOf(Error);
       expect((burstErr as Error).message).toBe('errorBoundary.chunkLoadBody');
       expect((burstErr as Error).cause).toBe(safariError);
+      expect(isChunkLoadError(burstErr)).toBe(true);
       expect(mocks.showToast).toHaveBeenCalledTimes(1);
 
       // After the dedupe window elapses, a new chunk failure surfaces the toast again (with replaceKey).

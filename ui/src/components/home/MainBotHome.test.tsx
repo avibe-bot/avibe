@@ -110,7 +110,6 @@ vi.mock('./useMainBot', () => ({
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { MainBotHome } from './MainBotHome';
 
-const LoadedGuide = () => <div data-testid="home-guide-loaded">Guide ready</div>;
 const ThrowingGuide = () => {
   throw new Error('non-chunk render bug');
 };
@@ -127,11 +126,18 @@ afterEach(() => {
 });
 
 describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
-  it('shows inline localized recovery on chunk load failure and recovers automatically on online event', async () => {
+  it('shows compact inline localized Reload fallback on chunk load failure and guards double reload clicks', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mocks.loadHomeGuide
-      .mockRejectedValueOnce(new TypeError('Failed to fetch dynamically imported module: HomeGuide.js'))
-      .mockResolvedValueOnce(LoadedGuide);
+    const reload = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload },
+    });
+
+    mocks.loadHomeGuide.mockRejectedValueOnce(
+      new TypeError('Failed to fetch dynamically imported module: HomeGuide.js'),
+    );
 
     try {
       render(
@@ -145,25 +151,36 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).toContain('errorBoundary.chunkLoadTitle');
       expect(alert.textContent).toContain('errorBoundary.chunkLoadBody');
-      expect(screen.getByRole('button', { name: 'errorBoundary.retry' })).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'errorBoundary.reload' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'errorBoundary.retry' })).toBeNull();
       expect(screen.getByTestId('home-composer')).toBeTruthy();
 
-      fireEvent(window, new Event('online'));
+      const reloadButton = screen.getByRole('button', { name: 'errorBoundary.reload' });
+      fireEvent.click(reloadButton);
 
-      expect(await screen.findByTestId('home-guide-loaded')).toBeTruthy();
-      expect(screen.queryByRole('alert')).toBeNull();
-      expect(mocks.loadHomeGuide).toHaveBeenCalledTimes(2);
+      expect(mocks.reportNativePageReloadReason).toHaveBeenCalledTimes(1);
+      expect(mocks.reportNativePageReloadReason).toHaveBeenCalledWith('error_reload');
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      const reloadingButton = screen.getByRole('button', { name: 'errorBoundary.reloading' });
+      expect((reloadingButton as HTMLButtonElement).disabled).toBe(true);
+      expect(reloadingButton.getAttribute('aria-busy')).toBe('true');
+
+      // Guard against repeat clicks while reload is already in flight.
+      fireEvent.click(reloadingButton);
+      expect(mocks.reportNativePageReloadReason).toHaveBeenCalledTimes(1);
+      expect(reload).toHaveBeenCalledTimes(1);
     } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
       consoleError.mockRestore();
     }
   });
 
-  it('recovers when Retry is clicked after a transient chunk load failure', async () => {
+  it('shows inline Reload fallback on Safari dynamic-import chunk failure wording', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mocks.loadHomeGuide
-      .mockRejectedValueOnce(new TypeError('Failed to fetch dynamically imported module: HomeGuide.js'))
-      .mockResolvedValueOnce(LoadedGuide);
+    mocks.loadHomeGuide.mockRejectedValueOnce(new TypeError('Importing a module script failed.'));
 
     try {
       render(
@@ -174,68 +191,11 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
         </MemoryRouter>,
       );
 
-      const retryButton = await screen.findByRole('button', { name: 'errorBoundary.retry' });
-      fireEvent.click(retryButton);
-
-      expect(await screen.findByTestId('home-guide-loaded')).toBeTruthy();
-      expect(screen.queryByRole('alert')).toBeNull();
-      expect(mocks.loadHomeGuide).toHaveBeenCalledTimes(2);
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toContain('errorBoundary.chunkLoadTitle');
+      expect(screen.getByRole('button', { name: 'errorBoundary.reload' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'errorBoundary.retry' })).toBeNull();
     } finally {
-      consoleError.mockRestore();
-    }
-  });
-
-  it('recovers when returning from Settings overlay and supports explicit Reload page action', async () => {
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const reload = vi.fn();
-    const originalLocation = window.location;
-    Object.defineProperty(window, 'location', {
-      configurable: true,
-      value: { ...originalLocation, reload },
-    });
-
-    mocks.loadHomeGuide
-      .mockRejectedValueOnce(new TypeError('Importing a module script failed.'))
-      .mockResolvedValueOnce(LoadedGuide);
-
-    try {
-      const view = render(
-        <MemoryRouter initialEntries={['/']}>
-          <RouteSurfaceActiveContext.Provider value>
-            <MainBotHome />
-          </RouteSurfaceActiveContext.Provider>
-        </MemoryRouter>,
-      );
-
-      const reloadButton = await screen.findByRole('button', { name: 'errorBoundary.reload' });
-      fireEvent.click(reloadButton);
-      expect(mocks.reportNativePageReloadReason).toHaveBeenCalledWith('error_reload');
-      expect(reload).toHaveBeenCalledTimes(1);
-      expect(screen.getByRole('button', { name: 'errorBoundary.reloading' })).toBeTruthy();
-
-      // Returning from Settings overlay (active false -> true) resets the boundary and retries LazyHomeGuide.
-      view.rerender(
-        <MemoryRouter initialEntries={['/']}>
-          <RouteSurfaceActiveContext.Provider value={false}>
-            <MainBotHome />
-          </RouteSurfaceActiveContext.Provider>
-        </MemoryRouter>,
-      );
-      view.rerender(
-        <MemoryRouter initialEntries={['/']}>
-          <RouteSurfaceActiveContext.Provider value>
-            <MainBotHome />
-          </RouteSurfaceActiveContext.Provider>
-        </MemoryRouter>,
-      );
-
-      expect(await screen.findByTestId('home-guide-loaded')).toBeTruthy();
-      expect(mocks.loadHomeGuide).toHaveBeenCalledTimes(2);
-    } finally {
-      Object.defineProperty(window, 'location', {
-        configurable: true,
-        value: originalLocation,
-      });
       consoleError.mockRestore();
     }
   });
