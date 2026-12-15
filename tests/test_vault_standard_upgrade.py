@@ -29,7 +29,7 @@ from storage import resource_access_service, vault_hd, vault_service, vault_setu
 from storage.models import state_meta, vault_audit, vault_auth_factors, vault_grants, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
-from vibe import api, cli
+from vibe import api, cli, vault_sandbox_release
 from vibe.authorization import AuthorizationContext
 
 HD = json.loads((Path(__file__).parent / "fixtures/vault_signing/hd-seed-wallet.json").read_text())
@@ -144,9 +144,73 @@ def _owner_context(subject: str = "owner-1", claims_issued_at: int = 1700000000)
     )
 
 
+@pytest.mark.parametrize("totp_field", ["value", "totp"])
+def test_standard_upgrade_checks_protected_totp_support_at_each_step(tmp_path, monkeypatch, totp_field):
+    from storage.models import vault_operation_challenges
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
+    monkeypatch.setattr(vault_sandbox_release, "supports_totp_reveal", lambda: False)
+    cred, factor_id = _setup_durable_passkey()
+    name = "STD_TOTP"
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn,
+            name=name,
+            kind="static",
+            protection="standard",
+            sealed=_std_sealed("default"),
+            fields=[] if totp_field == "value" else [{"name": totp_field, "sealed": _std_sealed("extra")}],
+            field_types={totp_field: "totp"},
+        )
+
+    protection = select(vault_secrets.c.protection).where(vault_secrets.c.name == name)
+    payload = {"recipient_public_key": SANDBOX_PUBKEY}
+    with pytest.raises(api.VaultApiError) as challenge_err:
+        api.create_vault_standard_upgrade_challenge(name, payload, origin=ORIGIN)
+    assert (challenge_err.value.code, challenge_err.value.status) == ("totp_protected_unsupported", 409)
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(protection).scalar_one() == "standard"
+        assert conn.execute(
+            select(vault_operation_challenges.c.id).where(vault_operation_challenges.c.secret_name == name)
+        ).first() is None
+
+    # Previously issued challenges and commit tokens cannot outlive capability support.
+    with monkeypatch.context() as supported:
+        supported.setattr(vault_sandbox_release, "supports_totp_reveal", lambda: True)
+        challenge = api.create_vault_standard_upgrade_challenge(name, payload, origin=ORIGIN)
+        assert challenge["ok"] is True
+    assertion = _upgrade_assertion_payload(challenge["context"], cred, factor_id)
+    with pytest.raises(api.VaultApiError) as rebox_err:
+        api.rebox_vault_standard_upgrade(name, assertion, origin=ORIGIN)
+    assert (rebox_err.value.code, rebox_err.value.status) == ("totp_protected_unsupported", 409)
+
+    with monkeypatch.context() as supported:
+        supported.setattr(vault_sandbox_release, "supports_totp_reveal", lambda: True)
+        reboxed = api.rebox_vault_standard_upgrade(name, assertion, origin=ORIGIN)
+    commit = {
+        "commit_token": reboxed["commit_token"],
+        "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+        "envelopes": [
+            {
+                "field": item["field"],
+                "name": item["name"],
+                "envelope": _protected_envelope_dict(cred, item["name"], item["field"]),
+            }
+            for item in reboxed["items"]
+        ],
+    }
+    with pytest.raises(api.VaultApiError) as commit_err:
+        api.commit_vault_standard_upgrade(name, commit, origin=ORIGIN)
+    assert (commit_err.value.code, commit_err.value.status) == ("totp_protected_unsupported", 409)
+    with api._vault_engine().connect() as conn:
+        assert conn.execute(protection).scalar_one() == "standard"
+
+
 def test_standard_upgrade_end_to_end_static_and_totp_preserves_metadata_policy_and_erases_standard_bytes(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(vault_sandbox_release, "supports_totp_reveal", lambda: True)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
     released_scopes: list[tuple[list[dict], str]] = []
@@ -715,6 +779,7 @@ def test_protected_33_to_128_fields_across_create_update_reveal_delivery_and_upg
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+    monkeypatch.setattr(vault_sandbox_release, "supports_totp_reveal", lambda: True)
 
     cred, factor_id = _setup_durable_passkey()
 
@@ -951,6 +1016,7 @@ def test_http_routes_enforce_no_store_owner_only_and_reject_unsigned_remote_owne
     monkeypatch.setattr(ui_server, "_vault_sandbox_webauthn_origin", lambda: ORIGIN)
 
     # Direct loopback Owner flow: challenge -> rebox -> commit -> cleanup, all returning Cache-Control: no-store.
+    monkeypatch.setattr(vault_sandbox_release, "supports_totp_reveal", lambda: False)
     ch_res = client.post(
         "/api/vault/secrets/HTTP_UPGRADE/upgrade-protection/challenge",
         base_url=base_url,

@@ -4718,6 +4718,15 @@ def _require_standard_upgrade_entries(
             f"Secrets with more than {MAX_PROTECTED_SECRET_FIELDS} fields cannot be moved to Protected",
             status=400,
         )
+    if any(field_type_for(row, str(entry["field"])) == "totp" for entry in entries):
+        from vibe import vault_sandbox_release
+
+        if not vault_sandbox_release.supports_totp_reveal():
+            raise StandardUpgradeError(
+                "totp_protected_unsupported",
+                "Protected does not support 2FA fields, so this can't be changed to Protected.",
+                status=409,
+            )
     sorted_fields = sorted(str(entry["field"]) for entry in entries)
     return sorted_fields, entries
 

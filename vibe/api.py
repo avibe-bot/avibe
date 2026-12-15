@@ -4377,11 +4377,12 @@ def complete_vault_standard_reveal(
 
 
 def _vault_standard_upgrade_api_error(exc) -> VaultApiError:
+    short_code = exc.code.removeprefix("vault_standard_upgrade_")
     return VaultApiError(
         str(exc),
-        code=exc.code,
+        code=short_code if short_code == "totp_protected_unsupported" else exc.code,
         status=exc.status,
-        message_key=f"vault.standard_upgrade.{exc.code.removeprefix('vault_standard_upgrade_')}",
+        message_key=f"vault.standard_upgrade.{short_code}",
     )
 
 
