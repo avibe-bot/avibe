@@ -801,6 +801,10 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
     )
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "permissions" not in workflow["jobs"]["gate-build"]
+    assert "permissions" not in workflow["jobs"]["gate-shard"]
+
     build_steps = workflow["jobs"]["gate-build"]["steps"]
     cache_steps = [
         (index, step) for index, step in enumerate(build_steps)
@@ -819,13 +823,28 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
         return next(index for index, step in enumerate(steps) if step.get("name") == name)
 
     prepare_index = step_index(build_steps, "Prepare published iroh App artifact")
+    build_setup_node_index, build_setup_node = next(
+        (index, step) for index, step in enumerate(build_steps)
+        if step.get("uses", "").startswith("actions/setup-node@")
+    )
+    assert build_setup_node["with"]["node-version"] == "26.13.1"
+    build_mobile_ui_index = step_index(build_steps, "Build bundled mobile UI")
+    build_licenses_index = step_index(build_steps, "Generate the App's license notices")
+    build_verify_mobile_ui_index = step_index(build_steps, "Verify bundled mobile UI")
     build_select_index = step_index(build_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
     build_early_boot_index = step_index(build_steps, "Request early simulator boot")
     build_schemes_index = step_index(build_steps, "Build both simulator test schemes once")
     build_boot_index = step_index(build_steps, "Boot the pinned simulator")
 
     assert cache_index + 1 == prepare_index
-    assert prepare_index < build_select_index
+    assert (
+        prepare_index
+        < build_setup_node_index
+        < build_mobile_ui_index
+        < build_licenses_index
+        < build_verify_mobile_ui_index
+        < build_select_index
+    )
     assert build_select_index + 1 == build_early_boot_index
     assert build_early_boot_index < build_schemes_index < build_boot_index
 
@@ -833,11 +852,22 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     shard_download_products = step_index(shard_steps, "Download prebuilt test products and gate plan")
     shard_inspect_node = step_index(shard_steps, "Inspect shard Node fixture requirement")
     shard_download_node = step_index(shard_steps, "Download sealed pinned Node fixture bundle (consumer shard only)")
+    shard_setup_node_index = step_index(shard_steps, "Set up pinned Node (consumer shard fallback only)")
+    assert shard_steps[shard_setup_node_index]["uses"].startswith("actions/setup-node@")
+    assert shard_steps[shard_setup_node_index]["with"]["node-version"] == "26.13.1"
+    shard_install_ui_index = step_index(shard_steps, "Install UI dependencies (consumer shard fallback only)")
     shard_select_index = step_index(shard_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
     shard_early_boot_index = step_index(shard_steps, "Request early simulator boot")
     shard_boot_index = step_index(shard_steps, "Boot the pinned simulator")
 
-    assert shard_download_products < shard_inspect_node < shard_download_node < shard_select_index
+    assert (
+        shard_download_products
+        < shard_inspect_node
+        < shard_download_node
+        < shard_setup_node_index
+        < shard_install_ui_index
+        < shard_select_index
+    )
     assert shard_select_index + 1 == shard_early_boot_index
     assert shard_early_boot_index < shard_boot_index
 
