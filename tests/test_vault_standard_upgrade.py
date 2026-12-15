@@ -1735,4 +1735,304 @@ def test_r2_root_binding_member_exclusion_concurrent_promotion_and_malformed_pro
     assert err_race_a.value.code == "vault_standard_upgrade_factor_unavailable"
 
 
+def test_r3_remote_owner_local_owner_and_delete_preservation_order(tmp_path, monkeypatch):
+    """Covers Codex R2 P2 / Gemini R2 High / GPT R2 P2: remote Owner -> local Owner upgrades & deletes, pre-#5549 policy actors, and Owner-first delete preservation."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    owner_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"r3-owner-cred")
+    remote_owner = _owner_context("owner-remote-1")
+    member_ctx = _member_context("member-remote-1")
+
+    with api._vault_engine().begin() as conn:
+        _seed_legacy_factor(conn, owner_cred)
+        vault_service.create_secret(
+            conn, name="STD_R3", kind="static", protection="standard", sealed=_std_sealed("STD_R3"),
+        )
+        owner_root = _protected_sealed(owner_cred, "REMOTE_OWNER_PROT", "r3a")
+        vault_service.create_secret(
+            conn,
+            name="REMOTE_OWNER_PROT",
+            kind="static",
+            protection="protected",
+            sealed=owner_root,
+            user_context=remote_owner,
+        )
+
+    # 1. Remote Owner created Protected secret -> Local Owner (subject=None) upgrades cleanly!
+    ch_local = api.create_vault_standard_upgrade_challenge(
+        "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=None,
+    )
+    assert ch_local["ok"] is True
+    assert ch_local.get("requires_root_attestation") is True
+
+    # 2. Local Owner deletes REMOTE_OWNER_PROT -> vault.setup.v1 is NOT poisoned with preserved_from_member!
+    with api._vault_engine().begin() as conn:
+        vault_service.delete_secret(conn, "REMOTE_OWNER_PROT", user_context=None)
+        preserved = vault_service._read_vault_setup(conn)
+        assert preserved is not None and preserved.get("source") == "legacy-record"
+        assert "preserved_from_member" not in preserved
+    ch_after_del_local = api.create_vault_standard_upgrade_challenge(
+        "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=None,
+    )
+    assert ch_after_del_local.get("requires_root_attestation") is True
+    ch_after_del_remote = api.create_vault_standard_upgrade_challenge(
+        "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=remote_owner,
+    )
+    assert ch_after_del_remote.get("requires_root_attestation") is True
+
+    # 3. Pre-#5549 remote-Owner row (no envelope_origin_role, policy owner_user_id="owner-remote-1")
+    #    deleted locally -> stores preserved_policy_actors (NOT preserved_from_member=True); remote Owner still works!
+    from storage import vault_policy
+    from storage.models import remote_access_authorizations
+
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
+        vault_service.create_secret(
+            conn,
+            name="PRE5549_REMOTE_OWNER",
+            kind="static",
+            protection="protected",
+            sealed=_protected_sealed(owner_cred, "PRE5549_REMOTE_OWNER", "r3b"),
+            user_context=remote_owner,
+        )
+        # Simulate pre-#5549 row by stripping envelope_origin_role from public_meta.
+        conn.execute(
+            vault_secrets.update()
+            .where(vault_secrets.c.name == "PRE5549_REMOTE_OWNER")
+            .values(public_meta=None)
+        )
+        vault_service.delete_secret(conn, "PRE5549_REMOTE_OWNER", user_context=None)
+        preserved_pre = vault_service._read_vault_setup(conn)
+        assert preserved_pre is not None
+        assert "preserved_from_member" not in preserved_pre
+        assert preserved_pre.get("preserved_policy_actors") == ["owner-remote-1"]
+
+    # Local Owner with no cached remote_access_authorizations fails closed; remote Owner succeeds!
+    with pytest.raises(api.VaultApiError) as err_unresolved:
+        api.create_vault_standard_upgrade_challenge(
+            "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=None,
+        )
+    assert err_unresolved.value.code == "vault_standard_upgrade_factor_unavailable"
+    ch_pre_remote = api.create_vault_standard_upgrade_challenge(
+        "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=remote_owner,
+    )
+    assert ch_pre_remote.get("requires_root_attestation") is True
+
+    # Once remote_access_authorizations has an active Owner claim for owner-remote-1, local Owner ALSO succeeds!
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            remote_access_authorizations.insert().values(
+                id="raa_owner_r3",
+                instance_id="inst_r3",
+                subject="owner-remote-1",
+                email="owner@example.com",
+                scope_kind="instance",
+                scope_ref="inst_r3",
+                authorization_state="current",
+                claims_json=json.dumps({
+                    "sub": "owner-remote-1",
+                    "vibe_instance_role": "owner",
+                    "vibe_instance_access_source": "owner",
+                }),
+                expires_at=None,
+                created_at=1700000000,
+            )
+        )
+    ch_pre_local_resolved = api.create_vault_standard_upgrade_challenge(
+        "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=None,
+    )
+    assert ch_pre_local_resolved.get("requires_root_attestation") is True
+
+    # 4. Owner deletes a newer Member-created Protected secret while an older Owner Protected secret remains ->
+    #    preserved vault.setup.v1 selects the surviving Owner secret without preserved_from_member!
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
+        vault_service.create_secret(
+            conn,
+            name="OLDER_OWNER_PROT",
+            kind="static",
+            protection="protected",
+            sealed=owner_root,
+        )
+        member_spoof_meta = json.loads(owner_root.wrap_meta)
+        member_spoof_meta["copies"][0]["prf_salt"] = base64.b64encode(b"\x77" * 32).decode("ascii")
+        vault_service.create_secret(
+            conn,
+            name="NEWER_MEMBER_PROT",
+            kind="static",
+            protection="protected",
+            sealed=Sealed(
+                ciphertext=base64.b64encode(b"M" * 32).decode("ascii"),
+                nonce=base64.b64encode(b"N" * 12).decode("ascii"),
+                wrap_meta=json.dumps(member_spoof_meta, separators=(",", ":")),
+            ),
+            user_context=member_ctx,
+        )
+        vault_service.delete_secret(conn, "NEWER_MEMBER_PROT", user_context=None)
+        preserved_owner = vault_service._read_vault_setup(conn)
+        assert preserved_owner is not None
+        assert "preserved_from_member" not in preserved_owner
+        assert vault_policy.canonical_json(vault_setup.base_wrap_meta(preserved_owner["wrap_meta"])) == vault_policy.canonical_json(
+            vault_setup.base_wrap_meta(owner_root.wrap_meta)
+        )
+    ch_after_cleanup = api.create_vault_standard_upgrade_challenge(
+        "STD_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, user_context=None,
+    )
+    assert ch_after_cleanup.get("requires_root_attestation") is True
+
+
+def test_r3_member_protected_edits_cannot_replace_vault_root_and_strict_checks(tmp_path, monkeypatch):
+    """Covers GPT R2 P1-A (Member rotate/update_secret_field/update_secret_fields root replacement) and GPT R2 strictness notes (null factor_id, malformed extra fields)."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(api, "avault_rebox", _fake_rebox)
+    monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+
+    owner_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"r3-edit-owner-cred")
+    member_ctx = _member_context("member-editor-1")
+
+    with api._vault_engine().begin() as conn:
+        owner_factor = _seed_legacy_factor(conn, owner_cred)
+        owner_sealed = _protected_sealed(owner_cred, "OWNER_EDIT_PROT", "orig")
+        vault_service.create_secret(
+            conn, name="OWNER_EDIT_PROT", kind="static", protection="protected", sealed=owner_sealed,
+        )
+        vault_service.create_secret(
+            conn, name="STD_EDIT_R3", kind="static", protection="standard", sealed=_std_sealed("STD_EDIT_R3"),
+        )
+
+        # Caller cannot spoof storage-owned envelope_origin_role in create_secret
+        with pytest.raises(vault_service.InvalidRequestError):
+            vault_service.create_secret(
+                conn,
+                name="SPOOF_META",
+                kind="static",
+                protection="protected",
+                sealed=owner_sealed,
+                public_meta={"envelope_origin_role": "owner"},
+                user_context=member_ctx,
+            )
+
+        # Build a synthetic envelope with the Owner's credential_id but a DIFFERENT prf_salt/root
+        spoof_meta = json.loads(owner_sealed.wrap_meta)
+        spoof_meta["copies"][0]["prf_salt"] = base64.b64encode(b"\x55" * 32).decode("ascii")
+        spoof_sealed = Sealed(
+            ciphertext=base64.b64encode(b"S" * 32).decode("ascii"),
+            nonce=base64.b64encode(b"N" * 12).decode("ascii"),
+            wrap_meta=json.dumps(spoof_meta, separators=(",", ":")),
+        )
+        same_root_sealed = Sealed(
+            ciphertext=base64.b64encode(b"G" * 32).decode("ascii"),
+            nonce=base64.b64encode(b"H" * 12).decode("ascii"),
+            wrap_meta=owner_sealed.wrap_meta,
+        )
+
+        # 1. Member rotate_secret with a different root MUST be rejected
+        with pytest.raises(vault_service.InvalidRequestError):
+            vault_service.rotate_secret(conn, "OWNER_EDIT_PROT", spoof_sealed, user_context=member_ctx)
+
+        # 2. Member update_secret_field (default AND extra field) with a different root MUST be rejected
+        with pytest.raises(vault_service.InvalidRequestError):
+            vault_service.update_secret_field(
+                conn,
+                "OWNER_EDIT_PROT",
+                "value",
+                spoof_sealed,
+                record="OWNER_EDIT_PROT",
+                user_context=member_ctx,
+            )
+        with pytest.raises(vault_service.InvalidRequestError):
+            vault_service.update_secret_field(
+                conn,
+                "OWNER_EDIT_PROT",
+                "extra_k",
+                spoof_sealed,
+                record="OWNER_EDIT_PROT.extra_k",
+                user_context=member_ctx,
+            )
+
+        # 3. Member update_secret_fields with a different root MUST be rejected
+        row_now = vault_service._require_row(conn, "OWNER_EDIT_PROT")
+        with pytest.raises(vault_service.InvalidRequestError):
+            vault_service.update_secret_fields(
+                conn,
+                "OWNER_EDIT_PROT",
+                expected_updated_at=str(row_now["updated_at"]),
+                values=[{"field": "value", "record": "OWNER_EDIT_PROT", "sealed": spoof_sealed}],
+                user_context=member_ctx,
+            )
+
+        # Same-root Member update still succeeds cleanly
+        updated_meta = vault_service.update_secret_field(
+            conn,
+            "OWNER_EDIT_PROT",
+            "extra_ok",
+            same_root_sealed,
+            record="OWNER_EDIT_PROT.extra_ok",
+            user_context=member_ctx,
+        )
+        assert "extra_ok" in updated_meta["fields"]
+
+    # 4. Malformed extra field (missing timestamps) on Protected row fails closed via strict _extra_field_rows
+    with api._vault_engine().begin() as conn:
+        bad_fields = json.dumps([
+            {
+                "name": "missing_ts",
+                "ciphertext": owner_sealed.ciphertext,
+                "nonce": owner_sealed.nonce,
+                "wrap_meta": owner_sealed.wrap_meta,
+            }
+        ])
+        conn.execute(
+            vault_secrets.update()
+            .where(vault_secrets.c.name == "OWNER_EDIT_PROT")
+            .values(fields=bad_fields)
+        )
+    with pytest.raises(api.VaultApiError) as err_bad_fields:
+        api.create_vault_standard_upgrade_challenge("STD_EDIT_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    assert err_bad_fields.value.code == "vault_standard_upgrade_factor_unavailable"
+
+    # Restore valid fields and verify nulling factor_id on a pending commit row fails closed!
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            vault_secrets.update()
+            .where(vault_secrets.c.name == "OWNER_EDIT_PROT")
+            .values(fields=None)
+        )
+    ch = api.create_vault_standard_upgrade_challenge("STD_EDIT_R3", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
+    reb = api.rebox_vault_standard_upgrade(
+        "STD_EDIT_R3",
+        _upgrade_assertion_payload(ch["context"], owner_cred, owner_factor),
+        origin=ORIGIN,
+        owner_session_binding="local:owner",
+    )
+    from storage.models import vault_operation_challenges
+
+    commit_id = reb["commit_token"].split(".", 1)[0]
+    with api._vault_engine().begin() as conn:
+        conn.execute(
+            vault_operation_challenges.update()
+            .where(vault_operation_challenges.c.id == commit_id)
+            .values(factor_id=None)
+        )
+    with pytest.raises(api.VaultApiError) as err_null_fid:
+        api.commit_vault_standard_upgrade(
+            "STD_EDIT_R3",
+            {
+                "commit_token": reb["commit_token"],
+                "recipient_public_key_sha256": SANDBOX_PUBKEY_SHA256,
+                "envelopes": [{"field": "value", "name": "STD_EDIT_R3", "envelope": {
+                    "ciphertext": base64.b64encode(b"Z" * 32).decode("ascii"),
+                    "nonce": base64.b64encode(b"Y" * 12).decode("ascii"),
+                    "wrap_meta": owner_sealed.wrap_meta,
+                }}],
+            },
+            origin=ORIGIN,
+            owner_session_binding="local:owner",
+        )
+    assert err_null_fid.value.code == "vault_standard_upgrade_factor_unavailable"
+
+
+
 
