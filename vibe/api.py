@@ -16179,14 +16179,7 @@ async def test_opencode_provider_async(provider_id: str, model: Optional[str] = 
     try:
         return await service.test_opencode_provider(provider_id, model=model)
     except NativeMigrationBlockedError as exc:
-        blocked = _native_write_blocked(exc)
-        if exc.reason == "native_auth_hub_owned":
-            try:
-                lang = getattr(await asyncio.to_thread(load_config), "language", None) or "en"
-            except Exception:
-                lang = "en"
-            blocked["detail"] = backend_t("command.setup.opencodeProviderTestRequiresDirect", lang)
-        return blocked
+        return _native_write_blocked(exc)
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "OpenCode provider test failed for %s: %s",
@@ -17789,16 +17782,12 @@ async def save_opencode_custom_provider_async(payload: dict) -> dict:
         provider_id,
         require_models=False,
     )
-    return _attach_opencode_replaced_sign_in_notice(
-        {
-            "ok": True,
-            "provider_id": provider_id,
-            "restart": restart,
-            "catalog_refresh": catalog_refresh,
-        },
-        earlier_sign_in_removed=result.get("earlier_sign_in_removed") is True,
-        restart=restart,
-    )
+    return {
+        "ok": True,
+        "provider_id": provider_id,
+        "restart": restart,
+        "catalog_refresh": catalog_refresh,
+    }
 
 
 def save_opencode_custom_provider(payload: dict) -> dict:
@@ -18118,28 +18107,6 @@ async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool,
     return {**result, "attempted": True}
 
 
-def _attach_opencode_replaced_sign_in_notice(
-    response: dict,
-    *,
-    earlier_sign_in_removed: bool,
-    restart: Any,
-) -> dict:
-    if (
-        earlier_sign_in_removed
-        and isinstance(restart, dict)
-        and restart.get("ok") is True
-        and not restart.get("apply_on_next_start")
-    ):
-        response["earlier_sign_in_removed"] = True
-        response["message"] = backend_t(
-            "command.setup.opencodeKeyReplacedSignInRemoved",
-            _configured_backend_language(),
-        )
-    else:
-        response.pop("earlier_sign_in_removed", None)
-    return response
-
-
 async def _opencode_cli_major_version_async() -> int | None:
     """Return the configured OpenCode CLI major version (1 or 2), or None if unknown."""
     from modules.agents.opencode.v2_client import parse_major_version
@@ -18216,7 +18183,6 @@ async def _save_opencode_provider_auth_async(
             return {"ok": False, "message": "api_key is required"}
 
     needs_native_cleanup = False
-    is_same_v1_migrated_key = False
     lease = None
     try:
         if not api_key:
@@ -18326,11 +18292,9 @@ async def _save_opencode_provider_auth_async(
             logger.warning("OpenCode provider settings persist failed for %s: %s", provider_id, exc)
             return {"ok": False, "message": f"Provider settings persistence failed: {exc}"}
 
-        earlier_sign_in_removed = False
         if lease is not None:
             try:
-                removed = await lease.server.remove_provider_auth(provider_id)
-                earlier_sign_in_removed = removed is True and not is_same_v1_migrated_key
+                await lease.server.remove_provider_auth(provider_id)
             except OpenCodeSharedIntegrationError:
                 # The alias has its own static key. Keep its siblings signed in.
                 pass
@@ -18342,8 +18306,6 @@ async def _save_opencode_provider_auth_async(
                     "ok": False,
                     "message": backend_t("command.setup.opencodeCleanupFailed", _configured_backend_language()),
                 }
-        if earlier_sign_in_removed:
-            return {"ok": True, "earlier_sign_in_removed": True}
         return {"ok": True}
     finally:
         if lease is not None:
@@ -18431,11 +18393,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
         logger.warning("OpenCode auto-restart after save failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}
     result["catalog_refresh"] = await _refresh_opencode_provider_catalog_async(pid)
-    return _attach_opencode_replaced_sign_in_notice(
-        result,
-        earlier_sign_in_removed=result.get("earlier_sign_in_removed") is True,
-        restart=result.get("restart"),
-    )
+    return result
 
 
 async def _has_live_v2_alias_credential_async(provider_id: str) -> bool:

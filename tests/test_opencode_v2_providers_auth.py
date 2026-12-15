@@ -752,7 +752,7 @@ def test_picker_inventory_attributes_opencode_go_only_when_opencode_api_key_is_s
 
 
 @pytest.mark.asyncio
-async def test_hub_mode_native_provider_probe_returns_direct_required_without_requests(
+async def test_hub_mode_native_provider_probe_returns_ownership_without_requests(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from core.agent_auth_service import AgentAuthService
@@ -769,12 +769,12 @@ async def test_hub_mode_native_provider_probe_returns_direct_required_without_re
         assert res["ok"] is False
         assert res["error"] == "native_auth_hub_owned"
         assert res["reauth_channel"] == "hub"
-        assert "Direct" in res["detail"]
+        assert "detail" not in res
     server.ensure_directory_ready.assert_not_awaited()
     server.get_native_available_models.assert_not_awaited()
     server.create_session.assert_not_awaited()
 
-    # Public test_opencode_provider_async also surfaces localized Direct-required detail in Hub mode.
+    # The public entry point reports the same ownership decision.
     _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
     cfg = V2Config.load()
     cfg.model_hub.agents["opencode"].mode = "hub"
@@ -784,7 +784,7 @@ async def test_hub_mode_native_provider_probe_returns_direct_required_without_re
     assert pub_res["ok"] is False
     assert pub_res["error"] == "native_auth_hub_owned"
     assert pub_res["reauth_channel"] == "hub"
-    assert "Direct" in pub_res["detail"] and any("\u4e00" <= ch <= "\u9fff" for ch in pub_res["detail"])
+    assert "detail" not in pub_res
 
 
 # Atomic writes, destination changes and credential migration
@@ -1201,35 +1201,25 @@ async def test_unknown_cli_save_keeps_v2_destination_guard(monkeypatch, tmp_path
     lease.assert_not_awaited()
 
 
-# Sign-in removal and user-visible notices
-
-
-@pytest.mark.parametrize("custom", [False, True], ids=["ordinary", "custom"])
-@pytest.mark.parametrize("language,notice", [
-    ("en", "API key saved. This provider's earlier sign-in was removed."),
-    ("zh", "API Key 已保存，这个供应商之前的登录已移除。"),
-])
-async def test_applied_replacement_reports_removed_login(monkeypatch, tmp_path, custom, language, notice):
-    _prepare_replacement(monkeypatch, tmp_path)
-    cfg = V2Config.load()
-    cfg.language = language
-    cfg.save()
-    result = await _replace_key(custom)
-    assert result["ok"] is True
-    assert result["earlier_sign_in_removed"] is True
-    assert result["message"] == notice
+# Sign-in cleanup and ordinary save results
 
 
 @pytest.mark.parametrize("custom,removed,restart", [
+    pytest.param(False, True, {"ok": True}, id="ordinary"),
+    pytest.param(True, True, {"ok": True}, id="custom"),
     pytest.param(False, False, {"ok": True}, id="nothing-removed"),
     pytest.param(False, OpenCodeSharedIntegrationError("shared"), {"ok": True}, id="shared"),
     pytest.param(False, True, {"ok": True, "apply_on_next_start": True}, id="deferred"),
     pytest.param(True, True, {"ok": False}, id="failed-restart"),
 ])
-async def test_unconfirmed_replacement_does_not_claim_removal(monkeypatch, tmp_path, custom, removed, restart):
+async def test_replacement_cleans_login_and_returns_ordinary_save_result(monkeypatch, tmp_path, custom, removed, restart):
     _prepare_replacement(monkeypatch, tmp_path, removed=removed, restart=restart)
     result = await _replace_key(custom)
     assert result["ok"] is True
+    api._opencode_lease.return_value.server.remove_provider_auth.assert_awaited_once_with(
+        "my-relay" if custom else "openai"
+    )
+    assert result["restart"] == restart and result["catalog_refresh"] == {"ok": True}
     assert "earlier_sign_in_removed" not in result
     assert "message" not in result
 

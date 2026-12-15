@@ -17,12 +17,7 @@ const items: MigrationItem[] = [
   },
   {
     id: 'mig_opencode_deepseek', backend: 'opencode', kind: 'opencode_provider', masked_detail: 'deepseek · sk-4f1…a09c', proposed_action: 'import',
-    selected: false, requires_confirmation: true, base_url: 'https://relay.example/v1', config_sections: ['providers'],
-    notes_key: null, vendor: 'deepseek', display_name: 'deepseek', masked_credential: 'sk-4f1…a09c', source_paths: ['~/.config/opencode/opencode.json'], may_hold_api_key: true,
-  },
-  {
-    id: 'mig_opencode_url', backend: 'opencode', kind: 'opencode_provider', masked_detail: '', proposed_action: 'keep_native',
-    selected: false, vendor: 'openai', config_sections: ['providers'], base_url: 'https://other.example/v1', source_paths: ['~/.config/opencode/opencode.json'],
+    selected: true, notes_key: null, vendor: 'deepseek', display_name: 'deepseek', masked_credential: 'sk-4f1…a09c', source_paths: ['~/.config/opencode/opencode.json'], may_hold_api_key: true,
   },
 ];
 
@@ -35,7 +30,7 @@ const designFrames = frames([
     width: 1000,
     height: 820,
     status: 'shipped',
-    fixtures: { api: { ...baseApi, '/api/session': { remote: false }, '/api/models/migration/scan': ok({ scan: { items } }) } },
+    fixtures: { api: { ...baseApi, '/api/models/migration/scan': ok({ scan: { items } }) } },
     render: migration,
   },
   {
@@ -44,7 +39,7 @@ const designFrames = frames([
     width: 390,
     height: 844,
     status: 'shipped',
-    fixtures: { api: { ...baseApi, '/api/session': { remote: false }, '/api/models/migration/scan': ok({ scan: { items } }) } },
+    fixtures: { api: { ...baseApi, '/api/models/migration/scan': ok({ scan: { items } }) } },
     render: migration,
   },
 ]);
