@@ -1,0 +1,33 @@
+import { describe, expect, it } from 'vitest';
+import { fixtureTab } from '../lib/browser-group';
+import { isPending, sameOffer, type Offer } from '../lib/popup-state';
+
+const origin = 'http://127.0.0.1:1234';
+const tab = { id: 42, title: 'Fixture tab', url: `${origin}/invoice` } as chrome.tabs.Tab;
+const offer: Offer = {
+  requestId: 'request', instanceId: 'instance', instanceName: 'Home', origin: 'https://home.example.test',
+  expiresAt: 200, chatTitle: 'Check the invoice', agentName: 'Avibe Agent',
+};
+
+describe('popup handover', () => {
+  it('exposes only a settled tab on the configured fixture origin', () => {
+    expect(fixtureTab(tab, origin)).toEqual({ id: 42, title: 'Fixture tab', url: `${origin}/invoice` });
+    for (const candidate of [{ ...tab, pendingUrl: `${origin}/next` }, { ...tab, url: 'http://127.0.0.1:9999/invoice' },
+      { ...tab, url: 'https://example.test/invoice' }, { ...tab, url: 'chrome://extensions' }, { ...tab, id: undefined }]) {
+      expect(fixtureTab(candidate, origin)).toBeUndefined();
+    }
+  });
+
+  it('requires a fresh click if any part of a displayed request changed', () => {
+    expect(sameOffer(offer, { ...offer })).toBe(true);
+    for (const key of Object.keys(offer) as (keyof Offer)[]) {
+      expect(sameOffer(offer, { ...offer, [key]: 'changed' })).toBe(false);
+    }
+  });
+
+  it('expires at the instant shown in the request', () => {
+    expect(isPending(offer, 199.5)).toBe(true);
+    expect(isPending(offer, 200)).toBe(false);
+    expect(isPending(offer, 201)).toBe(false);
+  });
+});
