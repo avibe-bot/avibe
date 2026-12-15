@@ -658,7 +658,10 @@ def list_queued(
         # Use the Session/state index and prefilter history before decoding snapshots.
         query = query.where(
             c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
-            or_(c.state != "retired", c.delivery_history_json.contains(STEER_UNCONFIRMED)),
+            or_(c.state != "retired", and_(
+                c.delivery_history_json.contains(STEER_UNCONFIRMED),
+                func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
+            )),
         ).order_by(c.state == "retired")
     else:
         query = query.where(c.state == "queued")
