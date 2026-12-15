@@ -1849,7 +1849,7 @@ export const VaultSecretForm: React.FC<{
         </div>
         <p className="flex items-center gap-1.5 text-[11px] text-muted">
           <Lock className="size-3 shrink-0" />
-          {t('vaults.edit.lockedHint')}
+          {t(editSecret.protection === 'protected' ? 'vaults.edit.lockedHint' : 'vaults.edit.lockedHintStandard')}
         </p>
         {!isKeypair && <VaultSecretFieldsEditor key={editSecret.name} secret={editSecret} disabled={formBusy} onBusyChange={setFieldEditBusy}
           totpSupported={editSecret.protection === 'protected' ? Boolean(vaultCapabilities.totp_protected) : Boolean(vaultCapabilities.totp_standard)}

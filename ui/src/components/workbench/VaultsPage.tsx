@@ -804,17 +804,19 @@ export const VaultsPage: React.FC = () => {
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<VaultSecret[] | null> => {
+    let liveSecrets: VaultSecret[] | null = null;
     setLoading(true);
     setError(null);
     try {
       const requestedAt = Date.now();
       const res = await api.listVaultSecrets();
       const fetchedAt = Date.now();
-      const liveSecrets = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
-      setSecrets(liveSecrets);
+      const listed = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
+      setSecrets(listed);
       setVaultCapabilities(res.capabilities ?? {});
-      pruneHdWalletBlocks(liveSecrets.map((secret) => secret.name), requestedAt);
+      pruneHdWalletBlocks(listed.map((secret) => secret.name), requestedAt);
+      liveSecrets = listed;
       setNow(fetchedAt);
     } catch (err: unknown) {
       setError(messageFromError(t, err));
@@ -823,7 +825,7 @@ export const VaultsPage: React.FC = () => {
     }
     if (!canReadVaultState) {
       setGrants([]);
-      return;
+      return liveSecrets;
     }
     // Active grants are a best-effort control strip; a grants failure (e.g. an
     // older backend without the route) must neither blank out the secret
@@ -834,6 +836,7 @@ export const VaultsPage: React.FC = () => {
     } catch {
       setGrants([]);
     }
+    return liveSecrets;
   }, [api, canReadVaultState, t]);
 
   useEffect(() => {
@@ -1276,7 +1279,6 @@ export const VaultsPage: React.FC = () => {
         changed: t('vaults.standardUpgrade.errors.changed'),
         self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
         root_mismatch: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
-        commit_uncertain: t('vaults.standardUpgrade.errors.commitUncertain'),
       };
       if (active.secret.kind === 'keypair' && !active.staged) {
         const stageOutcome = await stageStandardKeyUpgrade(
@@ -1364,14 +1366,38 @@ export const VaultsPage: React.FC = () => {
         return;
       }
       if (outcome.reason === 'commit_uncertain') {
-        void refresh();
+        // The commit's answer was lost: the list is the truth, so read it before saying anything.
+        const listed = await refresh();
+        const current = listed?.find((row) => row.name === active.secret.name);
+        if (current?.protection === 'protected') {
+          // Committed, but the answer that said whether the Standard copy is gone never arrived: ask again.
+          const verifiedRemoved = await api
+            .cleanupVaultStandardUpgradeWal(current.name)
+            .then((res) => res.ok && Boolean(res.verified_standard_removed))
+            .catch(() => false);
+          setPinnedSecretName(current.name);
+          if (verifiedRemoved) {
+            if (active.desktopHandoff) setDesktopHandoffDone(true);
+            setStandardUpgrade(null);
+            showToast(t('vaults.standardUpgrade.done', { name: current.name }), 'success');
+            return;
+          }
+          setStandardUpgrade((prev) =>
+            prev
+              ? { ...prev, secret: current, busy: false, needsSetup: false, staged: null, cleanupIncomplete: true, error: null }
+              : prev,
+          );
+          return;
+        }
         setStandardUpgrade((prev) =>
           prev
             ? {
                 ...prev,
                 busy: false,
                 staged: null,
-                error: t('vaults.standardUpgrade.errors.commitUncertain'),
+                error: current
+                  ? t('vaults.standardUpgrade.errors.commitStillStandard')
+                  : t('vaults.standardUpgrade.errors.commitUnreadable'),
               }
             : prev,
         );
