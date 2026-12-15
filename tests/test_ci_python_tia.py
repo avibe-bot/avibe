@@ -1929,3 +1929,46 @@ def test_content_addressed_ast_cache_invalidates_on_in_place_edit_and_syntax_err
     )
     assert broken_ui.mode == "full"
     assert "UI AST dependency scan failed" in broken_ui.reason
+
+
+def test_source_prefilters_detect_popen_custom_env_and_escaped_ui_path_prefixes(
+    tmp_path: Path,
+) -> None:
+    """Byte pre-filters never miss Popen(..., env=...) or escaped prefixes like '\\tui/...'."""
+    from scripts.ci_python_tia import _analyze_repo_python_graph, select_ui_contract_tests
+
+    repo = _make_mini_repo(tmp_path)
+    _write(repo, "ui/src/App.tsx", "export const App = () => null;\n")
+    _write(
+        repo,
+        "tests/test_popen_helper.py",
+        "from my_runner import Popen\n"
+        "def test_spawns():\n"
+        "    Popen(['python', 'a.py'], env={'A': '1'})\n",
+    )
+    _write(
+        repo,
+        "tests/test_popen_attr.py",
+        "import my_runner\n"
+        "def test_spawns():\n"
+        "    my_runner.Popen(['python', 'a.py'], env={'A': '1'})\n",
+    )
+    _write(
+        repo,
+        "tests/test_escaped_ui_ref.py",
+        "def test_tsv_line():\n"
+        "    row = 'M\\tui/src/App.tsx'\n"
+        "    assert row.endswith('App.tsx')\n",
+    )
+
+    _, _, incomplete_files = _analyze_repo_python_graph(repo)
+    assert "tests/test_popen_helper.py" in incomplete_files
+    assert "tests/test_popen_attr.py" in incomplete_files
+
+    discovered = [
+        "tests/test_popen_helper.py",
+        "tests/test_popen_attr.py",
+        "tests/test_escaped_ui_ref.py",
+    ]
+    selected = select_ui_contract_tests(repo, ["ui/src/App.tsx"], discovered)
+    assert "tests/test_escaped_ui_ref.py" in selected

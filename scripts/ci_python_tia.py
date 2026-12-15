@@ -932,13 +932,13 @@ _NON_UI_GLOB_PREFIXES = (
     ".github/",
 )
 _UI_SOURCE_SCAN_RE = re.compile(
-    rb"(?<![A-Za-z0-9_])ui(?![A-Za-z0-9_])|ls-files|\br?glob\b|\bwalk\b"
+    rb"(?<![A-Za-z0-9_])ui(?![A-Za-z0-9_])|ui[/\\]|ls-files|\br?glob\b|\bwalk\b"
 )
 _EPHEMERAL_LOADER_SOURCE_RE = re.compile(
     rb"\bsys\b|\brunpy\b|spec_from_file_location|run_path|run_module"
 )
 _SUBPROCESS_BYPASS_SOURCE_RE = re.compile(
-    rb"subprocess|exec|spawn|-[ISE]\b|PYTHONPATH|PYTHONNOUSERSITE|CI_TEST_METRICS|AVIBE_CI_METRICS"
+    rb"subprocess|Popen|exec|spawn|-[ISE]\b|PYTHONPATH|PYTHONNOUSERSITE|CI_TEST_METRICS|AVIBE_CI_METRICS"
 )
 _MAX_AST_FACT_CACHE_ENTRIES = 4096
 _UI_FILE_FACTS_CACHE: OrderedDict[tuple[str, bytes], tuple] = OrderedDict()
@@ -1779,87 +1779,6 @@ def _is_sys_modules_attr(node: ast.AST) -> bool:
         and isinstance(node.value, ast.Name)
         and node.value.id == "sys"
     )
-
-
-def _has_ephemeral_module_loader(tree: ast.AST) -> bool:
-    """Return True if AST mutates `sys.modules` or loads modules outside `sys.modules`.
-
-    End-of-file `sys.modules` telemetry can miss imports made inside
-    `patch.dict(sys.modules, ...)`, `monkeypatch.setitem/delitem(sys.modules, ...)`,
-    `importlib.util.spec_from_file_location`, or `runpy.run_path`/`run_module`.
-    """
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name == "runpy" for alias in node.names):
-                return True
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "runpy":
-                return True
-            if node.module == "sys" and any(alias.name in {"modules", "*"} for alias in node.names):
-                return True
-            if any(alias.name in _EPHEMERAL_LOADER_NAMES for alias in node.names):
-                return True
-        elif isinstance(node, ast.Attribute) and node.attr in _EPHEMERAL_LOADER_NAMES:
-            return True
-        elif isinstance(node, ast.Name) and node.id in _EPHEMERAL_LOADER_NAMES:
-            return True
-        elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
-                    return True
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
-                    return True
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and _is_sys_modules_attr(node.func.value):
-                if node.func.attr not in _READONLY_SYS_MODULES_METHODS:
-                    return True
-            for arg in (*node.args, *(kw.value for kw in node.keywords)):
-                if _is_sys_modules_attr(arg):
-                    return True
-                if isinstance(arg, ast.Constant) and arg.value == "sys.modules":
-                    return True
-    return False
-
-
-def _has_subprocess_telemetry_bypass(tree: ast.AST, *, include_custom_env: bool) -> bool:
-    """Return True if AST can spawn Python subprocesses bypassing sitecustomize telemetry.
-
-    Child Python telemetry relies on inherited `PYTHONPATH` and collector env vars.
-    Tests that pass a custom/stripped `env=...` to subprocesses, use `os.exec*`/`os.spawn*`,
-    modify `PYTHONPATH`/`PYTHONNOUSERSITE`/telemetry env vars, or invoke Python with
-    `-I`/`-S`/`-E` can execute repo modules unrecorded by the runtime map.
-    """
-    has_subprocess_api = False
-    has_env_kw = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name == "subprocess" for alias in node.names):
-                has_subprocess_api = True
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "subprocess":
-                has_subprocess_api = True
-            if any(alias.name in _SUBPROCESS_EXEC_NAMES for alias in node.names):
-                has_subprocess_api = True
-                if any(alias.name.startswith(("exec", "spawn")) for alias in node.names):
-                    return True
-        elif isinstance(node, ast.Attribute) and node.attr in _SUBPROCESS_EXEC_NAMES:
-            has_subprocess_api = True
-            if node.attr.startswith(("exec", "spawn")):
-                return True
-        elif isinstance(node, ast.Call):
-            if any(kw.arg == "env" for kw in node.keywords):
-                has_env_kw = True
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            text = node.value
-            if text in _TELEMETRY_BYPASS_FLAGS:
-                return True
-            if any(token in text for token in _TELEMETRY_BYPASS_ENV_TOKENS):
-                return True
-            if "python" in text.lower() and _TELEMETRY_BYPASS_SHELL_FLAG_RE.search(text):
-                return True
-    return include_custom_env and has_subprocess_api and has_env_kw
 
 
 def _extract_py_graph_facts(rel: str, source: bytes) -> tuple:
