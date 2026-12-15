@@ -18107,10 +18107,20 @@ async def _save_opencode_provider_auth_async(
         if needs_native_cleanup:
             lease = await _opencode_lease("provider auth replacement")
             if lease is None:
-                return {"ok": False, "message": "OpenCode is disabled in V2Config"}
+                return {
+                    "ok": False,
+                    "message": backend_t("command.setup.opencodeDisabled", _configured_backend_language()),
+                }
     except Exception as exc:
         logger.warning("OpenCode auth preflight failed for %s: %s", provider_id, exc)
-        return {"ok": False, "message": f"OpenCode is unavailable: {exc}"}
+        return {
+            "ok": False,
+            "message": backend_t(
+                "command.setup.opencodeUnavailable",
+                _configured_backend_language(),
+                detail=str(exc),
+            ),
+        }
 
     try:
         try:
