@@ -96,8 +96,16 @@ class ReplyTool:
             raise Refused("unsupported")
         platform = room.platform
         body = _without_broadcast(platform, body)
-        applied = platform not in {"discord", "wechat"}
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
+        # Validate the requested message above, but send and report the same native
+        # parent. Slack and Lark address the thread root, not a nested reply.
+        threaded = platform in {"slack", "lark"}
+        if threaded:
+            parent = target.thread_id or reply_to
+        elif platform == "telegram":
+            parent = reply_to
+        else:
+            parent = None
         client = self.controller.im_clients.get(platform)
         if not client or not self.controller.is_im_transport_ready(platform):
             raise Refused("platform_unavailable")
@@ -113,7 +121,7 @@ class ReplyTool:
                 raise Refused("bot_unavailable")
             if self.controller.im_clients.get(platform) is not client or not self.controller.is_im_transport_ready(platform):
                 raise Refused("platform_unavailable")
-            mid = await client.send_message(target, chunk, parse_mode="markdown", reply_to=reply_to if applied else None)
+            mid = await client.send_message(target, chunk, parse_mode="markdown", reply_to=parent)
             if not mid:
                 raise Refused("uncertain")
             sent.append(str(mid))
@@ -121,7 +129,9 @@ class ReplyTool:
         if len(sent) > 1:
             receipt["parts"] = len(sent)
         if reply_to:
-            receipt["reply_to_applied"] = applied
+            receipt["reply_to_applied"] = parent == reply_to
+            if threaded:
+                receipt["threaded"] = True
         if platform == "wechat" and sent[0].startswith("wc-"):
             receipt["message_id_native"] = False
         return receipt
