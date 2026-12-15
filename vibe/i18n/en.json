@@ -810,6 +810,7 @@
     "antigravityAuthRequired": "Antigravity needs you to sign in: {detail}",
     "antigravityVerificationRequired": "Your Antigravity account still needs a one-time Google verification. Run `agy` once in a terminal, follow its prompts, then retry.\n\n{detail}",
     "antigravityCapabilityMissing": "This Antigravity CLI (agy) version lacks a feature Avibe needs. Upgrade it and retry.",
+    "antigravityNoSelectableModels": "Antigravity returned no selectable models. This turn did not start.",
     "antigravityCliNotFound": "Antigravity CLI not found: {detail}",
     "antigravityLaunchFailed": "Antigravity CLI failed to launch: {detail}",
     "antigravityError": "Antigravity error: {detail}",

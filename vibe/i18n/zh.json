@@ -810,6 +810,7 @@
     "antigravityAuthRequired": "Antigravity 需要登录：{detail}",
     "antigravityVerificationRequired": "Antigravity 账号还需要在 Google 完成一次验证。请在终端运行一次 `agy`，按提示完成后再重试。\n\n{detail}",
     "antigravityCapabilityMissing": "当前 Antigravity CLI（agy）版本不支持 Avibe 需要的功能，请升级后重试。",
+    "antigravityNoSelectableModels": "Antigravity 没有返回可选模型，这一轮没有开始。",
     "antigravityCliNotFound": "找不到 Antigravity CLI：{detail}",
     "antigravityLaunchFailed": "Antigravity CLI 启动失败：{detail}",
     "antigravityError": "Antigravity 错误：{detail}",

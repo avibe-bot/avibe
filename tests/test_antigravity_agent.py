@@ -587,6 +587,7 @@ async def test_missing_model_option_on_resume_refreshes_only_on_next_turn(tmp_pa
         set_dispatch_phase(failed.context, DISPATCH_PHASE_PREWRITE)
         await h.agent.handle_message(failed)
         assert prewrite_failure_evidence(failed.context).get("reason") == "model_option_unavailable"
+        assert "selectable" in h.controller.events("notify")[-1][1]
         assert len(h.rpcs("session/resume")) == 1
         assert len(h.rpcs("session/prompt")) == 1  # Only the original.
 
@@ -1586,3 +1587,20 @@ async def test_permission_request_honors_shared_tool_policy_denial_without_title
             },
         )
         assert title_only == {"outcome": {"outcome": "selected", "optionId": "allow-1"}}
+
+
+@pytest.mark.parametrize(
+    ("language", "sentence"),
+    [("en", "Antigravity returned no selectable models. This turn did not start."),
+     ("zh", "Antigravity 没有返回可选模型，这一轮没有开始。")],
+)
+def test_no_selectable_model_notice_is_localized_and_keeps_the_diagnostic(language: str, sentence: str) -> None:
+    from modules.agents.antigravity.agent import AntigravityAgent
+    from modules.agents.antigravity.models import AntigravityModelSelectionError
+
+    err = AntigravityModelSelectionError(
+        "Antigravity ACP server did not advertise a selectable 'model' config option for 'm'.",
+        reason="model_option_unavailable",
+    )
+    diagnostic, display, reason = AntigravityAgent._classify_failure(err, language=language)
+    assert display == f"❌ {sentence}" and "did not advertise" in diagnostic and reason == "model_option_unavailable"

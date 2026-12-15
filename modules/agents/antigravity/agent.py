@@ -960,6 +960,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 capability=error.capability,
             )
             return diagnostic, f"❌ {display}", "capability_missing"
+        if isinstance(error, AntigravityModelSelectionError) and error.reason == "model_option_unavailable":
+            return str(error), f"❌ {i18n_t('error.antigravityNoSelectableModels', language)}", error.reason
         if isinstance(error, AcpRpcError) and error.code == ACP_AUTH_REQUIRED:
             if isinstance(error.data, Mapping) and error.data.get("verification_required"):
                 diagnostic = (
