@@ -22,9 +22,11 @@ internal class NativeBridge(
     private val voice: VoiceCapture,
     private val setUnreadCount: (Int) -> Unit,
     private val showAccount: ((String) -> Boolean)? = null,
+    private val setAccountActionAvailable: (Boolean) -> Unit = {},
+    private val instanceName: String? = null,
 ) {
     private val capabilities = JSONObject().put("app", 1).put("haptics", 1).put("badge", 1).apply {
-        if (showAccount != null) put("accountPresentation", 1).put("instancePresentation", 1)
+        if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -32,6 +34,7 @@ internal class NativeBridge(
         .put("platform", "android")
         .put("shellVersion", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         .put("capabilities", capabilities)
+        .apply { instanceName?.let { put("instance", JSONObject().put("name", it)) } }
     private var script: ScriptHandler? = null
     private var replyToDocument: JavaScriptReplyProxy? = null
     private var document = 0L
@@ -135,6 +138,14 @@ internal class NativeBridge(
                     error("invalid_argument", "Expected an HTTP, HTTPS, mailto, or tel URL.")
                 !canOpenExternal() -> error("forbidden", "The selected instance is not visible.")
                 else -> success(JSONObject().put("opened", openExternal(url)))
+            }
+        }
+        "app.setAccountActionAvailable" -> {
+            val available = params.opt("available") as? Boolean
+            when {
+                showAccount == null -> unsupported()
+                available == null || params.length() != 1 -> error("invalid_argument", "Expected a boolean availability value.")
+                else -> { setAccountActionAvailable(available); success() }
             }
         }
         "app.showAccount", "app.showInstances" -> {

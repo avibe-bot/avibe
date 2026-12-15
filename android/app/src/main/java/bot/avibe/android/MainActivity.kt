@@ -235,6 +235,7 @@ class MainActivity : Activity() {
             return
         }
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
+        val accountButton = selected?.let { button(R.string.account) { showAccountFromRuntime("account") } }
         val browser = InstanceWebView(
             this, origin, NavigationPolicy(origin, auth),
             enableBridge = !directFixture || origin != fixtureBrowserMode,
@@ -248,6 +249,8 @@ class MainActivity : Activity() {
             resetUnreadCount = ::resetUnreadCount,
             profileName = account?.profile()?.name,
             showAccount = if (account != null) ::showAccountFromRuntime else null,
+            setAccountActionAvailable = { available -> accountButton?.visibility = if (available) View.GONE else View.VISIBLE },
+            instanceName = selected?.name,
         )
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -261,6 +264,7 @@ class MainActivity : Activity() {
                 }
             })
         }
+        accountButton?.let(column::addView)
         column.addView(browser.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(column)
         browser.load(route)

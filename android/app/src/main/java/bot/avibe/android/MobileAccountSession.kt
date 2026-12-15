@@ -9,7 +9,7 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.Executors
 
-internal data class InstanceSelection(val accountId: String, val id: String, val origin: WebOrigin)
+internal data class InstanceSelection(val accountId: String, val id: String, val origin: WebOrigin, val name: String)
 
 /** Account operations share a queue across Activity recreation. Only a fresh discovery can open an instance. */
 internal class MobileAccountSession(context: Context) {
@@ -123,7 +123,7 @@ internal class MobileAccountSession(context: Context) {
     private fun selection(session: JSONObject, id: String?): InstanceSelection? {
         val account = session.optJSONObject("account")?.getString("id") ?: return null
         val item = instances(session).singleOrNull { it.getString("id") == id && it.getBoolean("available") } ?: return null
-        return WebOrigin.fromUrl(item.getString("url"))?.let { InstanceSelection(account, item.getString("id"), it) }
+        return WebOrigin.fromUrl(item.getString("url"))?.let { InstanceSelection(account, item.getString("id"), it, item.getString("name")) }
     }
 
     private fun instances(session: JSONObject): List<JSONObject> = session.optJSONArray("instances")?.let {

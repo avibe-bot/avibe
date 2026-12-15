@@ -32,6 +32,8 @@ internal class InstanceWebView(
     private val resetUnreadCount: () -> Unit,
     profileName: String? = null,
     showAccount: ((String) -> Boolean)? = null,
+    private val setAccountActionAvailable: (Boolean) -> Unit = {},
+    instanceName: String? = null,
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -42,7 +44,7 @@ internal class InstanceWebView(
     private var pendingBack: Any? = null
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount)
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount, setAccountActionAvailable, instanceName)
     val bridgeInstalled: Boolean
 
     init {
@@ -128,6 +130,7 @@ internal class InstanceWebView(
                 voice.invalidate()
                 documents.cancel(this@InstanceWebView)
                 bridge.clearDocument()
+                setAccountActionAvailable(false)
                 if (policy.destination(url) == Destination.AUTHENTICATION) {
                     visitedAuthentication = true
                     resetUnreadCount()
