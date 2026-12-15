@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Mapping
 
 PROCESS_IDENTITY_ENV = "AVIBE_PROCESS_IDENTITY"
 HIDE_CONSOLE_ENV = "AVIBE_SUPERVISOR_HIDE_CONSOLE"
@@ -49,6 +49,14 @@ _POSIX_PYTHON_ANCHOR_SCRIPT = (
     "while True:\n"
     "    signal.pause()\n"
 )
+_BUNDLED_STDLIB_UV_WAITERS = frozenset({"wait_pr.py", "wait_action.py", "wait_issue.py"})
+_BUNDLED_WAITER_PARENT_SUFFIX = ("background-watch-hook", "scripts")
+_BUNDLED_WAITER_SIBLING_FILE = "_github_wait_common.py"
+_BUNDLED_WAITER_HEADER_PROBE_BYTES = 4096
+_PEP723_SCRIPT_MARKER = b"# /// script"
+_SHELL_UNWRAP_FORBIDDEN_CHARS = frozenset("|&;<>()`$\n\r*?[]~#{}\x00")
+_UV_ENV_OVERRIDES = ("UV_PYTHON", "UV_ENV_FILE")
+_SITE_INITIALIZED = False
 
 
 class WatchWorkerProtocolError(ValueError):
@@ -202,6 +210,22 @@ def _read_watch_worker_spec() -> tuple[list[str], str | None]:
     return command, shell_command
 
 
+def _ensure_site_initialized() -> bool:
+    """Lazily run ``site.main()`` once when the supervisor started with ``-S``."""
+    global _SITE_INITIALIZED
+    if _SITE_INITIALIZED or not sys.flags.no_site:
+        _SITE_INITIALIZED = True
+        return False
+    _SITE_INITIALIZED = True
+    try:
+        import site
+
+        site.main()
+    except (ImportError, OSError):
+        return False
+    return True
+
+
 def _install_windows_kill_on_close_job() -> Any:
     if os.name != "nt":
         return None
@@ -217,7 +241,12 @@ def _install_windows_kill_on_close_job() -> Any:
     else:
         # Started from the installed package, as a runner released before the copies starts it while an
         # upgrade waits for its restart: the package's own version then matches this file.
-        from core.agent_core.tools import windows_job
+        try:
+            from core.agent_core.tools import windows_job
+        except ImportError:
+            if not _ensure_site_initialized():
+                raise
+            from core.agent_core.tools import windows_job
     return windows_job.create_kill_on_close_job()
 
 
@@ -247,9 +276,14 @@ def _posix_process_group_has_other_members(identity_anchor_pid: int | None = Non
     try:
         import psutil
     except ImportError:
-        # If the interpreter environment was replaced in place while the
-        # command ran, do not crash or spin forever on an unrecoverable import.
-        return False
+        if not _ensure_site_initialized():
+            # If the interpreter environment was replaced in place while the
+            # command ran, do not crash or spin forever on an unrecoverable import.
+            return False
+        try:
+            import psutil
+        except ImportError:
+            return False
 
     own_pid = os.getpid()
     try:
@@ -420,6 +454,117 @@ def _stop_posix_identity_anchor(anchor: subprocess.Popen[bytes] | None) -> None:
     anchor.wait()
 
 
+def _is_uv_executable_token(token: str) -> bool:
+    if not token:
+        return False
+    if os.name == "nt":
+        if token.lower() in {"uv", "uv.exe"}:
+            return True
+        if not os.path.isabs(token):
+            return False
+        if os.path.basename(token).lower() not in {"uv", "uv.exe"}:
+            return False
+        return os.path.isfile(token)
+    if token == "uv":
+        return True
+    if not os.path.isabs(token) or os.path.basename(token) != "uv":
+        return False
+    try:
+        st = os.stat(token)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or not os.access(token, os.X_OK):
+        return False
+    # Reject #! wrappers so custom shims named ``uv`` are never bypassed.
+    return not _is_shebang_script(token)
+
+
+def _maybe_unwrap_stdlib_uv_waiter(
+    command: list[str],
+    shell_command: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[str], str | None]:
+    """Safely bypass ``uv run --no-project`` for Avibe's bundled stdlib waiters.
+
+    Each ``uv run --no-project .../wait_pr.py`` watch otherwise keeps a ~19 MB
+    Rust ``uv`` parent and a full-``site`` Python child resident for hours.
+    Fail closed on any flag, shell metacharacter, PEP 723 dependency block,
+    environment override, or unverified path.
+    """
+    if env and any(env.get(key) for key in _UV_ENV_OVERRIDES):
+        return command, shell_command
+
+    if shell_command is None:
+        if len(command) < 4:
+            return command, shell_command
+        tokens = command
+    else:
+        if command or os.name == "nt":
+            return command, shell_command
+        if any(ch in _SHELL_UNWRAP_FORBIDDEN_CHARS for ch in shell_command):
+            return command, shell_command
+        import shlex
+
+        try:
+            tokens = shlex.split(shell_command, posix=True)
+        except ValueError:
+            return command, shell_command
+        if len(tokens) < 4:
+            return command, shell_command
+
+    if tokens[1] != "run" or tokens[2] != "--no-project":
+        return command, shell_command
+    script_path = tokens[3]
+    if not script_path or script_path.startswith("-"):
+        return command, shell_command
+    if not _is_uv_executable_token(tokens[0]):
+        return command, shell_command
+
+    if sys.version_info < (3, 10) or not sys.executable:
+        return command, shell_command
+    python_exe = os.path.abspath(sys.executable)
+    if not os.path.isfile(python_exe):
+        return command, shell_command
+
+    if not os.path.isabs(script_path):
+        return command, shell_command
+    if os.path.basename(script_path) not in _BUNDLED_STDLIB_UV_WAITERS:
+        return command, shell_command
+    try:
+        resolved_script = os.path.realpath(script_path)
+        script_st = os.stat(resolved_script)
+    except OSError:
+        return command, shell_command
+    if not stat.S_ISREG(script_st.st_mode):
+        return command, shell_command
+    if os.path.basename(resolved_script) not in _BUNDLED_STDLIB_UV_WAITERS:
+        return command, shell_command
+
+    scripts_dir = os.path.dirname(resolved_script)
+    skill_dir = os.path.dirname(scripts_dir)
+    if (os.path.basename(skill_dir), os.path.basename(scripts_dir)) != _BUNDLED_WAITER_PARENT_SUFFIX:
+        return command, shell_command
+
+    sibling_path = os.path.join(scripts_dir, _BUNDLED_WAITER_SIBLING_FILE)
+    try:
+        sibling_st = os.stat(sibling_path)
+    except OSError:
+        return command, shell_command
+    if not stat.S_ISREG(sibling_st.st_mode):
+        return command, shell_command
+
+    try:
+        with open(resolved_script, "rb") as handle:
+            header = handle.read(_BUNDLED_WAITER_HEADER_PROBE_BYTES)
+    except OSError:
+        return command, shell_command
+    if _PEP723_SCRIPT_MARKER in header:
+        return command, shell_command
+
+    return [python_exe, "-S", "-B", resolved_script, *tokens[4:]], None
+
+
 def _run_watch_worker() -> int:
     _install_posix_supervisor_signal_handlers()
     # The handle must stay open for the supervisor lifetime so Windows keeps
@@ -430,6 +575,11 @@ def _run_watch_worker() -> int:
     child_env.pop(PROCESS_IDENTITY_ENV, None)
     hide_console = child_env.pop(HIDE_CONSOLE_ENV, None) == "1"
     creation_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" and hide_console else {}
+    command, shell_command = _maybe_unwrap_stdlib_uv_waiter(
+        command,
+        shell_command,
+        env=child_env,
+    )
     identity_anchor = _start_posix_identity_anchor()
 
     try:
