@@ -1137,14 +1137,18 @@ def _label_matches_token(label_lower: str, token_lower: str) -> bool:
     return token_lower in re.split(r"[-_]", label_lower)
 
 
-def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None = None) -> str:
+def _mask_review_url_path_tokens(
+    url: str, blocked_host_tokens: set[str], short_secrets: set[str],
+) -> str:
     """Keep origin and known safe API route components in public review URLs; mask secret host labels and unknown path segments."""
     if not url:
         return url
     parsed = urlsplit(url)
     netloc = parsed.netloc
     changed = False
-    if blocked_host_tokens and parsed.hostname:
+    # A one-character substring can occur in ordinary domains. Hide the
+    # matching label in review without rejecting an otherwise valid route.
+    if (blocked_host_tokens or short_secrets) and parsed.hostname:
         host_lower = parsed.hostname.lower()
         labels = parsed.hostname.split(".")
         lower_labels = [lbl.lower() for lbl in labels]
@@ -1154,7 +1158,7 @@ def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None 
         for lbl in lower_labels:
             label_spans.append((pos, pos + len(lbl)))
             pos += len(lbl) + 1
-        for tok in blocked_host_tokens:
+        for tok in blocked_host_tokens | short_secrets:
             if not tok:
                 continue
             if "." in tok:
@@ -1171,7 +1175,7 @@ def _mask_review_url_path_tokens(url: str, blocked_host_tokens: set[str] | None 
                     start = found + 1
             else:
                 for idx, lbl in enumerate(lower_labels):
-                    if _label_matches_token(lbl, tok):
+                    if tok in lbl:
                         masked_labels[idx] = "***"
                         changed = True
         if changed:
@@ -1233,6 +1237,7 @@ def _review_opencode_destinations(
         key for entry in auth_entries.values()
         if isinstance(entry, dict) and (key := _opencode_plaintext_key(entry.get("key")))
     )
+    short_secrets = {secret.lower() for secret in secrets if len(secret) < 3}
     for item in items:
         if item.kind != "opencode_provider" or item.vendor not in v2_providers:
             yield item
@@ -1245,7 +1250,7 @@ def _review_opencode_destinations(
             decoded = unquote(destination)
             if contains_credential_material(decoded) or _destination_contains_secret(decoded, secrets):
                 raise ValueError
-            display_destination = _mask_review_url_path_tokens(destination, blocked_host_tokens)
+            display_destination = _mask_review_url_path_tokens(destination, blocked_host_tokens or set(), short_secrets)
         except ValueError:
             yield replace(
                 item, proposed_action="reauth", selected=False, secret=None, base_url=None, review_url=None,

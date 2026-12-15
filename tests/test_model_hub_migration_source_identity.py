@@ -763,3 +763,36 @@ def test_r5_migration_scan_masks_short_dotted_headers_and_last_two_host_labels(m
     assert raw_items["cohere"].base_url == "https://opaque913.relay.example/v1"
     assert raw_items["openai"].base_url is None
     assert raw_items["xai"].base_url is None
+
+
+def test_mh_mig_003_masks_short_substrings_only_in_review_hosts(monkeypatch, tmp_path):
+    # Exact and hyphenated cases missed credentials embedded in a label.
+    # A coincidental match must never block an import or change its target.
+    home = tmp_path / "native"
+    _isolate_native_home(monkeypatch, home)
+    relay = "https://gwq.gwa9.gwz.gw3.gw4.gw5.relay.example/v1"
+    ordinary = "https://api.openai.com/v1"
+    _write(home / ".local/share/opencode/auth.json", json.dumps({"groq": {"type": "api", "key": "q"}}))
+    _write(home / ".zshrc", 'export RELAY_KEY="5"\n')
+    _write(home / ".config/opencode/opencode.json", json.dumps({
+        "provider": {
+            "anthropic": {"options": {"apiKey": "a9"}},
+            "deepseek": {"options": {"apiKey": "{env:RELAY_KEY}", "baseURL": "https://src.example"}},
+            "hdr": {"options": {"headers": {"X-Access": "Bearer z", "X-Provider": "openai"}}},
+        },
+        "providers": {
+            "hdr2": {"headers": {"X-Custom": "3"}},
+            "openrouter": {"settings": {"apiKey": "4", "baseURL": relay}},
+            "openai": {"settings": {"apiKey": "fixture", "baseURL": ordinary}},
+        },
+    }))
+    service, store, _ = _service(tmp_path, migration_home=home)
+    rows = {item["vendor"]: item for item in service.migration_scan()["items"]}
+    assert rows["openrouter"]["base_url"] == "https://***.***.***.***.***.***.relay.example/v1"
+    assert rows["openai"]["base_url"] == ordinary
+    native = {it.vendor: it for it in scan_native_configs(store.load(), home=home, mask_credential=lambda _: "***")}
+    for vendor, destination in (("openrouter", relay), ("openai", ordinary)):
+        assert native[vendor].base_url == destination
+        assert native[vendor].id == rows[vendor]["id"]
+        assert rows[vendor]["proposed_action"] == "import"
+        assert rows[vendor]["requires_confirmation"] and not rows[vendor]["selected"]
