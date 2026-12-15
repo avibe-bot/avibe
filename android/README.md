@@ -35,16 +35,42 @@ node --test tests/native-bridge.test.mjs
 
 ## Isolated emulator preview
 
-For account onboarding, run `node android/tests/mobile-account-fixture.mjs`
-from the repository root and reverse TCP 48652. This provides synthetic account,
-password, code, second factor, and instance responses. Connect local Workbench
-fixtures on ports 48651 and 48654 to exercise instance entry. Launch the fixture
-APK normally to start on Welcome. The direct picker below supports the separate
-runtime regression tests.
+`AUTH-SETUP-945` drives the bundled Android account page through password,
+authenticator verification, instance discovery, and selection into the built
+Workbench. The loopback server models the account provider and control plane.
+It serves the built Workbench and verifies the synthetic account's session on
+its `/api/session` route. Ordinary Python CI skips this opt-in scenario.
 
+From the repository root, build the Web UI and fixture APK, then start the
+loopback server with Node.js 22.18 or newer:
 
-Use the assigned emulator serial. Run the fixture server on the development
-machine and keep it open during the preview.
+```sh
+npm --prefix ui run build
+(cd android && ./gradlew :app:assembleFixture)
+node android/tests/mobile-account-fixture.mjs --workbench
+```
+
+In another terminal, with an isolated API 35 emulator and its dedicated ADB
+server running, use a fresh fixture installation:
+
+```sh
+package=bot.avibe.android.fixture
+adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/fixture/app-fixture.apk
+adb -s "$ANDROID_SERIAL" shell pm clear "$package"
+adb -s "$ANDROID_SERIAL" reverse tcp:48651 tcp:48651
+adb -s "$ANDROID_SERIAL" reverse tcp:48652 tcp:48652
+adb -s "$ANDROID_SERIAL" shell am start -W -n "$package/bot.avibe.android.MainActivity"
+pid=$(adb -s "$ANDROID_SERIAL" shell pidof "$package")
+adb -s "$ANDROID_SERIAL" forward tcp:19235 "localabstract:webview_devtools_remote_$pid"
+AVIBE_ANDROID_ACCOUNT_SCENARIO=1 python -m pytest \
+  tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench
+```
+
+On completion, remove the port forward and both reverse mappings before
+stopping the fixture server and emulator.
+The direct picker below supports the separate runtime regression tests.
+
+Run its fixture server on the development machine and keep it open during the preview.
 
 ```sh
 python3 tests/fixture_server.py

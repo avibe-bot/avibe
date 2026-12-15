@@ -754,7 +754,7 @@ function EmptyInstances({
   signingOut = false,
   onLogout,
 }: {
-  /** In the sheet: Back returns to the instance list there. */
+  /** Present when the guide was opened from an instance list. */
   onExit?: () => void;
   cli: boolean;
   busy: boolean;
@@ -1527,10 +1527,10 @@ function MobileOnboardingScreens() {
   }, [accountRoot, screen, refreshSheet]);
 
   /** Back to Welcome with nothing of the old account kept on the page. */
-  const showSignedOut = (next: MobileSessionState) => {
+  const showSignedOut = (next: MobileSessionState, passwordEmail?: string) => {
     setSession(next);
     pendingWeakPassword.current = null;
-    resetSignIn();
+    resetSignIn(passwordEmail);
     setScreen('signIn');
   };
 
@@ -1540,7 +1540,7 @@ function MobileOnboardingScreens() {
     else setErrorKey(key);
   };
 
-  const logout = async () => {
+  const logout = async (passwordEmail?: string) => {
     const token = beginOperation('logout');
     if (token === null) return;
     setErrorKey(null);
@@ -1552,7 +1552,7 @@ function MobileOnboardingScreens() {
         showError('mobileApp.errors.network');
         return;
       }
-      showSignedOut(next);
+      showSignedOut(next, passwordEmail);
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       const error = normalizeMobileBridgeError(rawError);
@@ -1602,7 +1602,9 @@ function MobileOnboardingScreens() {
 
   const openPrivacyPolicy = () => {
     if (isOperationLocked()) return;
-    void openMobilePage('privacyPolicy').catch(() => {});
+    void openMobilePage('privacyPolicy').then(() => {
+      if (mobilePlatform() === 'android') return refreshSheet();
+    }).catch(() => {});
   };
 
   const leaveAccount = async () => {
@@ -1672,6 +1674,7 @@ function MobileOnboardingScreens() {
           if (!isOperationLocked()) setScreen(screenForSession(signedIn));
         }}
         onOpenSecurity={openAccountSecurity}
+        onBack={mobilePlatform() === 'android' ? () => void logout(signedIn.account.email) : undefined}
       />
     );
   }
@@ -1701,7 +1704,7 @@ function MobileOnboardingScreens() {
             setScreen('licenses');
           }
         }}
-        onAccountData={mobilePlatform() === 'android' ? undefined : () => {
+        onAccountData={() => {
           if (!isOperationLocked()) {
             setErrorKey(null);
             setScreen('accountData');
@@ -1770,10 +1773,10 @@ function MobileOnboardingScreens() {
         }}
         onOpenGuide={openGuide}
         onOpenDownload={openDesktopDownload}
-        onExit={inSheet ? () => {
+        onExit={inSheet || signedIn.instances.length > 0 ? () => {
           if (!isOperationLocked()) {
             setErrorKey(null);
-            setScreen('sheet');
+            setScreen(inSheet ? 'sheet' : 'instances');
           }
         } : undefined}
       />

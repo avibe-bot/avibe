@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { extname } from 'node:path';
 
 // Synthetic provider and control plane. Only route names and status codes reach the log.
 const origin = 'http://127.0.0.1:48652';
@@ -9,10 +11,11 @@ const rows = [
   { id: 'away', name: 'Offline workstation', host: '127.0.0.1', url: 'http://127.0.0.1:48654', relationship: 'owner', owner_email: null, available: false },
 ];
 const account = (kind) => ({ id: `account-${kind}`, email: `${kind}@example.test` });
-const testAccounts = new Set(['code', 'password', 'mfa', 'recovery', 'empty', 'passkey', 'enroll']);
+const testAccounts = new Set(['code', 'password', 'mfa', 'recovery', 'empty', 'passkey', 'enroll', 'weak']);
 const accountFromEmail = (email) => typeof email === 'string' && email.endsWith('@example.test')
   && testAccounts.has(email.split('@')[0]) ? email.split('@')[0] : null;
 const sessions = new Map();
+const sessionKeyFor = (req) => req.headers.cookie?.match(/(?:^|; )fixture_account=([^;]+)/)?.[1];
 let nextSession = 0;
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, origin).pathname;
@@ -34,8 +37,14 @@ const server = createServer(async (req, res) => {
       return finish(400, {});
     }
   }
-  const sessionKey = req.headers.cookie?.match(/(?:^|; )fixture_account=([^;]+)/)?.[1];
+  const sessionKey = sessionKeyFor(req);
   const session = sessions.get(sessionKey);
+  if (req.method === 'GET' && ['/privacy', '/account/delete'].includes(path)) {
+    console.log(`GET ${path} 200`);
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+    const title = path === '/privacy' ? 'Fixture privacy policy' : 'Fixture account deletion';
+    return res.end(`<meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><h1>${title}</h1>`);
+  }
   if (path.startsWith('/auth/v1/') && req.headers.cookie) return finish(400, {});
   if (path === '/api/config/auth' && req.method === 'GET') {
     return finish(200, { supabase_url: origin, supabase_anon_key: 'fixture-public-key' });
@@ -46,7 +55,10 @@ const server = createServer(async (req, res) => {
     if (!kind || (path.endsWith('/verify') ? body.token !== '123456' : body.password !== 'fixture-password')) {
       return finish(400, { error_code: path.endsWith('/verify') ? 'otp_expired' : 'invalid_credentials' });
     }
-    return finish(200, { access_token: `fixture-${kind}`, refresh_token: 'fixture-refresh' });
+    return finish(200, {
+      access_token: `fixture-${kind}`, refresh_token: 'fixture-refresh',
+      ...(kind === 'weak' ? { weak_password: { reasons: ['length'] } } : {}),
+    });
   }
   if (path === '/auth/callback' && req.method === 'POST') {
     const kind = typeof body.access_token === 'string' ? body.access_token.slice('fixture-'.length) : '';
@@ -80,3 +92,52 @@ const server = createServer(async (req, res) => {
   return finish(404, {});
 });
 server.listen(48652, '127.0.0.1');
+
+if (process.argv.includes('--workbench')) {
+  const dist = new URL('../../ui/dist/', import.meta.url);
+  const index = await readFile(new URL('index.html', dist));
+  const { serveProduct, config } = await import('../../ui/e2e/workbench-general/support.ts');
+  const routes = [];
+  await serveProduct({
+    route: async (pattern, handler) => {
+      if (pattern !== '**/*') routes.unshift([pattern.slice(2), handler]);
+    },
+  });
+  const assetTypes = {
+    '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml',
+    '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json',
+  };
+  createServer(async (req, res) => {
+    const path = new URL(req.url, rows[0].url).pathname;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; connect-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; base-uri 'none'");
+    const json = (value, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    if (req.method !== 'GET') return res.writeHead(405).end();
+    if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+    if (path === '/api/session') {
+      const session = sessions.get(sessionKeyFor(req));
+      if (!session?.verified || session.kind === 'empty') {
+        return json({ authenticated: false }, 401);
+      }
+      return json({ remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner' });
+    }
+    if (path === '/api/config') return json({ ...config('en'), setup_completed: true });
+    for (const [pattern, handler] of routes) {
+      const matches = pattern.endsWith('**') ? path.startsWith(pattern.slice(0, -2)) : path === pattern;
+      if (!matches) continue;
+      return handler({
+        fulfill: ({ json: data, status = 200, headers = {}, body }) => data === undefined
+          ? res.writeHead(status, headers).end(body)
+          : json(data, status),
+      });
+    }
+    const file = new URL(`.${path}`, dist);
+    if (!file.href.startsWith(dist.href)) return res.writeHead(404).end();
+    const content = await readFile(file).catch(() => null);
+    if (!content) return res.writeHead(404).end();
+    return res.writeHead(200, { 'Content-Type': assetTypes[extname(path)] || 'application/octet-stream' }).end(content);
+  }).listen(48651, '127.0.0.1');
+}

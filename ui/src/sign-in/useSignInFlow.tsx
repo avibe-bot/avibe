@@ -443,15 +443,16 @@ export function useSignInFlow<Session, Action extends string>({
     setScreen('passkey');
   };
 
-  /** Back to the first step with nothing of the old attempt kept. */
-  const reset = useCallback(() => {
-    setEmail('');
+  /** Restart sign-in, optionally returning to the password form with an empty password. */
+  const reset = useCallback((passwordEmail?: string) => {
+    setEmail(passwordEmail ?? '');
     setCode('');
+    setEmailMode(passwordEmail ? 'password' : 'code');
     setErrorKey(null);
     setCooldown(0);
     setCooldownSource(null);
     setCooldownScope(null);
-    setScreen('start');
+    setScreen(passwordEmail ? 'email' : 'start');
   }, []);
 
   /**

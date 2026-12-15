@@ -22,6 +22,7 @@ internal class MobileOnboardingView(
     private val canRestore: Boolean,
     private val onSelected: (InstanceSelection) -> Unit,
     private val openExternal: (String) -> Boolean,
+    private val openPage: (String, () -> Unit) -> Boolean,
     private val returnToRuntime: Boolean,
     private val onAccountSettled: (JSONObject) -> Unit,
     private val beforeLogout: () -> Unit,
@@ -87,6 +88,23 @@ internal class MobileOnboardingView(
                 val url = params.opt("url") as? String
                 if (url == null || url !in HELP_LINKS) send(error("forbidden"))
                 else send(success(JSONObject().put("opened", openExternal(url))))
+                return@addWebMessageListener
+            }
+            if (method == "app.openPage") {
+                val page = params.opt("page") as? String
+                if (page !in setOf("privacyPolicy", "accountDeletion")) {
+                    send(error("forbidden"))
+                    return@addWebMessageListener
+                }
+                busy = true
+                if (!openPage(requireNotNull(page)) {
+                        busy = false
+                        // The browser owns its sign-in and cannot attest to account deletion.
+                        send(success(JSONObject().put("completed", false)))
+                    }) {
+                    busy = false
+                    send(error("browser_unavailable"))
+                }
                 return@addWebMessageListener
             }
             if (method == "session.logout") beforeLogout()
@@ -183,6 +201,7 @@ internal class MobileOnboardingView(
             "auth.verifyOtp" to setOf("email", "code"), "auth.signInWithPassword" to setOf("email", "password"),
             "auth.verifySecondFactor" to setOf("method", "code"),
             "app.openExternal" to setOf("url"), "app.dismiss" to emptySet(), "app.returnToInstance" to emptySet(),
+            "app.openPage" to setOf("page"),
         )
         fun supported(): Boolean = listOf(
             WebViewFeature.MULTI_PROFILE, WebViewFeature.WEB_MESSAGE_LISTENER, WebViewFeature.DOCUMENT_START_SCRIPT,

@@ -2218,6 +2218,34 @@ describe('mobile password sign-in', () => {
     expect(mobile.signInWithPassword).not.toHaveBeenCalled();
   });
 
+  it('uses browser wording and returns from the weak-password notice to an empty password field on Android', async () => {
+    mobile.platform.mockReturnValue('android');
+    mobile.signInWithPassword.mockResolvedValueOnce({
+      ...signedIn(),
+      weak_password: { reasons: ['length'] },
+    });
+    await reachPassword();
+    fireEvent.click(screen.getByRole('button', { name: 'mobileApp.password.forgot' }));
+    expect(await screen.findByText('signIn.desktop.newPasswordBody')).toBeTruthy();
+    expect(screen.queryByText('mobileApp.password.newPasswordBody')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    fireEvent.change(await screen.findByLabelText('mobileApp.password.label'), { target: { value: 'example' } });
+    fireEvent.click(screen.getByRole('button', { name: 'mobileApp.password.signIn' }));
+    expect(await screen.findByRole('button', { name: 'signIn.desktop.changeInBrowser' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    expect((await screen.findByLabelText('mobileApp.password.label') as HTMLInputElement).value).toBe('');
+    expect(mobile.logout).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns from the installation guide to the full instance list on iOS', async () => {
+    mobile.bootstrap.mockResolvedValueOnce(signedIn());
+    render(<MobileOnboarding />);
+    fireEvent.click(await screen.findByRole('button', { name: /mobileApp\.sheet\.add/ }));
+    await screen.findByRole('heading', { name: 'mobileApp.empty.title' });
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    expect(await screen.findByRole('button', { name: /Personal Avibe/ })).toBeTruthy();
+  });
+
   it('shows a weak-password notice once, after the second factor and before the instances', async () => {
     mobile.signInWithPassword.mockResolvedValueOnce({
       ...owed({ methods: ['totp'] }),

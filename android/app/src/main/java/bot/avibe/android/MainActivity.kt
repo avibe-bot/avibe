@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private var isForeground = false
     private var sawInstanceBadge = false
     private var permissionResult: ((Boolean) -> Unit)? = null
+    private var accountPageResult: (() -> Unit)? = null
     private val documents = DocumentActions(this)
     private val unreadNotifications = UnreadNotifications(this)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
@@ -140,14 +141,21 @@ class MainActivity : Activity() {
         }
     }
 
-    @Deprecated("Uses the platform document picker result.")
+    @Deprecated("Uses platform results for the document picker and browser.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        documents.onResult(requestCode, resultCode, data)
+        if (requestCode == ACCOUNT_PAGE) {
+            val complete = accountPageResult
+            accountPageResult = null
+            complete?.invoke()
+        } else {
+            documents.onResult(requestCode, resultCode, data)
+        }
     }
 
     override fun onDestroy() {
         permissionResult = null
+        accountPageResult = null
         closeOnboarding()
         closeRuntime()
         super.onDestroy()
@@ -214,6 +222,7 @@ class MainActivity : Activity() {
                 openInstance(selection.origin, route)
             }
         }, ::openExternal,
+            openPage = ::openAccountPage,
             returnToRuntime = coverRuntime,
             onAccountSettled = { answer ->
                 val covered = selected
@@ -242,14 +251,14 @@ class MainActivity : Activity() {
         browser.close()
     }
 
-    private fun showAccountFromRuntime(start: String): Boolean {
+    private fun showAccountFromRuntime(fragment: String): Boolean {
         if (account == null || selected == null || !isForeground) return false
         returnOrigin = activeOrigin?.url
         returnAccount = selected?.accountId
         returnRoute = runtime?.restorableRoute()
         root.post {
             if (!isDestroyed && activeOrigin != null && onboarding == null) {
-                showOnboarding(if (start == "instances") "sheet-instances" else "runtime-account", coverRuntime = true)
+                showOnboarding(fragment, coverRuntime = true)
             }
         }
         return true
@@ -265,7 +274,12 @@ class MainActivity : Activity() {
             return
         }
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
-        val accountButton = selected?.let { button(R.string.account) { showAccountFromRuntime("account") } }
+        val accountBar = selected?.let {
+            LinearLayout(this).apply {
+                addView(button(R.string.account) { showAccountFromRuntime("sheet-account") })
+                addView(button(R.string.switch_instance) { showAccountFromRuntime("sheet-instances") })
+            }
+        }
         val browser = InstanceWebView(
             this, origin, NavigationPolicy(origin, auth),
             enableBridge = !directFixture || origin != fixtureBrowserMode,
@@ -283,7 +297,7 @@ class MainActivity : Activity() {
             resetUnreadCount = ::resetUnreadCount,
             profileName = account?.profile()?.name,
             showAccount = if (account != null) ::showAccountFromRuntime else null,
-            setAccountActionAvailable = { available -> accountButton?.visibility = if (available) View.GONE else View.VISIBLE },
+            setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
             instanceName = selected?.name,
         )
         runtime = browser
@@ -298,7 +312,7 @@ class MainActivity : Activity() {
                 }
             })
         }
-        accountButton?.let(column::addView)
+        accountBar?.let(column::addView)
         column.addView(browser.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         runtimeContainer = column
         root.addView(column)
@@ -351,6 +365,31 @@ class MainActivity : Activity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun openAccountPage(page: String, complete: () -> Unit): Boolean {
+        val path = when (page) {
+            "privacyPolicy" -> "/privacy"
+            "accountDeletion" -> "/account/delete"
+            else -> return false
+        }
+        if (!isForeground || accountPageResult != null) return false
+        val origin = if (BuildConfig.LOCAL_FIXTURE) fixtureAuth.url else "https://avibe.bot"
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(origin + path)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            // An empty session requests a Custom Tab without binding to a specific browser.
+            putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
+        }
+        accountPageResult = complete
+        return try {
+            startActivityForResult(intent, ACCOUNT_PAGE)
+            true
+        } catch (_: ActivityNotFoundException) {
+            accountPageResult = null
+            toast(R.string.no_browser)
+            false
+        }
+    }
+
     private fun screen(title: Int): LinearLayout {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -394,6 +433,7 @@ class MainActivity : Activity() {
         const val STATE_ROUTE = "workbench_route"
         const val RECORDING_PERMISSION = 41
         const val NOTIFICATION_PERMISSION = 42
+        const val ACCOUNT_PAGE = 43
         const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
         val fixtureInstance = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48651"))
         val fixtureAuth = requireNotNull(WebOrigin.fromUrl("http://127.0.0.1:48652"))

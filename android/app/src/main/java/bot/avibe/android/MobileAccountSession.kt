@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -76,7 +77,13 @@ internal class MobileAccountSession(context: Context) {
                 val selected = selection(discovered, id) ?: throw AccountError(
                     if (method == "session.selectInstance") "instance_unavailable" else "runtime_unavailable",
                 )
-                preferences.edit().putString(selectionKey(selected.accountId), "${selected.id}\n${selected.origin.url}").apply()
+                if (method == "session.selectInstance") {
+                    val recent = listOf(selected.id) + recentInstances(selected.accountId).filterNot { it == selected.id }
+                    preferences.edit()
+                        .putString(selectionKey(selected.accountId), "${selected.id}\n${selected.origin.url}")
+                        .putString(recentKey(selected.accountId), JSONArray(recent).toString())
+                        .apply()
+                }
                 val record = instances(discovered).first { it.getString("id") == selected.id }
                 Answer(if (method == "session.selectInstance") JSONObject().put("instance", record) else JSONObject.NULL, selected)
             }
@@ -105,8 +112,10 @@ internal class MobileAccountSession(context: Context) {
         if (account != null) {
             preferences.edit().putString("account", account).apply()
             val remembered = preferences.getString(selectionKey(account), null)
-            val selected = instances(discovered).firstOrNull { "${it.getString("id")}\n${it.getString("url")}" == remembered }
-            discovered.put("selected_instance_id", selected?.getString("id") ?: JSONObject.NULL)
+            val rows = instances(discovered)
+            val current = rows.firstOrNull { "${it.getString("id")}\n${it.getString("url")}" == remembered }?.getString("id")
+            discovered.put("selected_instance_id", current ?: JSONObject.NULL)
+            discovered.put("instances", JSONArray(orderInstances(rows, { it.getString("id") }, current, recentInstances(account))))
         }
         return discovered
     }
@@ -142,6 +151,11 @@ internal class MobileAccountSession(context: Context) {
         ?.takeIf { it.isNotBlank() && it.length <= max } ?: throw AccountError("invalid_argument")
 
     private fun selectionKey(account: String) = "selection:$account"
+    private fun recentKey(account: String) = "recent:$account"
+    private fun recentInstances(account: String): List<String> {
+        val saved = runCatching { JSONArray(preferences.getString(recentKey(account), "[]")) }.getOrNull() ?: return emptyList()
+        return (0 until saved.length()).mapNotNull { saved.opt(it) as? String }
+    }
     private fun newProfileName() = PROFILE_PREFIX + UUID.randomUUID()
 
     class Answer(val result: Any, val selection: InstanceSelection? = null)
@@ -151,5 +165,14 @@ internal class MobileAccountSession(context: Context) {
         private var session: MobileAccountSession? = null
         fun get(context: Context): MobileAccountSession = session ?: MobileAccountSession(context.applicationContext)
             .also { session = it }
+    }
+}
+
+/** Stable ordering leaves unvisited instances in the order returned by the server. */
+internal fun <T> orderInstances(rows: List<T>, id: (T) -> String, current: String?, recent: List<String>): List<T> {
+    val ranks = recent.withIndex().associate { it.value to it.index }
+    return rows.sortedBy { row ->
+        val key = id(row)
+        if (key == current) -1 else ranks[key] ?: Int.MAX_VALUE
     }
 }

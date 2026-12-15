@@ -15,5 +15,6 @@
     <string name="fixture_instance">Local test instance</string>
     <string name="fixture_browser_mode">Local test instance (browser mode)</string>
     <string name="account">Account</string>
+    <string name="switch_instance">Switch instance</string>
     <string name="account_webview_required">Update Android System WebView to sign in to Avibe.</string>
 </resources>

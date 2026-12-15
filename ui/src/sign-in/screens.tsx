@@ -739,7 +739,7 @@ export function SecondFactor({
   };
 
   return (
-    <SignInFrame>
+    <SignInFrame back={android && onDifferentAccount ? { disabled: locked, onBack: onDifferentAccount } : undefined}>
       <div className="flex flex-col items-center pt-8 pb-6">
         <PageMark>
           <ShieldCheck className="size-7 text-mint-ink" />
@@ -921,7 +921,7 @@ export function ForgotPassword({
   onOpenSecurity: () => void;
 }) {
   const { t } = useTranslation();
-  const desktop = useSignInPlatform() === 'desktop';
+  const safari = useSignInPlatform() === 'ios';
   return (
     <SignInFrame back={{ disabled: locked, onBack: onBack }}>
       <div className="flex flex-col items-center pt-8 pb-6">
@@ -962,7 +962,7 @@ export function ForgotPassword({
       <section className={cn(raised, 'mt-4 flex flex-col gap-4')}>
         <div>
           <h2 className="text-base font-semibold">{t('mobileApp.password.newPasswordTitle')}</h2>
-          <p className="mt-2 text-sm leading-6 text-muted">{t(desktop ? 'signIn.desktop.newPasswordBody' : 'mobileApp.password.newPasswordBody')}</p>
+          <p className="mt-2 text-sm leading-6 text-muted">{t(safari ? 'mobileApp.password.newPasswordBody' : 'signIn.desktop.newPasswordBody')}</p>
         </div>
         <Button
           type="button"
@@ -973,7 +973,7 @@ export function ForgotPassword({
           onClick={onOpenSecurity}
         >
           <ExternalLink className="size-4 shrink-0" />
-          {t(desktop ? 'signIn.desktop.openInBrowser' : 'mobileApp.password.openInSafari')}
+          {t(safari ? 'mobileApp.password.openInSafari' : 'signIn.desktop.openInBrowser')}
         </Button>
       </section>
     </SignInFrame>
@@ -991,17 +991,19 @@ export function WeakPasswordNotice({
   locked,
   onContinue,
   onOpenSecurity,
+  onBack,
 }: {
   email: string;
   reasons: WeakPasswordReason[];
   locked: boolean;
   onContinue: () => void;
   onOpenSecurity: () => void;
+  onBack?: () => void;
 }) {
   const { t } = useTranslation();
-  const desktop = useSignInPlatform() === 'desktop';
+  const safari = useSignInPlatform() === 'ios';
   return (
-    <SignInFrame>
+    <SignInFrame back={onBack ? { disabled: locked, onBack } : undefined}>
       <div className="flex flex-1 flex-col items-center justify-center py-10 text-center">
         <PageMark warn>
           <AlertTriangle className="size-7 text-gold-ink" />
@@ -1027,7 +1029,7 @@ export function WeakPasswordNotice({
             onClick={onOpenSecurity}
           >
             <ExternalLink className="size-4 shrink-0" />
-            {t(desktop ? 'signIn.desktop.changeInBrowser' : 'mobileApp.password.changeInSafari')}
+            {t(safari ? 'mobileApp.password.changeInSafari' : 'signIn.desktop.changeInBrowser')}
           </Button>
         </div>
       </div>

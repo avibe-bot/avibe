@@ -140,6 +140,99 @@ def _guard_native_auth_boundaries(monkeypatch, _arrange_auth_storage):
     CliCommandObservations().bind(monkeypatch)
 
 
+@pytest.mark.skipif(os.environ.get("AVIBE_ANDROID_ACCOUNT_SCENARIO") != "1", reason="needs the isolated API 35 fixture")
+def test_android_onboarding_authenticates_before_opening_workbench():
+    """AUTH-SETUP-945: native password and TOTP unlock discovery and an authorized Workbench."""
+    from websockets.sync.client import connect
+
+    devtools = "127.0.0.1:19235"
+    mobile = "https://appassets.androidplatform.net/mobile/mobile.html"
+    instance = "http://127.0.0.1:48651/"
+
+    def wait_for(probe, description):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            result = probe()
+            if result:
+                return result
+            time.sleep(0.1)
+        pytest.fail(f"Timed out waiting for {description}")
+
+    with httpx.Client(trust_env=False, timeout=3) as inspector:
+        def target(url):
+            pages = inspector.get(f"http://{devtools}/json/list").raise_for_status().json()
+            return next(
+                (
+                    page["id"] for page in pages
+                    if page["type"] == "page"
+                    and page["url"].split("#", 1)[0] == url
+                    and re.fullmatch(r"[A-Za-z0-9_-]+", page["id"])
+                ),
+                None,
+            )
+
+        def evaluate(socket, script):
+            socket.send(json.dumps({
+                "id": 1, "method": "Runtime.evaluate",
+                "params": {"expression": script, "awaitPromise": True, "returnByValue": True},
+            }))
+            while (reply := json.loads(socket.recv(timeout=4))).get("id") != 1:
+                pass
+            if "error" in reply or "exceptionDetails" in reply["result"]:
+                pytest.fail("The isolated WebView failed to evaluate a scenario assertion")
+            return reply["result"]["result"].get("value")
+
+        mobile_id = wait_for(lambda: target(mobile), "bundled account WebView")
+        with connect(f"ws://{devtools}/devtools/page/{mobile_id}", proxy=None) as socket:
+            def press(label, *, prefix=False):
+                name = json.dumps(label)
+                match = f".startsWith({name})" if prefix else f" === {name}"
+                wait_for(lambda: evaluate(socket, f"""(() => {{
+                    const button = Array.from(document.querySelectorAll('button'))
+                        .find(item => item.textContent.trim(){match});
+                    if (!button || button.disabled) return false;
+                    button.click();
+                    return true;
+                }})()"""), label)
+
+            def fill(selector, value):
+                wait_for(lambda: evaluate(socket, f"""(() => {{
+                    const field = document.querySelector({json.dumps(selector)});
+                    if (!field) return false;
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+                        .set.call(field, {json.dumps(value)});
+                    field.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    return true;
+                }})()"""), selector)
+
+            wait_for(lambda: evaluate(socket, "window.avibeMobile?.platform === 'android' && !window.avibeNative"),
+                     "native Android account bridge")
+            press("Continue with email")
+            press("Sign in with password")
+            fill("#mobile-login-email", "mfa@example.test")
+            fill("#mobile-login-password", "fixture-password")
+            press("Sign in")
+            wait_for(lambda: evaluate(socket, "!!document.querySelector('#mobile-login-code')"),
+                     "authenticator challenge")
+            assert evaluate(socket, "!document.body.innerText.includes('Personal workstation')")
+            assert inspector.get(instance + "api/session").status_code == 401
+            assert target(instance) is None
+            fill("#mobile-login-code", "654321")
+            wait_for(lambda: evaluate(socket, "document.body.innerText.includes('Organization lab')"),
+                     "authorized instance list")
+            press("Personal workstation", prefix=True)
+
+        runtime_id = wait_for(lambda: target(instance), "selected Workbench WebView")
+        with connect(f"ws://{devtools}/devtools/page/{runtime_id}", proxy=None) as socket:
+            wait_for(lambda: evaluate(socket, """(async () => {
+                if (!window.avibeNative || window.avibeMobile) return false;
+                const session = await fetch('/api/session');
+                return session.ok && (await session.json()).authorization_state === 'current';
+            })()"""), "authorized Workbench session with the instance bridge")
+            wait_for(lambda: evaluate(socket, "!!document.querySelector('[contenteditable=true], textarea')"),
+                     "Workbench composer")
+
+
 def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_browser, service_adoptions):
     """AUTH-SETUP-914: browser return, subject acceptance, key redemption and local publication.
 

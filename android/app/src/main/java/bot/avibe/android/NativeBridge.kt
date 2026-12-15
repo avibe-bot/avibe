@@ -155,7 +155,11 @@ internal class NativeBridge(
                 showAccount == null -> unsupported()
                 !valid -> error("invalid_argument", "Invalid account presentation parameters.")
                 !isForegroundInstance() -> inactive()
-                showAccount(if (instances) "instances" else "account") -> success()
+                showAccount(when {
+                    instances -> "sheet-instances"
+                    params.opt("start") == "account" -> "sheet-account"
+                    else -> "sheet"
+                }) -> success()
                 else -> inactive()
             }
         }
