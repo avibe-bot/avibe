@@ -1111,6 +1111,7 @@
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeProviderTestRequiresDirect": "OpenCode is currently routed through Model Hub. Switch OpenCode to Direct mode to test a native provider connection.",
+      "opencodeMixedSettings": "OpenCode has different settings for this provider. Review them or save the intended base URL and API key together.",
       "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new base URL and API key together.",
       "opencodeKeyReplacedSignInRemoved": "API key saved. This provider's earlier sign-in was removed.",
       "opencodeCleanupFailed": "OpenCode saved the new settings but could not confirm removal of the previous login. Check the provider before retrying.",

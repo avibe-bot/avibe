@@ -86,6 +86,15 @@ refuse moving or clearing the destination without an explicit key before any
 write or restart. Check both save routes, unchanged destinations, legacy-only
 moves and explicit replacement. Preserve V2 and unknown-version behavior.
 
+[Mixed provider edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7730138555)
+must inspect each raw destination and key that the writer would touch. The
+merged display can hide a different V1 destination or key. Without an explicit
+key, refuse an address change or clear when the sections disagree. Do this
+before catalog access, writes, login cleanup or restart in both editors.
+When all addresses already match, preserve each key and the login. Exercise
+both section orders, absent and distinct logins, matching V2 credentials,
+aligned edits and explicit replacement with the existing safeguards.
+
 ## Fork boundaries
 
 Freeze the settled prefix when the fork is requested. On V2 retain the last

@@ -410,6 +410,95 @@ def test_v1_url_only_save_preserves_distinct_login_until_explicit_replacement(fa
     assert options["apiKey"] == "replacement" and options.get("baseURL") == new_url
 
 
+@pytest.mark.parametrize("custom", [False, True], ids=["ordinary", "custom"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["v1-first", "v2-first"])
+@pytest.mark.parametrize(
+    ("major", "login", "same_url", "address", "allowed"),
+    [
+        (1, "other", False, "v2", False),
+        (1, "v2", False, "v2", False),
+        (1, "oauth", False, "v2", False),
+        (1, None, False, "v2", False),
+        (1, "v2", True, "v2", True),
+        (1, None, True, "v2", True),
+        (1, None, True, "new", False),
+        (2, None, False, "v2", False),
+        (None, None, False, "v2", False),
+    ],
+)
+def test_mixed_url_only_save_checks_every_write_target(
+    fake_save_env, monkeypatch, custom, reverse, major, login, same_url, address, allowed,
+):
+    # A merged read hid the V1 URL and key. Aligned fixtures missed both
+    # sending that key to the V2 endpoint and deleting a matching V2 login.
+    from unittest.mock import AsyncMock
+    from vibe import opencode_config
+
+    server, home = fake_save_env
+    path = opencode_config.get_opencode_config_paths(home)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    url = "https://v2.example/v1"
+    layers = {
+        "provider": {"relay": {"npm": "@ai-sdk/anthropic", "options": {
+            "baseURL": url if same_url else "https://v1.example/v1", "apiKey": "v1",
+        }}},
+        "providers": {"relay": {"package": "@ai-sdk/anthropic", "settings": {"baseURL": url, "apiKey": "v2"}}},
+    }
+    path.write_text(json.dumps(dict(reversed(layers.items())) if reverse else layers), encoding="utf-8")
+    if login:
+        server._write_auth({"relay": {"type": "oauth"} if login == "oauth" else {"type": "api", "key": login}})
+    auth = opencode_config.get_opencode_auth_path(home)
+    before = path.read_bytes(), auth.read_bytes() if auth.exists() else None
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=major))
+    lease = AsyncMock(wraps=api._opencode_lease)
+    monkeypatch.setattr(api, "_opencode_lease", lease)
+    restarts = []
+    monkeypatch.setattr(api, "restart_backend", lambda backend: restarts.append(backend) or {"ok": True})
+    payload = {"base_url": url if address == "v2" else "https://new.example/v1"}
+    if custom:
+        result = _save_custom(dict(payload, provider_id="relay", name="Relay", adapter="anthropic-compatible"))
+    else:
+        result = _save("relay", payload)
+
+    assert result["ok"] is allowed
+    assert (auth.read_bytes() if auth.exists() else None) == before[1]
+    assert not server.remove_calls and not result.get("earlier_sign_in_removed")
+    if not allowed:
+        assert "different settings" in result["message"]
+        assert path.read_bytes() == before[0]
+        assert not restarts
+        lease.assert_not_awaited()
+    else:
+        saved = _read_opencode_config(home)
+        assert saved["provider"]["relay"]["options"] == layers["provider"]["relay"]["options"]
+        assert saved["providers"]["relay"]["settings"] == layers["providers"]["relay"]["settings"]
+
+
+def test_mixed_url_only_clear_checks_hidden_v1_address_before_alias_lookup(fake_save_env, monkeypatch):
+    # A keyless alias previously reached the live server before the local
+    # conflict was found. The missing V2 URL and explicit V1 URL disagree.
+    from unittest.mock import AsyncMock
+    from vibe import opencode_config
+
+    _, home = fake_save_env
+    path = opencode_config.get_opencode_config_paths(home)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "provider": {"deepseek": {"options": {"baseURL": "https://v1.example/v1"}}},
+        "providers": {"deepseek": {"settings": {}}},
+    }), encoding="utf-8")
+    before = path.read_bytes()
+    monkeypatch.setattr(api, "_opencode_cli_major_version_async", AsyncMock(return_value=2))
+    alias = AsyncMock(return_value=True)
+    monkeypatch.setattr(api, "_has_live_v2_alias_credential_async", alias)
+
+    result = _save("deepseek", {"base_url": None})
+
+    assert not result["ok"] and "different settings" in result["message"]
+    assert path.read_bytes() == before
+    alias.assert_not_awaited()
+
+
 def test_base_url_only_save_accepts_keyless_custom_provider(fake_save_env) -> None:
     from vibe.opencode_config import (
         read_opencode_provider_base_url,
