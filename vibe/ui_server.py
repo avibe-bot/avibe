@@ -118,6 +118,7 @@ from vibe.ui_workspace_routes import (
 )
 from vibe.ui_agents_bots_routes import register_agents_bots_routes
 from vibe.ui_asr_routes import register_asr_routes
+from vibe.ui_chat_open_routes import register_chat_open_routes
 from vibe.ui_media_preview_routes import register_media_preview_routes
 from vibe.ui_backend_routes import register_backend_routes
 from vibe.ui_web_push_routes import (
@@ -270,6 +271,7 @@ register_backend_routes(app)
 register_agents_bots_routes(app)
 register_web_push_routes(app)
 register_asr_routes(app)
+register_chat_open_routes(app)
 register_media_preview_routes(app)
 
 

@@ -362,7 +362,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 Viewer media derivative reads (GET /api/media/{token}/thumb and /preview; handler enforces per-token media ACL).
     # + 1 Owner-only read-only resident avault helper status route (GET /api/vault/agent/status).
     # + 4 Owner-only Standard->Protected Vault conversion routes (challenge, rebox, commit, cleanup).
-    assert len(endpoints) == 470
+    # + 1 Member diagnostic report of a chat that opened away from its latest message (POST /api/ui/chat-open; numbers and names only).
+    assert len(endpoints) == 471
     assert ("GET", "/api/vault/agent/status") in endpoints
     assert http_authorization_policy("GET", "/api/vault/agent/status").minimum_role == "owner"
     assert ("GET", "/api/media/{token}/thumb") in endpoints

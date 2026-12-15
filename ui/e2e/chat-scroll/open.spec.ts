@@ -330,7 +330,9 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
   await page.waitForTimeout(300);
 
   // Scroll session 1 up into history so it is unpinned and well off the bottom.
+  // The reader's wheel first: only their own scroll leaves the tail.
   await transcript(page).evaluate((el) => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, bubbles: true, cancelable: true }));
     el.scrollTop = 1000;
     el.dispatchEvent(new Event('scroll'));
   });
@@ -430,4 +432,96 @@ test('switching from a scrolled-up session opens the next chat at the bottom bef
   }
   expect(finalGap).toBeLessThanOrEqual(1);
   await expect(toLatest(page)).toBeHidden();
+});
+
+// What ends "following the latest message": the person's own scroll, or an input-less scroll on a settled
+// page whose geometry did not move (assistive scrolling: VoiceOver, Switch Control, Voice Control and Full
+// Keyboard Access send no touch, wheel or key). An input-less scroll while the open is settling, or with
+// the geometry moving, is a layout shift or a late delivery and never ends it (the Inbox open that sat at
+// an old message: the page lost its bottom pin to a scroll event with no finger behind it).
+const settle = (page: Page) => page.waitForTimeout(2800);
+
+async function shiftWithGrowth(page: Page) {
+  await page.evaluate(async () => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    const content = el.querySelector<HTMLElement>(':scope > div > div')!;
+    // The platform moves the scroller up 900 px, and content grows in the same turn so the gap is still
+    // open when the scroll event is delivered.
+    el.scrollTop -= 900;
+    const late = document.createElement('div');
+    late.style.height = '600px';
+    content.appendChild(late);
+    await new Promise((r) => setTimeout(r, 120));
+    const later = document.createElement('div');
+    later.style.height = '400px';
+    content.appendChild(later);
+  });
+}
+
+test('a scroll that looks like upward movement, with no input and the geometry changing, does not end the follow on a settled page', async ({ page }) => {
+  await openLab(page, 'delay=0&images=0&count=120', 0);
+  await settle(page);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+
+  await shiftWithGrowth(page);
+  await page.waitForTimeout(300);
+
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+  await expect(toLatest(page)).toBeHidden();
+  // And it still follows what arrives after.
+  await page.evaluate(() => window.__scrollLab.push('Follow-up after the shift.', 'agent'));
+  await page.waitForTimeout(200);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+});
+
+test('an input-less scroll while the open is still settling does not end the follow, whatever the geometry does', async ({ page }) => {
+  await openLab(page, 'delay=0&images=0&count=120', 0);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+
+  // No growth at all: only the settling of the open tells this from an assistive scroll.
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    el.scrollTop -= 900;
+  });
+  await page.waitForTimeout(300);
+
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+  await expect(toLatest(page)).toBeHidden();
+});
+
+test('an input-less scroll on a settled page whose geometry did not move ends the follow, as assistive scrolling does', async ({ page }) => {
+  await openLab(page, 'delay=0&images=0&count=120', 0);
+  await settle(page);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    el.scrollTop -= 900;
+  });
+  await page.waitForTimeout(300);
+
+  expect(await fromBottom(page)).toBeGreaterThan(600);
+  await expect(toLatest(page)).toBeVisible();
+  await page.evaluate(() => window.__scrollLab.push('Follow-up while reading history.', 'agent'));
+  await page.waitForTimeout(200);
+  expect(await fromBottom(page)).toBeGreaterThan(600);
+});
+
+test('the same upward scroll right after the person\'s own wheel ends the follow, settled or not', async ({ page }) => {
+  await openLab(page, 'delay=0&images=0&count=120', 0);
+  expect(await fromBottom(page)).toBeLessThanOrEqual(1);
+
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    // The reader's input, with no movement of its own: the page must tell the scroll that follows is theirs.
+    window.__scrollLab.reader();
+    el.scrollTop -= 900;
+  });
+  await page.waitForTimeout(300);
+
+  expect(await fromBottom(page)).toBeGreaterThan(600);
+  await expect(toLatest(page)).toBeVisible();
+  await page.evaluate(() => window.__scrollLab.push('Follow-up while reading history.', 'agent'));
+  await page.waitForTimeout(200);
+  expect(await fromBottom(page)).toBeGreaterThan(600);
 });

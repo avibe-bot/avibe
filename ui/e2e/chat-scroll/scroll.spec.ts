@@ -28,7 +28,7 @@ async function open(page: Page, query: string, { imageDelay = 50, imagesHeldUnti
 
 const loads = (page: Page) => page.evaluate(() => Number(document.body.dataset.loads ?? 0));
 const fromBottom = (page: Page) => transcript(page).evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop));
-const setTop = (page: Page, top: number) => transcript(page).evaluate((el, value) => { el.scrollTop = value; }, top);
+const setTop = (page: Page, top: number) => transcript(page).evaluate((el, value) => { window.__scrollLab.reader(); el.scrollTop = value; }, top);
 const nextFrames = (page: Page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
 async function record(page: Page) {
@@ -92,7 +92,7 @@ test('an older page goes in only once the reader comes to rest, and holds their 
   // just landed. So the page waits for rest, however early it arrived.
   await open(page, 'delay=50&images=0');
   // Just outside the prefetch band (eight screens), so the request comes mid-fling.
-  await transcript(page).evaluate((el) => { el.scrollTop = el.clientHeight * 8 + 300; });
+  await transcript(page).evaluate((el) => { window.__scrollLab.reader(); el.scrollTop = el.clientHeight * 8 + 300; });
   await page.waitForTimeout(300);
   expect(await loads(page)).toBe(0);
   const first = () => transcript(page).locator('[data-message-id]').first().getAttribute('data-message-id');
@@ -103,6 +103,7 @@ test('an older page goes in only once the reader comes to rest, and holds their 
     (window as unknown as { fling: typeof fling }).fling = fling;
     const step = () => {
       if (fling.stop) return;
+      window.__scrollLab.reader();
       el.scrollTop -= 6;
       requestAnimationFrame(step);
     };
@@ -194,6 +195,7 @@ test('an image that lands above the reader while they scroll is compensated, not
   await transcript(page).evaluate((el) => {
     const image = [...el.querySelectorAll('img')].find((img) => !img.complete || img.naturalHeight === 0)!;
     const row = image.closest<HTMLElement>('[data-message-id]')!;
+    window.__scrollLab.reader();
     el.scrollTop += row.getBoundingClientRect().bottom - el.getBoundingClientRect().top + el.clientHeight * 2;
   });
   await page.waitForTimeout(100);
@@ -207,6 +209,7 @@ test('an image that lands above the reader while they scroll is compensated, not
     const step = () => {
       if (fling.stop) return;
       const before = el.scrollTop;
+      window.__scrollLab.reader();
       el.scrollTop = before - 3;
       fling.moved += before - el.scrollTop;
       requestAnimationFrame(step);
@@ -245,6 +248,7 @@ test('the reader\'s own scroll is not written back when a row lands before its s
     // before its scroll event, not a later move after it already unpinned.
     el.addEventListener('scroll', block, true);
     (window.__scrollLab as ScrollLab & { releaseScrollEvent?: () => void }).releaseScrollEvent = release;
+    window.__scrollLab.reader();
     el.scrollTop = 4000;
   });
   await page.waitForTimeout(200);
@@ -254,6 +258,7 @@ test('the reader\'s own scroll is not written back when a row lands before its s
   for (let step = 0; step < 4; step += 1) {
     await page.evaluate(() => {
       const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      window.__scrollLab.reader();
       el.scrollTop -= 120;
       window.__scrollLab.push();
     });
@@ -311,6 +316,7 @@ test('a Harness group opened across the top edge opens where the reader touched 
   // Stand with the collapsed group across the top edge, its card still on screen.
   await group.evaluate((head) => {
     const el = head.closest<HTMLElement>('[data-testid="chat-transcript"]')!;
+    window.__scrollLab.reader();
     el.scrollTop += head.getBoundingClientRect().top - el.getBoundingClientRect().top + 30;
   });
   await page.waitForTimeout(100);
@@ -387,7 +393,7 @@ const gapToBottom = (page: Page) => transcript(page).evaluate((el) => el.scrollH
 // is: a scroll's end within 100 ms of one is taken for that write's own.
 const standAt = async (page: Page, screensUp: number) => {
   await page.waitForTimeout(200);
-  await transcript(page).evaluate((el, screens) => { el.scrollTop = el.scrollHeight - el.clientHeight * (1 + screens); }, screensUp);
+  await transcript(page).evaluate((el, screens) => { window.__scrollLab.reader(); el.scrollTop = el.scrollHeight - el.clientHeight * (1 + screens); }, screensUp);
   await page.waitForTimeout(400);
 };
 
@@ -402,11 +408,13 @@ test('an explicit jump to latest clears an old anchor takeback before a reader s
   // Start the lazy image's request before leaving it above the viewport.
   const image = transcript(page).locator('img').first();
   const imageSource = await image.evaluate((el: HTMLImageElement) => el.src);
+  await page.evaluate(() => window.__scrollLab.reader());
   await image.scrollIntoViewIfNeeded();
   await expect.poll(() => requestedImages.has(imageSource)).toBe(true);
   await transcript(page).evaluate((el) => {
     const image = [...el.querySelectorAll('img')].find((img) => !img.complete || img.naturalHeight === 0)!;
     const row = image.closest<HTMLElement>('[data-message-id]')!;
+    window.__scrollLab.reader();
     el.scrollTop += row.getBoundingClientRect().bottom - el.getBoundingClientRect().top + el.clientHeight * 2;
   });
   await page.waitForTimeout(100);
@@ -441,6 +449,7 @@ test('an explicit jump to latest clears an old anchor takeback before a reader s
   await page.evaluate(() => window.__scrollLab.start());
   await page.evaluate(() => {
     const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    window.__scrollLab.reader();
     el.scrollTop -= 120;
     window.__scrollLab.push('A row lands while the reader scroll event is queued.');
   });
@@ -524,6 +533,7 @@ test('older rows appear at once after a chat opened on its skeleton', async ({ p
   await expect(transcript(page).locator('[data-message-id]').first()).toHaveAttribute('data-message-id', 'msg_00351');
   await page.waitForTimeout(1200);
   const opacity = await transcript(page).evaluate(async (el) => {
+    window.__scrollLab.reader();
     el.scrollTop = 0;
     for (;;) {
       await new Promise((resolve) => requestAnimationFrame(resolve));
