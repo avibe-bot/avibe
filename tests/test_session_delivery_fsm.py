@@ -6704,6 +6704,7 @@ def _insert_queued_delivery_with_run(
     run_id: str | None = None,
     run_status: str = "queued",
     cancel_requested: int = 0,
+    trigger: str | None = None,
 ) -> None:
     with engine.begin() as conn:
         delivery_store.insert_delivery(
@@ -6716,8 +6717,11 @@ def _insert_queued_delivery_with_run(
                 scope_id=None,
                 session_id="ses_fsm",
                 platform="avibe",
-                author="user",
-                source="user",
+                author="harness" if trigger else "user",
+                source="harness" if trigger else "user",
+                metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
+                    "task_trigger_kind": trigger, "task_execution_id": run_id,
+                }}} if trigger else {},
                 text=text,
             ),
             dispatch_text=text,
@@ -7320,6 +7324,168 @@ def test_unresolved_p1_fence_blocks_later_but_not_older_fifo(managers) -> None:
     assert _row(engine, str(unknown.delivery_id))["state"] == "reconciling_steer"
     assert [text for _, text in starts].count("older") == 1
     assert [text for _, text in starts].count("later") == 0
+
+
+def test_terminal_harness_fences_release_carry_then_late_task_without_replay(managers) -> None:
+    """MESSAGE-DELIVERY-101: two lost Watch receipts must not outlive restart forever."""
+    first, restarted, engine, _, starts = managers
+    first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    restarted._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    ids = []
+    for n in (1, 3):
+        turn, _ = asyncio.run(_activate(first, priority="p1"))
+        item = asyncio.run(first.deliver(DeliveryRequest(
+            session_id="ses_fsm", priority="p1", content=f"watch {n}", source="harness", author="harness",
+        ), context=_context()))
+        ids.append(item.delivery_id)
+        with engine.begin() as conn:
+            at = f"2020-01-0{n}T01:00:00Z"
+            conn.execute(update(message_deliveries).where(message_deliveries.c.id == item.delivery_id).values(
+                submitted_at=at, current_attempt_opened_at=at,
+            ))
+            conn.execute(agent_runs.insert().values(
+                id=f"watch{n}", run_type="watch", status="running", session_id="ses_fsm",
+                delivery_id=item.delivery_id, created_at=at, updated_at=at, metadata_json="{}",
+            ))
+        assert asyncio.run(first.terminalize_turn(turn))
+    _insert_queued_delivery_with_run(engine, delivery_id="assignment~carry", text="assignment",
+                                     now="2020-01-02T01:00:00Z", run_id="assignment", trigger="agent_run")
+    _insert_queued_delivery_with_run(engine, delivery_id="task", text="check status",
+                                     now="2020-01-04T00:30:00Z", run_id="scheduled", run_status="running", trigger="scheduled")
+    with engine.begin() as conn:
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == "assignment~carry").values(
+            delivery_history_json=json.dumps({"events": [{"kind": "turn_carry", "reason": "failed"}]}),
+        ))
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "scheduled").values(
+            run_type="scheduled", source_kind="scheduler", metadata_json=json.dumps({"task_schedule_consumed": {
+                "run_at": "2020-01-04T08:30:00+08:00", "timezone": "Asia/Shanghai", "updated_at": "2020-01-01T00:00:00Z",
+                "retired_at": "2020-01-04T00:30:00Z", "job_id": "job",
+            }}),
+        ))
+    # A fresh terminal is still fenced. Only the later scan sees elapsed grace.
+    obs = restarted.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())[0][0]
+    assert not asyncio.run(restarted.recover_runtime_delivery_observation(obs))
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).values(terminal_at="2020-01-03T01:00:10Z"))
+    hints = []
+    capture = restarted._run
+
+    async def record_header(session_id, context, text, **kwargs):
+        hints.extend(context.platform_specific.get("harness_hints") or [])
+        await capture(session_id, context, text, **kwargs)
+
+    restarted._run = record_header
+    starts.clear()
+    asyncio.run(restarted.recover_durable_delivery_state("ses_fsm", service_restart=True))
+    assert [_row(engine, item)["state"] for item in ids] == ["retired", "retired"]
+    assert not asyncio.run(restarted.recover_runtime_delivery_observation(obs))
+    with engine.connect() as conn:
+        rows = conn.execute(select(agent_runs).where(agent_runs.c.run_type == "watch")).mappings().all()
+        assert len(rows) == 2
+        for row in rows:
+            assert row["status"] == "failed"
+            assert json.loads(row["metadata_json"])["owed_failure_notice"]["state"] == "pending"
+    assert len(starts) == 1 and "assignment" in starts[0][1] and "check status" not in starts[0][1]
+    carry_id = starts[0][0]
+    ctx = _context()
+    ctx.platform_specific.update(turn_token=carry_id, agent_runtime_turn_token=f"runtime-{carry_id}")
+    restarted._active_identity = lambda _b, _s, logical: (logical, f"native-{logical}")
+    restarted.on_native_start(ctx, backend="codex", runtime_key="carry-key", runtime_turn_id=f"runtime-{carry_id}")
+    assert asyncio.run(restarted.terminalize_turn(carry_id))
+    assert len(starts) == 2 and "check status" in starts[1][1]
+    assert any("Scheduled for 2020-01-04T08:30:00+08:00; delivered " in hint for hint in hints)
+    assert all("watch" not in text for _, text in starts)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_harness_steer_recovery_behind_typed_fence(managers, restart):
+    """An older typed fence must not hide a later terminal Watch or be sent again."""
+    first, other, engine, _, starts = managers
+    first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    other._reconcile_steer_attempt = AsyncMock(return_value=steer_result(
+        SteerOutcome.UNKNOWN, reason="reconciliation_target_unavailable",
+    ))
+    turn, _ = asyncio.run(_activate(first))
+    typed = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="typed",
+    ), context=_context()))
+    assert asyncio.run(first.terminalize_turn(turn))
+    turn, _ = asyncio.run(_activate(first, priority="p1"))
+    watch = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="event", source="harness", author="harness",
+    ), context=_context()))
+    assert asyncio.run(first.terminalize_turn(turn))
+    with engine.begin() as conn:
+        at = "2020-01-01T01:00:00Z"
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == typed.delivery_id).values(submitted_at=at))
+        conn.execute(agent_runs.insert().values(
+            id="watch", run_type="watch", status="running", session_id="ses_fsm",
+            delivery_id=watch.delivery_id, created_at=at, updated_at=at, metadata_json="{}",
+        ))
+        if restart:
+            # Crash after opening the write but before persisting the receipt.
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(backend="antigravity"))
+            conn.execute(update(message_deliveries).where(message_deliveries.c.id == watch.delivery_id).values(
+                state="steering", current_receipt_outcome=None, current_receipt_json="{}",
+            ))
+        else:
+            conn.execute(update(session_turns).values(terminal_at=at))
+    if restart:
+        asyncio.run(other.recover_durable_delivery_state("ses_fsm", service_restart=True))
+    else:
+        obs = other.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
+        asyncio.run(other.recover_runtime_delivery_observation(obs))
+    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    assert _row(engine, watch.delivery_id)["state"] == "retired"
+    assert len(starts) == 2
+
+
+def test_idle_task_deadline_with_unresolved_typed_fence(managers) -> None:
+    """An unclaimed Task cannot hide behind durable ownership, or start after the notice."""
+    from storage.background import SQLiteBackgroundTaskStore
+
+    first, _, engine, _, starts = managers
+    turn, _ = asyncio.run(_activate(first))
+    first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    typed = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="typed",
+    ), context=_context()))
+    _insert_queued_delivery_with_run(engine, delivery_id="later", text="queued task", now="2100-01-01T12:00:00Z",
+                                     run_id="task", run_status="running", trigger="scheduled")
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "task").values(
+            run_type="scheduled", source_kind="scheduler",
+        ))
+    store = SQLiteBackgroundTaskStore(Path(engine.url.database))
+
+    def sweep(at="12:06"):
+        store.sweep_stale_runs(owned_run_ids={"task"}, error_texts={}, now=f"2100-01-01T{at}:00Z")
+
+    sweep()
+    assert _row(engine, "later")["state"] == "queued"
+    assert asyncio.run(first.terminalize_turn(turn))
+    # A newer replacement can finish before its predecessor. Creation order
+    # cannot prove how long the Session has been idle.
+    with engine.begin() as conn:
+        delivery_store.insert_turn(conn, turn_id="successor", session_id="ses_fsm", initial_delivery_id="later",
+                                   state="waiting", backend="codex")
+        conn.execute(update(session_turns).where(session_turns.c.id == turn).values(terminal_at="2100-01-01T12:06:00Z"))
+    sweep()
+    assert _row(engine, "later")["state"] == "queued"
+    with engine.begin() as conn:
+        delivery_store.terminalize_turn(conn, "successor", outcome="not_written", settled_by="test", evidence_kind="test")
+    sweep()
+    assert _row(engine, "later")["state"] == "queued"
+    sweep("12:11")
+    sweep("12:11")
+    assert _row(engine, "later")["state"] == "retired"
+    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    with engine.connect() as conn:
+        row = conn.execute(select(agent_runs).where(agent_runs.c.id == "task")).mappings().one()
+        assert row["status"] == "failed"
+        assert json.loads(row["metadata_json"])["owed_failure_notice"]["state"] == "pending"
+    assert not asyncio.run(first.drain_delivery_queue("ses_fsm"))
+    assert len(starts) == 1
 
 
 def test_stop_terminalization_resumes_oldest_queued_segment(managers) -> None:

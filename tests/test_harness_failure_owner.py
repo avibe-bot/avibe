@@ -60,6 +60,59 @@ def test_definition_failure_handoff_or_single_plain_notice(tmp_path, case):
     assert public['content'].get('failure_source') == ({'session_id': creator, 'retry': False} if creator else None)
 
 
+@pytest.mark.parametrize('kind', ['watch', 'scheduled', 'agent_run'])
+def test_deadline_action_reaches_only_its_owner_once_without_queueing(tmp_path, kind):
+    """Normal definition reports queue; a deadline report would wait behind the same fence."""
+    from storage.background_turn_runs import run_update_event_transaction, settle_agent_runs_for_turn_in_connection
+
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    controller, _, _ = _live_turn_dispatcher()
+    _workbench_session('sesOwner', project='proj-owner')
+    _workbench_session('sesSender', project='proj-owner')
+    service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), 'en')
+    if kind == 'watch':
+        _watch(sqlite, 'signal', session_id='sesOwner')
+        fire = requests.enqueue_hook_send(session_id='sesOwner', session_key='', session_policy='existing',
+                                          run_type='watch', definition_id='signal', prompt='event text')
+    elif kind == 'agent_run':
+        fire = requests.enqueue_agent_run(message='event text', session_id='sesOwner', source_kind='agent',
+                                          callback_session_id='sesSender')
+    else:
+        _task(sqlite, 'daily', name='Digest', session_id='sesOwner', prompt='Summarize yesterday’s orders.')
+        service.store.load()
+        fire = requests.enqueue_task_run('daily', task=service.store.get_task('daily'))
+        # A later edit may keep the name but change the work. Report only this fire.
+        _task(sqlite, 'daily', name='Digest', session_id='sesOwner', prompt='Summarize returns instead.')
+        service.store.load()
+    assert requests.claim(fire.id)
+    reason = 'scheduled_input_expired' if kind == 'scheduled' else 'steer_unconfirmed'
+    with run_update_event_transaction(sqlite.engine) as conn:
+        settle_agent_runs_for_turn_in_connection(conn, [fire.id], ok=False, error=reason,
+            delivery_failure={'reason': reason, 'sent_time': '2026-01-01T11:30:00Z'})
+    for _ in range(2):
+        asyncio.run(service._drain_callbacks())
+        asyncio.run(service._drain_failure_notices())
+    [report] = requests.list_pending()
+    assert report.session_id == ('sesSender' if kind == 'agent_run' else 'sesOwner')
+    assert report.parent_run_id == fire.id
+    assert report.metadata['delivery_intent'] == 'steer'
+    if kind == 'scheduled':
+        assert 'Task "Digest" was due at ' in report.prompt
+        assert 'did not start within 5 minutes, although this Session was idle.' in report.prompt
+        assert 'Its next run is at ' in report.prompt
+        assert report.prompt.endswith('\n\nSummarize yesterday’s orders.')
+        assert 'Summarize returns instead.' not in report.prompt
+    else:
+        assert ('Your message to sesOwner' if kind == 'agent_run' else 'An input for this Session') in report.prompt
+        assert 'at 2026-01-01T11:30:00Z could not be confirmed as delivered' in report.prompt
+        assert 'event text' in report.prompt
+    # Action reports use P1 but still go through the existing outage gate.
+    from storage.message_deliveries import is_failure_notice_run
+
+    assert is_failure_notice_run(report.source_kind, report.source_actor)
+
+
 def test_failure_after_the_agent_accepted_a_report_does_not_notify_workspace(tmp_path):
     from core.scheduled_tasks import TaskExecutionStore
     from storage import message_deliveries as deliveries

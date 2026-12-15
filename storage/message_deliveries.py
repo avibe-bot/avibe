@@ -2402,6 +2402,8 @@ def is_outage_action_run(source_kind: Any, source_actor: Any) -> bool:
 
 
 def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
+    if source_kind == "harness_failure_report" and source_actor == "delivery_action":
+        return True
     if source_kind != "callback":
         return False
     actor = str(source_actor or "")
