@@ -5047,3 +5047,596 @@ def test_r3_stop_revalidates_poll_ownership_and_preserves_successor_poll() -> No
                         pass
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("protocol", [PROTOCOL_V1, PROTOCOL_V2])
+@pytest.mark.parametrize("steer_mode", ["timed_out_ack", "accepted_steer"])
+def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_timeout(
+    protocol: str,
+    steer_mode: str,
+) -> None:
+    """Contract: When _SteeringAwareOpenCodeServer.list_messages fetches [start, old_answer]
+    and idle status outside state.lock while a concurrent steer_active_turn arms a
+    follow-up (either accepted or timed-out ACK), re-acquiring state.lock MUST detect
+    the changed steer epoch, discard the stale idle snapshot without holding state.lock
+    across network I/O, and re-fetch so the follow-up's reply is delivered instead of
+    the old answer.
+
+    Regression: list_messages only re-fetched when `not status_fetched`; because
+    final_snapshot was already True, status_fetched was True and the stale idle
+    snapshot was applied, returning old_answer and closing the poll.
+    Gap: No existing test raced an already-fetched idle snapshot against steer_active_turn.
+    """
+    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+    from modules.agents.opencode.agent import (
+        OpenCodeAgent,
+        _OpenCodeSteerState,
+        _SteeringAwareOpenCodeServer,
+    )
+    from modules.agents.opencode.v2_client import OpenCodeV2ServerClient
+
+    async def _run() -> None:
+        base_sid = "base_r4_stale_idle"
+        oc_sid = "oc_r4_stale_idle"
+        old_messages = [
+            {"info": {"id": "msg_u1", "role": "user"}, "parts": [{"type": "text", "text": "start"}]},
+            {
+                "info": {"id": "msg_a1", "role": "assistant", "finish": "stop", "time": {"completed": 100}},
+                "parts": [{"type": "text", "text": "OLD_ANSWER"}],
+            },
+        ]
+        new_messages = [
+            *old_messages,
+            {"info": {"id": "msg_u2", "role": "user"}, "parts": [{"type": "text", "text": "follow up"}]},
+            {
+                "info": {"id": "msg_a2", "role": "assistant", "finish": "stop", "time": {"completed": 200}},
+                "parts": [{"type": "text", "text": "NEW_ANSWER"}],
+            },
+        ]
+
+        status_entered = asyncio.Event()
+        release_stale_status = asyncio.Event()
+        steer_written = False
+        list_calls = 0
+
+        class _RaceServer:
+            def __init__(self) -> None:
+                self.protocol = protocol
+                self.generation_id = "ocg_r4_race"
+
+            async def list_messages(self, _sid: str, _dir: str, **_kw: Any) -> list[dict[str, Any]]:
+                nonlocal list_calls
+                list_calls += 1
+                # Ensure poll loop's network I/O never holds state.lock.
+                if asyncio.current_task() is poll_task:
+                    assert not state.lock.locked(), "poll list_messages held state.lock"
+                return list(new_messages) if steer_written else list(old_messages)
+
+            async def get_session_status(self, _sid: str, _dir: str) -> dict[str, Any] | None:
+                if not steer_written and not status_entered.is_set():
+                    if asyncio.current_task() is poll_task:
+                        assert not state.lock.locked(), "poll get_session_status held state.lock"
+                    status_entered.set()
+                    await release_stale_status.wait()
+                    return None  # Stale idle snapshot from before steer!
+                return None
+
+            async def prompt_async(self, *_args: Any, **_kwargs: Any) -> None:
+                nonlocal steer_written
+                steer_written = True
+                if steer_mode == "timed_out_ack":
+                    raise asyncio.TimeoutError("ack timed out after server accepted")
+
+        server = _RaceServer()
+        if protocol == PROTOCOL_V2:
+            # Make isinstance(server, OpenCodeV2ServerClient) check harmless without real HTTP.
+            assert not isinstance(server, OpenCodeV2ServerClient)
+
+        agent = OpenCodeAgent.__new__(OpenCodeAgent)
+        agent.name = "opencode"
+        agent.controller = SimpleNamespace(config=SimpleNamespace(include_time_info=False, include_user_info=False))
+        state = _OpenCodeSteerState(
+            task=asyncio.current_task(),
+            base_session_id=base_sid,
+            target_session_id=base_sid,
+            logical_turn_id="turn_r4_1",
+            native_session_id=oc_sid,
+            directory="/tmp",
+            agent=None,
+            model=None,
+            reasoning_effort=None,
+            system=None,
+            baseline_message_ids=set(),
+            generation=server,
+        )
+        agent._steering_states = {base_sid: state}
+        agent._active_requests = {base_sid: state.task}
+        agent._session_manager = SimpleNamespace(
+            get_request_session=lambda _sid: (oc_sid, "/tmp", "key"),
+            get_session_lock=lambda _sid: asyncio.Lock(),
+        )
+        wrapper = _SteeringAwareOpenCodeServer(server, state)
+
+        poll_task = asyncio.create_task(wrapper.list_messages(oc_sid, "/tmp"))
+        await asyncio.wait_for(status_entered.wait(), timeout=2.0)
+
+        # Concurrent steer arrives while poll's get_session_status is in flight.
+        # Simulate pre-write busy status for steer_active_turn's own check.
+        orig_status = server.get_session_status
+
+        async def _steer_status(sid: str, directory: str) -> dict[str, Any] | None:
+            if not steer_written:
+                return {"type": "busy"}
+            return await orig_status(sid, directory)
+
+        server.get_session_status = _steer_status  # type: ignore[method-assign]
+        steer_res = await agent.steer_active_turn(
+            SteerRequest(
+                target_session_id=base_sid,
+                expected_logical_turn_id="turn_r4_1",
+                expected_native_turn_id=state.native_turn_id,
+                text="follow up",
+                attempt_id="atm_" + ("ab" * 16),
+            ),
+            ActiveSteerTarget(
+                runtime_key=base_sid,
+                logical_turn_id="turn_r4_1",
+                context=SimpleNamespace(platform_specific={}),
+                agent_request=SimpleNamespace(base_session_id=base_sid),
+                agent=agent,
+            ),
+        )
+        if steer_mode == "timed_out_ack":
+            assert steer_res.outcome is SteerOutcome.UNKNOWN
+            assert state.awaiting_prompt_accepted is False
+        else:
+            assert state.awaiting_prompt_accepted is True
+
+        # Now release the stale idle status from the pre-steer poll read.
+        server.get_session_status = orig_status  # type: ignore[method-assign]
+        release_stale_status.set()
+        result_messages = await asyncio.wait_for(poll_task, timeout=2.0)
+        assert result_messages[-1]["info"]["id"] == "msg_a2", (
+            f"Stale old answer returned instead of follow-up reply: {result_messages[-1]}"
+        )
+        assert list_calls >= 2
+
+    asyncio.run(_run())
+
+
+def test_r4_v1_on_v2_legacy_handoff_prefix_and_crlf_body_match_without_suffix(
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Migrated V1->V2 correlation strips the exact legacy 3.2.12
+    `[Avibe handoff] ... [End of Avibe handoff]` prefix rendered by
+    `AgentInputMetadata.render` and normalizes CRLF line endings on both sides,
+    while preserving literal user text and strict no-suffix matching.
+
+    Regression: Starts carrying `[Avibe handoff]` or CRLF bodies never matched
+    durable `dispatch_text`, leaving the Session stuck waiting on a completed reply.
+    Gap: No existing test exercised `[Avibe handoff]` or CRLF bodies in V1->V2 restore.
+    """
+    from sqlalchemy import update
+    from core.session_handoff import render_backend_handoff, render_fork_summary_handoff
+    from modules.agents.base import AgentInputMetadata
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id = "turn_r4_handoff_crlf"
+    oc_sid = "oc_r4_handoff_crlf"
+
+    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
+    handoff_block = render_backend_handoff(
+        session_id=session_id,
+        handoff={"from_backend": "claude"},
+        to_backend="opencode",
+        messages=[{"role": "user", "text": "prior turn"}],
+        open_work=[],
+        has_older=False,
+        budget=4000,
+    )
+    fork_block = render_fork_summary_handoff(
+        source_session_id=session_id,
+        backend="opencode",
+        messages=[{"role": "user", "text": "prior fork"}],
+        has_older=False,
+        budget=4000,
+    )
+    crlf_body = "line one\r\nline two"
+    meta_handoff = AgentInputMetadata(handoff=handoff_block, workbench_owner=True)
+    rendered_start = meta_handoff.render(crlf_body, cfg)
+
+    # Unit checks for fork handoff, literal user text preservation, and no suffix matching.
+    meta_fork = AgentInputMetadata(handoff=fork_block, workbench_owner=True)
+    assert OpenCodeAgent._matches_rendered_dispatch_text(meta_fork.render(crlf_body, cfg), crlf_body) is True
+    assert OpenCodeAgent._matches_rendered_dispatch_text(
+        "[Avibe handoff]\nuser quoted block\n[End of Avibe handoff]\nkeep", "keep"
+    ) is False
+    assert OpenCodeAgent._matches_rendered_dispatch_text(
+        meta_handoff.render("不要继续", cfg), "继续"
+    ) is False
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir="/tmp/work")
+        )
+        init_del = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_init_r4_hc",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text=crlf_body,
+            ),
+            dispatch_text=crlf_body,
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir="/tmp/work",
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[init_del],
+            dispatch_text=crlf_body,
+        ) is not None
+        t = delivery_store.get_turn(conn, turn_id)
+        assert t is not None
+        start_aid = str(t["start_attempt_id"])
+
+    rows_desc = [
+        {
+            "id": "msg_r4_hc_asst",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2005, "completed": 2006},
+            "content": [{"type": "text", "text": "HANDOFF_CRLF_REPLY"}],
+        },
+        {"id": "msg_r4_hc_user", "type": "user", "time": {"created": 2000}, "text": rendered_start},
+    ]
+
+    async def _run() -> None:
+        routes = [
+            ("GET", f"/api/session/{oc_sid}/message", lambda _r: web.json_response({"data": rows_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", f"/api/session/{oc_sid}/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_v2_r4_hc") as client:
+            poll = _make_poll(
+                opencode_session_id=oc_sid,
+                base_session_id=session_id,
+                generation_id="ocg_dead_v1_r4_hc",
+                attempt_id=start_aid,
+                logical_turn_id=turn_id,
+            )
+            poll.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            h = _build_restore_harness({oc_sid: poll}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+
+            async def _emit_and_complete(_ctx, txt, **kw):
+                h.results_emitted.append((txt, kw))
+                session_turns._terminalize_durable_turn(
+                    turn_id,
+                    "completed",
+                    settled_by="terminal_result",
+                    evidence_kind="terminal_result",
+                    evidence={"test": True},
+                )
+
+            h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
+            assert await h.agent.restore_active_polls() == 0
+            assert h.removed == [oc_sid]
+            assert [txt for txt, _ in h.results_emitted] == ["HANDOFF_CRLF_REPLY"]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "failure_site",
+    ["checkpoint_read", "post_delete_cancel_record", "refused_retire_status_read"],
+)
+def test_r4_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaining_batch(
+    failure_site: str,
+    managers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Transient SQLite errors at checkpoint read (line 3403), post-delete
+    cancellation record (lines 3681/3705), or refused-retire status read (line 5017)
+    are contained per poll: the failing poll releases its binding and re-queues in
+    `_polls_awaiting_restore`, while subsequent polls in the same restore batch still
+    settle; on retry after SQLite recovers, the failing poll settles cleanly once.
+
+    Regression: Those SQL calls sat outside try/except after `_polls_awaiting_restore`
+    had discarded the poll, aborting the whole batch and dropping retry until restart.
+    Gap: No existing test injected transient SQLite errors at those three sites in a
+    multi-poll batch.
+    """
+    from storage import message_deliveries as delivery_store
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+    turn_id_a = f"turn_r4_sql_a_{failure_site}"
+    oc_sid_a = f"oc_r4_sql_a_{failure_site}"
+    oc_sid_b = f"oc_r4_sql_b_{failure_site}"
+
+    _seed_durable_turn_with_steer(
+        session_turns,
+        engine,
+        session_id=session_id,
+        turn_id=turn_id_a,
+        oc_sid=oc_sid_a,
+        init_delivery_id=f"del_init_sql_{failure_site}",
+        steer_delivery_id=f"del_steer_sql_{failure_site}",
+        steer_attempt_id="atm_" + ("ef" * 16),
+        steer_text="unused steer",
+    )
+    with engine.connect() as conn:
+        t_a = delivery_store.get_turn(conn, turn_id_a)
+    assert t_a is not None
+    start_aid_a = str(t_a["start_attempt_id"])
+    start_inbox_id_a = f"msg_{start_aid_a[4:]}"
+
+    inbox_a = (
+        [{"id": start_inbox_id_a, "payload": {"metadata": {"avibeAttempt": start_aid_a}}}]
+        if failure_site == "post_delete_cancel_record"
+        else []
+    )
+    rows_a = (
+        [
+            {
+                "id": "msg_sql_a_asst",
+                "type": "assistant",
+                "finish": "stop",
+                "time": {"created": 2005, "completed": 2006},
+                "content": [{"type": "text", "text": "POLL_A_REPLY"}],
+            },
+            {
+                "id": f"msg_{start_aid_a[4:]}",
+                "type": "user",
+                "time": {"created": 2000},
+                "text": "initial task",
+                "metadata": {"avibeAttempt": start_aid_a},
+            },
+        ]
+        if failure_site == "checkpoint_read"
+        else []
+    )
+    rows_b = [
+        {
+            "id": "msg_sql_b_asst",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2010, "completed": 2011},
+            "content": [{"type": "text", "text": "POLL_B_REPLY"}],
+        },
+        {"id": "msg_sql_b_user", "type": "user", "time": {"created": 2009}, "text": "poll b"},
+    ]
+
+    async def _delete_inbox_a(request: web.Request) -> web.Response:
+        iid = request.match_info["inbox_id"]
+        inbox_a[:] = [item for item in inbox_a if item.get("id") != iid]
+        return web.Response(status=204)
+
+    async def _run() -> None:
+        routes = [
+            ("GET", f"/api/session/{oc_sid_a}/message", lambda _r: web.json_response({"data": list(rows_a), "cursor": {}})),
+            ("GET", f"/api/session/{oc_sid_a}/inbox", lambda _r: web.json_response({"data": list(inbox_a)})),
+            ("DELETE", f"/api/session/{oc_sid_a}/inbox/{{inbox_id}}", _delete_inbox_a),
+            ("GET", f"/api/session/{oc_sid_b}/message", lambda _r: web.json_response({"data": list(rows_b), "cursor": {}})),
+            ("GET", f"/api/session/{oc_sid_b}/inbox", lambda _r: web.json_response({"data": []})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+        ]
+        async with _loopback_v2_client(routes, generation_id="ocg_v2_r4_sql") as client:
+            poll_a = _make_poll(
+                opencode_session_id=oc_sid_a,
+                base_session_id=session_id,
+                generation_id="ocg_dead_r4_sql",
+                attempt_id=start_aid_a,
+                logical_turn_id=turn_id_a,
+            )
+            poll_a.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+            poll_b = _make_poll(
+                opencode_session_id=oc_sid_b,
+                base_session_id="ses_other_b",
+                generation_id="ocg_dead_r4_sql",
+                attempt_id="",
+                logical_turn_id="",
+            )
+            poll_b.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+            h = _build_restore_harness({oc_sid_a: poll_a, oc_sid_b: poll_b}, client, monkeypatch)
+            h.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+            released_bindings: list[Any] = []
+            orig_release = h.agent._release_binding
+
+            async def _track_release(binding: Any) -> None:
+                released_bindings.append(binding)
+                await orig_release(binding)
+
+            h.agent._release_binding = _track_release  # type: ignore[method-assign]
+
+            if failure_site in {"post_delete_cancel_record", "refused_retire_status_read"}:
+                # Materialize start acceptance so post_delete hits undelivered_cancelled
+                # and refused_retire hits reconcile_start_attempt_not_written -> False.
+                assert await h.agent._reconcile_readonly_start_acceptance(
+                    poll_a,
+                    logical_turn_id=turn_id_a,
+                    start_attempt_id=start_aid_a,
+                    start_attempt_found=True,
+                )
+
+            fail_once = True
+            if failure_site == "checkpoint_read":
+                orig_ckpt = h.agent._restored_poll_continuity_checkpoint
+
+                def _flaky_ckpt(pinfo: Any) -> Any:
+                    nonlocal fail_once
+                    if pinfo.opencode_session_id == oc_sid_a and fail_once:
+                        fail_once = False
+                        raise RuntimeError("sqlite busy on checkpoint")
+                    return orig_ckpt(pinfo)
+
+                h.agent._restored_poll_continuity_checkpoint = _flaky_ckpt  # type: ignore[method-assign]
+            elif failure_site == "post_delete_cancel_record":
+                orig_rec = session_turns.record_accepted_steer_inbox_cancellation_async
+
+                async def _flaky_rec(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal fail_once
+                    if kwargs.get("disposition") == "undelivered_cancelled" and fail_once:
+                        fail_once = False
+                        raise RuntimeError("sqlite busy on post-delete cancel record")
+                    return await orig_rec(*args, **kwargs)
+
+                monkeypatch.setattr(
+                    session_turns, "record_accepted_steer_inbox_cancellation_async", _flaky_rec
+                )
+            elif failure_site == "refused_retire_status_read":
+                orig_read = h.agent._read_durable_turn_status
+                read_calls = 0
+
+                async def _flaky_read(tid: str) -> Any:
+                    nonlocal fail_once, read_calls
+                    read_calls += 1
+                    # Fail the status read inside _retire_missing_restored_poll.
+                    if tid == turn_id_a and fail_once:
+                        fail_once = False
+                        raise RuntimeError("sqlite busy on refused retire status read")
+                    return await orig_read(tid)
+
+                h.agent._read_durable_turn_status = _flaky_read  # type: ignore[method-assign]
+
+            # Pass 1: poll A fails transiently -> contained (re-queued + binding released),
+            # while poll B in the same batch MUST still settle!
+            assert await h.agent.restore_active_polls() == 0
+            assert oc_sid_a in h.agent._polls_awaiting_restore
+            assert oc_sid_a not in h.removed
+            assert oc_sid_b in h.removed, f"{failure_site}: poll B was dropped after poll A SQL error!"
+            assert [txt for txt, _ in h.results_emitted] == ["POLL_B_REPLY"]
+            assert len(released_bindings) >= 2
+
+            # Pass 2 (SQLite recovered): for post_delete_cancel_record, poll A retries cleanly
+            # via pending_delete and emits the cancellation notice ONCE (no duplicate, no loss).
+            if failure_site == "post_delete_cancel_record":
+                assert await h.agent.restore_active_polls() == 0
+                assert oc_sid_a in h.removed
+                assert len(h.failures_emitted) == 1
+                assert "not delivered" in str(h.failures_emitted[0])
+
+    asyncio.run(_run())
+
+
+def test_r4_legacy_wrapped_id_repair_rebind_stop_aborts_final_session() -> None:
+    """Contract: When legacy pre-1.18.15 message-order repair rebinds a turn from
+    old_sid to new_sid while handle_stop is awaiting the dispatch fence, Stop MUST
+    abort new_sid (the actual final session) rather than the stale old_sid.
+
+    Regression: handle_stop captured req_info=(old_sid, ...) before releasing
+    session_lock and passed it into _abort_active_request, which aborted old_sid
+    even after repair_message_order rebound set_request_session to new_sid.
+    Gap: No existing test raced handle_stop against repair_message_order rebinding.
+    """
+    from tests.test_opencode_stop_receipt import (
+        _BlockingPollLoop,
+        _StubOpenCodeServer,
+        _process_message_agent,
+        _process_message_request,
+    )
+
+    async def _run() -> None:
+        server = _StubOpenCodeServer()
+        poll_loop = _BlockingPollLoop()
+        agent = _process_message_agent(server, poll_loop)
+
+        old_sid = "oc-legacy-old"
+        new_sid = "oc-legacy-repaired"
+        repair_entered = asyncio.Event()
+        release_repair = asyncio.Event()
+        prompt_sessions: list[str] = []
+
+        # Initial session is old_sid; baseline triggers requires_message_order_repair.
+        agent._session_manager.get_or_create_session_id = AsyncMock(return_value=old_sid)
+
+        async def _list_messages(sid: str, _dir: str, **_kw: Any) -> list[dict[str, Any]]:
+            if sid == old_sid:
+                # Out-of-order wrapped IDs that trigger requires_message_order_repair.
+                return [
+                    {"info": {"id": "msg_ffffffffffffaaaa", "role": "user", "time": {"created": 100}}, "parts": []},
+                    {"info": {"id": "msg_000000000001bbbb", "role": "user", "time": {"created": 200}}, "parts": []},
+                ]
+            return []
+
+        server.list_messages = _list_messages  # type: ignore[method-assign]
+
+        async def _repair_order(_req: Any, _srv: Any, _sid: str, _msgs: Any) -> str:
+            repair_entered.set()
+            await release_repair.wait()
+            return new_sid
+
+        agent._session_manager.repair_message_order = _repair_order  # type: ignore[method-assign]
+
+        prompt_sent = asyncio.Event()
+
+        async def _prompt_async(*args: Any, **kwargs: Any) -> None:
+            sid = str(kwargs.get("session_id") or (args[0] if args else ""))
+            prompt_sessions.append(sid)
+            prompt_sent.set()
+            await _StubOpenCodeServer.prompt_async(server, *args, **kwargs)
+
+        server.prompt_async = _prompt_async  # type: ignore[method-assign]
+
+        msg_req = _process_message_request()
+        msg_task = asyncio.create_task(agent.handle_message(msg_req))
+        await asyncio.wait_for(repair_entered.wait(), timeout=5)
+
+        # Hold session_lock? No, handle_stop acquires lock, reads stale old_sid,
+        # releases lock, and calls _abort_active_request. Let's simulate Stop
+        # having read stale old_sid right before repair finishes and prompt_async runs.
+        stale_req_info = agent._session_manager.get_request_session(msg_req.base_session_id)
+        assert stale_req_info is not None and stale_req_info[0] == old_sid
+
+        release_repair.set()
+        await asyncio.wait_for(prompt_sent.wait(), timeout=5)
+        assert prompt_sessions == [new_sid]
+
+        # Now invoke _abort_active_request with the stale pre-repair req_info
+        # (exact state when handle_stop captured req_info before repair_message_order finished).
+        task = agent._active_requests[msg_req.base_session_id]
+        claimed = await agent._abort_active_request(
+            msg_req.base_session_id,
+            task,
+            stale_req_info,
+            explicit_stop=True,
+        )
+        assert claimed is True
+        assert server.aborted == [(new_sid, msg_req.working_path)], (
+            f"Stop aborted stale session {server.aborted} instead of rebound {new_sid}"
+        )
+        try:
+            await asyncio.wait_for(msg_task, timeout=5)
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(_run())
