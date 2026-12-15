@@ -418,7 +418,12 @@ def test_managed_watch_exec_uses_stable_supervisor(tmp_path: Path, monkeypatch) 
     result = asyncio.run(service._run_cycle(watch, timeout_seconds=5))
 
     assert result.exit_code == 0
-    assert captured["args"] == (os.path.abspath(sys.executable), command_runner.supervisor_path())
+    assert captured["args"] == (
+        os.path.abspath(sys.executable),
+        "-S",
+        "-B",
+        command_runner.supervisor_path(),
+    )
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stdout"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stderr"] == asyncio.subprocess.PIPE
@@ -471,7 +476,12 @@ def test_managed_watch_shell_uses_stable_supervisor(tmp_path: Path, monkeypatch)
     result = asyncio.run(service._run_cycle(watch, timeout_seconds=5))
 
     assert result.exit_code == 0
-    assert captured["args"] == (os.path.abspath(sys.executable), command_runner.supervisor_path())
+    assert captured["args"] == (
+        os.path.abspath(sys.executable),
+        "-S",
+        "-B",
+        command_runner.supervisor_path(),
+    )
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stdout"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stderr"] == asyncio.subprocess.PIPE
