@@ -529,6 +529,8 @@ class _SteeringAwareOpenCodeServer:
         *,
         stop_at_ids: Optional[set[str]] = None,
     ) -> list[Dict[str, Any]]:
+        inbox_failures = 0
+        inbox_epoch = None
         while True:
             wait_for_insert = False
             async with self._state.lock:
@@ -536,7 +538,7 @@ class _SteeringAwareOpenCodeServer:
                 if self._state.terminal_status_failure_messages is not None:
                     return self._state.terminal_status_failure_messages
                 pre_epoch = self._state.steer_epoch
-                lost_ack = pre_epoch and not self._state.awaiting_prompt_accepted
+                lost_ack = pre_epoch > 0 and not self._state.awaiting_prompt_accepted
                 attempt_id = self._state.unacknowledged_attempt_id
                 pre_awaiting = self._state.awaiting_after_message_ids
                 pre_reconcile_initial = self._state.reconcile_initial_status
@@ -564,23 +566,28 @@ class _SteeringAwareOpenCodeServer:
                         and messages[-1]["info"]["id"] in pre_awaiting
                         and (status is None or status.get("type") not in {"busy", "retry"})
                     ):
-                        # Idle may follow publication of the entire follow-up. Check
-                        # inbox before history so consumption cannot hide both.
+                        # The last observation must be history. A steer can leave
+                        # the inbox and finish during either status read.
                         if self.protocol == PROTOCOL_V2:
-                            if not attempt_id:
-                                raise RuntimeError("Missing OpenCode steer identity for inbox verification")
-                            pending = bool(await self._server.find_pending_attempt(
-                                session_id, directory, attempt_id
-                            ))
-                        refreshed = await list_session_messages(
+                            if inbox_epoch != pre_epoch:
+                                inbox_epoch, inbox_failures = pre_epoch, 0
+                            try:
+                                if not attempt_id:
+                                    raise RuntimeError("Missing steer identity")
+                                pending = bool(await self._server.find_pending_attempt(
+                                    session_id, directory, attempt_id
+                                ))
+                                inbox_failures = 0
+                            except Exception:
+                                # An unreadable inbox says nothing about the completed
+                                # answer. Leave the durable steer receipt unresolved.
+                                inbox_failures += 1
+                        if not pending:
+                            status = await self._server.get_session_status(session_id, directory)
+                        messages = await list_session_messages(
                             self._server, session_id, directory, stop_at_ids=stop_at_ids
                         )
-                        if self._message_ids(refreshed) != self._message_ids(messages):
-                            # Reconcile the newly published history with fresh status.
-                            continue
-                        if not pending:
-                            # The inbox may already be draining into a busy turn.
-                            status = await self._server.get_session_status(session_id, directory)
+                        final_snapshot = self._is_final_assistant_snapshot(messages)
                 except Exception as exc:
                     status_exc = exc
                     status_fetched = True
@@ -733,15 +740,6 @@ class _SteeringAwareOpenCodeServer:
                                     if messages
                                     else None
                                 )
-                                if (
-                                    inserted_user_missing
-                                    and final_snapshot
-                                    and last_message_id in awaiting
-                                    and not self._state.awaiting_prompt_accepted
-                                ):
-                                    self._clear_awaiting_reconciliation()
-                                    self._state.closing = True
-                                    return messages
                                 has_final_insert_result = (
                                     final_snapshot
                                     and self._has_final_assistant_after(
@@ -760,7 +758,19 @@ class _SteeringAwareOpenCodeServer:
                                     if has_final_insert_result:
                                         self._state.closing = True
                                     return messages
-                                if self._state.awaiting_active_status_observed:
+                                if (
+                                    inserted_user_missing
+                                    and final_snapshot
+                                    and last_message_id in awaiting
+                                    and not self._state.awaiting_prompt_accepted
+                                ):
+                                    if 0 < inbox_failures < _STATUS_RECONCILIATION_FAILURE_LIMIT:
+                                        wait_for_insert = True
+                                    else:
+                                        self._clear_awaiting_reconciliation()
+                                        self._state.closing = True
+                                        return messages
+                                elif self._state.awaiting_active_status_observed:
                                     result_deadline = (
                                         self._state.awaiting_result_confirmation_deadline
                                     )
@@ -4610,16 +4620,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
             )
         ):
-            ends = [i for i, line in enumerate(lines) if line == "[End of Avibe handoff]"]
-            if len(ends) > 1:
-                # 3.2.12 quoted transcript lines verbatim. Only the generated
-                # query for the session named in the opening can disambiguate.
-                from core.session_handoff import _history_query
+            # The producer quotes prior transcript lines verbatim. Consume
+            # only the first generated footer, leaving the current body intact.
+            from core.session_handoff import _history_query
 
-                session_id = lines[1].partition("`")[2].partition("`")[0]
-                query = _history_query(session_id)
-                ends = [i for i in ends if query and lines[i - 1] == query]
-            end_idx = ends[0] if len(ends) == 1 else -1
+            session_id = lines[1].partition("`")[2].partition("`")[0]
+            query = _history_query(session_id)
+            end_idx = next(
+                (i for i in range(2, len(lines))
+                 if lines[i] == "[End of Avibe handoff]" and (not query or lines[i - 1] == query)),
+                -1,
+            )
             if end_idx >= 0:
                 idx = end_idx + 1
                 if idx < len(lines) and lines[idx] == "":
