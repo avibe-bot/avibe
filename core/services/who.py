@@ -20,7 +20,7 @@ from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
 ALL_LIMIT = 100
-LINE_LIMIT = 160
+LINE_LIMIT = 280
 # A count past the inspection window is a lower bound, never a history scan.
 COUNT_WINDOW = 1000
 MEMORY_BYTES = 64 * 1024
@@ -147,8 +147,9 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
         if not line.strip():
             raise ValueError("Write the line, or pass --clear to remove it.")
         if len(line) > LINE_LIMIT or not line.isprintable():
+            detail = f" (got {len(line)})" if len(line) > LINE_LIMIT else ""
             raise ValueError(
-                f"Keep it to one line of at most {LINE_LIMIT} characters; it is what others see about you."
+                f"Keep it to one line of at most {LINE_LIMIT} characters{detail}; it is what others see about you."
             )
         line = line.strip()
     if line is None:

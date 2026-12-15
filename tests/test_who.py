@@ -320,8 +320,36 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
     assert "explicit Session ID" not in refused
     monkeypatch.setenv("AVIBE_SESSION_ID", "worker")
     assert "Write the line" in invoke("set", "")[1]
-    assert "at most" in invoke("set", "one\ntwo")[1]
-    assert "at most" in invoke("set", "x" * 161)[1]
+    newline_code, newline_err = invoke("set", "one\ntwo")
+    assert newline_code == 1
+    assert json.loads(newline_err) == {
+        "schema_version": 1,
+        "ok": False,
+        "kind": "error",
+        "code": "task_command_failed",
+        "error": "Keep it to one line of at most 280 characters; it is what others see about you.",
+        "help_command": "vibe who set --help",
+    }
+    max_line = "x" * 280
+    ok_code, ok_out = invoke("set", max_line, "--json")
+    assert ok_code == 0 and json.loads(ok_out)["session"]["doing"] == max_line
+    assert f'"{max_line}"' in invoke("--session-id", "worker")[1]
+    over_code = cli.cmd_who(parser.parse_args(["who", "set", "x" * 281]))
+    over_captured = capsys.readouterr()
+    assert over_code == 1 and over_captured.out == ""
+    assert json.loads(over_captured.err) == {
+        "schema_version": 1,
+        "ok": False,
+        "kind": "error",
+        "code": "task_command_failed",
+        "error": "Keep it to one line of at most 280 characters (got 281); it is what others see about you.",
+        "help_command": "vibe who set --help",
+    }
+    # A refused write leaves the previously stored own line intact.
+    assert json.loads(invoke("--session-id", "worker", "--json")[1])["session"]["doing"] == max_line
+    with pytest.raises(SystemExit) as help_exit:
+        parser.parse_args(["who", "set", "--help"])
+    assert help_exit.value.code == 0 and "280" in capsys.readouterr().out
     assert invoke("--session-id", "other", "set", "not mine")[0] != 0
     with pytest.raises(SystemExit):
         parser.parse_args(["who", "set", "not mine", "--session-id", "other"])
