@@ -86,6 +86,7 @@ def serve_opencode_agent(agent: Any, server: Any) -> FakeOpenCodeRuntime:
     runtime = FakeOpenCodeRuntime(server, agent)
     agent._runtime = runtime
     agent._session_generations = {}
+    agent._steering_states = {}
     agent._lifecycle_tasks = set()
     agent._resource_failures = {}
     return runtime

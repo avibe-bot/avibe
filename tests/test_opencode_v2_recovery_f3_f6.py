@@ -600,8 +600,9 @@ def test_f3_v1_dead_generation_idle_replacement_and_adopted_live_v1_compatibilit
         async def get_session_status(self, _sid: str, _dir: str) -> dict[str, Any] | None:
             return self.status
 
-        async def abort_session(self, sid: str, _dir: str) -> None:
+        async def abort_session(self, sid: str, _dir: str) -> bool:
             self.aborted.append(sid)
+            return True
 
         def caller_context_binding_path(self) -> None:
             return None

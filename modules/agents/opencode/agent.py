@@ -10,7 +10,7 @@ Most heavy lifting lives in:
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import logging
 import os
 import secrets
@@ -1696,6 +1696,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         finally:
             generation = turn.binding.generation.runtime if turn.binding is not None else None
             if generation is not None and self._session_generations.get(request.base_session_id) is generation:
+                # Keep the closing owner visible to Stop until poll retirement
+                # has settled, even if that cleanup raises.
+                state = self._steering_states.get(request.base_session_id)
+                if state is not None and state.task is asyncio.current_task():
+                    self._steering_states.pop(request.base_session_id, None)
                 self._session_generations.pop(request.base_session_id, None)
             await self._release_binding(turn.binding)
 
@@ -2225,6 +2230,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 baseline_message_ids=baseline_message_ids,
             )
 
+            # Stop must not cancel a result that is already being delivered.
+            steer_state.closing = True
             if not should_emit:
                 remove_active_poll()
                 await self._remove_ack_reaction(request)
@@ -2374,8 +2381,6 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             if steer_state is not None:
                 async with steer_state.lock:
                     steer_state.closing = True
-                if self._steering_states.get(request.base_session_id) is steer_state:
-                    self._steering_states.pop(request.base_session_id, None)
             if active_poll_removal_pending and run_registered:
                 active_poll_persisted = not await self._retire_active_poll(
                     server,
@@ -2803,7 +2808,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             stop_agent_session_id: Optional[str] = None
             stop_directory = req_info[1] if req_info and len(req_info) >= 2 else request.working_path
             if opencode_session_id and getattr(generation, "protocol", PROTOCOL_V1) == PROTOCOL_V2:
-                active_poll_before_stop = await asyncio.to_thread(self.sessions.get_active_poll, opencode_session_id)
+                # A continuity snapshot is optional. The in-memory binding is
+                # sufficient to interrupt the native run even if SQLite is down.
+                try:
+                    active_poll_before_stop = await asyncio.to_thread(self.sessions.get_active_poll, opencode_session_id)
+                except Exception:
+                    logger.warning("Could not read OpenCode poll before Stop for %s", opencode_session_id)
                 if active_poll_before_stop is not None:
                     stop_baseline_ids = set(getattr(active_poll_before_stop, "baseline_message_ids", None) or ())
                     stop_agent_session_id = (
@@ -2811,42 +2821,28 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         or restored_agent_session_id_from_poll_info(active_poll_before_stop)
                         or _target_agent_session_id(request)
                     )
-            # Claimed BEFORE the abort: the request coroutine is what owns the 👀,
-            # and its cancellation handler is the only place that trades it for the
-            # ⏹️ receipt. The helper waits for any already-started steering write,
-            # then cancels under that same lock before awaiting the native abort.
-            self._user_stopped_sessions.add(request.base_session_id)
-            cancellation_claimed = False
             try:
-                try:
-                    cancellation_claimed = await self._abort_active_request(
-                        request.base_session_id,
-                        task,
-                        req_info,
-                        cancel_before_abort=True,
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to abort OpenCode session: {e}")
-                    cancellation_claimed = task.cancelling() > 0 or task.cancelled()
+                claimed = await self._abort_active_request(
+                    request.base_session_id, task, req_info, explicit_stop=True
+                )
+            except Exception as exc:
+                logger.warning("OpenCode Stop failed for %s (%s)", request.base_session_id, type(exc).__name__)
+                claimed = False
 
-                if not cancellation_claimed:
-                    # The runner completed while Stop was waiting for a steering
-                    # write. Its result/error is authoritative; do not append a
-                    # stopped receipt or a silent cancellation settlement.
-                    logger.info(
-                        "OpenCode session %s completed before /stop claimed it",
-                        request.base_session_id,
-                    )
-                    return True
-
+            if claimed:
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
-            finally:
-                # Only reached with the intent still set if something above raised
-                # past the handlers; a claimed intent is already gone.
-                self._user_stopped_sessions.discard(request.base_session_id)
+                finally:
+                    self._user_stopped_sessions.discard(request.base_session_id)
+
+            if not claimed or not task.cancelled():
+                # Refusal releases the durable control slot for another Stop
+                # without declaring the running owner stale or terminal. A
+                # result that won during the RPC also keeps its own settlement.
+                request.stop_failure_reason = "refused"
+                return False
 
             if opencode_session_id and generation is not None and active_poll_before_stop is not None:
                 await self._capture_stopped_turn_continuity_evidence(
@@ -2908,29 +2904,39 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         task: asyncio.Task,
         request_session: tuple[str, str, str] | None,
         *,
-        cancel_before_abort: bool = False,
+        explicit_stop: bool = False,
     ) -> bool:
-        # Only the process running the native turn can abort it. Without a bound
-        # generation no native run exists yet.
         server = self._bound_generation(base_session_id)
         state = self._steering_states.get(base_session_id)
-        if state is not None and state.task is task:
-            async with state.lock:
-                state.closing = True
-                if cancel_before_abort:
-                    if task.done():
-                        return False
-                    task.cancel()
+        if state is not None and state.task is not task:
+            state = None
+
+        # Serialize the RPC with polling and steering. A failed user Stop must
+        # leave both open. Replacement and clear still own teardown unconditionally.
+        async with state.lock if state is not None else nullcontext():
+            if not explicit_stop:
+                if state is not None:
+                    state.closing = True
                 if request_session and server is not None:
                     await server.abort_session(request_session[0], request_session[1])
-            return True
-        if cancel_before_abort:
-            if task.done():
+                return True
+
+            if _task_is_stopping(task) or (state is not None and state.closing):
                 return False
-            task.cancel()
-        if request_session and server is not None:
-            await server.abort_session(request_session[0], request_session[1])
-        return True
+            if request_session:
+                if server is None or not await server.abort_session(request_session[0], request_session[1]):
+                    return False
+                if _task_is_stopping(task) or (state is not None and state.closing):
+                    return False
+
+            # Before session acquisition there is only local work to cancel.
+            # Publish intent and cancel together, after native acceptance.
+            if not task.cancel():
+                return False
+            self._user_stopped_sessions.add(base_session_id)
+            if state is not None:
+                state.closing = True
+            return True
 
     def runtime_turn_keys_for_session_key(self, session_key: str) -> set[str]:
         return {

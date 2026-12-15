@@ -166,11 +166,7 @@ def _opencode_stop_case():
     task = asyncio.get_running_loop().create_task(_in_flight())
     agent._active_requests = {"session-1": task}
 
-    async def _abort(_base, task, _request_session, *, cancel_before_abort=False):
-        task.cancel()
-        return True
-
-    agent._abort_active_request = _abort
+    agent._steering_states = {}
     emit = AsyncMock()
     agent.controller = SimpleNamespace(emit_agent_message=emit)
     request = SimpleNamespace(

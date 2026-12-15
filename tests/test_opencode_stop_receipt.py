@@ -1,7 +1,6 @@
 """OpenCode's /stop must leave a ⏹️ receipt like the other two backends.
 
-OpenCode has no interrupt RPC: a stop cancels the in-flight request task, and
-the cancellation lands inside the request coroutine, which is what owns the 👀.
+After a native interrupt succeeds, Stop cancels the request that owns the 👀.
 That coroutine cannot tell a user stop from a shutdown or a ``clear_sessions``
 sweep on its own, so ``handle_stop`` publishes the intent for the duration of
 the cancellation. Without it, an OpenCode stop clears the reaction and emits a
@@ -28,6 +27,7 @@ from modules.agents.base import AgentRequest
 from modules.agents.opencode.agent import OpenCodeAgent
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
 from modules.agents.opencode.session import OpenCodeSessionManager
+from modules.agents.opencode.v2_client import PROTOCOL_V1, PROTOCOL_V2
 from modules.im.base import MessageContext
 from tests.opencode_generation_fakes import serve_opencode_agent
 
@@ -43,12 +43,8 @@ def _agent():
         get_session_lock=lambda _base: session_lock,
     )
 
-    async def _abort(_base, task, _request_session, *, cancel_before_abort=False):
-        if cancel_before_abort and not task.done():
-            task.cancel()
-        return True
-
-    agent._abort_active_request = AsyncMock(side_effect=_abort)
+    agent._steering_states = {}
+    agent._abort_active_request = AsyncMock(wraps=agent._abort_active_request)
     agent.sessions = SimpleNamespace(remove_active_poll=Mock())
     agent.controller = SimpleNamespace(emit_agent_message=AsyncMock())
     return agent
@@ -76,15 +72,15 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
             request_started.set()
             await asyncio.Event().wait()
 
-        async def abort(_base, task, _request_session, *, cancel_before_abort=False):
-            self.assertTrue(cancel_before_abort)
-            task.cancel()
+        async def abort(_session_id, _directory):
             abort_started.set()
             await release_abort.wait()
             return True
 
         agent._process_message = in_flight
-        agent._abort_active_request = abort
+        agent._session_generations["session-1"] = SimpleNamespace(abort_session=abort)
+        agent._session_manager.get_request_session = lambda _base: ("sid", "/tmp", "key")
+        agent.sessions.get_active_poll = Mock(return_value=None)
         agent._session_manager.pop_request_session = Mock()
 
         message_task = asyncio.create_task(agent.handle_message(request))
@@ -94,6 +90,8 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
 
         self.assertFalse(message_task.done())
+        self.assertFalse(agent._active_requests["session-1"].cancelling())
+        self.assertEqual(agent._user_stopped_sessions, set())
         agent.controller.mark_turn_complete.assert_not_called()
 
         release_abort.set()
@@ -128,89 +126,21 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
         # Cleared afterwards: a later shutdown of the same session is not a stop.
         self.assertEqual(agent._user_stopped_sessions, set())
 
-    async def test_intent_is_released_even_when_the_abort_fails(self):
-        agent = _agent()
-
-        async def in_flight():
-            await asyncio.sleep(3600)
-
-        task = asyncio.create_task(in_flight())
-        agent._active_requests["session-1"] = task
-        await asyncio.sleep(0)
-
-        async def abort_then_fail(*_args, cancel_before_abort=False, **_kwargs):
-            self.assertTrue(cancel_before_abort)
-            task.cancel()
-            raise RuntimeError("server gone")
-
-        agent._abort_active_request = AsyncMock(side_effect=abort_then_fail)
-
-        result = await agent.handle_stop(_request())
-
-        self.assertTrue(result)
-        self.assertEqual(agent._user_stopped_sessions, set())
-
-    async def test_stop_cancels_before_native_abort_can_release_normal_completion(self):
-        """Once stop accepts an active task, normal completion cannot win."""
-
-        agent = _agent()
-        release_normal_completion = asyncio.Event()
-        outcomes: list[str] = []
-        abort_observed_cancelling: list[bool] = []
-
-        async def in_flight():
-            try:
-                await release_normal_completion.wait()
-                outcomes.append("result")
-            except asyncio.CancelledError:
-                outcomes.append("stopped")
-                self.assertTrue(agent.consume_user_stop_intent("session-1"))
-                raise
-
-        task = asyncio.create_task(in_flight())
-        agent._active_requests["session-1"] = task
-        await asyncio.sleep(0)
-
-        async def abort(*_args, cancel_before_abort=False, **_kwargs):
-            self.assertTrue(cancel_before_abort)
-            task.cancel()
-            abort_observed_cancelling.append(task.cancelling() > 0)
-            release_normal_completion.set()
-            await asyncio.sleep(0)
-            return True
-
-        agent._abort_active_request = abort
-
-        self.assertTrue(await agent.handle_stop(_request()))
-
-        self.assertEqual(abort_observed_cancelling, [True])
-        self.assertEqual(outcomes, ["stopped"])
-        self.assertEqual(agent._user_stopped_sessions, set())
-
-    async def test_result_that_wins_while_stop_waits_for_steering_is_authoritative(self):
+    async def test_result_that_wins_during_abort_is_authoritative(self):
         agent = _agent()
         release_result = asyncio.Event()
-        outcomes: list[str] = []
 
-        async def in_flight():
-            await release_result.wait()
-            outcomes.append("result")
-
-        task = asyncio.create_task(in_flight())
-        agent._active_requests["session-1"] = task
-        await asyncio.sleep(0)
-
-        async def abort(*_args, cancel_before_abort=False, **_kwargs):
-            self.assertTrue(cancel_before_abort)
+        async def abort(_session_id, _directory):
             release_result.set()
             await task
-            return False
+            return True
 
-        agent._abort_active_request = abort
-
-        self.assertTrue(await agent.handle_stop(_request()))
-
-        self.assertEqual(outcomes, ["result"])
+        task = asyncio.create_task(release_result.wait())
+        agent._active_requests["session-1"] = task
+        agent._session_manager.get_request_session = lambda _base: ("sid", "/tmp", "key")
+        agent._session_generations["session-1"] = SimpleNamespace(abort_session=abort)
+        self.assertFalse(await agent.handle_stop(_request()))
+        self.assertTrue(task.result())
         agent.controller.emit_agent_message.assert_not_awaited()
         self.assertEqual(agent._user_stopped_sessions, set())
 
@@ -230,6 +160,7 @@ class OpenCodeStopIntentTests(unittest.IsolatedAsyncioTestCase):
         result = await agent.handle_stop(_request())
 
         self.assertFalse(result)
+        agent._abort_active_request.assert_not_awaited()
         self.assertEqual(agent._user_stopped_sessions, set())
 
     async def test_prestart_cancellation_stamps_stop_receipt(self):
@@ -332,6 +263,7 @@ class _StubOpenCodeServer:
 
     async def abort_session(self, session_id, directory):
         self.aborted.append((session_id, directory))
+        return True
 
     def get_default_agent_from_config(self):
         return None
@@ -380,7 +312,6 @@ def _process_message_agent(server, poll_loop=None):
     agent.opencode_config = SimpleNamespace()
     agent._session_manager = _StubSessionManager(None, "opencode")
     agent._poll_loop = poll_loop or _BlockingPollLoop()
-    agent._steering_states = {}
     agent._active_requests = {}
     agent._user_stopped_sessions = set()
     agent._delete_ack = AsyncMock()
@@ -436,6 +367,89 @@ class OpenCodeProcessMessageStopReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await agent.handle_stop(_process_message_request()))
         await message_task
         return request
+
+    async def test_failed_native_stop_preserves_the_running_owner_for_retry(self):
+        # The previous cancellation mock bypassed the native response and hid
+        # both premature poll retirement and loss of the steering identity.
+        for protocol in (PROTOCOL_V1, PROTOCOL_V2):
+            with self.subTest(protocol=protocol):
+                server = _StubOpenCodeServer()
+                server.protocol = protocol
+                server.abort_session = AsyncMock(side_effect=[False, OSError("disconnected"), True])
+                agent = _process_message_agent(server)
+                request = _process_message_request()
+                message = asyncio.create_task(agent.handle_message(request))
+                await asyncio.wait_for(agent._poll_loop.entered.wait(), timeout=5)
+                owner = agent._active_requests["base"]
+                target = SimpleNamespace(agent_request=request)
+                identity = agent.steering_native_turn_id(target)
+                self.assertIsNotNone(identity)
+                for _ in range(2):
+                    stop = _process_message_request()
+                    self.assertFalse(await agent.handle_stop(stop))
+                    self.assertEqual(stop.stop_failure_reason, "refused")
+                    self.assertFalse(owner.done())
+                    self.assertEqual(agent.steering_native_turn_id(target), identity)
+                    self.assertIsNotNone(agent.sessions.get_active_poll("oc-session"))
+                    self.assertTrue(agent._runtime.has_bound_work())
+                    self.assertEqual(agent._user_stopped_sessions, set())
+                    agent._remove_ack_reaction.assert_not_awaited()
+                    agent.controller.emit_agent_message.assert_not_awaited()
+
+                self.assertTrue(await agent.handle_stop(_process_message_request()))
+                await message
+                self.assertTrue(owner.cancelled())
+                self.assertEqual(server.abort_session.await_count, 3)
+                self.assertEqual(agent.sessions.get_all_active_polls(), {})
+                agent._remove_ack_reaction.assert_awaited_once_with(request, terminal_emoji=STOPPED_REACTION_EMOJI)
+                agent.controller.emit_agent_message.assert_awaited_once()
+
+    async def test_v2_poll_lookup_failure_does_not_block_native_interrupt(self):
+        server = _StubOpenCodeServer()
+        server.protocol = PROTOCOL_V2
+        agent = _process_message_agent(server)
+        agent.sessions.get_active_poll = Mock(side_effect=OSError("poll unavailable"))
+        await self._stop_while(agent, server, agent._poll_loop.entered)
+        self.assertEqual(server.aborted, [("oc-session", "/tmp/work")])
+        self.assertEqual(agent.sessions.get_all_active_polls(), {})
+
+    async def test_stop_cannot_interrupt_delivery_of_the_natural_result(self):
+        server = _StubOpenCodeServer()
+        agent = _process_message_agent(server)
+        agent._poll_loop.run_prompt_poll = AsyncMock(return_value=("finished", True))
+        agent._maybe_backfill_session_title = Mock()
+        delivering, released = asyncio.Event(), asyncio.Event()
+        retiring, retired = asyncio.Event(), asyncio.Event()
+
+        async def retire(_session_id):
+            if released.is_set():
+                retiring.set()
+                await retired.wait()
+
+        server.mark_run_inactive = retire
+
+        async def deliver(_context, text, **_kwargs):
+            self.assertEqual(text, "finished")
+            delivering.set()
+            await released.wait()
+
+        agent.emit_result_message = AsyncMock(side_effect=deliver)
+        message = asyncio.create_task(agent.handle_message(_process_message_request()))
+        await asyncio.wait_for(delivering.wait(), timeout=5)
+        try:
+            self.assertFalse(await agent.handle_stop(_process_message_request()))
+            released.set()
+            await asyncio.wait_for(retiring.wait(), timeout=5)
+            self.assertFalse(await agent.handle_stop(_process_message_request()))
+        finally:
+            released.set()
+            retired.set()
+            await message
+
+        agent.emit_result_message.assert_awaited_once()
+        agent.controller.emit_agent_message.assert_not_awaited()
+        agent._remove_ack_reaction.assert_not_awaited()
+        self.assertEqual(server.aborted, [])
 
     async def test_stop_during_the_poll_loop_leaves_the_stopped_receipt(self):
         server = _StubOpenCodeServer()
