@@ -35,6 +35,7 @@ ADOPT = "adopt"
 MAX_COMMITS = 500
 MIN_CHECKPOINTS = 5
 MAX_GITDIR_BYTES = 200 * 1024 * 1024
+MAX_LOOSE_OBJECTS_BEFORE_PACK = 256
 STALE_INDEX_LOCK_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 60
 MAINTENANCE_QUIET_SECONDS = 10 * 60
@@ -46,6 +47,8 @@ _PLATFORM_EXCLUDES = ("node_modules/", "dist/", ".vite/")
 _CHECKPOINT_KINDS = {PRE_TURN, POST_TURN, ADOPT}
 _MANAGED_POINTER_PARENT = "show-git"
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_LOOSE_FANOUT_PATTERN = re.compile(r"^[0-9a-f]{2}$")
+_LOOSE_OBJECT_NAME_PATTERN = re.compile(r"^[0-9a-f]{38}(?:[0-9a-f]{24})?$")
 _MAIN_ANCHOR_REF = "refs/avibe/checkpoint-main"
 _TURN_STATE_KEY = "_avibe_show_git_checkpoint"
 _CHECKPOINT_STATUS_VERSION = 1
@@ -617,9 +620,13 @@ class ShowGitRepository:
             commit_count = int(count_result.stdout.strip())
         except ValueError:
             commit_count = 0
-        size = self._gitdir_size()
-        under_limits = commit_count <= MAX_COMMITS and size is not None and size <= MAX_GITDIR_BYTES
-        if size is None or (under_limits and not self.cleanup_tip):
+        stats = self._gitdir_stats()
+        if stats is None:
+            return
+        size, loose_objects = stats
+        under_limits = commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES
+        needs_loose_pack = loose_objects >= MAX_LOOSE_OBJECTS_BEFORE_PACK
+        if under_limits and not needs_loose_pack and not self.cleanup_tip:
             return
         # Old and new packs can coexist. If we cannot establish headroom,
         # leave the original chain alone and retry after a later turn.
@@ -630,7 +637,7 @@ class ShowGitRepository:
             return
 
         if self._has_remote():
-            if not under_limits:
+            if not under_limits or needs_loose_pack:
                 self._collect_history(prune=False)
             return
         if self.cleanup_tip:
@@ -640,21 +647,31 @@ class ShowGitRepository:
                 self.cleanup_tip = None
             elif not self._run_checked(["rev-list", "--min-parents=2", "--max-count=1", "refs/heads/main"]).stdout:
                 self._finish_trim()
-                size = self._gitdir_size()
-                if size is None or (commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES):
+                stats = self._gitdir_stats()
+                if stats is None:
                     return
+                size, loose_objects = stats
+                under_limits = commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES
+                if under_limits:
+                    return
+                needs_loose_pack = False
         if under_limits:
+            if needs_loose_pack:
+                self._collect_history(prune=False)
             return
-        if size > MAX_GITDIR_BYTES:
+        if size > MAX_GITDIR_BYTES and loose_objects > 0:
             # Loose versions of the same file may shrink to tiny deltas. Never
             # discard a restore point just because automatic packing is disabled.
-            loose = self._run_checked(["count-objects", "-v"]).stdout
-            if "count: 0" not in loose.splitlines():
-                self._collect_history(prune=False)
-                size = self._gitdir_size()
-                if size is None or (commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES):
-                    return
-        self._trim_local_history()
+            self._collect_history(prune=False)
+            stats = self._gitdir_stats()
+            if stats is None:
+                return
+            size, loose_objects = stats
+            if commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES:
+                return
+            needs_loose_pack = False
+        if not self._trim_local_history() and needs_loose_pack:
+            self._collect_history(prune=False)
 
     def _has_remote(self) -> bool:
         # The bundled Git disables `remote`. Read all remote subsections, including
@@ -688,16 +705,16 @@ class ShowGitRepository:
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
         )
 
-    def _trim_local_history(self) -> None:
+    def _trim_local_history(self) -> bool:
         # Only linear checkpoint chains can be rebuilt without losing merge semantics.
         main = "refs/heads/main"
         limit = max(MAX_COMMITS, MIN_CHECKPOINTS)
         ids = self._run_checked(["rev-list", f"--max-count={limit + 1}", main]).stdout.splitlines()
         if len(ids) <= MIN_CHECKPOINTS:
-            return
+            return False
         tip = ids[0]
         if self._run_checked(["rev-list", "--min-parents=2", "--max-count=1", tip]).stdout:
-            return
+            return False
 
         # --no-walk counts the specified commits and their distinct trees/blobs,
         # not the ancestors we would drop. Disk usage is an estimate before repacking.
@@ -710,11 +727,11 @@ class ShowGitRepository:
             else:
                 high = count - 1
         if low == len(ids):
-            return
+            return False
 
         new_tip = self._rebuild_tail(tip, low)
         if self._has_remote():  # One may have been added during the rebuild.
-            return
+            return False
         # Publish together: a crash between independent writes could cause recovery
         # to move main back to the pre-trim chain at the next checkpoint.
         self._run_checked(
@@ -723,6 +740,7 @@ class ShowGitRepository:
         )
         self.cleanup_tip = new_tip
         self._finish_trim()
+        return True
 
     def _finish_trim(self) -> None:
         for ref in ("HEAD", "refs/heads/main", _MAIN_ANCHOR_REF):
@@ -758,17 +776,33 @@ class ShowGitRepository:
             ).stdout.strip()
         return parent
 
-    def _gitdir_size(self) -> int | None:
-        def fail(error: OSError) -> None:
-            raise error
-
+    def _gitdir_stats(self) -> tuple[int, int] | None:
+        """Return ``(total_bytes, loose_object_count)`` in one pass over ``self.gitdir``."""
         try:
             size = 0
-            for root, _, files in os.walk(self.gitdir, onerror=fail):
-                for filename in files:
-                    self._check_interrupted()
-                    size += (Path(root) / filename).stat().st_size
-            return size
+            loose_objects = 0
+            # Track directory kind: 0 = gitdir root, 1 = objects/, 2 = objects/xx/, 3 = other.
+            stack: list[tuple[str, int]] = [(os.fspath(self.gitdir), 0)]
+            while stack:
+                directory, kind = stack.pop()
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        self._check_interrupted()
+                        if entry.is_dir(follow_symlinks=False):
+                            if kind == 0 and entry.name == "objects":
+                                child_kind = 1
+                            elif kind == 1 and _LOOSE_FANOUT_PATTERN.fullmatch(entry.name):
+                                child_kind = 2
+                            else:
+                                child_kind = 3
+                            stack.append((entry.path, child_kind))
+                        elif entry.is_file(follow_symlinks=False):
+                            size += entry.stat(follow_symlinks=False).st_size
+                            if kind == 2 and _LOOSE_OBJECT_NAME_PATTERN.fullmatch(entry.name):
+                                loose_objects += 1
+                        elif entry.is_symlink() and not entry.is_dir(follow_symlinks=True):
+                            size += entry.stat(follow_symlinks=True).st_size
+            return size, loose_objects
         except OSError:
             return None
 
