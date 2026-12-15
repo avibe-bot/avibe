@@ -8922,6 +8922,11 @@ def direct_rendezvous():
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
+    if "returns" in payload:
+        try:
+            rendezvous_state.log_returns(payload["returns"])
+        except Exception:
+            pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
     response.headers["Cache-Control"] = "no-store"
     return response

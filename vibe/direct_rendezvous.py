@@ -245,6 +245,63 @@ def log_path_use(entries: Any) -> None:
         )
 
 
+_RETURN_LIMIT = 8
+_RETURN_MS = (
+    "off_ms", "bind_ms", "on_ms", "select_ms", "usable_ms", "pref_ms", "release_ms", "connect_ms", "first_ms", "end_ms",
+)
+_RETURN_WORDS = {
+    "bg": ("off", "kept", "reopened"),
+    "reason": ("bind", "pref", "negative", "deadline", "stale", "none"),
+    "backend": ("public", "direct", "none"),
+    "result": ("direct", "other_only", "idle", "unknown"),
+}
+
+
+def _return_fields(row: Any) -> dict[str, int | str] | None:
+    if not isinstance(row, dict) or row.get("client", "ios") != "ios":
+        return None
+    age, old = row.get("age_s"), row.get("old_public")
+    if type(age) is not int or type(old) is not int or old not in (-1, 0, 1):
+        return None
+    fields: dict[str, int | str] = {"age_s": max(0, min(age, 86400)), "old_public": old}
+    for key, allowed in _RETURN_WORDS.items():
+        word = row.get(key)
+        if not isinstance(word, str) or word not in allowed:
+            return None
+        fields[key] = word
+    for key in _RETURN_MS:
+        value = row.get(key)
+        if type(value) is not int:
+            return None
+        fields[key] = max(-1, min(value, 600000))
+    app = row.get("app")
+    fields["app"] = app if isinstance(app, str) and re.fullmatch(r"[0-9.]{1,32}", app) else "unknown"
+    return fields
+
+
+def log_returns(entries: Any) -> None:
+    """Inspect only the newest eight slots, independently of each other and path_use."""
+    if not isinstance(entries, list):
+        logger.info("direct return dropped=1")
+        return
+    recent = entries[-_RETURN_LIMIT:]
+    dropped = len(entries) - len(recent)
+    for row in recent:
+        fields = _return_fields(row)
+        if fields is None:
+            dropped += 1
+            continue
+        logger.info(
+            "direct return age_s=%(age_s)d bg=%(bg)s off_ms=%(off_ms)d bind_ms=%(bind_ms)d on_ms=%(on_ms)d"
+            " select_ms=%(select_ms)d usable_ms=%(usable_ms)d pref_ms=%(pref_ms)d release_ms=%(release_ms)d"
+            " reason=%(reason)s old_public=%(old_public)d connect_ms=%(connect_ms)d backend=%(backend)s"
+            " first_ms=%(first_ms)d end_ms=%(end_ms)d result=%(result)s app=%(app)s client=ios",
+            fields,
+        )
+    if dropped:
+        logger.info("direct return dropped=%d", min(dropped, 99))
+
+
 _PUBLIC_FAULT_CAUSES = (
     "address_benchmark", "address_private", "address_other", "dns_failed",
     "connect_timeout", "connect_refused", "connect_other",
