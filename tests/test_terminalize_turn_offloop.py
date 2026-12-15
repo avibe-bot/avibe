@@ -1,0 +1,761 @@
+"""Focused tests for offloading _terminalize_durable_turn SQLite writes off the controller loop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from core.controller import Controller
+from core.native_dispatch_phase import DISPATCH_PHASE_ATTEMPTING, set_dispatch_phase
+from core.run_settlement import SETTLED_BY_STOPPED, SETTLED_BY_TERMINAL_RESULT
+from core.runtime_activation import RuntimeActivationRegistry, RuntimeActivationResolution
+from core.services.agent_steering import SteerOutcome, result as steer_result
+from core.services.dispatch import TurnDispatchOutcome
+from core.session_turns import DeliveryRequest, SessionTurnManager, Turn
+from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN
+from modules.agents.service import AgentService
+from modules.im import MessageContext
+from storage import loop_writers, message_deliveries as delivery_store
+from storage.agent_session_rows import create_agent_session_row
+from storage.db import (
+    create_sqlite_engine,
+    dispose_cached_sqlite_engines,
+    get_cached_sqlite_engine,
+)
+from storage.importer import ensure_sqlite_state
+from storage.workbench_sessions_service import get_session
+
+
+@pytest.fixture
+def isolated_terminal_census(monkeypatch, tmp_path: Path):
+    """Prepare an isolated SQLite DB and bind loop_writers census to the test asyncio loop thread."""
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    dispose_cached_sqlite_engines()
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        conn.exec_driver_sql("SELECT 1").scalar_one()
+    engine_b = create_sqlite_engine(tmp_path / "state" / "vibe.sqlite")
+
+    monkeypatch.setattr(loop_writers, "_totals", {})
+    monkeypatch.setattr(loop_writers, "_changed_since_summary", False)
+    monkeypatch.setattr(loop_writers, "_last_summary_at", float("inf"))
+    monkeypatch.setattr(loop_writers, "_loop_thread", None)
+    loop_writers.bind_loop_thread()
+    try:
+        yield tmp_path, engine, engine_b
+    finally:
+        loop_writers.unbind_loop_thread()
+        engine_b.dispose()
+        dispose_cached_sqlite_engines()
+
+
+def _seed_session(engine, session_id: str, *, backend: str = "vibey", workdir: str = "/tmp") -> None:
+    with engine.begin() as conn:
+        create_agent_session_row(
+            conn,
+            session_id=session_id,
+            scope_id=None,
+            session_anchor=f"anchor-{session_id}",
+            agent_backend=backend,
+            agent_variant=backend,
+            workdir=workdir,
+        )
+
+
+def _minimal_controller() -> Controller:
+    ctrl = Controller.__new__(Controller)
+    ctrl.runtime_work_supervisor = None
+    ctrl._agent_status_seq_lock = threading.Lock()
+    ctrl._agent_status_seq = {}
+    ctrl._agent_status_inflight = {}
+    ctrl._pending_session_binds = {}
+    ctrl.config = SimpleNamespace(language="en")
+    ctrl.command_handler = SimpleNamespace(handle_stop=AsyncMock(return_value=True))
+    return ctrl
+
+
+def _context(session_id: str, *, backend: str = "vibey") -> MessageContext:
+    return MessageContext(
+        user_id="U_term_perf",
+        channel_id=session_id,
+        platform="avibe",
+        platform_specific={
+            "workbench_session_id": session_id,
+            "agent_session_id": session_id,
+            "agent_session_target": {
+                "id": session_id,
+                "agent_backend": backend,
+                "session_anchor": f"anchor-{session_id}",
+            },
+        },
+    )
+
+
+def _make_manager(ctrl: Controller, *, backend: str = "vibey") -> SessionTurnManager:
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend=backend))
+    ctrl.session_turns = manager
+    agent_service = AgentService(ctrl)
+    ctrl.agent_service = agent_service
+    ctrl.register_turn_sink = manager.register_turn_sink
+    ctrl.get_turn_sink = manager.get_turn_sink
+    ctrl.pop_turn_sink = manager.pop_turn_sink
+    return manager
+
+
+def test_async_turn_completion_and_successor_activation_record_zero_loop_writes(
+    isolated_terminal_census,
+    monkeypatch,
+) -> None:
+    """Live runner completion via on_terminal_delivery_complete + successor claim/launch
+    must record ZERO controller-loop SQLite writes while preserving session.status -> turn.end
+    ordering and durable terminal evidence (positive control proves sync path records a write)."""
+    import core.session_turns as session_turns_module
+
+    tmp_path, engine, _engine_b = isolated_terminal_census
+    _seed_session(engine, "ses_term_zero", backend="vibey", workdir=str(tmp_path))
+    _seed_session(engine, "ses_term_sync_ctrl", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="vibey")
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+
+    dispatched: list[tuple[str, str]] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_done = asyncio.Event()
+    events: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: events.append((name, str((payload or {}).get("session_id") or ""))),
+    )
+
+    async def _fake_dispatch(_controller_arg, context, text, **_kwargs):
+        turn_id = str(context.platform_specific["turn_token"])
+        dispatched.append((turn_id, text))
+        set_dispatch_phase(context, DISPATCH_PHASE_ATTEMPTING)
+        context.platform_specific[AGENT_RUNTIME_TURN_KEY] = f"rt-{turn_id}"
+        context.platform_specific[AGENT_RUNTIME_TURN_TOKEN] = f"tok-{turn_id}"
+        await manager.schedule_native_start(
+            context, backend="vibey", runtime_key=f"rt-{turn_id}", runtime_turn_id=f"tok-{turn_id}",
+        )
+        if text == "turn-one":
+            first_started.set()
+            await release_first.wait()
+        manager.on_terminal_result(
+            context,
+            is_error=False,
+            terminal_evidence={"result_text": f"reply:{text}", "settles_run": True},
+        )
+        manager.on_terminal_delivery_complete(context)
+        if text == "turn-two":
+            second_done.set()
+        return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT, backend_dispatch_attempted=True)
+
+    monkeypatch.setattr(session_turns_module, "dispatch_turn_with_outcome", _fake_dispatch)
+
+    loop_writers._totals.clear()
+
+    async def _exercise() -> tuple[str, str]:
+        first = await manager.deliver(
+            DeliveryRequest(session_id="ses_term_zero", priority="p1", content="turn-one"),
+            context=_context("ses_term_zero", backend="vibey"),
+        )
+        assert first.turn_id
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+        queued = await manager.deliver(
+            DeliveryRequest(session_id="ses_term_zero", priority="p3", content="turn-two"),
+            context=_context("ses_term_zero", backend="vibey"),
+        )
+        assert queued.state == "queued"
+
+        first_runner = manager.in_flight["ses_term_zero"].task
+        release_first.set()
+        await asyncio.wait_for(first_runner, timeout=2.0)
+        await asyncio.wait_for(second_done.wait(), timeout=2.0)
+        if (entry := manager.in_flight.get("ses_term_zero")) is not None:
+            await asyncio.wait_for(entry.task, timeout=2.0)
+        await manager._drain_session_pending_terminals("ses_term_zero")
+        return str(first.turn_id), str(queued.delivery_id)
+
+    first_turn_id, queued_delivery_id = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, (
+        f"Expected 0 controller-loop SQLite writes during async turn completion; got {loop_writers._totals}"
+    )
+    assert [text for _, text in dispatched] == ["turn-one", "turn-two"]
+    second_turn_id = dispatched[1][0]
+    with engine.connect() as conn:
+        t1 = delivery_store.get_turn(conn, first_turn_id)
+        t2 = delivery_store.get_turn(conn, second_turn_id)
+        d2 = delivery_store.get_delivery(conn, queued_delivery_id)
+        session = get_session(conn, "ses_term_zero")
+    assert t1 is not None and t1["state"] == "terminal" and t1["terminal_outcome"] == "completed"
+    assert json.loads(t1["terminal_evidence_json"])["result_text"] == "reply:turn-one"
+    assert t2 is not None and t2["state"] == "terminal" and t2["terminal_outcome"] == "completed"
+    assert d2 is not None and d2["state"] == "accepted" and d2["turn_id"] == second_turn_id
+    assert session["agent_status"] == "idle"
+    assert not manager._pending_terminals
+    session_events = [name for name, sid in events if sid == "ses_term_zero" and name in {"session.status", "turn.end"}]
+    assert session_events[-2:] == ["session.status", "turn.end"]
+
+    # Positive control: synchronous _terminalize_durable_turn on the loop thread IS recorded by loop_writers.
+    async def _seed_sync_control() -> str:
+        ctrl_manager = _make_manager(_minimal_controller(), backend="vibey")
+        ctrl_manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+        async def _noop(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(ctrl_manager, "_run", _noop)
+        res = await ctrl_manager.deliver(
+            DeliveryRequest(session_id="ses_term_sync_ctrl", priority="p1", content="sync control"),
+            context=_context("ses_term_sync_ctrl", backend="vibey"),
+        )
+        tid = str(res.turn_id)
+        ctx = _context("ses_term_sync_ctrl", backend="vibey")
+        ctx.platform_specific["turn_token"] = tid
+        await ctrl_manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+        return tid
+
+    t_ctrl = asyncio.run(_seed_sync_control())
+    loop_writers._totals.clear()
+    sync_res = manager._terminalize_durable_turn(t_ctrl, "completed", evidence_kind="terminal_reconciliation")
+    assert sync_res["changed"] is True
+    assert loop_writers._totals, "Positive control: sync _terminalize_durable_turn must appear in loop_writers"
+
+
+def test_async_terminal_entrypoints_record_zero_loop_writes(
+    isolated_terminal_census,
+    monkeypatch,
+) -> None:
+    """terminalize_turn, on_native_terminal, stale cancel, and release_for_service_shutdown
+    all run terminalization off the controller event loop with 0 loop writes."""
+    tmp_path, engine, _engine_b = isolated_terminal_census
+    for sid in ("ses_explicit", "ses_native", "ses_cancel", "ses_shutdown"):
+        _seed_session(engine, sid, backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="vibey")
+
+    async def _noop_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+
+    async def _seed_active_turn(session_id: str, runtime_turn_id: str) -> str:
+        manager._active_identity = lambda _b, _s, tid: (tid, f"nt-{session_id}")
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id=session_id, priority="p1", content=f"work:{session_id}"),
+            context=_context(session_id, backend="vibey"),
+        )
+        tid = str(admitted.turn_id)
+        ctx = _context(session_id, backend="vibey")
+        ctx.platform_specific["turn_token"] = tid
+        await manager.schedule_native_start(
+            ctx, backend="vibey", runtime_key=f"rk-{session_id}", runtime_turn_id=runtime_turn_id,
+        )
+        return tid
+
+    async def _exercise() -> tuple[str, str, str, str]:
+        t_explicit = await _seed_active_turn("ses_explicit", "rt-exp")
+        t_native = await _seed_active_turn("ses_native", "rt-nat")
+        t_cancel = await _seed_active_turn("ses_cancel", "rt-can")
+        t_shutdown = await _seed_active_turn("ses_shutdown", "rt-shd")
+        loop_writers._totals.clear()
+
+        # 1. terminalize_turn
+        assert await manager.terminalize_turn(t_explicit, outcome="completed") is True
+
+        # 2. on_native_terminal (async off-loop task)
+        native_ctx = _context("ses_native", backend="vibey")
+        native_ctx.platform_specific["turn_token"] = t_native
+        native_ctx.platform_specific[AGENT_RUNTIME_TURN_TOKEN] = "rt-nat"
+        native_task = manager.on_native_terminal(native_ctx, outcome="completed")
+        assert native_task is not None
+        await asyncio.wait_for(native_task, timeout=2.0)
+
+        # 3. cancel (stale runtime gone -> async terminalize)
+        manager._active_identity = lambda *_args: None
+        cancel_res = await manager.cancel("ses_cancel")
+        assert cancel_res["ok"] is True and cancel_res["status"] == "stale_released"
+
+        # 4. release_for_service_shutdown with a pending terminal
+        shutdown_ctx = _context("ses_shutdown", backend="vibey")
+        shutdown_ctx.platform_specific["turn_token"] = t_shutdown
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight["ses_shutdown"] = Turn(task=holder, context=shutdown_ctx, logical_turn_id=t_shutdown)
+        manager.on_terminal_result(shutdown_ctx, is_error=False, terminal_evidence={"result_text": "done"})
+        manager.on_terminal_delivery_complete(shutdown_ctx)
+        await manager.release_for_service_shutdown()
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        return t_explicit, t_native, t_cancel, t_shutdown
+
+    t_explicit, t_native, t_cancel, t_shutdown = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, (
+        f"Expected 0 loop SQLite writes across async terminal entrypoints; got {loop_writers._totals}"
+    )
+    with engine.connect() as conn:
+        for tid in (t_explicit, t_native, t_cancel, t_shutdown):
+            row = delivery_store.get_turn(conn, tid)
+            assert row is not None and row["state"] == "terminal", f"{tid} not terminal: {row}"
+    assert not manager._pending_terminals
+
+
+def test_concurrent_competing_terminal_writers_serialize_cleanly_without_races(
+    isolated_terminal_census,
+    monkeypatch,
+) -> None:
+    """Two concurrent async terminal writers for the same Turn serialize via _turn_terminalize_lock:
+    exactly one changes the row, delivered evidence wins, and no lock or pending entry leaks."""
+    tmp_path, engine, _engine_b = isolated_terminal_census
+    _seed_session(engine, "ses_compete", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="vibey")
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    async def _noop_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+
+    real_run_tx = manager._run_terminalize_transaction
+    entered_worker = threading.Event()
+    release_worker = threading.Event()
+    tx_calls: list[str] = []
+
+    def _gated_tx(**kwargs):
+        tx_calls.append(str(kwargs.get("evidence_kind")))
+        if len(tx_calls) == 1:
+            entered_worker.set()
+            assert release_worker.wait(timeout=2.0)
+        return real_run_tx(**kwargs)
+
+    monkeypatch.setattr(manager, "_run_terminalize_transaction", _gated_tx)
+
+    async def _exercise() -> tuple[str, dict, dict]:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_compete", priority="p1", content="race"),
+            context=_context("ses_compete", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_compete", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        await manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+
+        loop_writers._totals.clear()
+        w1 = asyncio.create_task(
+            manager._terminalize_durable_turn_async(
+                turn_id,
+                "completed",
+                settled_by=SETTLED_BY_TERMINAL_RESULT,
+                evidence_kind="terminal_result",
+                evidence={"result_text": "winner"},
+            )
+        )
+        await asyncio.to_thread(entered_worker.wait, 2.0)
+
+        w2 = asyncio.create_task(
+            manager._terminalize_durable_turn_async(
+                turn_id,
+                "failed",
+                settled_by=SETTLED_BY_STOPPED,
+                evidence_kind="runner_release",
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert not w2.done(), "Competing terminal writer must serialize behind active off-loop commit"
+
+        release_worker.set()
+        r1, r2 = await asyncio.wait_for(asyncio.gather(w1, w2), timeout=2.0)
+        return turn_id, r1, r2
+
+    turn_id, r1, r2 = asyncio.run(_exercise())
+    assert r1["changed"] is True
+    assert r2["changed"] is False
+    assert tx_calls == ["terminal_result"]
+    assert not manager._pending_terminals
+    assert loop_writers._totals == {}
+    with engine.connect() as conn:
+        row = delivery_store.get_turn(conn, turn_id)
+    assert row is not None and row["state"] == "terminal"
+    assert row["terminal_evidence_kind"] == "terminal_result"
+    assert json.loads(row["terminal_evidence_json"])["result_text"] == "winner"
+
+
+def test_late_accepted_steer_receipt_during_offloop_terminalize_persists_with_zero_loop_writes(
+    isolated_terminal_census,
+    monkeypatch,
+) -> None:
+    """An ACCEPTED steer receipt arriving while off-loop terminalization is already in flight
+    is persisted off-loop before _pending_terminals clears and materializes cleanly."""
+    tmp_path, engine, _engine_b = isolated_terminal_census
+    _seed_session(engine, "ses_late_steer", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="vibey")
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    async def _noop_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+
+    steer_entered = asyncio.Event()
+    release_steer = asyncio.Event()
+
+    async def _paused_steer(_backend, _req):
+        steer_entered.set()
+        await release_steer.wait()
+        return steer_result(SteerOutcome.ACCEPTED, reason="accepted_mid_terminal")
+
+    monkeypatch.setattr(manager, "_attempt_steer", _paused_steer)
+
+    real_run_tx = manager._run_terminalize_transaction
+    tx_entered = threading.Event()
+    release_tx = threading.Event()
+
+    def _paused_tx(**kwargs):
+        if kwargs.get("evidence_kind") == "terminal_result":
+            tx_entered.set()
+            assert release_tx.wait(timeout=2.0)
+        return real_run_tx(**kwargs)
+
+    monkeypatch.setattr(manager, "_run_terminalize_transaction", _paused_tx)
+
+    async def _exercise() -> tuple[str, str]:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_late_steer", priority="p1", content="base"),
+            context=_context("ses_late_steer", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_late_steer", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        await manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight["ses_late_steer"] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
+
+        steer_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_late_steer", priority="p1", content="mid-terminal steer"),
+                context=_context("ses_late_steer", backend="vibey"),
+            )
+        )
+        await asyncio.wait_for(steer_entered.wait(), timeout=2.0)
+
+        loop_writers._totals.clear()
+        manager.on_terminal_result(ctx, is_error=False, terminal_evidence={"result_text": "done"})
+        manager.on_terminal_delivery_complete(ctx)
+        await asyncio.to_thread(tx_entered.wait, 2.0)
+
+        # Steer returns ACCEPTED *after* the off-loop terminal tx already started!
+        release_steer.set()
+        await asyncio.sleep(0.02)
+        pending = manager._pending_terminals[turn_id]
+        assert pending.accepted_steers, "Accepted steer receipt must attach to in-flight pending terminal"
+
+        release_tx.set()
+        steer_res = await asyncio.wait_for(steer_task, timeout=2.0)
+        await asyncio.wait_for(manager._join_terminal_cleanup(turn_id), timeout=2.0)
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        manager.in_flight.pop("ses_late_steer", None)
+        return turn_id, str(steer_res.delivery_id)
+
+    turn_id, steer_delivery_id = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during late-steer terminalize: {loop_writers._totals}"
+    assert not manager._pending_terminals
+    with engine.connect() as conn:
+        turn = delivery_store.get_turn(conn, turn_id)
+        delivery = delivery_store.get_delivery(conn, steer_delivery_id)
+    assert turn is not None and turn["state"] == "terminal"
+    assert delivery is not None and delivery["state"] == "accepted" and delivery["turn_id"] == turn_id
+
+
+def test_writer_lock_contention_retries_offloop_and_activates_successor(
+    isolated_terminal_census,
+    monkeypatch,
+) -> None:
+    """When SQLite is locked by another writer, off-loop _PendingDurableTerminal retries
+    without blocking the controller loop and promotes the queued successor once released."""
+    tmp_path, engine, engine_b = isolated_terminal_census
+    _seed_session(engine, "ses_contend", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="vibey")
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    started: list[str] = []
+
+    async def _capture_run(_sid, _ctx, text, **_kwargs):
+        started.append(text)
+
+    monkeypatch.setattr(manager, "_run", _capture_run)
+
+    async def _exercise() -> tuple[str, str]:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_contend", priority="p1", content="primary"),
+            context=_context("ses_contend", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_contend", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        await manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+
+        queued = await manager.deliver(
+            DeliveryRequest(session_id="ses_contend", priority="p3", content="queued-after-contention"),
+            context=_context("ses_contend", backend="vibey"),
+        )
+        assert queued.state == "queued"
+
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight["ses_contend"] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
+
+        blocker_held = threading.Event()
+        release_blocker = threading.Event()
+
+        def _hold_writer() -> None:
+            with engine_b.connect() as blocker:
+                blocker.exec_driver_sql("BEGIN IMMEDIATE")
+                blocker_held.set()
+                assert release_blocker.wait(timeout=5.0)
+                blocker.rollback()
+
+        blocker_thread = threading.Thread(target=_hold_writer)
+        blocker_thread.start()
+        try:
+            assert await asyncio.to_thread(blocker_held.wait, 2.0)
+            loop_writers._totals.clear()
+            manager.on_terminal_result(ctx, is_error=False, terminal_evidence={"result_text": "ok"})
+            manager.on_terminal_delivery_complete(ctx)
+            pending = manager._pending_terminals[turn_id]
+            await asyncio.sleep(0.08)
+            assert not pending.task.done(), "Contended off-loop terminal must keep retrying while locked"
+            release_blocker.set()
+            result = await asyncio.wait_for(pending.task, timeout=2.0)
+            assert result["changed"] is True
+            assert result["successor_turn_id"]
+        finally:
+            release_blocker.set()
+            await asyncio.to_thread(blocker_thread.join, 5.0)
+
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        manager.in_flight.pop("ses_contend", None)
+        await manager._resume_post_terminal("ses_contend")
+        return turn_id, str(queued.delivery_id)
+
+    turn_id, queued_id = asyncio.run(_exercise())
+    assert loop_writers._totals == {}
+    assert not manager._pending_terminals
+    assert started == ["primary", "queued-after-contention"]
+    with engine.connect() as conn:
+        assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
+        assert delivery_store.get_delivery(conn, queued_id)["state"] == "claimed"
+
+
+@pytest.mark.parametrize("fence", ["generation_retired", "shutdown", "backend_drain", "reset"])
+def test_mid_commit_fences_compensate_claimed_successor_offloop(
+    isolated_terminal_census,
+    monkeypatch,
+    caplog,
+    fence: str,
+) -> None:
+    """If runtime generation retires, shutdown clears resume_successors, backend drain engages,
+    or conversation reset starts while an off-loop terminal tx claims a FIFO successor, the
+    predecessor stays terminal, the successor is compensated back to queued, and 0 loop writes occur."""
+    tmp_path, engine, _engine_b = isolated_terminal_census
+    session_id = f"ses_fence_{fence}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="codex")
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    async def _noop_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+
+    registry = RuntimeActivationRegistry()
+    registry.bind_loop_thread()
+    identity = registry.attach("codex", f"gen-{fence}")
+    ctrl.agent_service.activation_registry = registry
+    ctrl.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda *_args, **_kwargs: RuntimeActivationResolution(authoritative=True, identity=identity)
+    )
+
+    real_run_tx = manager._run_terminalize_transaction
+    tx_committed = threading.Event()
+    allow_return = threading.Event()
+
+    def _pause_after_commit(**kwargs):
+        tx = real_run_tx(**kwargs)
+        if kwargs.get("evidence_kind") == "terminal_result" and tx.result.get("successor_turn_id"):
+            tx_committed.set()
+            assert allow_return.wait(timeout=2.0)
+        return tx
+
+    monkeypatch.setattr(manager, "_run_terminalize_transaction", _pause_after_commit)
+
+    async def _exercise() -> tuple[str, str]:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id=session_id, priority="p1", content="primary"),
+            context=_context(session_id, backend="codex"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context(session_id, backend="codex")
+        ctx.platform_specific["turn_token"] = turn_id
+        await manager.schedule_native_start(ctx, backend="codex", runtime_key="rk", runtime_turn_id="rt")
+
+        queued = await manager.deliver(
+            DeliveryRequest(session_id=session_id, priority="p3", content="queued-next"),
+            context=_context(session_id, backend="codex"),
+        )
+        assert queued.state == "queued"
+
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight[session_id] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
+
+        loop_writers._totals.clear()
+        manager.on_terminal_result(ctx, is_error=False, terminal_evidence={"result_text": "done"})
+        manager.on_terminal_delivery_complete(ctx)
+        pending = manager._pending_terminals[turn_id]
+        await asyncio.to_thread(tx_committed.wait, 2.0)
+
+        if fence == "generation_retired":
+            assert registry.retire_if_current(identity, lambda: True) is True
+        elif fence == "shutdown":
+            pending.resume_successors = False
+        elif fence == "backend_drain":
+            manager.begin_backend_drain("codex")
+        elif fence == "reset":
+            manager._resetting_conversations.add(session_id)
+
+        allow_return.set()
+        result = await asyncio.wait_for(pending.task, timeout=2.0)
+        assert result["changed"] is True
+        assert result["successor_turn_id"] is None
+        assert result["defer_queue_resume"] is True
+
+        if fence == "reset":
+            manager._resetting_conversations.discard(session_id)
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        manager.in_flight.pop(session_id, None)
+        return turn_id, str(queued.delivery_id)
+
+    turn_id, queued_id = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, f"Unexpected loop writes during {fence} fence: {loop_writers._totals}"
+    assert "off the controller loop" not in caplog.text
+    assert not manager._pending_terminals
+    with engine.connect() as conn:
+        pred = delivery_store.get_turn(conn, turn_id)
+        queued_row = delivery_store.get_delivery(conn, queued_id)
+        active = delivery_store.active_turn(conn, session_id)
+        session = get_session(conn, session_id)
+    assert pred is not None and pred["state"] == "terminal"
+    assert queued_row is not None and queued_row["state"] == "queued"
+    assert active is None
+    assert session["agent_status"] == "idle"
+    if fence == "backend_drain":
+        assert session_id in manager._deferred_restart_sessions.get("codex", set())
+
+
+def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
+    isolated_terminal_census,
+    monkeypatch,
+) -> None:
+    """Happens-before barriers: deliver, send_now, recover_durable_delivery_state, and
+    _drain_session_pending_terminals all wait for an in-flight off-loop terminal commit."""
+    tmp_path, engine, _engine_b = isolated_terminal_census
+    _seed_session(engine, "ses_barriers", backend="vibey", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager = _make_manager(ctrl, backend="vibey")
+    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+
+    async def _noop_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+
+    real_run_tx = manager._run_terminalize_transaction
+    tx_entered = threading.Event()
+    release_tx = threading.Event()
+
+    def _paused_tx(**kwargs):
+        if kwargs.get("evidence_kind") == "terminal_result":
+            tx_entered.set()
+            assert release_tx.wait(timeout=2.0)
+        return real_run_tx(**kwargs)
+
+    monkeypatch.setattr(manager, "_run_terminalize_transaction", _paused_tx)
+
+    async def _exercise() -> tuple[str, str]:
+        admitted = await manager.deliver(
+            DeliveryRequest(session_id="ses_barriers", priority="p1", content="first"),
+            context=_context("ses_barriers", backend="vibey"),
+        )
+        turn_id = str(admitted.turn_id)
+        ctx = _context("ses_barriers", backend="vibey")
+        ctx.platform_specific["turn_token"] = turn_id
+        await manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+
+        holder = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight["ses_barriers"] = Turn(task=holder, context=ctx, logical_turn_id=turn_id)
+
+        manager.on_terminal_result(ctx, is_error=False, terminal_evidence={"result_text": "done"})
+        manager.on_terminal_delivery_complete(ctx)
+        await asyncio.to_thread(tx_entered.wait, 2.0)
+
+        # Launch deliver, send_now, recovery, and reset-drain while off-loop terminal is paused.
+        deliver_task = asyncio.create_task(
+            manager.deliver(
+                DeliveryRequest(session_id="ses_barriers", priority="p1", content="after-terminal"),
+                context=_context("ses_barriers", backend="vibey"),
+            )
+        )
+        send_now_task = asyncio.create_task(manager.send_now("ses_barriers"))
+        recover_task = asyncio.create_task(manager.recover_durable_delivery_state(session_id="ses_barriers"))
+        reset_drain_task = asyncio.create_task(manager._drain_session_pending_terminals("ses_barriers"))
+        await asyncio.sleep(0.03)
+        assert not deliver_task.done()
+        assert not send_now_task.done()
+        assert not recover_task.done()
+        assert not reset_drain_task.done()
+
+        release_tx.set()
+        new_res, send_now_res, _rec, _drain = await asyncio.wait_for(
+            asyncio.gather(deliver_task, send_now_task, recover_task, reset_drain_task),
+            timeout=2.0,
+        )
+        assert new_res.state == "claimed" and new_res.turn_id != turn_id
+        assert send_now_res["ok"] is True
+
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        manager.in_flight.pop("ses_barriers", None)
+        return turn_id, str(new_res.turn_id)
+
+    old_turn_id, new_turn_id = asyncio.run(_exercise())
+    assert not manager._pending_terminals
+    with engine.connect() as conn:
+        old_row = delivery_store.get_turn(conn, old_turn_id)
+        new_row = delivery_store.get_turn(conn, new_turn_id)
+    assert old_row is not None and old_row["state"] == "terminal"
+    assert new_row is not None and new_row["state"] == "starting"
