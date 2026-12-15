@@ -1676,6 +1676,9 @@ _NON_OWNER_CONFIG_UI_FIELDS = (
     "chat_message_font_size",
     "show_agent_activity",
     "show_tool_calls",
+    # Read-only below the Owner: the composer's wording follows it, but a write
+    # changes how everyone's messages are delivered.
+    "steer_session_messages",
 )
 
 

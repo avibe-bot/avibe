@@ -1443,6 +1443,8 @@ def test_non_owner_config_projects_exactly_the_declared_surface(tmp_path, monkey
         api._NON_OWNER_CONFIG_CONTEXT_FIELDS
     )
     assert set(api._EDITOR_CONFIG_UI_WRITE_FIELDS) <= set(payload["ui"])
+    # Read-only below the Owner, but the composer's wording follows it.
+    assert payload["ui"]["steer_session_messages"] is False
     assert set(api._EDITOR_AUDIO_ASR_WRITE_FIELDS) <= set(payload["audio_asr"])
 
 
@@ -2107,6 +2109,8 @@ def test_editor_config_write_payload_keeps_messaging_fields_only():
         {"ui": {"setup_host": "0.0.0.0"}},
         {"ui": {"instance_name": "renamed"}},
         {"ui": {"default_instance_name": "owned"}},
+        # How everyone's messages are delivered is the Owner's to set; an Editor only reads it.
+        {"ui": {"steer_session_messages": True}},
     ],
 )
 def test_editor_config_write_payload_rejects_owner_fields(payload):

@@ -65,6 +65,7 @@ import { isSessionArchivedConflict, isSessionArchivedError, isSessionReadOnly, i
 import { bySessionWriteGroup, commitSessionRowWrite, createSessionRowRefreshGate, mergeSessionPatchWrites, recordSessionRowWrite, releaseSessionRowWrite, sessionPatchWriteStandsAlone, sessionRowWithBootstrapFallback, useChatSessionRow, type SessionPatchWrite as SharedSessionPatchWrite, type SessionWriteGroup } from './sessionRowRefresh';
 import { chatSessionViewState } from './chatSessionViewState';
 import { useChatSnapshot } from './useChatSnapshot';
+import { useSteerSessionMessages } from './useSteerSessionMessages';
 import { latestFromInboxRow, listedSession, sessionFromList, type ChatListSeed } from './chatListSeed';
 import { ChatPageSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
@@ -354,6 +355,10 @@ export const ChatPage: React.FC = () => {
   const [showPageBusy, setShowPageBusy] = useState(false);
   const [showPageViewResolved, setShowPageViewResolved] = useState(false);
   const [cachedBootstrapConfig, setCachedBootstrapConfig] = useState<unknown>(null);
+  // A message the reader sends is steered into the running Turn, rather than queued behind it, in a
+  // Bot's conversation always and in any other Session when Settings › Messages says so: the one place
+  // the page decides where such a send is drawn and what the composer promises.
+  const steerSetting = useSteerSessionMessages(cachedBootstrapConfig);
   // One authority invalidates an in-flight restore/open when the user explicitly
   // chooses Chat (including a same-session ?view=chat navigation).
   const showPageRequestRef = useRef(0);
@@ -1263,7 +1268,7 @@ export const ChatPage: React.FC = () => {
     add: addPendingSend,
     move: movePendingSend,
     settle: settlePendingSend,
-  } = usePendingSends(sessionId, messages, queue, { steeringInTranscript: botConversation });
+  } = usePendingSends(sessionId, messages, queue, { steeringInTranscript: botConversation || steerSetting });
   const [sentRowFollow, setSentRowFollow] = useState(0);
   // Sends the server queued, by client id. Each keeps its pending row until its
   // message is shown elsewhere: in the queue strip (a queue read begun after it
@@ -2892,6 +2897,7 @@ export const ChatPage: React.FC = () => {
       //  * In a Bot's conversation the user's message is P1: an idle Bot starts
       //    on it and a working one takes it into its Turn (steer), so it goes to
       //    the transcript either way (usePendingSends draws its steering row there).
+      //    Any Session does the same while the steer setting is on.
       //  * Otherwise, sent while a turn is known to run, the server queues it
       //    (the controller starts a turn or queues the input, atomically), so it
       //    goes straight to the queue strip; known idle, to the transcript.
@@ -2900,7 +2906,7 @@ export const ChatPage: React.FC = () => {
       //    a neutral sending line by the composer until the answer places it.
       // A turn ending in the same instant is the one remaining misprediction.
       const turnStateKnown = turnKnownRef.current && !workingSeededRef.current;
-      const place: PendingSendPlace = metadata?.quick_reply_for || botConversation
+      const place: PendingSendPlace = metadata?.quick_reply_for || botConversation || steerSetting
         ? 'transcript'
         : !turnStateKnown
           ? 'undecided'
@@ -3049,12 +3055,13 @@ export const ChatPage: React.FC = () => {
           // (queue.updated, a reconnect), so the message is never in neither
           // place. The composer is free again at once.
           settledLater = true;
-          // An undecided row now knows its place. A Bot steer (P1, still being taken
+          // An undecided row now knows its place. A steer (P1, still being taken
           // into the Turn) stays in the transcript; only a genuinely queued or held
-          // message goes to the strip.
+          // message goes to the strip. A message sent now is steering only when the
+          // server admitted it as one, so its state decides, not this page's setting.
           movePendingSend(
             clientId,
-            botConversation && STEERING_STATES.has(String(body.state ?? '')) ? 'transcript' : 'queue',
+            STEERING_STATES.has(String(body.state ?? '')) ? 'transcript' : 'queue',
           );
           queuedSendsRef.current.set(clientId, {
             sessionId,
@@ -3111,6 +3118,7 @@ export const ChatPage: React.FC = () => {
       movePendingSend,
       settlePendingSend,
       botConversation,
+      steerSetting,
       readerPrincipal,
       refreshQueue,
       markWorking,
@@ -4672,6 +4680,7 @@ export const ChatPage: React.FC = () => {
           onSearchSessions={searchSessions}
           readOnlyReason={readOnlyReason}
           botName={conversationBotName}
+          sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
           // Hidden with the rest of the chat surface in Show Page mode, which is
           // also where the header used to withdraw the picker. A Bot's route is

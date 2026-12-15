@@ -4,7 +4,8 @@ The Web composer (Web, phone, desktop pet) posts to one route. In a Bot's
 conversation that route admits the user's message as P1, the released P1 path
 takes it from there: an idle Bot starts at once, a working Bot has it steered
 into the Turn it is on, and a definitive refusal leaves it waiting in the FIFO,
-undelivered. An ordinary Session keeps the Web composer's P3.
+undelivered. An ordinary Session keeps the Web composer's P3 unless the instance
+setting ``ui.steer_session_messages`` is on, which gives it the Bot's delivery.
 
 Only the native steer is replaced. Storage, admission, the Web route, the
 controller's dispatch, and the HTTP projections are real.
@@ -215,6 +216,76 @@ def test_an_ordinary_session_keeps_the_composers_queue(isolated_state, tmp_path)
     response, steers, started = _send(session_id, "while busy", steer_outcome=SteerOutcome.ACCEPTED)
 
     assert (response.status_code, response.get_json()["queued"]) == (202, True)
+    assert steers == [] and started == []
+    delivery = _delivery(engine, response.get_json()["id"])
+    assert (delivery["priority"], delivery["state"]) == ("p3", "queued")
+
+
+def _steer_session_messages(on: bool) -> None:
+    from core.services import settings as settings_service
+
+    config = settings_service.default_config()
+    config.ui.steer_session_messages = on
+    config.save()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "state", "delivered"),
+    [(SteerOutcome.ACCEPTED, "accepted", True), (SteerOutcome.REFUSED, "queued", False)],
+    ids=["steered", "refused"],
+)
+def test_with_the_setting_on_a_working_session_takes_the_users_message_into_its_turn(
+    isolated_state, tmp_path, outcome, state, delivered,
+):
+    """The setting gives an ordinary Session the Bot's delivery: steered, or queued after a refusal."""
+
+    _steer_session_messages(True)
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+    turn_id = _start_active_turn(engine, session_id, backend="codex")
+
+    response, steers, started = _send(session_id, "while busy", steer_outcome=outcome)
+
+    assert [(request.expected_logical_turn_id, request.expected_native_turn_id, request.text) for request in steers] == [
+        (turn_id, "native-turn", "while busy"),
+    ]
+    assert started == []
+    body = response.get_json()
+    delivery = _delivery(engine, body["id"])
+    assert delivery["state"] == state
+    if delivered:
+        assert response.status_code == 201
+        assert "while busy" in _transcript(engine, session_id)
+    else:
+        assert (response.status_code, body["queued"]) == (202, True)
+        assert delivery["priority"] == "p3"
+        with engine.connect() as conn:
+            assert [row["id"] for row in message_deliveries.list_queued(conn, session_id)] == [body["id"]]
+
+
+def test_with_the_setting_on_an_idle_session_starts_on_the_users_message(isolated_state, tmp_path):
+    _steer_session_messages(True)
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+
+    response, steers, started = _send(session_id, "start now")
+
+    assert response.status_code in (201, 202), response.get_json()
+    assert steers == [] and started and "start now" in started[0]
+    body = response.get_json()
+    assert _delivery(engine, body.get("delivery_id") or body["id"])["priority"] == "p1"
+
+
+def test_with_the_setting_off_an_ordinary_session_keeps_the_queue(isolated_state, tmp_path):
+    """The default is today's queue, whether the setting is absent or saved off."""
+
+    _steer_session_messages(False)
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+    _start_active_turn(engine, session_id, backend="codex")
+
+    response, steers, started = _send(session_id, "while busy", steer_outcome=SteerOutcome.ACCEPTED)
+
     assert steers == [] and started == []
     delivery = _delivery(engine, response.get_json()["id"])
     assert (delivery["priority"], delivery["state"]) == ("p3", "queued")

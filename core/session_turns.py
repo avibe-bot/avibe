@@ -2661,6 +2661,15 @@ class SessionTurnManager:
         return None
 
     @staticmethod
+    def _is_remote_person_input(delivery: dict[str, Any]) -> bool:
+        payload = delivery_store.delivery_payload(delivery)
+        return (
+            payload.get("author") == "user"
+            and payload.get("source") == "user"
+            and delivery_store.delivery_has_remote_resource_context(delivery)
+        )
+
+    @staticmethod
     def _delivery_agent_runs_can_start(
         conn: Connection,
         delivery: dict[str, Any],
@@ -3321,17 +3330,24 @@ class SessionTurnManager:
                 input_metadata=metadata,
                 files=files,
             )
-            # Run the authorization read immediately before any native write.
-            shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
-            if shared_bot_inputs:
-                def denied_bot_steers() -> set[str]:
+            # Run the authorization read immediately before any native write: for a
+            # shared Bot input, and for a person's remote Web message steered into an
+            # ordinary Session (``ui.steer_session_messages``), whose start would be
+            # rechecked the same way.
+            remote_inputs = [
+                row for row in deliveries
+                if delivery_store.web_bot_conversation_identity(row) is not None
+                or self._is_remote_person_input(row)
+            ]
+            if remote_inputs:
+                def denied_remote_steers() -> set[str]:
                     with self._sqlite_engine().connect() as conn:
                         return {
-                            str(row["id"]) for row in shared_bot_inputs
+                            str(row["id"]) for row in remote_inputs
                             if self._remote_delivery_execution_denial(conn, row) is not None
                         }
 
-                denied_ids = await self._run_off_loop(denied_bot_steers)
+                denied_ids = await self._run_off_loop(denied_remote_steers)
         except asyncio.CancelledError:
             await self._finish_steer(
                 delivery_id,

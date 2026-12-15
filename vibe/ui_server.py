@@ -14118,6 +14118,10 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 
+        # Read before the writer reservation, never inside it. An unreadable
+        # config leaves the setting off: today's queue.
+        instance_config = _load_remote_access_config(recover=False)
+        steer_user_input = bool(instance_config and instance_config.ui.steer_session_messages)
         with engine.begin() as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
@@ -14209,6 +14213,7 @@ async def sessions_messages_create(session_id: str):
                 metadata=message_metadata,
                 message_kind=message_kind,
                 to_bot=is_bot_session(conn, session_id),
+                steer_user_input=steer_user_input,
             )
             from core.backend_failure_retry import existing_retry
 

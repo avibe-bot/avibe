@@ -492,3 +492,55 @@ def test_shared_bot_stream_only_sends_transcript_rows(installed_state, event, ro
         frame = json.dumps({"type": event, "data": {"session_id": "ses_visible", "type": subtype, "text": "fixture"}})
         visible = ui_server._workbench_event_visible_to_context(context, event, frame)
         assert visible == (role == "owner" or subtype in {"result", "user", "notify"}), (subtype, event, role)
+
+
+def test_remote_person_steer_into_an_ordinary_session_is_rechecked_before_the_native_write(installed_state, monkeypatch, tmp_path):
+    """``ui.steer_session_messages``: a remote message steered into an ordinary Session
+    is held to the authority its start would be, immediately before the native write."""
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries
+    from tests.test_ui_session_stream import _make_session
+
+    installed_state.ui.steer_session_messages = True
+    installed_state.save()
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    owner = signed_client(installed_state, "owner")
+    initial = call(owner, "POST", f"/api/sessions/{session_id}/messages", json={"text": "owner"})
+    assert initial.status_code == 202, initial.get_json()
+    member = signed_client(installed_state, "member")
+    sent = call(member, "POST", f"/api/sessions/{session_id}/messages", json={"text": "member"})
+    assert sent.status_code == 202, sent.get_json()
+    initial_id = dispatch.await_args_list[0].args[0]["user_message_id"]
+    steering_id = dispatch.await_args_list[1].args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    with engine.connect() as conn:
+        row = message_deliveries.get_delivery(conn, steering_id)
+        assert row["priority"] == "p1"
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
+    turn_id = message_deliveries.new_turn_id()
+    attempt_id = message_deliveries.new_attempt_id()
+    with engine.begin() as conn:
+        message_deliveries.insert_turn(
+            conn, turn_id=turn_id, session_id=session_id, initial_delivery_id=initial_id,
+            state="active", backend="codex",
+        )
+        claimed = message_deliveries.open_steer_attempt_batch(
+            conn, deliveries=[message_deliveries.get_delivery(conn, steering_id)], turn_id=turn_id,
+            attempt_id=attempt_id, expected_native_turn_id="native-1",
+        )
+    # The member's authority is revoked between the send and the native write.
+    monkeypatch.setattr(
+        SessionTurnManager, "_remote_delivery_execution_denial",
+        staticmethod(lambda *_args, **_kwargs: "remote_chat_access_forbidden"),
+    )
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    native_write = AsyncMock()
+    monkeypatch.setattr(manager, "_steer", native_write)
+    result = asyncio.run(manager._dispatch_steer_batch(
+        "codex", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt_id, context=None,
+    ))
+    assert result.state == "retired"
+    native_write.assert_not_awaited()
