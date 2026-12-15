@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import sqlite3
+import sys
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -25,7 +28,7 @@ def test_invalidation_probe_uses_lightweight_readonly_connection_without_pool_ch
     read_only: bool,
 ) -> None:
     """File-backed probes open a cache_size=0, query_only, autocommit sqlite3 handle and never pin a pool slot."""
-    db_path = tmp_path / "probe #1?%20space.sqlite"
+    db_path = tmp_path / "probe #1 %20 space.sqlite"
     run_migrations(db_path)
     sqlite_db.dispose_cached_sqlite_engines(db_path)
 
@@ -85,6 +88,60 @@ def test_invalidation_probe_uses_lightweight_readonly_connection_without_pool_ch
     # Handle is cleanly released so the DB file can be deleted immediately.
     db_path.unlink()
     assert not db_path.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain '?'")
+@pytest.mark.parametrize("read_only", [False, True], ids=["rw", "ro"])
+def test_invalidation_probe_handles_literal_question_mark_in_posix_path(
+    tmp_path: Path,
+    read_only: bool,
+) -> None:
+    """Writable and read-only engines preserve literal '?' in POSIX paths without truncating URL.database."""
+    db_path = tmp_path / "probe #1?%20space.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    engine = sqlite_db.create_sqlite_engine(db_path, read_only=read_only)
+    writer = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+    try:
+        with sqlite_db.SqliteInvalidationProbe(engine) as probe:
+            assert engine.pool.checkedout() == 0
+            assert probe._raw_connection is not None
+            assert probe._connection is None
+            assert probe.has_external_write() is False
+
+            write_engine = writer if read_only else engine
+            with write_engine.begin() as conn:
+                conn.exec_driver_sql(
+                    "INSERT INTO state_meta (key, value_json, updated_at) "
+                    "VALUES ('probe_qmark_write', '1', '2026-12-15T00:00:00Z')"
+                )
+            assert probe.has_external_write() is True
+            assert probe.has_external_write() is False
+    finally:
+        writer.dispose()
+        engine.dispose()
+
+
+def test_unclosed_invalidation_probe_finalizer_closes_raw_handle_without_resource_warning(tmp_path: Path) -> None:
+    """Garbage-collecting an unclosed probe releases its raw sqlite3 handle without emitting ResourceWarning."""
+    db_path = tmp_path / "gc_probe.sqlite"
+    run_migrations(db_path)
+    engine = sqlite_db.create_sqlite_engine(db_path)
+    try:
+        probe = sqlite_db.SqliteInvalidationProbe(engine)
+        raw_conn = probe._raw_connection
+        assert raw_conn is not None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            del probe
+            gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert resource_warnings == []
+        with pytest.raises(sqlite3.ProgrammingError):
+            raw_conn.execute("PRAGMA data_version")
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("read_only", [False, True], ids=["rw", "ro"])

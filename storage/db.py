@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
@@ -153,7 +154,7 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
     # error all survive, which is what a diagnostic actually needs.
     url = (
         URL.create("sqlite", database=path.as_uri(), query={"mode": "ro", "uri": "true"})
-        if read_only else sqlite_url(path)
+        if read_only else URL.create("sqlite", database=str(path))
     )
     # Every connection is a ``CensusConnection`` so the loop-writer census (#2710)
     # can time a loop transaction to the end of SQLite's own commit.
@@ -593,6 +594,13 @@ def _sqlite_probe_file_path(engine: Engine) -> Path | None:
     return resolved
 
 
+def _close_probe_handle(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 class SqliteInvalidationProbe:
     """Detect external SQLite writes with PRAGMA data_version.
 
@@ -609,6 +617,7 @@ class SqliteInvalidationProbe:
         self._closed = False
         self._raw_connection: sqlite3.Connection | None = None
         self._connection = None
+        self._finalizer: weakref.finalize | None = None
 
         probe_path = _sqlite_probe_file_path(engine)
         if probe_path is not None:
@@ -635,6 +644,7 @@ class SqliteInvalidationProbe:
                     self._closed = True
                     raw_conn.close()
                     raise
+                self._finalizer = weakref.finalize(self, _close_probe_handle, raw_conn)
                 return
 
         conn = engine.connect()
@@ -646,6 +656,7 @@ class SqliteInvalidationProbe:
             self._closed = True
             conn.close()
             raise
+        self._finalizer = weakref.finalize(self, _close_probe_handle, conn)
 
     def _read_data_version(self) -> int:
         if self._raw_connection is not None:
@@ -672,6 +683,9 @@ class SqliteInvalidationProbe:
             if self._closed:
                 return
             self._closed = True
+            finalizer, self._finalizer = self._finalizer, None
+            if finalizer is not None:
+                finalizer.detach()
             raw_conn, self._raw_connection = self._raw_connection, None
             conn, self._connection = self._connection, None
             if raw_conn is not None:
