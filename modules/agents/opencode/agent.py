@@ -13,6 +13,7 @@ import asyncio
 from contextlib import asynccontextmanager, nullcontext
 import logging
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -3672,7 +3673,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                         not effective_start_attempt_found
                                         and v1_start_text
                                         and post_baseline_users
-                                        and post_baseline_users[0][1] == v1_start_text.strip()
+                                        and self._matches_rendered_dispatch_text(
+                                            post_baseline_users[0][1],
+                                            v1_start_text,
+                                        )
                                     ):
                                         effective_start_attempt_found = True
                                     # Row 0 belongs to the initial start; accepted steers
@@ -4350,32 +4354,58 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
         await run_owned_in_thread(self.sessions.remove_active_poll, session_id)
 
-    @staticmethod
-    def _strip_rendered_input_prefix(rendered: str) -> str:
-        """Strip structured header lines prepended by ``InputMetadata.render``."""
-        lines = rendered.splitlines()
-        idx = 0
-        while idx < len(lines):
-            line = lines[idx]
-            if (
-                (line.startswith("[Now: ") and line.endswith("]"))
-                or (line.startswith("[Source: ") and line.endswith("]"))
-                or (line.startswith("[Harness: ") and line.endswith("]"))
-                or (line.startswith("[Voice") and line.endswith("]"))
-                or (line.startswith("[") and "<" in line and line.endswith(">]"))
-            ):
-                idx += 1
-                continue
-            break
-        return "\n".join(lines[idx:]).strip()
+    _NOW_HEADER_RE = re.compile(r"^\[Now: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[^\]]*\]$")
+    _SENDER_HEADER_RE = re.compile(r"^\[[^\[\]\n]*<[^<>\[\]\n]+>\]$")
+    _SOURCE_HEADER_RE = re.compile(r"^\[Source: [^\[\]\n]+\]$")
 
     @classmethod
+    def _matches_rendered_dispatch_text(cls, rendered: str, needle: str) -> bool:
+        """Match native user text against durable dispatch_text, stripping only
+        ordered ``AgentInputMetadata.render`` headers without discarding literal body lines."""
+        target = needle.strip()
+        text = rendered.strip()
+        if not target or not text:
+            return False
+        if text == target:
+            return True
+        from core.agent_input import HARNESS_MARKER, VOICE_INPUT_LINE
+
+        lines = text.splitlines()
+        idx = 0
+        if (
+            idx < len(lines)
+            and lines[idx].startswith(f"{HARNESS_MARKER} ")
+            and lines[idx].endswith("]")
+        ):
+            idx += 1
+            while idx < len(lines) and lines[idx].startswith("[") and lines[idx].endswith("]"):
+                if "\n".join(lines[idx:]).strip() == target:
+                    return True
+                idx += 1
+        if idx < len(lines) and cls._NOW_HEADER_RE.match(lines[idx]):
+            idx += 1
+            if "\n".join(lines[idx:]).strip() == target:
+                return True
+        if idx < len(lines) and cls._SENDER_HEADER_RE.match(lines[idx]):
+            idx += 1
+            if "\n".join(lines[idx:]).strip() == target:
+                return True
+        if idx < len(lines) and lines[idx] == VOICE_INPUT_LINE:
+            idx += 1
+            if "\n".join(lines[idx:]).strip() == target:
+                return True
+        if idx < len(lines) and cls._SOURCE_HEADER_RE.match(lines[idx]):
+            idx += 1
+            if "\n".join(lines[idx:]).strip() == target:
+                return True
+        return False
+
+    @staticmethod
     def _post_baseline_user_rows(
-        cls,
         candidate_messages: list[Dict[str, Any]],
         baseline_ids: set[str] | None,
     ) -> list[tuple[str, str]]:
-        """Return chronological ``(msg_id, stripped_body_text)`` for post-baseline user rows."""
+        """Return chronological ``(msg_id, stripped_rendered_text)`` for post-baseline user rows."""
         excluded = baseline_ids or set()
         rows: list[tuple[str, str]] = []
         for message in candidate_messages:
@@ -4393,7 +4423,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 for part in parts
                 if isinstance(part, dict) and part.get("type") == "text"
             ).strip()
-            rows.append((msg_id, cls._strip_rendered_input_prefix(rendered)))
+            rows.append((msg_id, rendered))
         return rows
 
     async def _reconcile_readonly_steer_attempts(
@@ -4607,10 +4637,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         messages, baseline_stop_ids
                     )
                     # Match at most one distinct unclaimed post-start user row by
-                    # exact text in chronological order (no suffix match, no reuse).
+                    # exact body (stripping only ordered render headers, no suffix/reuse).
                     matched_idx: int | None = None
                     for idx in range(cross_version_user_cursor, len(post_users)):
-                        if post_users[idx][1] == needle:
+                        if self._matches_rendered_dispatch_text(post_users[idx][1], needle):
                             matched_idx = idx
                             break
                     if matched_idx is not None:

@@ -4153,6 +4153,17 @@ def test_r3_v1_on_v2_merged_deliveries_and_now_prefix_match_without_replay_or_we
     rendered_acc = meta.render("batch A1\nbatch A2", cfg)
     rendered_unres = meta.render("line one\nline two", cfg)
     assert rendered_unres.startswith("[Now: ")
+    # Also verify literal author text starting with [Source: ...] is preserved verbatim.
+    from modules.agents.opencode.agent import OpenCodeAgent
+
+    literal_source = "[Source: Slack]\nplease keep this"
+    assert OpenCodeAgent._matches_rendered_dispatch_text(literal_source, literal_source) is True
+    assert OpenCodeAgent._matches_rendered_dispatch_text(
+        meta.render(literal_source, cfg), literal_source
+    ) is True
+    assert OpenCodeAgent._matches_rendered_dispatch_text(
+        meta.render("不要继续", cfg), "继续"
+    ) is False
 
     rows_desc = [
         {
@@ -4441,89 +4452,113 @@ def test_r3_stalled_poll_read_does_not_hold_state_lock_and_v2_control_calls_boun
 
 
 def test_r3_steering_publication_fenced_against_inflight_stop_prevents_racing_steer() -> None:
-    """Contract: Publishing _steering_states acquires _PromptDispatchFence.lock so
-    a racing steer cannot observe a newly published steering owner while Stop is
-    awaiting abort_session:
-    - When abort_session succeeds, fence.stopped=True blocks publication -> task cancels,
-      _steering_states stays empty, no steer can submit across the interrupt.
-    - When abort_session is declined (False), Stop refuses and publication proceeds
-      normally once the fence lock is released.
+    """Contract: Real _run_turn publication of _steering_states is fenced by
+    _PromptDispatchFence.lock against an in-flight handle_stop / abort_session:
+    - While abort_session is in flight right after prompt_async returns, _run_turn
+      cannot publish _steering_states and a racing steer_active_turn cannot submit.
+    - When abort_session returns True, Stop succeeds and _steering_states is never
+      published.
+    - When abort_session returns False, Stop refuses and _run_turn proceeds to
+      publish _steering_states and enter the poll loop normally.
 
     Regression: Publishing _steering_states without acquiring dispatch_fence.lock
-    allowed a concurrent steer to slip in during an in-flight abort_session and leave
-    an orphaned native run after STOPPED.
-    Gap: Existing fence tests did not cover publication racing an in-flight abort.
+    allowed _run_turn to expose the steering owner during abort_session and let a
+    racing steer submit across the interrupt.
+    Gap: Prior test mocked publication instead of exercising real _run_turn.
     """
-    from modules.agents.opencode.agent import (
-        OpenCodeAgent,
-        _OpenCodeSteerState,
-        _PromptDispatchFence,
+    import threading
+    from core.services.agent_steering import (
+        ActiveSteerTarget,
+        SteerOutcome,
+        SteerRequest,
+    )
+    from tests.test_opencode_stop_receipt import (
+        _BlockingPollLoop,
+        _StubOpenCodeServer,
+        _process_message_agent,
+        _process_message_request,
     )
 
     async def _run() -> None:
         for abort_ok in (True, False):
-            agent = object.__new__(OpenCodeAgent)
-            agent._steering_states = {}
-            agent._prompt_dispatch_fences = {}
-            agent._user_stopped_sessions = set()
-            agent._session_generations = {}
+            server = _StubOpenCodeServer()
+            poll_loop = _BlockingPollLoop()
+            agent = _process_message_agent(server, poll_loop)
+            loop = asyncio.get_running_loop()
+
+            after_prompt = asyncio.Event()
+            release_after_prompt = threading.Event()
             abort_entered = asyncio.Event()
             release_abort = asyncio.Event()
+            steer_submitted: list[str] = []
 
-            class _Server:
-                async def abort_session(self, _sid: str, _dir: str) -> bool:
-                    abort_entered.set()
-                    await release_abort.wait()
-                    return abort_ok
+            def _blocking_update_active_poll_state(*_args: Any, **_kwargs: Any) -> None:
+                loop.call_soon_threadsafe(after_prompt.set)
+                release_after_prompt.wait(timeout=5)
 
-            agent._session_generations["ses_pub"] = _Server()
+            agent.sessions.update_active_poll_state = _blocking_update_active_poll_state
 
-            async def _publish_turn() -> str:
-                fence = _PromptDispatchFence(task=asyncio.current_task(), dispatched=True)
-                agent._prompt_dispatch_fences["ses_pub"] = fence
-                await abort_entered.wait()
-                # Attempt to publish _steering_states while Stop holds fence.lock during abort.
-                async with fence.lock:
-                    if fence.stopped:
-                        raise asyncio.CancelledError()
-                    agent._steering_states["ses_pub"] = _OpenCodeSteerState(
-                        task=asyncio.current_task(),
-                        base_session_id="ses_pub",
-                        target_session_id="ses_pub",
-                        logical_turn_id="turn_pub",
-                        native_session_id="oc_pub",
-                        directory="/tmp",
-                        agent=None,
-                        model=None,
-                        reasoning_effort=None,
-                        system=None,
-                        baseline_message_ids=set(),
-                        generation=agent._session_generations["ses_pub"],
-                    )
-                    agent._prompt_dispatch_fences.pop("ses_pub", None)
-                return "published"
+            async def _blocking_abort(sid: str, directory: str) -> bool:
+                server.aborted.append((sid, directory))
+                abort_entered.set()
+                await release_abort.wait()
+                return abort_ok
 
-            task = asyncio.create_task(_publish_turn())
-            await asyncio.sleep(0.01)
-            stop_task = asyncio.create_task(
-                agent._abort_active_request(
-                    "ses_pub", task, ("oc_pub", "/tmp", "k"), explicit_stop=True
-                )
+            async def _record_steer_prompt(*args: Any, **kwargs: Any) -> None:
+                if kwargs.get("is_steer"):
+                    steer_submitted.append(str(kwargs.get("text") or ""))
+                await _StubOpenCodeServer.prompt_async(server, *args, **kwargs)
+
+            server.abort_session = _blocking_abort  # type: ignore[method-assign]
+            server.prompt_async = _record_steer_prompt  # type: ignore[method-assign]
+
+            msg_req = _process_message_request()
+            msg_task = asyncio.create_task(agent.handle_message(msg_req))
+            await asyncio.wait_for(after_prompt.wait(), timeout=5)
+
+            stop_req = _process_message_request()
+            stop_task = asyncio.create_task(agent.handle_stop(stop_req))
+            await asyncio.wait_for(abort_entered.wait(), timeout=5)
+
+            # Release _run_turn so it hits real _steering_states publication while abort is in flight.
+            base_sid = msg_req.base_session_id
+            release_after_prompt.set()
+            await asyncio.sleep(0.05)
+            assert base_sid not in agent._steering_states
+            steer_res = await agent.steer_active_turn(
+                SteerRequest(
+                    target_session_id=base_sid,
+                    expected_logical_turn_id="turn_1",
+                    expected_native_turn_id=f"opencode:oc-session:{getattr(server, 'generation_id', 'gen')}",
+                    text="racing steer",
+                    attempt_id="atm_" + ("ee" * 16),
+                ),
+                ActiveSteerTarget(
+                    runtime_key=base_sid,
+                    logical_turn_id="turn_1",
+                    context=msg_req.context,
+                    agent_request=msg_req,
+                    agent=agent,
+                ),
             )
-            await abort_entered.wait()
-            await asyncio.sleep(0.02)
-            # While Stop is awaiting abort_session, steering owner MUST NOT be visible!
-            assert "ses_pub" not in agent._steering_states
+            assert steer_res.outcome is SteerOutcome.NOT_ACTIVE
+            assert steer_submitted == []
+
             release_abort.set()
             stopped = await stop_task
             if abort_ok:
                 assert stopped is True
-                assert "ses_pub" not in agent._steering_states
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+                assert base_sid not in agent._steering_states
+                await asyncio.wait_for(msg_task, timeout=5)
             else:
                 assert stopped is False
-                assert await task == "published"
-                assert "ses_pub" in agent._steering_states
+                assert stop_req.stop_failure_reason == "refused"
+                await asyncio.wait_for(poll_loop.entered.wait(), timeout=5)
+                assert base_sid in agent._steering_states
+                msg_task.cancel()
+                try:
+                    await asyncio.wait_for(msg_task, timeout=5)
+                except asyncio.CancelledError:
+                    pass
 
     asyncio.run(_run())
