@@ -45,8 +45,9 @@ const base = { status: 'shipped' as const, route: chatRoute() };
 const designFrames = frames([
   { ...base, ...DESKTOP, name: 'desktop-running', title: '桌面 · 这一轮还在跑：显示「发送中…」，什么都不用做', fixtures: running, render: chatDesktop },
   { ...base, ...DESKTOP, name: 'desktop-ended', title: '桌面 · 这一轮结束了、仍未确认送达：再发一次，或删除', fixtures: ended(), render: chatDesktop },
-  { ...base, ...DESKTOP, name: 'desktop-ended-files', title: '桌面 · 带附件', fixtures: ended([withFile]), render: chatDesktop },
+  { ...base, ...DESKTOP, name: 'desktop-ended-files', title: '桌面 · 带附件：附件在话下面，状态在最后', fixtures: ended([withFile]), render: chatDesktop },
   { ...base, ...PHONE, name: 'phone-running', title: '手机 · 这一轮还在跑：显示「发送中…」，什么都不用做', fixtures: running, render: chatPhone },
+  { ...base, ...PHONE, name: 'phone-ended-files', title: '手机 · 带附件：附件在话下面，状态在最后', fixtures: ended([withFile]), render: chatPhone },
   { ...base, ...PHONE, name: 'phone-ended', title: '手机 · 这一轮结束了、仍未确认送达：再发一次，或删除', fixtures: ended(), render: chatPhone },
 ]);
 

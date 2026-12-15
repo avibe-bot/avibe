@@ -67,18 +67,29 @@ const SteerRow: React.FC<{
       >
         {words}
       </p>
+      {attachments.length > 0 && (
+        <div className="col-span-2 flex flex-wrap items-center gap-2 md:col-span-1 md:col-start-1 md:row-start-2">
+          <QueuedAttachmentGroup
+            attachments={attachments}
+            expanded={attachmentsOpen}
+            onToggle={() => setAttachmentsOpen((v) => !v)}
+            onFocusEscape={() => textRef.current?.focus()}
+          />
+          {attachmentsOpen && <QueuedAttachmentSheet attachments={attachments} />}
+        </div>
+      )}
       {ended ? (
-        <span role="status" className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:col-start-1 md:row-start-2 md:text-[11.5px]">
+        <span role="status" className={clsx('flex min-w-0 items-center gap-1.5 text-[12.5px] text-gold-ink md:col-start-1 md:text-[11.5px]', attachments.length > 0 ? 'md:row-start-3' : 'md:row-start-2')}>
           <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-gold shadow-glow-dot-gold" />
           <span className="min-w-0">{t('chat.queue.unconfirmed.status')}</span>
         </span>
       ) : (
-        <span role="status" className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted md:col-start-1 md:row-start-2 md:text-[11.5px]">
+        <span role="status" className={clsx('flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted md:col-start-1 md:text-[11.5px]', attachments.length > 0 ? 'md:row-start-3' : 'md:row-start-2')}>
           <Loader2 aria-hidden className="size-3 shrink-0 animate-spin" />
           <span className="min-w-0">{t('chat.pendingSend.sending')}</span>
         </span>
       )}
-      {ended && <span className="flex shrink-0 items-center gap-1 md:col-start-2 md:row-span-2 md:row-start-1">
+      {ended && <span className={clsx('flex shrink-0 items-center gap-1 md:col-start-2 md:row-start-1', attachments.length > 0 ? 'md:row-span-3' : 'md:row-span-2')}>
         <Button
           type="button"
           variant="text"
@@ -102,17 +113,6 @@ const SteerRow: React.FC<{
           <Trash2 className="size-3.5" aria-hidden="true" />
         </Button>
       </span>}
-      {attachments.length > 0 && (
-        <div className="col-span-2 flex flex-wrap items-center gap-2">
-          <QueuedAttachmentGroup
-            attachments={attachments}
-            expanded={attachmentsOpen}
-            onToggle={() => setAttachmentsOpen((v) => !v)}
-            onFocusEscape={() => textRef.current?.focus()}
-          />
-          {attachmentsOpen && <QueuedAttachmentSheet attachments={attachments} />}
-        </div>
-      )}
     </div>
   );
 };
