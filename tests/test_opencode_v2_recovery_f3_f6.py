@@ -4562,3 +4562,335 @@ def test_r3_steering_publication_fenced_against_inflight_stop_prevents_racing_st
                     pass
 
     asyncio.run(_run())
+
+
+def test_r3_migrated_v1_to_v2_correlates_start_and_merged_steer_with_attachments_and_rejects_mismatch(
+    managers,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contract: Migrated V1->V2 start and merged steer correlation reconstructs
+    `message_with_files` attachment context from durable delivery attachment tokens
+    so consumed attachment-bearing turns reconcile ACCEPTED (no stale UNKNOWN),
+    while differing attachments with the same body text never falsely match.
+
+    Regression: read_turn_dispatch_texts_async returned bare text without
+    `[User Attachments]`, leaving valid attachment-bearing V1->V2 steers/starts
+    stuck in UNKNOWN (or falsely matching differing attachments if stripped).
+    Gap: No existing test exercised attachment-bearing V1->V2 restore correlation.
+    """
+    from sqlalchemy import update
+    from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+    from modules.agents.base import AgentInputMetadata, message_with_files
+    from storage import media_service
+    from storage import message_deliveries as delivery_store
+    from storage.models import agent_sessions
+
+    session_turns, _other, engine, _engine_b, _starts = managers
+    session_id = "ses_fsm"
+
+    f_start = tmp_path / "start.png"
+    f_steer_a = tmp_path / "steer_a.png"
+    f_steer_b = tmp_path / "steer_b.png"
+    f_start.write_bytes(b"png-start")
+    f_steer_a.write_bytes(b"png-steer-a")
+    f_steer_b.write_bytes(b"png-steer-b")
+
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == session_id)
+            .values(agent_name="opencode", agent_backend="opencode", workdir=str(tmp_path))
+        )
+        tok_start = media_service.register(
+            conn,
+            scope_id=None,
+            session_id=session_id,
+            kind="image",
+            source="user_upload",
+            local_path=str(f_start),
+            file_name="start.png",
+            content_type="image/png",
+        )
+        tok_steer_a = media_service.register(
+            conn,
+            scope_id=None,
+            session_id=session_id,
+            kind="image",
+            source="user_upload",
+            local_path=str(f_steer_a),
+            file_name="steer_a.png",
+            content_type="image/png",
+        )
+        tok_steer_b = media_service.register(
+            conn,
+            scope_id=None,
+            session_id=session_id,
+            kind="image",
+            source="user_upload",
+            local_path=str(f_steer_b),
+            file_name="steer_b.png",
+            content_type="image/png",
+        )
+        start_files = tuple(
+            file_attachments_from_specs(
+                resolve_attachment_specs(conn, session_id=session_id, attachments=[{"token": tok_start}])
+            )
+            or ()
+        )
+        steer_ab_files = tuple(
+            file_attachments_from_specs(
+                resolve_attachment_specs(
+                    conn,
+                    session_id=session_id,
+                    attachments=[{"token": tok_steer_a}, {"token": tok_steer_b}],
+                )
+            )
+            or ()
+        )
+        steer_a_files = tuple(
+            file_attachments_from_specs(
+                resolve_attachment_specs(conn, session_id=session_id, attachments=[{"token": tok_steer_a}])
+            )
+            or ()
+        )
+
+    # Case 1: Start with attachment + merged 2-delivery steer with attachments -> exact match & settle.
+    turn_id_1 = "turn_r3_attach_ok"
+    oc_sid_1 = "oc_r3_attach_ok"
+    steer_aid_1 = "atm_" + ("91" * 16)
+    with engine.begin() as conn:
+        init_del_1 = delivery_store.insert_delivery(
+            conn,
+            delivery_id="del_init_att_1",
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=delivery_store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="human",
+                text="check this",
+                content={"attachments": [{"token": tok_start}]},
+            ),
+            dispatch_text="check this",
+        )
+        assert session_turns._claim_start_batch(
+            conn,
+            owner=SimpleNamespace(
+                session_id=session_id,
+                backend="opencode",
+                session_anchor=session_id,
+                workdir=str(tmp_path),
+                admitted=True,
+                identity=None,
+            ),
+            turn_id=turn_id_1,
+            session_id=session_id,
+            backend="opencode",
+            deliveries=[init_del_1],
+            dispatch_text="check this",
+        ) is not None
+        t1 = delivery_store.get_turn(conn, turn_id_1)
+        assert t1 is not None
+        start_aid_1 = str(t1["start_attempt_id"])
+        for did, body, tok in (
+            ("del_steer_att_1a", "part one", tok_steer_a),
+            ("del_steer_att_1b", "part two", tok_steer_b),
+        ):
+            delivery_store.insert_delivery(
+                conn,
+                delivery_id=did,
+                session_id=session_id,
+                priority="p3",
+                state="reconciling_steer",
+                snapshot=delivery_store.message_snapshot(
+                    scope_id=None,
+                    session_id=session_id,
+                    platform="avibe",
+                    author="user",
+                    source="human",
+                    text=body,
+                    content={"attachments": [{"token": tok}]},
+                ),
+                dispatch_text=body,
+                current_attempt_id=steer_aid_1,
+                current_attempt_kind="steer",
+                current_target_turn_id=turn_id_1,
+                current_expected_native_turn_id=f"opencode:{oc_sid_1}:ocg_dead_v1_att_1",
+            )
+
+    cfg = SimpleNamespace(include_time_info=True, include_user_info=False)
+    meta = AgentInputMetadata(workbench_owner=True)
+    rendered_start = meta.render(message_with_files("check this", start_files), cfg)
+    rendered_merged_steer = meta.render(message_with_files("part one\npart two", steer_ab_files), cfg)
+    rows_ok_desc = [
+        {
+            "id": "msg_att_asst_1",
+            "type": "assistant",
+            "finish": "stop",
+            "time": {"created": 2005, "completed": 2006},
+            "content": [{"type": "text", "text": "ATTACH_REPLY"}],
+        },
+        {"id": "msg_att_steer_1", "type": "user", "time": {"created": 2002}, "text": rendered_merged_steer},
+        {"id": "msg_att_init_1", "type": "user", "time": {"created": 2000}, "text": rendered_start},
+    ]
+
+    async def _run() -> None:
+        routes_1 = [
+            ("GET", f"/api/session/{oc_sid_1}/message", lambda _r: web.json_response({"data": rows_ok_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", f"/api/session/{oc_sid_1}/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes_1, generation_id="ocg_v2_att_1") as client1:
+            poll1 = _make_poll(
+                opencode_session_id=oc_sid_1,
+                base_session_id=session_id,
+                generation_id="ocg_dead_v1_att_1",
+                attempt_id=start_aid_1,
+                logical_turn_id=turn_id_1,
+            )
+            poll1.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            h1 = _build_restore_harness({oc_sid_1: poll1}, client1, monkeypatch)
+            h1.agent.controller.session_turns = session_turns
+            session_turns.controller._session_id_from_context = (
+                lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
+            )
+
+            async def _emit_and_complete(_ctx, txt, **kw):
+                h1.results_emitted.append((txt, kw))
+                session_turns._terminalize_durable_turn(
+                    turn_id_1,
+                    "completed",
+                    settled_by="terminal_result",
+                    evidence_kind="terminal_result",
+                    evidence={"test": True},
+                )
+
+            h1.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
+
+            assert await h1.agent.restore_active_polls() == 0
+            assert h1.removed == [oc_sid_1]
+            assert [txt for txt, _ in h1.results_emitted] == ["ATTACH_REPLY"]
+            assert h1.failures_emitted == []
+            with engine.connect() as conn:
+                i1 = delivery_store.get_delivery(conn, "del_init_att_1")
+                s1a = delivery_store.get_delivery(conn, "del_steer_att_1a")
+                s1b = delivery_store.get_delivery(conn, "del_steer_att_1b")
+            assert i1 is not None and i1["state"] == "accepted"
+            assert s1a is not None and s1a["state"] == "accepted"
+            assert s1b is not None and s1b["state"] == "accepted"
+
+        # Case 2: Same body text but differing attachment -> must NOT falsely match (stays UNKNOWN).
+        turn_id_2 = "turn_r3_attach_mismatch"
+        oc_sid_2 = "oc_r3_attach_mismatch"
+        steer_aid_2 = "atm_" + ("92" * 16)
+        with engine.begin() as conn:
+            init_del_2 = delivery_store.insert_delivery(
+                conn,
+                delivery_id="del_init_att_2",
+                session_id=session_id,
+                priority="p3",
+                state="queued",
+                snapshot=delivery_store.message_snapshot(
+                    scope_id=None,
+                    session_id=session_id,
+                    platform="avibe",
+                    author="user",
+                    source="human",
+                    text="start plain",
+                ),
+                dispatch_text="start plain",
+            )
+            assert session_turns._claim_start_batch(
+                conn,
+                owner=SimpleNamespace(
+                    session_id=session_id,
+                    backend="opencode",
+                    session_anchor=session_id,
+                    workdir=str(tmp_path),
+                    admitted=True,
+                    identity=None,
+                ),
+                turn_id=turn_id_2,
+                session_id=session_id,
+                backend="opencode",
+                deliveries=[init_del_2],
+                dispatch_text="start plain",
+            ) is not None
+            t2 = delivery_store.get_turn(conn, turn_id_2)
+            assert t2 is not None
+            start_aid_2 = str(t2["start_attempt_id"])
+            # Pending steer carries steer_b.png, while history only has steer_a.png with same body!
+            delivery_store.insert_delivery(
+                conn,
+                delivery_id="del_steer_att_2",
+                session_id=session_id,
+                priority="p3",
+                state="reconciling_steer",
+                snapshot=delivery_store.message_snapshot(
+                    scope_id=None,
+                    session_id=session_id,
+                    platform="avibe",
+                    author="user",
+                    source="human",
+                    text="same caption",
+                    content={"attachments": [{"token": tok_steer_b}]},
+                ),
+                dispatch_text="same caption",
+                current_attempt_id=steer_aid_2,
+                current_attempt_kind="steer",
+                current_target_turn_id=turn_id_2,
+                current_expected_native_turn_id=f"opencode:{oc_sid_2}:ocg_dead_v1_att_2",
+            )
+
+        rows_mismatch_desc = [
+            {
+                "id": "msg_att_asst_2",
+                "type": "assistant",
+                "finish": "stop",
+                "time": {"created": 2005, "completed": 2006},
+                "content": [{"type": "text", "text": "WRONG_ATTACHMENT_REPLY"}],
+            },
+            {
+                "id": "msg_att_steer_2_other",
+                "type": "user",
+                "time": {"created": 2002},
+                "text": message_with_files("same caption", steer_a_files),
+            },
+            {"id": "msg_att_init_2", "type": "user", "time": {"created": 2000}, "text": "start plain"},
+        ]
+        routes_2 = [
+            ("GET", f"/api/session/{oc_sid_2}/message", lambda _r: web.json_response({"data": rows_mismatch_desc, "cursor": {}})),
+            ("GET", "/api/session/active", lambda _r: web.json_response({"data": {}})),
+            ("GET", f"/api/session/{oc_sid_2}/inbox", lambda _r: web.json_response({"data": []})),
+        ]
+        async with _loopback_v2_client(routes_2, generation_id="ocg_v2_att_2") as client2:
+            poll2 = _make_poll(
+                opencode_session_id=oc_sid_2,
+                base_session_id=session_id,
+                generation_id="ocg_dead_v1_att_2",
+                attempt_id=start_aid_2,
+                logical_turn_id=turn_id_2,
+            )
+            poll2.processing_indicator["opencode_protocol"] = PROTOCOL_V1
+            h2 = _build_restore_harness({oc_sid_2: poll2}, client2, monkeypatch)
+            h2.agent.controller.session_turns = session_turns
+            assert await h2.agent._reconcile_readonly_start_acceptance(
+                poll2,
+                logical_turn_id=turn_id_2,
+                start_attempt_id=start_aid_2,
+                start_attempt_found=True,
+            )
+            assert await h2.agent.restore_active_polls() == 0
+            # Differing attachment MUST NOT falsely match or replay or complete.
+            assert h2.removed == []
+            assert oc_sid_2 in h2.agent._polls_awaiting_restore
+            assert h2.results_emitted == []
+            with engine.connect() as conn:
+                s2 = delivery_store.get_delivery(conn, "del_steer_att_2")
+            assert s2 is not None and s2["state"] == "reconciling_steer"
+
+    asyncio.run(_run())

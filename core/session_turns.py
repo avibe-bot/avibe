@@ -9484,13 +9484,47 @@ class SessionTurnManager:
         def _query() -> tuple[str | None, int, dict[str, str]]:
             if not self._durable_schema_available():
                 return None, 0, {}
+            from core.workbench_media import file_attachments_from_specs, resolve_attachment_specs
+            from modules.agents.base import message_with_files
+
+            def _render_with_attachments(
+                conn: Any,
+                session_id: str,
+                base_text: str,
+                rows: list[dict[str, Any]],
+            ) -> str | None:
+                attachments = [
+                    attachment
+                    for row in rows
+                    for attachment in (
+                        (delivery_store.delivery_payload(row).get("content") or {}).get("attachments")
+                        or []
+                    )
+                ]
+                if not attachments:
+                    return base_text.strip() or None
+                specs = resolve_attachment_specs(
+                    conn, session_id=session_id, attachments=attachments
+                )
+                files = tuple(file_attachments_from_specs(specs) or ())
+                if len(files) != len(attachments):
+                    # Cannot reconstruct complete attachment context; never fall back
+                    # to bare text that could match a different attachment.
+                    return None
+                return message_with_files(base_text, files).strip() or None
+
             with self._sqlite_engine().connect() as conn:
                 turn = delivery_store.get_turn(conn, turn_id)
-                start_text = (
-                    str(turn.get("dispatch_text") or "").strip() or None
-                    if turn is not None
-                    else None
-                )
+                start_text: str | None = None
+                if turn is not None:
+                    raw_start = str(turn.get("dispatch_text") or "")
+                    init_rows = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                    start_text = _render_with_attachments(
+                        conn,
+                        str(turn.get("session_id") or ""),
+                        raw_start,
+                        init_rows,
+                    )
                 accepted_rows = conn.execute(
                     select(
                         delivery_rows.c.message_id,
@@ -9533,16 +9567,22 @@ class SessionTurnManager:
                         .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
                     ).mappings().all()
                 ]
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for row in steer_rows:
-                norm_aid = str(row.get("current_attempt_id") or "").strip()
-                if norm_aid:
-                    grouped.setdefault(norm_aid, []).append(row)
-            steer_texts: dict[str, str] = {}
-            for aid, segment in grouped.items():
-                merged = _segment_dispatch_text(segment).strip()
-                if merged:
-                    steer_texts[aid] = merged
+                grouped: dict[str, list[dict[str, Any]]] = {}
+                for row in steer_rows:
+                    norm_aid = str(row.get("current_attempt_id") or "").strip()
+                    if norm_aid:
+                        grouped.setdefault(norm_aid, []).append(row)
+                steer_texts: dict[str, str] = {}
+                for aid, segment in grouped.items():
+                    merged = _segment_dispatch_text(segment)
+                    rendered = _render_with_attachments(
+                        conn,
+                        str(segment[0].get("session_id") or ""),
+                        merged,
+                        segment,
+                    )
+                    if rendered:
+                        steer_texts[aid] = rendered
             return start_text, len(accepted_attempt_keys), steer_texts
 
         return await asyncio.to_thread(_query)
