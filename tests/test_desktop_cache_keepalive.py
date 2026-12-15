@@ -426,7 +426,8 @@ def test_warmup_maintenance_retries_failures_and_prunes_only_owned_namespaces():
     retry_run = next(step for step in retry["steps"] if step.get("name") == "Retry the unsigned master warm-up")
     assert "workflow run desktop-package.yml" in retry_run["run"]
     assert "--field warmup=true" in retry_run["run"]
-    prune_run = document["jobs"]["prune-desktop-caches"]["steps"][0]["run"]
+    prune_step = document["jobs"]["prune-desktop-caches"]["steps"][0]
+    prune_run = prune_step["run"]
     for prefix in (
         "cua-driver-aarch64-apple-darwin-",
         "cua-driver-x86_64-apple-darwin-",
@@ -443,6 +444,9 @@ def test_warmup_maintenance_retries_failures_and_prunes_only_owned_namespaces():
     assert "--all" not in prune_run
     assert "RELEASE_CACHE_BUDGET" in prune_run
     assert "10000000000" in prune_run
+    release_budget = int(prune_step["env"]["RELEASE_CACHE_BUDGET"])
+    assert release_budget == 2_000_000_000
+    assert release_budget < 10_000_000_000
 
 
 def test_pr_shell_cache_is_restore_only_and_cannot_create_pr_entries():

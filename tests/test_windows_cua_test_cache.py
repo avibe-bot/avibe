@@ -104,19 +104,26 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
         "}\n"
         "with Path(os.environ['FAKE_CARGO_LOG']).open('a', encoding='utf-8') as stream:\n"
         "    stream.write(json.dumps(record) + '\\n')\n"
-        "if args and args[0] == 'test' and '-p' in args:\n"
-        "    pkg = args[args.index('-p') + 1]\n"
-        "    target_name = pkg.replace('-', '_')\n"
+        "if args and args[0] == 'test':\n"
+        "    pkgs = [args[i + 1] for i, flag in enumerate(args[:-1]) if flag == '-p']\n"
         "    deps = Path(os.environ['CARGO_TARGET_DIR']) / 'debug' / 'deps'\n"
         "    deps.mkdir(parents=True, exist_ok=True)\n"
-        "    exe = deps / f'{target_name}-fake.exe'\n"
-        "    exe.write_bytes(b'fake-test-binary')\n"
-        "    print(json.dumps({\n"
-        "        'reason': 'compiler-artifact',\n"
-        "        'target': {'name': target_name, 'kind': ['lib']},\n"
-        "        'profile': {'test': True},\n"
-        "        'executable': str(exe),\n"
-        "    }))\n",
+        "    for pkg in pkgs:\n"
+        "        target_name = pkg.replace('-', '_')\n"
+        "        print(json.dumps({\n"
+        "            'reason': 'compiler-artifact',\n"
+        "            'target': {'name': target_name, 'kind': ['lib']},\n"
+        "            'profile': {'test': False},\n"
+        "            'executable': None,\n"
+        "        }))\n"
+        "        exe = deps / f'{target_name}-fake.exe'\n"
+        "        exe.write_bytes(b'fake-test-binary')\n"
+        "        print(json.dumps({\n"
+        "            'reason': 'compiler-artifact',\n"
+        "            'target': {'name': target_name, 'kind': ['lib']},\n"
+        "            'profile': {'test': True},\n"
+        "            'executable': str(exe),\n"
+        "        }))\n",
     )
     return repo, runner_copy, bin_dir, cargo_log
 
@@ -338,7 +345,7 @@ def test_windows_driver_source_rejects_invalid_cargo_target_dir(tmp_path):
 
 @pytest.mark.parametrize("use_external_target", [True, False])
 def test_windows_driver_source_scopes_cargo_env_and_preserves_external_target_dir(tmp_path, use_external_target):
-    """Behaviorally verifies Cargo subprocess env, parent env isolation, and finally cleanup."""
+    """Behaviorally verifies unified cargo test invocation, subprocess env, and finally cleanup."""
     pwsh = shutil.which("pwsh")
     if not pwsh:
         pytest.skip("PowerShell required to execute test-windows-driver-source.ps1")
@@ -384,31 +391,89 @@ def test_windows_driver_source_scopes_cargo_env_and_preserves_external_target_di
     assert not probe["parent_cargo_target_dir"]
 
     calls = [json.loads(line) for line in cargo_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert [call["args"][:4] for call in calls] == [
-        ["test", "--locked", "-p", "cua-driver-core"],
-        ["test", "--locked", "-p", "platform-windows"],
+    assert len(calls) == 1
+    assert calls[0]["args"] == [
+        "test",
+        "--locked",
+        "-p",
+        "cua-driver-core",
+        "-p",
+        "platform-windows",
+        "--lib",
+        "--no-run",
+        "--message-format=json",
     ]
     artifact_roots = list(runner_temp.glob("avibe-windows-driver-security-*"))
     assert len(artifact_roots) == 1
     artifact_root = artifact_roots[0]
     fatal_text = (artifact_root / "logs/fatal.txt").read_text(encoding="utf-8")
     assert "TEST_STOP_BEFORE_LOCAL_USER" in fatal_text
+    build_stdout = (artifact_root / "logs/build-security-tests.stdout").read_text(encoding="utf-8")
+    assert "cua_driver_core-fake.exe" in build_stdout
+    assert "platform_windows-fake.exe" in build_stdout
     assert not (artifact_root / "source-work").exists()
     assert not (artifact_root / "fixture").exists()
 
     if use_external_target:
         assert external_target.is_dir()
-        for call in calls:
-            assert Path(call["CARGO_TARGET_DIR"]).resolve() == external_target.resolve()
-            assert call["CARGO_PROFILE_TEST_DEBUG"] == "0"
-            assert call["CARGO_PROFILE_TEST_INCREMENTAL"] == "false"
+        assert (external_target / "debug/deps/cua_driver_core-fake.exe").is_file()
+        assert (external_target / "debug/deps/platform_windows-fake.exe").is_file()
+        assert Path(calls[0]["CARGO_TARGET_DIR"]).resolve() == external_target.resolve()
+        assert calls[0]["CARGO_PROFILE_TEST_DEBUG"] == "0"
+        assert calls[0]["CARGO_PROFILE_TEST_INCREMENTAL"] == "false"
     else:
-        for call in calls:
-            used_target = Path(call["CARGO_TARGET_DIR"])
-            assert used_target.is_relative_to(artifact_root / "source-work")
-            assert not used_target.exists()
-            assert call["CARGO_PROFILE_TEST_DEBUG"] is None
-            assert call["CARGO_PROFILE_TEST_INCREMENTAL"] is None
+        used_target = Path(calls[0]["CARGO_TARGET_DIR"])
+        assert used_target.is_relative_to(artifact_root / "source-work")
+        assert not used_target.exists()
+        assert calls[0]["CARGO_PROFILE_TEST_DEBUG"] is None
+        assert calls[0]["CARGO_PROFILE_TEST_INCREMENTAL"] is None
+
+
+def test_windows_driver_source_release_only_skips_security_test_cargo_build(tmp_path):
+    """SourceReleaseOnly must leave packages empty and skip the unified cargo test build."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell required to execute test-windows-driver-source.ps1")
+
+    repo, runner_copy, bin_dir, cargo_log = _stage_hermetic_runner_repo(tmp_path)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    probe_out = tmp_path / "probe-out.json"
+
+    wrapper = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "function New-LocalUser { throw 'TEST_STOP_BEFORE_LOCAL_USER' }\n"
+        "$caught = ''\n"
+        f"try {{ & '{runner_copy}' -SourceReleaseOnly }} catch {{ $caught = $_.Exception.Message }}\n"
+        "[ordered]@{\n"
+        "    caught = $caught\n"
+        f"}} | ConvertTo-Json -Compress | Set-Content -LiteralPath '{probe_out}' -Encoding UTF8\n"
+    )
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", wrapper],
+        cwd=repo,
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+            "RUNNER_OS": "Windows",
+            "RUNNER_TEMP": str(runner_temp),
+            "FAKE_CARGO_LOG": str(cargo_log),
+            "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    probe = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert probe["caught"]
+    artifact_roots = list(runner_temp.glob("avibe-windows-driver-security-*"))
+    assert len(artifact_roots) == 1
+    fatal_text = (artifact_roots[0] / "logs/fatal.txt").read_text(encoding="utf-8")
+    assert "TEST_STOP_BEFORE_LOCAL_USER" in fatal_text
+    assert not cargo_log.exists()
 
 
 def test_cargo_target_dir_reuses_external_deps_and_rebuilds_workspace_across_guids(tmp_path):
