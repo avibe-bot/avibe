@@ -542,6 +542,11 @@ def rehearse(env):
             raise NotesError("NOTES_REHEARSAL_OUT is only for local, non-tag rehearsals")
         if os.path.lexists(output) or not output.parent.is_dir() or output.resolve() == summary_path.resolve():
             raise NotesError("NOTES_REHEARSAL_OUT must be a new file separate from the step summary")
+    artifact = None
+    if env.get("GITHUB_ACTIONS") == "true" and not tag_run:
+        artifact = Path(env.get("RUNNER_TEMP", "")) / "rehearsal-notes.txt"
+        if not artifact.is_absolute() or not artifact.parent.is_dir() or os.path.lexists(artifact):
+            raise NotesError("Expected a fresh release notes artifact path in RUNNER_TEMP")
     selection = rehearsal_range(env)
     if selection is None:
         raise NotesError("Missing notes_range for release notes rehearsal")
@@ -562,16 +567,16 @@ def rehearse(env):
     counts = (f"Commits: {len(commits)}\nParts: {result.parts}\nAPI calls: {result.calls}\n"
               f"Accounted commits: {result.accounted}\nCharacters out: {len(result.body)}\n"
               f"Seconds: {monotonic() - started:.2f}\n")
+    if artifact:
+        # Upload only this fresh file, never the whole step summary or a caller-supplied path.
+        try:
+            with artifact.open("x", encoding="utf-8", newline="\n") as report:
+                report.write(counts + "\n" + result.body)
+        except OSError:
+            raise NotesError("Could not create the release notes rehearsal artifact") from None
     with summary_path.open("a", encoding="utf-8", newline="\n") as summary:
-        if env.get("GITHUB_ACTIONS") == "true" and not tag_run:
+        if artifact:
             summary.write(actions_rehearsal_summary(counts, result.body, 1_048_576 - summary.tell()))
-            # Upload only this fresh file, never the whole step summary or a caller-supplied path.
-            try:
-                artifact = Path(env["RUNNER_TEMP"]) / "rehearsal-notes.txt"
-                with artifact.open("x", encoding="utf-8", newline="\n") as report:
-                    report.write(counts + "\n" + result.body)
-            except (KeyError, OSError):
-                raise NotesError("Could not create the release notes rehearsal artifact") from None
         else:
             summary.write(counts)
     if output:

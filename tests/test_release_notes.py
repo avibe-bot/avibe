@@ -196,6 +196,24 @@ def test_actions_rehearsal_fences_notes_after_counts_and_bounds_summary(
         assert content.count("**Full Changelog**") == 2
 
 
+@pytest.mark.parametrize("temp", [None, "", "runner-temp", "missing", "existing", "symlink"])
+def test_actions_rehearsal_requires_fresh_runner_artifact_before_inference(monkeypatch, fake_api, rehearsal_repo, temp):
+    rehearsal_args(monkeypatch, rehearsal_repo, "v3.2.12..master")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    artifact = Path("runner-temp/rehearsal-notes.txt")
+    if temp is None:
+        monkeypatch.delenv("RUNNER_TEMP")
+    elif temp == "existing":
+        artifact.write_text("keep")
+    elif temp == "symlink":
+        artifact.symlink_to("other.txt")
+    else:
+        monkeypatch.setenv("RUNNER_TEMP", temp)
+    calls = fake_api(lambda _: pytest.fail("Refuse before inference"))
+    assert notes.main() == 1 and not calls
+    assert not Path("rehearsal-notes.txt").exists() and not Path("summary.md").exists()
+
+
 def test_nearly_full_summary_never_cuts_a_line_prefix_or_fence():
     for budget in range(256):
         text = notes.actions_rehearsal_summary("Counts\n", "中文\n" + "`" * 200, budget)
