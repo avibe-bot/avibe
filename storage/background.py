@@ -1813,7 +1813,7 @@ def _parse_iso_instant(value: Any) -> Optional[datetime]:
     if not text:
         return None
     try:
-        instant = datetime.fromisoformat(text)
+        instant = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
     if instant.tzinfo is None:
@@ -1977,7 +1977,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
         track_changes: bool = True, present_harness_agents: bool = False,
     ):
-        self._delivery_recovery_started = datetime.now(timezone.utc)
+        self._idle_scheduled: dict[str, tuple[str | None, datetime]] = {}
         self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
         self.db_path = db_path or paths.get_sqlite_state_path()
@@ -6441,7 +6441,12 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 ).mappings()
             )
 
-        from storage.harness_delivery import TASK_IDLE_LIMIT, TASK_NOT_STARTED, expire_idle_task
+        from storage.harness_delivery import TASK_NOT_STARTED, expire_idle_task
+
+        # Bound the idle clock to this scan's live scheduled Deliveries. A new
+        # service must observe idle again; downtime cannot expire old work.
+        self._idle_scheduled = {row["delivery_id"]: self._idle_scheduled[row["delivery_id"]]
+                                for row in rows if row["delivery_id"] in self._idle_scheduled}
 
         candidates: list[tuple[dict[str, Any], str]] = []
         recovered_ids: set[str] = set()
@@ -6455,8 +6460,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             status = normalize_run_status(row["status"])
             run_id = str(row["id"])
             if (status == "running" and row["run_type"] == "scheduled" and row["source_kind"] == "scheduler"
-                    and row["delivery_id"] and now_dt - self._delivery_recovery_started >= TASK_IDLE_LIMIT
-                    and _older_than(row["created_at"], int(TASK_IDLE_LIMIT.total_seconds()))):
+                    and row["delivery_id"]):
                 # The Delivery is an owner, but only a live Turn excuses indefinite waiting.
                 candidates.append((dict(row), TASK_NOT_STARTED))
                 continue
@@ -6513,7 +6517,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         for row, reason in candidates:
             run_id = str(row["id"])
             if reason == TASK_NOT_STARTED:
-                if not expire_idle_task(self.engine, row, now_dt):
+                if not expire_idle_task(self.engine, row, now_dt, self._idle_scheduled):
                     continue
                 written = "failed"
             else:

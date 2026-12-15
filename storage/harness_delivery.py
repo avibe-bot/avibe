@@ -77,28 +77,32 @@ def retire_unknown_steer(engine: Engine, observed: dict[str, Any], *, lost_runti
         return bool(rows)
 
 
-def expire_idle_task(engine: Engine, run: Any, now: datetime) -> bool:
-    """Check again under the same writer as Turn claims; a concurrent claim wins."""
-    from storage.background import _parse_iso_instant
-
-    cutoff = now - TASK_IDLE_LIMIT
+def expire_idle_task(
+    engine: Engine, run: Any, now: datetime, idle: dict[str, tuple[str | None, datetime]],
+) -> bool:
+    """Require continuous observed idle. A replacement can end before its predecessor."""
     session_id = run["session_id"]
+    delivery_id = run["delivery_id"]
 
     def candidate(conn: Connection) -> dict[str, Any] | None:
         row = deliveries.get_delivery(conn, run["delivery_id"])
         if (not row or row["session_id"] != session_id or row["turn_id"]
                 or row["state"] not in {"queued", "reserved", "pending_steer"}
-                or (_parse_iso_instant(row["submitted_at"]) or now) > cutoff
                 or deliveries.turn_carry(row) or deliveries.requires_explicit_start_retry(row)
                 or deliveries.delivery_payload(row).get("source") != "harness"
-                or deliveries.active_turn(conn, session_id)):
+                or deliveries.recovery_turns(conn, session_id)):
+            idle.pop(delivery_id, None)
             return None
-        last = conn.execute(select(session_turns.c.terminal_at).where(
+        # Even a Turn that began AND ended between scans resets the clock.
+        # Use the newest identity, not its terminal_at (ends can be out of order).
+        latest = conn.execute(select(session_turns.c.id).where(
             session_turns.c.session_id == session_id,
         ).order_by(session_turns.c.created_at.desc(), session_turns.c.id.desc()).limit(1)).scalar()
-        if last and (_parse_iso_instant(last) or now) > cutoff:
+        previous = idle.get(delivery_id)
+        if previous is None or previous[0] != latest:
+            idle[delivery_id] = (latest, now)
             return None
-        return row
+        return row if now - previous[1] >= TASK_IDLE_LIMIT else None
 
     with engine.connect() as conn:
         if not candidate(conn):
@@ -117,12 +121,18 @@ def expire_idle_task(engine: Engine, run: Any, now: datetime) -> bool:
 
 
 def due_time(metadata: dict[str, Any], created_at: str) -> datetime:
-    from storage.background import resolve_run_at, task_schedule_generation
+    from storage.background import _parse_iso_instant, resolve_run_at, task_schedule_generation
 
     generation = task_schedule_generation(metadata)
     if generation:
-        return resolve_run_at(generation["run_at"], generation["timezone"])
-    return datetime.fromisoformat(created_at).replace(second=0, microsecond=0)
+        try:
+            return resolve_run_at(generation["run_at"].replace("Z", "+00:00"), generation["timezone"])
+        except (KeyError, ValueError):
+            pass  # A damaged legacy schedule must not break the notice outbox.
+    instant = _parse_iso_instant(created_at)
+    if instant is None:
+        raise ValueError("missing scheduler fire time")
+    return instant.replace(second=0, microsecond=0)
 
 
 def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:

@@ -8744,6 +8744,14 @@ class SessionTurnManager:
                 target_turn = delivery_store.get_turn(conn, target_turn_id)
             if target_turn is None:
                 return False
+            if target_turn["state"] == "terminal":
+                # The bounded scan emits one observation per Session. A typed
+                # fence must not hide a later terminal Harness attempt. Only
+                # reconcile receipts here; the drain still obeys FIFO.
+                if await self._recover_steer_attempts(observation.session_id, terminal_only=True):
+                    await self.drain_delivery_queue(observation.session_id)
+                    return True
+                return False
             receipt = await self._reconcile_steer_attempt(
                 str(target_turn["backend"]),
                 SteerReconcileRequest(
@@ -8759,9 +8767,6 @@ class SessionTurnManager:
                 == SteerOutcome.UNKNOWN.value
                 and delivery["state"] == "reconciling_steer"
             ):
-                if await self._end_unknown_steer(delivery):
-                    await self.drain_delivery_queue(observation.session_id)
-                    return True
                 return False
             result = await self._finish_steer(
                 str(delivery["id"]),
@@ -9202,6 +9207,7 @@ class SessionTurnManager:
         session_id: str | None,
         *,
         service_restart: bool = False,
+        terminal_only: bool = False,
         target_turn_id: str | None = None,
     ) -> list[str]:
         """Settle steer attempts a dead process left unresolved; the Sessions it changed.
@@ -9233,7 +9239,7 @@ class SessionTurnManager:
                 ):
                     continue
                 target_turn = delivery_store.get_turn(conn, attempt_target)
-                if target_turn is None:
+                if target_turn is None or (terminal_only and target_turn["state"] != "terminal"):
                     continue
                 seen_attempt_ids.add(attempt_id)
                 if (
@@ -9269,21 +9275,25 @@ class SessionTurnManager:
                 ),
             )
             outcome = getattr(receipt, "outcome", SteerOutcome.UNKNOWN)
-            if (
-                str(getattr(outcome, "value", outcome)) == SteerOutcome.UNKNOWN.value
-                and attempt["state"] == "reconciling_steer"
-            ):
-                missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
-                if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
+            unknown = str(getattr(outcome, "value", outcome)) == SteerOutcome.UNKNOWN.value
+            if not unknown or attempt["state"] == "steering":
+                result = await self._finish_steer(
+                    str(attempt["id"]), receipt, context=None, expected_attempt_id=attempt_id,
+                )
+                if result.state != "reconciling_steer":
                     recovered.append(str(attempt["session_id"]))
-                continue
-            result = await self._finish_steer(
-                str(attempt["id"]),
-                receipt,
-                context=None,
-                expected_attempt_id=attempt_id,
-            )
-            if result.state != "reconciling_steer":
+                    continue
+                if not unknown:
+                    continue
+                # A crash may have left the write open. Evaluate its freshly
+                # persisted UNKNOWN in this same recovery, not the next process.
+                with self._sqlite_engine().connect() as conn:
+                    saved = delivery_store.get_delivery(conn, str(attempt["id"]))
+                if not saved or saved["current_attempt_id"] != attempt_id:
+                    continue
+                attempt = saved
+            missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
+            if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
                 recovered.append(str(attempt["session_id"]))
         return recovered
 

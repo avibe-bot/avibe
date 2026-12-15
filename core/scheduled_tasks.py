@@ -4255,7 +4255,10 @@ class ScheduledTaskService:
                     "again. Its text is below; act on it only if you have not already.\n\n"
                     + str(run.get("message") or run.get("prompt") or ""))
         metadata = run.get("metadata") or {}
-        due = due_time(metadata, run["created_at"])
+        try:
+            due = due_time(metadata, run["created_at"])
+        except (TypeError, ValueError, KeyError):
+            return self._failure_notice_body(run, notice)
         bound = int(TASK_IDLE_LIMIT.total_seconds() // 60)
         body = (f'Task "{name}" was due at {due.isoformat()} and did not start within {bound} minutes, '
                 'although this Session was idle. It was not run and will not start later. Do it now if it still applies.')

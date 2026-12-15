@@ -7397,6 +7397,49 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     assert all("watch" not in text for _, text in starts)
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_harness_steer_recovery_behind_typed_fence(managers, restart):
+    """An older typed fence must not hide a later terminal Watch or be sent again."""
+    first, other, engine, _, starts = managers
+    first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    other._reconcile_steer_attempt = AsyncMock(return_value=steer_result(
+        SteerOutcome.UNKNOWN, reason="reconciliation_target_unavailable",
+    ))
+    turn, _ = asyncio.run(_activate(first))
+    typed = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="typed",
+    ), context=_context()))
+    assert asyncio.run(first.terminalize_turn(turn))
+    turn, _ = asyncio.run(_activate(first, priority="p1"))
+    watch = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="event", source="harness", author="harness",
+    ), context=_context()))
+    assert asyncio.run(first.terminalize_turn(turn))
+    with engine.begin() as conn:
+        at = "2020-01-01T01:00:00Z"
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == typed.delivery_id).values(submitted_at=at))
+        conn.execute(agent_runs.insert().values(
+            id="watch", run_type="watch", status="running", session_id="ses_fsm",
+            delivery_id=watch.delivery_id, created_at=at, updated_at=at, metadata_json="{}",
+        ))
+        if restart:
+            # Crash after opening the write but before persisting the receipt.
+            conn.execute(update(session_turns).where(session_turns.c.id == turn).values(backend="antigravity"))
+            conn.execute(update(message_deliveries).where(message_deliveries.c.id == watch.delivery_id).values(
+                state="steering", current_receipt_outcome=None, current_receipt_json="{}",
+            ))
+        else:
+            conn.execute(update(session_turns).values(terminal_at=at))
+    if restart:
+        asyncio.run(other.recover_durable_delivery_state("ses_fsm", service_restart=True))
+    else:
+        obs = other.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
+        asyncio.run(other.recover_runtime_delivery_observation(obs))
+    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    assert _row(engine, watch.delivery_id)["state"] == "retired"
+    assert len(starts) == 2
+
+
 def test_idle_task_deadline_with_unresolved_typed_fence(managers) -> None:
     """An unclaimed Task cannot hide behind durable ownership, or start after the notice."""
     from storage.background import SQLiteBackgroundTaskStore
@@ -7415,14 +7458,26 @@ def test_idle_task_deadline_with_unresolved_typed_fence(managers) -> None:
         ))
     store = SQLiteBackgroundTaskStore(Path(engine.url.database))
 
-    def sweep():
-        store.sweep_stale_runs(owned_run_ids={"task"}, error_texts={}, now="2100-01-01T12:06:00Z")
+    def sweep(at="12:06"):
+        store.sweep_stale_runs(owned_run_ids={"task"}, error_texts={}, now=f"2100-01-01T{at}:00Z")
 
     sweep()
     assert _row(engine, "later")["state"] == "queued"
     assert asyncio.run(first.terminalize_turn(turn))
+    # A newer replacement can finish before its predecessor. Creation order
+    # cannot prove how long the Session has been idle.
+    with engine.begin() as conn:
+        delivery_store.insert_turn(conn, turn_id="successor", session_id="ses_fsm", initial_delivery_id="later",
+                                   state="waiting", backend="codex")
+        conn.execute(update(session_turns).where(session_turns.c.id == turn).values(terminal_at="2100-01-01T12:06:00Z"))
     sweep()
+    assert _row(engine, "later")["state"] == "queued"
+    with engine.begin() as conn:
+        delivery_store.terminalize_turn(conn, "successor", outcome="not_written", settled_by="test", evidence_kind="test")
     sweep()
+    assert _row(engine, "later")["state"] == "queued"
+    sweep("12:11")
+    sweep("12:11")
     assert _row(engine, "later")["state"] == "retired"
     assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
     with engine.connect() as conn:
