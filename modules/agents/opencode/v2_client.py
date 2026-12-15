@@ -381,6 +381,22 @@ def _verify_canonical_directory(
     return actual_canonical
 
 
+_SAFE_V2_INBOX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_VALID_V2_SESSION_STATUS_TYPES = frozenset({"running", "busy", "retry", "idle"})
+
+
+def _validate_v2_inbox_item_id(inbox_id: Any) -> str:
+    """Validate that a V2 inbox item ID is a single safe URL path segment."""
+
+    if not isinstance(inbox_id, str):
+        raise ValueError("inbox_id must be a non-empty string")
+    if not inbox_id or inbox_id != inbox_id.strip() or inbox_id in {".", ".."}:
+        raise ValueError(f"invalid V2 inbox_id: {inbox_id!r}")
+    if not _SAFE_V2_INBOX_ID_RE.fullmatch(inbox_id):
+        raise ValueError(f"unsafe V2 inbox_id: {inbox_id!r}")
+    return inbox_id
+
+
 def match_pending_inbox_item_id(items: List[Dict[str, Any]], attempt_id: str) -> Optional[str]:
     """Match an exact V2 inbox item ID for ``attempt_id`` by deterministic ID or metadata."""
 
@@ -390,11 +406,14 @@ def match_pending_inbox_item_id(items: List[Dict[str, Any]], attempt_id: str) ->
     for item in items:
         if not isinstance(item, dict):
             continue
-        item_id = str(item.get("id") or "").strip()
+        raw_id = item.get("id")
+        item_id = raw_id if isinstance(raw_id, str) and raw_id == raw_id.strip() else ""
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
         meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-        if (item_id and item_id == expected_id) or meta.get(V2_ATTEMPT_METADATA_KEY) == attempt_id:
-            return item_id or expected_id
+        id_matched = bool(item_id and item_id == expected_id)
+        meta_matched = meta.get(V2_ATTEMPT_METADATA_KEY) == attempt_id
+        if id_matched or meta_matched:
+            return _validate_v2_inbox_item_id(raw_id)
     return None
 
 
@@ -464,6 +483,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         timeout: Optional[aiohttp.ClientTimeout] = None,
         allow_404: bool = False,
         return_status: bool = False,
+        ignore_2xx_body: bool = False,
     ) -> Any:
         query: Dict[str, str] = {}
         if directory:
@@ -493,7 +513,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                     if return_status:
                         return status, summary
                     raise RuntimeError(f"OpenCode V2 {method} {path} failed: {summary}")
-                if status == 204 or not text.strip():
+                if ignore_2xx_body or status == 204 or not text.strip():
                     return (status, {}) if return_status else {}
                 if "json" not in ctype.lower():
                     raise RuntimeError(f"OpenCode V2 {path} returned non-JSON response ({ctype or 'unknown'})")
@@ -752,6 +772,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             json_body=body,
             timeout=aiohttp.ClientTimeout(total=60 if as_prompt_async else None),
             return_status=True,
+            ignore_2xx_body=as_prompt_async,
         )
         if status not in (200, 201, 202, 204):
             if as_prompt_async:
@@ -821,26 +842,35 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def list_pending_inbox_items(
         self, session_id: str, directory: str
     ) -> List[Dict[str, Any]]:
-        """Return all pending V2 inbox items, raising on HTTP/transport/schema errors."""
-        resp = await self._request_json(
-            "GET", f"/api/session/{session_id}/inbox", directory=directory
+        """Return all pending V2 inbox items, requiring HTTP 200 and valid item IDs."""
+        status, resp = await self._request_json(
+            "GET",
+            f"/api/session/{session_id}/inbox",
+            directory=directory,
+            return_status=True,
         )
+        if status != 200:
+            raise RuntimeError(
+                f"OpenCode V2 GET /inbox returned unexpected HTTP {status}"
+            )
         if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
             raise RuntimeError("OpenCode V2 GET /inbox returned malformed payload")
         items: List[Dict[str, Any]] = []
         for item in resp["data"]:
             if not isinstance(item, dict):
                 raise RuntimeError("OpenCode V2 GET /inbox returned malformed item")
+            try:
+                _validate_v2_inbox_item_id(item.get("id"))
+            except ValueError as exc:
+                raise RuntimeError(f"OpenCode V2 GET /inbox returned item without valid id: {exc}") from exc
             items.append(item)
         return items
 
     async def cancel_pending_inbox_item(
         self, session_id: str, directory: str, inbox_id: str
     ) -> bool:
-        """Delete one exact pending V2 inbox item by ID. Returns True on 200/204/404."""
-        normalized_id = str(inbox_id or "").strip()
-        if not normalized_id:
-            raise ValueError("inbox_id is required")
+        """Delete one exact pending V2 inbox item by validated ID. Returns True on 200/204/404."""
+        normalized_id = _validate_v2_inbox_item_id(inbox_id)
         status, body = await self._request_json(
             "DELETE",
             f"/api/session/{session_id}/inbox/{normalized_id}",
@@ -859,12 +889,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     ) -> Optional[str]:
         if not attempt_id:
             return None
-        resp = await self._request_json(
-            "GET", f"/api/session/{session_id}/inbox", directory=directory, allow_404=True
-        )
-        items = resp.get("data") if isinstance(resp, dict) else None
-        if not isinstance(items, list):
-            return None
+        items = await self.list_pending_inbox_items(session_id, directory)
         return match_pending_inbox_item_id(items, attempt_id)
 
     async def list_messages(
@@ -887,6 +912,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         boundary = {str(mid) for mid in (stop_at_ids or ()) if mid}
         desc_rows: List[Dict[str, Any]] = []
         seen_ids: set[str] = set()
+        seen_cursors: set[str] = set()
         cursor: Optional[str] = None
         reached_boundary = False
         has_usable_message = False
@@ -899,22 +925,32 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 params["order"] = "desc"
             else:
                 params["cursor"] = cursor
-            resp = await self._request_json(
-                "GET", f"/api/session/{session_id}/message", directory=directory, params=params
+            status, resp = await self._request_json(
+                "GET",
+                f"/api/session/{session_id}/message",
+                directory=directory,
+                params=params,
+                return_status=True,
             )
+            if status != 200:
+                raise RuntimeError(
+                    f"OpenCode V2 GET /message returned unexpected HTTP {status}"
+                )
             if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
                 raise RuntimeError("OpenCode V2 GET /message returned malformed payload")
             batch = resp["data"]
             for item in batch:
                 if not isinstance(item, dict):
                     raise RuntimeError("OpenCode V2 GET /message returned malformed item")
-                row_id = str(item.get("id") or "")
-                if row_id and row_id in seen_ids:
+                raw_id = item.get("id")
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    raise RuntimeError("OpenCode V2 GET /message returned item without valid id")
+                row_id = raw_id
+                if row_id in seen_ids:
                     continue
-                if row_id:
-                    seen_ids.add(row_id)
-                    if item.get("type") in ("user", "assistant"):
-                        has_usable_message = True
+                seen_ids.add(row_id)
+                if item.get("type") in ("user", "assistant"):
+                    has_usable_message = True
                 desc_rows.append(item)
                 if boundary and row_id in boundary:
                     reached_boundary = True
@@ -922,11 +958,21 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if reached_boundary or (tail_only and has_usable_message):
                 has_more = False
                 break
-            cursor_obj = resp.get("cursor") if isinstance(resp, dict) else None
-            next_cursor = cursor_obj.get("next") if isinstance(cursor_obj, dict) else None
-            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            cursor_obj = resp.get("cursor")
+            if cursor_obj is None:
                 has_more = False
                 break
+            if not isinstance(cursor_obj, dict):
+                raise RuntimeError("OpenCode V2 GET /message returned malformed cursor")
+            next_cursor = cursor_obj.get("next")
+            if next_cursor is None:
+                has_more = False
+                break
+            if not isinstance(next_cursor, str) or not next_cursor.strip():
+                raise RuntimeError("OpenCode V2 GET /message returned malformed cursor.next")
+            if next_cursor == cursor or next_cursor in seen_cursors:
+                raise RuntimeError("OpenCode V2 GET /message returned repeated cursor.next")
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
             has_more = True
 
@@ -1011,11 +1057,29 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def get_session_status(
         self, session_id: str, directory: str
     ) -> Optional[Dict[str, Any]]:
-        resp = await self._request_json("GET", "/api/session/active", directory=directory)
-        data = resp.get("data") if isinstance(resp, dict) else None
-        status = data.get(session_id) if isinstance(data, dict) else None
-        if not isinstance(status, dict):
+        status_code, resp = await self._request_json(
+            "GET",
+            "/api/session/active",
+            directory=directory,
+            return_status=True,
+        )
+        if status_code != 200:
+            raise RuntimeError(
+                f"OpenCode V2 GET /api/session/active returned unexpected HTTP {status_code}"
+            )
+        if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
+            raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed payload")
+        data = resp["data"]
+        if session_id not in data:
             return None
+        status = data[session_id]
+        if not isinstance(status, dict):
+            raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed status entry")
+        status_type = status.get("type")
+        if status_type not in _VALID_V2_SESSION_STATUS_TYPES:
+            raise RuntimeError(
+                f"OpenCode V2 GET /api/session/active returned unsupported status type: {status_type!r}"
+            )
         normalized = dict(status)
         if normalized.get("type") == "running":
             normalized["type"] = "busy"

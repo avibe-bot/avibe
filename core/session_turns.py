@@ -9421,6 +9421,35 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_query)
 
+    async def record_accepted_steer_inbox_cancellation_async(
+        self,
+        turn_id: str,
+        attempt_id: str,
+        *,
+        disposition: Literal["pending_delete", "undelivered_cancelled", "consumed"],
+        inbox_id: Optional[str] = None,
+        only_if_pending: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Record crash-safe cancellation intent/disposition for an accepted steer, off-loop."""
+
+        if not turn_id or not attempt_id:
+            return []
+
+        def _write() -> list[dict[str, Any]]:
+            if not self._durable_schema_available():
+                return []
+            with self._sqlite_engine().begin() as conn:
+                return delivery_store.record_steer_inbox_cancellation(
+                    conn,
+                    turn_id=turn_id,
+                    attempt_id=attempt_id,
+                    disposition=disposition,
+                    inbox_id=inbox_id,
+                    only_if_pending=only_if_pending,
+                )
+
+        return await asyncio.to_thread(_write)
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 

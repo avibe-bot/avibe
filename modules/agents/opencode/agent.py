@@ -138,6 +138,7 @@ _CALLER_CONTEXT_ENV_SNAPSHOT_KEY = "opencode_caller_context_env"
 # The generation whose process runs a polled native turn; polls persisted by
 # releases before generations lack it.
 _GENERATION_SNAPSHOT_KEY = "opencode_generation_id"
+_PROTOCOL_SNAPSHOT_KEY = "opencode_protocol"
 _MANAGED_SKILL_PROJECT_BASE_SNAPSHOT_KEY = "opencode_managed_skill_project_base"
 _MANAGED_SKILL_BUILTIN_CATALOG_KEY = "opencode_managed_skill_builtin_catalog"
 _STATUS_RECONCILIATION_FAILURE_LIMIT = 3
@@ -1248,6 +1249,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             variant=reasoning_effort or default_label,
         )
 
+    def _cancelled_pending_steer_message(self) -> str:
+        controller_translate = getattr(self.controller, "_t", None)
+        lang = getattr(getattr(self.controller, "config", None), "language", "en")
+        if callable(controller_translate):
+            return str(controller_translate("error.opencodeCancelledPendingSteer"))
+        return str(i18n_t("error.opencodeCancelledPendingSteer", lang))
+
     def _resource_failure_for_server(
         self,
         server: Any,
@@ -2083,6 +2091,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 processing_indicator[_MODEL_HUB_DISPLAY_MODEL_KEY] = display_model_dict
             # A restored poll resumes on the process that runs this native turn.
             processing_indicator[_GENERATION_SNAPSHOT_KEY] = server.generation_id
+            processing_indicator[_PROTOCOL_SNAPSHOT_KEY] = getattr(
+                server, "protocol", PROTOCOL_V1
+            )
 
             await server.mark_run_active(session_id)
             run_registered = True
@@ -3106,17 +3117,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     )
                     for message in messages
                 )
+                start_in_inbox_id: Optional[str] = None
                 if start_attempt_id and not start_attempt_found and not verification_unknown and server is not None:
                     find_pending = getattr(server, "find_pending_attempt", None)
                     if callable(find_pending):
                         try:
-                            start_attempt_found = bool(
-                                await find_pending(
-                                    poll_info.opencode_session_id,
-                                    poll_info.working_path,
-                                    start_attempt_id,
-                                )
+                            found_start_inbox = await find_pending(
+                                poll_info.opencode_session_id,
+                                poll_info.working_path,
+                                start_attempt_id,
                             )
+                            if found_start_inbox:
+                                start_in_inbox_id = str(found_start_inbox)
+                                start_attempt_found = True
                         except Exception:
                             verification_unknown = True
                 has_in_progress = False
@@ -3181,6 +3194,33 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         for message in messages[: last_completed_assistant_index + 1]
                         if message.get("info", {}).get("id")
                     }
+                poll_protocol = (
+                    str(processing_snapshot.get(_PROTOCOL_SNAPSHOT_KEY) or "").strip()
+                    or None
+                )
+                checkpoint = self._restored_poll_continuity_checkpoint(poll_info)
+                checkpoint_protocol = (
+                    str((checkpoint or {}).get("protocol") or "").strip() or None
+                )
+                server_protocol = (
+                    getattr(server, "protocol", PROTOCOL_V1)
+                    if server is not None
+                    else PROTOCOL_V1
+                )
+                cross_version_v1_on_v2 = server_protocol == PROTOCOL_V2 and (
+                    poll_protocol == PROTOCOL_V1 or checkpoint_protocol == PROTOCOL_V1
+                )
+                unproved_v2_start_with_user = (
+                    server_protocol == PROTOCOL_V2
+                    and bool(start_attempt_id)
+                    and poll_protocol != PROTOCOL_V2
+                    and last_completed_assistant_index < 0
+                    and any(
+                        message.get("info", {}).get("role") == "user"
+                        and message.get("info", {}).get("id") not in baseline_message_ids
+                        for message in messages
+                    )
+                )
                 session_still_active = (
                     status_unknown
                     or native_status_is_active
@@ -3200,7 +3240,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # Retire the old poll under the same admission lock as read-only
                 # replacement settlement, even when the original process survived.
                 readonly_replacement = is_replacement_for_lost_owner and not native_status_is_active
-                missing_start = not session_still_active and not (readonly_replacement and last_completed_is_terminal)
+                missing_start = (
+                    not session_still_active
+                    and not unproved_v2_start_with_user
+                    and not cross_version_v1_on_v2
+                    and not (readonly_replacement and last_completed_is_terminal)
+                )
                 if missing_start or readonly_replacement:
                     if status_unknown:
                         logger.warning(
@@ -3217,7 +3262,86 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         if existing_task is not None and not existing_task.done():
                             await self._release_binding(binding)
                             continue
+                        if server is not None:
+                            try:
+                                recheck_status = await server.get_session_status(
+                                    poll_info.opencode_session_id,
+                                    poll_info.working_path,
+                                )
+                            except Exception as err:
+                                logger.warning(
+                                    "Deferring OpenCode generation %s for %s because idle recheck failed: %s",
+                                    server.generation_id,
+                                    session_id,
+                                    err,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            if recheck_status is not None and recheck_status.get("type") in {"busy", "retry"}:
+                                logger.info(
+                                    "Deferring read-only settlement for %s because generation %s became active",
+                                    session_id,
+                                    server.generation_id,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
                         if missing_start:
+                            if server is not None:
+                                try:
+                                    recheck_inbox_found = False
+                                    find_pending = getattr(server, "find_pending_attempt", None)
+                                    if start_attempt_id and callable(find_pending):
+                                        recheck_inbox_found = bool(
+                                            await find_pending(
+                                                poll_info.opencode_session_id,
+                                                poll_info.working_path,
+                                                start_attempt_id,
+                                            )
+                                        )
+                                    recheck_messages = await list_session_messages(
+                                        server,
+                                        poll_info.opencode_session_id,
+                                        poll_info.working_path,
+                                        stop_at_ids=baseline_message_ids or None,
+                                    )
+                                except Exception as err:
+                                    logger.warning(
+                                        "Deferring missing-start retirement for %s because in-lock verification failed: %s",
+                                        session_id,
+                                        err,
+                                    )
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
+                                recheck_has_user = (
+                                    server_protocol == PROTOCOL_V2
+                                    and bool(start_attempt_id)
+                                    and poll_protocol != PROTOCOL_V2
+                                    and last_completed_assistant_index < 0
+                                    and any(
+                                        msg.get("info", {}).get("role") == "user"
+                                        and msg.get("info", {}).get("id") not in baseline_message_ids
+                                        for msg in recheck_messages
+                                    )
+                                )
+                                recheck_has_start_part = bool(
+                                    start_attempt_part_id
+                                    and any(
+                                        msg.get("info", {}).get("role") == "user"
+                                        and any(
+                                            isinstance(part, dict)
+                                            and str(part.get("id") or "") == start_attempt_part_id
+                                            for part in (msg.get("parts") or [])
+                                        )
+                                        for msg in recheck_messages
+                                    )
+                                )
+                                if recheck_inbox_found or recheck_has_user or recheck_has_start_part:
+                                    await self._release_binding(binding)
+                                    self._polls_awaiting_restore.add(session_id)
+                                    continue
                             if await self._retire_missing_restored_poll(
                                 poll_info,
                                 binding=binding,
@@ -3228,38 +3352,106 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                             ):
                                 await self._remove_active_poll_off_loop(session_id)
                             continue
+                        inbox_only_start_cancelled = False
+                        if (
+                            readonly_replacement
+                            and server_protocol == PROTOCOL_V2
+                            and start_in_inbox_id is not None
+                        ):
+                            cancel_inbox = getattr(server, "cancel_pending_inbox_item", None)
+                            list_inbox = getattr(server, "list_pending_inbox_items", None)
+                            if not (callable(cancel_inbox) and callable(list_inbox)):
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            try:
+                                await cancel_inbox(
+                                    poll_info.opencode_session_id,
+                                    poll_info.working_path,
+                                    start_in_inbox_id,
+                                )
+                                post_inbox = await list_inbox(
+                                    poll_info.opencode_session_id,
+                                    poll_info.working_path,
+                                )
+                                post_messages = await list_session_messages(
+                                    server,
+                                    poll_info.opencode_session_id,
+                                    poll_info.working_path,
+                                    stop_at_ids=baseline_message_ids or None,
+                                )
+                            except Exception as err:
+                                logger.warning(
+                                    "Failed to cancel/verify V2 inbox-only start %s for %s: %s",
+                                    start_in_inbox_id,
+                                    session_id,
+                                    err,
+                                )
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            consumed_start = bool(
+                                start_attempt_part_id
+                                and any(
+                                    msg.get("info", {}).get("role") == "user"
+                                    and any(
+                                        isinstance(part, dict)
+                                        and str(part.get("id") or "") == start_attempt_part_id
+                                        for part in (msg.get("parts") or [])
+                                    )
+                                    for msg in post_messages
+                                )
+                            )
+                            still_in_inbox = (
+                                match_pending_inbox_item_id(post_inbox, start_attempt_id)
+                                is not None
+                            )
+                            if consumed_start or still_in_inbox:
+                                await self._release_binding(binding)
+                                self._polls_awaiting_restore.add(session_id)
+                                continue
+                            turn_status = await self._read_durable_turn_status(logical_turn_id)
+                            if turn_status is None or turn_status[0] == "starting":
+                                if await self._retire_missing_restored_poll(
+                                    poll_info,
+                                    binding=binding,
+                                    server=server,
+                                    start_attempt_id=start_attempt_id,
+                                    logical_turn_id=logical_turn_id,
+                                    clear_run_marker=False,
+                                ):
+                                    await self._remove_active_poll_off_loop(session_id)
+                                continue
+                            inbox_only_start_cancelled = True
                         try:
-                            recheck_status = await server.get_session_status(
-                                poll_info.opencode_session_id,
-                                poll_info.working_path,
-                            )
-                        except Exception as err:
-                            logger.warning(
-                                "Deferring replacement OpenCode generation %s for %s because idle recheck failed: %s",
-                                server.generation_id,
-                                session_id,
-                                err,
-                            )
-                            await self._release_binding(binding)
-                            self._polls_awaiting_restore.add(session_id)
-                            continue
-                        if recheck_status is not None and recheck_status.get("type") in {"busy", "retry"}:
-                            logger.info(
-                                "Deferring read-only settlement for %s because replacement generation %s became active",
-                                session_id,
-                                server.generation_id,
-                            )
-                            await self._release_binding(binding)
-                            self._polls_awaiting_restore.add(session_id)
-                            continue
-                        try:
-                            start_reconciled = await self._reconcile_readonly_start_acceptance(
-                                poll_info,
-                                logical_turn_id=logical_turn_id,
-                                start_attempt_id=start_attempt_id,
-                                start_attempt_found=start_attempt_found,
+                            start_reconciled = (
+                                True
+                                if inbox_only_start_cancelled
+                                else await self._reconcile_readonly_start_acceptance(
+                                    poll_info,
+                                    logical_turn_id=logical_turn_id,
+                                    start_attempt_id=start_attempt_id,
+                                    start_attempt_found=start_attempt_found,
+                                )
                             )
                             if start_reconciled:
+                                writer_proved_v2 = bool(
+                                    readonly_replacement
+                                    and server_protocol == PROTOCOL_V2
+                                    and (
+                                        poll_protocol == PROTOCOL_V2
+                                        or (
+                                            poll_protocol is None
+                                            and checkpoint_protocol != PROTOCOL_V1
+                                            and start_attempt_found
+                                        )
+                                    )
+                                )
+                                writer_proved_v1 = bool(
+                                    readonly_replacement
+                                    and server_protocol == PROTOCOL_V1
+                                    and poll_protocol != PROTOCOL_V2
+                                )
                                 (
                                     steers_reconciled,
                                     has_unanswered_inbox_steer,
@@ -3268,8 +3460,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                     server=server,
                                     messages=messages,
                                     logical_turn_id=logical_turn_id,
-                                    allow_v2_dead_generation_resolution=readonly_replacement,
+                                    allow_v2_dead_generation_resolution=writer_proved_v2,
+                                    allow_v1_dead_generation_resolution=writer_proved_v1,
                                 )
+                                if inbox_only_start_cancelled:
+                                    has_unanswered_inbox_steer = True
                             else:
                                 steers_reconciled = False
                                 has_unanswered_inbox_steer = False
@@ -3364,9 +3559,13 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         display_model_dict = processing_snapshot.get(_MODEL_HUB_DISPLAY_MODEL_KEY)
                         if not isinstance(display_model_dict, dict):
                             display_model_dict = poll_info.model_dict
-                        interrupted_message = self._idle_reconciliation_message(
-                            display_model_dict,
-                            poll_info.reasoning_effort,
+                        interrupted_message = (
+                            self._cancelled_pending_steer_message()
+                            if has_unanswered_inbox_steer
+                            else self._idle_reconciliation_message(
+                                display_model_dict,
+                                poll_info.reasoning_effort,
+                            )
                         )
                         try:
                             await self._poll_loop.settle_restored_readonly_interrupted(
@@ -3918,6 +4117,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         messages: list[Dict[str, Any]],
         logical_turn_id: str,
         allow_v2_dead_generation_resolution: bool = False,
+        allow_v1_dead_generation_resolution: bool = False,
     ) -> tuple[bool, bool]:
         """Reconcile unresolved and accepted steer receipts for a read-only restored Turn.
 
@@ -3943,12 +4143,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             allow_v2_dead_generation_resolution
             and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V2
         )
+        is_v1_dead_idle = bool(
+            allow_v1_dead_generation_resolution
+            and getattr(server, "protocol", PROTOCOL_V1) == PROTOCOL_V1
+        )
         list_inbox = getattr(server, "list_pending_inbox_items", None)
         cancel_inbox = getattr(server, "cancel_pending_inbox_item", None)
         find_pending = getattr(server, "find_pending_attempt", None)
 
         inbox_loaded = False
         inbox_items: list[dict[str, Any]] | None = None
+        v1_messages_loaded = False
+        v1_messages_fresh: list[Dict[str, Any]] | None = None
         current_messages = messages
         has_unanswered_inbox_steer = False
         fresh_consumption_observed = False
@@ -4062,6 +4268,45 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     native_part_id=native_part_id,
                 )
             if not is_v2_dead_idle:
+                if is_v1_dead_idle:
+                    nonlocal v1_messages_loaded, v1_messages_fresh
+                    if not v1_messages_loaded:
+                        v1_messages_loaded = True
+                        try:
+                            v1_messages_fresh = await list_session_messages(
+                                server,
+                                poll_info.opencode_session_id,
+                                poll_info.working_path,
+                                stop_at_ids=baseline_stop_ids,
+                            )
+                        except Exception as err:
+                            logger.warning(
+                                "Failed to refresh V1 history for %s during read-only steer reconciliation: %s",
+                                poll_info.opencode_session_id,
+                                err,
+                            )
+                            v1_messages_fresh = None
+                    if v1_messages_fresh is None:
+                        return steer_result(
+                            SteerOutcome.UNKNOWN,
+                            reason="untrusted_attempt_evidence",
+                            backend=self.name,
+                        )
+                    consumed_v1 = _find_in_messages(v1_messages_fresh, attempt_id)
+                    if consumed_v1 is not None:
+                        fresh_consumption_observed = True
+                        return steer_result(
+                            SteerOutcome.ACCEPTED,
+                            reason="native_attempt_part_found",
+                            backend=self.name,
+                            native_message_id=consumed_v1,
+                            native_part_id=native_part_id,
+                        )
+                    return steer_result(
+                        SteerOutcome.NOT_ACTIVE,
+                        reason="dead_generation_v1_attempt_not_written",
+                        backend=self.name,
+                    )
                 if callable(find_pending):
                     try:
                         pending_id = await find_pending(
@@ -4155,16 +4400,56 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 items = await _ensure_inbox_and_fresh_messages()
                 if items is None:
                     return False, has_unanswered_inbox_steer
+                record_cancel_fn = getattr(
+                    self.controller.session_turns,
+                    "record_accepted_steer_inbox_cancellation_async",
+                    None,
+                )
                 for accepted_aid in unconsumed_accepted:
                     if _find_in_messages(current_messages, accepted_aid) is not None:
+                        if callable(record_cancel_fn):
+                            await record_cancel_fn(
+                                logical_turn_id,
+                                accepted_aid,
+                                disposition="consumed",
+                                only_if_pending=True,
+                            )
                         fresh_consumption_observed = True
                         continue
                     has_unanswered_inbox_steer = True
                     pending_id = match_pending_inbox_item_id(inbox_items or [], accepted_aid)
                     if not pending_id:
+                        if callable(record_cancel_fn):
+                            await record_cancel_fn(
+                                logical_turn_id,
+                                accepted_aid,
+                                disposition="undelivered_cancelled",
+                            )
                         continue
+                    if callable(record_cancel_fn):
+                        await record_cancel_fn(
+                            logical_turn_id,
+                            accepted_aid,
+                            disposition="pending_delete",
+                            inbox_id=str(pending_id),
+                        )
                     outcome, _ = await _cancel_and_verify_inbox_steer(accepted_aid, pending_id)
-                    if outcome != "cancelled":
+                    if outcome == "cancelled":
+                        if callable(record_cancel_fn):
+                            await record_cancel_fn(
+                                logical_turn_id,
+                                accepted_aid,
+                                disposition="undelivered_cancelled",
+                                inbox_id=str(pending_id),
+                            )
+                    else:
+                        if outcome == "consumed" and callable(record_cancel_fn):
+                            await record_cancel_fn(
+                                logical_turn_id,
+                                accepted_aid,
+                                disposition="consumed",
+                                inbox_id=str(pending_id),
+                            )
                         return False, True
                 if fresh_consumption_observed:
                     return False, has_unanswered_inbox_steer
@@ -4253,7 +4538,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         session_id = poll_info.opencode_session_id
         if start_attempt_id and logical_turn_id:
             try:
-                await self.controller.session_turns.reconcile_start_attempt_not_written(
+                retired = await self.controller.session_turns.reconcile_start_attempt_not_written(
                     logical_turn_id,
                     start_attempt_id,
                     backend="opencode",
@@ -4267,6 +4552,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 await self._release_binding(binding)
                 self._polls_awaiting_restore.add(session_id)
                 return False
+            if retired is False:
+                turn_status = await self._read_durable_turn_status(logical_turn_id)
+                if turn_status is None or turn_status[0] != "terminal":
+                    logger.warning(
+                        "Preserving OpenCode poll %s because reconcile_start_attempt_not_written "
+                        "refused to retire non-terminal Turn=%s (%s)",
+                        session_id,
+                        logical_turn_id,
+                        turn_status,
+                    )
+                    await self._release_binding(binding)
+                    self._polls_awaiting_restore.add(session_id)
+                    return False
         if clear_run_marker and server is not None:
             logger.info(f"OpenCode session {session_id} has completed, removing from active polls")
             try:

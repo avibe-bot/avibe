@@ -2060,6 +2060,85 @@ def materialize_steer_acceptance(
     return accepted
 
 
+def record_steer_inbox_cancellation(
+    conn: Connection,
+    *,
+    turn_id: str,
+    attempt_id: str,
+    disposition: Literal["pending_delete", "undelivered_cancelled", "consumed"],
+    inbox_id: str | None = None,
+    only_if_pending: bool = False,
+) -> list[dict[str, Any]]:
+    """Record a crash-safe recoverable disposition for a cancelled accepted steer inbox item."""
+    if disposition not in {"pending_delete", "undelivered_cancelled", "consumed"}:
+        raise ValueError(f"unsupported steer inbox cancellation disposition: {disposition}")
+    if not turn_id or not attempt_id:
+        return []
+    rows = [
+        dict(row)
+        for row in conn.execute(
+            select(message_deliveries)
+            .where(message_deliveries.c.turn_id == turn_id)
+            .where(message_deliveries.c.turn_role == "steer")
+            .where(message_deliveries.c.state == "accepted")
+        ).mappings().all()
+    ]
+    updated: list[dict[str, Any]] = []
+    for row in rows:
+        events = _history(row.get("delivery_history_json"))["events"]
+        matched_accepted = any(
+            isinstance(ev, dict)
+            and str(ev.get("kind") or "") == "steer"
+            and str(ev.get("outcome") or "") == "accepted"
+            and str(ev.get("turn_id") or "") == turn_id
+            and str(ev.get("attempt_id") or "") == attempt_id
+            for ev in events
+        )
+        if not matched_accepted:
+            continue
+        prior_cancel_events = [
+            ev
+            for ev in events
+            if isinstance(ev, dict)
+            and str(ev.get("kind") or "") == "steer_inbox_cancellation"
+            and str(ev.get("turn_id") or "") == turn_id
+            and str(ev.get("attempt_id") or "") == attempt_id
+        ]
+        last_disposition = (
+            str(prior_cancel_events[-1].get("disposition") or "")
+            if prior_cancel_events
+            else ""
+        )
+        if only_if_pending and last_disposition != "pending_delete":
+            continue
+        if last_disposition == disposition:
+            updated.append(row)
+            continue
+        message_id = str(row.get("message_id") or "").strip() or None
+        event_payload: dict[str, Any] = {
+            "kind": "steer_inbox_cancellation",
+            "turn_id": turn_id,
+            "attempt_id": attempt_id,
+            "disposition": disposition,
+            "message_id": message_id,
+        }
+        if inbox_id:
+            event_payload["inbox_id"] = str(inbox_id)
+        elif prior_cancel_events and prior_cancel_events[-1].get("inbox_id"):
+            event_payload["inbox_id"] = str(prior_cancel_events[-1]["inbox_id"])
+        saved = cas_delivery(
+            conn,
+            str(row["id"]),
+            expected_version=int(row["version"]),
+            expected_states=("accepted",),
+            values={},
+            history_event=event_payload,
+        )
+        if saved is not None:
+            updated.append(saved)
+    return updated
+
+
 def mark_attempt_receipt(
     conn: Connection,
     delivery_id: str,
