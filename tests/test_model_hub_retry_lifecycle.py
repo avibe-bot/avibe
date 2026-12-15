@@ -24,7 +24,7 @@ from core.handlers.model_hub.stream_wire import ProtocolSSEState
 from core.handlers.model_hub import turn_gateway
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
-from modules.agents.model_hub import ModelHubRuntimeRouter, bind_launch
+from modules.agents.model_hub import ModelHubRuntimeRouter, bind_launch, refusal_fixed_in_models
 from tests.test_model_hub_l3 import _assert_valid, _canonicalize_fixed_test_routes, _outcome, _source
 from tests.test_model_hub_retry_policy import WIRE, clock_service, fail
 from vibe.model_hub_runtime import adapter as engine_adapter_module
@@ -461,6 +461,26 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
     state = service.store.load().sources[0].state
     assert state.retry_at == (receipt + timedelta(seconds=600)).isoformat()
     assert state.detail_key.endswith("rate_limited" if code == "rate_limit_error" else "quota_exhausted")
+
+
+async def test_quota_wait_does_not_hide_an_interrupted_route(tmp_path):
+    """MH-RETRY-COPY-001: quota on a recoverable hop must not erase a sibling's Models action."""
+    blocked = _source("src_blocked01", "Backup")
+    blocked.state = ModelHubSourceStateConfig(
+        status="needs_action", detail_key="models.source.needs_action.credential_revoked",
+    )
+    primary = _source("src_primary01", "Primary")
+    refusal = _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="quota_exhausted", source_id=primary.id)
+    service, _, models = configured_service(tmp_path, sources=[primary, blocked], outcomes=[
+        replace(refusal, upstream_detail="private quota detail"),
+    ])
+    with pytest.raises(ModelHubError) as error:
+        await service.resolve_with_recovery(backend="codex", model_id=models["codex"], request={})
+    projection = error.value.turn_outcome
+    assert error.value.code == RECOVERY_EXHAUSTED_CODE and projection.supply_facts.supply_state == "interrupted"
+    assert refusal_fixed_in_models(outcome=projection)
+    text = render_turn_outcome_copy(projection, "en")
+    assert "Backup" in text and "private quota detail" not in text
 
 
 def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path):

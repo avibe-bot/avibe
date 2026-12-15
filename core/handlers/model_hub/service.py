@@ -9796,9 +9796,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         projection = error.turn_outcome
         quota = pending.quota
         if quota is not None and projection is not None:
-            if quota.reset_at is not None and quota.reset_at <= self.now():
-                quota = replace(quota, reset_at=None)
-            projection = replace(projection, quota_notice=quota)
+            # A quota wait must not mask a stronger blocker that needs action.
+            # Keep the attempts in provenance, not provider prose in the notice.
+            if projection.supply_facts is not None and projection.supply_facts.supply_state == "waiting":
+                if quota.reset_at is not None and quota.reset_at <= self.now():
+                    quota = replace(quota, reset_at=None)
+                projection = replace(projection, quota_notice=quota)
+            else:
+                projection = replace(projection, last_upstream_failure=None)
         return ModelHubError(
             RECOVERY_EXHAUSTED_CODE, status=error.status,
             supply_state=error.supply_state, blockers=error.blockers,
