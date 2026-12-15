@@ -4160,6 +4160,10 @@ def test_windows_arm_x64_python_toolcache_is_cached_cleanly_before_package_insta
             i for i, s in enumerate(steps)
             if s.get("uses", "").startswith("actions/setup-python@")
         ]
+        verify_idx, verify = next(
+            (i, s) for i, s in enumerate(steps)
+            if s.get("name") in {"Require requested interpreter", "Require the requested Python"}
+        )
         first_pkg_install_idx = next(
             i for i, s in enumerate(steps)
             if "uv==0.13.7" in s.get("run", "") or "uv pip install" in s.get("run", "")
@@ -4170,18 +4174,15 @@ def test_windows_arm_x64_python_toolcache_is_cached_cleanly_before_package_insta
         assert "runner.os == 'Windows' && runner.arch == 'ARM64'" in restore["if"]
         assert "runner.os == 'Windows' && runner.arch == 'ARM64'" in save["if"]
         assert "steps.python_toolcache.outputs.cache-hit != 'true'" in save["if"]
+        assert any(s.get("id") == "python_retry" for s in steps)
+        assert not verify.get("if") and not verify.get("continue-on-error")
+        assert "win-amd64" in verify["run"]
+        assert "3.12" in verify["run"] or "(3, 12)" in verify["run"]
         for cache_step in (restore, save):
             assert [p.strip() for p in cache_step["with"]["path"].splitlines() if p.strip()] == expected_paths
             assert cache_step["with"]["key"] == expected_key
             assert "restore-keys" not in cache_step["with"]
-        assert restore_idx < setup_indices[0] <= setup_indices[-1] < save_idx < first_pkg_install_idx
-
-    wmh_steps = jobs["windows-model-hub"]["steps"]
-    require_idx = next(i for i, s in enumerate(wmh_steps) if s.get("name") == "Require the requested Python")
-    wmh_save_idx = next(i for i, s in enumerate(wmh_steps) if s.get("name") == "Save Windows Arm x64 Python 3.12 toolcache")
-    assert require_idx < wmh_save_idx
-    assert any(s.get("id") == "python_retry" for s in wmh_steps)
-    assert any(s.get("id") == "python_retry" for s in jobs["model-hub-lifecycle-native"]["steps"])
+        assert restore_idx < setup_indices[0] <= setup_indices[-1] < verify_idx < save_idx < first_pkg_install_idx
 
 
 def test_manifest_consistency_lanes_run_concurrently_and_fail_closed(tmp_path: Path) -> None:

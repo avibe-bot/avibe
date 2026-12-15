@@ -1110,8 +1110,15 @@ jobs:
         with:
           python-version: "3.12"
           architecture: ${{ matrix.python_arch }}
+      - name: Require requested interpreter
+        shell: bash
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
+          test -n "$SETUP_PYTHON"
+          "$SETUP_PYTHON" -c 'import os, sys, sysconfig; assert sys.version_info[:2] == (3, 12); assert os.name != "nt" or sysconfig.get_platform() == "win-amd64"'
       - name: Save Windows Arm x64 Python 3.12 toolcache
-        if: runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.python_arch == 'x64' && steps.python_toolcache.outputs.cache-hit != 'true' && (steps.python.outputs.python-path != '' || steps.python_retry.outputs.python-path != '')
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.python_arch == 'x64' && steps.python_toolcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
@@ -1123,13 +1130,11 @@ jobs:
         with:
           path: ${{ env.UV_CACHE_DIR }}
           key: ${{ runner.os }}-${{ runner.arch }}-lifecycle-uv-0.13.7-py3.12-${{ matrix.python_arch }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Require requested interpreter and install locked test dependencies
+      - name: Install locked test dependencies
         shell: bash
         env:
           SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
         run: |
-          test -n "$SETUP_PYTHON"
-          "$SETUP_PYTHON" -c 'import os, sys, sysconfig; assert sys.version_info[:2] == (3, 12); assert os.name != "nt" or sysconfig.get_platform() == "win-amd64"'
           "$SETUP_PYTHON" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           mkdir -p ui/dist
           printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
@@ -2195,8 +2200,30 @@ jobs:
           python-version: "3.12"
           architecture: x64
 
+      - name: Set up Python again if the first attempt installed nothing
+        if: steps.python.outputs.python-path == ''
+        id: python_retry
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Require the requested Python
+        shell: pwsh
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
+          if (-not $env:SETUP_PYTHON) {
+            throw "setup-python reported no interpreter in two attempts"
+          }
+          $build = & $env:SETUP_PYTHON -c "import sys, sysconfig; print('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sysconfig.get_platform()))"
+          if ($LASTEXITCODE -ne 0 -or $build -ne "3.12 win-amd64") {
+            throw "This job needs Python 3.12 win-amd64; $env:SETUP_PYTHON is '$build'"
+          }
+          Write-Host "Python $build at $env:SETUP_PYTHON"
+
       - name: Save Windows Arm x64 Python 3.12 toolcache
-        if: runner.os == 'Windows' && runner.arch == 'ARM64' && steps.python_toolcache.outputs.cache-hit != 'true' && steps.python.outputs.python-path != ''
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && steps.python_toolcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
