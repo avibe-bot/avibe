@@ -374,6 +374,31 @@ def _write_fake_apple_tools(
     )
     xcrun.chmod(0o755)
 
+    # Cap fake-Safari settle sleeps (>= 1s) when executing the workflow capture
+    # heredoc against the fake Apple tools above, while preserving real short
+    # HTTP readiness polls (0.25s), SIGTERM grace waits (0.5s), and real
+    # sys.executable for the loopback http.server subprocess.
+    py_shim = bin_dir / "python3"
+    py_shim.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os
+            import sys
+            import time
+
+            if sys.argv[1:] == ["-I", "-"]:
+                _real_sleep = time.sleep
+                time.sleep = lambda seconds: _real_sleep(0.01 if float(seconds) >= 1.0 else float(seconds))
+                exec(compile(sys.stdin.read(), "<workflow-capture>", "exec"), {{"__name__": "__main__"}})
+            else:
+                os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+            """
+        ),
+        encoding="utf-8",
+    )
+    py_shim.chmod(0o755)
+
 
 def test_design_frames_capture_and_cleanup_happy_path_closed_log(tmp_path: Path) -> None:
     _, wf = _load_workflow()
