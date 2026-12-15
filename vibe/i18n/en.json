@@ -518,8 +518,8 @@
       "authz_used": "This verification was already used. Start a new verification.",
       "state_changed": "The secret changed during verification. Refresh and try again.",
       "setup_required": "Set up a passkey first before viewing or copying Standard values.",
-      "legacy_registration_missing": "This passkey cannot be verified by the server. Register a passkey in Vault settings to continue.",
-      "factor_unavailable": "The saved passkey is unavailable. Check Vault settings and try again."
+      "legacy_registration_missing": "This Vault's Passkey is from an older version and has no verifiable registration, so Standard values can't be viewed here. Existing secrets are unchanged.",
+      "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so Standard values can't be viewed here. Existing secrets are unchanged."
     },
     "standard_upgrade": {
       "already_protected": "This secret is already Protected.",
@@ -543,8 +543,8 @@
       "verification_failed": "Could not verify removal of the Standard copy. No changes were saved.",
       "state_changed": "The secret changed during conversion. It is still Standard; refresh and try again.",
       "setup_required": "Set up your Vault Passkey before moving secrets to Protected.",
-      "legacy_registration_missing": "This Passkey cannot be verified by the server. Register a Passkey in Vault settings to continue.",
-      "factor_unavailable": "The saved Passkey is unavailable. Check Vault settings and try again.",
+      "legacy_registration_missing": "This Vault's Passkey is from an older version and has no verifiable registration, so this can't be moved to Protected. It is still Standard and works as before.",
+      "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so this can't be moved to Protected. It is still Standard and works as before.",
       "owner_only": "Only the instance owner can perform this Vault action."
     },
     "hd": {
