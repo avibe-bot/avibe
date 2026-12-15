@@ -403,13 +403,6 @@ export function EmailEntry({
   const [shown, setShown] = useState(false);
   const resuming = onResume !== undefined;
 
-  useEffect(() => {
-    if (resuming) {
-      setPassword('');
-      setShown(false);
-    }
-  }, [resuming]);
-
   // Entering password mode focuses the field the person needs next.
   useEffect(() => {
     if (mode !== 'password') return;

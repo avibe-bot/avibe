@@ -556,6 +556,7 @@ export function useSignInFlow<Session, Action extends string>({
     if (screen === 'email') {
       return (
         <EmailEntry
+          key={pending ? 'resume' : 'email'}
           mode={emailMode}
           email={email}
           busy={busy}
