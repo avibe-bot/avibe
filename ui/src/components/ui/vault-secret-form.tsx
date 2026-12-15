@@ -28,6 +28,7 @@ import {
   type DependencyItem,
   type SigningAddresses,
   type VaultCapabilities,
+  type VaultFieldType,
   type VaultRequestSpec,
   type VaultSecret,
   type VaultCreatePayload,
@@ -82,9 +83,10 @@ import {
   VaultFieldsHeader,
   VaultFieldTemplateMenu,
   VaultTotpQrButton,
+  VaultTotpToggle,
 } from './vault-field-list';
 import { TotpLivePreviewCard } from './vault-totp-reveal-dialog';
-import { parseTotpInput } from '@/lib/vaultTotp';
+import { isTotpFieldName, isTotpUriValue, parseTotpInput } from '@/lib/vaultTotp';
 import { HintLine, KeySourceTabs } from './vault-key-builder-parts';
 import { VaultProtectedKeyFields } from './vault-protected-key-fields';
 import {
@@ -113,23 +115,32 @@ type FieldDraft = {
   recipe?: GenerateRecipe;
   /** The generator filled this row and it hasn't been typed over. A flag, never a copy of the value. */
   generated?: boolean;
-  /** Optional field type ('totp' for 2FA seed fields). */
-  fieldType?: 'secret' | 'totp';
+  /** The type chosen by hand or declared by the request ('totp' for 2FA seed fields). Read only with `fieldTypeManual`. */
+  fieldType?: VaultFieldType;
+  /** The type was chosen by hand or named by the request: name and value edits never change it. */
+  fieldTypeManual?: boolean;
 };
 
 let nextFieldDraftId = 0;
-const fieldDraft = (name: string, value = '', fieldType?: 'secret' | 'totp'): FieldDraft => ({
+const fieldDraft = (name: string, value = '', fieldType?: VaultFieldType, fieldTypeManual = false): FieldDraft => ({
   id: nextFieldDraftId++,
   name,
   value,
-  ...(fieldType === 'totp' ? { fieldType: 'totp' as const } : {}),
+  ...(fieldType ? { fieldType } : {}),
+  ...(fieldTypeManual ? { fieldTypeManual: true } : {}),
 });
 
-function isValidTotpDraft(row: FieldDraft): boolean {
-  if (row.fieldType !== 'totp') return true;
-  if (!row.value.trim()) return false;
+/** A field is 2FA by hand/request, or, when no one chose, because its name or value says so. */
+function fieldTypeOf(chosen: VaultFieldType | undefined, manual: boolean | undefined, autoAllowed: boolean, name: string, value: string): VaultFieldType {
+  if (manual) return chosen ?? 'secret';
+  return autoAllowed && (isTotpFieldName(name) || isTotpUriValue(value)) ? 'totp' : 'secret';
+}
+
+function isValidTotpValue(type: VaultFieldType, value: string): boolean {
+  if (type !== 'totp') return true;
+  if (!value.trim()) return false;
   try {
-    const parsed = parseTotpInput(row.value);
+    const parsed = parseTotpInput(value);
     parsed.secret.fill(0);
     return true;
   } catch {
@@ -251,6 +262,10 @@ export const VaultSecretForm: React.FC<{
   const [name, setName] = useState(fixedName ?? hdDesignState?.name ?? '');
   const [value, setValue] = useState('');
   const [fieldRows, setFieldRows] = useState<FieldDraft[] | null>(null);
+  // The single value's type, read with its Manual flag (a request that declares the type, or the
+  // user's tap on the 2FA mark). Until then its name and value decide: see `singleFieldType` below.
+  const [chosenSingleType, setChosenSingleType] = useState<VaultFieldType>(requestSpec?.field_types?.value ?? 'secret');
+  const [singleFieldTypeManual, setSingleFieldTypeManual] = useState(Boolean(requestSpec?.field_types?.value));
   const [defaultFieldIndex, setDefaultFieldIndex] = useState(0);
   // The input that should take focus when its row first mounts (after Add field or a template).
   const [focusField, setFocusField] = useState<{ id: number; part: 'name' | 'value' } | null>(null);
@@ -465,8 +480,14 @@ export const VaultSecretForm: React.FC<{
     if (requestSpec.policy?.auth?.type) setFetchAuthMode(requestSpec.policy.auth.type);
     if (requestSpec.policy?.auth?.name) setFetchAuthName(requestSpec.policy.auth.name);
     if (requestSpec.fields?.length) {
-      setFieldRows(requestSpec.fields.map((field) => fieldDraft(field, '', requestSpec.field_types?.[field])));
+      setFieldRows(requestSpec.fields.map((field) => {
+        const declared = requestSpec.field_types?.[field];
+        return fieldDraft(field, '', declared, Boolean(declared));
+      }));
       setDefaultFieldIndex(Math.max(0, requestSpec.fields.indexOf(requestSpec.default_field ?? requestSpec.fields[0])));
+    } else if (requestSpec.field_types?.value) {
+      setChosenSingleType(requestSpec.field_types.value);
+      setSingleFieldTypeManual(true);
     }
   }, [requestSpec, provisionRequestId, isTemporary]);
 
@@ -620,15 +641,25 @@ export const VaultSecretForm: React.FC<{
   const totpAllowed = protection === 'protected'
     ? Boolean(vaultCapabilities.totp_protected)
     : Boolean(vaultCapabilities.totp_standard);
-  const hasStagedTotpRow = Boolean(fieldRows?.some((row) => row.fieldType === 'totp'));
+  // 2FA by hand (or the request) always holds; otherwise a name like GITHUB_TOTP or a pasted
+  // otpauth://totp/ URI marks it, and editing that away unmarks it again. One tap on the mark
+  // sets it by hand. Nothing detects while the tier cannot hold 2FA.
+  const rowFieldType = (row: FieldDraft) => fieldTypeOf(row.fieldType, row.fieldTypeManual, totpAllowed, row.name, row.value);
+  const singleFieldType = !isKeypair && !fieldRows && staticSource !== 'file'
+    ? fieldTypeOf(chosenSingleType, singleFieldTypeManual, totpAllowed, secretName, value)
+    : 'secret';
+  const isSingleTotp = singleFieldType === 'totp';
+  const hasStagedTotpRow = Boolean(fieldRows?.some((row) => rowFieldType(row) === 'totp')) || isSingleTotp;
   const hasUnsupportedTotpDraft = !totpAllowed && hasStagedTotpRow;
   const staticFieldsOverLimit = Boolean(fieldRows && fieldRows.length > vaultMaxFields(protection));
   const staticValueReady = fieldRows
     ? !staticFieldsOverLimit &&
       !hasUnsupportedTotpDraft &&
-      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && isValidTotpDraft(field)) &&
+      fieldRows.every((field) => field.value && VAULT_FIELD_PATTERN.test(field.name) && isValidTotpValue(rowFieldType(field), field.value)) &&
       new Set(fieldRows.map((field) => field.name)).size === fieldRows.length
-    : staticSource === 'file' ? selectedFile != null && selectedFile.size > 0 : Boolean(value);
+    : staticSource === 'file'
+      ? selectedFile != null && selectedFile.size > 0
+      : Boolean(value) && !hasUnsupportedTotpDraft && isValidTotpValue(singleFieldType, value);
   const valueReady = isHd
     // Protected: the words are made or typed in the sandbox window, so the page needs nothing here.
     // Standard: a passphrase typed twice must match before the words are made.
@@ -1226,7 +1257,7 @@ export const VaultSecretForm: React.FC<{
         return;
       }
       const totpFieldTypes = !isKeypair && fieldRows
-        ? Object.fromEntries(fieldRows.filter((row) => row.fieldType === 'totp').map((row) => [row.name, 'totp' as const]))
+        ? Object.fromEntries(fieldRows.filter((row) => rowFieldType(row) === 'totp').map((row) => [row.name, 'totp' as const]))
         : {};
       const created = await api.createVaultSecret(
         {
@@ -1240,6 +1271,7 @@ export const VaultSecretForm: React.FC<{
                 ...(Object.keys(totpFieldTypes).length > 0 ? { field_types: totpFieldTypes } : {}),
               }
             : {}),
+          ...(!isKeypair && !fieldRows && isSingleTotp ? { default_field: 'value', field_types: { value: 'totp' as const } } : {}),
           ...(establishingVmk
             ? {
                 establishing_vmk: true,
@@ -1306,6 +1338,40 @@ export const VaultSecretForm: React.FC<{
   };
 
   const valueGenerated = valueFromGenerator && Boolean(value);
+  const valueTint = isSingleTotp ? 'border-mint/40 bg-mint-soft/40' : valueGenerated && 'border-mint/40 bg-mint-soft/40';
+  const valuePlaceholder = isSingleTotp ? t('vaults.totp.inputPlaceholder') : t('vaults.dialog.valuePlaceholder');
+  const valueInput = showValue && generatorOpen !== 'value' ? (
+    <Textarea
+      value={value}
+      onChange={(event) => {
+        setValueFromGenerator(false);
+        setStaticValue(event.target.value);
+      }}
+      placeholder={valuePlaceholder}
+      autoFocus={isProvision}
+      required
+      spellCheck={false}
+      autoComplete="off"
+      className={cn('min-h-[76px] min-w-0 flex-1 resize-y font-mono text-xs leading-relaxed', valueTint)}
+    />
+  ) : (
+    <Input
+      // In clear while the generator is open, so each change shows as it happens.
+      type={generatorOpen === 'value' ? 'text' : 'password'}
+      value={value}
+      onChange={(event) => {
+        setValueFromGenerator(false);
+        setStaticValue(event.target.value);
+      }}
+      placeholder={valuePlaceholder}
+      autoFocus={isProvision}
+      required
+      spellCheck={false}
+      autoComplete="off"
+      aria-label={t('vaults.dialog.value')}
+      className={cn('min-w-0 flex-1 font-mono text-xs', valueTint)}
+    />
+  );
   const valueField = (
     <div className="flex flex-col gap-2">
       {/* Protected static values are typed and handed to the sandbox as text (byte-safe UTF-8).
@@ -1328,7 +1394,9 @@ export const VaultSecretForm: React.FC<{
       {staticSource === 'text' ? (
         <div className="flex flex-col gap-2">
           <div className="flex items-start gap-2">
+            {/* Always mounted: a 2FA value hides the generator, so typing otpauth:// never remounts the input. */}
             <VaultGenerateControl
+              hidden={isSingleTotp}
               recipe={recipe}
               onRecipeChange={(next) => {
                 setRecipe(next);
@@ -1346,39 +1414,19 @@ export const VaultSecretForm: React.FC<{
               suggestionAdjusted={Boolean(specPreset?.adjusted) && !recipeChanged}
               disabled={submitting}
             >
-              {showValue && generatorOpen !== 'value' ? (
-                <Textarea
-                  value={value}
-                  onChange={(event) => {
-                    setValueFromGenerator(false);
-                    setStaticValue(event.target.value);
-                  }}
-                  placeholder={t('vaults.dialog.valuePlaceholder')}
-                  autoFocus={isProvision}
-                  required
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={cn('min-h-[76px] min-w-0 flex-1 resize-y font-mono text-xs leading-relaxed', valueGenerated && 'border-mint/40 bg-mint-soft/40')}
-                />
-              ) : (
-                <Input
-                  // In clear while the generator is open, so each change shows as it happens.
-                  type={generatorOpen === 'value' ? 'text' : 'password'}
-                  value={value}
-                  onChange={(event) => {
-                    setValueFromGenerator(false);
-                    setStaticValue(event.target.value);
-                  }}
-                  placeholder={t('vaults.dialog.valuePlaceholder')}
-                  autoFocus={isProvision}
-                  required
-                  spellCheck={false}
-                  autoComplete="off"
-                  aria-label={t('vaults.dialog.value')}
-                  className={cn('min-w-0 flex-1 font-mono text-xs', valueGenerated && 'border-mint/40 bg-mint-soft/40')}
-                />
-              )}
+              {valueInput}
             </VaultGenerateControl>
+            {isSingleTotp ? (
+              <VaultTotpQrButton
+                disabled={formBusy}
+                onDecoded={(decoded) => {
+                  setError(null);
+                  setValueFromGenerator(false);
+                  setStaticValue(decoded);
+                }}
+                onError={(message) => setError(message)}
+              />
+            ) : null}
             <Button
               type="button"
               variant="ghost"
@@ -1389,11 +1437,21 @@ export const VaultSecretForm: React.FC<{
               {showValue ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
             </Button>
           </div>
-          {valueGenerated && generatorOpen !== 'value' ? (
+          {valueGenerated && !isSingleTotp && generatorOpen !== 'value' ? (
             <div className="flex flex-wrap items-center gap-2">
               <VaultGeneratedBadge />
               <span className="text-[11px] text-muted">{t('vaults.generate.generatedHint')}</span>
             </div>
+          ) : null}
+          {isSingleTotp ? <TotpLivePreviewCard rawValue={value} /> : null}
+          {hasUnsupportedTotpDraft ? (
+            <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive-ink">
+              {t('vaults.totp.tierUnsupportedNotice')}
+            </p>
+          ) : isSingleTotp ? (
+            <p className="rounded-lg border border-border bg-surface-2 px-3 py-2 text-xs text-muted">
+              {t(protection === 'protected' ? 'vaults.totp.custodyNoticeProtected' : 'vaults.totp.custodyNoticeStandard')}
+            </p>
           ) : null}
         </div>
       ) : (
@@ -1435,14 +1493,17 @@ export const VaultSecretForm: React.FC<{
   // for Add field, `password` for a template), and a selected file is dropped because file
   // uploads hold one value only.
   // The single value moves into the default row, keeping its generated mark and settings.
+  // A 2FA mark it wears (by hand or by its name) moves with it and stays.
   const carriedValue = (field: string): FieldDraft => ({
-    ...fieldDraft(field, value),
-    ...(valueGenerated ? { generated: true, recipe } : {}),
+    ...fieldDraft(field, value, singleFieldType, singleFieldTypeManual || isSingleTotp),
+    ...(valueGenerated && !isSingleTotp ? { generated: true, recipe } : {}),
   });
   const leaveSingleValue = () => {
     setStaticValue('');
     setStaticSource('text');
     clearSelectedFile();
+    setChosenSingleType('secret');
+    setSingleFieldTypeManual(false);
   };
   const addFieldRow = () => {
     const added = fieldDraft('');
@@ -1454,7 +1515,7 @@ export const VaultSecretForm: React.FC<{
     const rows = fields.map((field) =>
       field === defaultField
         ? carriedValue(field)
-        : fieldDraft(field, '', totpAllowed && field === 'totp' ? 'totp' : undefined),
+        : fieldDraft(field),
     );
     setFieldRows(rows);
     setDefaultFieldIndex(fields.indexOf(defaultField));
@@ -1491,7 +1552,7 @@ export const VaultSecretForm: React.FC<{
       <VaultFieldList onAdd={addFieldRow} addDisabled={submitting || fieldRows.length >= vaultMaxFields(protection)}>
         {fieldRows.map((row, index) => {
           const label = row.name || String(index + 1);
-          const isTotp = row.fieldType === 'totp';
+          const isTotp = rowFieldType(row) === 'totp';
           const nameIssue = fieldNameIssues[index];
           // A blank name or value only counts as an error once the user has been there.
           const issue = nameIssue === 'nameRequired'
@@ -1506,6 +1567,7 @@ export const VaultSecretForm: React.FC<{
               onToggleTotp={totpAllowed ? () =>
                 patchFieldRow(row.id, {
                   fieldType: isTotp ? 'secret' : 'totp',
+                  fieldTypeManual: true,
                   generated: false,
                 }) : undefined}
               name={{
@@ -1553,26 +1615,23 @@ export const VaultSecretForm: React.FC<{
                   <VaultGeneratedBadge />
                 ) : undefined
               }
-              wrapValue={
-                isTotp
-                  ? undefined
-                  : (input) => (
-                      <VaultGenerateControl
-                        recipe={row.recipe ?? rowPreset(row, index)}
-                        onRecipeChange={(next) => patchFieldRow(row.id, { recipe: next })}
-                        // Only the value: the settings were already set by onRecipeChange in the same tick.
-                        onValue={(next) => patchFieldRow(row.id, { value: next, generated: true, valueTouched: true })}
-                        open={generatorOpen === row.id}
-                        onOpenChange={(open) => setGeneratorOpen(open ? row.id : null)}
-                        triggerOutside
-                        suggested={!row.recipe && Boolean(specRecipe) && rowPreset(row, index) === specRecipe}
-                        suggestionAdjusted={!row.recipe && Boolean(specPreset?.adjusted) && rowPreset(row, index) === specRecipe}
-                        disabled={submitting}
-                      >
-                        {input}
-                      </VaultGenerateControl>
-                    )
-              }
+              wrapValue={(input) => (
+                <VaultGenerateControl
+                  hidden={isTotp}
+                  recipe={row.recipe ?? rowPreset(row, index)}
+                  onRecipeChange={(next) => patchFieldRow(row.id, { recipe: next })}
+                  // Only the value: the settings were already set by onRecipeChange in the same tick.
+                  onValue={(next) => patchFieldRow(row.id, { value: next, generated: true, valueTouched: true })}
+                  open={generatorOpen === row.id}
+                  onOpenChange={(open) => setGeneratorOpen(open ? row.id : null)}
+                  triggerOutside
+                  suggested={!row.recipe && Boolean(specRecipe) && rowPreset(row, index) === specRecipe}
+                  suggestionAdjusted={!row.recipe && Boolean(specPreset?.adjusted) && rowPreset(row, index) === specRecipe}
+                  disabled={submitting}
+                >
+                  {input}
+                </VaultGenerateControl>
+              )}
               onSetDefault={() => setDefaultFieldIndex(index)}
               remove={{
                 label: t('vaults.fields.remove', { field: label }),
@@ -1605,7 +1664,20 @@ export const VaultSecretForm: React.FC<{
     </div>
   ) : (
     <div className="flex flex-col gap-1.5">
-      <span className={FIELD_LABEL}>{t('vaults.dialog.value')}</span>
+      <div className="flex items-center justify-between gap-2">
+        <span className={FIELD_LABEL}>{t('vaults.dialog.value')}</span>
+        {staticSource !== 'file' && (totpAllowed || isSingleTotp) ? (
+          <VaultTotpToggle
+            isTotp={isSingleTotp}
+            disabled={submitting}
+            onToggle={() => {
+              setChosenSingleType(isSingleTotp ? 'secret' : 'totp');
+              setSingleFieldTypeManual(true);
+              setValueFromGenerator(false);
+            }}
+          />
+        ) : null}
+      </div>
       {valueField}
       <div className="-ml-2.5 flex flex-wrap items-center gap-0.5">
         <span className="mr-1.5 flex items-center">

@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { webcrypto } from 'node:crypto';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -871,5 +871,215 @@ describe('temporary secret provision form', () => {
     expect('temporary_minutes' in payload).toBe(false);
     expect('expires_at' in payload).toBe(false);
     expect(onCreated).toHaveBeenCalledWith('STAGING_TOKEN', 'created');
+  });
+});
+
+// 2FA auto-detection: a name like GITHUB_TOTP or a pasted otpauth://totp/ URI marks a value as a
+// 2FA seed in the add form and the secure-input card, on both tiers, with one tap to undo. A type
+// chosen by hand (or declared by the request) is never changed by what is typed afterwards.
+describe('2FA auto-detection', () => {
+  const uri = 'otpauth://totp/Acme:demo@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Acme';
+  const seed = 'JBSWY3DPEHPK3PXP';
+  const nameBox = () => screen.getByText(en.vaults.dialog.name).closest('label')!.querySelector('input')!;
+  const valueBox = () => screen.getByLabelText(en.vaults.dialog.value) as HTMLInputElement;
+  const mark = () => screen.getByRole('button', { name: en.vaults.totp.toggleAria });
+  const marked = () => mark().getAttribute('aria-pressed') === 'true';
+  const rowMark = (nameLabel: string) =>
+    within(screen.getByLabelText(nameLabel).closest('[class*="group/field"]') as HTMLElement)
+      .getByRole('button', { name: en.vaults.totp.toggleAria });
+  beforeEach(() => {
+    api.listVaultSecrets.mockResolvedValue({ secrets: [], capabilities: { totp_standard: true, totp_protected: true } } as never);
+  });
+  afterEach(() => { api.listVaultSecrets.mockResolvedValue({ secrets: [] }); });
+
+  it.each(['standard', 'protected'] as const)('opens a %s secure-input card for GITHUB_TOTP already in 2FA mode, one tap back to a regular value', async (protection) => {
+    render(form(<VaultSecretForm fixedName="GITHUB_TOTP" defaultProtection={protection} onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(marked()).toBe(true));
+    expect(screen.getByPlaceholderText(en.vaults.totp.inputPlaceholder)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.vaults.totp.scanQrAria })).toBeTruthy();
+    expect(screen.getByText(protection === 'protected' ? en.vaults.totp.custodyNoticeProtected : en.vaults.totp.custodyNoticeStandard)).toBeTruthy();
+    fireEvent.click(mark());
+    expect(marked()).toBe(false);
+    expect(screen.getByPlaceholderText(en.vaults.dialog.valuePlaceholder)).toBeTruthy();
+    expect(screen.queryByText(en.vaults.totp.custodyNoticeStandard)).toBeNull();
+  });
+
+  it.each(['standard', 'protected'] as const)('saves a single %s 2FA value with default_field value and field_types value totp', async (protection) => {
+    const onCreated = vi.fn();
+    render(form(<VaultSecretForm fixedName="GITHUB_TOTP" defaultProtection={protection} onCancel={vi.fn()} onCreated={onCreated} />));
+    await waitFor(() => expect(marked()).toBe(true));
+    fireEvent.change(valueBox(), { target: { value: seed } });
+    await waitFor(() => expect(submitButton().disabled).toBe(false));
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith('GITHUB_TOTP', 'created'));
+    const payload = api.createVaultSecret.mock.calls[0][0];
+    expect(payload.default_field).toBe('value');
+    expect(payload.field_types).toEqual({ value: 'totp' });
+    expect(payload).not.toHaveProperty('fields');
+    expect(JSON.stringify(payload)).not.toContain(seed);
+  });
+
+  it('keeps a plain single value free of default_field and field_types', async () => {
+    render(form(<VaultSecretForm fixedName="ACME_API" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    fireEvent.change(valueBox(), { target: { value: 'plain' } });
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(api.createVaultSecret).toHaveBeenCalledOnce());
+    expect(api.createVaultSecret.mock.calls[0][0]).not.toHaveProperty('field_types');
+    expect(api.createVaultSecret.mock.calls[0][0]).not.toHaveProperty('default_field');
+  });
+
+  it('follows the typed name, switching on a 2FA word and back when it is typed away (otp on the way to option)', async () => {
+    render(form(<VaultSecretForm onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    expect(marked()).toBe(false);
+    fireEvent.change(nameBox(), { target: { value: 'otp' } });
+    expect(marked()).toBe(true);
+    fireEvent.change(nameBox(), { target: { value: 'option' } });
+    expect(marked()).toBe(false);
+    for (const word of ['GITHUB_TOTP', 'aws_2fa', 'githubTotp']) {
+      fireEvent.change(nameBox(), { target: { value: word } });
+      expect(marked()).toBe(true);
+    }
+    for (const word of ['laptop', 'hotp', 'oauth2_token']) {
+      fireEvent.change(nameBox(), { target: { value: word } });
+      expect(marked()).toBe(false);
+    }
+  });
+
+  it('switches on a pasted otpauth://totp URI with a live preview, and off when it is cleared; bare Base32 and hotp do not switch', async () => {
+    render(form(<VaultSecretForm fixedName="ACME_LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    fireEvent.change(valueBox(), { target: { value: seed } });
+    expect(marked()).toBe(false);
+    fireEvent.change(valueBox(), { target: { value: 'otpauth://hotp/Acme?secret=JBSWY3DPEHPK3PXP&counter=1' } });
+    expect(marked()).toBe(false);
+    fireEvent.change(valueBox(), { target: { value: uri } });
+    expect(marked()).toBe(true);
+    expect(await screen.findByText('Parsed · Acme (demo@example.com)')).toBeTruthy();
+    expect(screen.getByPlaceholderText(en.vaults.totp.inputPlaceholder)).toBeTruthy();
+    fireEvent.change(valueBox(), { target: { value: '' } });
+    expect(marked()).toBe(false);
+  });
+
+  it('never overrides a type chosen by hand, in either direction', async () => {
+    render(form(<VaultSecretForm onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    fireEvent.change(nameBox(), { target: { value: 'GITHUB_TOTP' } });
+    expect(marked()).toBe(true);
+    fireEvent.click(mark());
+    fireEvent.change(valueBox(), { target: { value: uri } });
+    fireEvent.change(nameBox(), { target: { value: 'GITHUB_MFA' } });
+    expect(marked()).toBe(false);
+    fireEvent.click(mark());
+    expect(marked()).toBe(true);
+    fireEvent.change(nameBox(), { target: { value: 'ACME_API' } });
+    fireEvent.change(valueBox(), { target: { value: 'plain' } });
+    expect(marked()).toBe(true);
+  });
+
+  it.each([
+    ['secret', 'GITHUB_TOTP', false],
+    ['totp', 'ACME_API', true],
+  ] as const)('honours a request that declares the value as %s, whatever the name', async (declared, name, expected) => {
+    render(form(<VaultSecretForm fixedName={name} provisionRequestId="req" requestSpec={{ field_types: { value: declared } }} onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    expect(marked()).toBe(expected);
+    fireEvent.change(valueBox(), { target: { value: uri } });
+    fireEvent.change(valueBox(), { target: { value: 'x' } });
+    expect(marked()).toBe(expected);
+  });
+
+  it('adds nothing when the tier cannot hold 2FA', async () => {
+    api.listVaultSecrets.mockResolvedValue({ secrets: [], capabilities: { totp_standard: false } } as never);
+    render(form(<VaultSecretForm fixedName="GITHUB_TOTP" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(api.listVaultSecrets).toHaveBeenCalled());
+    fireEvent.change(valueBox(), { target: { value: uri } });
+    expect(screen.queryByRole('button', { name: en.vaults.totp.toggleAria })).toBeNull();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(api.createVaultSecret).toHaveBeenCalledOnce());
+    expect(api.createVaultSecret.mock.calls[0][0]).not.toHaveProperty('field_types');
+  });
+
+  it('carries the 2FA mark into the default row when Add field turns the value into rows', async () => {
+    render(form(<VaultSecretForm fixedName="GITHUB_TOTP" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(marked()).toBe(true));
+    fireEvent.change(valueBox(), { target: { value: seed } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    expect(rowMark('Field 2 name').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('auto-detects per row by name and by pasted URI, undoes by editing it away, and leaves a tapped row alone', async () => {
+    render(form(<VaultSecretForm fixedName="LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    applyTemplate('Login + 2FA');
+    await waitFor(() => expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('true'));
+    change('Field 3 name', 'token');
+    expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('false');
+    change('Field 3 name', 'aws_mfa');
+    expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('true');
+    change('Value for username', uri);
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    change('Value for username', 'demo');
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(rowMark('Field 3 name'));
+    change('Field 3 name', 'totp');
+    change('Value for totp', 'x');
+    expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('seeds request rows: a declared type is final, an undeclared 2FA name is detected', async () => {
+    render(form(<VaultSecretForm fixedName="LOGIN" provisionRequestId="req" requestSpec={{ fields: ['username', 'mfa_seed', 'totp'], default_field: 'username', field_types: { totp: 'secret' } }} onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(rowMark('Field 2 name').getAttribute('aria-pressed')).toBe('true'));
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+    expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('false');
+    change('Field 3 name', 'other');
+    change('Field 3 name', 'totp');
+    expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('sends the auto-detected row types in the create payload', async () => {
+    render(form(<VaultSecretForm fixedName="LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    applyTemplate('Login + 2FA');
+    await waitFor(() => expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('true'));
+    change('Value for username', 'demo');
+    change('Value for password', 'pw');
+    change('Value for totp', uri);
+    await waitFor(() => expect(submitButton().disabled).toBe(false));
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(api.createVaultSecret).toHaveBeenCalledOnce());
+    expect(api.createVaultSecret.mock.calls[0][0].field_types).toEqual({ totp: 'totp' });
+  });
+  // Switching the type must not remount the value input: it would drop keyboard focus mid-typing.
+  it('keeps keyboard focus in the single value while the 2FA mark switches on and off', async () => {
+    render(form(<VaultSecretForm fixedName="ACME_LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    const input = valueBox();
+    input.focus();
+    fireEvent.change(input, { target: { value: 'otpauth://totp/' } });
+    expect(marked()).toBe(true);
+    expect(valueBox()).toBe(input);
+    expect(input.isConnected).toBe(true);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: 'otpauth:/' } });
+    expect(marked()).toBe(false);
+    expect(valueBox()).toBe(input);
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('keeps keyboard focus in a field row while the 2FA mark switches on and off', async () => {
+    render(form(<VaultSecretForm fixedName="LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    applyTemplate('Login + 2FA');
+    await waitFor(() => expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('true'));
+    const input = screen.getByLabelText('Value for username') as HTMLInputElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: 'otpauth://totp/' } });
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByLabelText('Value for username')).toBe(input);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: 'otpauth:/' } });
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByLabelText('Value for username')).toBe(input);
+    expect(document.activeElement).toBe(input);
   });
 });

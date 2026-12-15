@@ -32,6 +32,35 @@ export const MAX_TOTP_PERIOD_SECS = 300;
 export const MAX_TOTP_SECRET_BYTES = 512;
 export const MAX_TOTP_INPUT_BYTES = 4096;
 
+const TOTP_NAME_WORDS = new Set(['totp', 'otp', '2fa', 'mfa']);
+
+/**
+ * Whether a secret or field name says it holds a 2FA seed: `totp`, `otp`, `2fa` or `mfa` as a
+ * standalone word. Words split on separators, camelCase boundaries and a letter before `2fa`
+ * (`stripe2FA`), so `GITHUB_TOTP` and `githubTotp` match while `laptop`, `hotp` and `oauth2_token`
+ * do not.
+ */
+export function isTotpFieldName(name: string): boolean {
+  const isWord = (word: string) => TOTP_NAME_WORDS.has(word.toLowerCase());
+  return name
+    .replace(/([a-zA-Z])(2[fF][aA])(?=$|[^A-Za-z0-9])/g, '$1_$2')
+    .split(/[^A-Za-z0-9]+/)
+    .some((token) =>
+      // A whole token first, so `2FA` is not cut at its digit by the camelCase rule below.
+      isWord(token) ||
+      token
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+        .split('_')
+        .some(isWord),
+    );
+}
+
+/** Whether a value starts like a time-based `otpauth://totp/` URI, even while it is still being typed. */
+export function isTotpUriValue(raw: string): boolean {
+  return raw.trim().toLowerCase().startsWith('otpauth://totp/');
+}
+
 function parseAlgorithm(raw: string): { algorithm: TotpAlgorithm; label: 'SHA1' | 'SHA256' | 'SHA512' } {
   const upper = raw.trim().toUpperCase();
   if (upper === 'SHA1' || upper === 'SHA-1') return { algorithm: 'SHA-1', label: 'SHA1' };
