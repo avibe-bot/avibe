@@ -52,4 +52,46 @@ describe('createLazyApiDomain', () => {
     await expect(api.greet('second')).resolves.toBe('recovered second');
     expect(load).toHaveBeenCalledTimes(2);
   });
+
+  it('invokes onLoadError once per failed shared load, maps rejection, and still allows retry', async () => {
+    let rejectLoad!: (reason: unknown) => void;
+    const load = vi.fn<() => Promise<SampleDomain>>()
+      .mockImplementationOnce(() => new Promise<SampleDomain>((_, reject) => {
+        rejectLoad = reject;
+      }))
+      .mockResolvedValueOnce({
+        greet: async (name) => `back ${name}`,
+        add: async (a, b) => a + b,
+      });
+
+    const rawError = new TypeError('Failed to fetch dynamically imported module: sample.js');
+    const normalizedError = new Error('Reload to continue', { cause: rawError });
+    const onLoadError = vi.fn(() => normalizedError);
+
+    const api = createLazyApiDomain<SampleDomain>(load, { greet: true, add: true }, { onLoadError });
+
+    const first = api.greet('a');
+    const second = api.add(1, 2);
+    rejectLoad(rawError);
+
+    await expect(first).rejects.toBe(normalizedError);
+    await expect(second).rejects.toBe(normalizedError);
+    expect(onLoadError).toHaveBeenCalledTimes(1);
+    expect(onLoadError).toHaveBeenCalledWith(rawError);
+
+    await expect(api.greet('b')).resolves.toBe('back b');
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves the original error when onLoadError returns undefined', async () => {
+    const original = new Error('module factory failure');
+    const load = vi.fn<() => Promise<SampleDomain>>().mockRejectedValueOnce(original);
+    const onLoadError = vi.fn(() => undefined);
+
+    const api = createLazyApiDomain<SampleDomain>(load, { greet: true, add: true }, { onLoadError });
+
+    await expect(api.greet('first')).rejects.toBe(original);
+    expect(onLoadError).toHaveBeenCalledTimes(1);
+    expect(onLoadError).toHaveBeenCalledWith(original);
+  });
 });
