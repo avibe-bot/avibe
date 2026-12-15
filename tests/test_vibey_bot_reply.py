@@ -249,18 +249,36 @@ async def test_discord_never_redirects_an_exact_thread(monkeypatch, parent):
     thread.send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("platform,broadcast,person", [
-    ("slack", "<!channel> <!here> <!everyone> <!subteam^S123|ops>", "<@U1>"),
-    ("lark", '<at id=all></at> <at id="all"></at>', '<at id="ou_1"></at>'),
-])
-async def test_no_broadcast_mentions(send, engine, platform, broadcast, person):
+async def test_lark_no_broadcast_mentions(send, engine):
     invoke, client, _ = send
-    room = f"{platform}::channel::C"
+    room = "lark::channel::C"
     bind(engine, room)
-    assert (await invoke(room, broadcast + " " + person))["ok"]
+    person = '<at id="ou_1"></at>'
+    assert (await invoke(room, '<at id=all></at> <at id="all"></at> ' + person))["ok"]
     body = client.send_message.await_args.args[1]
     assert body.endswith(person)
-    assert "<!" not in body and "<at id=all" not in body and '<at id="all"' not in body
+    assert "<at id=all" not in body and '<at id="all"' not in body
+
+
+async def test_slack_no_broadcast_after_markdown_conversion(send, engine):
+    from config.v2_config import SlackConfig
+    from modules.im.slack import SlackBot
+
+    invoke, _, controller = send
+    slack = SlackBot(SlackConfig(bot_token="xoxb-test"))
+    slack._ensure_clients = lambda: None
+    post = AsyncMock(return_value={"ts": "123"})
+    slack.web_client = SimpleNamespace(chat_postMessage=post)
+    controller.im_clients["slack"] = slack
+    room = "slack::channel::C"
+    bind(engine, room)
+    raw = "<!channel> <!here> <!everyone> <!subteam^S123|ops>"
+    escaped = raw.replace("!", r"\!")
+    assert (await invoke(room, f"{raw}\n{escaped} <@U1>"))["ok"]
+    payload = post.await_args.kwargs
+    for body in (payload["text"], payload["blocks"][0]["text"]["text"]):
+        assert "<!" not in body
+        assert "<@U1>" in body
 
 
 async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):

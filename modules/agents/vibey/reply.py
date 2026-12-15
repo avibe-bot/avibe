@@ -38,8 +38,6 @@ def _failure(exc: Exception) -> dict:
 
 
 def _without_broadcast(platform: str, body: str) -> str:
-    if platform == "slack":
-        return re.sub(r"<!(?=channel\b|here\b|everyone\b|subteam\^)", "＜!", body, flags=re.I)
     if platform == "lark":
         return re.sub(r'''<(?=at\s+[^>]*?\bid\s*=\s*['"]?all\b)''', "＜", body, flags=re.I)
     return body

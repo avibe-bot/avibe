@@ -942,6 +942,10 @@ class SlackBot(BaseIMClient):
             if parse_mode == "markdown":
                 text = self._convert_markdown_to_slack_mrkdwn(text)
 
+            if (context.platform_specific or {}).get("exact_room"):
+                # Markdown escape restoration can itself create a broadcast. Filter
+                # the final mrkdwn, before it enters either text or a section block.
+                text = re.sub(r"<!(?=channel\b|here\b|everyone\b|subteam\^)", "＜!", text, flags=re.I)
             response = await self._send_prepared_text_message(
                 context,
                 text,
