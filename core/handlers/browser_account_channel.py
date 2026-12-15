@@ -29,7 +29,8 @@ class BrowserAccountAdmission:
 
 def refresh_browser_account(
     admission: Admission, binding_id: str, key_version: int, account_session_id: str,
-) -> AuthorizationContext:
+) -> AuthorizationContext | None:
+    """Read authority only. None means the account service definitively denied it."""
     from vibe.browser_channel_identity import load_registered_browser_identity
 
     registration = load_registered_browser_identity()
@@ -44,7 +45,9 @@ def refresh_browser_account(
         )
     except MobileError as error:
         if error.code == "invalid_link":
-            revoke_browser_link(admission)
+            # The supervisor may have stopped waiting for this blocking read.
+            # Only the supervisor can apply the result.
+            return None
         raise
 
 

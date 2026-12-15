@@ -30,6 +30,7 @@ REQUEST_TTL = 5 * 60
 USER_REPLY_TTL = 30 * 60
 REPLY_RECHECK_SECONDS = 60
 ACCOUNT_RECHECK_LEAD = 2
+ACCOUNT_REFRESH_TIMEOUT = 5.0
 # Ambiguous steers can survive recovery indefinitely and cannot be withdrawn.
 _FORWARD_DELIVERY_STATES = ("queued", "reserved", "pending_steer", "steering", "claimed", "interrupt_waiting")
 logger = logging.getLogger(__name__)
@@ -107,7 +108,7 @@ class BrowserChannel:
             return ticket
 
     async def supervise_account(self, connection: Connection) -> None:
-        from core.handlers.browser_account_channel import refresh_browser_account
+        from core.handlers.browser_account_channel import refresh_browser_account, revoke_browser_link
 
         while (grant := connection.admission.account) is not None:
             await asyncio.sleep(max(0, grant.expires_at - time.monotonic() - ACCOUNT_RECHECK_LEAD))
@@ -115,9 +116,16 @@ class BrowserChannel:
                 return
             checked_at = time.monotonic()
             try:
-                authority = await asyncio.to_thread(
-                    refresh_browser_account, connection.admission, grant.binding_id, grant.key_version, grant.session_id,
+                authority = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        refresh_browser_account, connection.admission, grant.binding_id, grant.key_version,
+                        grant.session_id,
+                    ),
+                    timeout=ACCOUNT_REFRESH_TIMEOUT,
                 )
+                if authority is None:
+                    await _write(revoke_browser_link, connection.admission)
+                    raise MobileError("invalid_link", 403)
                 await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
             except Exception as error:
                 # Do not expose an authority response or bearer in a log.
@@ -340,6 +348,8 @@ class BrowserChannel:
             connection = next((c for c in self._by_device.values() if c.hold and c.hold.id == hold_id), None)
             if connection is None:
                 raise MobileError("hold_inactive", 409)
+            if _account_expired(connection.admission):
+                raise MobileError("account_changed", 409)
             self.holds.authorize(hold_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
             if connection.wait is None:
                 loop = asyncio.get_running_loop()
@@ -389,7 +399,8 @@ class BrowserChannel:
             ):
                 continue
             async with self._lock:
-                if not _owns_wait(connection, wait) or not self._receiving_turn_live(session_id, turn_id):
+                if (not _owns_wait(connection, wait) or not self._receiving_turn_live(session_id, turn_id)
+                        or _account_expired(connection.admission)):
                     continue
                 previous = connection.member
                 if turn_id != previous:
@@ -550,9 +561,12 @@ def _touch_link(db, admission, now):
     ).values(last_seen=now))
 
 
+def _account_expired(admission: Admission) -> bool:
+    return admission.account is not None and time.monotonic() >= admission.account.expires_at
+
+
 def _link_change(db, admission, config, now, *, allow_expired_account=False):
-    if (admission.account is not None and not allow_expired_account
-            and time.monotonic() >= admission.account.expires_at):
+    if not allow_expired_account and _account_expired(admission):
         return "account_changed"
     try:
         scope = devices._scope(config)

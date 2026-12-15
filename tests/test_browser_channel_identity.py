@@ -11,6 +11,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, contextmanager
+from copy import deepcopy
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -22,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa, x25519
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
 from noise.connection import Keypair, NoiseConnection
+from sqlalchemy import func, select
 
 from config.paths import get_state_dir
 from core import device_channel_release
@@ -30,12 +35,16 @@ from core.caller_context import CallerContext
 from core.handlers import browser_account_channel, browser_channel, devices
 from core.internal_server import _bounded_json_object
 from core.mobile_health_contract import MobileError
+from storage import browser_handover, device_channel_registry as registry, message_deliveries
+from storage import projects_service, workbench_sessions_service
 from storage.importer import ensure_sqlite_state
-from storage.models import agent_sessions
+from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
+from tests.device_channel_fixture import accept_instance_account
 from tests.ui_server_test_helpers import _save_config
 from vibe import browser_channel_identity as identity, remote_access
 from vibe import internal_client, ui_server
+from vibe.browser_account_authority import check_browser_account
 from vibe.browser_noise import PATTERN, SUBPROTOCOL
 from vibe import ui_browser_account_channel as account_channel
 from vibe.ui_browser_channel_routes import TICKET_PATH
@@ -217,6 +226,32 @@ def test_browser_assertion_rejects_another_purpose_or_signer(link_assertion):
             )
 
 
+@pytest.mark.parametrize("kind", ["personal", "organization"])
+def test_account_authority_consumes_backend_wire_response(paired_config, monkeypatch, kind):
+    fixture = Path(__file__).with_name("fixtures") / "browser-account-authority" / f"{kind}.json"
+    response = json.loads(fixture.read_bytes())
+    cloud = paired_config.remote_access.vibe_cloud
+    cloud.instance_id, cloud.instance_kind = response["vibe_instance_id"], kind
+    fields = {key: response[key] for key in ("sub", "account_session_id", "binding_id")}
+
+    def authority(config, method, suffix, body, *, timeout):
+        assert (method, suffix, body, timeout) == ("POST", "browser-link/authorization", fields, 5.0)
+        return response
+
+    monkeypatch.setattr(remote_access, "_device_json_request", authority)
+    arguments = dict(subject=fields["sub"], account_session_id=fields["account_session_id"],
+                     binding_id=fields["binding_id"])
+    result = check_browser_account(paired_config, **arguments)
+    assert result.subject == fields["sub"] and result.instance_kind == kind
+    assert result.authorization_revision == 17
+    if kind == "organization":
+        assert result.organization_id == response["vibe_organization_id"]
+        assert result.organization_member_id == response["vibe_organization_member_id"]
+    response.pop("vibe_authorization_revision")
+    with pytest.raises(MobileError, match="authorization_unavailable"):
+        check_browser_account(paired_config, **arguments)
+
+
 def test_account_authority_unavailability_keeps_link_but_offline_sign_out_retires_it(link_assertion, monkeypatch):
     registration, claims, make_token = link_assertion
     cloud = registration.config.remote_access.vibe_cloud
@@ -268,7 +303,11 @@ def account_socket(link_assertion, monkeypatch):
     # App lifecycle callbacks can enqueue status reporting through a separate transport.
     monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
     ensure_sqlite_state()
-    state = SimpleNamespace(outcome=None, calls=[], authorization_reads=0, refresh_gate=None)
+    state = SimpleNamespace(
+        outcome=None, calls=[], authorization_reads=0, refresh_gate=None, refresh_started=threading.Event(),
+        device_request=remote_access._device_json_request, refresh_request=None, live_turns=set(),
+        instance_role="member",
+    )
 
     def authority(config, method, suffix, body, *, timeout):
         if suffix == "browser-channel-key":
@@ -277,21 +316,27 @@ def account_socket(link_assertion, monkeypatch):
         assert suffix == "browser-link/authorization"
         assert body == {key: claims[key] for key in ("sub", "account_session_id", "binding_id")}
         state.authorization_reads += 1
-        if state.authorization_reads == 3 and state.refresh_gate is not None:
-            assert state.refresh_gate.wait(5)
+        if state.authorization_reads == 3:
+            if state.refresh_request is not None:
+                return state.refresh_request(config, method, suffix, body, timeout=timeout)
+            if state.refresh_gate is not None:
+                state.refresh_started.set()
+                assert state.refresh_gate.wait(15)
         if state.outcome is not None:
             status, error = state.outcome
             raise remote_access.BackendRequestError(status, {"error": error})
         return {
             **body, "instance_kind": cloud.instance_kind, "vibe_instance_id": cloud.instance_id,
-            "email": "linked@example.test", "vibe_instance_role": "member",
-            "vibe_instance_access_source": "email", "vibe_authorization_revision": 4,
+            "email": "linked@example.test", "vibe_instance_role": state.instance_role,
+            "vibe_instance_access_source": "organization_group", "vibe_authorization_revision": 4,
+            "vibe_organization_id": "fixture-org", "vibe_organization_member_id": "fixture-member",
+            "vibe_organization_role": "member", "vibe_group_ids": ["fixture-group"],
         }
 
     monkeypatch.setattr(remote_access, "_device_json_request", authority)
     registration = identity.register_browser_identity()
     private = FastAPI()
-    manager = SimpleNamespace(browser_receiving_turn_live=lambda *_: False, in_flight={})
+    manager = SimpleNamespace(browser_receiving_turn_live=lambda *pair: pair in state.live_turns, in_flight={})
     register_browser_channel_ipc(private, manager, _bounded_json_object)
 
     async def request(operation, data):
@@ -344,9 +389,9 @@ class _Downlink:
             "client": ("127.0.0.1", 55123), "server": ("127.0.0.1", 443),
         }, receive, self.messages.put)
 
-    def message(self):
+    def message(self, timeout=5):
         async def read():
-            return await asyncio.wait_for(self.messages.get(), 5)
+            return await asyncio.wait_for(self.messages.get(), timeout)
 
         return self.client.portal.call(read)
 
@@ -356,8 +401,8 @@ class _Downlink:
             account_channel.STREAM_HEADER: self.token,
         })
 
-    def receive(self):
-        message = self.message()
+    def receive(self, timeout=5):
+        message = self.message(timeout)
         assert message["type"] == "http.response.body"
         if not message.get("more_body"):
             raise EOFError
@@ -404,8 +449,8 @@ class _NoiseClient:
     def send(self, frame):
         assert self.stream.post(self.encode(frame)).status_code == 204
 
-    def receive(self):
-        return json.loads(self.noise.decrypt(self.stream.receive()))
+    def receive(self, timeout=5):
+        return json.loads(self.noise.decrypt(self.stream.receive(timeout)))
 
 
 @pytest.mark.parametrize(
@@ -543,8 +588,26 @@ def _link(client, state, credential):
     challenge = client.receive()
     assert challenge["type"] == "link_challenge" and challenge["expires_in"] == 60
     assertion = state.make_token({**state.claims, "challenge": challenge["challenge"]})
-    client.send({"type": "link", "assertion": assertion, "credential": credential})
+    request = {"type": "link", "assertion": assertion, "credential": credential}
+    client.send(request)
     assert client.receive() == {"type": "linked"}
+    return request
+
+
+def test_link_challenge_only_installs_one_browser_link(account_socket):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        request = _link(client, state, _encoded(bytes(range(32))))
+        # Fresh Noise frame with the same application assertion and challenge.
+        client.send(request)
+        assert client.receive() == {"type": "error", "code": "invalid_assertion"}
+        with pytest.raises(EOFError):
+            client.receive()
+    assert [operation for operation, _ in state.calls] == ["account-install"]
+    with settings_writer() as db:
+        assert db.scalar(select(func.count()).select_from(browser_account_links)) == 1
+        assert db.scalar(select(func.count()).select_from(registry.links)) == 1
 
 
 def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_socket):
@@ -582,33 +645,92 @@ def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_sock
     assert state.calls[1] == ("account-ticket", {"binding_id", "key_version", "digest"})
 
 
-def _take_hold(state, client):
-    caller = CallerContext(
-        "ses_browser_account", turn_id="turn-browser-account", is_remote=True,
+def _account_caller(state, session_id="ses_browser_account", turn_id="turn-browser-account"):
+    return CallerContext(
+        session_id, turn_id=turn_id, is_remote=True,
         resource_user_context={"sub": state.claims["sub"], "vibe_instance_id": state.claims["instance_id"]},
     )
-    with settings_writer() as db:
-        db.execute(agent_sessions.insert().values(
-            id=caller.session_id, agent_backend="fixture", agent_variant="default",
-            session_anchor=caller.session_id, native_session_id=caller.session_id,
-            title="Private", status="active", metadata_json="{}",
-            created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
-        ))
 
+
+def _create_session(db, session_id, *, title="Private", scope_id=None):
+    db.execute(agent_sessions.insert().values(
+        id=session_id, scope_id=scope_id, agent_backend="fixture", agent_variant="default",
+        session_anchor=session_id, native_session_id=session_id, title=title,
+        status="active", metadata_json="{}", created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
+    ))
+
+
+def _request_handover(state, caller):
     async def offer():
         device_id, = state.service._by_device
         return await state.service.create(caller, device_id)
 
-    created = state.client.portal.call(offer)
+    return state.client.portal.call(offer)
+
+
+def _click_offer(client, offer):
+    client.send({
+        "type": "handover.click", "request_id": offer["request_id"], "target": offer["target"], "decision": "accept",
+    })
+    return client.receive()
+
+
+def _take_hold(state, client):
+    caller = _account_caller(state)
+    with settings_writer() as db:
+        _create_session(db, caller.session_id)
+    created = _request_handover(state, caller)
     offer_frame = client.receive()
     assert offer_frame["request_id"] == created["request_id"]
-    client.send({
-        "type": "handover.click", "request_id": offer_frame["request_id"],
-        "target": offer_frame["target"], "decision": "accept",
-    })
-    result = client.receive()
+    result = _click_offer(client, offer_frame)
     assert result["code"] == "accepted"
     return result["hold_id"]
+
+
+@pytest.mark.parametrize("can_read", [True, False], ids=["readable", "private"])
+def test_organization_handover_matches_running_account_and_projects_only_readable_title(
+    account_socket, tmp_path, can_read,
+):
+    state = account_socket
+    state.instance_role = "viewer"
+    caller = _account_caller(state)
+    accept_instance_account(state.claims["instance_id"], caller.resource_user_context["sub"], "viewer",
+                            kind="organization")
+    title = "Synthetic browser chat"
+    with settings_writer() as db:
+        # An unscoped session on an organization instance is owner-only.
+        scope_id = projects_service.create_project(db, str(tmp_path))["scope_id"] if can_read else None
+        _create_session(db, caller.session_id, title=title, scope_id=scope_id)
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        connection, = state.service._by_device.values()
+        authority = connection.admission.account.authority
+        assert authority.is_active_organization_member
+        with settings_writer() as db:
+            if can_read:
+                assert workbench_sessions_service.get_active_session(
+                    db, caller.session_id, authorization_context=authority,
+                )["title"] == title
+            else:
+                with pytest.raises(LookupError):
+                    workbench_sessions_service.get_active_session(db, caller.session_id, authorization_context=authority)
+        for wrong_identity in ({"sub": "other-account"}, {"vibe_instance_id": "other-instance"}):
+            with pytest.raises(MobileError, match="account_changed"):
+                _request_handover(state, replace(
+                    caller, resource_user_context={**caller.resource_user_context, **wrong_identity},
+                ))
+        created = _request_handover(state, caller)
+        offer = client.receive()
+        assert offer["request_id"] == created["request_id"]
+        assert ("chat_title" in offer, offer.get("chat_title")) == (can_read, title if can_read else None)
+        with settings_writer() as db:
+            row = browser_handover.read(db, created["request_id"])
+            assert row["chat_title"] == (title if can_read else None)
+        assert _click_offer(client, offer)["code"] == "accepted"
 
 
 @pytest.mark.parametrize("termination", ["disconnect", "silence"])
@@ -663,9 +785,211 @@ def test_authority_failure_detaches_a_live_hold(account_socket, monkeypatch, dec
         with pytest.raises(EOFError):
             client.receive()
         assert state.service.holds._ended[hold_id].reason == "device_disconnected"
+        with settings_writer() as db:
+            revoked_at = db.execute(select(registry.links.c.revoked_at)).scalar_one()
+            assert (revoked_at is None) == can_reconnect
     monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 2)
     state.outcome = None
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == ({"type": "ready"} if can_reconnect else {"type": "error", "code": "invalid_link"})
+        assert not state.service.holds._holds
+
+
+def _accept_reply(caller, turn_id):
+    with settings_writer() as db:
+        reply = message_deliveries.enqueue_queued(
+            db, scope_id=None, session_id=caller.session_id, text="Please continue",
+            author_id=f"remote:{caller.resource_user_context['sub']}",
+            metadata={"resource_user_context": caller.resource_user_context},
+        )
+        message_deliveries.insert_turn(
+            db, turn_id=turn_id, session_id=caller.session_id, initial_delivery_id=reply["id"],
+            state="active", backend="fixture",
+        )
+        attempt_id = message_deliveries.new_attempt_id()
+        message_deliveries.cas_delivery(
+            db, reply["id"], expected_version=reply["version"], expected_states=("queued",),
+            values={
+                "state": "pending_steer", "current_target_turn_id": turn_id,
+                "current_attempt_id": attempt_id, "current_attempt_kind": "steer",
+            },
+        )
+        accepted = message_deliveries.materialize_acceptance(
+            db, delivery_id=reply["id"], expected_attempt_id=attempt_id, turn_id=turn_id,
+            evidence={"kind": "fixture"},
+        )
+        assert accepted["state"] == "accepted"
+        return accepted["id"]
+
+
+@pytest.mark.parametrize("operation", ["wait", "resume"])
+def test_expired_browser_authority_stops_operations_while_refresh_is_pending(account_socket, monkeypatch, operation):
+    state = account_socket
+    state.refresh_gate = threading.Event()
+    monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 10)
+    monkeypatch.setattr(browser_channel, "ACCOUNT_REFRESH_TIMEOUT", 12)
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        try:
+            assert client.receive() == {"type": "ready"}
+            hold_id = _take_hold(state, client)
+            caller = _account_caller(state)
+            next_caller = replace(caller, turn_id="another-turn")
+            pending = _request_handover(state, next_caller)
+            offer = client.receive()
+            assert offer["request_id"] == pending["request_id"]
+            assert state.refresh_started.wait(2)
+            connection, = state.service._by_device.values()
+            grant = connection.admission.account
+            if operation == "resume":
+                state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+                assert client.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+                state.live_turns.add((caller.session_id, next_caller.turn_id))
+                delivery_ids = (_accept_reply(caller, next_caller.turn_id),)
+                assert browser_channel._reply_targets(
+                    connection.admission, caller.session_id, connection.wait,
+                    turn_id=next_caller.turn_id, role="steer", delivery_ids=delivery_ids,
+                ) == {next_caller.turn_id}
+            wait = connection.wait
+            expired_at = grant.expires_at + 0.1
+            monkeypatch.setattr(browser_channel, "time", SimpleNamespace(
+                time=time.time, monotonic=lambda: expired_at,
+            ))
+            with pytest.raises(MobileError, match="account_changed"):
+                _request_handover(state, next_caller)
+            assert state.client.portal.call(state.service.offer_frame, connection, offer["request_id"]) is None
+            assert _click_offer(client, offer) == {
+                "type": "handover.result", "request_id": offer["request_id"], "code": "account_changed",
+            }
+            with settings_writer() as db:
+                assert browser_handover.read(db, offer["request_id"])["state"] == "pending"
+            if operation == "wait":
+                with pytest.raises(MobileError, match="account_changed"):
+                    state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+            else:
+                async def resume():
+                    await state.service.resume_reply(caller.session_id, next_caller.turn_id, role="steer",
+                                                     delivery_ids=delivery_ids)
+
+                state.client.portal.call(resume)
+            client.send({"type": "ping", "seq": 1})
+            assert client.receive() == {"type": "pong", "seq": 1}
+            assert state.authorization_reads == 3 and not state.refresh_gate.is_set()
+            assert connection.admission.account == grant
+            assert connection.hold.id == hold_id and connection.member == caller.turn_id
+            assert connection.wait is wait
+            # Ending a hold remains available while operations are blocked.
+            client.send({"type": "hold.take_back", "hold_id": hold_id, "reason": "taken_back"})
+            assert client.receive() == {"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
+        finally:
+            # Prevent a second immediate refresh when the held request completes.
+            monkeypatch.setattr(browser_channel, "time", time)
+            monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 2)
+            state.refresh_gate.set()
+
+
+@pytest.mark.parametrize("slow_denial", [False, True], ids=["read-timeout", "slow-denial"])
+def test_real_refresh_timeout_detaches_hold_and_keeps_link(account_socket, monkeypatch, slow_denial):
+    state = account_socket
+    refresh_account = browser_account_channel.refresh_browser_account
+    request_received = threading.Event()
+    finish_response = threading.Event()
+    refresh_finished = threading.Event()
+    outcomes = []
+    error_body = b'{"error":"access_denied"}'
+
+    class Authority(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received_at = time.monotonic()
+            request_received.set()
+            if not slow_denial:
+                finish_response.wait(10)
+                return
+            # Keep each socket read active, while the entire response takes
+            # longer than the client's five-second timeout.
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(error_body) + 24))
+            self.end_headers()
+            sent = 0
+            while sent < 24 and not finish_response.wait(0.5):
+                self.wfile.write(b" ")
+                sent += 1
+            time.sleep(max(0, received_at + 5.1 - time.monotonic()))
+            self.wfile.write(b" " * (24 - sent) + error_body)
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 10)
+
+    def record_refresh_completion(*args):
+        try:
+            return refresh_account(*args)
+        finally:
+            refresh_finished.set()
+
+    monkeypatch.setattr(browser_account_channel, "refresh_browser_account", record_refresh_completion)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Authority) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+
+        def refresh(config, method, suffix, body, *, timeout):
+            assert timeout == 5.0
+            config = deepcopy(config)
+            config.remote_access.vibe_cloud.backend_url = f"http://127.0.0.1:{server.server_port}"
+            started_at = time.monotonic()
+            try:
+                return state.device_request(config, method, suffix, body, timeout=timeout)
+            except remote_access.BackendRequestError as error:
+                outcomes.append((error.status, time.monotonic() - started_at))
+                raise
+            except RuntimeError as error:
+                outcomes.append((type(error.__cause__), time.monotonic() - started_at))
+                raise
+
+        state.refresh_request = refresh
+        credential = _encoded(bytes(range(32)))
+        try:
+            with _connect_http(state) as stream:
+                client = _NoiseClient(stream, state.key)
+                _link(client, state, credential)
+                client.send({"type": "authenticate", "credential": credential})
+                assert client.receive() == {"type": "ready"}
+                hold_id = _take_hold(state, client)
+                assert request_received.wait(2)
+                connection, = state.service._by_device.values()
+                assert connection.wait is None
+                assert client.receive(timeout=8) == {"type": "error", "code": "authorization_unavailable"}
+                with pytest.raises(EOFError):
+                    client.receive()
+                assert state.service.holds._ended[hold_id].reason == "device_disconnected"
+                assert connection.wait is None
+                if slow_denial:
+                    assert not refresh_finished.is_set()
+                    finish_response.set()
+                assert refresh_finished.wait(3)
+                transport_result, elapsed = outcomes[0]
+                if slow_denial:
+                    assert transport_result == 403 and elapsed > 5
+                else:
+                    assert transport_result is remote_access.requests.exceptions.ReadTimeout
+            with settings_writer() as db:
+                assert db.execute(select(registry.links.c.revoked_at)).scalar_one() is None
+            monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 2)
+            with _connect_http(state) as stream:
+                client = _NoiseClient(stream, state.key)
+                client.send({"type": "authenticate", "credential": credential})
+                assert client.receive() == {"type": "ready"}
+                assert not state.service.holds._holds
+        finally:
+            finish_response.set()
+            server.shutdown()
+            worker.join()
