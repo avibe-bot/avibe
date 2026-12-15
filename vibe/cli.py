@@ -16792,7 +16792,7 @@ def build_parser():
     who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
                                                                 error_help_command='vibe who set --help')
     own = who_set.add_mutually_exclusive_group()
-    own.add_argument('line', nargs='?', help='What this Session is doing')
+    own.add_argument('line', nargs='?', help='What this Session is doing (one line, at most 280 characters)')
     own.add_argument('--clear', action='store_true', help='Remove the own line')
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
 
