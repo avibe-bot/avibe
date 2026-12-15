@@ -887,6 +887,14 @@ def create_app(
         armed = watchdog.arm_warm_census(controller)
         return {"armed": armed, "controller_pid": os.getpid()}
 
+    @app.post("/internal/diagnostics/gc-census-now")
+    async def _sample_gc_census_now():
+        watchdog = getattr(controller, "_loop_watchdog", None)
+        if watchdog is None:
+            raise HTTPException(status_code=503, detail="watchdog_unavailable")
+        result = await asyncio.to_thread(watchdog.sample_census_now, controller)
+        return {"controller_pid": os.getpid(), **result}
+
     @app.post('/internal/device-owner-proof/refresh')
     async def _refresh_device_owner_proof():
         from storage.mobile_read_proof import refresh_service_proof
