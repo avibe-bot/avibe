@@ -10021,6 +10021,11 @@ async def device_list():
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
+        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and row['kind'] == 'browser_extension':
+            name = row['display_name']
+            if name in {None, '', 'Browser extension'}:
+                name = t('remote_access.browser_extension_device_name', _request_ui_language())
+            row = {**row, 'kind': 'browser', 'display_name': name}
         groups[row['group']].append(row)
     if owner and _desktop_computer_use_supported():
         from vibe import internal_client

@@ -1529,6 +1529,7 @@
     "blockerJoiner": "；"
   },
   "remote_access": {
+    "browser_extension_device_name": "浏览器扩展",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
     },

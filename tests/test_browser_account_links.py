@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import time
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from alembic import command
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
+from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import browser_account_links, device_channel_registry as registry, migrations
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import remote_device_sessions
+from vibe import device_storage_state, ui_server
 from vibe.browser_channel_identity import credential_digest
 
 OWNER = registry.Owner("pairing", "instance", "owner", "pairing-epoch")
@@ -77,6 +82,37 @@ def test_stale_assertion_does_not_reserve_credential(evidence):
         browser_account_links.install(conn, OWNER, replace(evidence, expires_at=NOW), NOW)
     with registry.settings_writer() as conn:
         assert browser_account_links.install(conn, OWNER, evidence, NOW)
+
+
+@pytest.mark.parametrize("stored_name", [None, "Browser extension"])
+def test_devices_list_localizes_browser_links_without_editing_rows(evidence, monkeypatch, stored_name):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    monkeypatch.setattr(ui_server, "_device_viewer", lambda: (OWNER.binding, evidence.subject, True, None))
+    monkeypatch.setattr(ui_server, "_device_read_scope", lambda _: ((OWNER.instance, None), {}, {}, {}))
+    monkeypatch.setattr(ui_server, "_device_owner_fields", lambda: {})
+    monkeypatch.setattr(ui_server, "_host_network_fields", lambda _: {})
+    monkeypatch.setattr(ui_server, "_desktop_computer_use_supported", lambda: False)
+
+    async def storage_state():
+        return SimpleNamespace(state="waiting", localized=lambda _: {"state": "waiting"})
+
+    monkeypatch.setattr(device_storage_state, "current_state_async", storage_state)
+    now = int(time.time())
+    with registry.settings_writer() as conn:
+        epoch = browser_account_links.install(conn, OWNER, replace(evidence, expires_at=now + 60), now)
+        conn.execute(registry.links.update().where(registry.links.c.epoch == epoch).values(display_name=stored_name))
+        link, _ = browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, now)
+    with TestClient(ui_server.app, base_url="http://127.0.0.1", client=("127.0.0.1", 55123)) as client:
+        for language, label in (("en-US", "Browser extension"), ("zh-CN", "浏览器扩展")):
+            response = client.get("/api/devices", headers={"Accept-Language": language})
+            assert response.status_code == 200, response.text
+            row, = [row for row in response.json()["mine"] if row["id"] == link["device_id"]]
+            assert row["kind"] == "browser"
+            assert row["display_name"] == label
+            assert all(item["kind"] != "schedule" for item in row["functions"])
+    with get_cached_sqlite_engine().connect() as conn:
+        row, _ = browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, now)
+        assert row["display_name"] == stored_name
 
 
 def test_browser_account_migration_round_trip_leaves_existing_registry_data(tmp_path):

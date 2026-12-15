@@ -8635,7 +8635,7 @@ def browser_wait(managers, monkeypatch):
 
 @pytest.mark.parametrize("case", [
     "no-reply", "withdrawn-before-deadline", "withdrawn-after-deadline", "multiple-withdrawals",
-    "non-user", "other-account", "remote-owner", "wrong-instance", "empty-content", "pre-wait",
+    "non-user", "other-account", "remote-owner", "wrong-instance", "empty-content", "pre-wait", "baseline-reply",
     "at-deadline", "post-deadline", "archived", "read-error",
 ])
 def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait, monkeypatch, caplog, case):
@@ -8679,12 +8679,30 @@ def test_browser_reply_deadline_reads_authoritative_queue(managers, browser_wait
         reads = []
         original_read = browser_channel._reply_targets
         monkeypatch.setattr(browser_channel, "_reply_targets", observed_read)
-        if case == "pre-wait":
-            await queue(content="earlier", author_id="local")
+        if case in {"pre-wait", "baseline-reply"}:
+            prior = await queue(content="earlier", author_id="local")
+            if case == "baseline-reply":
+                from datetime import datetime, timezone
+
+                started = datetime(2026, 12, 15, 12, 0, 0, 100000, tzinfo=timezone.utc)
+
+                class TestClock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return started
+
+                monkeypatch.setattr(browser_channel, "datetime", TestClock)
+                # An earlier queued row can share the boundary timestamp.
+                with writer.begin() as conn:
+                    conn.execute(update(message_deliveries).where(message_deliveries.c.id == prior).values(
+                        submitted_at=started.isoformat(),
+                    ))
         await channel.wait_for_user(caller, hold_id)
         waiting_task = connection.wait_task
         assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
         try:
+            if case == "baseline-reply":
+                assert prior in connection.wait.prior_delivery_ids
             if case in {"withdrawn-before-deadline", "withdrawn-after-deadline", "multiple-withdrawals", "archived"}:
                 replies = [await queue(content="done", author_id="local")]
                 if case == "multiple-withdrawals":
@@ -9092,7 +9110,7 @@ def test_browser_reply_lookup_uses_bounded_plan_on_migrated_schema(tmp_path, sql
     "account-channel-only",
 ])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
 
     from core import device_channel_release
     from core.caller_context import CallerContext
@@ -9112,6 +9130,17 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             if case == "account-channel-only":
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+                started = datetime.now(timezone.utc).replace(microsecond=100000)
+
+                class TestClock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return started
+
+                monkeypatch.setattr(browser_channel, "datetime", TestClock)
+                monkeypatch.setattr(delivery_store, "turn_now_iso", lambda: (
+                    started + timedelta(microseconds=100000)
+                ).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
             hold_id = connection.hold.id
             await channel.wait_for_user(caller, hold_id)
             wait_task = connection.wait_task
@@ -9169,6 +9198,8 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 assert submitted_at.endswith("Z") and "." in submitted_at
                 submitted = datetime.fromisoformat(submitted_at[:-1] + "+00:00")
                 assert connection.wait.started_at <= submitted < connection.wait.deadline
+                if case == "account-channel-only":
+                    assert submitted.replace(microsecond=0) == started.replace(microsecond=0)
             if case in {"drained-after-deadline", "prewrite-requeues"}:
                 sampled = asyncio.Event()
                 loop = asyncio.get_running_loop()
