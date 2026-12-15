@@ -565,6 +565,25 @@ typealias DirectLoadGateProvider = @MainActor () -> DirectLoadGate
 /// reports. It exists only when a transport is registered.
 @MainActor
 final class DirectPathController {
+    /// Why a return's held `direct.status()` batch was released.
+    /// Raw values match the return-record `reason` alphabet.
+    enum HeldStatusRelease: String, Equatable, Sendable {
+        /// Answered immediately at re-bind settlement (failed bind, no target,
+        /// strict, cold, expired, or non-selected host).
+        case bind = "bind"
+        /// Released once direct preference was authorised for the selected host.
+        case preference = "pref"
+        /// Released on a negative transport, probation, or path-loss report.
+        case negative = "negative"
+        /// Released when the remaining original foreground hold deadline elapsed.
+        case deadline = "deadline"
+        /// Settled as `nil` because the runtime, store, account, selection, or
+        /// foreground stay ended before a status could be answered.
+        case stale = "stale"
+        /// Nothing was held on the return.
+        case none = "none"
+    }
+
     private struct Fence: Equatable, Sendable {
         let selection: Int
         let pathGeneration: Int
@@ -803,6 +822,27 @@ final class DirectPathController {
 
     private var heldReplies: [HeldReply] = []
     private var isResuming = false
+    /// A warm automatic return's detached `direct.status()` batch waiting past
+    /// re-bind confirmation for direct preference, a negative/loss/probation
+    /// report, invalidation, or the remaining original foreground hold deadline.
+    private struct DetachedHeldStatusWait {
+        let id: UInt64
+        let target: DirectTarget
+        let store: UUID
+        let runtime: MobileRuntimeContext
+        let accountEpoch: Int
+        let entries: [HeldReply]
+        var wake: Task<Void, Never>?
+    }
+    private var detachedHeldStatusWait: DetachedHeldStatusWait?
+    private var detachedHeldStatusWaitGeneration: UInt64 = 0
+    /// Selection number for which a negative/probation/loss report has been
+    /// observed, so a synchronous negative during `select()` releases a
+    /// detached batch immediately instead of waiting for the deadline.
+    private var negativeReportSelection: Int?
+    /// Release reason of the most recent return's held status batch (hook for
+    /// the return record).
+    private(set) var lastHeldStatusRelease: HeldStatusRelease = .none
     /// Relay closes decided on the main actor that the listener has not
     /// issued yet: the relays not yet cancelled, their authority not yet
     /// ended. Bookkeeping only; the claims decided what each close counts.
@@ -919,6 +959,9 @@ final class DirectPathController {
         awaitingFirstConnect.remove(host)
         Self.logger.notice("Direct path: a host the listener could not carry loads by WebKit's own path")
         sequence += 1
+        if detachedHeldStatusWait?.target.authority.host == host, detachedHeldStatusWait?.store == store {
+            releaseDetachedHeldStatus(.negative)
+        }
         notify()
         onAvailabilityChanged()
         return true
@@ -1169,9 +1212,106 @@ final class DirectPathController {
     private func settleHeldReplies() {
         let held = heldReplies
         heldReplies.removeAll()
+        let detached = takeDetachedHeldStatus(reason: .stale)
+        if !held.isEmpty {
+            lastHeldStatusRelease = .stale
+        }
+        for entry in detached {
+            entry.reply(nil)
+        }
         for entry in held {
             entry.reply(nil)
         }
+    }
+
+    /// Detaches any active post-bind status wait, cancels its wake, and records
+    /// `reason`. Returns the detached entries (empty when nothing was waiting).
+    private func takeDetachedHeldStatus(reason: HeldStatusRelease) -> [HeldReply] {
+        guard let wait = detachedHeldStatusWait else {
+            return []
+        }
+        detachedHeldStatusWait = nil
+        detachedHeldStatusWaitGeneration &+= 1
+        wait.wake?.cancel()
+        lastHeldStatusRelease = reason
+        return wait.entries
+    }
+
+    private func releaseDetachedHeldStatus(
+        _ reason: HeldStatusRelease,
+        for expectedTarget: DirectTarget? = nil,
+        asStale: Bool = false
+    ) {
+        guard let wait = detachedHeldStatusWait else {
+            return
+        }
+        if let expectedTarget, wait.target != expectedTarget {
+            return
+        }
+        let stillValid = !asStale
+            && !isInBackground
+            && websiteDataStore.identifier == wait.store
+            && runtime == wait.runtime
+            && accountEpoch == wait.accountEpoch
+        let effectiveReason = stillValid ? reason : .stale
+        let entries = takeDetachedHeldStatus(reason: effectiveReason)
+        if !stillValid {
+            for entry in entries {
+                entry.reply(nil)
+            }
+            return
+        }
+        answerLiveEntries(entries)
+    }
+
+    private func releaseDetachedHeldStatusIfAuthorized() {
+        guard
+            let wait = detachedHeldStatusWait,
+            preferred == .direct,
+            let target,
+            target == wait.target,
+            directAuthorized(for: target.authority)
+        else {
+            return
+        }
+        releaseDetachedHeldStatus(.preference, for: target)
+    }
+
+    private func detachedHeldStatusWaitDidExpire(_ waitID: UInt64) {
+        guard
+            let wait = detachedHeldStatusWait,
+            wait.id == waitID
+        else {
+            return
+        }
+        releaseDetachedHeldStatus(.deadline)
+    }
+
+    private func answerLiveEntries(_ entries: [HeldReply]) {
+        for entry in entries {
+            // Answered only for the runtime and store it was asked under,
+            // while still in the foreground.
+            guard
+                !isInBackground,
+                entry.store == websiteDataStore.identifier,
+                entry.runtime == runtime
+            else {
+                entry.reply(nil)
+                continue
+            }
+            entry.reply(currentStatus(for: entry.origin))
+        }
+    }
+
+    private func answerHeldRepliesImmediately(
+        _ held: [HeldReply],
+        reason: HeldStatusRelease = .bind
+    ) {
+        let hasLive = held.contains {
+            $0.store == websiteDataStore.identifier && $0.runtime == runtime
+        }
+        lastHeldStatusRelease = hasLive ? reason : .stale
+        answerLiveEntries(held)
     }
 
     // MARK: Runtime and account
@@ -1486,6 +1626,10 @@ final class DirectPathController {
     /// longer foreground watchdog so a hung bind cannot leave the page unable
     /// to load.
     private var foregroundFailoverHoldWake: Task<Void, Never>?
+    /// Absolute monotonic deadline (in `probationClock.now()` milliseconds)
+    /// captured when `#5458`'s foreground hold starts. Shared with the
+    /// post-bind status wait so no fresh second is granted after re-bind.
+    private var foregroundReturnHoldDeadlineMs: Int64?
 
     /// Whether `host`'s route allows fail-over now. 「仅直连和中继」 is
     /// unchanged: none. In the background the background rule decides; in the
@@ -1509,11 +1653,15 @@ final class DirectPathController {
             return
         }
         foregroundFailoverHeld = true
+        let milliseconds = max(Int64((timing.foregroundFailoverHoldSeconds * 1_000).rounded(.up)), 1)
+        let startedAtMs = probationClock.now()
+        foregroundReturnHoldDeadlineMs = startedAtMs <= Int64.max - milliseconds
+            ? startedAtMs + milliseconds
+            : Int64.max
         writeFailoverPolicy()
         let holdID = foregroundFailoverHoldGeneration
         let store = websiteDataStore.identifier
         let epoch = accountEpoch
-        let milliseconds = max(Int64((timing.foregroundFailoverHoldSeconds * 1_000).rounded(.up)), 1)
         let sleep = probationClock.sleep
         foregroundFailoverHoldWake = Task { @MainActor [weak self] in
             do {
@@ -1533,6 +1681,7 @@ final class DirectPathController {
         foregroundFailoverHoldGeneration &+= 1
         foregroundFailoverHoldWake?.cancel()
         foregroundFailoverHoldWake = nil
+        foregroundReturnHoldDeadlineMs = nil
     }
 
     private func foregroundFailoverHoldDidExpire(_ holdID: UInt64, store: UUID, accountEpoch epoch: Int) {
@@ -1653,6 +1802,9 @@ final class DirectPathController {
         let wasStrict = needsListener(host)
         if enabled {
             guard requestedStrict.insert(host).inserted else { return }
+            if detachedHeldStatusWait?.target.authority.host == host {
+                releaseDetachedHeldStatus(.bind)
+            }
             choiceDidChangeOnLiveLink(host, wasStrict: wasStrict)
             policyGeneration[host, default: 0] &+= 1
             if needsListener(host), !directAuthorized(for: authority), let port = listenerPort {
@@ -1740,7 +1892,11 @@ final class DirectPathController {
 
     /// A runtime opened, after its route was prepared.
     func runtimeDidOpen(_ runtime: MobileRuntimeContext) {
+        let changed = self.runtime != runtime
         self.runtime = runtime
+        if changed {
+            settleHeldReplies()
+        }
         advanceGeneration()
         select()
         updatePreference()
@@ -1803,6 +1959,7 @@ final class DirectPathController {
             return
         }
         selection += 1
+        negativeReportSelection = nil
         scopeDidChange()
         let target = DirectTarget(
             selection: selection,
@@ -1836,6 +1993,8 @@ final class DirectPathController {
         }
         acceptedGeneration = nil
         replacedGenerations.removeAll()
+        negativeReportSelection = nil
+        releaseDetachedHeldStatus(.stale, asStale: true)
         guard target != nil else {
             return
         }
@@ -1856,6 +2015,8 @@ final class DirectPathController {
         switch report {
         case .answeredWithoutLink:
             unlinkedAnswers[target.authority.host, default: 0] &+= 1
+            negativeReportSelection = target.selection
+            releaseDetachedHeldStatus(.negative, for: target)
             onAvailabilityChanged()
             return
         case .usable(let generation):
@@ -1880,7 +2041,9 @@ final class DirectPathController {
             guard linkIsAdopted(for: target) else {
                 isUsable = false
                 currentPath = nil
+                negativeReportSelection = target.selection
                 updatePreference()
+                releaseDetachedHeldStatus(.negative, for: target)
                 return
             }
             adoptedPathIsUsable(for: target)
@@ -1906,6 +2069,7 @@ final class DirectPathController {
             isUsable = false
             transportUsable = false
             currentPath = nil
+            negativeReportSelection = target.selection
             advanceGeneration()
         case .lost(let cause):
             isUsable = false
@@ -1913,6 +2077,7 @@ final class DirectPathController {
             endProbationLink(cause.linkEnd)
             let pathAtLoss = currentPath
             currentPath = nil
+            negativeReportSelection = target.selection
             advanceGeneration()
             // The preference is published before the closure, which is now
             // published in this turn: no status says `direct` for a path
@@ -1931,6 +2096,7 @@ final class DirectPathController {
             return
         }
         updatePreference()
+        releaseDetachedHeldStatus(.negative, for: target)
         let host = target.authority.host
         if armed.contains(host), lossWake == nil {
             let seconds = timing.strictOpenSeconds
@@ -2067,6 +2233,7 @@ final class DirectPathController {
         let previous = currentPath
         currentPath = transport.pathDiagnostics.current
         stickyDropped = false
+        negativeReportSelection = nil
         let wasDirect = preferred == .direct
         updatePreference()
         rememberProbationPath()
@@ -2690,10 +2857,16 @@ final class DirectPathController {
             next = .tunnel
         }
         guard next != preferred else {
+            if next == .direct {
+                releaseDetachedHeldStatusIfAuthorized()
+            }
             return
         }
         preferred = next
         sequence += 1
+        if preferred == .direct {
+            releaseDetachedHeldStatusIfAuthorized()
+        }
         notify()
     }
 
@@ -2952,6 +3125,7 @@ final class DirectPathController {
             firstBindStarted = nil
             disarmWatchdog()
             clearForegroundFailoverHold()
+            let staleDetached = takeDetachedHeldStatus(reason: .stale)
             endRecovery()
             self.listener = nil
             listenerPort = nil
@@ -2961,6 +3135,9 @@ final class DirectPathController {
             portLastKnownForeign = false
             rebinds.abandon()
             completionAwaitingCloses = nil
+            for entry in staleDetached {
+                entry.reply(nil)
+            }
             return listener
         case .published:
             return nil
@@ -3161,6 +3338,7 @@ final class DirectPathController {
             // Nothing is bound in the background: the return binds again.
             return
         }
+        releaseDetachedHeldStatus(.negative)
         if recovery == nil {
             recovery = Recovery(since: failure.at, lastFailure: failure)
         } else {
@@ -3353,6 +3531,7 @@ final class DirectPathController {
         }
         isInBackground = true
         clearForegroundFailoverHold()
+        let staleDetached = takeDetachedHeldStatus(reason: .stale)
         closeFailoverForTheBackground()
         firstRouteWake?.cancel()
         firstRouteWake = nil
@@ -3416,6 +3595,9 @@ final class DirectPathController {
             self.transport.deselect()
         }
         updatePreference()
+        for entry in staleDetached {
+            entry.reply(nil)
+        }
         onAvailabilityChanged()
     }
 
@@ -3425,6 +3607,7 @@ final class DirectPathController {
         }
         isInBackground = false
         appRequestedInBackground = false
+        lastHeldStatusRelease = .none
         probation.foreground()
         if let wait = firstRouteWait {
             firstRouteWait = FirstRouteWait(runtime: wait.runtime, store: wait.store)
@@ -3619,7 +3802,7 @@ final class DirectPathController {
             portLastKnownForeign = false
             disarmWatchdog()
             endRecovery()
-            finishResume()
+            finishResume(confirmedRebind: true)
             return
         }
         switch listener.lifecycle.phase {
@@ -3693,30 +3876,146 @@ final class DirectPathController {
     }
 
     /// Publishes the closures the background caused (unless the port may
-    /// be someone else's), answers the held status requests, sends the
-    /// state once more, and selects again.
-    private func finishResume() {
+    /// be someone else's), restores fail-over policy, selects again, and
+    /// settles or detaches the return's held status requests.
+    ///
+    /// On a confirmed warm automatic re-bind with remaining time before the
+    /// original foreground hold deadline, matching held status requests wait
+    /// past re-bind until direct preference is authorised, a negative/loss/
+    /// probation report arrives, invalidation happens, or the original
+    /// deadline elapses. New `status()` reads after `isResuming` clears never
+    /// join that detached batch.
+    private func finishResume(confirmedRebind: Bool = false) {
+        let holdDeadlineMs = foregroundReturnHoldDeadlineMs
         isResuming = false
         clearForegroundFailoverHold()
         writeFailoverPolicy()
         publishPendingClosures()
+        releaseDetachedHeldStatus(.stale, asStale: true)
+
         let held = heldReplies
         heldReplies.removeAll()
-        for entry in held {
-            // Answered only for the runtime and store it was asked under.
-            guard
-                entry.store == websiteDataStore.identifier,
-                entry.runtime == runtime
-            else {
-                entry.reply(nil)
-                continue
+
+        guard confirmedRebind, !held.isEmpty else {
+            if !held.isEmpty {
+                answerHeldRepliesImmediately(held, reason: .bind)
             }
-            entry.reply(currentStatus(for: entry.origin))
+            select()
+            updatePreference()
+            notify()
+            onAvailabilityChanged()
+            return
         }
+
+        // Start selection before settling the detached batch so a synchronous
+        // preference or negative result from the transport is observed at once.
         select()
         updatePreference()
+
+        settleOrWaitDetachedHeldReplies(held, deadlineMs: holdDeadlineMs)
         notify()
         onAvailabilityChanged()
+    }
+
+    private func settleOrWaitDetachedHeldReplies(_ held: [HeldReply], deadlineMs: Int64?) {
+        if isInBackground {
+            lastHeldStatusRelease = .stale
+            for entry in held {
+                entry.reply(nil)
+            }
+            return
+        }
+        // Only a warm automatic return waits: matching host/store/runtime/
+        // selection, listener ready, not strict, and time remaining before the
+        // original foreground hold deadline.
+        guard
+            listenerState == .ready,
+            let target,
+            let currentRuntime = runtime,
+            target.runtime == currentRuntime,
+            target.storeIdentifier == websiteDataStore.identifier,
+            routeOwner.routes(target.authority.host, store: target.storeIdentifier),
+            !requestedStrict.contains(target.authority.host)
+        else {
+            answerHeldRepliesImmediately(held, reason: .bind)
+            return
+        }
+
+        let targetHost = target.authority.host
+        let currentStore = websiteDataStore.identifier
+        var matching: [HeldReply] = []
+        var immediate: [HeldReply] = []
+        for entry in held {
+            if entry.store == currentStore, entry.runtime == currentRuntime, entry.origin.host == targetHost {
+                matching.append(entry)
+            } else {
+                immediate.append(entry)
+            }
+        }
+
+        guard !matching.isEmpty else {
+            answerHeldRepliesImmediately(immediate, reason: .bind)
+            return
+        }
+
+        // Check synchronous result from `select()` / `updatePreference()`:
+        // direct preference may already be authorised, or a synchronous
+        // negative/probation/loss report may already have arrived.
+        if preferred == .direct, directAuthorized(for: target.authority) {
+            lastHeldStatusRelease = .preference
+            answerLiveEntries(matching)
+            answerLiveEntries(immediate)
+            return
+        }
+        if negativeReportSelection == target.selection {
+            lastHeldStatusRelease = .negative
+            answerLiveEntries(matching)
+            answerLiveEntries(immediate)
+            return
+        }
+
+        // Only wait while time remains before the original hold deadline (no
+        // fresh second).
+        guard
+            let deadlineMs,
+            deadlineMs - probationClock.now() > 0
+        else {
+            lastHeldStatusRelease = .bind
+            answerLiveEntries(matching)
+            answerLiveEntries(immediate)
+            return
+        }
+
+        // Arm the detached wait BEFORE invoking immediate replies for stale or
+        // non-selected entries so re-entrant invalidation inside those replies
+        // cleanly cancels and settles the detached batch as nil.
+        detachedHeldStatusWaitGeneration &+= 1
+        let waitID = detachedHeldStatusWaitGeneration
+        let clock = probationClock
+        let wake = Task { @MainActor [weak self] in
+            let remaining = deadlineMs - clock.now()
+            if remaining > 0 {
+                do {
+                    try await clock.sleep(remaining)
+                } catch {
+                    return
+                }
+            }
+            self?.detachedHeldStatusWaitDidExpire(waitID)
+        }
+        detachedHeldStatusWait = DetachedHeldStatusWait(
+            id: waitID,
+            target: target,
+            store: currentStore,
+            runtime: currentRuntime,
+            accountEpoch: accountEpoch,
+            entries: matching,
+            wake: wake
+        )
+
+        if !immediate.isEmpty {
+            answerLiveEntries(immediate)
+        }
     }
 }
 
