@@ -12663,6 +12663,33 @@ class SessionTurnManager:
             )
         return bool(terminal.get("changed"))
 
+    async def read_turn_status_async(
+        self,
+        logical_turn_id: str,
+    ) -> tuple[str, str | None] | None:
+        """Read durable state and native start outcome off-loop, excluding the restart placeholder."""
+
+        if not logical_turn_id:
+            return None
+
+        def _query() -> tuple[str, str | None] | None:
+            if not self._durable_schema_available():
+                return None
+            with self._sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, logical_turn_id)
+            if turn is None:
+                return None
+            outcome = turn.get("start_receipt_outcome")
+            # The startup sweep marks a deferred poll unknown even when no
+            # native receipt arrived. Only that exact placeholder is empty.
+            if outcome == "unknown" and delivery_store._start_receipt(turn) == {
+                "reason": "restart_without_native_evidence"
+            }:
+                outcome = None
+            return str(turn.get("state") or ""), outcome
+
+        return await asyncio.to_thread(_query)
+
     async def fail_restored_backend_turn_async(
         self,
         turn_id: str,
