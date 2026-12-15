@@ -9089,6 +9089,7 @@ def test_browser_reply_lookup_uses_bounded_plan_on_migrated_schema(tmp_path, sql
 
 @pytest.mark.parametrize("case", [
     "drained-after-deadline", "start-hook-error", "finish-hook-error", "feature-off", "prewrite-requeues",
+    "account-channel-only",
 ])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
     from datetime import datetime
@@ -9108,6 +9109,9 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             assert not hasattr(manager, "browser_channel")
         else:
             channel, connection = await browser_wait(old_turn)
+            if case == "account-channel-only":
+                monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
+                monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
             hold_id = connection.hold.id
             await channel.wait_for_user(caller, hold_id)
             wait_task = connection.wait_task
@@ -9206,7 +9210,7 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             runner = manager.in_flight["ses_fsm"].task
             assert receiving_turn != old_turn
             assert _row(engine, reply)["state"] == "accepted"
-            if case in {"drained-after-deadline", "finish-hook-error", "prewrite-requeues"}:
+            if case in {"drained-after-deadline", "finish-hook-error", "prewrite-requeues", "account-channel-only"}:
                 assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
                 assert channel.holds.authorize(
                     hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,

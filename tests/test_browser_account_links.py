@@ -39,6 +39,7 @@ def test_link_keeps_raw_digest_and_uses_no_web_session(evidence):
         )
         assert row["epoch"] == epoch
         assert row["subject"] == "shared-account"
+        assert row["display_name"] is None
         assert row["credential_hash"] == hashlib.sha256(bytes(32)).hexdigest()
         assert session_id == evidence.account_session_id
         assert conn.scalar(select(func.count()).select_from(remote_device_sessions)) == 0
