@@ -464,7 +464,7 @@ def test_mixed_url_only_save_checks_every_write_target(
     assert (auth.read_bytes() if auth.exists() else None) == before[1]
     assert not server.remove_calls and not result.get("earlier_sign_in_removed")
     if not allowed:
-        assert "different settings" in result["message"]
+        assert "conflicting settings" in result["message"]
         assert path.read_bytes() == before[0]
         assert not restarts
         lease.assert_not_awaited()
@@ -494,7 +494,7 @@ def test_mixed_url_only_clear_checks_hidden_v1_address_before_alias_lookup(fake_
 
     result = _save("deepseek", {"base_url": None})
 
-    assert not result["ok"] and "different settings" in result["message"]
+    assert not result["ok"] and "conflicting settings" in result["message"]
     assert path.read_bytes() == before
     alias.assert_not_awaited()
 

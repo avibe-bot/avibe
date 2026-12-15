@@ -2034,7 +2034,7 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
             assert {call.kwargs["output"].idempotency_key for call in notify.await_args_list} == {
                 f"backend-failure:opencode-steer:{ATTEMPT_ID}"
             }
-            assert "wasn’t resent automatically" in notify.await_args.args[2]
+            assert "It was not resent." in notify.await_args.args[2]
 
     asyncio.run(run())
 
@@ -2242,7 +2242,7 @@ def test_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoids_r
                     assert order == [True]
                     assert len(h.outputs_emitted) == 1
                     notice = h.outputs_emitted[0]
-                    assert "follow-up" in notice.text and "couldn’t confirm" in notice.text
+                    assert "follow-up" in notice.text and "not confirmed" in notice.text
                     assert not notice.output.completes_turn
                     assert notice.output.idempotency_key == f"backend-failure:opencode-followup:{turn_id}"
                 else:
@@ -2407,7 +2407,7 @@ def test_migrated_steer_uses_message_identity_not_text(
                 assert not h.results_emitted
                 assert len(h.failures_emitted) == 1
                 notice, options = h.failures_emitted[0]
-                assert "wasn’t resent automatically" in notice
+                assert "It was not resent." in notice
                 assert options["output"].idempotency_key == f"backend-failure:lost-generation:{oc_sid}:{turn_id}"
                 with engine.connect() as conn:
                     assert delivery_store.active_turn(conn, session_id) is None
