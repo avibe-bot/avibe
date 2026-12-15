@@ -3000,6 +3000,9 @@ export const ChatPage: React.FC = () => {
           return;
         }
         if (!response.ok) {
+          // The server committed this message but could not confirm its dispatch: it holds it, and
+          // recovery delivers it. Not accepted for the composer (the error shows), but taken for a resend.
+          if (body?.dispatch_error === 'dispatch_pending') onAccepted?.();
           // A reserved ordinary message may already have cleared the server
           // draft. Start recovery for its original session before any page
           // staleness decision; the old Composer will then persist its restore

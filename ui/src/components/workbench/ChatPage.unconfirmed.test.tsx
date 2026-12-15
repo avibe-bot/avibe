@@ -301,6 +301,20 @@ describe('a steer without a receipt yet', () => {
   });
 });
 
+describe('when the server holds the new message but could not confirm its dispatch', () => {
+  it('counts it as accepted: the old row goes and is not offered for a second send', async () => {
+    mocks.apiFetch.mockResolvedValue({ ok: false, status: 504, json: async () => ({ dispatch_error: 'dispatch_pending', error: 'timeout' }) });
+    mount([unconfirmed()]);
+
+    await screen.findByText('also add the concurrency limits');
+    await act(async () => sendsAgain().click());
+
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(mocks.api.removeQueuedMessage).toHaveBeenCalledWith(SESSION, 'u1');
+    expect(document.querySelector('[data-unconfirmed-row]')).toBeNull();
+  });
+});
+
 describe('when the old row cannot be dismissed after the resend was accepted', () => {
   it('stays hidden, never offered for a second send', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
