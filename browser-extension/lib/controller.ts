@@ -1,4 +1,4 @@
-import { BrowserGroup } from './browser-group';
+import { BrowserGroup, type GroupLocation } from './browser-group';
 import { isPending, sameOffer, type Active, type Instance, type InstanceRow, type Offer, type PopupCommand, type Snapshot } from './popup-state';
 
 export const fixtureKey = 'popupFixture';
@@ -20,6 +20,8 @@ interface Preferences {
   confirmedSetup: boolean;
   connected: [string, string][];
   dismissed: string[];
+  handover?: { active: Active; group: GroupLocation };
+  ended?: Snapshot['ended'];
 }
 
 const defaults: Fixture = { instances: [
@@ -32,14 +34,15 @@ export class FixtureController {
   private readonly group: BrowserGroup;
   private preferences = emptyPreferences;
   private fixture = defaults;
-  private active?: Active;
-  private ended?: Snapshot['ended'];
   private issue?: Snapshot['issue'];
   private queue: Promise<unknown> = Promise.resolve();
   private expiration?: ReturnType<typeof setTimeout>;
 
   constructor(origin: string) {
-    this.group = new BrowserGroup(origin, () => this.changed(), () => this.takeBack('group-emptied'));
+    this.group = new BrowserGroup(origin, () => this.changed(), () => this.enqueue(async () => {
+      this.takeBack('group-emptied');
+      await this.publish();
+    }));
   }
 
   start() {
@@ -48,7 +51,11 @@ export class FixtureController {
       const { popupPreferences, popupFixture } = await chrome.storage.session.get([fixtureKey, 'popupPreferences']);
       this.preferences = (popupPreferences as Preferences | undefined) ?? emptyPreferences;
       this.fixture = (popupFixture as Fixture | undefined) ?? defaults;
-      this.changed();
+      const handover = this.preferences.handover;
+      if (handover && !await this.group.restore(handover.group)) {
+        this.takeBack('group-emptied');
+        await this.publish();
+      } else this.changed();
     });
     chrome.storage.session.onChanged.addListener((changes) => {
       const fixture = changes[fixtureKey];
@@ -87,7 +94,7 @@ export class FixtureController {
 
   private changed() {
     const offers = this.offers();
-    void chrome.action.setBadgeText({ text: !this.active && offers.length ? '•' : '' }).catch(() => {});
+    void chrome.action.setBadgeText({ text: !this.preferences.handover && offers.length ? '•' : '' }).catch(() => {});
     void chrome.runtime.sendMessage({ type: 'browser-changed' }).catch(() => {});
     clearTimeout(this.expiration);
     if (offers.length) this.expiration = setTimeout(() => this.changed(), (Math.min(...offers.map((offer) => offer.expiresAt)) - now()) * 1000);
@@ -99,15 +106,20 @@ export class FixtureController {
       account: this.preferences.signedIn ? account : undefined,
       instances: this.preferences.signedIn ? this.rows() : [],
       confirmedSetup: this.preferences.confirmedSetup,
-      offers: this.offers(), active: this.active, ended: this.ended, issue: this.issue, tab, tabs,
+      offers: this.offers(), active: this.preferences.handover?.active, ended: this.preferences.ended, issue: this.issue, tab, tabs,
     };
   }
 
   private takeBack(reason: NonNullable<Snapshot['ended']>['reason']) {
-    if (!this.active) return;
-    this.ended = { reason, active: this.active };
-    this.active = undefined;
+    const handover = this.preferences.handover;
+    if (!handover) return;
+    this.preferences.ended = { reason, active: handover.active };
+    this.preferences.handover = undefined;
     this.group.end();
+  }
+
+  private async publish() {
+    await chrome.storage.session.set({ popupPreferences: this.preferences });
     this.changed();
   }
 
@@ -120,7 +132,6 @@ export class FixtureController {
         case 'sign-out':
           this.takeBack('taken-back');
           this.preferences = emptyPreferences;
-          this.ended = undefined;
           break;
         case 'not-now': this.preferences.confirmedSetup = true; break;
         case 'connect': {
@@ -134,28 +145,29 @@ export class FixtureController {
           break;
         }
         case 'disconnect':
-          if (this.active?.instanceId === command.instanceId) this.takeBack('taken-back');
+          if (this.preferences.handover?.active.instanceId === command.instanceId) this.takeBack('taken-back');
           this.preferences.connected = this.preferences.connected.filter(([id]) => id !== command.instanceId);
           break;
         case 'decide': await this.decide(command); break;
-        case 'take-back': if (this.active?.holdId === command.holdId) this.takeBack('taken-back'); break;
-        case 'done': this.ended = undefined; break;
+        case 'take-back': if (this.preferences.handover?.active.holdId === command.holdId) this.takeBack('taken-back'); break;
+        case 'done': this.preferences.ended = undefined; break;
       }
     }
-    await chrome.storage.session.set({ popupPreferences: this.preferences });
-    this.changed();
+    await this.publish();
     return true;
   }
 
   private async decide({ offer, windowId, tab }: Extract<PopupCommand, { type: 'decide' }>) {
     if (!this.offers().some((pending) => sameOffer(pending, offer))) { this.issue = 'request-ended'; return; }
     if (tab) {
-      if (this.active) return;
-      try { await this.group.begin(windowId, tab); }
+      if (this.preferences.handover) return;
+      let group: GroupLocation;
+      try { group = await this.group.begin(windowId, tab); }
       catch { this.issue = 'tab-changed'; return; }
       if (!isPending(offer, now())) { this.group.end(); this.issue = 'request-ended'; return; }
-      this.ended = undefined;
-      this.active = { ...offer, holdId: crypto.randomUUID(), startedAt: Date.now() };
+      this.preferences.ended = undefined;
+      const active = { ...offer, holdId: crypto.randomUUID(), startedAt: Date.now() };
+      this.preferences.handover = { active, group };
     }
     this.preferences.dismissed = [...this.preferences.dismissed, offer.requestId];
   }

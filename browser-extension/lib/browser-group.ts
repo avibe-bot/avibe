@@ -7,8 +7,13 @@ export function fixtureTab(tab: chrome.tabs.Tab | undefined, origin: string): Ta
   return { id: tab.id, title: tab.title || url.hostname, url: url.href };
 }
 
+export interface GroupLocation {
+  id: number;
+  windowId: number;
+}
+
 export class BrowserGroup {
-  private group?: { id: number; windowId: number };
+  private group?: GroupLocation;
 
   constructor(private readonly origin: string, private readonly update: () => void, private readonly emptied: () => void) {}
 
@@ -38,14 +43,24 @@ export class BrowserGroup {
     const active = await this.activeTab(windowId);
     if (!active || active.id !== expected.id || active.url !== expected.url) throw new Error('The tab changed');
     const id = await chrome.tabs.group({ tabIds: active.id, createProperties: { windowId } });
-    this.group = { id, windowId };
+    const group = { id, windowId };
+    this.group = group;
     try {
       await chrome.tabGroups.update(id, { title: 'Avibe', color: 'cyan' });
       if (!(await this.list()).some((tab) => tab.id === active.id && tab.url === expected.url)) throw new Error('The tab changed');
+      return group;
     } catch (error) {
       this.end();
       throw error;
     }
+  }
+
+  async restore(group: GroupLocation): Promise<boolean> {
+    this.group = group;
+    const existing = await chrome.tabGroups.query({});
+    if (this.group === group && existing.some(({ id, windowId }) => id === group.id && windowId === group.windowId)) return true;
+    this.end();
+    return false;
   }
 
   async list(): Promise<Tab[]> {

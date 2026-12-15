@@ -135,6 +135,19 @@ test('the popup connects selected fixtures and hands over only the approved tab 
     }, `${site.origin}/outside`);
     await expect(popup.getByText('Outside the group')).toHaveCount(0);
 
+    const devtools = await browser.newCDPSession(popup);
+    const { targetInfos } = await devtools.send('Target.getTargets');
+    const targetWorker = targetInfos.find((target) => target.type === 'service_worker' && target.url === worker.url());
+    expect(targetWorker).toBeDefined();
+    expect((await devtools.send('Target.closeTarget', { targetId: targetWorker!.targetId })).success).toBe(true);
+    await expect.poll(async () => (await devtools.send('Target.getTargets')).targetInfos.some(
+      (target) => target.targetId === targetWorker!.targetId,
+    )).toBe(false);
+    await devtools.detach();
+    await popup.reload();
+    await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+    await expect(popup.getByText('Related record')).toBeVisible();
+
     await popup.getByRole('button', { name: 'Take back' }).click();
     await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
     await expect(popup.getByText('Tabs the Agent has')).toHaveCount(0);
