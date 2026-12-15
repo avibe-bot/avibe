@@ -225,14 +225,22 @@ def _request_controller_loop_stop(controller: Any) -> bool:
 
 
 _DEFAULT_CPYTHON_GC_THRESHOLD = (700, 10, 10)
+_DEFAULT_CPYTHON_GC_THRESHOLDS = frozenset(
+    {
+        _DEFAULT_CPYTHON_GC_THRESHOLD,
+        (2000, 10, 10),
+        (2000, 10, 0),
+    }
+)
 SERVICE_GC_THRESHOLD = (10_000, 10, 10)
 
 
 def configure_service_gc() -> bool:
     """Raise CPython's cyclic-GC thresholds for the long-lived service process.
 
-    Reference counting still frees acyclic objects immediately; raising the
-    default ``(700, 10, 10)`` thresholds cuts redundant full Gen-2 stop-the-world
+    Reference counting still frees acyclic objects immediately; raising stock
+    CPython default thresholds (``(700, 10, 10)`` on 3.10–3.12, ``(2000, 10, 10)``
+    or ``(2000, 10, 0)`` on 3.13–3.15+) cuts redundant full Gen-2 stop-the-world
     walks of the warm heap under active multi-Agent load while keeping Gen-2
     frequent enough for the watchdog's warm freeze/census triggers and leaving
     already-customized thresholds, free-threaded builds, and non-default
@@ -244,9 +252,15 @@ def configure_service_gc() -> bool:
 
     if get_config_var("Py_GIL_DISABLED"):
         return False
-    if gc.get_threshold() != _DEFAULT_CPYTHON_GC_THRESHOLD:
+    current = gc.get_threshold()
+    if current not in _DEFAULT_CPYTHON_GC_THRESHOLDS:
         return False
-    gc.set_threshold(*SERVICE_GC_THRESHOLD)
+    target = (
+        (SERVICE_GC_THRESHOLD[0], SERVICE_GC_THRESHOLD[1], 0)
+        if current[2] == 0
+        else SERVICE_GC_THRESHOLD
+    )
+    gc.set_threshold(*target)
     return True
 
 
