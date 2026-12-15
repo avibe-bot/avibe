@@ -693,6 +693,72 @@ async def test_v2_url_only_save_preserves_credentials_and_ignores_stale_auth_jso
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["custom", "direct", "clear"])
+async def test_v2_native_login_blocks_only_paired_destination_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, edit: str
+) -> None:
+    pid = "relay" if edit == "custom" else "openai"
+    server = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=AsyncMock(return_value=True))
+    db_path, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version="2.0.32", enabled=True, server=server,
+        v2_rows=[("login", pid, 1, None, None, '{"type":"key"}')],
+    )
+    old_url = "https://old.example/v1"
+    if edit == "custom":
+        opencode_config.upsert_opencode_custom_provider(pid, "Relay", "openai-compatible", old_url)
+    path = opencode_config.upsert_opencode_provider_auth_settings(pid, api_key="previous", base_url=old_url)
+    if edit == "custom":
+        config = V2Config.load()
+        config.language = "zh"
+        config.save()
+    before = path.read_bytes()
+    catalog = AsyncMock(return_value={"ok": True, "providers": [{"id": pid, "custom": True}]})
+    monkeypatch.setattr(api, "_get_opencode_providers_async", catalog)
+    restarts = []
+    monkeypatch.setattr(api, "restart_backend", restarts.append)
+    payload = {"api_key": "replacement", "base_url": None if edit == "clear" else "https://new.example/v1"}
+
+    if edit == "custom":
+        result = await api.save_opencode_custom_provider_async(
+            dict(payload, provider_id=pid, name="Relay", adapter="openai-compatible")
+        )
+    else:
+        result = await api.save_opencode_provider_auth_async(pid, payload)
+
+    assert result["ok"] is False
+    assert ("退出登录" if edit == "custom" else "Disconnect") in result["message"]
+    assert path.read_bytes() == before
+    assert restarts == []
+    catalog.assert_not_awaited()
+    lease.assert_not_awaited()
+    with sqlite3.connect(db_path) as con:
+        assert con.execute("SELECT id, active FROM credential").fetchall() == [("login", 1)]
+
+
+@pytest.mark.asyncio
+async def test_v2_cleanup_error_after_commit_preserves_newer_edit(monkeypatch, tmp_path) -> None:
+    url = "https://relay.example/v1"
+
+    async def lose_receipt(pid):
+        assert await api._read_opencode_config_api_key(pid) == "replacement"
+        opencode_config.upsert_opencode_provider_api_key("other", "intervening")
+        raise OSError("lost receipt")
+
+    server = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=lose_receipt)
+    _db_path, lease = _setup_auth_save_case(
+        monkeypatch, tmp_path, cli_version="2.0.32", enabled=True, server=server,
+        v2_rows=[("login", "openai", 1, None, None, '{"type":"key"}')],
+    )
+    opencode_config.upsert_opencode_provider_auth_settings("openai", api_key="previous", base_url=url)
+    result = await api.save_opencode_provider_auth_async("openai", {"api_key": "replacement", "base_url": url})
+    assert result["ok"] is False
+    assert "saved" in result["message"]
+    assert await api._read_opencode_config_api_key("other") == "intervening"
+    assert await api._read_opencode_config_api_key("openai") == "replacement"
+    lease.return_value.release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_v2_explicit_replacement_scopes_cleanup_and_protects_shared_aliases(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -703,16 +769,28 @@ async def test_v2_explicit_replacement_scopes_cleanup_and_protects_shared_aliase
     assert (await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-fresh-v2"}))["ok"] is True
     assert lease.await_count == 0
 
-    # Active V2 credential keeps scoped V2 cleanup and shared-integration protection.
+    # The exact login can be replaced in place. A shared integration on a
+    # different provider must neither block a paired alias save nor be revoked.
     _write_v2_credential_db(db_path, [("cred_1", "openai", 1, None, None, '{"type":"key","key":"SYNTH_V2"}')])
-    for remove_mock in (
-        AsyncMock(return_value=True),
-        AsyncMock(side_effect=OpenCodeSharedIntegrationError("shared integration")),
-    ):
-        srv = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=remove_mock)
-        monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
-        assert (await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-replaced"}))["ok"] is True
-        remove_mock.assert_awaited_once_with("openai")
+    remove = AsyncMock(return_value=True)
+    srv = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=remove)
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=srv, release=AsyncMock())))
+    assert (await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-replaced"}))["ok"] is True
+    remove.assert_awaited_once_with("openai")
+
+    path = opencode_config.load_first_opencode_user_config().path
+    alias = {"integrationID": "openai", "settings": {"baseURL": "https://old.example/v1"}}
+    path.write_text(json.dumps({"providers": {"relay": alias}}), encoding="utf-8")
+    remove.side_effect = OpenCodeSharedIntegrationError("shared integration")
+    result = await api.save_opencode_provider_auth_async(
+        "relay", {"api_key": "replacement", "base_url": "https://new.example/v1"}
+    )
+    assert result["ok"] is True
+    remove.assert_awaited_with("relay")
+    assert json.loads(path.read_text())["providers"]["relay"]["settings"] == {
+        "baseURL": "https://new.example/v1",
+        "apiKey": "replacement",
+    }
 
 
 @pytest.mark.asyncio

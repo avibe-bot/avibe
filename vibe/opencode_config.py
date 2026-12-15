@@ -1212,6 +1212,7 @@ def upsert_opencode_custom_provider(
     adapter: str,
     base_url: str,
     *,
+    api_key: str | None = None,
     home: Path | None = None,
     logger_instance: Optional[logging.Logger] = None,
 ) -> Path:
@@ -1246,6 +1247,8 @@ def upsert_opencode_custom_provider(
         else:
             provider_config["npm"] = _CUSTOM_PROVIDER_ADAPTERS[adapter]
         options["baseURL"] = base_url
+        if api_key:
+            options["apiKey"] = api_key
         provider_config[_CUSTOM_PROVIDER_META_KEY] = {
             "custom": True,
             "adapter": adapter,
