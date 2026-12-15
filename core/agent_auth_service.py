@@ -375,6 +375,10 @@ def claude_status_proves_first_party_oauth(text: str) -> bool:
     return False
 
 
+def _normalize_opencode_provider_token(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
 def verify_opencode_auth_list_output(text: str, provider: str | None = None) -> bool:
     """Return True when `opencode auth list` shows credentials for the target provider."""
     normalized_lines = []
@@ -383,18 +387,41 @@ def verify_opencode_auth_list_output(text: str, provider: str | None = None) -> 
         if stripped:
             normalized_lines.append(stripped.lower())
 
+    negative_markers = (
+        "0 credential",
+        "no credential",
+        "not configured",
+        "logged out",
+        "unauthenticated",
+        "missing",
+        "not stored",
+        "0 stored",
+    )
+
+    def _v2_stored_row_provider_token(line: str) -> str | None:
+        if any(marker in line for marker in negative_markers):
+            return None
+        match = re.match(r"^(?P<head>.+?)\s+stored$", line)
+        if not match:
+            return None
+        head = match.group("head").strip()
+        if not head or head in {"none", "no", "empty", "status", "provider"}:
+            return None
+        cells = [cell.strip() for cell in re.split(r"\s{2,}", head) if cell.strip()]
+        provider_cell = cells[0] if cells else head
+        token = _normalize_opencode_provider_token(provider_cell)
+        return token or None
+
     if provider:
         provider_pattern = re.compile(rf"\b{re.escape(provider.lower())}\b")
-        negative_markers = (
-            "0 credential",
-            "no credential",
-            "not configured",
-            "logged out",
-            "unauthenticated",
-            "missing",
-        )
+        provider_token = _normalize_opencode_provider_token(provider)
         for line in normalized_lines:
             if line.startswith("credentials "):
+                continue
+            v2_provider_token = _v2_stored_row_provider_token(line)
+            if v2_provider_token is not None:
+                if provider_token and provider_token == v2_provider_token:
+                    return True
                 continue
             if not provider_pattern.search(line):
                 continue
@@ -408,6 +435,8 @@ def verify_opencode_auth_list_output(text: str, provider: str | None = None) -> 
     count_matches = [int(match.group(1)) for match in OPENCODE_CREDENTIAL_COUNT_RE.finditer(normalized)]
     if count_matches:
         return any(count > 0 for count in count_matches)
+    if any(_v2_stored_row_provider_token(line) is not None for line in normalized_lines if not line.startswith("credentials ")):
+        return True
     return "credential" in normalized and "0 credentials" not in normalized and "no credentials" not in normalized
 
 
@@ -3754,6 +3783,14 @@ class AgentAuthService:
         model: str | None,
         timeout: float,
     ) -> dict[str, Any]:
+        hub_provider_ids = tuple(getattr(server, "model_hub_provider_ids", ()) or ())
+        if hub_provider_ids and provider_id not in hub_provider_ids:
+            return {
+                "ok": False,
+                "error": "native_auth_hub_owned",
+                "reauth_channel": "hub",
+                "detail": self._t("command.setup.opencodeProviderTestRequiresDirect"),
+            }
         directory = os.path.expanduser("~")
         # On a fresh install the first request for a directory waits while
         # OpenCode bootstraps it, which can outlast the catalog request's

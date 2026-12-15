@@ -1100,6 +1100,8 @@
       "success": "{backend} login is active again.",
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
+      "opencodeProviderTestRequiresDirect": "OpenCode is currently routed through Model Hub. Switch OpenCode to Direct mode to test a native provider connection.",
+      "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
     },

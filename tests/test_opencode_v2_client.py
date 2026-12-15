@@ -2497,7 +2497,7 @@ def test_opencode_native_auth_is_protocol_scoped_across_settings_options_and_rea
     monkeypatch.setattr(api, "detect_cli_async", _fake_detect_cli_async)
     monkeypatch.setattr(internal_client, "backend_application", _fake_backend_application)
     monkeypatch.setattr("core.backend_restart.pending_native_backends", lambda *_a, **_k: set())
-    monkeypatch.setattr(api, "opencode_permission_status", lambda: {"ok": True, "permission_allowed": True})
+    monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": True})
 
     # Re-enable V2 OAuth briefly to verify dual-state Readiness picks V2 subscription over stale V1 api_key.
     conn = sqlite3.connect(db_path)
