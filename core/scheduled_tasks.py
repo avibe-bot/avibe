@@ -7695,6 +7695,7 @@ class ScheduledTaskService:
 
         # Local, like every other ``core.vibe_agents`` use in this module (the Agent
         # catalog pulls in migrations/importer, which must not run at import time).
+        from config.v2_settings import BotRoute
         from core.vibe_agents import AgentUnavailableError
 
         attempts: list[tuple[dict[str, Any], bool]] = []
@@ -7725,12 +7726,17 @@ class ScheduledTaskService:
         for overrides, preserved in attempts:
             try:
                 session_id = self._reserve_runtime_session(
-                    deliver_key=task.deliver_key,
+                    deliver_key=task.deliver_key or task.session_key,
                     metadata=task.metadata,
                     definition_id=task.id,
                     user_context=self._resource_user_context(task.metadata),
                     **overrides,
                 )
+            except BotRoute as exc:
+                # No implicit Agent can replace this Session. Leave the pin
+                # intact for the ordinary unresolved-target retry/pause policy.
+                logger.warning("Cannot rebind task %s: %s", task.id, exc)
+                return None
             except AgentUnavailableError as exc:
                 # THE ONLY CONDITION THIS FALLBACK IS FOR: a snapshot naming an Agent
                 # the user has since deleted or disabled must degrade to scope
@@ -7991,18 +7997,20 @@ class ScheduledTaskService:
         if isinstance(metadata, dict):
             scope_id = str(metadata.get("session_scope_id") or "").strip()
         routing_key = scope_id
-        if not scope_id and deliver_key:
-            routing_key = deliver_key
-            # Definitions created before session_scope_id stored placement only
-            # in deliver_key. Preserve those recurring definitions while new
-            # definitions continue to persist the explicit metadata field.
+        if deliver_key:
+            # Old definitions keep placement only in the delivery key. For
+            # newer ones, a matching key can refine that placement to a topic,
+            # but a separate output destination must not choose the Agent.
             try:
-                scope_id = parse_scope_id(deliver_key).session_scope
+                delivery = parse_session_key(deliver_key)
             except ValueError:
                 try:
-                    scope_id = parse_session_key(deliver_key).session_scope
+                    delivery = parse_scope_id(deliver_key)
                 except ValueError:
-                    pass
+                    delivery = None
+            if delivery is not None and (not scope_id or delivery.session_scope == scope_id):
+                scope_id = delivery.session_scope
+                routing_key = delivery.to_key()
         from config import paths as config_paths
         from core.vibe_agents import AgentUnavailableError, VibeAgentStore
         from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
