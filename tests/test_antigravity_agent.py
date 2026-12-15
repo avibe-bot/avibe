@@ -587,7 +587,8 @@ async def test_missing_model_option_on_resume_refreshes_only_on_next_turn(tmp_pa
         set_dispatch_phase(failed.context, DISPATCH_PHASE_PREWRITE)
         await h.agent.handle_message(failed)
         assert prewrite_failure_evidence(failed.context).get("reason") == "model_option_unavailable"
-        assert "selectable" in h.controller.events("notify")[-1][1]
+        assert "Antigravity returned no selectable models. This turn did not start." in h.controller.events("notify")[-1][1]
+        assert "did not advertise" not in h.controller.events("notify")[-1][1]
         assert len(h.rpcs("session/resume")) == 1
         assert len(h.rpcs("session/prompt")) == 1  # Only the original.
 
@@ -1604,3 +1605,12 @@ def test_no_selectable_model_notice_is_localized_and_keeps_the_diagnostic(langua
     )
     diagnostic, display, reason = AntigravityAgent._classify_failure(err, language=language)
     assert display == f"❌ {sentence}" and "did not advertise" in diagnostic and reason == "model_option_unavailable"
+
+
+def test_other_model_selection_failures_keep_the_generic_notice() -> None:
+    from modules.agents.antigravity.agent import AntigravityAgent
+    from modules.agents.antigravity.models import AntigravityModelSelectionError
+
+    err = AntigravityModelSelectionError("Antigravity model 'm' is not supported.", reason="model_unsupported")
+    _, display, _ = AntigravityAgent._classify_failure(err, language="en")
+    assert "no selectable models" not in display and "not supported" in display
