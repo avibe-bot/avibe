@@ -2142,5 +2142,6 @@ def test_packaged_builtin_requirements_are_known_capabilities() -> None:
         assert skill is not None
         if skill.requires:
             declared[skill.name] = skill.requires
-    assert declared == {"use-source-filter-hooks": "source-filter"}
+    assert declared == {"use-source-filter-hooks": "cocoon"}
+    assert "source-filter" in BUILTIN_SKILL_REQUIREMENTS
     assert set(declared.values()) <= set(BUILTIN_SKILL_REQUIREMENTS)
