@@ -767,8 +767,13 @@ export const ProvidersScreen = React.forwardRef<SetupScreenHandle, ProvidersScre
     }, [selection, setFlowState]);
 
     const toggleSlot = React.useCallback((slot: ProviderSlot) => {
+      if (slot.reviewDestination) {
+        setAddDialog(null);
+        openImport();
+        return;
+      }
       changeSelection(toggleSlotSelection(selection, slot));
-    }, [changeSelection, selection]);
+    }, [changeSelection, selection, openImport]);
 
     const declineImport = React.useCallback(() => {
       writeMigrationDismissed(offeredImportKeys(selection));

@@ -12,8 +12,9 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
+from urllib.parse import unquote
 from modules.agents.catalog import NativeCliBackend, display_name_for_backend
-from typing import Any, Awaitable, Callable, Collection, Literal, Mapping, Optional, Protocol, cast
+from typing import Any, Awaitable, Callable, Collection, Iterator, Literal, Mapping, Optional, Protocol, cast
 
 from config.v2_config import (
     MODEL_HUB_BACKENDS,
@@ -21,6 +22,7 @@ from config.v2_config import (
     ModelHubConfig,
     ModelHubSourceConfig,
     ModelHubSourceStateConfig,
+    normalize_model_hub_base_url,
 )
 from core.handlers.model_hub.adapter import (
     DiscoveredModel,
@@ -239,6 +241,20 @@ class NativeMigrationItem:
     # consent is bound to it, not to equal bytes held in another field.
     native_field: str | None = field(default=None, repr=False)
 
+    # A path alone does not identify a provider. One opencode.json can hold
+    # independent provider.options and providers.settings credentials.
+    opencode_locations: tuple[tuple[str, str], ...] = ()
+    # Validated presentation only. Never serialize the raw upstream URL.
+    review_url: str | None = None
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.kind == "opencode_provider" and self.proposed_action == "import" and not self.selected
+
+    @property
+    def required_import(self) -> bool:
+        return self.proposed_action == "import" and not self.requires_confirmation
+
     def to_payload(self) -> dict[str, object]:
         # Presentation metadata is additive: `vendor` and `display_name` let a
         # client name and draw the provider instead of inferring identity from
@@ -253,6 +269,10 @@ class NativeMigrationItem:
             "proposed_action": self.proposed_action,
             "selected": self.selected,
             "notes_key": self.notes_key,
+            **({"requires_confirmation": True} if self.requires_confirmation else {}),
+            **({"config_sections": list(dict.fromkeys(section for _, section in self.opencode_locations))}
+               if self.opencode_locations and (self.requires_confirmation or self.review_url) else {}),
+            **({"base_url": self.review_url} if self.review_url else {}),
             "vendor": self.vendor,
             "display_name": self.display_name,
             "masked_credential": self.masked_credential,
@@ -1049,6 +1069,42 @@ def _opencode_plaintext_key(value: object) -> Optional[str]:
     return candidate
 
 
+def _review_opencode_destinations(
+    items: list[NativeMigrationItem], v2_providers: set[str], auth_entries: dict,
+) -> Iterator[NativeMigrationItem]:
+    # Review V2 destinations and any same-name V1 grant individually. An
+    # auth-only V1 grant still targets its own builtin/catalog endpoint.
+    secrets = {item.secret for item in items if item.secret}
+    secrets.update(
+        key for entry in auth_entries.values()
+        if isinstance(entry, dict) and (key := _opencode_plaintext_key(entry.get("key")))
+    )
+    for item in items:
+        if item.kind != "opencode_provider" or item.vendor not in v2_providers:
+            yield item
+            continue
+        try:
+            # The public projection omits query values. Also reject a known
+            # native credential embedded in an otherwise valid URL path.
+            url = normalize_model_hub_base_url(item.base_url)
+            destination = (url or "").partition("?")[0]
+            decoded = unquote(destination)
+            if contains_credential_material(decoded) or any(
+                secret in decoded if len(secret) > 4 else secret in decoded.split("/") for secret in secrets
+            ):
+                raise ValueError
+        except ValueError:
+            yield replace(
+                item, proposed_action="reauth", selected=False, secret=None, base_url=None,
+                notes_key="settings.models.migration.blocked.config",
+            )
+            continue
+        yield replace(
+            item, selected=False, review_url=destination or None,
+            id=f"mig_{_stable_suffix(item.id, 'review-destination')}",
+        )
+
+
 def _opencode_items(
     *,
     home: Optional[Path],
@@ -1068,7 +1124,8 @@ def _opencode_items(
             source_paths=(str(opencode_auth_path(home)),), config_blocker=True,
         ))
     provider_catalog = _load_opencode_provider_catalog(persisted)
-    seen_providers: set[str] = set()
+    v1_providers: set[str] = set()
+    v2_providers: set[str] = set()
     for path in opencode_config_paths(home, project_roots):
         if path in persisted.problems:
             items.append(_blocked_item(
@@ -1086,27 +1143,27 @@ def _opencode_items(
                 "opencode", str(path), source_paths=(str(path),), config_blocker=True,
             ))
             continue
-        seen_providers.update(provider_configs)
+        v1_providers.update(provider_configs)
         relevant_auth = {key: value for key, value in auth_entries.items() if key in provider_configs}
         items.extend(_opencode_candidates(
             provider_configs, relevant_auth, provider_catalog, str(path), mask_credential,
             persisted=persisted, auth_path=opencode_auth_path(home),
         ))
         if v2_provider_configs:
-            v2_auth = {
-                key: value
-                for key, value in auth_entries.items()
-                if key in v2_provider_configs and key not in seen_providers
-            }
-            seen_providers.update(v2_provider_configs)
+            # auth.json belongs to V1. V2 settings can only supply their own
+            # key, never a fallback or a shadow key from another namespace.
+            v2_providers.update(v2_provider_configs)
             items.extend(_opencode_candidates(
-                v2_provider_configs, v2_auth, provider_catalog, str(path), mask_credential,
+                v2_provider_configs, {}, provider_catalog, str(path), mask_credential,
                 persisted=persisted, auth_path=opencode_auth_path(home), is_v2=True,
             ))
-    unseen_auth = {key: value for key, value in auth_entries.items() if key not in seen_providers}
-    items.extend(_opencode_candidates(
+    unseen_auth = {key: value for key, value in auth_entries.items() if key not in v1_providers}
+    auth_items = _opencode_candidates(
         {}, unseen_auth, provider_catalog, str(opencode_auth_path(home)), mask_credential,
         persisted=persisted, auth_path=opencode_auth_path(home),
+    )
+    items = list(_review_opencode_destinations(
+        [*items, *auth_items], v2_providers, auth_entries,
     ))
     from modules.agents.opencode.v2_client import (
         OpenCodeV2CredentialReadError,
@@ -1217,9 +1274,10 @@ def _opencode_candidates(
             items.append(blocked(f"{locator}:{provider_id}:key-reference", "reference"))
             continue
         secret = config_key or auth_key
-        if secret is None:
-            if options.get("apiKey") or auth_entry:
-                items.append(blocked(f"{locator}:{provider_id}", "credential"))
+        if secret is None and (options.get("apiKey") or auth_entry):
+            items.append(blocked(f"{locator}:{provider_id}", "credential"))
+            continue
+        if secret is None and not (is_v2 and options.get("baseURL")):
             continue
         raw_base_url = options.get("baseURL")
         base_url = raw_base_url.strip() if isinstance(raw_base_url, str) and raw_base_url.strip() else None
@@ -1235,6 +1293,18 @@ def _opencode_candidates(
             shell_values.append((base_name, base_url))
         elif base_url and ("{env:" in base_url or "{file:" in base_url):
             items.append(blocked(f"{locator}:{provider_id}:base-reference", "reference"))
+            continue
+        section = "providers" if is_v2 else "provider"
+        identity = f"{provider_id}:{locator}" + (":providers" if is_v2 else "")
+        locations = ((locator, section),) if provider_id in provider_configs else ()
+        if secret is None:
+            # This endpoint has no independent API key. It can be shown in
+            # review, but its ID can never authorize an import.
+            items.append(replace(
+                blocked(identity, "credential"), kind="opencode_provider",
+                proposed_action="keep_native", vendor=provider_id, display_name=provider_id,
+                base_url=base_url, opencode_locations=locations,
+            ))
             continue
         catalog_provider = provider_catalog.get(provider_id, {})
         if base_url is None:
@@ -1257,7 +1327,7 @@ def _opencode_candidates(
         item_id, source_id = _ids(
             "opencode",
             "opencode_provider",
-            f"{provider_id}:{locator}",
+            identity,
             action,
             _stable_suffix(
                 secret,
@@ -1284,6 +1354,7 @@ def _opencode_candidates(
                 base_url=base_url,
                 secret=secret,
                 manual_models=manual_models,
+                opencode_locations=locations,
                 masked_credential=masked_secret,
                 source_paths=paths, shell_variables=names, shell_values=tuple(shell_values),
                 shell_auth_variables=auth_names,
@@ -1475,6 +1546,8 @@ def _deduplicate_opencode_items(
         replacements[first.id] = replace(
             first, id=f"mig_{revision}", source_id=f"src_{revision}",
             manual_models=tuple(models.values()),
+            selected=all(item.selected for item in group),
+            opencode_locations=tuple(loc for item in group for loc in item.opencode_locations),
             source_paths=tuple(dict.fromkeys(path for item in group for path in item.source_paths)),
             shell_variables=tuple(dict.fromkeys(name for item in group for name in item.shell_variables)),
             shell_auth_variables=tuple(dict.fromkeys(
@@ -2330,7 +2403,10 @@ async def apply_native_migration(
                             )
                             if not any(
                                 item.backend in record["backends"]
-                                and (item.proposed_action == "import" or item.config_blocker)
+                                and (
+                                    item.required_import or item.config_blocker
+                                    or item.receipt_identity in record.get("inventory_ids", ())
+                                )
                                 for item in residual
                             ):
                                 return result
@@ -2354,11 +2430,10 @@ async def apply_native_migration(
         backends = tuple(sorted({item.backend for item in selected}))
         if any(set(item.required_backends) - set(backends) for item in selected):
             raise MigrationConflictError
-        # A takeover moves every credential the Hub can carry, so selection is
-        # grouped by backend. Rows it cannot carry stay native: a Hub launch
-        # pins its own connection above them, so they are shadowed, not used.
+        # Grouped credentials still migrate together. A destination requiring
+        # individual consent stays native unless its own scan ID was sent.
         if any(
-            item.backend in backends and item.proposed_action == "import" and item.id not in item_ids
+            item.backend in backends and item.required_import and item.id not in item_ids
             for item in available
         ):
             raise MigrationConflictError
@@ -2377,7 +2452,7 @@ async def apply_native_migration(
                     project_roots=host.migration_project_roots(),
                     clean_native_stores=(host.migration_journal.completed() or {}).get("clean_native_stores"),
                 )
-                if item.kind != "oauth_native" and item.proposed_action == "import"
+                if item.kind != "oauth_native" and item.required_import
                 and item.id not in {row.id for row in available}
             ]
             scope = set(backends)
@@ -2494,7 +2569,7 @@ async def apply_native_migration(
                         retained_item_ids.update(item.id for item in resolved)
                 if any(
                     item.backend in backends and (
-                        (item.proposed_action == "import" and item not in selected)
+                        (item.required_import and item not in selected)
                         or item.config_blocker
                     )
                     for item in rescanned
@@ -2516,7 +2591,7 @@ async def apply_native_migration(
                     retained_keys = tuple(
                         item for item in unfiltered
                         if item.backend in backends and item.id not in shown
-                        and item.kind != "oauth_native" and item.proposed_action == "import" and item.secret
+                        and item.kind != "oauth_native" and item.required_import and item.secret
                     )
                 record = await _prepare_takeover(
                     host, previous, selected, mask_credential=mask_credential,

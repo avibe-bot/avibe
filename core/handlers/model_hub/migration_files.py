@@ -600,7 +600,8 @@ def plan_native_cleanup(
 
         native_auth = read_native_config(opencode_auth_path(home)) or {}
         retained_auth = {
-            vendor for vendor in vendors if auth_entry_retained(vendor, native_auth.get(vendor, absent))
+            ("provider", vendor) for vendor in vendors
+            if auth_entry_retained(vendor, native_auth.get(vendor, absent))
         }
 
         # References a selected row read: bound to its saved assignment, or
@@ -608,6 +609,13 @@ def plan_native_cleanup(
         # reference (unresolved, or never scanned into a selection) stays.
         carried_references = {
             name for item in items if item.backend == "opencode" for name in item.shell_variables
+        }
+
+        # Namespace is part of cleanup consent even if the key bytes and
+        # provider id match a different endpoint in the very same file.
+        selected_locations = {
+            (Path(source).absolute(), section, item.vendor)
+            for item in items for source, section in item.opencode_locations
         }
 
         def api_key_retained(path: Path, vendor: str, value: object) -> bool:
@@ -646,7 +654,7 @@ def plan_native_cleanup(
                         isinstance(options, dict)
                         and (options.get("headers") or api_key_retained(path, vendor, options.get("apiKey")))
                     ):
-                        retained_auth.add(vendor)
+                        retained_auth.add((block_key, vendor))
 
         def clear_providers(path: Path, payload: dict) -> None:
             for block_key, settings_key in (("provider", "options"), ("providers", "settings")):
@@ -656,6 +664,8 @@ def plan_native_cleanup(
                 if not isinstance(providers, dict):
                     raise TakeoverStateError("native configuration cannot be parsed")
                 for vendor in vendors:
+                    if (path.absolute(), block_key, vendor) not in selected_locations:
+                        continue
                     provider = providers.get(vendor)
                     if not isinstance(provider, dict):
                         continue
@@ -664,9 +674,9 @@ def plan_native_cleanup(
                         if api_key_retained(path, vendor, options.get("apiKey")):
                             continue
                         options.pop("apiKey", None)
-                        if vendor not in retained_auth:
-                            # A retained same-vendor credential, in auth.json or in
-                            # any layer's config, keeps its endpoint.
+                        if (block_key, vendor) not in retained_auth:
+                            # Retained credentials keep their own namespace's
+                            # endpoint. auth.json belongs only to V1.
                             options.pop("baseURL", None)
                         if not options:
                             provider.pop(settings_key, None)

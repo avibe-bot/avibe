@@ -338,3 +338,139 @@ def test_async_provision_cannot_hide_changed_model_only_layer(monkeypatch, tmp_p
     assert auth.read_bytes() == original_auth
     assert len(adapter.provisioned) == len(adapter.revoked) == 1
     assert service.migration_journal.load() is None
+
+
+def _opencode_upgrade(monkeypatch, tmp_path, *, v2, v1=None, auth_key=None):
+    home = tmp_path / "native"
+    _isolate_native_home(monkeypatch, home)
+    path = home / ".config/opencode/opencode.json"
+    auth = home / ".local/share/opencode/auth.json"
+    config = {"providers": {"openai": {"settings": v2}}}
+    if v1 is not None:
+        config["provider"] = {"openai": {"options": v1}}
+    if auth_key:
+        _write(auth, json.dumps({"openai": {"type": "api", "key": auth_key}}))
+    _write(path, json.dumps(config))
+    return (*_service(tmp_path, migration_home=home), path, auth)
+
+
+def test_mh_mig_003_v2_endpoint_never_inherits_legacy_auth(monkeypatch, tmp_path):
+    relay = "http://127.0.0.1:10477/v1"
+    key = "fixture-old-auth"
+    service, store, adapter, path, auth = _opencode_upgrade(
+        monkeypatch, tmp_path, v2={"baseURL": relay + "?region=private-value"}, auth_key=key,
+    )
+    scan = service.migration_scan()
+    assert all(value not in json.dumps(scan) for value in (key, "private-value"))
+    [info] = [row for row in scan["items"] if row.get("base_url") == relay]
+    assert info["proposed_action"] == "keep_native" and not info["selected"]
+    assert info["masked_credential"] is None
+    [old] = [row for row in scan["items"] if row["proposed_action"] == "import"]
+    assert not old.get("base_url") and old["source_paths"] == [str(auth)]
+    assert not old["selected"] and old["requires_confirmation"]
+    before = path.read_bytes(), auth.read_bytes()
+    with pytest.raises(ModelHubError, match="migration_item_conflict"):
+        asyncio.run(service.migration_apply([info["id"]], clean_api_keys=True))
+    assert not adapter.provisioned and not store.config.sources
+    assert (path.read_bytes(), auth.read_bytes()) == before
+    assert asyncio.run(service.migration_apply([old["id"]], clean_api_keys=True))["applied"] == 1
+    [source] = store.config.sources
+    assert adapter.keys[source.credential_ref][2:] == (key, None)
+    assert path.read_bytes() == before[0] and json.loads(auth.read_text()) == {}
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:embedded-password@relay.example/v1",
+    "https://relay.example/v1?token=embedded-password",
+    "https://relay.example/embedded-password/v1",
+])
+def test_mh_mig_003_opencode_scan_never_displays_embedded_credentials(monkeypatch, tmp_path, url):
+    service, _, _, _, _ = _opencode_upgrade(
+        monkeypatch, tmp_path, v2={"baseURL": url, "apiKey": "embedded-password"},
+    )
+    [row] = service.migration_scan()["items"]
+    assert "embedded-password" not in json.dumps(row)
+    assert row["proposed_action"] == "reauth" and not row["selected"]
+
+
+def test_mh_mig_005_opencode_mirrors_import_once_and_clean_both_copies(monkeypatch, tmp_path):
+    options = {"baseURL": "http://127.0.0.1:10477/v1", "apiKey": "fixture-mirrored"}
+    service, store, adapter, path, _ = _opencode_upgrade(monkeypatch, tmp_path, v1=options, v2=options)
+    [row] = service.migration_scan()["items"]
+    assert row["requires_confirmation"] and not row["selected"]
+    assert row["base_url"] == options["baseURL"]
+    assert options["apiKey"] not in json.dumps(row)
+    assert row["config_sections"] == ["provider", "providers"]
+    for _ in range(2):
+        assert asyncio.run(service.migration_apply([row["id"]], clean_api_keys=True))["applied"] == 1
+    assert len(store.config.sources) == len(adapter.provisioned) == 1
+    assert json.loads(path.read_text()) == {"provider": {"openai": {}}, "providers": {"openai": {}}}
+
+
+@pytest.mark.parametrize("different", ["apiKey", "baseURL"])
+@pytest.mark.parametrize("choice", ["provider", "providers", "both"])
+def test_mh_mig_005_distinct_opencode_rows_follow_individual_consent(monkeypatch, tmp_path, different, choice):
+    old = {"baseURL": "http://127.0.0.1:10477/v1", "apiKey": "fixture-aaaa-same"}
+    new = dict(old)
+    new[different] = "fixture-bbbb-same" if different == "apiKey" else "http://127.0.0.1:10478/v1"
+    service, store, adapter, path, _ = _opencode_upgrade(monkeypatch, tmp_path, v1=old, v2=new)
+    rows = service.migration_scan()["items"]
+    assert len(rows) == len({row["id"] for row in rows}) == 2
+    assert rows == service.migration_scan()["items"]
+    assert all(row["requires_confirmation"] and not row["selected"] for row in rows)
+    assert all(options["apiKey"] not in json.dumps(rows) for options in (old, new))
+    ids = [row["id"] for row in rows if choice == "both" or choice in row["config_sections"]]
+    expected = {"provider": old, "providers": new}
+    targets = {(o["apiKey"], o["baseURL"]) for section, o in expected.items() if choice in ("both", section)}
+    for _ in range(2):
+        assert asyncio.run(service.migration_apply(ids, clean_api_keys=True))["applied"] == len(targets)
+    assert len(store.config.sources) == len(adapter.provisioned) == len(targets)
+    assert {entry[2:] for entry in adapter.keys.values()} == targets
+    result = json.loads(path.read_text())
+    for section, field in (("provider", "options"), ("providers", "settings")):
+        if choice not in ("both", section):
+            assert result[section]["openai"][field] == expected[section]
+        else:
+            assert "apiKey" not in result[section]["openai"].get(field, {})
+
+
+def test_mh_mig_005_skipping_v2_relay_does_not_block_other_imports(monkeypatch, tmp_path):
+    relay = {"apiKey": "fixture-relay", "baseURL": "http://127.0.0.1:10477/v1"}
+    service, _, adapter, path, auth = _opencode_upgrade(monkeypatch, tmp_path, v2=relay)
+    _write(auth, json.dumps({"anthropic": {"type": "api", "key": "fixture-unrelated"}}))
+    rows = service.migration_scan()["items"]
+    [optional] = [row for row in rows if not row["selected"]]
+    [required] = [row for row in rows if row["selected"]]
+    assert optional["requires_confirmation"] and optional["base_url"] == relay["baseURL"]
+    before = path.read_bytes()
+    with pytest.raises(ModelHubError, match="migration_item_conflict"):
+        asyncio.run(service.migration_apply([optional["id"]], clean_api_keys=True))
+    assert not adapter.provisioned
+    result = asyncio.run(service.migration_apply([required["id"]], clean_api_keys=True))
+    assert result["applied"] == 1 and path.read_bytes() == before
+    assert [entry[0] for entry in adapter.keys.values()] == ["anthropic"]
+    [remaining] = service.migration_scan()["items"]
+    assert not remaining["selected"]
+    path.write_text(path.read_text().replace("10477", "10478"))
+    with pytest.raises(ModelHubError, match="migration_item_conflict"):
+        asyncio.run(service.migration_apply([remaining["id"]]))
+    assert len(adapter.provisioned) == 1
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_mh_mig_005_relay_opt_in_leaves_legacy_auth_native(monkeypatch, tmp_path, same_key):
+    legacy = "fixture-legacy-auth"
+    relay = {"baseURL": "https://relay.example/v1", "apiKey": legacy if same_key else "fixture-v2-auth"}
+    service, store, adapter, path, auth = _opencode_upgrade(monkeypatch, tmp_path, v2=relay, auth_key=legacy)
+    before = auth.read_bytes()
+    rows = service.migration_scan()["items"]
+    assert len(rows) == 2 and all(not item["selected"] for item in rows)
+    [key] = [item for item in rows if item.get("base_url") == relay["baseURL"]]
+    assert key["source_paths"] == [str(path)]
+    assert asyncio.run(service.migration_apply([key["id"]], clean_api_keys=True))["applied"] == 1
+    [source] = store.config.sources
+    assert adapter.keys[source.credential_ref][2:] == (relay["apiKey"], relay["baseURL"])
+    assert auth.read_bytes() == before
+    assert json.loads(path.read_text())["providers"]["openai"] == {}
+    [remaining] = service.migration_scan()["items"]
+    assert remaining["source_paths"] == [str(auth)] and not remaining.get("base_url")
