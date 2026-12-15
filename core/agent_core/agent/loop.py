@@ -1524,7 +1524,10 @@ class Agent:
                     delivered_by_tool = bool(self._generated_images) or self._reply_sent_turn == self._ctx.turn_id
                     replied = has_reply(message, generated_images=delivered_by_tool)
                     normal_unanswered_stop = message.stop_reason == "stop" and not delivered_by_tool
-                    blank_stop = normal_unanswered_stop and _silent_stop(message)
+                    # A tool_use stop with only thinking or whitespace has no call to execute.
+                    blank_stop = (
+                        not delivered_by_tool and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
+                    )
                     response, final = await self._commit_model_message(
                         message,
                         emit,

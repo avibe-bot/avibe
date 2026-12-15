@@ -2112,15 +2112,16 @@ async def test_a_silent_stop_resumes_the_same_transcript_without_a_notice(
     assert harness.controller.terminals[-1]["is_error"] is False
 
 
+@pytest.mark.parametrize("stop_reason", ["stop", "tool_use"])
 async def test_a_second_silent_stop_keeps_the_existing_empty_response_failure(
-    engine, session, tmp_path, published, continuation_policy
+    engine, session, tmp_path, published, continuation_policy, stop_reason
 ) -> None:
     continuation_policy(initial_delay_s=0)
     harness = _Harness(
         engine,
         tmp_path,
         "telegram",
-        [[Done(assistant(""))], [Done(assistant(""))]],
+        [[Done(assistant("", stop_reason=stop_reason))] for _ in range(2)],
     )
 
     await harness.agent.handle_message(harness.request("finish the task"))
@@ -2222,8 +2223,13 @@ async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
     assert len([row for row in await harness.context_rows() if row.kind == "tool_result"]) == 1
 
 
+@pytest.mark.parametrize("ending", [
+    assistant(""),
+    assistant("", stop_reason="tool_use"),
+    AssistantMessage((ThinkingBlock("private"),), ORIGIN, "tool_use"),
+], ids=["blank-stop", "blank-tool-use", "thinking-tool-use"])
 async def test_a_silent_stop_after_a_tool_reuses_the_committed_result_without_rerunning_it(
-    engine, session, tmp_path, published, continuation_policy
+    engine, session, tmp_path, published, continuation_policy, ending
 ) -> None:
     continuation_policy(initial_delay_s=0)
     call = ToolCallBlock(id="call_1", name="echo", arguments={})
@@ -2234,7 +2240,7 @@ async def test_a_silent_stop_after_a_tool_reuses_the_committed_result_without_re
         "telegram",
         [
             [Done(assistant("", calls=(call,)))],
-            [Done(assistant(""))],
+            [Done(ending)],
             [Done(assistant("recovered"))],
         ],
         tools=[tool],
