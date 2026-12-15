@@ -77,6 +77,9 @@ _SHORT_PATH_RE = re.compile(
 _RENDEZVOUS_OUTCOME_RE = re.compile(
     r"\bdirect rendezvous\b.*?\boutcome=(?P<outcome>[a-z_]+)\s+reason=(?P<reason>[a-z0-9_]+)"
 )
+_DIRECT_RESET_RE = re.compile(
+    r"\b(?:direct transport sidecar (?:restarting|unavailable)|Application startup complete\.)"
+)
 _DIRECT_STATUS_STATE_RE = re.compile(r"^\s*State:\s*(\S+)", re.MULTILINE)
 _DIRECT_STATUS_REASON_RE = re.compile(r"^\s*Reason:\s*(\S+)", re.MULTILINE)
 _DIRECT_STATUS_TRANSPORT_RE = re.compile(r"^\s*Transport:\s*(\S+)", re.MULTILINE)
@@ -381,6 +384,7 @@ def parse_vibe_ui_log(
     latest_selected: str | None = None
     latest_scope: str | None = None
     latest_direct_selected: str | None = None
+    active_paths: dict[int, tuple[str, str | None]] = {}
     tunnel_fallback_seen = False
     disruption_seen = False
     first_tunnel_elapsed_sec: float | None = None
@@ -410,6 +414,10 @@ def parse_vibe_ui_log(
         elif ref_lift_hms is not None and ev_hms is not None:
             after_lift = rel_lift is not None and rel_lift >= -0.5
 
+        if _DIRECT_RESET_RE.search(line):
+            active_paths.clear()
+            continue
+
         m_path = _DIRECT_PATH_RE.search(line) or _SHORT_PATH_RE.search(line)
         if m_path:
             phase = m_path.group("phase")
@@ -418,10 +426,11 @@ def parse_vibe_ui_log(
             client = m_path.group("client")
             if client_filter is not None and client != client_filter:
                 continue
+            conn = int(m_path.group("conn"))
             event = {
                 "kind": "path",
                 "hms": ev_hms,
-                "connection": int(m_path.group("conn")),
+                "connection": conn,
                 "phase": phase,
                 "selected": selected,
                 "scope": scope,
@@ -432,6 +441,8 @@ def parse_vibe_ui_log(
                 if after_mark:
                     latest_selected = selected
                     latest_scope = scope
+                    active_paths.pop(conn, None)
+                    active_paths[conn] = (selected, scope)
                     if selected in ("relay", "unknown"):
                         disruption_seen = True
                 if selected in _DIRECT_FAMILIES:
@@ -450,6 +461,7 @@ def parse_vibe_ui_log(
                             first_target_hms = ev_hms
             elif phase == "close":
                 if after_mark:
+                    active_paths.pop(conn, None)
                     tunnel_fallback_seen = True
                     disruption_seen = True
                     if first_tunnel_elapsed_sec is None:
@@ -461,15 +473,21 @@ def parse_vibe_ui_log(
             outcome = m_rv.group("outcome")
             reason = m_rv.group("reason")
             if after_mark and outcome == "refused" and reason in _DIRECT_OFF_REASONS:
+                active_paths.clear()
                 tunnel_fallback_seen = True
                 if first_tunnel_elapsed_sec is None:
                     first_tunnel_elapsed_sec = max(0.0, rel) if rel is not None else 0.0
             continue
 
+    active_selected, active_scope = (
+        list(active_paths.values())[-1] if active_paths else (None, None)
+    )
     return {
         "event_count": len(path_events),
         "latest_selected": latest_selected,
         "latest_scope": latest_scope,
+        "active_selected": active_selected,
+        "active_scope": active_scope,
         "latest_direct_selected": latest_direct_selected,
         "tunnel_fallback_seen": tunnel_fallback_seen,
         "disruption_seen": disruption_seen,
@@ -734,12 +752,21 @@ def _cmd_check_pf_prefixes(args: argparse.Namespace) -> int:
 
 def _cmd_parse_vibe_ui_log(args: argparse.Namespace) -> int:
     path = Path(args.path)
-    if not path.exists():
-        text = ""
+    start_line = max(0, args.from_line)
+    current_text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+    if args.include_backups and start_line == 0 and not _DIRECT_RESET_RE.search(current_text):
+        backup_chunks: list[str] = []
+        for index in range(1, 6):
+            backup = path.with_name(f"{path.name}.{index}")
+            if not backup.exists():
+                continue
+            chunk = backup.read_text(encoding="utf-8", errors="replace")
+            backup_chunks.append(chunk)
+            if _DIRECT_RESET_RE.search(chunk):
+                break
+        text = "\n".join([*reversed(backup_chunks), current_text])
     else:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        start_line = max(0, args.from_line)
-        text = "\n".join(lines[start_line:])
+        text = "\n".join(current_text.splitlines()[start_line:])
     result = parse_vibe_ui_log(
         text,
         since_epoch=args.since_epoch,
@@ -753,6 +780,8 @@ def _cmd_parse_vibe_ui_log(args: argparse.Namespace) -> int:
     if args.field == "latest_path":
         # Return both from one snapshot even if the log is growing.
         print(result["latest_selected"] or "null", result["latest_scope"] or "null")
+    elif args.field == "active_path":
+        print(result["active_selected"] or "null", result["active_scope"] or "null")
     elif args.field:
         val = result.get(args.field)
         if val is None:
@@ -884,6 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("parse-ui-log", help="Parse vibe_ui.log direct lines")
     p_ui.add_argument("path")
     p_ui.add_argument("--from-line", type=int, default=0)
+    p_ui.add_argument("--include-backups", action="store_true")
     p_ui.add_argument("--since-epoch", type=float, default=None)
     p_ui.add_argument("--since-hms", default=None)
     p_ui.add_argument("--lift-epoch", type=float, default=None)
