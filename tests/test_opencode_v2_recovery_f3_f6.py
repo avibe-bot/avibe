@@ -1261,9 +1261,9 @@ def test_f3_read_durable_turn_status_runs_schema_check_off_event_loop() -> None:
     assert ticks == 4
 
 
-@pytest.mark.parametrize("missing", [False, True], ids=["interrupted", "missing"])
+@pytest.mark.parametrize("case", ["interrupted", "missing", "empty_upgrade", "accepted", "inbox_failure", "late_input", "late_receipt", "successor"])
 def test_f3_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on_error(
-    missing: bool,
+    case: str,
     managers,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1278,6 +1278,9 @@ def test_f3_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll
     active poll even when durable terminalization raised.
     Gap: An absent first message bypasses interrupted settlement entirely.
     """
+    # An unavailable baseline alone cannot distinguish a pre-write crash
+    # from a delayed publication, stale owner or accepted request.
+    missing = case != "interrupted"
     import sqlite3
     import threading
     import time
@@ -1355,11 +1358,52 @@ def test_f3_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll
                 attempt_id=attempt if missing else ATTEMPT_ID,
                 logical_turn_id=turn_id,
             )
+            if case not in {"missing", "interrupted"}:
+                poll.processing_indicator.update(opencode_protocol=PROTOCOL_V1, opencode_baseline_unavailable=True)
             h = _build_restore_harness({"oc_contend": poll}, client, monkeypatch)
             h.agent.controller.session_turns = session_turns
             session_turns.controller._session_id_from_context = (
                 lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None
             )
+
+            if case in {"accepted", "inbox_failure", "late_input", "late_receipt", "successor"}:
+                if case == "accepted":
+                    assert await h.agent._reconcile_readonly_start_acceptance(
+                        poll, logical_turn_id=turn_id, start_attempt_id=attempt, start_attempt_found=True,
+                    )
+                elif case == "successor":
+                    h.sessions.get_active_poll = lambda sid: _make_poll(
+                        opencode_session_id=sid, base_session_id=session_id, logical_turn_id="successor",
+                    )
+                else:
+                    original_inbox = client.list_pending_inbox_items
+                    reads = 0
+
+                    async def inbox(*args):
+                        nonlocal reads
+                        reads += 1
+                        if reads == 2:
+                            if case == "inbox_failure":
+                                raise TimeoutError("incomplete inbox")
+                            if case == "late_receipt":
+                                with engine.begin() as conn:
+                                    current = delivery_store.get_turn(conn, turn_id)
+                                    assert delivery_store.mark_start_unknown(
+                                        conn, turn_id, expected_version=current["version"], receipt={"reason": "lost_ack"},
+                                    )
+                            else:
+                                rows_desc.append({"type": "user", "id": "msg_" + attempt[4:], "text": "run task"})
+                        return await original_inbox(*args)
+
+                    client.list_pending_inbox_items = inbox
+                assert await h.agent.restore_active_polls() == 0
+                with engine.connect() as conn:
+                    saved = delivery_store.get_delivery(conn, "del_contend_1")
+                    assert saved["state"] == ("accepted" if case == "accepted" else "claimed")
+                if case != "accepted":
+                    assert not h.removed and not h.failures_emitted
+                assert not _starts
+                return
 
             db_path = engine.url.database
             lock_held = threading.Event()
@@ -1838,6 +1882,34 @@ def test_f3_readonly_settlement_reconciles_unresolved_steer_before_retiring_poll
     asyncio.run(_run())
 
 
+def _notes_attachment(engine, tmp_path):
+    from storage import media_service
+
+    file = tmp_path / "notes.txt"
+    file.write_text("keep me", encoding="utf-8")
+    with engine.begin() as conn:
+        token = media_service.register(conn, scope_id=None, session_id="ses_fsm", kind="file", source="user_upload",
+                                       local_path=str(file), file_name=file.name, content_type="text/plain")
+    return [{"name": file.name, "token": token}]
+
+
+def _check_unconfirmed(engine, delivery_id, text, attachments):
+    """MESSAGE-DELIVERY-101. A retired snapshot alone is invisible to the Web queue."""
+    from storage import message_deliveries as store
+
+    with engine.begin() as conn:
+        rows = store.list_queued(conn, "ses_fsm", include_steering=True)
+        unconfirmed = [row for row in rows if row.get("unconfirmed")]
+        assert len(unconfirmed) == 1
+        row = unconfirmed[0]
+        assert row["id"] == delivery_id and row["text"] == text
+        assert row["content"]["attachments"] == attachments
+        assert store.dismiss_unconfirmed_steer(conn, store.get_delivery(conn, delivery_id))
+    with engine.connect() as conn:
+        assert not any(row["id"] == delivery_id for row in store.list_queued(conn, "ses_fsm", include_steering=True))
+        assert store.get_delivery(conn, delivery_id)["state"] == "retired"
+
+
 def _seed_durable_turn_with_steer(
     session_turns: Any,
     engine: Any,
@@ -1850,6 +1922,7 @@ def _seed_durable_turn_with_steer(
     steer_attempt_id: str,
     steer_text: str,
     materialize_accepted: bool = False,
+    attachments=None,
 ) -> None:
     """Seed one active OpenCode durable Turn with one steering delivery (or accepted steer)."""
     from sqlalchemy import update
@@ -1905,7 +1978,8 @@ def _seed_durable_turn_with_steer(
                 session_id=session_id,
                 platform="avibe",
                 author="user",
-                source="human",
+                source="user",
+                content={"attachments": attachments or []},
                 text=steer_text,
             ),
             dispatch_text=steer_text,
@@ -2931,6 +3005,19 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
                     )
 
                 h.agent.emit_result_message = _emit_and_complete  # type: ignore[method-assign]
+            if case == "accepted_unpublished":
+                # A lost cleanup write must not replay either visible output.
+                remove = h.sessions.remove_active_poll
+                def fail_delete(_sid):
+                    raise OSError("cleanup busy")
+                h.sessions.remove_active_poll = fail_delete
+                async def deliver(_controller, _context, event):
+                    h.outputs_emitted.append(event)
+                    return SimpleNamespace(delivered=True)
+                monkeypatch.setattr(agent_mod, "emit_output", deliver)
+                assert await h.agent.restore_active_polls() == 0
+                assert not h.removed and oc_sid in h.agent._polls_awaiting_restore
+                h.sessions.remove_active_poll = remove
             assert await h.agent.restore_active_polls() == 0
             if case != "unknown_writer_no_start_proof":
                 assert [txt for txt, _ in h.results_emitted] == ["V1_COMPLETED_REPLY"]
@@ -2940,7 +3027,15 @@ def test_r3_v1_written_turn_restored_on_v2_replacement_preserves_reply_and_avoid
                     steer_row = delivery_store.get_delivery(conn, f"del_steer_r3_{case}")
                 assert steer_row is not None and steer_row["state"] == "accepted"
                 assert "undelivered_cancelled" not in steer_row["delivery_history_json"]
-                assert not h.outputs_emitted and not _starts
+                assert not _starts
+                if case == "accepted_unpublished":
+                    assert len(h.outputs_emitted) == 1
+                    notice = h.outputs_emitted[0]
+                    assert "follow-up" in notice.text and "couldn’t confirm" in notice.text
+                    assert not notice.output.completes_turn
+                    assert notice.output.idempotency_key == f"backend-failure:opencode-followup:{turn_id}"
+                else:
+                    assert not h.outputs_emitted
             else:
                 assert h.removed == [oc_sid]
                 assert len(h.failures_emitted) == 1
@@ -3885,6 +3980,7 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
 
     session_turns, _other, engine, _engine_b, _starts = managers
     session_id = "ses_fsm"
+    attachments = _notes_attachment(engine, tmp_path) if case == "accepted_unknown" else []
     turn_id = f"turn_r3_cv_match_{case}"
     oc_sid = f"oc_cv_{case}"
     steer_attempt_id = "atm_" + "d" * 32
@@ -3943,7 +4039,8 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
                     session_id=session_id,
                     platform="avibe",
                     author="user",
-                    source="human",
+                    source="user",
+                    content={"attachments": attachments},
                     text=steer_text,
                 ),
                 dispatch_text=steer_text,
@@ -4088,7 +4185,8 @@ def test_r3_cross_version_v1_user_matching_no_suffix_no_reuse_and_ambiguous_guar
                 assert [txt for txt, _ in h.results_emitted] == ["DONE_REPLY"]
             else:
                 assert steer_row["state"] == "retired"
-                assert "unknown" in steer_row["delivery_history_json"]
+                if case == "accepted_unknown":
+                    _check_unconfirmed(_engine_b, steer_row["id"], steer_text, attachments)
                 assert h.removed == [oc_sid]
                 assert not h.results_emitted
                 assert len(h.failures_emitted) == 1
@@ -5453,18 +5551,19 @@ def test_r4_stale_idle_snapshot_discarded_after_concurrent_steer_both_ack_and_ti
 
 
 @pytest.mark.parametrize("evidence", ["late", "paged", "unavailable", "successor"])
-def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatch, evidence):
+def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatch, tmp_path, evidence):
     """A lost human receipt after ordinary completion must not fence the next queued message.
     The live poll test retains its request session, which a controller restart loses.
     """
     from core.services.agent_steering import SteerOutcome, result
     from storage import message_deliveries as store
 
-    turns, restarted, engine, _, starts = managers
+    turns, restarted, engine, fresh, starts = managers
+    attachments = _notes_attachment(engine, tmp_path)
     sid, native, turn = "ses_fsm", "oc_prior", "turn_prior"
     _seed_durable_turn_with_steer(
         turns, engine, session_id=sid, turn_id=turn, oc_sid=native, init_delivery_id="initial",
-        steer_delivery_id="follow", steer_attempt_id=ATTEMPT_ID, steer_text="same",
+        steer_delivery_id="follow", steer_attempt_id=ATTEMPT_ID, steer_text="same", attachments=attachments,
     )
 
     async def run():
@@ -5545,7 +5644,7 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
             assert row["state"] == ("accepted" if accepted else "retired")
             assert store.get_turn(conn, turn)["state"] == "terminal"
             if not accepted:
-                assert "unknown" in row["delivery_history_json"] and row["dispatch_text"] == "same"
+                assert row["dispatch_text"] == "same"
             assert store.get_delivery(conn, "later")["state"] in {"queued", "claimed"}
             if not starts:
                 assert store.claimable_fifo_head(conn, sid)["id"] == "later"
@@ -5555,6 +5654,7 @@ def test_terminal_opencode_steer_recovers_without_live_gate(managers, monkeypatc
         if accepted:
             notify.assert_not_awaited()
         else:
+            _check_unconfirmed(fresh, "follow", "same", attachments)
             notify.assert_awaited_once()
             assert "wasn’t resent automatically" in notify.await_args.args[2]
 

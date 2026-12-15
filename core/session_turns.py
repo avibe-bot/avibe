@@ -6926,7 +6926,8 @@ class SessionTurnManager:
                                     and row["state"] in {"steering", "reconciling_steer"}):
                                 if self._record_definitive_delivery_attempt(
                                     conn, row["id"], expected_version=row["version"],
-                                    expected_states=(row["state"],), outcome="unknown",
+                                    expected_states=(row["state"],),
+                                    outcome=delivery_store.STEER_UNCONFIRMED,
                                     next_state="retired", receipt=evidence,
                                 ) is None:
                                     raise RuntimeError("Lost unresolved steer ownership")
@@ -9269,61 +9270,6 @@ class SessionTurnManager:
             )
         return True
 
-    async def _retire_terminal_opencode_steer(self, attempt: dict[str, Any]) -> bool:
-        """Release a human FIFO fence only after reporting an unresolved terminal attempt."""
-        from storage.background import _parse_iso_instant
-        from storage.harness_delivery import STEER_GRACE
-
-        turn_id = attempt["current_target_turn_id"]
-        attempt_id = attempt["current_attempt_id"]
-        session_id = attempt["session_id"]
-
-        def owned_batch(conn):
-            turn = delivery_store.get_turn(conn, turn_id)
-            if not turn or turn["state"] != "terminal" or turn["backend"] != "opencode" or turn["session_id"] != session_id:
-                return []
-            ended = _parse_iso_instant(turn["terminal_at"])
-            if not ended or datetime.now(timezone.utc) - ended < STEER_GRACE:
-                return []
-            rows = delivery_store.attempt_deliveries(conn, attempt_id)
-            if not any(row["id"] == attempt["id"] and row["version"] == attempt["version"] for row in rows):
-                return []
-            if any(
-                row["session_id"] != session_id or row["current_target_turn_id"] != turn_id
-                or row["state"] != "reconciling_steer" or row["current_receipt_outcome"] != "unknown"
-                or delivery_store.delivery_payload(row).get("author") != "user"
-                for row in rows
-            ):
-                return []
-            return rows
-
-        def retire():
-            with self._sqlite_engine().begin() as conn:
-                reserve_write_lock(conn)
-                rows = owned_batch(conn)
-                for row in rows:
-                    if self._record_definitive_delivery_attempt(
-                        conn, row["id"], expected_version=row["version"], expected_states=("reconciling_steer",),
-                        outcome="unknown", next_state="retired", receipt={"reason": "opencode_identity_unknown"},
-                    ) is None:
-                        raise RuntimeError("OpenCode steer ownership changed during retirement")
-                return bool(rows)
-
-        def eligible():
-            with self._sqlite_engine().connect() as conn:
-                return bool(owned_batch(conn))
-
-        if not await self._run_off_loop(eligible):
-            return False
-        context = self._delivery_context(session_id)
-        self._hydrate_delivery_context(context, attempt)
-        if not await self._emit_turn_interruption_notice(
-            context, session_id, "", turn_id, "opencode",
-            message_key="error.opencodeIdentityUnknown", notice_id=f"opencode-steer:{attempt_id}",
-        ):
-            return False
-        return await self._run_off_loop(retire)
-
     async def _end_unknown_steer(self, attempt: dict[str, Any], *, lost_runtime: bool = False) -> bool:
         from storage.harness_delivery import retire_unknown_steer
 
@@ -9428,12 +9374,17 @@ class SessionTurnManager:
                 if not saved or saved["current_attempt_id"] != attempt_id:
                     continue
                 attempt = saved
-            if backend == "opencode" and await self._retire_terminal_opencode_steer(attempt):
-                recovered.append(str(attempt["session_id"]))
-                continue
             missing = getattr(receipt, "reason", None) in {"reconciliation_target_unavailable", "attempt_not_found"}
             if await self._end_unknown_steer(attempt, lost_runtime=service_restart and missing):
-                recovered.append(str(attempt["session_id"]))
+                sid = str(attempt["session_id"])
+                recovered.append(sid)
+                if backend == "opencode" and delivery_store.delivery_payload(attempt).get("source") == "user":
+                    context = self._delivery_context(sid)
+                    self._hydrate_delivery_context(context, attempt)
+                    await self._emit_turn_interruption_notice(
+                        context, sid, "", attempt["current_target_turn_id"], backend,
+                        message_key="error.opencodeIdentityUnknown", notice_id=f"opencode-steer:{attempt_id}",
+                    )
         return recovered
 
     async def reconcile_restored_steer_attempts_async(

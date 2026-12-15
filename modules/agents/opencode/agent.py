@@ -23,7 +23,7 @@ import aiohttp
 
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.inbox_events import publish_runtime_activity
-from core.backend_failure import emit_backend_failure
+from core.backend_failure import backend_failure_notification_output, emit_backend_failure
 from core.caller_context import (
     AVIBE_CALLER_PLATFORM_ENV,
     AVIBE_CALLER_REMOTE_ENV,
@@ -32,7 +32,7 @@ from core.caller_context import (
     caller_env_for_platform_payload,
     validated_caller_env_snapshot,
 )
-from core.agent_output import TurnEnd, TurnOutcome, emit_output
+from core.agent_output import AgentError, TurnEnd, TurnOutcome, emit_output
 from core.message_output import terminal_output_for
 from core.managed_skills import (
     BUILTIN_SKILLS_ROOT_ENV,
@@ -3601,12 +3601,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # Retire the old poll under the same admission lock as read-only
                 # replacement settlement, even when the original process survived.
                 readonly_replacement = is_replacement_for_lost_owner and not native_status_is_active
+                failed_baseline = migrated and processing_snapshot.get("opencode_baseline_unavailable")
+                empty_upgrade = (
+                    failed_baseline and readonly_replacement and not status_unknown
+                    and not messages and logical_turn_id and start_attempt_id
+                    and await self._read_durable_turn_status(logical_turn_id) == ("starting", None)
+                )
                 missing_start = (
                     not session_still_active
                     and not identity_unknown
-                    and not (migrated and start_attempt_id and (
-                        user_ids or processing_snapshot.get("opencode_baseline_unavailable")
-                    ))
+                    and not (migrated and start_attempt_id and user_ids)
+                    and (not failed_baseline or empty_upgrade)
                     and not (readonly_replacement and last_completed_is_terminal)
                 )
                 if missing_start or readonly_replacement:
@@ -3664,22 +3669,28 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         if missing_start:
                             if server is not None:
                                 try:
-                                    recheck_inbox_found = False
-                                    find_pending = getattr(server, "find_pending_attempt", None)
-                                    if start_attempt_id and callable(find_pending):
-                                        recheck_inbox_found = bool(
-                                            await find_pending(
-                                                poll_info.opencode_session_id,
-                                                poll_info.working_path,
-                                                start_attempt_id,
-                                            )
+                                    if empty_upgrade:
+                                        recheck_inbox_found = bool(await server.list_pending_inbox_items(
+                                            session_id, poll_info.working_path
+                                        ))
+                                        recheck_messages = await self._verify_restored_poll_messages(poll_info, server)
+                                        current = await asyncio.to_thread(self.sessions.get_active_poll, session_id)
+                                        if (
+                                            not current or self._poll_owner(current) != self._poll_owner(poll_info)
+                                            or await self._read_durable_turn_status(logical_turn_id) != ("starting", None)
+                                        ):
+                                            raise RuntimeError("OpenCode start owner or receipt changed during recovery")
+                                    else:
+                                        find_pending = getattr(server, "find_pending_attempt", None)
+                                        recheck_inbox_found = start_attempt_id and callable(find_pending) and await find_pending(
+                                            session_id, poll_info.working_path, start_attempt_id
                                         )
-                                    recheck_messages = await list_session_messages(
-                                        server,
-                                        poll_info.opencode_session_id,
-                                        poll_info.working_path,
-                                        stop_at_ids=baseline_message_ids or None,
-                                    )
+                                        recheck_messages = await list_session_messages(
+                                            server,
+                                            poll_info.opencode_session_id,
+                                            poll_info.working_path,
+                                            stop_at_ids=baseline_message_ids or None,
+                                        )
                                 except Exception as err:
                                     logger.warning(
                                         "Deferring missing-start retirement for %s because in-lock verification failed: %s",
@@ -4921,6 +4932,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     "record_accepted_steer_inbox_cancellation_async",
                     None,
                 )
+                unpublished = False
                 for accepted_aid in unconsumed_accepted:
                     if _find_in_messages(current_messages, accepted_aid) is not None:
                         if callable(record_cancel_fn):
@@ -4936,6 +4948,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     # A V1 acknowledgement has no V2 inbox lifecycle. Absence
                     # there cannot cancel it or supersede the original reply.
                     if migrated and not pending_id:
+                        unpublished = True
                         continue
                     has_unanswered_inbox_steer = True
                     if not pending_id:
@@ -4973,6 +4986,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         return False, True
                 if fresh_consumption_observed:
                     return False, has_unanswered_inbox_steer
+                if unpublished:
+                    context = restored_context_from_poll_info(poll_info)
+                    lang = getattr(getattr(self.controller, "config", None), "language", "en")
+                    notice = await emit_output(self.controller, context, AgentError(
+                        i18n_t("error.opencodeFollowupUnconfirmed", lang),
+                        output=backend_failure_notification_output(
+                            context, self.name, failure_id=f"opencode-followup:{logical_turn_id}",
+                            failure_id_authoritative=True,
+                        ),
+                    ))
+                    if not notice.delivered:
+                        return False, has_unanswered_inbox_steer
 
         return True, has_unanswered_inbox_steer
 

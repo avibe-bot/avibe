@@ -136,6 +136,13 @@ Retry transient failures. When evidence is permanently missing or conflicting,
 retain the original input and unknown outcome, deliver one notice and release
 the turn without automatic replay.
 
+After restart, expose unconfirmed typed steers with their text and files in
+the existing queue. They can be dismissed or explicitly resent without
+blocking later inputs. Preserve the original reply when an accepted V1
+follow-up has no publication evidence and issue one uncertainty notice.
+A failed baseline permits requeue only after a dead writer, idle replacement,
+complete empty history and inbox, and a fresh check of ownership and receipts.
+
 Exercise zero, one and two identical inputs, merged batches, missing tables,
 locks, lost receipts, interrupted streams, repeated restore and successor
 ownership. Count model calls and visible replies and verify the next turn.

@@ -827,6 +827,7 @@
     "opencodeQuestionToolDisabled": "OpenCode 发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeQuestionToolDisabledRestored": "恢复中的 OpenCode 会话发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeEmptyResponse": "OpenCode 已结束，但没有产出模型回复。Provider：{provider}；模型：{model}；推理强度：{variant}。这次运行里 OpenCode 没有暴露服务商错误。",
+    "opencodeFollowupUnconfirmed": "无法确认 OpenCode 是否处理了你的追加消息，系统没有自动重发。请先核对会话记录，再决定是否重新发送。",
     "opencodeIdentityUnknown": "无法确认这条消息是否已执行，系统没有自动重发。请先核对会话记录，再决定是否重新发送。",
     "opencodeCancelledPendingSteer": "OpenCode 在读到你的上一条消息前已停止。它没有送达；如果仍然需要，请重新发送。",
     "opencodeProviderRuntimeError": "OpenCode 服务商请求失败。Provider：{provider}；模型：{model}；推理强度：{variant}。详情：{detail}",
