@@ -3641,7 +3641,7 @@ def audit(
     if snapshot is not None and (delivery is None or isinstance(delivery, dict)):
         stored_delivery = dict(delivery or {})
         stored_delivery[_AUDIT_ACCESS_SNAPSHOT_KEY] = snapshot
-        if event == "proxied":
+        if event in {"proxied", "delivered"}:
             from storage.compatibility import permits_compact_writes
             from storage.vault_snapshots import intern
 
