@@ -67,7 +67,7 @@ def _start_active_turn(engine, session_id: str, *, backend: str) -> str:
     return turn_id
 
 
-def _send(session_id: str, text: str, *, steer_outcome: SteerOutcome | None = None):
+def _send(session_id: str, text: str, *, steer_outcome: SteerOutcome | None = None, fenced: bool = False):
     """Post ``text`` from the Web composer; returns the response, the steers, and whether a Turn ran."""
 
     from vibe.ui_server import app
@@ -87,6 +87,9 @@ def _send(session_id: str, text: str, *, steer_outcome: SteerOutcome | None = No
         return steer_result(steer_outcome, reason="not_steerable" if steer_outcome == SteerOutcome.REFUSED else None)
 
     controller.session_turns._steer = steer
+    if fenced:
+        # A reset or restore point holds the Session's admission fence.
+        controller.session_turns._resetting_conversations.add(session_id)
 
     async def dispatch(payload):
         async with httpx.AsyncClient(
@@ -276,16 +279,58 @@ def test_with_the_setting_on_an_idle_session_starts_on_the_users_message(isolate
     assert _delivery(engine, body.get("delivery_id") or body["id"])["priority"] == "p1"
 
 
-def test_with_the_setting_off_an_ordinary_session_keeps_the_queue(isolated_state, tmp_path):
-    """The default is today's queue, whether the setting is absent or saved off."""
+def test_with_the_setting_switched_off_the_next_send_queues_again(isolated_state, tmp_path):
+    """Each send reads the setting as it is then: on steers, and the same Session queues once it is off."""
 
-    _steer_session_messages(False)
     _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
     engine = create_sqlite_engine()
     _start_active_turn(engine, session_id, backend="codex")
 
-    response, steers, started = _send(session_id, "while busy", steer_outcome=SteerOutcome.ACCEPTED)
+    _steer_session_messages(True)
+    first, steers, _ = _send(session_id, "first", steer_outcome=SteerOutcome.ACCEPTED)
+    assert [request.text for request in steers] == ["first"]
+    assert _delivery(engine, first.get_json()["id"])["state"] == "accepted"
+
+    _steer_session_messages(False)
+    second, steers, _ = _send(session_id, "second", steer_outcome=SteerOutcome.ACCEPTED)
+    assert steers == []
+    delivery = _delivery(engine, second.get_json()["id"])
+    assert (delivery["priority"], delivery["state"]) == ("p3", "queued")
+
+
+def test_with_the_setting_on_a_message_held_by_the_admission_fence_waits_as_p3(isolated_state, tmp_path):
+    """A restore point or reset holds admission: the P1 message queues as P3, the priority the queue drains."""
+
+    _steer_session_messages(True)
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+
+    response, steers, started = _send(session_id, "during a restore", fenced=True)
 
     assert steers == [] and started == []
     delivery = _delivery(engine, response.get_json()["id"])
     assert (delivery["priority"], delivery["state"]) == ("p3", "queued")
+    with engine.connect() as conn:
+        assert [row["id"] for row in message_deliveries.list_queued(conn, session_id)] == [delivery["id"]]
+
+
+def test_with_the_setting_on_an_unrelated_section_being_recovered_does_not_turn_it_off(isolated_state, tmp_path):
+    """GET /api/config shows the saved flag while another section is recovered; delivery honours the same value."""
+
+    import json
+
+    from config import paths
+
+    _steer_session_messages(True)
+    config_path = paths.get_config_path()
+    payload = json.loads(config_path.read_text())
+    payload["audio_asr"] = {**payload.get("audio_asr", {}), "enabled": "maybe"}
+    config_path.write_text(json.dumps(payload))
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+    _start_active_turn(engine, session_id, backend="codex")
+
+    response, steers, _ = _send(session_id, "while recovering", steer_outcome=SteerOutcome.ACCEPTED)
+
+    assert [request.text for request in steers] == ["while recovering"]
+    assert _delivery(engine, response.get_json()["id"])["state"] == "accepted"

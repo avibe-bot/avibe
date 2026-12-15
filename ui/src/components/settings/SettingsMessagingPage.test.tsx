@@ -254,7 +254,7 @@ describe('SettingsMessagingPage locality gating', () => {
     expect(mutationPayload()).toEqual({ slack: { disable_link_unfurl: true } });
   });
 
-  it('saves only the steer setting when an Owner turns it on, and starts from off', async () => {
+  it('saves only the steer setting when a manager turns it on, and starts from off', async () => {
     const user = userEvent.setup();
     renderPage(remoteOwner);
 
@@ -268,8 +268,8 @@ describe('SettingsMessagingPage locality gating', () => {
     expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
 
-  it('shows an Editor the steer setting as it is, without letting them change it', async () => {
-    // How everyone's messages are delivered is the Owner's: an Editor reads it.
+  it('shows a role that cannot manage the instance the steer setting as it is, without letting it change', async () => {
+    // An instance setting: only a role that manages the instance writes it.
     api.getConfig.mockResolvedValue({
       ...baseConfig,
       ui: { ...baseConfig.ui, steer_session_messages: true },

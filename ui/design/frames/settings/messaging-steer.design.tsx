@@ -2,7 +2,8 @@
 // has (`ui.steer_session_messages`), in its own 「发送」 panel between 「工作反馈」 and 「回复体验」.
 //
 // Off (default): a message sent while a Session works waits in the queue, as today. On: it reaches the
-// Session at once. An Owner turns it on or off; an Editor or Viewer sees it as it is, greyed. The
+// Session at once. A role that manages the instance (Owner, Member) turns it on or off; a Viewer sees it
+// as it is, greyed. The
 // words are proposed in two wordings, each a label and one line of what the person gets:
 //   A  「立即送达」 / Deliver right away: 「Agent 工作时，你的消息马上送到，不用排队。」
 //   B  「随时插话」 / Talk anytime:      「Agent 工作时发的消息会直接送到它那里。」

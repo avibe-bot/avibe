@@ -903,6 +903,23 @@ def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
         return None
 
 
+def _steer_session_messages_enabled() -> bool:
+    """``ui.steer_session_messages`` as the config reads, recovered sections included.
+
+    Read-only (nothing is persisted), and the same value ``GET /api/config`` shows: a flag the
+    person saved holds while an unrelated section is being recovered. A missing or unreadable
+    config leaves it off, which is today's queue.
+    """
+    try:
+        config_path = paths.get_config_path()
+        if not config_path.exists():
+            return False
+        return bool(V2Config.load(config_path, persist_migrations=False).ui.steer_session_messages)
+    except Exception:
+        logger.warning("Could not read the steer-session-messages setting; leaving it off", exc_info=True)
+        return False
+
+
 def _has_cloudflare_forwarded_metadata() -> bool:
     return any(
         request.headers.get(header)
@@ -14118,10 +14135,8 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
         from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 
-        # Read before the writer reservation, never inside it. An unreadable
-        # config leaves the setting off: today's queue.
-        instance_config = _load_remote_access_config(recover=False)
-        steer_user_input = bool(instance_config and instance_config.ui.steer_session_messages)
+        # Read before the writer reservation, never inside it.
+        steer_user_input = _steer_session_messages_enabled()
         with engine.begin() as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):

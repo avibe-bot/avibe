@@ -180,7 +180,7 @@ class DefaultAdmissionPolicy:
                 # once, steering the Turn it is working on (docs/plans/bots.md D4).
                 return self._decision("steer", "bot_conversation")
             if envelope.steer_user_input:
-                return self._decision("steer", "setting:steer_session_messages")
+                return self._decision("steer", message_deliveries.STEER_SESSION_MESSAGES_REASON)
         if source in {"web_composer", "failure_retry", "agent_initiated"}:
             return self._decision("queue", f"source:{source}")
         raise ValueError(f"unsupported input source: {source}")

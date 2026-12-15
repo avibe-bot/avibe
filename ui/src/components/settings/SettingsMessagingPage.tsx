@@ -380,7 +380,7 @@ export const SettingsMessagingPage: React.FC = () => {
       </SettingsPanel>
 
       {/* ``ui.steer_session_messages``: how the composer's message to a working Session is delivered.
-          An instance setting, so only a role that manages the instance changes it; everyone reads it. */}
+          An instance setting: a role that manages the instance changes it (Owner, Member); everyone reads it. */}
       <SettingsPanel
         title={
           <span className="inline-flex items-center gap-2">

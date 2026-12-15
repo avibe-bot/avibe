@@ -2662,11 +2662,17 @@ class SessionTurnManager:
 
     @staticmethod
     def _is_remote_person_input(delivery: dict[str, Any]) -> bool:
+        """A remote person's Web message admitted as a steer by ``ui.steer_session_messages``.
+
+        Decided by the admission recorded with the Delivery, never by the live setting, so a
+        message promoted from the queue by Send Now keeps the path it was admitted on.
+        """
         payload = delivery_store.delivery_payload(delivery)
         return (
             payload.get("author") == "user"
             and payload.get("source") == "user"
             and delivery_store.delivery_has_remote_resource_context(delivery)
+            and delivery_store.admitted_by_policy_reason(delivery, delivery_store.STEER_SESSION_MESSAGES_REASON)
         )
 
     @staticmethod
@@ -3668,7 +3674,13 @@ class SessionTurnManager:
                             str(tx_delivery["id"]),
                             expected_version=int(tx_delivery["version"]),
                             expected_states=(str(tx_delivery["state"]),),
-                            values={"state": "queued"},
+                            # An input a held admission fence (a reset or restore point)
+                            # turned into P3 was reserved as P1: it queues as P3, which
+                            # is the only priority the queue drains.
+                            values={
+                                "state": "queued",
+                                **({"priority": "p3"} if tx_delivery["priority"] != "p3" else {}),
+                            },
                             history_event={"kind": "queue", "reason": "p3_admission"},
                         )
                         if queued is None:
