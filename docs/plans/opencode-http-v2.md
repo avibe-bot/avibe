@@ -59,6 +59,25 @@ including when clearing a previous effort on a reused Session.
   blocks WebSocket bypass. Cover auxiliary and child requests. A failed Hub
   route must never fall back to Direct.
 
+**Configuration upgrade contract.** OpenCode 2.0.32 reads 1.19.6 config and
+imports legacy logins once. Leave both files in place. In Direct mode, derive
+configured IDs, custom providers and model overrides from one read per menu
+request. Share the same provider and variant parsing with Settings. Remove
+repeated reads and filtering because they can combine different revisions.
+Keep namespace-specific writes, strict picker checks and native alias resolution.
+Hub import must inspect both original sections separately to bind each key,
+destination and cleanup to its own consent. Never use the merged menu view
+to migrate a login or choose a Hub destination.
+
+Verify both JSON orders, V1-only, V2-only, unknown and offline cases. Compare
+file hashes, effective logins (including NULL and zero flags), wire destinations,
+credentials and variants with both CLIs on loopback. Preserve JSONC handling,
+failed-write and restart outcomes, and shared ownership. Separately check the
+[post-merge review](https://github.com/avibe-bot/avibe/pull/5531#issuecomment-7727648331).
+Report actual loss of a distinct V1 login after a successful refresh, keep
+same-key moves silent, and hide short credentials embedded in review hosts
+without changing unrelated routes.
+
 ## Fork boundaries
 
 Freeze the settled prefix when the fork is requested. On V2 retain the last
