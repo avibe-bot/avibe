@@ -1,7 +1,5 @@
 import type { UpdateControlRequest } from '../../../components/update/types';
 import { apiFetch } from '../../apiFetch';
-import { blockBootSessionRecording, settleSignOutBootSession } from '../../bootSession';
-import { forgetLocalSnapshots } from '../../localSnapshots';
 import type { SessionInfo } from '../../sessionInfo';
 import { ApiError, type ApiTransport } from '../transport';
 import type {
@@ -215,38 +213,6 @@ export function createSystemApi({ transport, readAuthSession }: SystemApiDeps) {
       getJson('/api/browse/favorites'),
     browseMkdir: (path: string): Promise<{ path: string }> =>
       postJson<{ path: string }>('/api/browse/mkdir', { path }),
-    signOut: async (): Promise<{ ok: boolean }> => {
-      // Before the request, so a failed logout leaves nothing of this reader on
-      // the device: no boot session for the next cold start (and no guard check
-      // still in flight may record one again), and no local snapshots (a write
-      // the Inbox still has scheduled must not put them back).
-      blockBootSessionRecording();
-      try {
-        await forgetLocalSnapshots();
-        let endpoint: string | undefined;
-        let deviceId: string | undefined;
-        try {
-          const webPush = await import('../../webPush');
-          try {
-            endpoint = (await webPush.getExistingWebPushSubscription())?.endpoint;
-          } catch {
-            // Logout remains authoritative when Push APIs are unavailable.
-          }
-          deviceId = await webPush.getWebPushDeviceId();
-        } catch {
-          // Logout remains authoritative if the webPush chunk cannot load.
-        }
-        return await postJson<{ ok: boolean }>('/auth/logout', {
-          ...(deviceId ? { device_id: deviceId } : {}),
-          ...(endpoint ? { endpoint } : {}),
-        });
-      } finally {
-        // Again once the request settles: anything another tab started while it
-        // was out may have answered meanwhile (see settleSignOutBootSession).
-        settleSignOutBootSession();
-        await forgetLocalSnapshots();
-      }
-    },
   };
 }
 

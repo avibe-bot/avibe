@@ -101,7 +101,6 @@ const SYSTEM_DEFERRED_METHODS: Record<keyof Omit<SystemApi, keyof InitialSystemA
   browseDirectory: true,
   browseFavorites: true,
   browseMkdir: true,
-  signOut: true,
 };
 
 const SHOW_PAGES_DEFERRED_METHODS: Record<keyof ShowPagesApi, true> = {

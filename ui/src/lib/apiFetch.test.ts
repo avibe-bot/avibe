@@ -350,6 +350,20 @@ describe('apiFetch remote auth recovery', () => {
     expect(isApiFetchDeadlineAbort(callerReason)).toBe(false);
   });
 
+  it('rejects immediately with an AbortError when callerSignal is already aborted without a reason (WebKit < 15.4)', async () => {
+    vi.useFakeTimers();
+    const run = vi.fn();
+    const signal = { aborted: true, reason: undefined } as unknown as AbortSignal;
+
+    const error = await withApiDeadline(1_000, signal, run).catch((caught: unknown) => caught);
+
+    expect(run).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(DOMException);
+    expect((error as DOMException).name).toBe('AbortError');
+    expect(isApiFetchDeadlineAbort(error)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each([false, true])('recognizes WebKit abort copies with caller signal=%s', async (withCaller) => {
     vi.useFakeTimers();
     const failure = new DOMException('Fetch is aborted', 'AbortError');

@@ -163,4 +163,55 @@ describe('WebPushReconciler', () => {
       expect(reconcile.restoreWebPushAfterBinding).not.toHaveBeenCalled();
     });
   });
+
+  describe('pending chunk guards', () => {
+    it('does not reconcile if unmounted while the webPush chunk is still loading', async () => {
+      vi.resetModules();
+      let resolveChunk!: (mod: typeof reconcile) => void;
+      const pendingChunk = new Promise<typeof reconcile>((resolve) => {
+        resolveChunk = resolve;
+      });
+      vi.doMock('@/lib/webPush', () => pendingChunk);
+
+      try {
+        const { WebPushReconciler: FreshReconciler } = await import('./WebPushReconciler');
+        const view = render(<FreshReconciler />);
+        view.unmount();
+
+        resolveChunk(reconcile);
+        await pendingChunk;
+        await Promise.resolve();
+
+        expect(reconcile.reconcileWebPush).not.toHaveBeenCalled();
+        expect(reconcile.restoreWebPushAfterBinding).not.toHaveBeenCalled();
+      } finally {
+        vi.doMock('@/lib/webPush', () => reconcile);
+      }
+    });
+
+    it('does not reconcile if notifications turn off while the webPush chunk is still loading', async () => {
+      vi.resetModules();
+      let resolveChunk!: (mod: typeof reconcile) => void;
+      const pendingChunk = new Promise<typeof reconcile>((resolve) => {
+        resolveChunk = resolve;
+      });
+      vi.doMock('@/lib/webPush', () => pendingChunk);
+
+      try {
+        const { WebPushReconciler: FreshReconciler } = await import('./WebPushReconciler');
+        const view = render(<FreshReconciler />);
+        state.enabled = false;
+        view.rerender(<FreshReconciler />);
+
+        resolveChunk(reconcile);
+        await pendingChunk;
+        await Promise.resolve();
+
+        expect(reconcile.reconcileWebPush).not.toHaveBeenCalled();
+        expect(reconcile.restoreWebPushAfterBinding).not.toHaveBeenCalled();
+      } finally {
+        vi.doMock('@/lib/webPush', () => reconcile);
+      }
+    });
+  });
 });

@@ -200,7 +200,7 @@ export async function withApiDeadline<T>(
   run: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   if (callerSignal?.aborted) {
-    throw callerSignal.reason;
+    throw callerSignal.reason ?? new DOMException('request aborted', 'AbortError');
   }
   const deadline = signalWithDeadline(callerSignal, deadlineMs);
   try {
