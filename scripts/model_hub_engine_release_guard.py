@@ -360,8 +360,22 @@ def shipped_bundle_manifests(repo: Path, *, allow_inventory_outage: bool) -> Ite
         raise ReleaseGuardError(f"cannot read shipped bundle inventory: {exc}") from exc
 
 
-def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, output_dir: Path, *, repo: Path) -> list[str]:
-    """Union shipped bundles, the checkout's pin and live authenticated channel releases."""
+def plan_guarded_releases(
+    packaged_manifest: Path,
+    listed_dir: Path | None,
+    output_dir: Path,
+    *,
+    repo: Path,
+    single_manifest: bool = False,
+) -> list[str]:
+    """Union shipped bundles, the checkout's pin and live authenticated channel releases.
+
+    When ``single_manifest`` is True, validate and emit only ``packaged_manifest``
+    without scanning shipped release tags or ``listed_dir``.
+    """
+
+    if single_manifest and listed_dir is not None:
+        raise ReleaseGuardError("--single-manifest cannot be combined with --listed-dir")
 
     manifests: dict[str, bytes] = {}
 
@@ -370,15 +384,16 @@ def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, outp
             raise ReleaseGuardError(f"{spec.asset_release_tag} is pinned by two different manifests")
 
     include(load_release_spec(packaged_manifest))
-    for raw in set(shipped_bundle_manifests(repo, allow_inventory_outage=listed_dir is None)):
-        try:
-            include(engine_manifest.parse_release_manifest(raw))
-        except engine_manifest.EngineManifestError as exc:
-            raise ReleaseGuardError(str(exc)) from exc
-    if listed_dir is not None:
-        for path in sorted(listed_dir.glob("*.json")):
-            if path.is_file() and not path.is_symlink():
-                include(load_release_spec(path))
+    if not single_manifest:
+        for raw in set(shipped_bundle_manifests(repo, allow_inventory_outage=listed_dir is None)):
+            try:
+                include(engine_manifest.parse_release_manifest(raw))
+            except engine_manifest.EngineManifestError as exc:
+                raise ReleaseGuardError(str(exc)) from exc
+        if listed_dir is not None:
+            for path in sorted(listed_dir.glob("*.json")):
+                if path.is_file() and not path.is_symlink():
+                    include(load_release_spec(path))
     output_dir.mkdir(parents=True, exist_ok=True)
     for tag, manifest_bytes in manifests.items():
         (output_dir / f"{tag}.json").write_bytes(manifest_bytes)
@@ -475,7 +490,13 @@ def _build_parser() -> argparse.ArgumentParser:
     plan = subparsers.add_parser(
         "plan", help="Collect manifests for shipped bundles and live channel releases.",
     )
-    plan.add_argument("--listed-dir", type=Path)
+    plan_scope = plan.add_mutually_exclusive_group()
+    plan_scope.add_argument("--listed-dir", type=Path)
+    plan_scope.add_argument(
+        "--single-manifest",
+        action="store_true",
+        help="Validate and emit only --manifest without scanning shipped tags or channel listings.",
+    )
     plan.add_argument("--output-dir", type=Path, required=True)
     return parser
 
@@ -493,7 +514,13 @@ def main(argv: list[str] | None = None) -> int:
             print(manifest_go_version(args.manifest))
             return 0
         elif args.command == "plan":
-            tags = plan_guarded_releases(args.manifest, args.listed_dir, args.output_dir, repo=REPO_ROOT)
+            tags = plan_guarded_releases(
+                args.manifest,
+                args.listed_dir,
+                args.output_dir,
+                repo=REPO_ROOT,
+                single_manifest=args.single_manifest,
+            )
             print(json.dumps({"ok": True, "releases": tags}))
             return 0
         elif args.command == "guard":
