@@ -1,6 +1,5 @@
 // Settings · IM Bot binding (shipped): bind a group/channel, Telegram topic, or bound DM user to a Bot instead of an Agent.
-// Renders the shipped ChannelList and UserList components against fixtures; the three bind-code sentence
-// options (dm-bind-code-s/m/l) stay proposed until the owner picks a length.
+// Renders the shipped ChannelList and UserList components against fixtures.
 import { ChannelList } from '@/components/steps/ChannelList';
 import { UserList } from '@/components/steps/UserList';
 
@@ -83,14 +82,6 @@ const groupsPage = settingsPage('platforms/groups', <ChannelList isPage />);
 const usersPage = settingsPage('platforms/users', <UserList />);
 const groupsRoute = '/settings/platforms/groups';
 const D = { width: 1440, height: 1000, route: groupsRoute, status: 'shipped' as const };
-
-/** The bind-code card's description: the shipped first half, then the fact in one of three lengths. */
-const bindCodeLead = '生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。';
-const bindCodeLines = {
-  s: '用这个码绑定的人，私聊会进阿橙的对话。',
-  m: '用这个码绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
-  l: '谁拿到这个码都能用它绑定；绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
-};
 
 const designFrames: FrameSpec[] = frames([
   // 1. Choosing: 伙伴 is picked, no Bot yet: nothing is saved until one is chosen; the list is the user's Bots.
@@ -304,24 +295,17 @@ const designFrames: FrameSpec[] = frames([
     ),
     render: usersPage,
   },
-  // 8c. Proposed bind-code description lengths (pending owner pick).
-  ...(Object.entries(bindCodeLines) as ['s' | 'm' | 'l', string][]).map(([length, line]) => ({
+  // 8c. Bind-code card description (approved 12-16 18:21): shipped UserList reads the main Bot from BotsContext.
+  ...([['dm-bind-code', 1440, 1000], ['phone-dm-bind-code', 390, 844]] as const).map(([name, width, height]) => ({
     ...D,
-    status: 'proposed' as const,
-    name: `dm-bind-code-${length}`,
-    title: `私聊 · 绑定码卡片上的一句（${{ s: '短', m: '中', l: '长' }[length]}）`,
+    name,
+    width,
+    height,
+    title: `私聊 · 绑定码卡片：用这个码绑定的人到哪里${width === 390 ? ' · 手机' : ''}`,
     route: '/settings/platforms/users',
     fixtures: settingsFixtures(
       { ...scopeSettingsApi, ...usersApi, ...bindCodesApi },
-      {
-        bots,
-        copy: {
-          'bindCode.inviteDescription': {
-            zh: `${bindCodeLead}${line}`,
-            en: 'Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc.',
-          },
-        },
-      },
+      { bots },
     ),
     render: usersPage,
   })),

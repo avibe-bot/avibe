@@ -19,6 +19,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
+import { useBots } from '../../context/BotsContext';
 import { useToast } from '../../context/ToastContext';
 import { getEnabledPlatforms, platformSupportsToolcallDelivery } from '../../lib/platforms';
 import { FolderBrowser } from '../ui/folder-browser';
@@ -117,7 +118,9 @@ interface BindCodeCardProps {
 const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChanged }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { mainBot, mainBotUnavailable, displayName: botDisplayName } = useBots();
   const { showToast } = useToast();
+  const usableMainBotName = mainBot && !mainBotUnavailable ? botDisplayName(mainBot) : null;
   const [codes, setCodes] = useState<BindCodeItem[]>([]);
   const [showFormModal, setShowFormModal] = useState(false);
   const [showAllModal, setShowAllModal] = useState(false);
@@ -267,7 +270,9 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
             {t('bindCode.inviteTitle')}
           </h3>
           <p className="max-w-[560px] text-[13px] leading-[1.55] text-muted">
-            {t('bindCode.inviteDescription')}
+            {usableMainBotName
+              ? t('bindCode.inviteDescriptionWithBot', { bot: usableMainBotName })
+              : t('bindCode.inviteDescription')}
           </p>
         </div>
       </div>
@@ -306,6 +311,11 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
                   min={new Date().toISOString().split('T')[0]}
                 />
               </div>
+            )}
+            {usableMainBotName && (
+              <p className="text-[12px] leading-relaxed text-muted">
+                {t('bindCode.defaultBotNote', { bot: usableMainBotName })}
+              </p>
             )}
             <Button
               type="button"

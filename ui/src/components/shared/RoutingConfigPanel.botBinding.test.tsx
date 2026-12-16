@@ -10,7 +10,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { ApiError } from '@/lib/apiClient/transport';
-import { botDisplayName, type Bot } from '@/lib/bots';
+import { botDisplayName, type Bot, type MainBotUnavailableCode } from '@/lib/bots';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import enCatalog from '@/i18n/en.json';
 import zhCatalog from '@/i18n/zh.json';
@@ -94,7 +94,12 @@ const researchBot: Bot = {
 
 const activeBots = [orangeBot, pmBot, researchBot];
 
-function makeBotsState(bots: Bot[] = activeBots, listed = true, canManage = true): BotsState {
+function makeBotsState(
+  bots: Bot[] = activeBots,
+  listed = true,
+  canManage = true,
+  mainBotUnavailable: MainBotUnavailableCode | null = null,
+): BotsState {
   return {
     enabled: true,
     canManage,
@@ -102,7 +107,7 @@ function makeBotsState(bots: Bot[] = activeBots, listed = true, canManage = true
     loaded: listed,
     listed,
     mainBot: bots.find((b) => b.builtin) ?? null,
-    mainBotUnavailable: null,
+    mainBotUnavailable,
     limit: null,
     atLimit: false,
     statusBySession: {},
@@ -121,7 +126,12 @@ function makeBotsState(bots: Bot[] = activeBots, listed = true, canManage = true
 
 function wrap(
   children: React.ReactNode,
-  opts: { role?: 'owner' | 'member'; bots?: Bot[]; listed?: boolean } = {},
+  opts: {
+    role?: 'owner' | 'member';
+    bots?: Bot[];
+    listed?: boolean;
+    mainBotUnavailable?: MainBotUnavailableCode | null;
+  } = {},
 ) {
   const role = opts.role ?? 'owner';
   const isOwner = role === 'owner';
@@ -139,7 +149,14 @@ function wrap(
           },
         }}
       >
-        <BotsContext.Provider value={makeBotsState(opts.bots ?? activeBots, opts.listed ?? true, isOwner)}>
+        <BotsContext.Provider
+          value={makeBotsState(
+            opts.bots ?? activeBots,
+            opts.listed ?? true,
+            isOwner,
+            opts.mainBotUnavailable ?? null,
+          )}
+        >
           <MemoryRouter>{children}</MemoryRouter>
         </BotsContext.Provider>
       </InstanceAuthorizationContext.Provider>
@@ -1092,5 +1109,70 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
 
     await waitFor(() => expect(api.patchScopeSettings).toHaveBeenCalledTimes(1));
     expect(api.patchScopeSettings.mock.calls[0][0]).not.toHaveProperty('default_bot_on_enable');
+  });
+
+  it('shows the bind-code main-Bot sentence for Owners when a usable main Bot exists (incl. reusable codes and create modal) and hides it otherwise', async () => {
+    api.getConfig.mockResolvedValue({ platform: 'lark', platforms: { enabled: ['lark'] } });
+    api.getSettings.mockResolvedValue({ agent_catalog: agentCatalog });
+    api.getUsers.mockResolvedValue({ ok: true, users: {} });
+    api.getBindCodes.mockResolvedValue({
+      ok: true,
+      bind_codes: [
+        {
+          code: 'REUSE-77',
+          type: 'expiring',
+          created_at: '2026-12-16T00:00:00Z',
+          expires_at: '2026-12-20T00:00:00Z',
+          is_active: true,
+          used_by: [],
+        },
+      ],
+    });
+
+    const { rerender, unmount } = render(wrap(<UserList />, { role: 'owner' }));
+    expect(
+      await screen.findByText(
+        '生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。用这个码绑定的人，私聊会进阿橙的同一个对话。',
+      ),
+    ).toBeTruthy();
+
+    // Opening the create-code modal shows the plain line next to type/expiry controls too (incl. reusable/expiring).
+    await userEvent.click(screen.getByRole('button', { name: '新建绑定码' }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('用这个码绑定的人，私聊会进阿橙的同一个对话。')).toBeTruthy();
+    await userEvent.click(within(dialog).getByLabelText('有效期'));
+    expect(within(dialog).getByText('用这个码绑定的人，私聊会进阿橙的同一个对话。')).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
+
+    // English copy matches exact specification.
+    await testI18n.changeLanguage('en');
+    rerender(wrap(<UserList />, { role: 'owner' }));
+    expect(
+      screen.getByText(
+        "Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc. A person who binds with this code has their DM go into 阿橙's one conversation.",
+      ),
+    ).toBeTruthy();
+
+    // Hidden when there is no main Bot: shows only the shipped first sentence.
+    await testI18n.changeLanguage('zh');
+    rerender(wrap(<UserList />, { role: 'owner', bots: [pmBot] }));
+    expect(
+      screen.getByText('生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。'),
+    ).toBeTruthy();
+    expect(screen.queryByText(/私聊会进.*的同一个对话/)).toBeNull();
+
+    // Hidden when the main Bot is marked unavailable.
+    rerender(wrap(<UserList />, { role: 'owner', bots: activeBots, mainBotUnavailable: 'main_session_archived' }));
+    expect(
+      screen.getByText('生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。'),
+    ).toBeTruthy();
+    expect(screen.queryByText(/私聊会进.*的同一个对话/)).toBeNull();
+
+    unmount();
+
+    // Member does not see the Owner-only BindCodeCard or the sentence.
+    render(wrap(<UserList />, { role: 'member' }));
+    await waitFor(() => expect(api.getConfig).toHaveBeenCalled());
+    expect(screen.queryByText(/私聊会进.*的同一个对话/)).toBeNull();
   });
 });
