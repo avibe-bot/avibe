@@ -75,7 +75,10 @@ _COLUMNS_HINT = "Read a table's columns with PRAGMA table_info(<table>)."
 # checkpoint memory (``session_digests``: its mind, memo, and now, together in
 # ``text``), otherwise the Session's first input and latest reply. Every
 # lookup is by Session id through an index, so a search over all of them stays a
-# pass over one row per Session.
+# pass over one row per Session. Keep the inner SELECT flattenable (no
+# ``MATERIALIZED`` CTE, ``OFFSET 0``, or window barrier) so callers' predicates
+# such as ``WHERE session_id = ?`` and ``WHERE agent_name = ?`` push down to
+# ``agent_sessions`` before touching ``messages``.
 _GAP = "char(10) || char(10)"
 RECALL_VIEWS = {
     "sessions": (
