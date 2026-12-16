@@ -543,3 +543,49 @@ test('older rows appear at once after a chat opened on its skeleton', async ({ p
   });
   expect(opacity).toBe('1');
 });
+
+// The settled-turn chips are a read of their own: they land after the rows, above what the reader looks at.
+// One that lands while the platform is still moving the transcript (momentum after a flick) shifts the
+// rows, and the write that holds the reader's place is taken back by iOS (measured on iOS 27); the page
+// jumps. They wait for rest and go in with the one write that holds, as an older page does.
+test('settled-turn chips that arrive while the reader is still moving wait for rest, and hold their place', async ({ page }) => {
+  await open(page, 'delay=0&images=0&activity=1&records=1&summaryHold=1&count=400');
+  // The reader flicks up at once: the transcript keeps moving frame after frame, as momentum does.
+  await page.evaluate(() => window.__scrollLab.reader());
+  await transcript(page).evaluate((el) => {
+    const fling = { stop: false };
+    (window as unknown as { fling: typeof fling }).fling = fling;
+    const step = () => {
+      if (fling.stop) return;
+      el.scrollTop -= 6;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.__scrollLab.start());
+  // The chips' list arrives in the middle of the movement.
+  await page.evaluate(() => window.__scrollLab.releaseSummary());
+  await page.waitForTimeout(600);
+  expect(await transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBe(0);
+  // Nothing of the page's own has written the scroll position while the transcript moved.
+  const during = await page.evaluate(() => window.__scrollLab.resolveSites());
+  expect(restoreWrites(during.filter((write) => Math.abs(write.to - write.from) > 2))).toEqual([]);
+  await page.evaluate(() => { (window as unknown as { fling: { stop: boolean } }).fling.stop = true; });
+  // The reader's row: the first that starts on screen, which is what the page holds, taken as the
+  // movement ends and before the chips come (they wait for rest, a beat of 150 ms or more).
+  await nextFrames(page);
+  await page.evaluate(() => window.__scrollLab.pinRef(0));
+  const reference = await page.evaluate(() => window.__scrollLab.refTop());
+  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBeGreaterThan(0);
+  // Let what the chips bring in finish its own motion.
+  await page.waitForTimeout(900);
+  const { writes } = await stop(page);
+  // The one write that holds the reader's place came at rest.
+  expect(restoreWrites(writes.filter((write) => Math.abs(write.to - write.from) > 2)).length).toBeGreaterThan(0);
+  // And the reader is where they were.
+  const after = await page.evaluate(() => window.__scrollLab.refTop());
+  expect(Math.abs(after! - reference!)).toBeLessThanOrEqual(1);
+  // A flick in the first moments never takes the page back to the bottom.
+  expect(await fromBottom(page)).toBeGreaterThan(150);
+});
