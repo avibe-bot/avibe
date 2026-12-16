@@ -1156,8 +1156,14 @@ def test_candidate_workflow_is_untrusted_and_has_no_authoritative_receipt() -> N
     assert target_upload["with"]["retention-days"] == 1 and target_upload["with"]["compression-level"] == 0
     assert workflow["jobs"]["build"]["needs"] == ["build-target"]
     assert workflow["jobs"]["build"]["permissions"] == {"contents": "read"}
+    build_download = next(
+        step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert build_download["with"]["pattern"] == "model-hub-engine-untrusted-target-*"
+    assert build_download["with"].get("merge-multiple", False) is False
     build_run = "\n".join(step.get("run", "") for step in workflow["jobs"]["build"]["steps"])
     assert "assemble-source" in build_run and "verify" in build_run and "evidence-build" in build_run
+    assert '--artifact-prefix "model-hub-engine-untrusted-target-"' in build_run
     for job_id, job in workflow["jobs"].items():
         for step in job.get("steps", []):
             assert "${{" not in str(step.get("run", "")), f"unquoted expression in run block of {job_id}"
@@ -1574,8 +1580,14 @@ def test_bundled_qualification_workflow_is_read_only_parallel_and_ineligible_for
 
     assert workflow["jobs"]["build"]["needs"] == ["build-target"]
     assert workflow["jobs"]["build"]["permissions"] == {"contents": "read"}
+    build_download = next(
+        step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert build_download["with"]["pattern"] == "model-hub-engine-bundled-target-*"
+    assert build_download["with"].get("merge-multiple", False) is False
     build_run = "\n".join(step.get("run", "") for step in workflow["jobs"]["build"]["steps"])
     assert "assemble-source" in build_run and "verify" in build_run and "evidence-build" in build_run
+    assert '--artifact-prefix "model-hub-engine-bundled-target-"' in build_run
     for job_id, job in workflow["jobs"].items():
         for step in job.get("steps", []):
             assert "${{" not in str(step.get("run", "")), f"unquoted expression in run block of {job_id}"

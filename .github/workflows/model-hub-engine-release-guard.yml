@@ -117,13 +117,14 @@ jobs:
         with:
           pattern: model-hub-engine-patched-target-${{ github.sha }}-*
           path: ${{ runner.temp }}/model-hub-engine-patched-targets
-          merge-multiple: true
+          merge-multiple: false
 
       - name: Assemble and verify patched source assets
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/model_hub_engine_release_guard.py assemble-source \
+            --artifact-prefix "model-hub-engine-patched-target-${GITHUB_SHA}-" \
             --input-dir "$RUNNER_TEMP/model-hub-engine-patched-targets" \
             --output-dir "$RUNNER_TEMP/model-hub-engine-patched"
           python3 scripts/model_hub_engine_release_guard.py verify \

@@ -551,17 +551,33 @@ def test_single_target_build_is_byte_identical_to_serial_and_fails_closed(
         )
     assert commands == []
 
+    # Symlink output_dir fails closed before running commands or writing into symlink target (POSIX).
+    if hasattr(Path, "symlink_to"):
+        import os
+        if os.name != "nt":
+            symlink_target = tmp_path / "symlink-real-dir"
+            symlink_target.mkdir()
+            symlink_output = tmp_path / "symlink-output"
+            symlink_output.symlink_to(symlink_target)
+            with pytest.raises(builder.BuildError, match="must not be a symlink"):
+                builder.build_source_release(
+                    manifest, symlink_output, target="linux-amd64", source_repository=str(source), go_binary="go",
+                )
+            assert list(symlink_target.iterdir()) == []
+            assert commands == []
+
     # Serial reference build across all 6 targets.
     serial_out = tmp_path / "serial"
     builder.build_source_release(manifest, serial_out, source_repository=str(source), go_binary="go")
     serial_files = {path.name: path.read_bytes() for path in serial_out.iterdir()}
 
-    # Six independent single-target builds, then assembly into a full release directory.
-    merged_targets = tmp_path / "merged-targets"
-    merged_targets.mkdir()
+    # Six independent single-target builds, then isolated per-target assembly into a full release directory.
+    artifact_prefix = "model-hub-engine-bundled-target-"
+    isolated_targets = tmp_path / "isolated-targets"
+    isolated_targets.mkdir()
     for target, (asset_arch, expected_goos, expected_goarch, expected_bin) in FIXTURE_TARGETS.items():
         commands.clear()
-        target_out = tmp_path / f"target-{target}"
+        target_out = isolated_targets / f"{artifact_prefix}{target}"
         archive_path = builder.build_source_release(
             manifest,
             target_out,
@@ -584,10 +600,10 @@ def test_single_target_build_is_byte_identical_to_serial_and_fails_closed(
         # Byte-for-byte identity with serial output for both archive and sidecar.
         assert (target_out / expected_archive).read_bytes() == serial_files[expected_archive]
         assert (target_out / f"{expected_archive}.sha256").read_bytes() == serial_files[f"{expected_archive}.sha256"]
-        for entry in target_out.iterdir():
-            (merged_targets / entry.name).write_bytes(entry.read_bytes())
 
     assembled_out = tmp_path / "assembled"
-    guard.assemble_source_assets(manifest, merged_targets, assembled_out)
+    guard.assemble_source_assets(
+        manifest, isolated_targets, assembled_out, artifact_prefix=artifact_prefix,
+    )
     assembled_files = {path.name: path.read_bytes() for path in assembled_out.iterdir()}
     assert assembled_files == serial_files

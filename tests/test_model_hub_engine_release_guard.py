@@ -308,7 +308,21 @@ def test_fetch_source_single_target_verifies_target_and_fails_closed(
     assert seen_targets == []
     assert "unsupported Model Hub engine target" in capsys.readouterr().err
 
-    # Extra file, tampered archive, or tampered sidecar fails closed.
+    # Symlink output directory fails closed before invoking builder and writes zero files to target.
+    if os.name != "nt":
+        real_target = tmp_path / "symlink-fetch-real"
+        real_target.mkdir()
+        symlink_out = tmp_path / "symlink-fetch-out"
+        symlink_out.symlink_to(real_target)
+        assert guard.main([
+            "--manifest", str(manifest_path),
+            "fetch-source", "--target", "linux-amd64", "--output-dir", str(symlink_out),
+        ]) == 1
+        assert seen_targets == []
+        assert list(real_target.iterdir()) == []
+        assert "not a safe directory" in capsys.readouterr().err
+
+    # Extra file, tampered archive, wrong sidecar, or whitespace-padded sidecar fails closed.
     (target_dir / "unexpected.txt").write_text("extra", encoding="utf-8")
     with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*unexpected.txt"):
         guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
@@ -322,8 +336,15 @@ def test_fetch_source_single_target_verifies_target_and_fails_closed(
     archive_file.write_bytes(original_archive)
 
     sidecar_file = next(target_dir.glob("*.sha256"))
+    original_sidecar = sidecar_file.read_bytes()
+    padded_sidecar = original_sidecar[:-1] + (b" " * (257 - len(original_sidecar))) + b"\n"
+    assert len(padded_sidecar) == 257
+    sidecar_file.write_bytes(padded_sidecar)
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
     sidecar_file.write_text("0" * 64 + f"  {archive_file.name}\n", encoding="utf-8")
-    with pytest.raises(guard.ReleaseGuardError, match="sidecar mismatch"):
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
         guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
 
 
@@ -333,77 +354,125 @@ def test_assemble_source_verifies_all_thirteen_assets_and_rejects_tampering(
 ) -> None:
     manifest_path, _owned, built = _manifest(tmp_path)
     spec = guard.load_release_spec(manifest_path)
+    prefix = "model-hub-engine-patched-target-deadbeef-"
 
     def make_inputs(dest: Path) -> Path:
         dest.mkdir()
         for archive in spec.archives:
+            target_dir = dest / f"{prefix}{archive.platform}"
+            target_dir.mkdir()
             data = built[archive.name]
-            (dest / archive.name).write_bytes(data)
-            (dest / f"{archive.name}.sha256").write_text(
+            (target_dir / archive.name).write_bytes(data)
+            (target_dir / f"{archive.name}.sha256").write_text(
                 f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n",
                 encoding="utf-8",
             )
         return dest
 
-    merged = make_inputs(tmp_path / "merged-ok")
+    isolated = make_inputs(tmp_path / "isolated-ok")
     assembled = tmp_path / "assembled-ok"
     assert guard.main([
         "--manifest", str(manifest_path),
-        "assemble-source", "--input-dir", str(merged), "--output-dir", str(assembled),
+        "assemble-source",
+        "--artifact-prefix", prefix,
+        "--input-dir", str(isolated),
+        "--output-dir", str(assembled),
     ]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True and payload["asset_count"] == 13
     assert (assembled / "model-hub-engine-manifest.json").read_bytes() == manifest_path.read_bytes()
     guard.verify_release_assets(manifest_path, assembled)
 
-    # Missing target fails closed and leaves output directory uncreated.
-    missing_dir = make_inputs(tmp_path / "merged-missing")
-    missing_archive = spec.archives[0].name
-    (missing_dir / missing_archive).unlink()
+    # Missing platform directory fails closed and leaves output directory uncreated.
+    missing_dir = make_inputs(tmp_path / "isolated-missing")
+    missing_platform = spec.archives[0].platform
+    shutil.rmtree(missing_dir / f"{prefix}{missing_platform}")
     missing_out = tmp_path / "out-missing"
-    with pytest.raises(guard.ReleaseGuardError, match=f"missing=.*{missing_archive}"):
-        guard.assemble_source_assets(manifest_path, missing_dir, missing_out)
+    with pytest.raises(guard.ReleaseGuardError, match=f"missing=.*{prefix}{missing_platform}"):
+        guard.assemble_source_assets(manifest_path, missing_dir, missing_out, artifact_prefix=prefix)
     assert not missing_out.exists()
 
-    # Extra/unexpected file (including a pre-populated manifest) fails closed.
-    extra_dir = make_inputs(tmp_path / "merged-extra")
-    (extra_dir / "model-hub-engine-manifest.json").write_bytes(manifest_path.read_bytes())
-    with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*model-hub-engine-manifest.json"):
-        guard.assemble_source_assets(manifest_path, extra_dir, tmp_path / "out-extra")
+    # Extra/7th matching artifact directory fails closed.
+    seventh_dir = make_inputs(tmp_path / "isolated-seventh")
+    (seventh_dir / f"{prefix}extra").mkdir()
+    with pytest.raises(guard.ReleaseGuardError, match=f"unexpected=.*{prefix}extra"):
+        guard.assemble_source_assets(manifest_path, seventh_dir, tmp_path / "out-seventh", artifact_prefix=prefix)
 
-    # Subdirectory fails closed as unsafe entry.
-    subdir_in = make_inputs(tmp_path / "merged-subdir")
-    (subdir_in / "nested").mkdir()
+    # Loose file in input_dir fails closed as unsafe entry.
+    loose_dir = make_inputs(tmp_path / "isolated-loose")
+    (loose_dir / "model-hub-engine-manifest.json").write_bytes(manifest_path.read_bytes())
     with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
-        guard.assemble_source_assets(manifest_path, subdir_in, tmp_path / "out-subdir")
+        guard.assemble_source_assets(manifest_path, loose_dir, tmp_path / "out-loose", artifact_prefix=prefix)
 
-    # Tampered archive digest fails closed and leaves output uncreated.
-    tampered_dir = make_inputs(tmp_path / "merged-tampered")
-    target_path = tampered_dir / spec.archives[0].name
+    # Extra file smuggled inside one platform directory fails closed.
+    smuggled_dir = make_inputs(tmp_path / "isolated-smuggled")
+    first_platform_dir = smuggled_dir / f"{prefix}{spec.archives[0].platform}"
+    (first_platform_dir / "model-hub-engine-manifest.json").write_bytes(manifest_path.read_bytes())
+    with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*model-hub-engine-manifest.json"):
+        guard.assemble_source_assets(manifest_path, smuggled_dir, tmp_path / "out-smuggled", artifact_prefix=prefix)
+
+    # Whitespace-padded 257-byte sidecar inside one platform directory fails closed.
+    padded_dir = make_inputs(tmp_path / "isolated-padded")
+    padded_sidecar_path = padded_dir / f"{prefix}{spec.archives[0].platform}" / f"{spec.archives[0].name}.sha256"
+    raw_sidecar = padded_sidecar_path.read_bytes()
+    padded_sidecar = raw_sidecar[:-1] + (b" " * (257 - len(raw_sidecar))) + b"\n"
+    assert len(padded_sidecar) == 257
+    padded_sidecar_path.write_bytes(padded_sidecar)
+    padded_out = tmp_path / "out-padded"
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.assemble_source_assets(manifest_path, padded_dir, padded_out, artifact_prefix=prefix)
+    assert not padded_out.exists()
+
+    # Tampered archive digest inside one platform directory fails closed and leaves output uncreated.
+    tampered_dir = make_inputs(tmp_path / "isolated-tampered")
+    target_path = tampered_dir / f"{prefix}{spec.archives[0].platform}" / spec.archives[0].name
     original = target_path.read_bytes()
     target_path.write_bytes(original[:-1] + bytes([original[-1] ^ 0x01]))
     tampered_out = tmp_path / "out-tampered"
     with pytest.raises(guard.ReleaseGuardError, match="archive checksum mismatch"):
-        guard.assemble_source_assets(manifest_path, tampered_dir, tampered_out)
+        guard.assemble_source_assets(manifest_path, tampered_dir, tampered_out, artifact_prefix=prefix)
     assert not tampered_out.exists()
 
-    # Non-empty output directory fails closed.
+    # Non-empty output directory and invalid artifact prefix fail closed.
     nonempty_out = tmp_path / "out-nonempty"
     nonempty_out.mkdir()
     (nonempty_out / "stale.txt").write_text("stale", encoding="utf-8")
     with pytest.raises(guard.ReleaseGuardError, match="fresh empty directory"):
-        guard.assemble_source_assets(manifest_path, merged, nonempty_out)
+        guard.assemble_source_assets(manifest_path, isolated, nonempty_out, artifact_prefix=prefix)
 
-    # Symlink entry in input fails closed (POSIX).
+    with pytest.raises(guard.ReleaseGuardError, match="artifact prefix is invalid"):
+        guard.assemble_source_assets(manifest_path, isolated, tmp_path / "out-bad-prefix", artifact_prefix="../escape-")
+
+    # Symlinked platform directory, symlinked file inside target dir, and symlinked output_dir fail closed (POSIX).
     if os.name != "nt":
-        symlink_dir = make_inputs(tmp_path / "merged-symlink")
-        sym_archive = symlink_dir / spec.archives[0].name
+        sym_platform_in = make_inputs(tmp_path / "isolated-sym-dir")
+        victim_dir = sym_platform_in / f"{prefix}{spec.archives[0].platform}"
+        moved_dir = tmp_path / "elsewhere-platform-dir"
+        victim_dir.rename(moved_dir)
+        victim_dir.symlink_to(moved_dir)
+        with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
+            guard.assemble_source_assets(
+                manifest_path, sym_platform_in, tmp_path / "out-sym-dir", artifact_prefix=prefix,
+            )
+
+        sym_file_in = make_inputs(tmp_path / "isolated-sym-file")
+        sym_archive = sym_file_in / f"{prefix}{spec.archives[0].platform}" / spec.archives[0].name
         real_copy = tmp_path / "elsewhere.tar.gz"
         real_copy.write_bytes(sym_archive.read_bytes())
         sym_archive.unlink()
         sym_archive.symlink_to(real_copy)
         with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
-            guard.assemble_source_assets(manifest_path, symlink_dir, tmp_path / "out-symlink")
+            guard.assemble_source_assets(
+                manifest_path, sym_file_in, tmp_path / "out-sym-file", artifact_prefix=prefix,
+            )
+
+        sym_out_real = tmp_path / "symlink-assemble-real"
+        sym_out_real.mkdir()
+        sym_out = tmp_path / "symlink-assemble-out"
+        sym_out.symlink_to(sym_out_real)
+        with pytest.raises(guard.ReleaseGuardError, match="not a safe directory"):
+            guard.assemble_source_assets(manifest_path, isolated, sym_out, artifact_prefix=prefix)
+        assert list(sym_out_real.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -984,10 +1053,14 @@ def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_throug
     assert build_assemble["needs"] == ["build-patched-source-target"]
     assert build_assemble["permissions"] == {"contents": "read"}
     assemble_download = next(step for step in build_assemble["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@"))
-    assert assemble_download["with"]["merge-multiple"] is True
+    assert assemble_download["with"].get("merge-multiple", False) is False
     assert assemble_download["with"]["pattern"] == "model-hub-engine-patched-target-${{ github.sha }}-*"
     assemble_run = "\n".join(step.get("run", "") for step in build_assemble["steps"])
     assert "assemble-source" in assemble_run and "verify" in assemble_run
+    assert '--artifact-prefix "model-hub-engine-patched-target-${GITHUB_SHA}-"' in assemble_run
+    for job_id in ("build-patched-source-target", "build-patched-source"):
+        for step in workflow["jobs"][job_id].get("steps", []):
+            assert "${{" not in str(step.get("run", "")), f"unquoted expression in run block of {job_id}"
     assert workflow["jobs"]["publish-patched-source"]["needs"] == "build-patched-source"
     # The publication path is unchanged, and the guard still follows it on a dispatch.
     assert plan["needs"] == ["publish-patched-source"]

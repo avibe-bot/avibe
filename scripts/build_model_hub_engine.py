@@ -396,9 +396,11 @@ def build_source_release(
     if source_repository is None:
         source_repository = _source_repository(_manifest_source(payload))
     candidate_urls = _candidate_asset_urls(payload) if candidate else None
+    if output_dir.is_symlink():
+        raise BuildError("Model Hub build output must not be a symlink")
     output_dir = output_dir.resolve()
     if output_dir.exists():
-        if not output_dir.is_dir() or output_dir.is_symlink() or any(output_dir.iterdir()):
+        if not output_dir.is_dir() or any(output_dir.iterdir()):
             raise BuildError("Model Hub build output must be a fresh empty directory")
     else:
         output_dir.mkdir(parents=True)
