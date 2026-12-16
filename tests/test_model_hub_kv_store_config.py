@@ -848,8 +848,8 @@ def test_supervisor_does_not_quarantine_or_retry_after_engine_answered_health(
         spawns += 1
         return SimpleNamespace(
             pid=45001,
-            poll=lambda: 1 if exited["flag"] else None,
-            wait=lambda timeout=None: 1,
+            poll=lambda: 2 if exited["flag"] else None,
+            wait=lambda timeout=None: 2,
         )
 
     def fail_grant_wait(_self: EngineSupervisor, _conn: object) -> bool:
@@ -869,6 +869,43 @@ def test_supervisor_does_not_quarantine_or_retry_after_engine_answered_health(
     with pytest.raises(EngineUnavailableError):
         supervisor.ensure_running()
 
+    assert spawns == 1
+    assert kv_path.read_bytes() == header_valid_bytes
+    assert list(store.auth_dir.glob("kv.db.corrupt.*")) == []
+
+
+@pytest.mark.parametrize("exit_code", [1, 0, -9, -15])
+def test_supervisor_does_not_quarantine_or_retry_on_non_panic_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+) -> None:
+    """Ordinary CLI/port/config errors (exit 1), clean exits (0), and signals must leave kv.db untouched."""
+    _stub_supervisor_os_process_hooks(monkeypatch)
+    store = EngineStateStore(tmp_path / "state")
+    store.audit_auth_permissions()
+    kv_path = store.auth_dir / "kv.db"
+    header_valid_bytes = _build_bbolt_bytes(4096, freelist_pgid=_BBOLT_PGID_NO_FREELIST)
+    _write_private_file(kv_path, header_valid_bytes)
+
+    spawns = 0
+
+    def fake_spawn(_cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        nonlocal spawns
+        spawns += 1
+        return SimpleNamespace(pid=46001, poll=lambda: exit_code, wait=lambda timeout=None: exit_code)
+
+    supervisor = EngineSupervisor(
+        installer=_fake_installer(tmp_path),
+        state_store=store,
+        process_factory=fake_spawn,
+        startup_timeout=0.5,
+    )
+
+    with pytest.raises(EngineUnavailableError) as exc_info:
+        supervisor.ensure_running()
+
+    assert exc_info.value.error_key == "models.engine.health_failed"
     assert spawns == 1
     assert kv_path.read_bytes() == header_valid_bytes
     assert list(store.auth_dir.glob("kv.db.corrupt.*")) == []

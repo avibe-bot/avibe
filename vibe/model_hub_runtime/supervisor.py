@@ -832,11 +832,13 @@ class EngineSupervisor:
             time.monotonic() - started_at,
             self.startup_timeout,
         )
-        if allow_kv_retry and exit_code is not None and not answered and stopped:
+        # Go runtime panics (including bbolt's FastCheck panic on torn interior pages)
+        # exit with code 2; ordinary config/port/auth errors exit 1 and signals are negative.
+        if allow_kv_retry and exit_code == 2 and not answered and stopped:
             quarantined = self.state_store.quarantine_corrupt_kv_store(force=True)
             if quarantined is not None:
                 logger.warning(
-                    "Model Hub engine exited before readiness (exit_code=%s); "
+                    "Model Hub engine panicked before readiness (exit_code=%s); "
                     "quarantined kv.db to %s and retrying startup once",
                     exit_code,
                     quarantined.name,
