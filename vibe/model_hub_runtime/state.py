@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -50,6 +52,19 @@ _CODEX_REFRESH_DIRECTORY = ".codex-refresh"
 # when that directory already exists; otherwise it falls back to ``<auth-dir>/logs``, among the
 # credentials (CLIProxyAPI internal/logging/global_logger.go ResolveLogDirectory).
 ENGINE_LOG_DIR = "logs"
+_KV_STORE_FILENAME = "kv.db"
+_KV_STORE_CORRUPT_PREFIX = "kv.db.corrupt."
+_KV_STORE_MAX_CORRUPT_BACKUPS = 2
+_BBOLT_MAGIC = 0xED0CDAED
+_BBOLT_VERSION = 2
+_BBOLT_META_PAGE_FLAG = 0x04
+_BBOLT_PAGE_HEADER_STRUCT = struct.Struct("<QHHI")
+_BBOLT_META_STRUCT = struct.Struct("<IIIIQQQQQQ")
+_BBOLT_META_READ_SIZE = _BBOLT_PAGE_HEADER_STRUCT.size + _BBOLT_META_STRUCT.size
+_BBOLT_STANDARD_PAGE_SIZES = (4096, 16384, 8192, 32768, 65536)
+_FNV64_OFFSET_BASIS = 14695981039346656037
+_FNV64_PRIME = 1099511628211
+_FNV64_MASK = (1 << 64) - 1
 
 
 class EngineStateError(RuntimeError):
@@ -1445,6 +1460,211 @@ class EngineStateStore:
             except EngineStateError:
                 logger.warning("Could not remove the engine lock beside a deleted OAuth grant", exc_info=True)
 
+    def quarantine_corrupt_kv_store(self) -> Path | None:
+        """Quarantine a corrupt engine bbolt ``kv.db`` cache before engine startup.
+
+        In ``periodic`` sync mode an abrupt power loss can leave a torn ``kv.db``
+        that CLIProxyAPI's ``OpenBoltStore`` will not auto-recreate. Because
+        ``kv.db`` stores only rebuildable runtime caches (never OAuth ``.json``
+        grants), moving an unreadable file aside lets the engine initialize a
+        fresh cache cleanly on start.
+
+        Returns the quarantined backup path when ``kv.db`` is moved aside, or
+        ``None`` when the file is absent, empty, valid, held by another process,
+        unsafe, or cannot be inspected safely.
+        """
+        with self._lock:
+            try:
+                return self._quarantine_corrupt_kv_store_locked()
+            except OSError as exc:
+                logger.warning("Skipping corrupt kv.db quarantine due to filesystem error: %s", exc)
+                return None
+
+    def _quarantine_corrupt_kv_store_locked(self) -> Path | None:
+        try:
+            auth_stat = self.auth_dir.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(auth_stat.st_mode) or _is_reparse_point(auth_stat):
+            logger.warning("Skipping kv.db inspection because auth directory is unsafe: %s", self.auth_dir)
+            return None
+
+        kv_path = self.auth_dir / _KV_STORE_FILENAME
+        try:
+            kv_stat = kv_path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(kv_stat.st_mode) or _is_reparse_point(kv_stat):
+            logger.warning("Skipping kv.db inspection because path is not a regular file: %s", kv_path)
+            return None
+        if kv_stat.st_size == 0:
+            return None
+
+        if os.name == "nt":
+            return self._quarantine_corrupt_kv_store_windows_locked(kv_path)
+        return self._quarantine_corrupt_kv_store_posix_locked(kv_path)
+
+    def _quarantine_corrupt_kv_store_posix_locked(self, kv_path: Path) -> Path | None:
+        import fcntl
+
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(kv_path, open_flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.EMLINK}:
+                logger.warning("Skipping kv.db inspection because path is a symlink: %s", kv_path)
+                return None
+            raise
+
+        try:
+            fd_stat = os.fstat(fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                logger.warning("Skipping kv.db inspection because opened descriptor is not a regular file: %s", kv_path)
+                return None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, PermissionError):
+                return None
+            except OSError as exc:
+                if exc.errno in {errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES}:
+                    return None
+                raise
+
+            fd_stat = os.fstat(fd)
+            if fd_stat.st_size == 0 or _has_valid_bbolt_meta(fd, fd_stat.st_size):
+                return None
+
+            try:
+                current_stat = kv_path.lstat()
+            except FileNotFoundError:
+                return None
+            if (
+                not stat.S_ISREG(current_stat.st_mode)
+                or _is_reparse_point(current_stat)
+                or not os.path.samestat(fd_stat, current_stat)
+            ):
+                return None
+
+            backup_path = self._corrupt_kv_backup_path()
+            os.replace(kv_path, backup_path)
+            self._finalize_quarantined_kv_backup(backup_path, fd_stat.st_size)
+            return backup_path
+        finally:
+            os.close(fd)
+
+    def _quarantine_corrupt_kv_store_windows_locked(self, kv_path: Path) -> Path | None:
+        import msvcrt
+
+        open_flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(kv_path, open_flags)
+        except (FileNotFoundError, PermissionError):
+            return None
+
+        locked = False
+        closed = False
+        try:
+            fd_stat = os.fstat(fd)
+            if not stat.S_ISREG(fd_stat.st_mode):
+                logger.warning("Skipping kv.db inspection because opened descriptor is not a regular file: %s", kv_path)
+                return None
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except OSError:
+                return None
+
+            fd_stat = os.fstat(fd)
+            if fd_stat.st_size == 0 or _has_valid_bbolt_meta(fd, fd_stat.st_size):
+                return None
+
+            try:
+                current_stat = kv_path.lstat()
+            except FileNotFoundError:
+                return None
+            if (
+                not stat.S_ISREG(current_stat.st_mode)
+                or _is_reparse_point(current_stat)
+                or not os.path.samestat(fd_stat, current_stat)
+            ):
+                return None
+
+            backup_path = self._corrupt_kv_backup_path()
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            locked = False
+            os.close(fd)
+            closed = True
+
+            os.replace(kv_path, backup_path)
+            self._finalize_quarantined_kv_backup(backup_path, fd_stat.st_size)
+            return backup_path
+        finally:
+            if not closed:
+                if locked:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                os.close(fd)
+
+    def _corrupt_kv_backup_path(self) -> Path:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for _ in range(16):
+            candidate = self.auth_dir / f"{_KV_STORE_CORRUPT_PREFIX}{timestamp}-{secrets.token_hex(4)}"
+            try:
+                candidate.lstat()
+            except FileNotFoundError:
+                return candidate
+        raise OSError("unable to allocate unique corrupt kv.db quarantine path")
+
+    def _finalize_quarantined_kv_backup(self, backup_path: Path, size_bytes: int) -> None:
+        try:
+            private_fs.make_private_file(backup_path)
+        except OSError as exc:
+            logger.warning("Unable to tighten permissions on quarantined kv.db backup %s: %s", backup_path.name, exc)
+        try:
+            self._fsync_directory(self.auth_dir)
+        except OSError:
+            pass
+        logger.warning(
+            "Quarantined corrupt Model Hub kv.db (%d bytes) to %s",
+            size_bytes,
+            backup_path.name,
+        )
+        self._prune_corrupt_kv_backups(keep_name=backup_path.name)
+
+    def _prune_corrupt_kv_backups(self, *, keep_name: str) -> None:
+        candidates: list[tuple[bool, str, int, str, Path]] = []
+        try:
+            entries = list(self.auth_dir.iterdir())
+        except OSError as exc:
+            logger.warning("Unable to list auth directory while pruning corrupt kv.db backups: %s", exc)
+            return
+        for entry in entries:
+            if not entry.name.startswith(_KV_STORE_CORRUPT_PREFIX):
+                continue
+            try:
+                entry_stat = entry.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            if not stat.S_ISREG(entry_stat.st_mode) or _is_reparse_point(entry_stat):
+                continue
+            timestamp_part = entry.name[len(_KV_STORE_CORRUPT_PREFIX):].split("-", 1)[0]
+            candidates.append((entry.name == keep_name, timestamp_part, entry_stat.st_mtime_ns, entry.name, entry))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+        for _is_kept, _ts, _mtime_ns, _name, stale_path in candidates[_KV_STORE_MAX_CORRUPT_BACKUPS:]:
+            try:
+                stale_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Unable to prune old corrupt kv.db backup %s: %s", stale_path.name, exc)
+
     def audit_auth_permissions(self, *, enforce: bool = False) -> None:
         self._ensure_private_dir(self.root)
         if not self.auth_dir.exists():
@@ -1830,6 +2050,115 @@ class EngineStateStore:
             return
         if not stat.S_ISREG(mode) or not private_fs.is_private(path, mode):
             raise EngineStateError(message)
+
+
+def _is_reparse_point(entry_stat: os.stat_result) -> bool:
+    return bool(
+        getattr(entry_stat, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _fnv1a64(data: bytes) -> int:
+    digest = _FNV64_OFFSET_BASIS
+    for byte in data:
+        digest ^= byte
+        digest = (digest * _FNV64_PRIME) & _FNV64_MASK
+    return digest
+
+
+def _is_valid_bbolt_page_size(page_size: int) -> bool:
+    return 4096 <= page_size <= 65536 and (page_size & (page_size - 1)) == 0
+
+
+def _read_exact_at(fd: int, offset: int, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    current_offset = offset
+    use_pread = hasattr(os, "pread")
+    if not use_pread:
+        os.lseek(fd, offset, os.SEEK_SET)
+    while remaining > 0:
+        chunk = os.pread(fd, remaining, current_offset) if use_pread else os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        current_offset += len(chunk)
+    return b"".join(chunks)
+
+
+def _parse_bbolt_meta_page(
+    page_bytes: bytes,
+    *,
+    expected_pgid: int,
+    page_offset: int,
+    file_size: int,
+) -> tuple[bool, int | None]:
+    if len(page_bytes) < _BBOLT_META_READ_SIZE:
+        return False, None
+    pgid, flags, _count, _overflow = _BBOLT_PAGE_HEADER_STRUCT.unpack_from(page_bytes, 0)
+    (
+        magic,
+        version,
+        page_size,
+        _mflags,
+        _root_pgid,
+        _root_seq,
+        _freelist_pgid,
+        total_pgid,
+        _txid,
+        checksum,
+    ) = _BBOLT_META_STRUCT.unpack_from(page_bytes, _BBOLT_PAGE_HEADER_STRUCT.size)
+    candidate_page_size = page_size if _is_valid_bbolt_page_size(page_size) else None
+    is_valid = (
+        (flags & _BBOLT_META_PAGE_FLAG) != 0
+        and pgid == expected_pgid
+        and magic == _BBOLT_MAGIC
+        and version == _BBOLT_VERSION
+        and candidate_page_size is not None
+        and (expected_pgid == 0 or page_offset == page_size)
+        and _fnv1a64(page_bytes[16:72]) == checksum
+        and file_size >= 2 * page_size
+        and total_pgid * page_size <= file_size
+    )
+    return is_valid, candidate_page_size
+
+
+def _has_valid_bbolt_meta(fd: int, file_size: int) -> bool:
+    if file_size == 0:
+        return True
+    if file_size < _BBOLT_META_READ_SIZE:
+        return False
+    meta0_bytes = _read_exact_at(fd, 0, _BBOLT_META_READ_SIZE)
+    meta0_valid, meta0_page_size = _parse_bbolt_meta_page(
+        meta0_bytes,
+        expected_pgid=0,
+        page_offset=0,
+        file_size=file_size,
+    )
+    if meta0_valid:
+        return True
+
+    candidate_offsets: list[int] = []
+    if meta0_page_size is not None:
+        candidate_offsets.append(meta0_page_size)
+    for page_size in _BBOLT_STANDARD_PAGE_SIZES:
+        if page_size not in candidate_offsets:
+            candidate_offsets.append(page_size)
+    for offset in candidate_offsets:
+        if offset + _BBOLT_META_READ_SIZE > file_size:
+            continue
+        meta1_bytes = _read_exact_at(fd, offset, _BBOLT_META_READ_SIZE)
+        meta1_valid, _ = _parse_bbolt_meta_page(
+            meta1_bytes,
+            expected_pgid=1,
+            page_offset=offset,
+            file_size=file_size,
+        )
+        if meta1_valid:
+            return True
+    return False
 
 
 def _oauth_account_label(payload: dict[str, Any]) -> str | None:

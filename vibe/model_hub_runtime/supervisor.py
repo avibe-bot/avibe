@@ -707,6 +707,7 @@ class EngineSupervisor:
                 os_errno=self._record_os_errno,
             )
         managed, binary, instance_dir, runtime_secrets = self._prepare_instance_locked()
+        self.state_store.quarantine_corrupt_kv_store()
         self._instance = (managed, binary, instance_dir, runtime_secrets)
         port = self._port_allocator()
         config_path = instance_dir / "config.yaml"
