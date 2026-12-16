@@ -893,7 +893,16 @@ def bundled_evidence_problems(
                 f"platform_smoke: {archive.platform} did not report a passing health check from the reviewed archive"
             )
 
-    compared = {tag: digest for tag, digest in baselines.items() if tag != candidate.asset_release_tag}
+    compared: dict[str, str] = {}
+    for tag, digest in baselines.items():
+        if tag == candidate.asset_release_tag:
+            if digest != candidate.manifest_sha256:
+                problems.append(
+                    f"hosted_wire: baseline {tag} has different manifest bytes than candidate "
+                    f"({digest} != {candidate.manifest_sha256})"
+                )
+            continue
+        compared[tag] = digest
     wire_items = by_class.get("hosted_wire", [])
     wires = {item.get("baseline_tag"): item for item in wire_items}
     if len(wire_items) != len(wires):

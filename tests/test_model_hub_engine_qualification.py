@@ -837,7 +837,11 @@ def test_qualification_and_its_rehearsal_run_the_same_action_and_only_qualificat
     assert baseline['work-dir'] != candidate['work-dir']
     (tag_checkout,) = [item for item in qualify["steps"] if item.get("with", {}).get("path") == "released-src"]
     assert tag_checkout["with"]["ref"] == "${{ steps.released.outputs.tag }}"
-    assert "released-avibe " in json.dumps(qualify) and "evidence-released-e2e" in json.dumps(qualify)
+    assert qualify["needs"] == ["build", "resolve-context"]
+    assert "trusted-released-context" in json.dumps(_workflow()["jobs"]["resolve-context"])
+    assert "qualification-context" in json.dumps(qualify)
+    assert "released-avibe " not in json.dumps(qualify)
+    assert "evidence-released-e2e" in json.dumps(qualify)
     # Rehearse each suite against a published wheel implementing its contract.
     (rehearsal_inputs,) = shared(rehearsal)
     assert rehearsal_inputs["tests-source"] == "${{ matrix.tests == 'tag' && 'released-src' || '.' }}"
@@ -1152,9 +1156,17 @@ def test_candidate_workflow_is_untrusted_and_has_no_authoritative_receipt() -> N
     assert workflow["jobs"]["untrusted-rehearsal"]["needs"] == [
         "resolve-context", "build", "platform-smoke", "released-avibe-e2e", "hosted-wire",
     ]
+    untrusted_downloads = [
+        step.get("with", {})
+        for step in workflow["jobs"]["untrusted-rehearsal"]["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    ]
+    assert any(d.get("name") == "qualification-context" and d.get("path") == "${{ runner.temp }}/released" for d in untrusted_downloads)
+    assert not any(d.get("pattern") == "qualification-released-*" for d in untrusted_downloads)
     hosted_wire_steps = workflow["jobs"]["hosted-wire"]["steps"]
     assert workflow["jobs"]["hosted-wire"]["needs"] == ["build", "resolve-context"]
     assert workflow["jobs"]["hosted-wire"]["if"] == "success()"
+    assert workflow["jobs"]["released-avibe-e2e"]["needs"] == ["build", "resolve-context"]
     assert "resolve-context" in workflow["jobs"]
     released_record = next(step for step in workflow["jobs"]["released-avibe-e2e"]["steps"] if step.get("name") == "Upload the released Avibe record")
     assert released_record["if"] == "always()"
@@ -1448,13 +1460,53 @@ def _bundled_evidence(candidate: qualification.Candidate, *, include_wire: bool 
     return documents
 
 
+EXPECTED_QUALIFICATION_JOBS = [
+    "build",
+    "hosted-wire",
+    "platform-smoke (darwin-arm64)",
+    "platform-smoke (darwin-x64)",
+    "platform-smoke (linux-amd64)",
+    "platform-smoke (linux-arm64)",
+    "platform-smoke (windows-amd64)",
+    "platform-smoke (windows-arm64)",
+    "released-avibe-e2e (current_stable)",
+    "released-avibe-e2e (minimum)",
+    "resolve-context",
+    "untrusted_rehearsal",
+]
+
+
+def _workflow_job_names(path: str = qualification.QUALIFICATION_WORKFLOW_PATH) -> list[str]:
+    """Expand job display names directly from the workflow YAML, independent of verifier helpers."""
+    workflow = _workflow(path)
+    names: list[str] = []
+    for job_id, job in workflow["jobs"].items():
+        template = job.get("name", job_id)
+        matrix = (job.get("strategy") or {}).get("matrix") or {}
+        if not matrix:
+            names.append(template)
+            continue
+        rows = matrix.get("include")
+        if rows is None:
+            (axis, values), = matrix.items()
+            rows = [{axis: value} for value in values]
+        for row in rows:
+            expanded = template
+            for key, value in row.items():
+                expanded = expanded.replace(f"${{{{ matrix.{key} }}}}", str(value))
+            assert "${{" not in expanded, f"unexpanded matrix expression in {expanded!r}"
+            names.append(expanded)
+    return sorted(names)
+
+
 def _successful_channel_github(revision: str = HEAD, *, include_resolve_context: bool = True) -> GitHub:
     github = GitHub()
     github.run["head_sha"] = revision
     github.run["conclusion"] = "success"
-    job_names = sorted(
-        qualification.required_rehearsal_job_names(include_resolve_context=include_resolve_context)
-    )
+    job_names = _workflow_job_names()
+    assert job_names == EXPECTED_QUALIFICATION_JOBS
+    if not include_resolve_context:
+        job_names = [name for name in job_names if name != "resolve-context"]
     github.jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in job_names]
     original_call = github.__call__
 
@@ -1492,10 +1544,15 @@ def test_bundled_qualification_workflow_is_read_only_parallel_and_ineligible_for
     assert smoke_platforms == set(EXPECTED_PLATFORMS)
     assert workflow["jobs"]["platform-smoke"]["needs"] == ["build"]
 
-    # hosted-wire runs in parallel with platform-smoke (never behind released-avibe-e2e).
+    # hosted-wire runs in parallel with platform-smoke (never behind released-avibe-e2e),
+    # fetches master's packaged pin separately, and checks exact byte equality for self-skip.
     assert workflow["jobs"]["hosted-wire"]["needs"] == ["build"]
     assert "released-avibe-e2e" not in workflow["jobs"]
     wire_scripts = "\n".join(step.get("run", "") for step in workflow["jobs"]["hosted-wire"]["steps"])
+    assert "git fetch --no-tags --depth=1 origin refs/heads/master" in wire_scripts
+    assert "git show FETCH_HEAD:vibe/model_hub_runtime/cliproxyapi_manifest.json" in wire_scripts
+    assert "load_release_spec" in wire_scripts
+    assert 'cmp -s "$packaged" "$candidate_manifest"' in wire_scripts
     assert "scripts/model_hub_hosted_wire_gate.py" in wire_scripts
     assert "--loopback-only" in wire_scripts
     assert "tests/e2e/qualification_native_responses_e2e.py" in wire_scripts
@@ -1561,7 +1618,7 @@ def test_assemble_bundled_rehearsal_verifies_all_evidence_and_fails_closed(tmp_p
     assert assembled["workflow_path"] == qualification.BUNDLED_QUALIFICATION_WORKFLOW_PATH
     assert assembled["observations"] == []
 
-    # Self-baseline (e.g. dry-run on an already-adopted engine) requires build + 6 smokes + native_responses.
+    # Self-baseline (e.g. dry-run on an already-adopted engine) requires exact manifest SHA-256 match.
     self_dir = tmp_path / "ev-self"
     write_bundle(self_dir, _bundled_evidence(candidate, include_wire=False))
     self_baselines = tmp_path / "self-baselines.json"
@@ -1572,6 +1629,18 @@ def test_assemble_bundled_rehearsal_verifies_all_evidence_and_fails_closed(tmp_p
         "--run-id", str(RUN_ID), "--run-attempt", str(ATTEMPT),
         "--head-sha", HEAD, "--output", str(tmp_path / "self_rehearsal.json"),
     ]) == 0
+
+    # Same tag with different manifest bytes must fail closed, never silently skip wire comparison.
+    mismatch_baselines = tmp_path / "mismatch-self-baselines.json"
+    mismatch_baselines.write_text(json.dumps({TAG: "0" * 64}), encoding="utf-8")
+    mismatch_out = tmp_path / "mismatch_self_rehearsal.json"
+    assert qualification.main([
+        "assemble-bundled-rehearsal", "--candidate-dir", str(candidate_dir),
+        "--evidence-dir", str(self_dir), "--baselines", str(mismatch_baselines),
+        "--run-id", str(RUN_ID), "--run-attempt", str(ATTEMPT),
+        "--head-sha", HEAD, "--output", str(mismatch_out),
+    ]) == 1
+    assert any("different manifest bytes" in obs for obs in json.loads(mismatch_out.read_text(encoding="utf-8"))["observations"])
 
     # Fail-closed negative cases: missing build/smoke/wire/native_responses, bad digest, unreviewed wire diff.
     mutations = [
