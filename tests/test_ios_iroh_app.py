@@ -473,3 +473,108 @@ def test_cold_miss_stage_decompresses_binary_once_and_verifies_disk_readback(tmp
     monkeypatch.setattr(Path, "write_bytes", corrupting_write_bytes)
     with pytest.raises(ValueError, match="staged xcframework file differs"):
         app.stage(corrupt_staging, pin_path=pin_path)
+
+
+def _build_static_archive(tmp_path: Path, name: str, c_source: str) -> Path:
+    src = tmp_path / f"{name}.c"
+    obj = tmp_path / f"{name}.o"
+    archive_path = tmp_path / f"lib{name}.a"
+    src.write_text(c_source, encoding="utf-8")
+    subprocess.run(["cc", "-c", str(src), "-o", str(obj)], check=True, capture_output=True, text=True)
+    subprocess.run(["ar", "rcs", str(archive_path), str(obj)], check=True, capture_output=True, text=True)
+    return archive_path
+
+
+def test_private_apple_datapath_checker_streaming_detection_and_controls(tmp_path):
+    checker = SCRIPT.parents[2] / "packaging/iroh-apple/check-private-apple-datapath.sh"
+    assert shutil.which("cc") and shutil.which("ar"), "cc and ar are required to build test archives"
+
+    # 1. Clean archive passes negative check and fails --expect-hit positive control.
+    clean = _build_static_archive(tmp_path, "clean", "int avibe_safe_datapath(void) { return 42; }\n")
+    clean_neg = subprocess.run(["bash", str(checker), str(clean)], capture_output=True, text=True)
+    assert clean_neg.returncode == 0, clean_neg.stderr
+    assert "private Apple datapath check passed: scanned 1 binary/archive candidate(s)" in clean_neg.stdout
+
+    clean_pos = subprocess.run(["bash", str(checker), "--expect-hit", str(clean)], capture_output=True, text=True)
+    assert clean_pos.returncode == 1
+    assert "positive control failed" in clean_pos.stderr
+
+    # 2. Forbidden symbol hit (both sendmsg_x and recvmsg_x) fails negative check and passes --expect-hit.
+    for sym in ("sendmsg_x", "recvmsg_x"):
+        sym_archive = _build_static_archive(
+            tmp_path,
+            f"sym_{sym}",
+            f"extern int {sym}(void);\nint avibe_call_{sym}(void) {{ return {sym}(); }}\n",
+        )
+        sym_neg = subprocess.run(["bash", str(checker), str(sym_archive)], capture_output=True, text=True)
+        assert sym_neg.returncode == 1
+        assert f"forbidden symbol hit in {sym_archive}" in sym_neg.stdout
+        assert sym in sym_neg.stdout
+        assert "private Apple datapath check failed" in sym_neg.stderr
+
+        sym_pos = subprocess.run(
+            ["bash", str(checker), "--expect-hit", str(sym_archive)],
+            capture_output=True,
+            text=True,
+        )
+        assert sym_pos.returncode == 0, sym_pos.stderr
+        assert "positive control passed" in sym_pos.stdout
+
+    # 3. String-only hit (with a substring-containing non-exact symbol name) triggers only string hit.
+    str_archive = _build_static_archive(
+        tmp_path,
+        "str_only",
+        'const char *avibe_note = "uses sendmsg_x datapath";\n'
+        "int avibe_sendmsg_x_wrapper(void) { return 1; }\n",
+    )
+    str_neg = subprocess.run(["bash", str(checker), str(str_archive)], capture_output=True, text=True)
+    assert str_neg.returncode == 1
+    assert "forbidden symbol hit" not in str_neg.stdout
+    assert f"forbidden string hit in {str_archive}" in str_neg.stdout
+    assert "uses sendmsg_x datapath" in str_neg.stdout
+
+    str_pos = subprocess.run(["bash", str(checker), "--expect-hit", str(str_archive)], capture_output=True, text=True)
+    assert str_pos.returncode == 0, str_pos.stderr
+    assert "positive control passed: found 1 forbidden symbol/string hit(s)" in str_pos.stdout
+
+    # 4. Symbol-only hit without string hit (covers leading-underscore and bare symbol matching).
+    fake_bin = tmp_path / "fake-nm-bin"
+    fake_bin.mkdir()
+    fake_nm = fake_bin / "nm"
+    fake_nm.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '0000000000000000 T _avibe_sendmsg_x_helper\\n'\n"
+        "printf '                 U _sendmsg_x\\n'\n"
+        "printf '                 U recvmsg_x\\n'\n",
+        encoding="utf-8",
+    )
+    fake_nm.chmod(0o755)
+    env_with_fake_nm = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    sym_only = subprocess.run(
+        ["bash", str(checker), str(clean)],
+        capture_output=True,
+        text=True,
+        env=env_with_fake_nm,
+    )
+    assert sym_only.returncode == 1
+    assert f"forbidden symbol hit in {clean}" in sym_only.stdout
+    assert "forbidden string hit" not in sym_only.stdout
+    assert "_sendmsg_x" in sym_only.stdout
+    assert "recvmsg_x" in sym_only.stdout
+    assert "_avibe_sendmsg_x_helper" not in sym_only.stdout
+
+    # 5. Grep tool failure (exit 2) fails closed rather than reporting clean.
+    broken_grep_bin = tmp_path / "broken-grep-bin"
+    broken_grep_bin.mkdir()
+    broken_grep = broken_grep_bin / "grep"
+    broken_grep.write_text("#!/usr/bin/env bash\nexit 2\n", encoding="utf-8")
+    broken_grep.chmod(0o755)
+    env_with_broken_grep = {**os.environ, "PATH": f"{broken_grep_bin}:{os.environ['PATH']}"}
+    broken_res = subprocess.run(
+        ["bash", str(checker), str(clean)],
+        capture_output=True,
+        text=True,
+        env=env_with_broken_grep,
+    )
+    assert broken_res.returncode != 0
+    assert "private Apple datapath check passed" not in broken_res.stdout

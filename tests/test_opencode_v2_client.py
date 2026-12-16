@@ -26,10 +26,11 @@ from modules.agents.opencode import server as oc_server
 from modules.agents.opencode.agent import OpenCodeAgent
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
 from modules.agents.opencode.session import (
+    OPENCODE_CONTINUITY_MARKER,
     OpenCodeSessionManager,
-    read_continuity_checkpoint,
-    verify_session_continuity,
-    write_continuity_checkpoint,
+    is_session_v2_touched,
+    mark_session_v2_touched,
+    verify_session_not_downgraded,
 )
 from modules.agents.opencode.v2_client import (
     PROTOCOL_V1,
@@ -38,7 +39,6 @@ from modules.agents.opencode.v2_client import (
     OpenCodeHistoryContinuityError,
     OpenCodePluginNotReadyError,
     OpenCodeUnsupportedProtocolError,
-    OpenCodeV2Generation,
     OpenCodeV2ServerClient,
     generation_auth_path,
     protocol_for_version,
@@ -170,19 +170,6 @@ def _make_poll_agent(sessions, *, on_record=None):
             self.controller = controller
             self._session_manager = SimpleNamespace(get_agent_session_id=lambda _b: "ses_wb")
             self.sessions = sessions
-
-        async def _record_continuity_checkpoint(self, agent_session_id, native_session_id, server, message_id):
-            if on_record is not None:
-                on_record(agent_session_id, native_session_id, server, message_id)
-            else:
-                await asyncio.to_thread(
-                    write_continuity_checkpoint,
-                    self.sessions,
-                    agent_session_id,
-                    native_session_id,
-                    protocol=getattr(server, "protocol", PROTOCOL_V1),
-                    last_completed_message_id=message_id,
-                )
 
         async def _record_model_hub_failure(self, *_a, **_k):
             return None
@@ -379,12 +366,13 @@ def test_listener_ownership_checked_before_authenticated_probe_and_record_exclud
             write_v2_generation_plugin(records_dir, gen_id)
             assert generation_auth_path(records_dir, gen_id).stat().st_mode & 0o777 == 0o600
 
-            gen = OpenCodeV2Generation(
+            gen = oc_server.OpenCodeGeneration(
                 generation_id=gen_id,
                 pid=99999,
                 port=port,
                 spec_digest="spec-v2",
                 process_created_at=10.0,
+                protocol=PROTOCOL_V2,
                 auth_secret=secret,
                 plugin_ready_dir=v2_generation_ready_dir(records_dir, gen_id),
             )
@@ -679,42 +667,32 @@ def test_v2_oauth_attempt_id_and_credential_removal_ownership():
     asyncio.run(scenario())
 
 
-def test_continuity_guard_prevents_v2_to_v1_downgrade_and_stale_v1_overwrite():
-    """Contract: V2 checkpoint rejects V1 downgrade when V2 message is absent, and late V1 completion cannot overwrite V2 checkpoint.
-    Regression: Downgrading OpenCode silently loses V2 turns or late V1 writer corrupts continuity state.
-    Gap: Master had no cross-version continuity checkpoint.
-    """
+def test_v2_touched_guard_prevents_v2_to_v1_downgrade_and_recognizes_legacy_marker():
     sessions, _ = _make_marker_sessions()
 
-    write_continuity_checkpoint(
-        sessions, "ses_avibe", "oc_1", protocol=PROTOCOL_V2, last_completed_message_id="msg_v2_b"
-    )
-    # Late V1 writer must NOT downgrade V2 checkpoint.
-    write_continuity_checkpoint(
-        sessions, "ses_avibe", "oc_1", protocol=PROTOCOL_V1, last_completed_message_id="msg_v1_a"
-    )
-    cp = read_continuity_checkpoint(sessions, "ses_avibe", "oc_1")
-    assert cp is not None
-    assert cp["protocol"] == PROTOCOL_V2
-    assert cp["last_completed_message_id"] == "msg_v2_b"
+    mark_session_v2_touched(sessions, "ses_avibe", "oc_1")
+    assert is_session_v2_touched(sessions, "ses_avibe", "oc_1") is True
+    assert is_session_v2_touched(sessions, "ses_avibe", "oc_other") is False
 
-    # Resuming on V1 where msg_v2_b is missing raises downgrade error!
     v1_server = SimpleNamespace(protocol=PROTOCOL_V1)
     with pytest.raises(OpenCodeHistoryContinuityError) as exc_info:
-        verify_session_continuity(
-            sessions, "ses_avibe", "oc_1", v1_server, [{"info": {"id": "msg_v1_a", "role": "assistant"}}]
-        )
+        verify_session_not_downgraded(sessions, "ses_avibe", "oc_1", v1_server)
     assert exc_info.value.reason == "downgrade"
 
-    # Resuming on V2 with msg_v2_b present succeeds!
     v2_server = SimpleNamespace(protocol=PROTOCOL_V2)
-    verify_session_continuity(
-        sessions,
-        "ses_avibe",
-        "oc_1",
-        v2_server,
-        [{"info": {"id": "msg_v1_a", "role": "assistant"}}, {"info": {"id": "msg_v2_b", "role": "assistant"}}],
+    verify_session_not_downgraded(sessions, "ses_avibe", "oc_1", v2_server)
+
+    sessions.set_agent_session_runtime_marker(
+        "ses_legacy",
+        backend="opencode",
+        native_session_id="oc_legacy",
+        key=OPENCODE_CONTINUITY_MARKER,
+        value={"native_session_id": "oc_legacy", "protocol": PROTOCOL_V2, "last_completed_message_id": "msg_old"},
     )
+    assert is_session_v2_touched(sessions, "ses_legacy", "oc_legacy") is True
+    with pytest.raises(OpenCodeHistoryContinuityError) as exc_legacy:
+        verify_session_not_downgraded(sessions, "ses_legacy", "oc_legacy", v1_server)
+    assert exc_legacy.value.reason == "downgrade"
 
 
 @pytest.mark.parametrize("first_turn", [False, True])
@@ -978,19 +956,9 @@ def test_v2_config_layers_merge_for_default_config_and_direct_picker():
     assert len(merged["policies"]) == 2
 
 
-def test_native_fork_verifies_source_continuity_before_calling_fork_session():
-    """Contract: Forking a session whose source has V2 continuity evidence on a downgraded V1 server fails loud before fork_session.
-    Regression: get_or_create_session_id called fork_session without verifying source continuity, silently copying stale V1 history.
-    Gap: Existing fork tests only exercised same-version forks without a saved V2 continuity checkpoint.
-    """
+def test_native_fork_verifies_source_not_downgraded_before_calling_fork_session():
     sessions, _ = _make_marker_sessions()
-    write_continuity_checkpoint(
-        sessions,
-        "ses_src",
-        "oc_src",
-        protocol=PROTOCOL_V2,
-        last_completed_message_id="msg_v2_only",
-    )
+    mark_session_v2_touched(sessions, "ses_src", "oc_src")
     mgr = OpenCodeSessionManager(SimpleNamespace(sessions=sessions), "opencode")
 
     fork_calls: list[tuple] = []
@@ -1032,49 +1000,6 @@ def test_native_fork_verifies_source_continuity_before_calling_fork_session():
     assert exc_info.value.reason == "downgrade"
     assert fork_calls == []
     assert create_calls == []
-
-
-def test_failed_native_turn_persists_continuity_checkpoint(monkeypatch):
-    """Contract: A failed terminal native turn records continuity evidence before returning so a later downgrade cannot match an older V1 ID.
-    Regression: run_prompt_poll returned early in the msg_error branch without calling _record_continuity_checkpoint.
-    Gap: Existing continuity tests only covered successful terminal turns.
-    """
-    recorded: list[tuple] = []
-    sessions, _ = _make_marker_sessions()
-
-    class _FakeV2Server:
-        protocol = PROTOCOL_V2
-
-        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-            return [
-                {
-                    "info": {
-                        "id": "msg_v2_failed",
-                        "role": "assistant",
-                        "time": {"created": 1000, "completed": 2000},
-                        "error": {"name": "APIError", "data": {"message": "upstream boom"}},
-                    },
-                    "parts": [],
-                }
-            ]
-
-    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_backend_failure", AsyncMock())
-
-    loop = OpenCodePollLoop(
-        _make_poll_agent(sessions, on_record=lambda sid, oid, srv, mid: recorded.append((sid, oid, srv.protocol, mid)))
-    )
-    final_text, should_emit = asyncio.run(
-        loop.run_prompt_poll(
-            request=_make_wb_request("run tool"),
-            server=_FakeV2Server(),
-            session_id="oc_1",
-            baseline_message_ids={"msg_v1_old"},
-            model_dict=None,
-            reasoning_effort=None,
-        )
-    )
-    assert (final_text, should_emit) == (None, False)
-    assert recorded == [("ses_wb", "oc_1", PROTOCOL_V2, "msg_v2_failed")]
 
 
 def test_v2_plugin_rejects_expired_direct_and_inherited_caller_bindings(tmp_path):
@@ -1296,13 +1221,14 @@ def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_setting
     Regression: _configured_opencode_provider_ids ignored V2 connections and dropped the only connected provider; config readers ignored V2 providers.*.settings.
     Gap: Existing provider-filter tests only exercised V1 auth.json and provider.*.options shapes.
     """
-    from vibe.api import (
-        _active_v2_connection_map,
-        _configured_opencode_provider_ids,
-        _read_opencode_config_api_key,
-        _read_opencode_config_api_key_provider_ids,
+    from vibe.api import _active_v2_connection_map, _configured_opencode_provider_ids
+    from vibe.opencode_config import (
+        load_first_opencode_user_config,
+        opencode_provider_settings,
+        read_opencode_custom_providers,
+        read_opencode_native_state,
+        read_opencode_provider_base_url,
     )
-    from vibe.opencode_config import read_opencode_custom_providers, read_opencode_provider_base_url
 
     # V2 active connection mapped by both direct id and integrationID
     v2_providers_raw = {
@@ -1351,77 +1277,11 @@ def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_setting
         },
     )
 
-    assert asyncio.run(_read_opencode_config_api_key_provider_ids()) == {"my-custom-v2"}
-    assert asyncio.run(_read_opencode_config_api_key("my-custom-v2")) == "sk-v2-only-fixture-key"
+    assert read_opencode_native_state().config_api_key_ids == {"my-custom-v2"}
+    providers = load_first_opencode_user_config(home=fake_home).providers
+    assert opencode_provider_settings(providers.get("my-custom-v2")).get("apiKey") == "sk-v2-only-fixture-key"
     assert read_opencode_provider_base_url("my-custom-v2", home=fake_home) == "http://127.0.0.1:8080/v1"
     assert set(read_opencode_custom_providers(home=fake_home)) == {"my-custom-v2"}
-
-
-def test_synthetic_reconciliation_failure_never_overwrites_continuity_checkpoint(monkeypatch):
-    """Contract: Continuity checkpoints persist only real native OpenCode message IDs and retain earlier valid evidence on synthetic reconciliation failures.
-    Regression: Failed terminal turns persisted fabricated `avibe-status-reconciliation:<sid>` IDs, permanently breaking subsequent continuation/fork verification.
-    Gap: Existing failed-turn tests only used real native message IDs.
-    """
-    sessions, _ = _make_marker_sessions()
-
-    write_continuity_checkpoint(
-        sessions, "ses_wb", "oc_1", protocol=PROTOCOL_V2, last_completed_message_id="msg_v2_valid_prev"
-    )
-    # Direct write of synthetic ID is rejected, retaining earlier valid checkpoint
-    write_continuity_checkpoint(
-        sessions, "ses_wb", "oc_1", protocol=PROTOCOL_V2, last_completed_message_id="avibe-status-reconciliation:oc_1"
-    )
-    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_valid_prev"
-
-    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_backend_failure", AsyncMock())
-    monkeypatch.setattr("modules.agents.opencode.poll_loop.emit_output", AsyncMock())
-
-    class _SynthServer:
-        protocol = PROTOCOL_V2
-
-        def __init__(self, msgs):
-            self.msgs = msgs
-
-        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-            return list(self.msgs)
-
-    synth_error = {
-        "info": {
-            "id": "avibe-status-reconciliation:oc_1",
-            "role": "assistant",
-            "time": {"created": 2000, "completed": 2000},
-            "error": {"name": "Error", "data": {"message": "status lost"}},
-        },
-        "parts": [],
-    }
-    loop = OpenCodePollLoop(_make_poll_agent(sessions))
-
-    # Case 1 (live): only baseline + synthetic error -> retains earlier valid checkpoint
-    asyncio.run(
-        loop.run_prompt_poll(
-            request=_make_wb_request(),
-            server=_SynthServer([{"info": {"id": "msg_v2_valid_prev", "role": "assistant"}, "parts": []}, synth_error]),
-            session_id="oc_1",
-            baseline_message_ids={"msg_v2_valid_prev"},
-            model_dict=None,
-            reasoning_effort=None,
-        )
-    )
-    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_valid_prev"
-
-    # Case 2 (restored): post-baseline native user message + synthetic error -> persists real native message ID, not synthetic
-    poll = _make_wb_poll("oc_1", baseline_message_ids=["msg_v2_valid_prev"])
-    asyncio.run(
-        loop.run_restored_poll_loop(
-            poll,
-            _SynthServer([
-                {"info": {"id": "msg_v2_valid_prev", "role": "assistant"}, "parts": []},
-                {"info": {"id": "msg_v2_real_turn", "role": "user"}, "parts": [{"type": "text", "text": "run"}]},
-                synth_error,
-            ]),
-        )
-    )
-    assert read_continuity_checkpoint(sessions, "ses_wb", "oc_1")["last_completed_message_id"] == "msg_v2_real_turn"
 
 
 @pytest.mark.parametrize("variant", ["v1_only", "v2_only", "mixed"])
@@ -1430,9 +1290,11 @@ async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespac
     Regression: Write helpers mutated only legacy `provider.*.options` while readers preferred `providers.*.settings`, leaving old keys/baseURLs intact.
     Gap: Existing opencode_config tests only exercised V1 `provider.*.options`.
     """
-    from vibe.api import _read_opencode_config_api_key, _read_opencode_config_api_key_provider_ids
     from vibe.opencode_config import (
+        load_first_opencode_user_config,
+        opencode_provider_settings,
         read_opencode_custom_providers,
+        read_opencode_native_state,
         read_opencode_provider_base_url,
         read_opencode_provider_user_models,
         remove_opencode_custom_provider,
@@ -1469,7 +1331,7 @@ async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespac
         "custom-gw", "Updated GW", "openai-compatible", "http://127.0.0.1:9001/v1", home=home
     )
 
-    assert await _read_opencode_config_api_key("custom-gw") == "sk-new-key"
+    assert opencode_provider_settings(load_first_opencode_user_config(home=home).providers.get("custom-gw")).get("apiKey") == "sk-new-key"
     assert read_opencode_provider_base_url("custom-gw", home=home) == "http://127.0.0.1:9001/v1"
     assert "m-new" in read_opencode_provider_user_models("custom-gw", home=home)
     saved = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -1482,8 +1344,8 @@ async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespac
     remove_opencode_provider_model("custom-gw", "m-new", home=home)
     remove_opencode_provider_model("custom-gw", "m-old", home=home)
 
-    assert await _read_opencode_config_api_key("custom-gw") is None
-    assert "custom-gw" not in await _read_opencode_config_api_key_provider_ids()
+    assert opencode_provider_settings(load_first_opencode_user_config(home=home).providers.get("custom-gw")).get("apiKey") is None
+    assert "custom-gw" not in read_opencode_native_state().config_api_key_ids
     assert read_opencode_provider_base_url("custom-gw", home=home) is None
     assert read_opencode_provider_user_models("custom-gw", home=home) == {}
 
@@ -1523,137 +1385,13 @@ def test_normalize_v2_error_populates_data_message_with_redaction():
     assert err_structured["data"]["message"] == "top msg"
 
 
-def test_stopped_v2_turn_persists_continuity_evidence_across_mid_poll_pre_poll_and_restored_stop(monkeypatch):
-    """Contract: Real native messages observed during polling or captured on explicit stop (mid-poll, pre-poll, restored) persist V2 continuity evidence before retiring the poll, while pre-write cancellation preserves any prior V1 checkpoint.
-    Regression: Explicit /stop cancelled the poll and retired active_poll without writing a V2 continuity checkpoint, allowing a later V2->V1 downgrade to match an older V1 checkpoint.
-    Gap: Existing continuity tests only covered completed and failed poll outcomes, not mid-poll or pre-poll /stop.
-    """
-    polls: dict[str, ActivePollInfo] = {}
-    sessions, _ = _make_marker_sessions(polls)
-
-    # Seed an older V1 checkpoint on oc_1.
-    write_continuity_checkpoint(
-        sessions, "ses_wb", "oc_1", protocol=PROTOCOL_V1, last_completed_message_id="msg_v1_old"
-    )
-
-    # 1) Mid-poll stop: poll iter 1 observes an in-progress V2 user/tool message, then cancels before settling.
-    polled = asyncio.Event()
-
-    class _MidPollV2Server:
-        protocol = PROTOCOL_V2
-
-        async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-            polled.set()
-            return [
-                {"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []},
-                {"info": {"id": "msg_v2_mid", "role": "user"}, "parts": [{"type": "text", "text": "go"}]},
-            ]
-
-    async def _run_mid_poll_stop():
-        loop = OpenCodePollLoop(_make_poll_agent(sessions))
-        task = asyncio.create_task(
-            loop.run_prompt_poll(
-                request=_make_wb_request("go"),
-                server=_MidPollV2Server(),
-                session_id="oc_1",
-                baseline_message_ids={"msg_v1_old"},
-                model_dict=None,
-                reasoning_effort=None,
-            )
-        )
-        await asyncio.wait_for(polled.wait(), timeout=2.0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(_run_mid_poll_stop())
-    cp = read_continuity_checkpoint(sessions, "ses_wb", "oc_1")
-    assert cp is not None and cp["protocol"] == PROTOCOL_V2 and cp["last_completed_message_id"] == "msg_v2_mid"
-    with pytest.raises(OpenCodeHistoryContinuityError):
-        verify_session_continuity(
-            sessions,
-            "ses_wb",
-            "oc_1",
-            SimpleNamespace(protocol=PROTOCOL_V1),
-            [{"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []}],
-        )
-
-    # Neither the pre-stop snapshot nor retention check should enumerate other sessions.
-    sessions.get_all_active_polls = lambda: pytest.fail("Stop enumerated all active polls")
-    # 2) Explicit /stop BEFORE first poll and restored /stop via handle_stop capture V2 evidence before retiring poll.
-    monkeypatch.setattr("modules.agents.opencode.agent.emit_output", AsyncMock())
-
-    for case_name, target_oc_id, new_msg_id, is_restored, has_poll in (
-        ("pre_poll_live_stop", "oc_pre", "msg_v2_pre_poll", False, True),
-        ("restored_stop", "oc_restored", "msg_v2_restored", True, True),
-        ("pre_write_no_poll", "oc_prewrite", "msg_v1_old", False, False),
-    ):
-        write_continuity_checkpoint(
-            sessions, "ses_wb", target_oc_id, protocol=PROTOCOL_V1, last_completed_message_id="msg_v1_old"
-        )
-        polls.clear()
-        if has_poll:
-            polls[target_oc_id] = _make_wb_poll(target_oc_id, baseline_message_ids=["msg_v1_old"])
-
-        aborted: list[str] = []
-
-        class _StopV2Server:
-            protocol = PROTOCOL_V2
-
-            async def abort_session(self, sid, directory):
-                aborted.append(sid)
-                return True
-
-            async def mark_run_inactive(self, sid):
-                return None
-
-            async def list_messages(self, session_id, directory, *, stop_at_ids=None):
-                msgs = [{"info": {"id": "msg_v1_old", "role": "assistant"}, "parts": []}]
-                if new_msg_id != "msg_v1_old":
-                    msgs.append({"info": {"id": new_msg_id, "role": "user"}, "parts": [{"type": "text", "text": "x"}]})
-                return msgs
-
-        agent = OpenCodeAgent.__new__(OpenCodeAgent)
-        agent.name = "opencode"
-        agent.controller = SimpleNamespace(config=SimpleNamespace(language="en"))
-        agent.sessions = sessions
-        agent._user_stopped_sessions = set()
-        agent._steering_states = {}
-        agent._session_generations = {"ses_wb": _StopV2Server()}
-        agent._schedule_reap = lambda: None
-        lock = asyncio.Lock()
-        agent._session_manager = SimpleNamespace(
-            get_session_lock=lambda _b: lock,
-            get_request_session=lambda _b: (target_oc_id, "/tmp/work", "avibe::ses_wb"),
-            get_agent_session_id=lambda _b: (None if is_restored else "ses_wb"),
-        )
-
-        async def _run_stop_case():
-            task = asyncio.create_task(asyncio.Event().wait())
-            agent._active_requests = {"ses_wb": task}
-            req = _make_wb_request("/stop", platform_specific={} if is_restored else {"agent_session_id": "ses_wb"})
-            assert await agent.handle_stop(req) is True, case_name
-
-        asyncio.run(_run_stop_case())
-        assert aborted == [target_oc_id], case_name
-        cp_after = read_continuity_checkpoint(sessions, "ses_wb", target_oc_id)
-        if has_poll:
-            assert cp_after["protocol"] == PROTOCOL_V2, case_name
-            assert cp_after["last_completed_message_id"] == new_msg_id, case_name
-            assert target_oc_id not in polls, case_name
-        else:
-            # Cancelled before add_active_poll: must NOT fabricate a V2 checkpoint from old V1 messages.
-            assert cp_after["protocol"] == PROTOCOL_V1, case_name
-            assert cp_after["last_completed_message_id"] == "msg_v1_old", case_name
-
-
 def test_v2_list_variants_normalize_across_user_overlay_picker_and_settings(tmp_path, monkeypatch):
     """Contract: V2 list-shaped model variants in opencode.json normalize to dict variants across picker overlay, reasoning options, user model reads, and Settings catalog without misclassifying built-in overrides as user_managed.
     Regression: The picker and Settings catalogs forwarded raw V2 list variants, causing _find_model_variants and Settings to drop custom variants and fall back to low/medium/high.
     Gap: Existing variant tests only used V1 dict-shaped variants in opencode.json.
     """
     from modules.agents.opencode.utils import build_reasoning_effort_options
-    from vibe import api
+    from vibe import api, opencode_config
     from vibe.opencode_config import read_opencode_provider_user_models
 
     home = _setup_isolated_home(
@@ -1749,7 +1487,7 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
     """
     from types import SimpleNamespace
     from config.v2_config import V2Config
-    from vibe import api
+    from vibe import api, opencode_config
 
     config = V2Config.default()
     config.model_hub.agents["opencode"].mode = "direct"
@@ -1825,9 +1563,9 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
     monkeypatch.setattr(api, "restart_backend", lambda _b: {"ok": True})
     monkeypatch.setattr(api, "_clear_opencode_default_provider_if", lambda _p: None)
     monkeypatch.setattr(
-        "modules.agents.opencode.v2_client.read_v2_credential_metadata_sync",
+        "modules.agents.opencode.credentials.read_v2_credential_metadata_sync",
         lambda *_a, **_k: [
-            {"id": c["id"], "integration_id": c["integrationID"], "auth_type": c["type"]}
+            {"id": c["id"], "integration_id": c["integrationID"], "active": True, "auth_type": c["type"]}
             for c in state["credentials"]
         ],
     )
@@ -1839,7 +1577,6 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
 
             monkeypatch.setattr(api, "_opencode_lease", _fake_lease)
 
-            # 1) Sole alias resolves integrationID across auth discovery, key connect, OAuth lifecycle, and deletion.
             auth_map = await client.get_provider_auth()
             assert "openai-alias" in auth_map and auth_map["openai-alias"][0]["methodID"] == "oauth-main"
 
@@ -1853,36 +1590,9 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
             assert ("oauth_complete", "openai", "att_alias_1") in state["calls"]
             assert ("oauth_cancel", "openai", "att_alias_1") in state["calls"]
 
-            # Filtered /api/provider omitting canonical "openai" (which exists in /api/integration)
-            # must still block deleting openai's shared credential via the alias; disconnecting "openai"
-            # directly succeeds.
-            res_filtered_alias = await api.delete_opencode_provider_auth_async("openai-alias")
-            assert res_filtered_alias["ok"] is False, res_filtered_alias
+            assert await client.remove_provider_auth("openai-alias") is False
             assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
 
-            res_direct = await api.delete_opencode_provider_auth_async("openai")
-            assert res_direct["ok"] is True, res_direct
-            assert [c["id"] for c in state["credentials"]] == ["cred_anthropic"]
-
-            # 2) Shared alias (openai + openai-alias both -> openai): deleting alias MUST NOT revoke shared cred.
-            state["providers"] = [
-                {"id": "openai", "name": "OpenAI", "integrationID": "openai"},
-                {"id": "openai-alias", "name": "OpenAI Alias", "integrationID": "openai"},
-                {"id": "anthropic", "name": "Anthropic", "integrationID": "anthropic"},
-            ]
-            state["credentials"] = [
-                {"id": "cred_openai", "integrationID": "openai", "type": "oauth"},
-                {"id": "cred_anthropic", "integrationID": "anthropic", "type": "api"},
-            ]
-            res_shared = await api.delete_opencode_provider_auth_async("openai-alias")
-            assert res_shared["ok"] is False, res_shared
-            assert res_shared["message"].startswith(
-                "Provider 'openai-alias' shares OpenCode integration 'openai' with openai;"
-            )
-            assert "fork boundary" not in res_shared["message"].lower()
-            assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
-
-            # 3) Shared alias WITH its own opencode.json apiKey: deletes ONLY its config key, preserves shared OAuth.
             cfg_path = home / ".config" / "opencode" / "opencode.json"
             cfg_path.write_text(
                 json.dumps({"providers": {"openai-alias": {"settings": {"apiKey": "sk-alias-own"}}}}),
@@ -1891,9 +1601,9 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
             res_own_key = await api.delete_opencode_provider_auth_async("openai-alias")
             assert res_own_key["ok"] is True, res_own_key
             assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
-            assert await api._read_opencode_config_api_key("openai-alias") is None
+            providers_after = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_after.get("openai-alias")).get("apiKey") is None
 
-            # 4) Disconnecting primary integrationID ("openai") directly removes cred_openai, preserves anthropic.
             res_primary = await api.delete_opencode_provider_auth_async("openai")
             assert res_primary["ok"] is True, res_primary
             assert [c["id"] for c in state["credentials"]] == ["cred_anthropic"]
@@ -1980,6 +1690,7 @@ def test_restore_active_polls_delivers_completed_v2_turn_with_moved_checkpoint_a
                         "channel_id": "c1",
                         "user_id": "u1",
                         "opencode_generation_id": "ocg_test",
+                        "opencode_protocol": PROTOCOL_V2,
                         "delivery_start_attempt_id": attempt_id,
                     },
                 )
@@ -1988,9 +1699,7 @@ def test_restore_active_polls_delivers_completed_v2_turn_with_moved_checkpoint_a
                 not_written_calls: list[tuple] = []
                 delivered: list[str] = []
                 sessions, _ = _make_marker_sessions(polls, on_remove=removed.append)
-                write_continuity_checkpoint(
-                    sessions, "ses_wb", "oc_restore", protocol=PROTOCOL_V2, last_completed_message_id=checkpoint_id
-                )
+                mark_session_v2_touched(sessions, "ses_wb", "oc_restore")
 
                 from core.processing_indicator import ProcessingIndicatorService
 
@@ -2332,6 +2041,7 @@ async def test_opencode_native_auth_is_protocol_scoped_across_settings_options_a
             get_available_models=models, get_native_available_models=models,
             get_providers=AsyncMock(return_value=inventory), get_default_config=AsyncMock(return_value={}),
             get_provider_auth=AsyncMock(return_value={"openai": [{"type": "oauth"}, {"type": "api"}]}),
+            ensure_plugin_ready=AsyncMock(),
         )
         lease = AsyncMock(return_value=SimpleNamespace(server=server, release=AsyncMock()))
         api._OPENCODE_OPTIONS_CACHE.clear()
@@ -2482,7 +2192,7 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
     orig_write_secret(records_dir, gen_id, "stop-secret")
     plugin_dir, ready_dir = orig_write_plugin(records_dir, gen_id)
     (ready_dir / "sys_sample.txt").write_text("prompt", encoding="utf-8")
-    gen = v2_mod.OpenCodeV2Generation(
+    gen = oc_server.OpenCodeGeneration(
         generation_id=gen_id,
         pid=999999,
         port=4096,
@@ -2491,6 +2201,7 @@ def test_v2_start_generation_writes_artifacts_off_event_loop(tmp_path, monkeypat
         process_start_token=None,
         binary="/nonexistent/opencode",
         binary_version="2.0.32",
+        protocol=PROTOCOL_V2,
         caller_context_path="",
         auth_secret="stop-secret",
         plugin_ready_dir=ready_dir,
@@ -2591,118 +2302,6 @@ def test_opencode_migration_inventories_v2_static_provider_keys_and_headers(tmp_
     assert after["providers"]["custom-hdr"]["settings"]["apiKey"] == "sk-v2-hdr-fixture-5678"
 
 
-def test_continuity_checkpoint_persistence_runs_off_loop_across_poll_and_stop(tmp_path):
-    """Contract: Continuity checkpoint persistence from poll observation and stop capture runs awaited off the
-    controller event loop (no SQLite lock stalls, preserved write ordering, both V1 and V2).
-
-    Regression: Synchronous write_continuity_checkpoint inside _record_continuity_checkpoint stalled unrelated
-    coroutines on the controller loop for the entire SQLite write-lock wait.
-    Gap: Existing continuity tests used in-memory stubs that never contended on SQLite or checked loop thread identity.
-    """
-    import sqlite3
-    import threading
-    import time
-
-    from modules.agents.opencode.agent import OpenCodeAgent
-    from modules.agents.opencode.poll_loop import OpenCodePollLoop
-    from storage.agent_session_rows import encode_session_value
-    from storage.sessions_service import SQLiteSessionsService
-
-    db_path = tmp_path / "contended.sqlite"
-    svc = SQLiteSessionsService(db_path)
-    with sqlite3.connect(db_path) as conn:
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(agent_sessions)") if (r[3] and r[4] is None) or r[1] == "id"]
-        vals = {
-            "id": "ses_loop",
-            "agent_backend": "opencode",
-            "native_session_id": encode_session_value("oc_loop"),
-            "metadata_json": "{}",
-            "status": "active",
-        }
-        conn.execute(
-            f"INSERT INTO agent_sessions({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
-            [vals.get(k, "x") for k in cols],
-        )
-
-    agent = SimpleNamespace(sessions=svc, name="opencode")
-    agent._record_continuity_checkpoint = OpenCodeAgent._record_continuity_checkpoint.__get__(agent)
-    agent._capture_stopped_turn_continuity_evidence = OpenCodeAgent._capture_stopped_turn_continuity_evidence.__get__(agent)
-    poll = OpenCodePollLoop(agent)
-
-    async def _run():
-        # Hold SQLite BEGIN IMMEDIATE on a background thread for 0.35s while observing continuity on the loop.
-        held = threading.Event()
-        release = threading.Event()
-
-        def _hold_write_lock():
-            with sqlite3.connect(db_path) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                held.set()
-                release.wait(2.0)
-
-        holder = threading.Thread(target=_hold_write_lock)
-        holder.start()
-        await asyncio.to_thread(held.wait, 2.0)
-
-        gaps: list[float] = []
-
-        async def _heartbeat():
-            while True:
-                t0 = time.monotonic()
-                await asyncio.sleep(0.01)
-                gaps.append(time.monotonic() - t0)
-
-        hb = asyncio.create_task(_heartbeat())
-        try:
-            async def _release_soon():
-                await asyncio.sleep(0.25)
-                release.set()
-
-            releaser = asyncio.create_task(_release_soon())
-            recorded = await poll._observe_native_continuity_evidence(
-                agent_session_id="ses_loop",
-                native_session_id="oc_loop",
-                server=SimpleNamespace(protocol=PROTOCOL_V1),
-                messages=[{"info": {"id": "msg_v1_first", "role": "assistant"}}],
-                baseline_message_ids=set(),
-                last_recorded_id=None,
-            )
-            await releaser
-        finally:
-            release.set()
-            hb.cancel()
-            await asyncio.gather(hb, return_exceptions=True)
-            await asyncio.to_thread(holder.join)
-
-        assert recorded == "msg_v1_first"
-        # Heartbeat must not stall for the 250ms SQLite lock wait.
-        assert gaps and max(gaps) < 0.15
-        cp1 = read_continuity_checkpoint(svc, "ses_loop", "oc_loop")
-        assert cp1 is not None and cp1["last_completed_message_id"] == "msg_v1_first"
-
-        # Stop path on V2 also awaits off-loop persistence in strict order, advancing over V1.
-        class _StopV2Server:
-            protocol = PROTOCOL_V2
-
-            async def list_messages(self, _sid, _dir, **_kw):
-                return [{"info": {"id": "msg_v2_stop", "role": "user"}}]
-
-        await agent._capture_stopped_turn_continuity_evidence(
-            agent_session_id="ses_loop",
-            native_session_id="oc_loop",
-            directory="/tmp",
-            server=_StopV2Server(),
-            baseline_message_ids={"msg_v1_first"},
-        )
-        cp2 = read_continuity_checkpoint(svc, "ses_loop", "oc_loop")
-        assert cp2 is not None
-        assert cp2["protocol"] == PROTOCOL_V2
-        assert cp2["last_completed_message_id"] == "msg_v2_stop"
-        assert cp2["turn_seq"] == 2
-
-    asyncio.run(_run())
-
-
 def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tree(monkeypatch):
     """Contract: OpenCodeV2Generation.is_healthy requires a valid 2.x version consistent with known binary_version
     and runs _pid_in_tree off the controller event loop.
@@ -2723,7 +2322,7 @@ def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tre
     )
 
     def _make_gen(payload: dict, *, binary_version: str | None = "2.0.32"):
-        gen = v2_mod.OpenCodeV2Generation(
+        gen = oc_server.OpenCodeGeneration(
             generation_id="ocg_health_ver",
             pid=4242,
             port=4096,
@@ -2731,10 +2330,11 @@ def test_v2_is_healthy_requires_valid_consistent_v2_version_and_offloads_pid_tre
             process_created_at=None,
             binary="/fake/opencode",
             binary_version=binary_version,
+            protocol=PROTOCOL_V2,
             caller_context_path="",
             auth_secret="sec",
         )
-        gen._request_json = AsyncMock(return_value=(200, payload))  # type: ignore[method-assign]
+        gen.client._request_json = AsyncMock(return_value=(200, payload))  # type: ignore[method-assign]
         return gen
 
     async def _run():
@@ -2867,15 +2467,16 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
 
     async def _run():
         # 1) Concurrent mark_run_active + set_lease under slow write_atomic keeps heartbeat responsive & ordered.
-        for cls in (oc_server.OpenCodeGeneration, v2_mod.OpenCodeV2Generation):
-            gen = cls(
-                generation_id=f"ocg_ser_{cls.__name__}",
+        for proto in (PROTOCOL_V1, PROTOCOL_V2):
+            gen = oc_server.OpenCodeGeneration(
+                generation_id=f"ocg_ser_{proto}",
                 pid=999998,
                 port=4096,
                 spec_digest="d" * 64,
                 process_created_at=None,
                 binary="/fake/opencode",
-                binary_version="2.0.32" if cls is v2_mod.OpenCodeV2Generation else "1.19.6",
+                binary_version="2.0.32" if proto == PROTOCOL_V2 else "1.19.6",
+                protocol=proto,
                 caller_context_path="",
             )
             gen.process_alive = lambda: False  # type: ignore[method-assign]
@@ -2943,7 +2544,7 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
             assert not gen.record_path.exists()
 
         # 3) Cancelling OpenCodeRuntime.release_lease mid-drop_lease still releases the binding.
-        gen_rel = v2_mod.OpenCodeV2Generation(
+        gen_rel = oc_server.OpenCodeGeneration(
             generation_id="ocg_rel_cancel",
             pid=999997,
             port=4096,
@@ -2951,6 +2552,7 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
             process_created_at=None,
             binary="/fake/opencode",
             binary_version="2.0.32",
+            protocol=PROTOCOL_V2,
             caller_context_path="",
         )
         await gen_rel.set_lease("l_cancel", time.time() + 60)
@@ -2977,5 +2579,169 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
             monkeypatch.setattr(oc_server, "write_atomic", orig_write)
         assert not mgr_stub._leases
         assert binding_stub.release.await_count == 1
+
+    asyncio.run(_run())
+
+
+def test_v2_provider_settings_bundle_fetches_once_and_inherits_alias_auth(tmp_path, monkeypatch):
+    """Contract: OpenCodeV2ServerClient.get_provider_settings_bundle and _get_opencode_providers_async load Settings via 1 round of V2 catalog requests (3 HTTP GETs) and inherit alias auth methods.
+
+    Regression: _get_opencode_providers_async and _fetch_provider_auth_methods issued duplicate /api/model, /api/provider, and /api/integration GETs (9 calls instead of 3).
+    Gap: Existing V2 catalog tests mocked separate client methods rather than exercising the bundled HTTP path against a counting V2 server.
+    """
+    from types import SimpleNamespace
+    from vibe import api
+
+    _setup_isolated_home(tmp_path, monkeypatch, "v2_bundle_home")
+    hits = {"model": 0, "provider": 0, "integration": 0}
+
+    async def handle_model(_req):
+        hits["model"] += 1
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "gpt-5",
+                        "providerID": "openai-alias",
+                        "name": "GPT-5",
+                        "variants": [{"id": "high"}],
+                    }
+                ]
+            }
+        )
+
+    async def handle_provider(_req):
+        hits["provider"] += 1
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai-alias", "name": "OpenAI Alias", "integrationID": "openai"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        hits["integration"] += 1
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "methods": [{"id": "oauth-main", "type": "oauth", "label": "OpenAI OAuth"}],
+                        "connections": [{"type": "credential", "method": "oauth"}],
+                    },
+                    {
+                        "id": "openai-alias",
+                        "name": "OpenAI Alias",
+                        "methods": [{"id": "key", "type": "api", "label": "API Key"}],
+                        "connections": [],
+                    },
+                ]
+            }
+        )
+
+    routes = [
+        ("GET", "/api/model", handle_model),
+        ("GET", "/api/provider", handle_provider),
+        ("GET", "/api/integration", handle_integration),
+    ]
+
+    async def _run():
+        async with _v2_client_server(routes) as (client, _base_url, _port):
+            async def _fake_lease(_purpose):
+                return SimpleNamespace(server=client, release=lambda: asyncio.sleep(0))
+
+            monkeypatch.setattr(api, "_opencode_lease", _fake_lease)
+            monkeypatch.setattr(
+                api, "load_config", lambda: SimpleNamespace(agents=SimpleNamespace(opencode=SimpleNamespace()))
+            )
+
+            settings_res = await api._get_opencode_providers_async()
+            assert settings_res["ok"] is True
+            assert hits == {"model": 1, "provider": 1, "integration": 1}
+
+            alias_row = next(p for p in settings_res["providers"] if p["id"] == "openai-alias")
+            assert alias_row["oauth_available"] is True
+            assert alias_row["configured"] is True
+            assert alias_row["active_auth_type"] == "oauth"
+            assert [m["id"] for m in alias_row["model_entries"]] == ["gpt-5"]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("stays_empty", [False, True])
+def test_v2_provider_catalog_waits_for_cold_async_plugin_load(tmp_path, monkeypatch, stays_empty):
+    """Contract: OpenCodeV2ServerClient polls past OpenCode 2.4+ cold empty catalog responses and terminates cleanly if genuinely empty."""
+    from modules.agents.opencode import v2_client as v2_mod
+    from vibe import api
+
+    _setup_isolated_home(tmp_path, monkeypatch, f"v2_cold_warmup_{stays_empty}")
+    monkeypatch.setattr(v2_mod, "_V2_CATALOG_WARMUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(v2_mod, "_V2_CATALOG_WARMUP_TIMEOUT_SECONDS", 0.05 if stays_empty else 1.0)
+    calls = {"model": 0, "provider": 0, "integration": 0}
+
+    def _ready() -> bool:
+        return not stays_empty and calls["integration"] >= 1
+
+    async def handle_model(_req):
+        calls["model"] += 1
+        if not _ready():
+            return web.json_response({"data": []})
+        return web.json_response(
+            {"data": [{"id": "gpt-5-local", "providerID": "openai", "name": "GPT-5 Local", "variants": []}]}
+        )
+
+    async def handle_provider(_req):
+        calls["provider"] += 1
+        if not _ready():
+            return web.json_response({"data": []})
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai", "name": "OpenAI", "integrationID": "openai"},
+                    {"id": "fixture-lab", "name": "Fixture Lab", "integrationID": "fixture-lab"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        calls["integration"] += 1
+        if not _ready():
+            return web.json_response({"data": []})
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai", "name": "OpenAI", "methods": [{"id": "key", "type": "key", "label": "Key"}], "connections": []},
+                    {
+                        "id": "fixture-lab",
+                        "name": "Fixture Lab",
+                        "methods": [{"id": "key", "type": "key", "label": "Key"}],
+                        "connections": [{"type": "credential", "id": "cred_1", "method": "key"}],
+                    },
+                ]
+            }
+        )
+
+    routes = [
+        ("GET", "/api/model", handle_model),
+        ("GET", "/api/provider", handle_provider),
+        ("GET", "/api/integration", handle_integration),
+    ]
+
+    async def _run():
+        async with _v2_client_server(routes) as (client, _base_url, _port):
+            providers_raw, auth_raw, config_raw = await client.get_provider_settings_bundle(str(tmp_path))
+            if stays_empty:
+                assert providers_raw["all"] == []
+                assert config_raw["providers"] == []
+                assert calls["model"] >= 2
+                return
+
+            assert calls == {"model": 2, "provider": 2, "integration": 2}
+            conn_map = api._active_v2_connection_map(providers_raw)
+            assert "fixture-lab" in conn_map and conn_map["fixture-lab"]["auth_type"] == "api"
+            assert any(p["id"] == "openai" and "gpt-5-local" in p["models"] for p in config_raw["providers"])
+            assert "fixture-lab" in auth_raw
 
     asyncio.run(_run())

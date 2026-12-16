@@ -311,7 +311,7 @@ def listed_executor_model(source: ModelHubSourceConfig, tool: str, *, spec_for: 
     of them run a given tool, so one that does not is passed over.
     """
 
-    # Google names a model inside its ``models/`` collection, the name a Gemini Source keeps; an entry is its id.
+    # Match bare ids while tolerating legacy/manual Google resource names.
     listed = {model.id.removeprefix("models/"): model.id for model in source.models if not model.retired}
     for entry in source_executor_models(source.vendor, source.protocol):
         snapshots = sorted(model for model in listed if _DATED_SNAPSHOT.fullmatch(model.removeprefix(entry)) and model != entry)

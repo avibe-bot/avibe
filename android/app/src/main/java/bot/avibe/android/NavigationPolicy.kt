@@ -118,3 +118,9 @@ internal fun isExternalContactUrl(url: String): Boolean {
     return uri.scheme?.lowercase(Locale.ROOT) in setOf("mailto", "tel") &&
         uri.isOpaque && !uri.rawSchemeSpecificPart.isNullOrBlank()
 }
+
+internal fun accountProviderOrigin(address: String, providers: Set<String>): String? {
+    val uri = parseUri(address) ?: return null
+    if (uri.rawPath !in setOf("", "/") || uri.rawQuery != null || uri.rawFragment != null) return null
+    return WebOrigin.fromUrl(address)?.url?.takeIf(providers::contains)
+}

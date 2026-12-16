@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: "Exact master commit (must equal this workflow revision)"
+        description: "Full lowercase SHA of the dispatch master commit or a proven ancestor"
         required: true
         type: string
       qualification_run_id:
@@ -70,6 +70,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # Run trusted code at the dispatch SHA; the helper checks out only proven source data.
       - name: Prove immutable source, full backstop and all qualified artifacts
         env:
           GH_TOKEN: ${{ github.token }}

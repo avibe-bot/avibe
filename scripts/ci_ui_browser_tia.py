@@ -25,8 +25,9 @@ script imports required at runtime).
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -745,9 +746,19 @@ def validate_ui_browser_targeted_outputs(
     return problems
 
 
+_MAX_RUNTIME_SPECIFIER_CACHE_ENTRIES = 4096
+_RUNTIME_SPECIFIER_CACHE: OrderedDict[bytes, frozenset[str]] = OrderedDict()
+
+
 def _extract_runtime_specifiers(source: str) -> set[str]:
     """Extract runtime static module specifiers, excluding `import type` and `export type`."""
     from scripts.ci_ui_vitest_tia import _tokenize_js
+
+    cache_key = hashlib.blake2b(source.encode("utf-8"), digest_size=16).digest()
+    cached = _RUNTIME_SPECIFIER_CACHE.get(cache_key)
+    if cached is not None:
+        _RUNTIME_SPECIFIER_CACHE.move_to_end(cache_key)
+        return set(cached)
 
     tokens = _tokenize_js(source)
     specifiers: set[str] = set()
@@ -831,6 +842,10 @@ def _extract_runtime_specifiers(source: str) -> set[str]:
             i += 1
             continue
         i += 1
+    _RUNTIME_SPECIFIER_CACHE[cache_key] = frozenset(specifiers)
+    _RUNTIME_SPECIFIER_CACHE.move_to_end(cache_key)
+    while len(_RUNTIME_SPECIFIER_CACHE) > _MAX_RUNTIME_SPECIFIER_CACHE_ENTRIES:
+        _RUNTIME_SPECIFIER_CACHE.popitem(last=False)
     return specifiers
 
 

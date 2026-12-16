@@ -3131,6 +3131,19 @@ class Controller:
             if not await asyncio.to_thread(authorization_required):
                 await self.reconcile_platforms()
 
+    async def _maybe_cleanup_vault_wal(self) -> None:
+        if getattr(self, "_shutdown_requested", False):
+            return
+        try:
+            # Import on the loop thread before entering to_thread so startup
+            # never imports vibe.api concurrently inside a worker thread.
+            from vibe import api
+
+            await asyncio.to_thread(api.run_pending_vault_wal_cleanup)
+        except Exception:
+            # A missing/uninitialized database must not stop the idle sweep.
+            logger.debug("Vault WAL cleanup sweep deferred")
+
     async def _maybe_checkpoint_sqlite_wal(self) -> None:
         if getattr(self, "_shutdown_requested", False):
             return
@@ -3180,6 +3193,8 @@ class Controller:
         backend restart.
         """
         try:
+            # Recover committed conversions before the first idle interval.
+            await self._maybe_cleanup_vault_wal()
             while True:
                 await asyncio.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
                 try:
@@ -3257,6 +3272,7 @@ class Controller:
                     except Exception as e:
                         logger.error("Antigravity idle cleanup failed: %s", e, exc_info=True)
 
+                await self._maybe_cleanup_vault_wal()
                 try:
                     await self._maybe_checkpoint_sqlite_wal()
                 except Exception as e:
@@ -3943,6 +3959,11 @@ class Controller:
                 remove_credential_addresses_from_selections, addresses
             )
 
+        async def rename_selections(renames: Mapping[str, str]) -> int:
+            from storage.model_selection_addresses import rename_model_selections
+
+            return await asyncio.to_thread(rename_model_selections, renames)
+
         self.model_hub_service = create_default_service(
             adapter=self.model_hub_engine_adapter,
             requested_model_override=default_vibe_agent_model,
@@ -3954,6 +3975,7 @@ class Controller:
             cli_presence_refresh=refresh_cli_presence,
             backend_catalog_changed=self._model_hub_catalog_changed,
             repair_model_selections=repair_model_selections,
+            rename_model_selections=rename_selections,
         )
         set_remote_catalog_refresh_completed(
             self._model_hub_snapshot_refresh_completed
@@ -3961,6 +3983,10 @@ class Controller:
         # A models.dev copy is another snapshot input: rows written before one
         # was cached take their limits from it (backfill_models_dev_limits).
         set_models_dev_copy_arrived(self._model_hub_snapshot_refresh_completed)
+        try:
+            asyncio.run(self.model_hub_service.repair_google_model_prefixes())
+        except Exception:
+            logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
         try:
             asyncio.run(
                 self.model_hub_service.reconcile_builtin_models(notify=False)

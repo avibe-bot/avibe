@@ -26,8 +26,8 @@ export const BACKEND_CATALOG = [
     "default_cli": "opencode",
     "default_enabled": false,
     "latest_probe": [
-      "github",
-      "sst/opencode"
+      "npm",
+      "@opencode/cli"
     ],
     "capabilities": {
       "supports_cli": true,

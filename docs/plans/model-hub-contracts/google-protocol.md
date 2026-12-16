@@ -26,11 +26,23 @@ because this executor appends paths rather than preserving a Base URL query.
 Discovery calls `<root>/v1beta/models`, supplies the held key
 as `x-goog-api-key`, and follows `nextPageToken` on that same endpoint. Redirects,
 malformed pages and repeated continuation tokens fail the whole observation;
-partial inventory must never replace a saved list. A `custom` Source's model names
-lose only their `models/` API resource prefix; a `gemini` Source keeps Google's
-`models/<id>` names, as its OpenAI-compatible listing always named them, and its
-engine entry routes each by that alias while calling the bare id upstream. Inventory does not invent limits, vision support
-or reasoning tiers.
+partial inventory must never replace a saved list. Both `custom` and `gemini`
+Sources require a `models/<id>` name with a nonempty suffix. Discovery strips the
+REST collection prefix, so an API key, a relay and a subscription offering the
+same bare id can share one menu entry and fail over in Source order. Inventory
+does not invent limits, vision support or reasoning tiers.
+
+At controller startup and before engine demand, Model Hub repairs older Google
+inventory ids, matching route hops and the source-qualified image default.
+Shared menu ids, hidden and checked entries, route keys and SQLite selections
+move only with evidence from Google inventory or a Google hop (including a
+Source refreshed to bare ids), never when another protocol lists that exact
+prefixed id. Active rows beat retired ones; otherwise the bare row wins. Existing
+bare routes take priority and gain any distinct hops from the old spelling.
+The service writes future selections before config so failure leaves a retry
+witness; historical runs and usage stay unchanged. Startup does not require a
+running engine. See [credential address repair](../model-hub-credential-address-repair.md)
+for the shared selection sites, settings revision and retry order.
 
 Google is not added to custom Auto detection: its inference endpoints require a
 model in the path. Add-time observation performs no model call. For an explicitly

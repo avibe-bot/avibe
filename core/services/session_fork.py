@@ -320,20 +320,30 @@ def reserve_forked_session(
             opencode_boundary_from_active_run = False
             if effective_trim_latest_running_turn and source_backend == "opencode":
                 source_metadata = _load_metadata(row["metadata_json"])
+                v2_touched = (
+                    source_metadata.get("opencode_v2_touched")
+                    if isinstance(source_metadata, dict)
+                    else None
+                )
                 continuity = (
                     source_metadata.get("opencode_continuity")
                     if isinstance(source_metadata, dict)
                     else None
                 )
-                source_opencode_protocol = (
-                    str(continuity.get("protocol") or "").strip().lower() or None
-                    if isinstance(continuity, dict)
-                    and str(continuity.get("native_session_id") or "").strip() == source_native
-                    else None
+                is_v2_touched = (
+                    v2_touched is True
+                    or (
+                        isinstance(v2_touched, dict)
+                        and str(v2_touched.get("native_session_id") or "").strip() == source_native
+                    )
+                    or (
+                        isinstance(continuity, dict)
+                        and str(continuity.get("native_session_id") or "").strip() == source_native
+                        and str(continuity.get("protocol") or "").strip().lower() == "v2"
+                    )
                 )
+                source_opencode_protocol = "v2" if is_v2_touched else None
                 poll = _opencode_active_poll(conn, source_native) if source_opencode_protocol != "v2" else None
-                # Continuity describes the last settled turn. A serving V2
-                # poll can already be on the other side of an upgrade.
                 if poll and poll.processing_indicator.get("opencode_protocol") == "v2":
                     source_opencode_protocol = "v2"
                 fork_point = _opencode_running_fork_point(
@@ -451,6 +461,7 @@ def reserve_forked_session(
             metadata.pop("fork_opencode_fork_empty_history", None)
             metadata.pop("fork_opencode_boundary_from_active_run", None)
             metadata.pop("opencode_continuity", None)
+            metadata.pop("opencode_v2_touched", None)
             # A source that is itself a fork carries its own point; the child's is resolved below.
             metadata.pop("fork_source_context_seq", None)
             metadata.pop("fork_handoff_mode", None)

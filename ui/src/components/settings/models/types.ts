@@ -574,11 +574,6 @@ export type MigrationItem = {
   masked_detail: string;
   proposed_action: MigrationAction;
   selected: boolean;
-  /** Group selection never grants consent to an individual destination. */
-  requires_confirmation?: boolean;
-  /** Display only. The server keeps the full target bound to the item id. */
-  base_url?: string;
-  config_sections?: ('provider' | 'providers')[];
   /** i18n key for the row's secondary line. */
   notes_key?: string | null;
   /** Provider slug the row's credential belongs to — the join key to the shipped

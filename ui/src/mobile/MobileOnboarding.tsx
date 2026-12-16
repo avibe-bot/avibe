@@ -37,6 +37,7 @@ import {
   bootstrapMobileSession,
   dismissMobileSheet,
   logoutMobileSession,
+  mobilePlatform,
   normalizeMobileBridgeError,
   openMobileExternal,
   openMobilePage,
@@ -753,7 +754,7 @@ function EmptyInstances({
   signingOut = false,
   onLogout,
 }: {
-  /** In the sheet: Back returns to the instance list there. */
+  /** Present when the guide was opened from an instance list. */
   onExit?: () => void;
   cli: boolean;
   busy: boolean;
@@ -936,7 +937,7 @@ function Account({
   onLogout: () => void;
   onLicenses: () => void;
   /** Account and data: the privacy policy and, at its bottom, deleting the account. */
-  onAccountData: () => void;
+  onAccountData?: () => void;
   /**
    * The sheet the avatar opens on Account: a row to its instance list, for people who don't know
    * the instance name in the header opens it (owner, 2026-11-18).
@@ -1022,9 +1023,11 @@ function Account({
           <AccountLinkRow icon={ArrowLeftRight} label={t('mobileApp.account.switch')} disabled={locked} onClick={onSwitchInstance} />
         </div>
       ) : null}
-      <div className={onSwitchInstance ? 'mt-4' : 'mt-8'}>
-        <AccountLinkRow icon={Database} label={t('mobileApp.accountData.title')} disabled={locked} onClick={onAccountData} />
-      </div>
+      {onAccountData ? (
+        <div className={onSwitchInstance ? 'mt-4' : 'mt-8'}>
+          <AccountLinkRow icon={Database} label={t('mobileApp.accountData.title')} disabled={locked} onClick={onAccountData} />
+        </div>
+      ) : null}
       <AboutSection disabled={locked} licenses={licenses} onLicenses={onLicenses} />
     </CloudScreen>
   );
@@ -1202,7 +1205,7 @@ function MobileSignInFrame({ children, back }: SignInFrameProps) {
   );
 }
 
-const MOBILE_SIGN_IN_CHROME: SignInChromeValue = { Frame: MobileSignInFrame, platform: 'ios' };
+const MOBILE_SIGN_IN_CHROME: SignInChromeValue = { Frame: MobileSignInFrame, get platform() { return mobilePlatform(); } };
 
 export function MobileOnboarding() {
   // Native opens `#sheet` as a sheet over the selected instance, which scrolls its document.
@@ -1524,10 +1527,10 @@ function MobileOnboardingScreens() {
   }, [accountRoot, screen, refreshSheet]);
 
   /** Back to Welcome with nothing of the old account kept on the page. */
-  const showSignedOut = (next: MobileSessionState) => {
+  const showSignedOut = (next: MobileSessionState, passwordEmail?: string) => {
     setSession(next);
     pendingWeakPassword.current = null;
-    resetSignIn();
+    resetSignIn(passwordEmail);
     setScreen('signIn');
   };
 
@@ -1537,7 +1540,7 @@ function MobileOnboardingScreens() {
     else setErrorKey(key);
   };
 
-  const logout = async () => {
+  const logout = async (passwordEmail?: string) => {
     const token = beginOperation('logout');
     if (token === null) return;
     setErrorKey(null);
@@ -1549,7 +1552,7 @@ function MobileOnboardingScreens() {
         showError('mobileApp.errors.network');
         return;
       }
-      showSignedOut(next);
+      showSignedOut(next, passwordEmail);
     } catch (rawError) {
       if (!ownsOperation(token)) return;
       const error = normalizeMobileBridgeError(rawError);
@@ -1599,7 +1602,9 @@ function MobileOnboardingScreens() {
 
   const openPrivacyPolicy = () => {
     if (isOperationLocked()) return;
-    void openMobilePage('privacyPolicy').catch(() => {});
+    void openMobilePage('privacyPolicy').then(() => {
+      if (mobilePlatform() === 'android') return refreshSheet();
+    }).catch(() => {});
   };
 
   const leaveAccount = async () => {
@@ -1669,6 +1674,7 @@ function MobileOnboardingScreens() {
           if (!isOperationLocked()) setScreen(screenForSession(signedIn));
         }}
         onOpenSecurity={openAccountSecurity}
+        onBack={mobilePlatform() === 'android' ? () => void logout(signedIn.account.email) : undefined}
       />
     );
   }
@@ -1767,10 +1773,10 @@ function MobileOnboardingScreens() {
         }}
         onOpenGuide={openGuide}
         onOpenDownload={openDesktopDownload}
-        onExit={inSheet ? () => {
+        onExit={inSheet || signedIn.instances.length > 0 ? () => {
           if (!isOperationLocked()) {
             setErrorKey(null);
-            setScreen('sheet');
+            setScreen(inSheet ? 'sheet' : 'instances');
           }
         } : undefined}
       />

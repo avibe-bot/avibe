@@ -215,15 +215,16 @@ def test_upsert_provider_model_writes_anthropic_thinking_variants(tmp_path: Path
     upsert_opencode_provider_model(
         "anthropic",
         "claude-sonnet-4-5",
-        reasoning_efforts=["high", "max"],
+        reasoning_efforts=["low", "high", "max"],
         home=tmp_path,
     )
 
     config = _read_config(get_opencode_config_paths(tmp_path)[0])
     model = config["provider"]["anthropic"]["models"]["claude-sonnet-4-5"]
     assert model["variants"] == {
-        "high": {"thinking": {"type": "enabled", "effort": "high"}},
-        "max": {"thinking": {"type": "enabled", "effort": "max"}},
+        "high": {"thinking": {"type": "enabled", "budgetTokens": 16384}},
+        "low": {"thinking": {"type": "enabled", "budgetTokens": 2048}},
+        "max": {"thinking": {"type": "enabled", "budgetTokens": 16384}},
     }
 
 
@@ -246,7 +247,7 @@ def test_upsert_custom_anthropic_provider_model_writes_thinking_variants(tmp_pat
     config = _read_config(get_opencode_config_paths(tmp_path)[0])
     model = config["provider"]["anthropic-relay"]["models"]["claude-sonnet-4-5"]
     assert model["variants"] == {
-        "high": {"thinking": {"type": "enabled", "effort": "high"}},
+        "high": {"thinking": {"type": "enabled", "budgetTokens": 16384}},
     }
 
 

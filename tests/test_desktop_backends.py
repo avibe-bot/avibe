@@ -59,16 +59,17 @@ def _fake_npm_install(
     calls: list[tuple[list[str], dict[str, str], Path]] | None = None,
 ):
     spec = desktop_backends.BACKEND_SPECS[backend]
+    version = "2.5.1" if backend == "opencode" else "1.2.3"
 
     def fake_run(command, *, cwd, env, timeout_seconds):
         if "--prefix" not in command:
             # The installed executable's ``--version`` probe.
-            return subprocess.CompletedProcess(command, 0, f"{backend} 1.2.3", "")
+            return subprocess.CompletedProcess(command, 0, f"{backend} {version}", "")
         staging = Path(command[command.index("--prefix") + 1])
         package_dir = staging / "node_modules" / Path(*spec.package_path)
         package_dir.mkdir(parents=True)
         (package_dir / "package.json").write_text(
-            json.dumps({"name": spec.package, "version": "1.2.3"}),
+            json.dumps({"name": spec.package, "version": version}),
             encoding="utf-8",
         )
         if backend == "codex":
@@ -88,7 +89,7 @@ def _fake_npm_install(
         else:
             os_name, arch = desktop_backends._native_target()
             target_os = "windows" if os_name == "win32" else os_name
-            target_root = staging / "node_modules" / f"opencode-{target_os}-{arch}"
+            target_root = staging / "node_modules" / "@opencode" / f"cli-{target_os}-{arch}"
             executable = target_root / "bin" / ("opencode.exe" if os_name == "win32" else "opencode")
         _write_native(executable)
         if backend == "codex":
@@ -135,7 +136,7 @@ def test_install_publishes_verified_native_backend(monkeypatch, tmp_path, backen
         activate=lambda path: activated.append(path),
     )
 
-    assert result.version == "1.2.3"
+    assert result.version == ("2.5.1" if backend == "opencode" else "1.2.3")
     assert result.path == activated[0]
     assert desktop_backends.resolve_published_desktop_backend(backend, env) == result.path
     descriptor = json.loads((Path(env["AVIBE_DESKTOP_BACKENDS_ROOT"]) / backend / "current.json").read_text())
@@ -145,7 +146,7 @@ def test_install_publishes_verified_native_backend(monkeypatch, tmp_path, backen
 
     command, install_env, cwd = calls[0]
     assert command[:2] == [env["VIBE_SHOW_RUNTIME_NODE_BIN"], env["AVIBE_DESKTOP_NPM_CLI"]]
-    assert command[-1] == desktop_backends.BACKEND_SPECS[backend].package
+    assert command[-1] == ("@opencode/cli@2" if backend == "opencode" else desktop_backends.BACKEND_SPECS[backend].package)
     assert "--ignore-scripts" in command
     assert f"--registry={desktop_backends.NPM_REGISTRY}" in command
     assert cwd == Path(install_env["NPM_CONFIG_PREFIX"])

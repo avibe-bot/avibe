@@ -76,7 +76,7 @@ def test_strip_leading_bot_mention_returns_empty_for_mention_only() -> None:
         "entities": [{"type": "mention", "offset": 0, "length": 16}],
     }
 
-    assert bot._strip_leading_bot_mention(message, "@vibe_remote_bot") == ""
+    assert bot._strip_leading_bot_mention(*bot._text_and_entities(message)) == ""
 
 
 def test_discovered_general_topic_leaves_name_for_ui_localization() -> None:
@@ -113,7 +113,7 @@ def test_strip_leading_bot_mention_keeps_message_body() -> None:
         "entities": [{"type": "mention", "offset": 0, "length": 16}],
     }
 
-    assert bot._strip_leading_bot_mention(message, "@vibe_remote_bot hello there") == "hello there"
+    assert bot._strip_leading_bot_mention(*bot._text_and_entities(message)) == "hello there"
 
 
 def test_group_message_uses_channel_require_mention_override() -> None:
@@ -192,6 +192,41 @@ def test_inbound_message_refreshes_config_before_reading_options() -> None:
 
     assert refresh_calls == [True]
     bot.on_message_callback.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "media,body,offset,expected",
+    [
+        ("photo", "@mybot summarize", 0, "summarize"),
+        ("document", "  @mybot summarize", 2, "summarize"),
+        ("photo", "📎 @mybot summarize", 3, "📎 @mybot summarize"),
+        ("document", "summarize", None, None),
+        ("photo", "@urBot summarize", 0, None),
+        (None, "@mybot summarize", 0, "summarize"),
+    ],
+)
+def test_group_required_mention_routes_text_and_captions(media, body, offset, expected) -> None:
+    bot = TelegramBot(TelegramConfig(bot_token="123456:test-token", require_mention=True))
+    bot._bot_user = {"id": 1, "username": "mybot"}
+    bot.on_message_callback = AsyncMock()
+    message = {
+        "message_id": 77,
+        "chat": {"id": -100123, "type": "group"},
+        "from": {"id": 42},
+        "caption" if media else "text": body,
+    }
+    if media:
+        message[media] = [{"file_id": "photo"}] if media == "photo" else {"file_id": "doc"}
+    if offset is not None:
+        message["caption_entities" if media else "entities"] = [{"type": "mention", "offset": offset, "length": 6}]
+
+    asyncio.run(bot._handle_message(message))
+
+    if expected is None:
+        bot.on_message_callback.assert_not_awaited()
+    else:
+        bot.on_message_callback.assert_awaited_once()
+        assert bot.on_message_callback.await_args.args[1] == expected
 
 
 def test_group_mention_only_falls_through_as_empty_message() -> None:

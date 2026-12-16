@@ -64,6 +64,10 @@ export interface ScrollLab {
   /** Pick the row under the given fraction of the viewport height as the reference row;
    *  at 0, the first row that starts on screen. */
   pinRef(fraction?: number): string | null;
+  /** The reader's own input, as a wheel event with no movement on the transcript. The page ends following
+   *  the latest message only on a scroll that comes with the reader's input, so a case that scripts "the
+   *  reader scrolls" by writing `scrollTop` calls this first. */
+  reader(): void;
   refId: string | null;
   /** The reference row's current top relative to the transcript's top edge. */
   refTop(): number | null;
@@ -245,6 +249,9 @@ export function installScrollRecorder(): ScrollLab {
       frames.length = 0;
       writes.length = 0;
       resizes.length = 0;
+    },
+    reader() {
+      transcript()?.dispatchEvent(new WheelEvent('wheel', { deltaY: 0, bubbles: true, cancelable: true }));
     },
     pinRef(fraction = 0.4) {
       const el = transcript();

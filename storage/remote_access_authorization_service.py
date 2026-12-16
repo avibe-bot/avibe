@@ -12,7 +12,8 @@ from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 
-from storage.db import get_cached_sqlite_engine
+from storage import loop_writers
+from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.models import remote_access_authorizations, state_meta
 
 INSTANCE_BINDING_STATE_META_KEY = "remote_access.instance_binding.v1"
@@ -32,6 +33,16 @@ INSTANCE_BINDING_LOCK_FILENAME = "remote-access-instance-binding.lock"
 REVOKED_BROWSER_SESSION_KEY_PREFIX = "remote_access.revoked_browser_session.v1:"
 
 
+@contextmanager
+def _begin_immediate_transaction(engine) -> Iterator[Any]:
+    """Open one SQLite write transaction with BEGIN IMMEDIATE before any read."""
+
+    with engine.begin() as conn:
+        loop_writers.mark_write_attempt(conn)
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        yield conn
+
+
 def store(
     *,
     reference: str,
@@ -45,22 +56,27 @@ def store(
 
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        conn.execute(
-            remote_access_authorizations.delete().where(
-                remote_access_authorizations.c.expires_at <= created_at
+    claims_json = json.dumps(dict(claims), separators=(",", ":"), sort_keys=True)
+
+    def _write() -> None:
+        with _begin_immediate_transaction(engine) as conn:
+            conn.execute(
+                remote_access_authorizations.delete().where(
+                    remote_access_authorizations.c.expires_at <= created_at
+                )
             )
-        )
-        conn.execute(
-            remote_access_authorizations.insert().values(
-                id=reference,
-                instance_id=instance_id,
-                subject=subject,
-                claims_json=json.dumps(dict(claims), separators=(",", ":"), sort_keys=True),
-                expires_at=expires_at,
-                created_at=created_at,
+            conn.execute(
+                remote_access_authorizations.insert().values(
+                    id=reference,
+                    instance_id=instance_id,
+                    subject=subject,
+                    claims_json=claims_json,
+                    expires_at=expires_at,
+                    created_at=created_at,
+                )
             )
-        )
+
+    retry_sqlite_write(_write)
 
 
 def _decode_claims(value: Any) -> dict[str, Any] | None:
@@ -185,113 +201,155 @@ def upsert_scoped(
     from storage.importer import ensure_sqlite_state
 
     ensure_sqlite_state()
-    reference = reference or secrets.token_urlsafe(24)
-    values = {
-        "id": reference,
-        "instance_id": instance_id,
-        "subject": subject,
-        "email": email,
-        "scope_kind": scope_kind,
-        "scope_ref": scope_ref,
-        "authorization_state": authorization_state,
-        "claims_json": json.dumps(dict(claims), separators=(",", ":"), sort_keys=True),
-        "expires_at": None,
-        "created_at": updated_at,
-        "last_checked_at": last_checked_at,
-        "updated_at": updated_at,
-    }
+    initial_reference = reference or secrets.token_urlsafe(24)
+    claims_json = json.dumps(dict(claims), separators=(",", ":"), sort_keys=True)
     engine = get_cached_sqlite_engine()
-    # Compare and write share one SQLite writer transaction: that is the
-    # cross-process CAS for authorization rows (C2). Generation is monotonic
-    # so a peer completing a transition after we captured expected_generation
-    # is still refused here.
-    with engine.begin() as conn:
-        if expected_binding_generation is not None:
-            live = _load_binding_state_from_connection(conn)
-            live_generation = int((live or {}).get("generation") or 0)
-            live_state = (live or {}).get("state")
-            if live_generation > int(expected_binding_generation) or (
-                live_state == INSTANCE_BINDING_STATE_RECONCILING
-            ):
-                raise InstanceBindingChangedError("instance_binding_changed")
-        existing_scope_reference = conn.execute(
-            select(remote_access_authorizations.c.id)
-            .where(remote_access_authorizations.c.instance_id == instance_id)
-            .where(remote_access_authorizations.c.subject == subject)
-            .where(remote_access_authorizations.c.scope_kind == scope_kind)
-            .where(remote_access_authorizations.c.scope_ref == scope_ref)
-        ).scalar_one_or_none()
-        if existing_scope_reference is not None:
-            conn.execute(
-                update(remote_access_authorizations)
-                .where(remote_access_authorizations.c.id == existing_scope_reference)
-                .values(
-                    email=email,
-                    authorization_state=authorization_state,
-                    claims_json=values["claims_json"],
-                    expires_at=None,
-                    last_checked_at=last_checked_at,
-                    updated_at=updated_at,
+
+    def _write() -> str:
+        candidate_reference = initial_reference
+        values = {
+            "id": candidate_reference,
+            "instance_id": instance_id,
+            "subject": subject,
+            "email": email,
+            "scope_kind": scope_kind,
+            "scope_ref": scope_ref,
+            "authorization_state": authorization_state,
+            "claims_json": claims_json,
+            "expires_at": None,
+            "created_at": updated_at,
+            "last_checked_at": last_checked_at,
+            "updated_at": updated_at,
+        }
+        # Compare and write share one SQLite writer transaction: that is the
+        # cross-process CAS for authorization rows (C2). Generation is monotonic
+        # so a peer completing a transition after we captured expected_generation
+        # is still refused here.
+        with _begin_immediate_transaction(engine) as conn:
+            if expected_binding_generation is not None:
+                live = _load_binding_state_from_connection(conn)
+                live_generation = int((live or {}).get("generation") or 0)
+                live_state = (live or {}).get("state")
+                if live_generation > int(expected_binding_generation) or (
+                    live_state == INSTANCE_BINDING_STATE_RECONCILING
+                ):
+                    raise InstanceBindingChangedError("instance_binding_changed")
+            existing_scope_reference = conn.execute(
+                select(remote_access_authorizations.c.id)
+                .where(remote_access_authorizations.c.instance_id == instance_id)
+                .where(remote_access_authorizations.c.subject == subject)
+                .where(remote_access_authorizations.c.scope_kind == scope_kind)
+                .where(remote_access_authorizations.c.scope_ref == scope_ref)
+            ).scalar_one_or_none()
+            if existing_scope_reference is not None:
+                conn.execute(
+                    update(remote_access_authorizations)
+                    .where(remote_access_authorizations.c.id == existing_scope_reference)
+                    .values(
+                        email=email,
+                        authorization_state=authorization_state,
+                        claims_json=claims_json,
+                        expires_at=None,
+                        last_checked_at=last_checked_at,
+                        updated_at=updated_at,
+                    )
                 )
-            )
-            return str(existing_scope_reference)
+                return str(existing_scope_reference)
 
-        # A released cookie may still point at a random-reference row. Promote
-        # that exact row on its first successful refresh so the cookie remains
-        # valid and the new durable scope does not collide with its primary key.
-        legacy_reference = conn.execute(
-            select(
-                remote_access_authorizations.c.instance_id,
-                remote_access_authorizations.c.subject,
-                remote_access_authorizations.c.scope_kind,
-            ).where(remote_access_authorizations.c.id == reference)
-        ).one_or_none()
-        if (
-            legacy_reference is not None
-            and legacy_reference.instance_id == instance_id
-            and legacy_reference.subject == subject
-            and legacy_reference.scope_kind is None
-        ):
-            conn.execute(
-                update(remote_access_authorizations)
-                .where(remote_access_authorizations.c.id == reference)
-                .values(**{key: value for key, value in values.items() if key != "id"})
-            )
-            return reference
-        if legacy_reference is not None:
-            reference = secrets.token_urlsafe(24)
-            values["id"] = reference
+            # A released cookie may still point at a random-reference row. Promote
+            # that exact row on its first successful refresh so the cookie remains
+            # valid and the new durable scope does not collide with its primary key.
+            legacy_reference = conn.execute(
+                select(
+                    remote_access_authorizations.c.instance_id,
+                    remote_access_authorizations.c.subject,
+                    remote_access_authorizations.c.scope_kind,
+                ).where(remote_access_authorizations.c.id == candidate_reference)
+            ).one_or_none()
+            if (
+                legacy_reference is not None
+                and legacy_reference.instance_id == instance_id
+                and legacy_reference.subject == subject
+                and legacy_reference.scope_kind is None
+            ):
+                conn.execute(
+                    update(remote_access_authorizations)
+                    .where(remote_access_authorizations.c.id == candidate_reference)
+                    .values(**{key: value for key, value in values.items() if key != "id"})
+                )
+                return candidate_reference
+            if legacy_reference is not None:
+                candidate_reference = secrets.token_urlsafe(24)
+                values["id"] = candidate_reference
 
-        statement = sqlite_insert(remote_access_authorizations).values(**values)
-        statement = statement.on_conflict_do_update(
-            index_elements=[
-                remote_access_authorizations.c.instance_id,
-                remote_access_authorizations.c.subject,
-                remote_access_authorizations.c.scope_kind,
-                remote_access_authorizations.c.scope_ref,
-            ],
-            index_where=and_(
-                remote_access_authorizations.c.scope_kind.is_not(None),
-                remote_access_authorizations.c.scope_ref.is_not(None),
-            ),
-            set_={
-                "email": email,
-                "authorization_state": authorization_state,
-                "claims_json": values["claims_json"],
-                "expires_at": None,
-                "last_checked_at": last_checked_at,
-                "updated_at": updated_at,
-            },
+            statement = sqlite_insert(remote_access_authorizations).values(**values)
+            statement = statement.on_conflict_do_update(
+                index_elements=[
+                    remote_access_authorizations.c.instance_id,
+                    remote_access_authorizations.c.subject,
+                    remote_access_authorizations.c.scope_kind,
+                    remote_access_authorizations.c.scope_ref,
+                ],
+                index_where=and_(
+                    remote_access_authorizations.c.scope_kind.is_not(None),
+                    remote_access_authorizations.c.scope_ref.is_not(None),
+                ),
+                set_={
+                    "email": email,
+                    "authorization_state": authorization_state,
+                    "claims_json": claims_json,
+                    "expires_at": None,
+                    "last_checked_at": last_checked_at,
+                    "updated_at": updated_at,
+                },
+            )
+            conn.execute(statement)
+            stored_reference = conn.execute(
+                select(remote_access_authorizations.c.id)
+                .where(remote_access_authorizations.c.instance_id == instance_id)
+                .where(remote_access_authorizations.c.subject == subject)
+                .where(remote_access_authorizations.c.scope_kind == scope_kind)
+                .where(remote_access_authorizations.c.scope_ref == scope_ref)
+            ).scalar_one()
+        return str(stored_reference)
+
+    return retry_sqlite_write(_write)
+
+
+def _needs_checked_at_update(value: Any, checked_at: int) -> bool:
+    return not isinstance(value, int) or isinstance(value, bool) or value != checked_at
+
+
+def _matching_revision_rows(
+    conn,
+    *,
+    instance_id: str,
+    authorization_revision: int,
+    checked_at: int,
+) -> tuple[list[str], list[str]]:
+    rows = conn.execute(
+        select(
+            remote_access_authorizations.c.id,
+            remote_access_authorizations.c.claims_json,
+            remote_access_authorizations.c.last_checked_at,
+            remote_access_authorizations.c.updated_at,
         )
-        conn.execute(statement)
-        stored_reference = conn.execute(
-            select(remote_access_authorizations.c.id)
-            .where(remote_access_authorizations.c.instance_id == instance_id)
-            .where(remote_access_authorizations.c.subject == subject)
-            .where(remote_access_authorizations.c.scope_kind == scope_kind)
-            .where(remote_access_authorizations.c.scope_ref == scope_ref)
-        ).scalar_one()
-    return str(stored_reference)
+        .where(remote_access_authorizations.c.instance_id == instance_id)
+        .where(remote_access_authorizations.c.scope_kind.is_not(None))
+        .where(remote_access_authorizations.c.authorization_state == "current")
+    ).all()
+    matching_ids: list[str] = []
+    update_ids: list[str] = []
+    for row in rows:
+        claims = _decode_claims(row.claims_json)
+        revision = claims.get("vibe_instance_authorization_revision") if claims else None
+        if isinstance(revision, int) and not isinstance(revision, bool) and revision == authorization_revision:
+            matching_ids.append(row.id)
+            if _needs_checked_at_update(row.last_checked_at, checked_at) or _needs_checked_at_update(
+                row.updated_at, checked_at
+            ):
+                update_ids.append(row.id)
+    return matching_ids, update_ids
 
 
 def mark_matching_revision_checked(
@@ -303,30 +361,41 @@ def mark_matching_revision_checked(
     """Extend outage grace only for contexts matching a fresh device watermark."""
 
     engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        rows = conn.execute(
-            select(
-                remote_access_authorizations.c.id,
-                remote_access_authorizations.c.claims_json,
-            )
-            .where(remote_access_authorizations.c.instance_id == instance_id)
-            .where(remote_access_authorizations.c.scope_kind.is_not(None))
-            .where(remote_access_authorizations.c.authorization_state == "current")
-        ).all()
-        matching_ids = []
-        for row in rows:
-            claims = _decode_claims(row.claims_json)
-            revision = claims.get("vibe_instance_authorization_revision") if claims else None
-            if isinstance(revision, int) and not isinstance(revision, bool) and revision == authorization_revision:
-                matching_ids.append(row.id)
-        if not matching_ids:
-            return 0
-        result = conn.execute(
-            update(remote_access_authorizations)
-            .where(remote_access_authorizations.c.id.in_(matching_ids))
-            .values(last_checked_at=checked_at, updated_at=checked_at)
+    with engine.connect() as conn:
+        matching_ids, update_ids = _matching_revision_rows(
+            conn,
+            instance_id=instance_id,
+            authorization_revision=authorization_revision,
+            checked_at=checked_at,
         )
-    return int(result.rowcount or 0)
+    if not matching_ids:
+        return 0
+    if not update_ids:
+        return len(matching_ids)
+
+    def _write() -> int:
+        with _begin_immediate_transaction(engine) as conn:
+            locked_matching_ids, locked_update_ids = _matching_revision_rows(
+                conn,
+                instance_id=instance_id,
+                authorization_revision=authorization_revision,
+                checked_at=checked_at,
+            )
+            if not locked_matching_ids:
+                return 0
+            if not locked_update_ids:
+                return len(locked_matching_ids)
+            conn.execute(
+                update(remote_access_authorizations)
+                .where(remote_access_authorizations.c.id.in_(locked_update_ids))
+                .values(
+                    last_checked_at=checked_at,
+                    updated_at=checked_at,
+                )
+            )
+            return len(locked_matching_ids)
+
+    return retry_sqlite_write(_write)
 
 
 def revoke_browser_session(session_id: str, *, expires_at: int, now: int) -> bool:
@@ -335,10 +404,14 @@ def revoke_browser_session(session_id: str, *, expires_at: int, now: int) -> boo
 
     _ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE")
-        pending = device_registry.revoke_sid(conn, session_id, expires_at, now)
-        device_registry.prune(conn, now)
+
+    def _write():
+        with _begin_immediate_transaction(engine) as conn:
+            pending = device_registry.revoke_sid(conn, session_id, expires_at, now)
+            device_registry.prune(conn, now)
+            return pending
+
+    pending = retry_sqlite_write(_write)
     return device_health_registry.finish_pending(engine, pending)
 
 
@@ -397,13 +470,17 @@ def live_authority_rows(conn, identity: Mapping[str, Any], now: int):
 
 def delete_for_instance(instance_id: str) -> int:
     engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        result = conn.execute(
-            remote_access_authorizations.delete().where(
-                remote_access_authorizations.c.instance_id == instance_id
+
+    def _write() -> int:
+        with _begin_immediate_transaction(engine) as conn:
+            result = conn.execute(
+                remote_access_authorizations.delete().where(
+                    remote_access_authorizations.c.instance_id == instance_id
+                )
             )
-        )
-    return int(result.rowcount or 0)
+            return int(result.rowcount or 0)
+
+    return retry_sqlite_write(_write)
 
 
 def _decode_binding_state(value: Any) -> dict[str, Any] | None:
@@ -637,12 +714,16 @@ def begin_instance_binding_transition(
     _ensure_sqlite_state()
     with _binding_file_lock():
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
-            return _begin_instance_binding_transition_locked(
-                conn,
-                instance_id=instance_id,
-                instance_kind=instance_kind,
-            )
+
+        def _write() -> dict[str, Any]:
+            with _begin_immediate_transaction(engine) as conn:
+                return _begin_instance_binding_transition_locked(
+                    conn,
+                    instance_id=instance_id,
+                    instance_kind=instance_kind,
+                )
+
+        return retry_sqlite_write(_write)
 
 
 def _invalidate_instance_binding_authorizations_locked(
@@ -682,13 +763,17 @@ def invalidate_instance_binding_authorizations(
     _ensure_sqlite_state()
     with _binding_file_lock():
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
-            return _invalidate_instance_binding_authorizations_locked(
-                conn,
-                instance_id=instance_id,
-                previous_instance_id=previous_instance_id,
-                keep_reference_for_revalidation=keep_reference_for_revalidation,
-            )
+
+        def _write() -> int:
+            with _begin_immediate_transaction(engine) as conn:
+                return _invalidate_instance_binding_authorizations_locked(
+                    conn,
+                    instance_id=instance_id,
+                    previous_instance_id=previous_instance_id,
+                    keep_reference_for_revalidation=keep_reference_for_revalidation,
+                )
+
+        return retry_sqlite_write(_write)
 
 
 def _complete_instance_binding_transition_locked(
@@ -733,13 +818,17 @@ def complete_instance_binding_transition(
     _ensure_sqlite_state()
     with _binding_file_lock():
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
-            return _complete_instance_binding_transition_locked(
-                conn,
-                instance_id=instance_id,
-                instance_kind=instance_kind,
-                generation=generation,
-            )
+
+        def _write() -> bool:
+            with _begin_immediate_transaction(engine) as conn:
+                return _complete_instance_binding_transition_locked(
+                    conn,
+                    instance_id=instance_id,
+                    instance_kind=instance_kind,
+                    generation=generation,
+                )
+
+        return retry_sqlite_write(_write)
 
 
 def reconcile_instance_binding(
@@ -793,33 +882,36 @@ def _reconcile_instance_binding_locked(
     reconcile: Callable[[], Any] | None,
     previous_instance_id: str | None,
 ) -> dict[str, Any]:
-    with engine.begin() as conn:
-        transition = _begin_instance_binding_transition_locked(
-            conn,
-            instance_id=instance_id,
-            instance_kind=instance_kind,
-        )
-        previous = transition.get("previous")
-        previous_id = previous.get("instance_id") if isinstance(previous, Mapping) else None
-        if previous_instance_id and previous_instance_id != instance_id:
-            previous_id = previous_instance_id
-        invalidated = (
-            _invalidate_instance_binding_authorizations_locked(
+    def _begin_and_invalidate() -> tuple[dict[str, Any], int]:
+        with _begin_immediate_transaction(engine) as conn:
+            transition = _begin_instance_binding_transition_locked(
                 conn,
                 instance_id=instance_id,
-                previous_instance_id=previous_id,
+                instance_kind=instance_kind,
             )
-            if transition["changed"]
-            else 0
-        )
+            previous = transition.get("previous")
+            previous_id = previous.get("instance_id") if isinstance(previous, Mapping) else None
+            if previous_instance_id and previous_instance_id != instance_id:
+                previous_id = previous_instance_id
+            invalidated = (
+                _invalidate_instance_binding_authorizations_locked(
+                    conn,
+                    instance_id=instance_id,
+                    previous_instance_id=previous_id,
+                )
+                if transition["changed"]
+                else 0
+            )
+            return transition, invalidated
 
-        if not transition["changed"]:
-            return {
-                **transition,
-                "ok": True,
-                "ready": True,
-                "invalidated": 0,
-            }
+    transition, invalidated = retry_sqlite_write(_begin_and_invalidate)
+    if not transition["changed"]:
+        return {
+            **transition,
+            "ok": True,
+            "ready": True,
+            "invalidated": 0,
+        }
 
     try:
         if reconcile is not None:
@@ -837,21 +929,24 @@ def _reconcile_instance_binding_locked(
         # A supported legacy no-kind pairing must stay USABLE: publish the
         # durable pending_kind state instead of parking in fail-closed
         # reconciling. A later authoritative backfill runs a new transition.
-        with engine.begin() as conn:
-            existing = _load_binding_state_from_connection(conn)
-            if (
-                existing is not None
-                and existing["state"] == INSTANCE_BINDING_STATE_RECONCILING
-                and existing["instance_id"] == instance_id
-                and existing["generation"] == int(transition["generation"])
-            ):
-                payload, now = _binding_payload(
-                    state=INSTANCE_BINDING_STATE_PENDING_KIND,
-                    instance_id=instance_id,
-                    instance_kind=None,
-                    generation=transition["generation"],
-                )
-                _write_binding_state(conn, payload, now)
+        def _publish_pending_kind() -> None:
+            with _begin_immediate_transaction(engine) as conn:
+                existing = _load_binding_state_from_connection(conn)
+                if (
+                    existing is not None
+                    and existing["state"] == INSTANCE_BINDING_STATE_RECONCILING
+                    and existing["instance_id"] == instance_id
+                    and existing["generation"] == int(transition["generation"])
+                ):
+                    payload, now = _binding_payload(
+                        state=INSTANCE_BINDING_STATE_PENDING_KIND,
+                        instance_id=instance_id,
+                        instance_kind=None,
+                        generation=transition["generation"],
+                    )
+                    _write_binding_state(conn, payload, now)
+
+        retry_sqlite_write(_publish_pending_kind)
         return {
             **transition,
             "ok": True,
@@ -860,13 +955,16 @@ def _reconcile_instance_binding_locked(
             "pending": True,
         }
 
-    with engine.begin() as conn:
-        completed = _complete_instance_binding_transition_locked(
-            conn,
-            instance_id=instance_id,
-            instance_kind=instance_kind,
-            generation=transition["generation"],
-        )
+    def _complete() -> bool:
+        with _begin_immediate_transaction(engine) as conn:
+            return _complete_instance_binding_transition_locked(
+                conn,
+                instance_id=instance_id,
+                instance_kind=instance_kind,
+                generation=transition["generation"],
+            )
+
+    completed = retry_sqlite_write(_complete)
     if not completed:
         return {
             **transition,
@@ -931,8 +1029,12 @@ def _bootstrap_deferred_migration() -> None:
 
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
-    with engine.begin() as connection:
-        result = migrate_legacy_deferred_resource_contexts(connection)
+
+    def _write() -> dict[str, Any]:
+        with _begin_immediate_transaction(engine) as connection:
+            return migrate_legacy_deferred_resource_contexts(connection)
+
+    result = retry_sqlite_write(_write)
     if result.get(RESOURCE_BINDING_STATUS_KEY) == RESOURCE_BINDING_STATE_UNAVAILABLE:
         raise RuntimeError("legacy_deferred_context_provenance_unavailable")
 

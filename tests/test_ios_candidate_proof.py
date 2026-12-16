@@ -738,6 +738,10 @@ def test_end_to_end_consumers_verify_real_github_api_http_redirect_and_zip(
     monkeypatch.setattr(dt_release.subprocess, "check_output", lambda *args, **kwargs: SOURCE_SHA + "\n")
     monkeypatch.setattr(dt_release, "qualified_run", stop_after_backstop)
     monkeypatch.setenv("GH_TOKEN", "secret-token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/master")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_SHA", SOURCE_SHA)
     import tomllib
 
     crate_version = tomllib.loads((ROOT / "direct-transport/Cargo.toml").read_text())["package"]["version"]

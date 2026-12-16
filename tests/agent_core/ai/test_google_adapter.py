@@ -122,8 +122,10 @@ async def test_the_request_is_native_gemini_at_the_stream_endpoint() -> None:
 @pytest.mark.parametrize(
     ("model", "effort", "thinking"),
     [
-        ("models/gemini-4-hydrogen", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
-        ("gemini-4-neon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        ("models/gemini-4-hydrogen", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("models/gemini-4-hydrogen", "max", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("gemini-4-neon", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("gemini-4-neon", "max", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
         ("gemini-4-neon", None, {"includeThoughts": True}),
         ("models/gemini-4-carbon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-3.8-flash", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),

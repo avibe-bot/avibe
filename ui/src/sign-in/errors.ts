@@ -17,6 +17,10 @@ export type SignInErrorKey =
   | 'mobileApp.twoFactor.recoveryInvalid'
   | 'mobileApp.twoFactor.rateLimited'
   | 'mobileApp.errors.network'
+  | 'mobileApp.errors.resultUncertain'
+  | 'mobileApp.errors.resumeAccountMismatch'
+  | 'mobileApp.errors.requestNewCode'
+  | 'mobileApp.errors.enterNewFactor'
   | 'mobileApp.errors.localRecords'
   | ProviderErrorKey
   | PasskeySignInErrorKey;

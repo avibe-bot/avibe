@@ -119,7 +119,7 @@ def test_native_repair_never_uses_bad_cli_in_bootstrap(native_case, hang, mislea
     c = native_case
     old_cli(c, hang=hang, misleading=misleading)
     original_env = dict(c["env"])
-    result = api.install_agent("opencode")
+    result = api.install_agent("opencode", version="1.2.15", restore=True)
     assert result["ok"] is True, result
     assert c["old"].exists(), c["observations"]
     assert c["old"].read_text().splitlines() == ["version probe"]  # initial bounded detection only
@@ -141,7 +141,7 @@ def test_remaining_resolution_refuses_before_network_or_other_cli(native_case, a
     else:
         executable(other / "opencode", f'from pathlib import Path\nPath({str(marker)!r}).touch()\nprint("1.2.15")\n')
     c["env"]["PATH"] = str(other) + os.pathsep + c["env"]["PATH"]
-    result = api.install_agent("opencode")
+    result = api.install_agent("opencode", version="1.2.15", restore=True)
     assert result["ok"] is False and result["code"] == "repair_path_conflict"
     assert c["old"].exists(), c["observations"]
     assert c["old"].read_text().splitlines() == ["version probe"]
@@ -160,7 +160,7 @@ def test_negative_control_vendor_skips_bad_target_for_other_matching_version(nat
     subprocess.run(["/bin/bash", str(c["script"])], env=c["env"], check=True, timeout=5)
     assert marker.exists() and c["target"].read_bytes() == before
     marker.unlink()
-    result = api.install_agent("opencode")
+    result = api.install_agent("opencode", version="1.2.15", restore=True)
     assert result["code"] == "repair_path_conflict" and not marker.exists() and not c["network"].exists()
 
 
@@ -172,7 +172,7 @@ def test_startup_hooks_and_imported_functions_cannot_restore_bad_cli(native_case
     hook.write_text(f"touch {shlex.quote(str(marker))}\nexport PATH={shlex.quote(str(c['target'].parent))}:$PATH\n")
     c["env"].update(BASH_ENV=str(hook), ENV=str(hook))
     c["env"]["BASH_FUNC_opencode%%"] = f"() {{ touch {shlex.quote(str(marker))}; echo 1.2.15; }}"
-    result = api.install_agent("opencode")
+    result = api.install_agent("opencode", version="1.2.15", restore=True)
     assert result["ok"] and not marker.exists()
     assert c["old"].exists(), c["observations"]
     assert c["old"].read_text().splitlines() == ["version probe"]
@@ -230,6 +230,7 @@ def test_npm_provenance_preserves_global_prefix(tmp_path, backend, package):
     [
         ("claude", "@anthropic-ai/claude-code", "2.1.34 (Claude Code)"),
         ("opencode", "opencode-ai", "1.2.15"),
+        ("opencode", "@opencode/cli", "opencode v2.5.1"),
     ],
 )
 # A repair can pin the release an unattended upgrade replaced (core.update_checker).
@@ -238,6 +239,8 @@ def test_broken_npm_cli_is_repaired_by_its_prefix_not_self_update(
     native_case, monkeypatch, backend, package, version_output, repair_version
 ):
     c = native_case
+    if repair_version and package == "@opencode/cli":
+        repair_version = "2.5.1"
     prefix = c["home"] / "owned npm prefix"
     pkg = prefix / "lib/node_modules" / package
     pkg.mkdir(parents=True)
@@ -251,6 +254,8 @@ def test_broken_npm_cli_is_repaired_by_its_prefix_not_self_update(
     alias.parent.mkdir()
     alias.symlink_to(target)
     calls = c["home"] / "npm-args.json"
+    if backend == "opencode" and repair_version:
+        version_output = repair_version
     replacement = "#!" + sys.executable + "\nprint(" + repr(version_output) + ")\n"
     npm = executable(
         c["tools"] / "npm",
@@ -783,3 +788,133 @@ def test_codex_homebrew_upgrade_readback_rechecks_identity(tmp_path, monkeypatch
         readback_validator=lambda path: api._homebrew_codex_target(str(brew), path) == str(launcher),
     )
     assert not result["ok"] and result["code"] == "cli_readback_failed" and persisted == []
+
+
+def test_opencode_unknown_native_series_is_preserved(native_case):
+    c = native_case
+    old_cli(c)
+    original = c["target"].read_bytes()
+    result = api.install_agent("opencode")
+    assert not result["ok"] and result["code"] == "repair_source_unknown"
+    assert not c["network"].exists() and c["target"].read_bytes() == original
+
+
+@pytest.mark.parametrize("current,target", [("1.19.6", "2.5.1"), ("2.5.0", "2.5.1")])
+def test_opencode_unattended_pin_cannot_cross_major_or_accept_noop(native_case, current, target):
+    c = native_case
+    executable(
+        c["target"],
+        f'import sys\nfrom pathlib import Path\nif sys.argv[1] == "--version": print({current!r})\nelse: Path({str(c["old"])!r}).write_text(" ".join(sys.argv[1:]))\n',
+    )
+    result = api.install_agent("opencode", version=target)
+    assert not result["ok"] and not c["persist"]
+    if current.startswith("1."):
+        assert not c["old"].exists()
+    else:
+        assert c["old"].read_text() == "upgrade 2.5.1 --method curl"
+
+
+@pytest.mark.parametrize("after", ["1.19.6", "2.5.1"])
+def test_opencode_manual_major_requires_selected_path_to_reach_offer(native_case, after):
+    c = native_case
+    replacement = f'#!{sys.executable}\nprint("opencode v{after}")\n'
+    executable(
+        c["target"],
+        f"""import sys
+from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print('1.19.6')
+elif sys.argv[1:] == ['upgrade', '--major', '--method', 'curl']:
+    Path(__file__).write_text({replacement!r})
+""",
+    )
+    result = api.install_agent("opencode", upgrade={"from": "1.19.6", "to": "2.5.1"})
+    assert result["detection"]["version"] == after
+    assert result["ok"] == (after == "2.5.1")
+    if not result["ok"]:
+        assert result["code"] == "version_mismatch" and not c["persist"]
+
+
+def test_opencode_unattended_pin_refuses_brew_without_running_cli(native_case, monkeypatch):
+    c = native_case
+    cli = executable(
+        c["home"] / "Cellar/opencode/1.18.0/bin/opencode",
+        f'import sys\nfrom pathlib import Path\nif sys.argv[1:] == ["--version"]: print("1.18.0")\nelse: Path({str(c["old"])!r}).write_text(" ".join(sys.argv[1:]))\n',
+    )
+    monkeypatch.setattr(api, "_configured_agent_cli_path", lambda _name: str(cli))
+    monkeypatch.setattr(api, "resolve_cli_path", lambda binary, **_: str(cli) if binary == str(cli) else None)
+    assert api.opencode_auto_update_target({
+        "status": "ok",
+        "current_version": "1.18.0",
+        "resolved_path": str(cli),
+        "latest_version": "2.5.1",
+    }) is None
+    result = api.install_agent("opencode", version="1.19.6")
+    assert not result["ok"] and result["code"] == "pinned_version_unsupported"
+    assert not c["old"].exists() and not c["persist"]
+
+
+@pytest.mark.parametrize(
+    "source_kind,from_version,to_version,after,expect_ok",
+    [
+        ("npm", "1.19.6", "2.5.1", "2.5.2", True),
+        ("brew", "1.19.6", "2.5.1", "2.5.0", True),
+        ("brew", "1.19.6", "2.5.1", "1.19.6", False),
+        ("brew", "2.5.0", "2.5.1", "2.5.2", True),
+        ("brew", "2.5.0", "2.5.1", "2.5.0", False),
+    ],
+)
+def test_opencode_manual_upgrade_accepts_unpinned_drift_and_rejects_noop(
+    native_case, monkeypatch, source_kind, from_version, to_version, after, expect_ok
+):
+    c = native_case
+    if source_kind == "npm":
+        prefix = c["home"] / "owned-npm-prefix"
+        pkg = prefix / "lib/node_modules/opencode-ai"
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"name": "opencode-ai"}))
+        target = executable(pkg / "bin/opencode", "")
+        cli = prefix / "bin/opencode"
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cli.symlink_to(target)
+    else:
+        cli = c["home"] / "Cellar/opencode" / from_version / "bin/opencode"
+        target = cli
+    replacement = f'#!{sys.executable}\nprint("opencode v{after}")\n'
+    executable(
+        target,
+        f"""import sys
+from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print({from_version!r})
+elif sys.argv[1] == 'upgrade':
+    Path(__file__).write_text({replacement!r})
+""",
+    )
+    monkeypatch.setattr(api, "_configured_agent_cli_path", lambda _name: str(cli))
+    monkeypatch.setattr(api, "resolve_cli_path", lambda binary, **_: str(cli) if binary == str(cli) else None)
+    result = api.install_agent("opencode", upgrade={"from": from_version, "to": to_version})
+    assert result["detection"]["version"] == after
+    assert result["ok"] is expect_ok
+    if expect_ok:
+        assert c["persist"] == [("opencode", str(cli))]
+    else:
+        assert result["code"] == "version_mismatch" and not c["persist"]
+
+
+def test_opencode_prerelease_restore_is_accepted(native_case):
+    c = native_case
+    old_cli(c)
+    c["script"].write_text(r"""set -euo pipefail
+specific_version=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--version" ]]; then specific_version="$2"; shift 2; else shift; fi
+done
+mkdir -p "$HOME/.opencode/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$specific_version" > "$HOME/.opencode/bin/opencode"
+chmod 755 "$HOME/.opencode/bin/opencode"
+""")
+    result = api.install_agent("opencode", version="1.19.6-beta.1", restore=True)
+    assert result["ok"], result
+    assert result["detection"]["version"] == "1.19.6-beta.1"
+    assert c["persist"] == [("opencode", str(c["target"]))]

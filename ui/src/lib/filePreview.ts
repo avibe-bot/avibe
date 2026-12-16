@@ -299,16 +299,4 @@ export function codeLanguage(name: string, serverExt?: string | null): string {
   return SOURCE_LANG[ext] || CODE_LANG[ext] || NAME_LANG[b] || 'text';
 }
 
-// Human byte size. Shared with FileCard so the card label and the viewer header
-// format sizes identically.
-export function formatBytes(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return '';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let value = bytes;
-  let i = 0;
-  while (value >= 1024 && i < units.length - 1) {
-    value /= 1024;
-    i += 1;
-  }
-  return `${value >= 10 || i === 0 ? Math.round(value) : value.toFixed(1)} ${units[i]}`;
-}
+export { formatBytes } from './formatBytes';

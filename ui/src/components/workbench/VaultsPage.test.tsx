@@ -52,6 +52,9 @@ const standardRevealSandboxOverride = vi.hoisted(() => ({
   client: null as { authorizeStandardReveal: ReturnType<typeof vi.fn> } | null,
 }));
 const upgradeStandardSecret = vi.hoisted(() => vi.fn());
+const stageStandardKeyUpgrade = vi.hoisted(() => vi.fn());
+const verifyAndCommitStandardKeyUpgrade = vi.hoisted(() => vi.fn());
+const cancelStandardKeyUpgrade = vi.hoisted(() => vi.fn());
 const useVaultSandboxWarm = vi.hoisted(() => vi.fn((_enabled: boolean) => true));
 const remoteOwner = {
   remote: true,
@@ -106,6 +109,9 @@ vi.mock('../../lib/vaultSandboxClient', async (loadOriginal) => {
 vi.mock('../../lib/vaultStandardUpgrade', async (loadOriginal) => ({
   ...await loadOriginal<typeof import('../../lib/vaultStandardUpgrade')>(),
   upgradeStandardSecret: (...args: unknown[]) => upgradeStandardSecret(...args),
+  stageStandardKeyUpgrade: (...args: unknown[]) => stageStandardKeyUpgrade(...args),
+  verifyAndCommitStandardKeyUpgrade: (...args: unknown[]) => verifyAndCommitStandardKeyUpgrade(...args),
+  cancelStandardKeyUpgrade: (...args: unknown[]) => cancelStandardKeyUpgrade(...args),
 }));
 
 const testI18n = createInstance();
@@ -1284,40 +1290,143 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
     await waitFor(() => expect(upgradeStandardSecret).toHaveBeenCalledOnce());
   }
 
-  function listedProtectedAfterLostAnswer() {
+  function listedProtectedAfterLostAnswer(walCleanupPending = false) {
     // The list loaded as Standard; the re-read after the lost answer shows it committed.
     upgradeStandardSecret.mockImplementation(async () => {
-      api.listVaultSecrets.mockResolvedValue({ secrets: [{ ...standardSecret, protection: 'protected' }] });
+      api.listVaultSecrets.mockResolvedValue({
+        secrets: [{
+          ...standardSecret,
+          protection: 'protected',
+          ...(walCleanupPending ? { wal_cleanup_pending: true } : {}),
+        }],
+      });
       return { ok: false, reason: 'commit_uncertain' };
     });
   }
 
-  it('finishes as an ordinary success when the re-read shows Protected and the Standard copy is verified gone', async () => {
-    listedProtectedAfterLostAnswer();
-    api.cleanupVaultStandardUpgradeWal.mockResolvedValue({ ok: true, wal_checkpoint_completed: true, verified_standard_removed: true });
+  it('finishes as an ordinary success when the re-read shows Protected without pending WAL cleanup', async () => {
+    listedProtectedAfterLostAnswer(false);
     await moveToProtected();
 
     await waitFor(() => expect(showToast).toHaveBeenCalledWith(
       `${standardSecret.name} moved to Protected`,
       'success',
     ));
-    expect(api.cleanupVaultStandardUpgradeWal).toHaveBeenCalledWith(standardSecret.name);
+    expect(api.cleanupVaultStandardUpgradeWal).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it.each([
-    ['says the Standard copy is not verified gone', () => api.cleanupVaultStandardUpgradeWal.mockResolvedValue({ ok: true, wal_checkpoint_completed: true, verified_standard_removed: false })],
-    ['fails', () => api.cleanupVaultStandardUpgradeWal.mockRejectedValue(new Error('offline'))],
-  ])('keeps the cleanup-incomplete dialog with Retry cleanup when the re-read shows Protected and cleanup %s', async (_name, answer) => {
-    listedProtectedAfterLostAnswer();
-    answer();
+  it('shows the calm WAL-cleanup end-state dialog with Done only when the re-read shows wal_cleanup_pending', async () => {
+    listedProtectedAfterLostAnswer(true);
     await moveToProtected();
 
-    expect(await screen.findByRole('button', { name: en.vaults.standardUpgrade.retryCleanup })).toBeTruthy();
-    expect(screen.getByRole('dialog')).toBeTruthy();
+    const dialog = await screen.findByRole('dialog');
+    const status = within(dialog).getByRole('status');
+    expect(status.textContent).toBe(en.vaults.standardUpgrade.walCleanupPending);
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+    expect(within(dialog).getByRole('button', { name: en.common.done })).toBeTruthy();
+    expect(within(dialog).queryByRole('button', { name: /retry/i })).toBeNull();
+    expect(api.cleanupVaultStandardUpgradeWal).not.toHaveBeenCalled();
     expect(showToast).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: en.common.done }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
+
+  it.each([
+    { lang: 'en' as const, copy: en },
+    { lang: 'zh' as const, copy: zh },
+  ])(
+    'shows the calm end-state dialog when commit returns walCleanupPending: true ($lang)',
+    async ({ lang, copy }) => {
+      await testI18n.changeLanguage(lang);
+      const protectedPending: VaultSecret = {
+        ...standardSecret,
+        protection: 'protected',
+        wal_cleanup_pending: true,
+      };
+      upgradeStandardSecret.mockImplementation(async () => {
+        api.listVaultSecrets.mockResolvedValue({ secrets: [protectedPending] });
+        return { ok: true, secret: protectedPending, verifiedStandardRemoved: false, walCleanupPending: true };
+      });
+
+      await moveToProtected(lang);
+
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('status').textContent).toBe(copy.vaults.standardUpgrade.walCleanupPending);
+      expect(within(dialog).queryByRole('alert')).toBeNull();
+      expect(within(dialog).getByRole('button', { name: copy.common.done })).toBeTruthy();
+      expect(within(dialog).queryByRole('button', { name: /retry|重试/i })).toBeNull();
+      expect(dialog.textContent ?? '').not.toMatch(/restart|重启/i);
+      expect(api.cleanupVaultStandardUpgradeWal).not.toHaveBeenCalled();
+      expect(showToast).not.toHaveBeenCalled();
+
+      fireEvent.click(within(dialog).getByRole('button', { name: copy.common.done }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    },
+  );
+
+  it('closes immediately with ordinary success toast when commit returns walCleanupPending: false', async () => {
+    const protectedClean: VaultSecret = {
+      ...standardSecret,
+      protection: 'protected',
+    };
+    upgradeStandardSecret.mockImplementation(async () => {
+      api.listVaultSecrets.mockResolvedValue({ secrets: [protectedClean] });
+      return { ok: true, secret: protectedClean, verifiedStandardRemoved: true, walCleanupPending: false };
+    });
+
+    await moveToProtected('en');
+
+    await waitFor(() => expect(showToast).toHaveBeenCalledWith(
+      `${standardSecret.name} moved to Protected`,
+      'success',
+    ));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(api.cleanupVaultStandardUpgradeWal).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { lang: 'en' as const, expected: 'Clearing the old Standard ciphertext' },
+    { lang: 'zh' as const, expected: '旧标准档密文清除中' },
+  ])(
+    'shows one quiet status line on a Protected row while wal_cleanup_pending is true ($lang) and removes it once cleared',
+    async ({ lang, expected }) => {
+      await testI18n.changeLanguage(lang);
+      const pendingProtected: VaultSecret = {
+        ...standardSecret,
+        name: 'GITHUB_TOKEN',
+        protection: 'protected',
+        wal_cleanup_pending: true,
+      };
+      const standardIgnored: VaultSecret = {
+        ...standardSecret,
+        name: 'STANDARD_KEY',
+        protection: 'standard',
+        wal_cleanup_pending: true,
+      };
+      api.listVaultSecrets.mockResolvedValue({ secrets: [pendingProtected, standardIgnored] });
+      renderPage(remoteOwner);
+
+      const protectedRow = (await screen.findByText('GITHUB_TOKEN')).closest('li')!;
+      expect(within(protectedRow).getByText(expected)).toBeTruthy();
+      expect(within(protectedRow).queryByRole('button', { name: /retry|重试/i })).toBeNull();
+
+      const standardRow = (await screen.findByText('STANDARD_KEY')).closest('li')!;
+      expect(within(standardRow).queryByText(expected)).toBeNull();
+
+      // Simulate background WAL cleanup finishing and emitting vaults_updated SSE event.
+      api.listVaultSecrets.mockResolvedValue({
+        secrets: [{ ...pendingProtected, wal_cleanup_pending: false }, standardIgnored],
+      });
+      act(() => {
+        for (const handler of [...eventHandlers]) handler.onVaultsUpdated?.({ scope: 'secret', secret_name: 'GITHUB_TOKEN' });
+      });
+
+      await waitFor(() => expect(screen.queryByText(expected)).toBeNull());
+    },
+  );
 
   it('says the secret is still Standard and leaves the dialog ready to try again', async () => {
     await moveToProtected();
@@ -1345,4 +1454,59 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
     const confirm = screen.getByRole('button', { name: zh.vaults.standardUpgrade.confirm }) as HTMLButtonElement;
     expect(confirm.disabled).toBe(false);
   });
+
+  it.each(['factor_unavailable', 'legacy_registration'] as const)(
+    'drops staged signing-key state and calls cancelStandardKeyUpgrade when Phase 2 fails with %s',
+    async (reason) => {
+      const standardKeySecret: VaultSecret = {
+        ...standardSecret,
+        name: 'SOL_SIGNING_KEY',
+        kind: 'keypair',
+        signer_kind: 'local',
+        public_meta: { signing_public_key: { curve: 'ed25519', chain: 'solana', public_key: 'aa'.repeat(32) } },
+      } as VaultSecret;
+      api.listVaultSecrets.mockResolvedValue({ secrets: [standardKeySecret] });
+      stageStandardKeyUpgrade.mockReset().mockResolvedValue({
+        ok: true,
+        staged: {
+          secretName: 'SOL_SIGNING_KEY',
+          verifyContext: {
+            v: 1,
+            purpose: 'vault-standard-upgrade-key-verify',
+            verifyChallengeId: 'vfy_drop_staged_1',
+            secretId: 'vlt_1',
+            name: 'SOL_SIGNING_KEY',
+            mode: 'keypair-ed25519',
+            proofNonce: '11'.repeat(32),
+            stagedEnvelopeSha256: '22'.repeat(32),
+            slots: ['local:ed25519'],
+            expectedPublicKey: 'aa'.repeat(32),
+            expiresAt: '2026-12-15T12:00:00Z',
+          },
+          stagedEnvelope: { ciphertext: 'Y3Q=', nonce: 'bm9uY2U=', wrap_meta: '{}' },
+        },
+      });
+      verifyAndCommitStandardKeyUpgrade.mockReset().mockResolvedValue({
+        ok: false,
+        reason,
+        message: 'Refusal from server',
+      });
+      cancelStandardKeyUpgrade.mockReset().mockResolvedValue(undefined);
+
+      const user = userEvent.setup();
+      renderPage(remoteOwner);
+      const row = (await screen.findByText('SOL_SIGNING_KEY')).closest('li')!;
+      await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+      fireEvent.click(screen.getByRole('menuitem', { name: en.vaults.standardUpgrade.menuAction }));
+      await user.click(await screen.findByRole('button', { name: en.vaults.standardUpgrade.confirm }));
+      const step2Btn = await screen.findByRole('button', { name: en.vaults.standardUpgrade.step2Confirm });
+      await user.click(step2Btn);
+
+      await waitFor(() => expect(cancelStandardKeyUpgrade).toHaveBeenCalledWith(api, 'SOL_SIGNING_KEY', 'vfy_drop_staged_1'));
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toBe('Refusal from server');
+      expect(screen.queryByRole('button', { name: en.vaults.standardUpgrade.step2Confirm })).toBeNull();
+      expect(screen.getByRole('button', { name: en.vaults.standardUpgrade.confirm })).toBeTruthy();
+    },
+  );
 });

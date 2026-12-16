@@ -162,7 +162,7 @@ export const OpencodeProviderTestPanel: React.FC<OpencodeProviderTestPanelProps>
           {testing ? t('common.testing') : t('settings.backends.testConnectionRun')}
         </Button>
       </div>
-      {lastResult && isNativeAuthHubOwned(lastResult) && <HubOwnedAuthNotice detail={lastResult.detail} />}
+      {lastResult && isNativeAuthHubOwned(lastResult) && <HubOwnedAuthNotice />}
       {resultLine && (
         <p
           className={clsx(

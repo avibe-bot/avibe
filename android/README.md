@@ -1,14 +1,16 @@
 # Avibe for Android
 
-The Android app opens a user-approved HTTPS instance in Android System WebView.
-Enter the instance origin, confirm that you trust it, and sign in through the
-instance's Web flow. Touch and hold a saved instance to remove it. The selected
-instance gets the `app: 1` capability of `window.avibeNative` v1 when WebView
-supports both required AndroidX WebKit features. Avibe login hosts stay inside
-the app and receive the ordinary Web page. A user-initiated external link opens
-in the system browser. Back uses the immediate instance history entry, then
-returns to Instances when there is no same-origin entry. The WebView owns
-cookies. Browser mode keeps the Web sign-in and chat flow available.
+The app starts with the same bundled sign-in and instance picker as the iPhone
+app. Sign in with an email code or password. Complete a required authenticator
+or recovery code, then choose an available instance from your account. The last
+selection reopens once a cold launch confirms that account and instance again.
+Use the Workbench account entry to switch instances or sign out.
+
+The bundled account page gets `window.avibeMobile`. The selected instance gets
+`window.avibeNative` when Android System WebView supports the bridge. A
+separate Android WebView profile keeps each account's control plane and runtime
+cookies together and retires them at sign-out. Back closes Web overlays and
+checks local same-origin history before returning to the account instance list.
 
 The build uses Android SDK platform 36 and Build Tools 35.0.0. The wrapper
 pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin
@@ -21,7 +23,12 @@ The device matrix will establish the supported Android and WebView versions.
 The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
 suffixes for local builds. System WebView is the only Web runtime.
 
+The Gradle build packages the shared mobile Web UI and uses Python 3 to
+generate its grouped open-source notices. Install the locked npm dependencies
+before building.
+
 ```sh
+npm --prefix ui ci
 cd android
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleFixture
 node --test tests/native-bridge.test.mjs
@@ -29,8 +36,48 @@ node --test tests/native-bridge.test.mjs
 
 ## Isolated emulator preview
 
-Use the assigned emulator serial. Run the fixture server on the development
-machine and keep it open during the preview.
+`AUTH-SETUP-947` drives the bundled Android account page through sign-in,
+instance discovery, and selection into the built Workbench. The loopback
+server can fail discovery after a password, email code, authenticator code,
+or recovery code has been accepted. The tests retry from the same form and
+check that the App reads the session without resending the credentials.
+Cases with missing cookies and required enrollment exercise the states
+that still need user action. The built Workbench verifies the synthetic
+account's session on its `/api/session` route. Ordinary Python CI skips this
+opt-in scenario.
+
+From the repository root, build the Web UI and fixture APK, then start the
+loopback server with Node.js 22.18 or newer:
+
+```sh
+npm --prefix ui run build
+(cd android && ./gradlew :app:assembleFixture)
+node android/tests/mobile-account-fixture.mjs --workbench --fail-first-discovery
+```
+
+In another terminal, with an isolated API 35 emulator and its dedicated ADB
+server running, use a fresh fixture installation:
+
+```sh
+package=bot.avibe.android.fixture
+adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/fixture/app-fixture.apk
+adb -s "$ANDROID_SERIAL" reverse tcp:48651 tcp:48651
+adb -s "$ANDROID_SERIAL" reverse tcp:48652 tcp:48652
+for variant in password code mfa totp recovery lost-proof lost-code enroll normal stale; do
+  adb -s "$ANDROID_SERIAL" shell pm clear "$package"
+  adb -s "$ANDROID_SERIAL" shell am start -W -n "$package/bot.avibe.android.MainActivity"
+  pid=$(adb -s "$ANDROID_SERIAL" shell pidof "$package")
+  adb -s "$ANDROID_SERIAL" forward tcp:19235 "localabstract:webview_devtools_remote_$pid"
+  AVIBE_ANDROID_ACCOUNT_SCENARIO=1 python -m pytest \
+    "tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench[$variant]" || break
+done
+```
+
+On completion, remove the port forward and both reverse mappings before
+stopping the fixture server and emulator.
+The direct picker below supports the separate runtime regression tests.
+
+Run its fixture server on the development machine and keep it open during the preview.
 
 ```sh
 python3 tests/fixture_server.py
@@ -44,7 +91,7 @@ for port in 48651 48652 48653 48654; do
   adb -s "$ANDROID_SERIAL" reverse "tcp:$port" "tcp:$port"
 done
 adb -s "$ANDROID_SERIAL" install -r app/build/outputs/apk/fixture/app-fixture.apk
-adb -s "$ANDROID_SERIAL" shell am start -n bot.avibe.android.fixture/bot.avibe.android.MainActivity
+adb -s "$ANDROID_SERIAL" shell am start -n bot.avibe.android.fixture/bot.avibe.android.MainActivity --ez fixture_picker true
 ```
 
 1. Choose **Local test instance**. The login page should show **No native bridge

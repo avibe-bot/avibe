@@ -497,7 +497,6 @@ export type OpencodeOptionsResult = {
 export type OpencodeMutationResult = {
   ok: boolean;
   restart?: BackendRestartResult;
-  earlier_sign_in_removed?: boolean;
   message?: string;
   error?: string;
   detail?: string;

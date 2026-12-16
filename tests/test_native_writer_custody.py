@@ -327,7 +327,7 @@ async def test_rmw_cancellation_tail_cannot_overlap_takeover(monkeypatch, kind):
     saved_config()
     path = opencode_fixture()
     started, finish, settled = threading.Event(), threading.Event(), threading.Event()
-    original = Path.write_text if kind == "permission" else opencode_config._write_opencode_config
+    original = opencode_config._write_opencode_config
 
     def slow_write(*args, **kwargs):
         started.set()
@@ -337,10 +337,7 @@ async def test_rmw_cancellation_tail_cannot_overlap_takeover(monkeypatch, kind):
         finally:
             settled.set()
 
-    if kind == "permission":
-        monkeypatch.setattr(Path, "write_text", slow_write)
-    else:
-        monkeypatch.setattr(opencode_config, "_write_opencode_config", slow_write)
+    monkeypatch.setattr(opencode_config, "_write_opencode_config", slow_write)
     task = asyncio.create_task(non_auth_write(kind))
     try:
         assert await asyncio.to_thread(started.wait, 2)

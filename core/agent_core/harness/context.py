@@ -64,6 +64,12 @@ PRICE_STEP_MIN = 100_000
 KEEP_MAX = 20_000
 KEEP_RATIO = 0.25
 IMAGE_TOKENS = 1_600
+#: Generous auto-compaction safety guardrails for image-heavy conversations: compact before a large-window
+#: session accumulates enough raw images to exceed provider image-count or request-body limits.
+MAX_CONTEXT_IMAGES = 80
+MAX_CONTEXT_IMAGE_BYTES = 36 * 1024 * 1024
+#: Tail cap on raw image bytes kept by ``normal_cut`` when the image guardrail triggers, matching ``KEEP_RATIO``.
+KEEP_IMAGE_BYTES = math.floor(KEEP_RATIO * MAX_CONTEXT_IMAGE_BYTES)
 #: A replayed response that reports no usage counts its opaque reasoning payloads at their UTF-8 bytes / this (section
 #: 2): the fewest bytes per reasoning token measured, Anthropic signatures 6.3-7.2 and OpenAI Responses items about 17,
 #: so it errs high, up to about 2.9 times on the latter.
@@ -368,6 +374,14 @@ class ContextHost(Protocol):
         ...
 
 
+class ImageSizeHost(Protocol):
+    """Optional ``ContextHost`` extension supplying raw stored byte sizes for ``ImageBlock`` media tokens."""
+
+    def image_sizes(self, tokens: Collection[str]) -> Mapping[str, int]:
+        """Raw stored byte size by media token for tokens in ``tokens``; missing or unknown tokens may be omitted."""
+        ...
+
+
 @dataclass(frozen=True)
 class ContextConfig:
     """Turns C-9 on for an ``Agent``; without it, no context management runs."""
@@ -446,6 +460,37 @@ def _reasoning(message: Message, payload: int) -> int:
 
 def messages_tokens(messages: Sequence[Message]) -> int:
     return sum(message_tokens(message) for message in messages)
+
+
+def request_image_tokens(messages: Sequence[Message]) -> tuple[str, ...]:
+    """Every ``ImageBlock.media_token`` occurrence in ``messages``, in order.
+
+    Duplicates are preserved because each occurrence is serialized onto the wire.
+    """
+    return tuple(
+        block.media_token
+        for message in messages
+        for block in message.content
+        if isinstance(block, ImageBlock)
+    )
+
+
+def request_image_stats(
+    messages: Sequence[Message],
+    image_sizes: Optional[Mapping[str, int]] = None,
+) -> tuple[int, int]:
+    """Total ``ImageBlock`` count and raw stored byte sum across ``messages``."""
+    tokens = request_image_tokens(messages)
+    if not tokens:
+        return 0, 0
+    if not image_sizes:
+        return len(tokens), 0
+    total_bytes = 0
+    for token in tokens:
+        raw = image_sizes.get(token)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            total_bytes += max(0, raw)
+    return len(tokens), total_bytes
 
 
 def request_tokens(
@@ -674,6 +719,8 @@ class Budget:
     threshold: int
     keep: int
     est: int
+    image_count: int = 0
+    image_bytes: int = 0
 
     @property
     def fits(self) -> bool:
@@ -685,6 +732,11 @@ class Budget:
         """The request can fit at all, without the margin (a checkpoint request's admission test)."""
         return self.est + self.output <= self.input_limit
 
+    @property
+    def over_image_guardrail(self) -> bool:
+        """The request reached the generous image-count or raw image-byte auto-compaction guardrail."""
+        return self.image_count >= MAX_CONTEXT_IMAGES or self.image_bytes >= MAX_CONTEXT_IMAGE_BYTES
+
 
 def budget(
     request: ModelRequest,
@@ -692,6 +744,7 @@ def budget(
     *,
     transcript: Sequence[Message],
     anchor: Optional[Anchor] = None,
+    image_sizes: Optional[Mapping[str, int]] = None,
 ) -> Budget:
     """``W, L_in, O, M, T, keep`` and ``est`` of a composed ``request`` on the route resolved for it.
 
@@ -709,7 +762,20 @@ def budget(
     if step is not None:
         threshold = min(threshold, math.floor(THRESHOLD_RATIO * step))
     keep = max(0, min(KEEP_MAX, math.floor(KEEP_RATIO * threshold)))
-    return Budget(window, limit, output, margin, threshold, keep, _estimate(request, transcript, anchor))
+    image_count, image_bytes = (
+        request_image_stats(request.messages, image_sizes) if request.supports_images else (0, 0)
+    )
+    return Budget(
+        window,
+        limit,
+        output,
+        margin,
+        threshold,
+        keep,
+        _estimate(request, transcript, anchor),
+        image_count=image_count,
+        image_bytes=image_bytes,
+    )
 
 
 # --- clearing (context.md sections 3 and 4) -------------------------------------------
@@ -872,11 +938,20 @@ def _moves(counts: Sequence[int], cut: int, pinned: int) -> bool:
 
 
 def normal_cut(
-    units: Sequence[Unit], keep: int, *, turn_inputs: Collection[int] = (), pinned: int = 0
+    units: Sequence[Unit],
+    keep: int,
+    *,
+    turn_inputs: Collection[int] = (),
+    pinned: int = 0,
+    keep_image_bytes: Optional[int] = None,
+    image_sizes: Optional[Mapping[str, int]] = None,
 ) -> Optional[int]:
     """Index of the first kept unit: the longest tail of whole units within ``keep``, at least the last, with the
     in-flight Turn's inputs a cut keeps counted once at their own size (section 5), never inside the ``pinned``
     inputs the latest checkpoint kept.
+
+    When ``keep_image_bytes`` is set (used when the image guardrail triggers), the kept tail plus kept
+    ``turn_inputs`` is also bounded by ``keep_image_bytes`` raw image bytes using ``image_sizes``.
 
     None when nothing but the Turn's inputs would move out.
     """
@@ -885,8 +960,21 @@ def normal_cut(
     sizes = [unit_tokens(unit) for unit in units]
     tails = list(accumulate(reversed(sizes)))[::-1]  # tails[cut]: the tokens of units[cut:]
     counts, kept = _turn(units, turn_inputs)
+    if keep_image_bytes is not None:
+        unit_bytes = [request_image_stats(unit.messages, image_sizes)[1] for unit in units]
+        byte_tails = list(accumulate(reversed(unit_bytes)))[::-1]
+        kept_bytes = [0]
+        for unit, size in zip(units, unit_bytes):
+            is_kept = unit.lead.kind == "input" and unit.seq in turn_inputs
+            kept_bytes.append(kept_bytes[-1] + (size if is_kept else 0))
+    else:
+        byte_tails = kept_bytes = None
     cut = len(units) - 1
-    while cut > max(0, pinned) and tails[cut - 1] + kept[cut - 1] <= keep:
+    while (
+        cut > max(0, pinned)
+        and tails[cut - 1] + kept[cut - 1] <= keep
+        and (byte_tails is None or byte_tails[cut - 1] + kept_bytes[cut - 1] <= keep_image_bytes)
+    ):
         cut -= 1
     return cut if _moves(counts, cut, pinned) else None
 
