@@ -11,6 +11,15 @@ class NavigationPolicyTest {
     private val origin = requireNotNull(WebOrigin.configured("https://instance.avibe.bot"))
     private val policy = NavigationPolicy(origin)
 
+    @Test fun `account grants only use the configured provider root of an approved origin`() {
+        val approved = setOf("https://auth.avibe.bot", "https://mctppyrqmrjotgkrwdse.supabase.co")
+        for (origin in approved) assertEquals(origin, accountProviderOrigin("$origin/", approved))
+        for (bad in listOf("https://avibe.bot", "https://auth.avibe.bot/path", "https://auth.avibe.bot:8443",
+            "https://auth.avibe.bot.attacker.example", "https://user@auth.avibe.bot", "http://auth.avibe.bot")) {
+            assertNull(bad, accountProviderOrigin(bad, approved))
+        }
+    }
+
     @Test
     fun `trust records only a complete and normalized HTTPS origin`() {
         assertEquals(origin, WebOrigin.configured(" HTTPS://Instance.AVIBE.BOT:443/ "))

@@ -351,8 +351,11 @@ def test_disabled_applied_configuration_stays_saved_without_readiness(monkeypatc
         monkeypatch.setattr(api, "_request_controller_restart", marker)
         payload = {"auth_mode": "api_key", "api_key": "fixture-saved-key"}
         if backend == "opencode":
+            from vibe import opencode_config
+
             result = await asyncio.to_thread(lambda: asyncio.run(api.save_opencode_provider_auth_async("fixture", payload)))
-            assert await api._read_opencode_config_api_key("fixture") == "fixture-saved-key"
+            providers = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers.get("fixture")).get("apiKey") == "fixture-saved-key"
         else:
             save = api.save_claude_auth if backend == "claude" else api.save_codex_auth
             result = await asyncio.to_thread(save, payload)

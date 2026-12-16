@@ -71,7 +71,7 @@ AGENT_BACKEND_REGISTRY: Final[dict[str, AgentBackendDescriptor]] = {
         config_key="opencode",
         default_cli="opencode",
         default_enabled=False,
-        latest_probe=("github", "sst/opencode"),
+        latest_probe=("npm", "@opencode/cli"),
         capabilities=AgentBackendCapabilities(),
     ),
     "claude": AgentBackendDescriptor(

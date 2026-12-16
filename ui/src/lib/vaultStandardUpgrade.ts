@@ -90,7 +90,7 @@ export type StandardUpgradeFailure =
   | 'failed';
 
 export type StandardUpgradeOutcome =
-  | { ok: true; secret: VaultSecret; verifiedStandardRemoved: boolean }
+  | { ok: true; secret: VaultSecret; verifiedStandardRemoved: boolean; walCleanupPending: boolean }
   | { ok: false; reason: StandardUpgradeFailure; message?: string };
 
 const SERVER_REASONS: Record<string, StandardUpgradeFailure> = {
@@ -235,6 +235,8 @@ type StandardUpgradeApi = {
   ) => Promise<{
     ok: boolean;
     secret?: VaultSecret;
+    wal_checkpoint_completed?: boolean;
+    wal_cleanup_pending?: boolean;
     verified_standard_removed?: boolean;
     code?: string;
     message?: string;
@@ -430,15 +432,24 @@ export async function upgradeStandardSecret(
         code: errorCode(error),
         message: errorText(error),
         secret: undefined,
+        wal_checkpoint_completed: undefined,
+        wal_cleanup_pending: undefined,
         verified_standard_removed: undefined,
       }));
     if (!committed.ok || !committed.secret) {
       return serverFailureOutcome(committed.code, committed.message);
     }
+    const walCleanupPending =
+      typeof committed.wal_cleanup_pending === 'boolean'
+        ? committed.wal_cleanup_pending
+        : typeof committed.secret.wal_cleanup_pending === 'boolean'
+          ? committed.secret.wal_cleanup_pending
+          : !committed.verified_standard_removed;
     return {
       ok: true,
       secret: committed.secret,
       verifiedStandardRemoved: Boolean(committed.verified_standard_removed),
+      walCleanupPending,
     };
   } finally {
     if (!completedInSandbox) {
@@ -704,6 +715,8 @@ export async function verifyAndCommitStandardKeyUpgrade(
       code: errorCode(error),
       message: errorText(error),
       secret: undefined,
+      wal_checkpoint_completed: undefined,
+      wal_cleanup_pending: undefined,
       verified_standard_removed: undefined,
     }));
   if (!committed.ok || !committed.secret) {
@@ -712,10 +725,17 @@ export async function verifyAndCommitStandardKeyUpgrade(
     }
     return serverFailureOutcome(committed.code, committed.message);
   }
+  const walCleanupPending =
+    typeof committed.wal_cleanup_pending === 'boolean'
+      ? committed.wal_cleanup_pending
+      : typeof committed.secret.wal_cleanup_pending === 'boolean'
+        ? committed.secret.wal_cleanup_pending
+        : !committed.verified_standard_removed;
   return {
     ok: true,
     secret: committed.secret,
     verifiedStandardRemoved: Boolean(committed.verified_standard_removed),
+    walCleanupPending,
   };
 }
 

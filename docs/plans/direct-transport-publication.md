@@ -75,11 +75,16 @@ never selected or uploaded. The NAT preparation/experiment remains separate.
 3. **Preparation gate.** After separate Product dispatch go, run
    `direct-transport-release` on master with `publish=false` (default), exact
    `source_sha`, `qualification_run_id`, `qualification_attempt`, `release_tag`.
-   The source must equal this workflow's immutable `github.sha`. Preparation has
-   only contents/actions read permissions and emits a candidate packet. A green
-   preparation is not publication or pin approval. If master has moved, select
-   and fully qualify its new exact revision; do not quietly mix workflow policy,
-   source, or old artifacts.
+   Use the full lowercase commit SHA, never a branch or tag. Each dispatch runs
+   the workflow and verification code from its own master revision. Before
+   fetching an older source it proves via GitHub Compare that the source is an
+   ancestor of that immutable revision, not merely of a later master tip. It
+   also checks current master ancestry. Only the crate metadata, lockfile,
+   toolchain and notice policy inputs come from the qualified source. Its full
+   backstop, trusted iOS proof and producer artifacts must all match that SHA.
+   Preparation has read permissions only. Inspect a `publish=false` ancestor
+   packet before the first ancestor publication; success is not publication
+   or pin approval.
 4. **Publication gate.** Product must give a separate exact source/tag/run go.
    The workflow's publication job uses environment `direct-transport-release`;
    under the current Product default-off trial policy this environment is plain
@@ -87,11 +92,13 @@ never selected or uploaded. The NAT preparation/experiment remains separate.
    source matching and exact confirmation; no separate owner commissioning step
    is required. Revisit environment protection before ordinary-user enablement.
    Dispatch with `publish=true` and exact confirmation
-   `publish <tag> <source_sha> <run_id>/<attempt>`. The write-capable job rebuilds
-   its proof from authenticated, immutable Actions artifacts; it does not trust
-   the preparation artifact as authority. Only this workflow creates the tag and
-   draft release. Existing mismatched tags/assets fail; there is no clobber or
-   tag movement. Both draft creation and finalization send `make_latest=false`.
+   `publish <tag> <source_sha> <run_id>/<attempt>`. Keep the prepared tuple even
+   if master advances. The write-capable job repeats the ancestry checks at its
+   own dispatch revision and rebuilds the proof from authenticated, immutable
+   Actions artifacts. The preparation artifact is not an authority. Only this
+   workflow creates the tag and draft release. Existing mismatched tags/assets
+   fail; no clobber or tag movement. Draft creation and finalization both send
+   `make_latest=false`.
 5. **Public readback gate.** Read the exact tag target, draft/prerelease flags,
    public asset set, API sizes and SHA256 digests. Download **all eleven public
    assets without authentication or an authenticated fallback**, compare actual

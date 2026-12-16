@@ -27,5 +27,5 @@ def log_refusal(route: str, error: MobileError, device_id=None, app_version=None
     logger.warning('health_refused route=%s status=%d code=%s device=%s app_version=%s field=%s',
                    route, error.status, error.code if error.code in _CODES else 'other',
                    device_id[:8] if device_id else 'unknown',
-                   app_version if isinstance(app_version, str) and re.fullmatch(r'[0-9.]{1,16}', app_version) else 'unknown',
+                   app_version if isinstance(app_version, str) and re.fullmatch(r'(?=[0-9. ()]{1,16}\Z)[0-9]+(?:\.[0-9]+)*(?: \([0-9]+(?:\.[0-9]+)*\))?', app_version) else 'unknown',
                    error.field if error.field in _FIELDS else 'unknown')

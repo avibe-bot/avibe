@@ -810,6 +810,7 @@
     "antigravityAuthRequired": "Antigravity 需要登录：{detail}",
     "antigravityVerificationRequired": "Antigravity 账号还需要在 Google 完成一次验证。请在终端运行一次 `agy`，按提示完成后再重试。\n\n{detail}",
     "antigravityCapabilityMissing": "当前 Antigravity CLI（agy）版本不支持 Avibe 需要的功能，请升级后重试。",
+    "antigravityNoSelectableModels": "Antigravity 没有返回可选模型，这一轮没有开始。",
     "antigravityCliNotFound": "找不到 Antigravity CLI：{detail}",
     "antigravityLaunchFailed": "Antigravity CLI 启动失败：{detail}",
     "antigravityError": "Antigravity 错误：{detail}",
@@ -1109,10 +1110,10 @@
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeMixedSettings": "OpenCode 里这个供应商有两套不同的配置。请同时保存要用的 Base URL 和 API Key。",
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新的 Base URL 和 API Key。",
-      "opencodeCleanupFailed": "OpenCode 已保存新设置，但无法确认旧登录是否已移除。请检查供应商配置后再重试。",
+      "opencodeCleanupFailed": "新设置已保存。OpenCode 旧登录未确认移除，请检查供应商配置后重试。",
       "opencodeDisabled": "OpenCode 当前在配置中已禁用。",
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
-      "opencodeDisconnectUnconfirmed": "无法确认 OpenCode 已移除当前登录，请检查供应商状态后重试。",
+      "opencodeDisconnectUnconfirmed": "OpenCode 登录未确认移除，请检查供应商状态后重试。",
       "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
@@ -1345,6 +1346,7 @@
     "backendUpgrade": "此 Codex 后端属于旧版 Avibe 桌面 Runtime，无法原地更新。请重新打开当前桌面应用，将其安装为私有后端。"
   },
   "cliHealth": {
+    "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",
     "installReadbackFailed": "安装程序已结束，但所选 CLI 仍然缺失或无法运行，尚未验证安装成功。请修复后重试。",
     "repairUnavailable": "Avibe 无法安全确定 {backend} 的原安装来源或修复方式。请使用原安装工具重新安装，或选择正确的 CLI 路径；本次未修改任何安装。",
     "repairPathConflict": "修复环境中仍能找到另一个 OpenCode 命令，本次未开始修复。请移除冲突的 PATH 项，或使用原安装工具重新安装 OpenCode。"
@@ -1352,6 +1354,8 @@
   "agentInstall": {
     "installFailed": "无法安装 {backend}。",
     "upgradeFailed": "无法升级 {backend}。",
+    "opencodeMajorUpgradeBusy": "OpenCode 正在执行任务，请等待当前任务完成后再升级到 2.x。",
+    "opencodeMajorUpgradeUnavailable": "无法连接正在运行的 Avibe 服务以协调 OpenCode 2.x 升级，请稍后重试。",
     "hint": {
       "npmLeftoverDirectory": "npm 在之前一次中断的更新中留下了临时目录：{path}。删除该目录后重试。",
       "permissionDenied": "安装程序没有 {path} 的写入权限。请确认当前用户可以写入该目录，然后重试。",
@@ -1441,8 +1445,8 @@
       "upstream_error": "供应商返回错误。"
     },
     "sourceFilter": {
-      "blocked": "已被信息茧房拦截：{reason}",
-      "blockedNoReason": "已被信息茧房拦截。",
+      "blocked": "这次调用的结果不可用。",
+      "blockedNoReason": "这次调用的结果不可用。",
       "rewriteReason": {
         "timeout": "超时",
         "refused": "模型拒绝了请求",
@@ -1450,10 +1454,10 @@
         "unavailable": "模型不可用",
         "request_failed": "请求失败"
       },
-      "rewriteFailed": "信息茧房：改写没有完成（{reason}），原始结果已被拦下。",
-      "failed": "信息茧房脚本 {hook} 运行失败，这次调用已拦下：{reason}。",
-      "refused": "信息茧房改写后的参数未通过检查（{code}）。",
-      "interrupted": "信息茧房的结果处理被中断，原始输出未放行，命令也没有重新执行。"
+      "rewriteFailed": "这次调用的结果不可用。",
+      "failed": "这次调用的结果不可用。",
+      "refused": "这次调用没能执行。",
+      "interrupted": "这条命令的输出不可用，命令没有重新执行。"
     },
     "hostedTools": {
       "noExecutor": {
@@ -1545,6 +1549,7 @@
     "blockerJoiner": "；"
   },
   "remote_access": {
+    "browser_extension_device_name": "浏览器扩展",
     "address_retired": {
       "line": "这个 Avibe 换了新地址。能访问它的人，在 avibe.bot 登录后可以打开。"
     },

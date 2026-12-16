@@ -25,6 +25,7 @@ test('registered fixture images resolve to real /lab-media/ assets and never deg
   }
 
   const target = images.last();
+  await page.evaluate(() => window.__scrollLab.reader());
   await target.scrollIntoViewIfNeeded();
   await expect.poll(() => target.evaluate((el: HTMLImageElement) => ({
     src: el.src,
@@ -60,6 +61,7 @@ test('when /api/media/<token>/thumb errors, ChatImage falls back via onError and
   await expect(transcript(page).locator('[data-message-id]').first()).toBeVisible();
 
   const target = transcript(page).locator('img').last();
+  await page.evaluate(() => window.__scrollLab.reader());
   await target.scrollIntoViewIfNeeded();
 
   // ChatImage should recover from the failing thumb URL and load the original asset with real dimensions.

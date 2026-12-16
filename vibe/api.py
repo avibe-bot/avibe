@@ -82,6 +82,7 @@ from vibe.desktop_backends import (
     DesktopBackendError,
     desktop_backend_toolchain,
     install_desktop_backend,
+    private_opencode_version,
     is_desktop_backend_path,
 )
 from vibe.desktop_runtime import is_private_desktop_runtime_path
@@ -4584,14 +4585,129 @@ def _truncate_vault_wal(
                 try:
                     row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 finally:
-                    conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
-            if row is not None and len(row) >= 3 and int(row[0]) == 0 and int(row[1]) == int(row[2]):
-                return True
+                    try:
+                        conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")
+                    except Exception:
+                        # Never lend a connection with the reduced timeout to other writers.
+                        conn.invalidate()
+            if row is not None and len(row) >= 3:
+                busy, frames, checkpointed = map(int, row[:3])
+                # SQLite returns (0, -1, -1) when no checkpoint ran.
+                if busy == 0 and frames >= 0 and frames == checkpointed:
+                    return True
         except Exception:
             return False
         if attempt + 1 < attempts:
             time.sleep(delay_seconds)
     return False
+
+
+def _acknowledge_vault_wal_checkpoint(engine, snapshot: dict | None, *, target: str | None = None) -> set[str]:
+    """Return unverified names. Never clear a post-TRUNCATE conversion."""
+    from sqlalchemy import func, select
+
+    from storage import vault_service
+    from storage.models import vault_secrets
+
+    cleared = []
+    with engine.begin() as conn:
+        # The checkpoint cannot run in this transaction. Recheck the snapshot
+        # under SQLite's writer lock in case another process converted a secret
+        # (even a newly created secret of the same name) in the meantime.
+        current = vault_service.read_wal_cleanup_owed(conn, for_update=True)
+        names = set(current["secrets"]) if current else set()
+        check = names | {target} if target else names
+        folded = func.lower(vault_secrets.c.name)
+        standard = select(folded).where(
+            folded.in_({name.lower() for name in check}), vault_secrets.c.protection != "protected",
+        )
+        surviving = set(conn.scalars(standard))
+        remaining = {name for name in check if name.lower() in surviving}
+        if current and snapshot and current["generation"] == snapshot["generation"]:
+            cleared = vault_service.clear_wal_cleanup_owed(conn, secret_names=names - remaining)
+    for name in cleared:
+        if name != target:  # The request publishes its own target once.
+            _publish_vaults_updated(scope="secret", secret_name=name)
+    return remaining | names.difference(cleared)
+
+
+def run_pending_vault_wal_cleanup(engine=None) -> dict:
+    """Retry conversion cleanup independently of general WAL maintenance thresholds."""
+    from storage import vault_service
+    from storage.db import get_cached_sqlite_engine
+
+    if engine is None:
+        if not paths.get_sqlite_state_path().is_file():
+            return {"pending": False}
+        engine = get_cached_sqlite_engine()
+    with engine.connect() as conn:
+        owed = vault_service.read_wal_cleanup_owed(conn)
+    if not owed:
+        return {"pending": False}
+    completed = _truncate_vault_wal(engine)
+    if completed and not _acknowledge_vault_wal_checkpoint(engine, owed):
+        return {"pending": False}
+    # A reused name can still have a Standard row even after a successful
+    # checkpoint. Count that retry without diagnosing the WAL as busy.
+    with engine.begin() as conn:
+        state, warn = vault_service.record_wal_cleanup_attempt(conn, busy=not completed)
+    if warn:
+        logger.warning("Vault WAL cleanup has been pending for at least 24 hours")
+    return {"pending": bool(state)}
+
+
+_VAULT_WAL_RETRY_DELAYS = (2.0, 5.0, 15.0, 30.0)
+_vault_wal_retry_lock = threading.Lock()
+_vault_wal_retry_worker: threading.Thread | None = None
+_vault_wal_retry_reschedule = False
+_vault_wal_retry_engine = None
+
+
+def _retry_vault_wal_cleanup(engine) -> None:
+    global _vault_wal_retry_worker, _vault_wal_retry_reschedule, _vault_wal_retry_engine
+
+    while True:
+        for delay in _VAULT_WAL_RETRY_DELAYS:
+            time.sleep(delay)
+            with _vault_wal_retry_lock:
+                if engine is not _vault_wal_retry_engine:
+                    break  # The active database changed while this worker slept.
+            try:
+                if not run_pending_vault_wal_cleanup(engine)["pending"]:
+                    break
+            except Exception:
+                logger.debug("Vault WAL cleanup retry deferred")
+
+        # Hand off or retire under the same lock as scheduling. A conversion
+        # arriving during the last attempt must still get a full retry ladder.
+        with _vault_wal_retry_lock:
+            if _vault_wal_retry_reschedule:
+                _vault_wal_retry_reschedule = False
+                engine = _vault_wal_retry_engine
+            else:
+                _vault_wal_retry_worker = None
+                _vault_wal_retry_engine = None
+                return
+
+
+def schedule_vault_wal_cleanup_retry(engine) -> None:
+    """One short retry ladder per UI process; the controller owns long-term retries."""
+    global _vault_wal_retry_worker, _vault_wal_retry_reschedule, _vault_wal_retry_engine
+
+    with _vault_wal_retry_lock:
+        _vault_wal_retry_engine = engine
+        if _vault_wal_retry_worker is not None:
+            _vault_wal_retry_reschedule = True
+            return
+        _vault_wal_retry_worker = threading.Thread(
+            target=_retry_vault_wal_cleanup, args=(engine,), name="vault-wal-cleanup", daemon=True,
+        )
+        try:
+            _vault_wal_retry_worker.start()
+        except RuntimeError:
+            _vault_wal_retry_worker = None
+            _vault_wal_retry_engine = None
+            logger.debug("Vault WAL cleanup deferred to the controller")
 
 
 def stage_vault_standard_upgrade(
@@ -4726,6 +4842,11 @@ def commit_vault_standard_upgrade(
                     user_context=user_context,
                     owner_session_binding=owner_session_binding,
                 )
+            # Commit the debt with the replacement, not after TRUNCATE: a crash
+            # anywhere after the swap must leave a recoverable cleanup request.
+            secret_name = str(result["secret"]["name"])
+            verified_row_removed = bool(result.get("verified_standard_row_removed"))
+            owed = vault_service.mark_wal_cleanup_owed(conn, secret_name) if verified_row_removed else None
     except vault_service.StandardUpgradeError as exc:
         if is_key_commit and exc.code == "vault_standard_upgrade_commit_expired":
             # Durably erase expired staged ciphertext outside the rolled-back commit transaction.
@@ -4743,16 +4864,29 @@ def commit_vault_standard_upgrade(
         raise _vault_secret_access_forbidden(exc) from exc
 
     wal_checkpoint_completed = _truncate_vault_wal(engine)
-    verified_row_removed = bool(result.get("verified_standard_row_removed"))
+    if wal_checkpoint_completed and owed:
+        try:
+            remaining = _acknowledge_vault_wal_checkpoint(engine, owed, target=secret_name)
+            wal_checkpoint_completed = secret_name not in remaining
+        except Exception:
+            # The conversion is already durable. A failed acknowledgement must
+            # not skip grant release or ask the caller to replay its commit.
+            logger.debug("Vault WAL cleanup acknowledgement deferred")
+            wal_checkpoint_completed = False
+    pending = verified_row_removed and not wal_checkpoint_completed
+    if pending:
+        result["secret"]["wal_cleanup_pending"] = True
+        schedule_vault_wal_cleanup_retry(engine)
     verified_standard_removed = verified_row_removed and wal_checkpoint_completed
     release_scopes = result.pop("release_scopes", None) or []
     if release_scopes:
         release_vault_agent_scopes(release_scopes, reason="protection-upgraded")
-    _publish_vaults_updated(scope="secret", secret_name=str(result["secret"]["name"]))
+    _publish_vaults_updated(scope="secret", secret_name=secret_name)
     return {
         **result,
         "verified_standard_row_removed": verified_row_removed,
         "wal_checkpoint_completed": wal_checkpoint_completed,
+        "wal_cleanup_pending": pending,
         "verified_standard_removed": verified_standard_removed,
         "secret": vault_public_capabilities(result["secret"]),
     }
@@ -4764,8 +4898,6 @@ def cleanup_vault_standard_upgrade_wal(
     user_context: Any = None,
 ) -> dict:
     """Retry SQLite WAL checkpoint truncation after a Standard->Protected conversion."""
-    from sqlalchemy import text
-
     from storage import vault_service
 
     try:
@@ -4784,15 +4916,7 @@ def cleanup_vault_standard_upgrade_wal(
                     code="vault_standard_upgrade_not_protected",
                     status=409,
                 )
-            remaining_standard = int(
-                conn.execute(
-                    text(
-                        "SELECT COUNT(*) FROM vault_secrets WHERE name = :name AND protection != 'protected'"
-                    ),
-                    {"name": str(meta["name"])},
-                ).scalar()
-                or 0
-            )
+            owed = vault_service.read_wal_cleanup_owed(conn)
     except vault_service.SecretNotFoundError as exc:
         raise VaultApiError("secret not found", code="secret_not_found", status=404) from exc
     except vault_service.InvalidRequestError as exc:
@@ -4801,10 +4925,16 @@ def cleanup_vault_standard_upgrade_wal(
         raise _vault_secret_access_forbidden(exc) from exc
 
     completed = _truncate_vault_wal(engine)
-    verified_removed = completed and remaining_standard == 0
+    verified_removed = False
+    if completed:
+        remaining = _acknowledge_vault_wal_checkpoint(engine, owed, target=meta["name"])
+        verified_removed = meta["name"] not in remaining
+        if verified_removed:
+            _publish_vaults_updated(scope="secret", secret_name=meta["name"])
     return {
         "ok": True,
         "wal_checkpoint_completed": completed,
+        "wal_cleanup_pending": not verified_removed,
         "verified_standard_removed": verified_removed,
     }
 
@@ -7581,7 +7711,7 @@ def get_settings(platform: Optional[str] = None, *, user_context: Any = None) ->
     target_platform = platform or _current_platform()
     if target_platform == "discord":
         _migrate_discord_guild_scope_from_config(store)
-    payload = _settings_to_payload(store, platform=target_platform)
+    payload = _settings_to_payload(store, platform=target_platform, user_context=user_context)
     payload["agent_catalog"] = get_vibe_agents(
         include_archived=True,
         user_context=user_context,
@@ -7619,7 +7749,7 @@ def save_settings(payload: dict, *, user_context: Any = None) -> dict:
             guilds, default_enabled = _guild_scope_update_from_settings_payload(store, platform, payload)
             store.set_guilds_for_platform(platform, guilds, default_enabled=default_enabled)
         store.save(user_context=user_context)
-        return _settings_to_payload(store, platform=platform)
+        return _settings_to_payload(store, platform=platform, user_context=user_context)
 
 
 def save_thread_settings(payload: dict, *, user_context: Any = None) -> dict:
@@ -8868,7 +8998,11 @@ def _agent_binding_expectation(settings: ChannelSettings | UserSettings) -> Opti
     return expected_agent_name
 
 
-def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
+def _settings_to_payload(store: SettingsStore, platform: str, *, user_context: Any) -> dict:
+    from collections.abc import Mapping
+
+    from vibe.authorization import AuthorizationContext, context_from_session_payload
+
     payload: dict = {
         "channels": {},
         "threads": {},
@@ -8897,6 +9031,11 @@ def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
     ]
     for user_id, u in store.get_users_for_platform(platform).items():
         payload["users"][user_id] = _user_settings_payload(u, platform)
+    # Match the bind-code routes without defaulting a missing context to local Owner.
+    if isinstance(user_context, Mapping):
+        user_context = context_from_session_payload(user_context)
+    if not isinstance(user_context, AuthorizationContext) or not user_context.can_manage_access_members:
+        return payload
     for bc in store.settings.bind_codes:
         payload["bind_codes"].append(
             {
@@ -10525,7 +10664,72 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         return None
 
 
-def start_agent_install_job(name: str) -> dict:
+def _is_opencode_major_upgrade_request(name: str, upgrade: dict | None) -> bool:
+    return (
+        name == "opencode"
+        and isinstance(upgrade, dict)
+        and isinstance(upgrade.get("from"), str)
+        and isinstance(upgrade.get("to"), str)
+        and upgrade["from"].startswith("1.")
+        and upgrade["to"].startswith("2.")
+    )
+
+
+def _run_opencode_major_upgrade_via_controller(upgrade: dict) -> tuple[dict, bool]:
+    """Coordinate a manual OpenCode 1.x -> 2.x upgrade through the running controller."""
+    from vibe import internal_client, runtime
+
+    lang = _configured_backend_language()
+    try:
+        response = internal_client.run_opencode_major_upgrade_sync(
+            upgrade,
+            timeout=float(_AGENT_INSTALL_POLL_TIMEOUT_SECONDS),
+        )
+    except internal_client.InternalServerUnavailable:
+        if not runtime.service_process_running():
+            return install_agent("opencode", upgrade=upgrade), False
+        return {
+            "ok": False,
+            "code": "controller_unavailable",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+    except internal_client.InternalServerTimeout:
+        return {
+            "ok": False,
+            "code": "controller_timeout",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+
+    status_code = response.get("status_code")
+    body = response.get("body") if isinstance(response.get("body"), dict) else {}
+    if status_code == 200 and isinstance(body.get("result"), dict):
+        return body["result"], bool(body.get("refreshed"))
+    if status_code == 409 or body.get("code") == "backend_busy":
+        return {
+            "ok": False,
+            "code": "backend_busy",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeBusy", lang),
+            "output": None,
+        }, False
+    error_code = str(body.get("code") or body.get("error") or "controller_error")
+    raw_detail = body.get("message") or body.get("error") or error_code
+    logger.warning(
+        "OpenCode major upgrade controller call failed: status=%s code=%s detail=%s",
+        status_code,
+        error_code,
+        raw_detail,
+    )
+    return {
+        "ok": False,
+        "code": error_code,
+        "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+        "output": None,
+    }, False
+
+
+def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
     """Start backend CLI install/upgrade in a background job.
 
     The UI request path must not run package-manager subprocesses directly:
@@ -10564,7 +10768,12 @@ def start_agent_install_job(name: str) -> dict:
         try:
             refresh_supported = supports_runtime_refresh(name)
             runtime_before = _agent_runtime_fingerprint(name) if refresh_supported else None
-            result = install_agent(name)
+            if _is_opencode_major_upgrade_request(name, upgrade):
+                assert isinstance(upgrade, dict)
+                result, coordinated_refresh = _run_opencode_major_upgrade_via_controller(upgrade)
+            else:
+                coordinated_refresh = False
+                result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
             verified = result.get("detection")
             if result.get("ok") and (not isinstance(verified, dict) or verified.get("status") != "ok"
                                      or not verified.get("version") or verified.get("path") != result.get("path")):
@@ -10572,21 +10781,25 @@ def start_agent_install_job(name: str) -> dict:
                           "message": backend_t("cliHealth.installReadbackFailed", _configured_backend_language())}
             if result.get("ok") and refresh_supported:
                 try:
-                    runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
-                    if runtime_before is None or runtime_before != runtime_after:
-                        result["restart"] = restart_backend(
-                            name,
-                            metadata={"reason": "agent_install_job", "source": "ui_api"},
-                        )
+                    if coordinated_refresh:
+                        result["restart"] = {"ok": True}
+                        record_backend_apply_receipt(name, result["restart"])
                     else:
-                        logger.info(
-                            "Skipping %s backend refresh after install: effective CLI runtime unchanged",
-                            name,
-                        )
-                        result["restart"] = {
-                            "ok": True,
-                            "skipped": True,
-                        }
+                        runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
+                        if runtime_before is None or runtime_before != runtime_after:
+                            result["restart"] = restart_backend(
+                                name,
+                                metadata={"reason": "agent_install_job", "source": "ui_api"},
+                            )
+                        else:
+                            logger.info(
+                                "Skipping %s backend refresh after install: effective CLI runtime unchanged",
+                                name,
+                            )
+                            result["restart"] = {
+                                "ok": True,
+                                "skipped": True,
+                            }
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Backend refresh after %s install job failed: %s",
@@ -10865,7 +11078,7 @@ def _run_desktop_backend_install(name: str, truncate_output, *, version: str | N
     }
 
 
-def install_agent(name: str, *, version: str | None = None) -> dict:
+def install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool, one install per backend at a time.
 
     Settings runs this in the UI process and backend auto-update in the
@@ -10889,6 +11102,8 @@ def install_agent(name: str, *, version: str | None = None) -> dict:
             "path": None,
         }
     try:
+        if name == "opencode":
+            return _install_agent(name, version=version, upgrade=upgrade, restore=restore)
         return _install_agent(name, version=version)
     finally:
         lock.release()
@@ -10910,6 +11125,8 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         return _cli_repair_refusal(name)
     command_env = _command_env_for(selected)
     if source.kind == "npm":
+        if name == "opencode" and version and version[0] != ("1" if source.package == "opencode-ai" else "2"):
+            return _cli_repair_refusal(name)
         npm = resolve_cli_path("npm")
         if not npm:
             return _cli_repair_refusal(name)
@@ -10935,7 +11152,11 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         # Check before network activity, then in the actual non-login bootstrap
         # shell. No startup hook/imported function can restore the old PATH.
         consumer = [bash, "--noprofile", "--norc", "-s", "--", "--no-modify-path"]
-        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
+        if not version:
+            return _cli_repair_refusal(name)
+        consumer.extend(["--version", version])
+        url = "https://opencode.ai/v2/install" if version.startswith("2.") else "https://opencode.ai/install"
+        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), url])
         # Prefix the guard to the streamed script rather than sourcing a pipe
         # through /dev/stdin (macOS bash may see an empty source before data arrives).
         script = "set -euo pipefail; " + guard + "{ printf '%s\\n' " + shlex.quote(guard) + "; " + download + "; } | " + shlex.join(consumer)
@@ -10968,7 +11189,9 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     else:
         return _cli_repair_refusal(name)
-    return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env, expected_path=source.destination)
+    expected = version or ("1" if source.package == "opencode-ai" else "2")
+    return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env,
+                                expected_path=source.destination, expected_version=expected if name == "opencode" else None)
 
 
 def _native_vendor_install_target(name: str) -> str | None:
@@ -10976,7 +11199,17 @@ def _native_vendor_install_target(name: str) -> str | None:
     return str(target) if target is not None else None
 
 
-def _install_agent(name: str, *, version: str | None = None) -> dict:
+_OPENCODE_VERSION_RE = re.compile(r"[12]\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+
+
+def _opencode_supports_pinned_update(selected: str) -> bool:
+    if is_desktop_backend_path(selected):
+        return True
+    source = identify_repair_source("opencode", selected)
+    return bool(source and source.kind in {"npm", "native"})
+
+
+def _install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool.
 
     Existing installations keep their install method and their selected
@@ -11044,6 +11277,53 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             return existing_path
         return None
 
+    health = None
+    major_upgrade = False
+    if name == "opencode":
+        # Check the selected launcher under the install lock, including private
+        # generations. A background pin alone never authorizes a major change.
+        if existing_path is None and configured_path == name and is_desktop_managed_runtime():
+            if upgrade is not None or version or restore:
+                return _cli_repair_refusal(name)
+            return _run_desktop_backend_install(name, _truncate_output)
+        health = detect_cli(configured_path, name)
+        current = health.get("version")
+        if upgrade is not None:
+            if not isinstance(upgrade, dict) or not current or upgrade.get("from") != current:
+                return _cli_repair_refusal(name)
+            version = upgrade.get("to")
+            if not version:
+                return _cli_repair_refusal(name)
+        if version is not None and (not isinstance(version, str) or not _OPENCODE_VERSION_RE.fullmatch(version)):
+            return _cli_repair_refusal(name)
+        if current:
+            if not current.startswith(("1.", "2.")) or restore:
+                return _cli_repair_refusal(name)
+            if version:
+                major_upgrade = upgrade is not None and current.startswith("1.") and version.startswith("2.")
+                if not _compare_versions(current, version) or (version[0] != current[0] and not major_upgrade):
+                    return _cli_repair_refusal(name)
+        elif health["status"] == "missing" and configured_path == name and not restore:
+            if version or os.path.lexists(_native_vendor_install_target(name)):
+                return _cli_repair_refusal(name)
+        elif health["status"] == "unknown":
+            return _cli_repair_refusal(name)
+
+        private = _owned_path(is_desktop_backend_path)
+        if private:
+            if not current:
+                current = private_opencode_version(private)
+                if not current or (version and version[0] != current[0]):
+                    return _cli_repair_refusal(name)
+            if not version:
+                version = current
+        elif not current and (health["status"] != "missing" or configured_path != name or restore):
+            selected = health["path"] or (_native_vendor_install_target(name) if configured_path == name else configured_path)
+            source = identify_repair_source(name, selected)
+            if not source or source.kind == "brew" or (source.kind == "native" and not (restore and version)):
+                return _cli_repair_refusal(name)
+            return _repair_broken_cli(name, selected, _truncate_output, version=version)
+
     desktop_version_kw = {"version": version} if version is not None else {}
     if _owned_path(is_desktop_backend_path) is not None:
         return _run_desktop_backend_install(name, _truncate_output, **desktop_version_kw)
@@ -11065,7 +11345,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
     # repair planner can discover a non-executable user installation.
     if existing_path is None and is_desktop_managed_runtime():
         return _run_desktop_backend_install(name, _truncate_output, **desktop_version_kw)
-    health = detect_cli(configured_path, name)
+    health = health or detect_cli(configured_path, name)
     default_cli = default_cli_for_backend(name) or name
     if health["status"] in {"broken", "unknown"} or (
         health["status"] == "missing" and configured_path not in {name, default_cli}
@@ -11076,6 +11356,8 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
     existing_path = health["path"]
     if existing_path:
         readback_validator = None
+        expected_opencode_version: str | None = None
+        require_newer_than: str | None = None
         if name == "codex":
             brew_path = resolve_cli_path("brew")
             homebrew_target = _homebrew_codex_target(brew_path, existing_path) if brew_path else None
@@ -11087,11 +11369,41 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             cmd = [existing_path, "update"]
             command_env = None
         elif name == "opencode":
-            # ``opencode upgrade`` auto-detects the install method; we
-            # don't pass ``--method`` so the user's bootstrap choice
-            # wins (curl on our Dockerfile, brew/npm/bun on user machines).
             cmd = [existing_path, "upgrade"]
-            command_env = None
+            if major_upgrade:
+                cmd.append("--major")
+            elif version:
+                cmd.append(version)
+            command_env = _command_env_for(existing_path)
+            source = identify_repair_source(name, existing_path)
+            pinned_source = bool(source and source.kind in {"npm", "native"})
+            if upgrade is None and version and not pinned_source:
+                return {
+                    "ok": False,
+                    "code": "pinned_version_unsupported",
+                    "message": backend_t(
+                        "cliHealth.repairUnavailable",
+                        _configured_backend_language(),
+                        backend=display_name_for_backend(name),
+                    ),
+                    "output": None,
+                }
+            if source and source.kind == "npm":
+                command_env["npm_config_prefix"] = str(source.prefix)
+                cmd.extend(["--method", "npm"])
+            elif source and source.kind == "native":
+                cmd.extend(["--method", "curl"])
+                if major_upgrade:
+                    command_env["VERSION"] = version
+            if major_upgrade:
+                expected_opencode_version = version if (source and source.kind == "native") else "2"
+                require_newer_than = None
+            elif version and upgrade is not None and not pinned_source:
+                expected_opencode_version = version[0]
+                require_newer_than = current
+            else:
+                expected_opencode_version = version
+                require_newer_than = None
         elif name == "codex":
             upgrade = _codex_upgrade_command(existing_path, version=version)
             if isinstance(upgrade, dict):
@@ -11117,6 +11429,8 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
                 expected_path=declared_target or existing_path,
                 preserve_selected_path=existing_path if declared_target else None,
                 readback_validator=readback_validator,
+                expected_version=expected_opencode_version if name == "opencode" else None,
+                require_newer_than=require_newer_than if name == "opencode" else None,
             )
 
     # A damaged private toolchain must fail closed. Falling through here would
@@ -11142,7 +11456,9 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             if error:
                 return {"ok": False, "message": error, "output": None}
         # Use pipefail to ensure curl failures are detected
-        cmd = _curl_installer_command("https://opencode.ai/install", "bash")
+        cmd = _curl_installer_command("https://opencode.ai/v2/install", "bash -s -- --no-modify-path")
+        command_env = native_bootstrap_env(_command_env_for(None))
+        command_env.pop("VERSION", None)
         expected_path = _native_vendor_install_target(name)
     elif name == "claude":
         # Claude Code: platform-specific installer
@@ -11209,7 +11525,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
 
     return _run_install_command(
         name, cmd, _truncate_output, mode="install", env=command_env,
-        expected_path=expected_path,
+        expected_path=expected_path, expected_version="2" if name == "opencode" else None,
     )
 
 
@@ -11380,6 +11696,8 @@ def _run_install_command(
     expected_path: str | None = None,
     preserve_selected_path: str | None = None,
     readback_validator: Callable[[str], bool] | None = None,
+    expected_version: str | None = None,
+    require_newer_than: str | None = None,
 ) -> dict:
     """Shared subprocess + post-success bookkeeping for install / upgrade.
 
@@ -11438,6 +11756,23 @@ def _run_install_command(
             if is_native_cli_backend(name):
                 health = detect_cli(selected, name) if selected else CliHealth(False, None, "missing", reason="not_found").payload()
             installed_path = health["path"] if health is not None else selected
+            observed = (health or {}).get("version") or ""
+            version_ok = not expected_version or (
+                observed == expected_version if "." in expected_version else observed.startswith(expected_version + ".")
+            )
+            if version_ok and require_newer_than:
+                version_ok = _compare_versions(require_newer_than, observed)
+            if health is not None and health["status"] == "ok" and not version_ok:
+                expected_label = expected_version if "." in expected_version else f"{expected_version}.x"
+                return {
+                    "ok": False,
+                    "code": "version_mismatch",
+                    "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
+                                         expected=expected_label, actual=observed),
+                    "path": installed_path,
+                    "output": output,
+                    "detection": health,
+                }
             if health is not None and health["status"] != "ok":
                 return {
                     **({"install_failure": "enospc"} if installer_no_space(raw_output) else {}),
@@ -11473,7 +11808,7 @@ def _run_install_command(
 
             return {
                 "ok": True,
-                "message": f"{name} {mode}d successfully" if mode == "install" else f"{name} upgraded successfully",
+                "message": f"{name} installed successfully" if mode == "install" else f"{name} upgraded successfully",
                 "path": installed_path,
                 "output": output,
                 "detection": health,
@@ -15007,7 +15342,7 @@ def _fetch_github_latest_release_version(repo: str, *, user_agent: str = _BACKEN
 
 def _fetch_latest_version(name: str) -> str | None:
     """Best-effort upstream lookup. Returns ``None`` on any failure."""
-    probe = latest_probe_for_backend(name)
+    probe = ("npm", "opencode-ai") if name == "opencode-v1" else latest_probe_for_backend(name)
     if not probe:
         return None
     kind, ident = probe
@@ -15029,8 +15364,33 @@ def _fetch_latest_version(name: str) -> str | None:
     return raw.lstrip("v").strip() or None
 
 
+def opencode_auto_update_target(runtime: dict) -> str | None:
+    """Choose a release independently of the manual major upgrade offer."""
+    current = runtime.get("current_version")
+    if runtime.get("status") == "broken":
+        selected = runtime.get("resolved_path")
+        if not selected:
+            return None
+        if is_desktop_backend_path(selected):
+            return private_opencode_version(selected)
+        source = identify_repair_source("opencode", selected)
+        if not source or source.kind != "npm":
+            return None
+        return _cached_latest("opencode-v1" if source.package == "opencode-ai" else "opencode")
+    if not current or not current.startswith(("1.", "2.")):
+        return None
+    selected = runtime.get("resolved_path")
+    if selected and not _opencode_supports_pinned_update(selected):
+        return None
+    latest = _cached_latest("opencode-v1") if current.startswith("1.") else runtime.get("latest_version")
+    if latest and latest.startswith(current[0] + ".") and _compare_versions(current, latest):
+        return latest
+    return None
+
+
 def _cached_latest(name: str) -> str | None:
-    return latest_version_cache.cached_latest(name, lambda: _fetch_latest_version(name))
+    key = "opencode-v2" if name == "opencode" else name
+    return latest_version_cache.cached_latest(key, lambda: _fetch_latest_version(name))
 
 
 def _is_comparable_version(value: str | None) -> bool:
@@ -17288,18 +17648,6 @@ async def _read_opencode_custom_provider_ids() -> set[str]:
     return {pid for pid in custom_providers if isinstance(pid, str)}
 
 
-async def _read_opencode_config_api_key_provider_ids() -> set[str]:
-    providers = (await _read_opencode_user_config()).providers
-    return {pid for pid, cfg in providers.items() if _opencode_settings_api_key(opencode_provider_settings(cfg))}
-
-
-async def _read_opencode_config_api_key(provider_id: str) -> str | None:
-    if not isinstance(provider_id, str) or not provider_id.strip():
-        return None
-    provider = (await _read_opencode_user_config()).providers.get(provider_id.strip())
-    return _opencode_settings_api_key(opencode_provider_settings(provider))
-
-
 def _coerce_opencode_provider_catalog(providers_raw) -> dict:
     """Normalize OpenCode ``/provider`` payloads into an id-keyed map.
 
@@ -17343,12 +17691,17 @@ async def _get_opencode_providers_async() -> dict:
 
     server = lease.server
     try:
-        providers_raw, auth_raw, config_raw = await asyncio.gather(
-            server.get_providers(),
-            server.get_provider_auth(),
-            server.get_native_available_models(os.path.expanduser("~")),
-            return_exceptions=False,
-        )
+        if callable(getattr(server, "get_provider_settings_bundle", None)):
+            providers_raw, auth_raw, config_raw = await server.get_provider_settings_bundle(
+                os.path.expanduser("~")
+            )
+        else:
+            providers_raw, auth_raw, config_raw = await asyncio.gather(
+                server.get_providers(),
+                server.get_provider_auth(),
+                server.get_native_available_models(os.path.expanduser("~")),
+                return_exceptions=False,
+            )
     finally:
         await lease.release()
 
@@ -18026,11 +18379,7 @@ async def _preflight_opencode_provider_save_async(
     *,
     custom_provider: tuple[str, str] | None,
 ) -> tuple[dict | None, str | None, bool]:
-    from vibe.opencode_config import (
-        read_opencode_provider_base_url,
-        read_opencode_provider_keys,
-        read_opencode_provider_auth_targets,
-    )
+    from vibe.opencode_config import opencode_provider_auth_targets
 
     major = await _opencode_cli_major_version_async()
     state = await asyncio.to_thread(
@@ -18039,18 +18388,22 @@ async def _preflight_opencode_provider_save_async(
         strict_v2_creds=False,
         logger_instance=logger,
     )
+    provider_settings = opencode_provider_settings(state.providers.get(provider_id))
     config_key = api_key
-    stored_config_key = _opencode_settings_api_key(opencode_provider_settings(state.providers.get(provider_id)))
+    stored_config_key = _opencode_settings_api_key(provider_settings)
+    raw_stored_url = provider_settings.get("baseURL")
+    stored_base_url = raw_stored_url if isinstance(raw_stored_url, str) and raw_stored_url.strip() else None
+    existing_entry = state.auth_entries.get(provider_id)
     if not api_key and custom_provider is None and major == 1:
         config_key = stored_config_key
-        if not config_key:
-            keys = await asyncio.to_thread(read_opencode_provider_keys, logger_instance=logger)
-            config_key = keys.get(provider_id)
+        if not config_key and isinstance(existing_entry, dict) and existing_entry.get("type") == "api":
+            auth_key = existing_entry.get("key")
+            config_key = auth_key if isinstance(auth_key, str) and auth_key else None
         if not config_key and provider_id not in state.custom_provider_ids:
             return {"ok": False, "message": "api_key is required"}, None, False
 
     if not api_key:
-        targets = await asyncio.to_thread(read_opencode_provider_auth_targets, provider_id)
+        targets = opencode_provider_auth_targets(state.probe, provider_id)
         if len(targets) > 1:
             if base_url is not _BASE_URL_UNCHANGED and any(url != base_url for url, _ in targets):
                 return {
@@ -18059,7 +18412,10 @@ async def _preflight_opencode_provider_save_async(
                 }, None, False
             config_key = None
         if custom_provider is None and major != 1:
-            has_own_v2 = await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
+            has_own_v2 = any(
+                row.get("active") and str(row.get("integration_id") or "").strip() == provider_id
+                for row in state.v2_credentials
+            )
             if not (
                 any(key and key.strip() for _, key in targets)
                 or has_own_v2
@@ -18078,11 +18434,10 @@ async def _preflight_opencode_provider_save_async(
             if (
                 needs_native_cleanup
                 and base_url is not _BASE_URL_UNCHANGED
-                and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                and stored_base_url != base_url
             ):
                 return _opencode_destination_conflict_error(), None, False
         if major != 2 and not needs_native_cleanup and (config_key or major == 1):
-            existing_entry = state.auth_entries.get(provider_id)
             if existing_entry is not None:
                 stored_key = config_key or stored_config_key
                 is_same_v1_migrated_key = (
@@ -18091,7 +18446,7 @@ async def _preflight_opencode_provider_save_async(
                 if major == 1 and not api_key and stored_key and not is_same_v1_migrated_key:
                     if (
                         base_url is not _BASE_URL_UNCHANGED
-                        and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                        and stored_base_url != base_url
                     ):
                         return _opencode_destination_conflict_error(), None, False
                     config_key = None

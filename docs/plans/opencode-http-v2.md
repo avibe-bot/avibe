@@ -182,3 +182,19 @@ does not establish behavior on other operating systems, live accounts or IM.
 | Direct, OAuth, aliases and Hub consent | [Provider tests](../../tests/test_opencode_v2_providers_auth.py), [AUTH-SETUP-944](../../tests/scenarios/auth_setup/catalog.yaml) and [Hub migration](../../tests/test_model_hub_legacy_opencode_migration.py) |
 | Variants, reused sessions and delayed forks | [Reasoning variants](../../tests/test_opencode_reasoning_variants.py), [session manager](../../tests/test_opencode_session_manager.py) and [fork tests](../../tests/test_session_fork.py) |
 | Lost acknowledgements, interrupted streams, restart, SQLite contention and Stop | [Recovery](../../tests/test_opencode_v2_recovery_f3_f6.py), [restore](../../tests/test_opencode_restore_polls.py), [Stop](../../tests/test_opencode_stop_receipt.py) and [MESSAGE-DELIVERY-334](../../tests/scenarios/message_delivery/catalog.yaml) |
+
+## Installer contract (December 2026)
+
+An ordinary V1 upgrade can exit successfully without installing the offered V2.
+Only the existing Upgrade now action in settings or setup may request the
+shown 1.x to 2.x transition. Preserve the auto-update preference, idle and
+settled-release gates, and same-major updates even when a newer major exists.
+Fresh installs use the [V2 installer or private npm package](https://opencode.ai/docs/).
+Keep the selected source and private desktop prefix, recognize V1 launchers,
+and repair within a known series. Leave unknown broken installations in place.
+Reuse installation locks and runtime refresh. Verify the selected executable
+reached the offered version before reporting success. Authentication, session
+migration and page layout are unchanged.
+
+Validate with failure-first installer tests, isolated native and private npm
+installs, and separate page and conversation checks before merge.

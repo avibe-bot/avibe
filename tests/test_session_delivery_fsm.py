@@ -504,6 +504,104 @@ def test_hfr_137_opencode_turn_claim_that_loses_to_cleanup_during_write_is_compe
     assert rows[0]["turn_id"] is None
 
 
+def test_hfr_137_opencode_turn_claim_that_loses_to_idle_cleanup_wakes_on_fresh_generation(
+    managers,
+    monkeypatch,
+) -> None:
+    """HFR-137: when idle cleanup retires AND evicts the shared-server generation during
+    an off-loop commit, the losing claim compensates off the retired generation and
+    immediately wakes via drain_delivery_queue on a fresh generation instead of staying queued."""
+
+    manager, _other, engine, engine_b, starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_backend="opencode", agent_variant="opencode")
+        )
+    registry = RuntimeActivationRegistry()
+    identity = registry.attach("opencode", "http://127.0.0.1:4096")
+    current_identity = [identity]
+    manager.controller.runtime_activation = registry
+    manager.controller.agent_service.activation_registry = registry
+    manager.controller.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda _backend, **_binding: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+    claim_entered = threading.Event()
+    allow_claim = threading.Event()
+    retired: list[bool] = []
+    delivered: list = []
+    claimed_turn_ids: list[str] = []
+    original_claim = delivery_store.claim_start_batch
+    paused_once = False
+
+    def claim_with_barrier(*args, **kwargs):
+        nonlocal paused_once
+        result = original_claim(*args, **kwargs)
+        if result is not None and "turn" in result:
+            claimed_turn_ids.append(str(result["turn"]["id"]))
+        if not paused_once:
+            paused_once = True
+            claim_entered.set()
+            assert allow_claim.wait(timeout=2)
+        return result
+
+    monkeypatch.setattr(delivery_store, "claim_start_batch", claim_with_barrier)
+
+    def admit() -> None:
+        delivered.append(
+            asyncio.run(
+                manager.deliver(
+                    DeliveryRequest(
+                        session_id="ses_fsm",
+                        priority="p3",
+                        content="OpenCode prompt",
+                    ),
+                    context=_context(),
+                )
+            )
+        )
+
+    def retire() -> None:
+        def final_predicate() -> bool:
+            with engine_b.connect() as conn:
+                return delivery_store.active_turn(conn, "ses_fsm") is None
+
+        if registry.retire_if_current(identity, final_predicate):
+            current_identity[0] = None
+            retired.append(True)
+        else:
+            retired.append(False)
+
+    admission_thread = threading.Thread(target=admit)
+    retirement_thread = threading.Thread(target=retire)
+    admission_thread.start()
+    assert claim_entered.wait(timeout=2)
+    retirement_thread.start()
+    retirement_thread.join(timeout=2)
+    assert not retirement_thread.is_alive()
+    assert retired == [True]
+
+    allow_claim.set()
+    admission_thread.join(timeout=2)
+    assert not admission_thread.is_alive()
+
+    assert len(claimed_turn_ids) == 2
+    retired_turn_id, fresh_turn_id = claimed_turn_ids
+    assert retired_turn_id != fresh_turn_id
+    assert delivered[0].state == "claimed"
+    assert delivered[0].turn_id == fresh_turn_id
+    assert starts == [(fresh_turn_id, "OpenCode prompt")]
+    with engine.connect() as conn:
+        retired_turn = delivery_store.get_turn(conn, retired_turn_id)
+        active = delivery_store.active_turn(conn, "ses_fsm")
+    assert retired_turn is not None and retired_turn["state"] == "terminal"
+    assert active is not None and active["id"] == fresh_turn_id
+
+
 def test_hfr_137_opencode_turn_claim_confirmed_before_cleanup_blocks_retirement(
     managers,
 ) -> None:
@@ -8838,6 +8936,124 @@ def browser_wait(managers, monkeypatch):
     return connect
 
 
+@pytest.mark.parametrize("path", ["deadline", "resume"])
+@pytest.mark.parametrize("offset_us,expected", [(-1, False), (0, True), (1, True)])
+def test_review_reply_order_is_stamp_not_commit(managers, browser_wait, monkeypatch, path, offset_us, expected):
+    from datetime import datetime, timedelta, timezone
+
+    from core.caller_context import CallerContext
+    from core.handlers import browser_channel
+
+    manager, _other, _engine, writer, _starts = managers
+    started = datetime.now(timezone.utc).replace(microsecond=500_000)
+
+    class TestClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started
+
+    async def run():
+        session_id = "ses_fsm"
+        turn_id, context = await _activate(manager)
+        channel, connection = await browser_wait(turn_id)
+        hold_id = connection.hold.id
+        live = asyncio.create_task(asyncio.Event().wait())
+        manager.in_flight[session_id] = Turn(live, context, logical_turn_id=turn_id)
+        try:
+            result = await manager.deliver(DeliveryRequest(
+                session_id=session_id, priority="p3", content="done", author_id="local",
+            ), context=_context())
+            assert result.state == "queued"
+            # Commit before the wait in all cases to isolate the recorded time.
+            with writer.begin() as conn:
+                conn.execute(update(message_deliveries).where(message_deliveries.c.id == result.delivery_id).values(
+                    submitted_at=(started + timedelta(microseconds=offset_us)).isoformat(),
+                ))
+            monkeypatch.setattr(browser_channel, "datetime", TestClock)
+            monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
+            await channel.wait_for_user(CallerContext(session_id, turn_id=turn_id), hold_id)
+            assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
+            if path == "deadline":
+                targets = await asyncio.to_thread(
+                    browser_channel._reply_targets, connection.admission, session_id, connection.wait,
+                )
+                assert targets == ({None} if expected else set())
+            else:
+                wait = connection.wait
+                manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+                steered = await manager.deliver(DeliveryRequest(
+                    session_id=session_id, priority="p1", expected_delivery_id=result.delivery_id,
+                ), context=_context())
+                assert steered.state == "accepted" and steered.turn_id == turn_id
+                assert connection.hold.id == hold_id
+                if expected:
+                    assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
+                    assert connection.wait is None
+                else:
+                    assert connection.wait is wait
+                assert connection.frames.empty()
+        finally:
+            wait_task = connection.wait_task
+            channel.holds.shutdown()
+            live.cancel()
+            await asyncio.gather(live, *(task for task in (wait_task,) if task), return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_review_reply_committed_during_baseline_read(managers, browser_wait, monkeypatch):
+    from contextlib import contextmanager
+
+    from core.caller_context import CallerContext
+    from core.handlers import browser_channel
+
+    manager, _other, _engine, _writer, _starts = managers
+
+    async def run():
+        turn_id, _ = await _activate(manager)
+        channel, connection = await browser_wait(turn_id)
+        caller = CallerContext("ses_fsm", turn_id=turn_id)
+        loop = asyncio.get_running_loop()
+        at_baseline = asyncio.Event()
+        committed = threading.Event()
+        original = browser_channel.devices._preflight_read
+
+        @contextmanager
+        def gated():
+            # If wait opens a read, let the reply commit before its SELECT.
+            if not committed.is_set():
+                loop.call_soon_threadsafe(at_baseline.set)
+                assert committed.wait(3)
+            with original() as db:
+                yield db
+
+        monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
+        monkeypatch.setattr(browser_channel.devices, "_preflight_read", gated)
+        waiter = asyncio.create_task(channel.wait_for_user(caller, connection.hold.id))
+        gate = asyncio.create_task(at_baseline.wait())
+        try:
+            done, _ = await asyncio.wait({waiter, gate}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+            assert done
+            reply = await manager.deliver(DeliveryRequest(
+                session_id="ses_fsm", priority="p3", content="done", author_id="local",
+            ), context=_context())
+            assert reply.state == "queued"
+            committed.set()
+            await waiter
+            targets = await asyncio.to_thread(
+                browser_channel._reply_targets, connection.admission, "ses_fsm", connection.wait,
+            )
+            assert targets == {None}
+        finally:
+            committed.set()
+            gate.cancel()
+            wait_task = connection.wait_task
+            channel.holds.shutdown()
+            await asyncio.gather(waiter, gate, *(task for task in (wait_task,) if task), return_exceptions=True)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("case", [
     "no-reply", "withdrawn-before-deadline", "withdrawn-after-deadline", "multiple-withdrawals",
     "non-user", "other-account", "remote-owner", "wrong-instance", "empty-content", "pre-wait",
@@ -9197,8 +9413,9 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
 
 
 @pytest.mark.parametrize("finish", ["terminal", "cancel"])
-def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers, browser_wait, finish):
+def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers, browser_wait, monkeypatch, finish):
     from core.caller_context import CallerContext
+    from core.handlers import browser_channel
 
     manager, _other, engine, _writer, _starts = managers
 
@@ -9206,6 +9423,8 @@ def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers,
         session_id = "ses_fsm"
         origin_id = "waiting-origin"
         channel, connection = await browser_wait(origin_id)
+        # This test verifies hold adoption/resume, not reply-deadline expiry.
+        monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
         hold_id = connection.hold.id
         origin = CallerContext(session_id, turn_id=origin_id)
         await channel.wait_for_user(origin, hold_id)
@@ -9294,9 +9513,10 @@ def test_browser_reply_lookup_uses_bounded_plan_on_migrated_schema(tmp_path, sql
 
 @pytest.mark.parametrize("case", [
     "drained-after-deadline", "start-hook-error", "finish-hook-error", "feature-off", "prewrite-requeues",
+    "account-channel-only",
 ])
 def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatch, case):
-    from datetime import datetime
+    from datetime import datetime, timedelta, timezone
 
     from core import device_channel_release
     from core.caller_context import CallerContext
@@ -9313,6 +9533,20 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             assert not hasattr(manager, "browser_channel")
         else:
             channel, connection = await browser_wait(old_turn)
+            if case == "account-channel-only":
+                monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
+                monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+                started = datetime.now(timezone.utc).replace(microsecond=100000)
+
+                class TestClock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return started
+
+                monkeypatch.setattr(browser_channel, "datetime", TestClock)
+                monkeypatch.setattr(delivery_store, "turn_now_iso", lambda: (
+                    started + timedelta(microseconds=100000)
+                ).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
             hold_id = connection.hold.id
             await channel.wait_for_user(caller, hold_id)
             wait_task = connection.wait_task
@@ -9370,6 +9604,8 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 assert submitted_at.endswith("Z") and "." in submitted_at
                 submitted = datetime.fromisoformat(submitted_at[:-1] + "+00:00")
                 assert connection.wait.started_at <= submitted < connection.wait.deadline
+                if case == "account-channel-only":
+                    assert submitted.replace(microsecond=0) == started.replace(microsecond=0)
             if case in {"drained-after-deadline", "prewrite-requeues"}:
                 sampled = asyncio.Event()
                 loop = asyncio.get_running_loop()
@@ -9411,7 +9647,7 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             runner = manager.in_flight["ses_fsm"].task
             assert receiving_turn != old_turn
             assert _row(engine, reply)["state"] == "accepted"
-            if case in {"drained-after-deadline", "finish-hook-error", "prewrite-requeues"}:
+            if case in {"drained-after-deadline", "finish-hook-error", "prewrite-requeues", "account-channel-only"}:
                 assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
                 assert channel.holds.authorize(
                     hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,
@@ -9442,8 +9678,9 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
     asyncio.run(run())
 
 
-def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, browser_wait):
+def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, browser_wait, monkeypatch):
     from core.caller_context import CallerContext
+    from core.handlers import browser_channel
     from core.handlers.browser_channel import BrowserChannel, Connection
 
     manager, restarted, engine, _writer, _starts = managers
@@ -9451,6 +9688,8 @@ def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, brows
     async def run():
         turn_id, _ = await _activate(manager)
         channel, connection = await browser_wait(turn_id)
+        # This test verifies shutdown/restart teardown, not reply-deadline expiry.
+        monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
         hold_id = connection.hold.id
         caller = CallerContext("ses_fsm", turn_id=turn_id)
         await channel.wait_for_user(caller, hold_id)
@@ -9479,6 +9718,7 @@ def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, brows
 @pytest.mark.parametrize("with_reply", [False, True])
 def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, with_reply):
     from core.caller_context import CallerContext
+    from core.handlers import browser_channel
     from modules.agents.vibey.agent import VibeyAgent
 
     manager, _other, engine, _writer, _starts = managers
@@ -9493,6 +9733,9 @@ def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, 
 
     async def run():
         channel, connection = await browser_wait("finished-turn", session_id)
+        if with_reply:
+            # The with_reply path verifies reset-and-resume, not reply-deadline expiry.
+            monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
         hold_id = connection.hold.id
         caller = CallerContext(session_id, turn_id="finished-turn")
         await channel.wait_for_user(caller, hold_id)

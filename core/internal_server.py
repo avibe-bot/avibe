@@ -201,7 +201,7 @@ def create_app(
         controller.session_turns = manager
     manager.bind_context(_build_session_context)
     from core import device_channel_release
-    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+    if device_channel_release.browser_channel_enabled():
         from core.browser_channel_ipc import register_browser_channel_ipc
 
         register_browser_channel_ipc(app, manager, _bounded_json_object)
@@ -1935,6 +1935,39 @@ def create_app(
         if released is None:
             return JSONResponse(status_code=404, content={"ok": False, "error": "opencode_disabled"})
         return {"ok": True, "released": released}
+
+    @app.post("/internal/opencode/major-upgrade")
+    async def _run_opencode_major_upgrade(request: Request) -> Any:
+        """Gate manual OpenCode 1.x -> 2.x upgrades behind idle turn admission."""
+        payload = await _safe_json(request)
+        upgrade = payload.get("upgrade")
+        if (
+            not isinstance(upgrade, dict)
+            or not isinstance(upgrade.get("from"), str)
+            or not isinstance(upgrade.get("to"), str)
+            or not upgrade["from"].startswith("1.")
+            or not upgrade["to"].startswith("2.")
+        ):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_upgrade_request"})
+
+        coordinator = getattr(controller, "backend_restart_coordinator", None)
+        run_when_idle = getattr(coordinator, "run_when_idle", None)
+        if not callable(run_when_idle):
+            return JSONResponse(status_code=503, content={"ok": False, "error": "coordinator_unavailable"})
+
+        from vibe import api
+
+        async def _install() -> dict[str, Any]:
+            return await asyncio.to_thread(api.install_agent, "opencode", upgrade=upgrade)
+
+        try:
+            result = await run_when_idle("opencode", _install)
+        except Exception as exc:
+            logger.exception("internal OpenCode major upgrade failed")
+            return JSONResponse(status_code=500, content={"ok": False, "error": str(exc) or type(exc).__name__})
+        if result is None:
+            return JSONResponse(status_code=409, content={"ok": False, "code": "backend_busy"})
+        return {"ok": True, "result": result, "refreshed": True}
 
     @app.post("/internal/backend-auth/test")
     async def _test_backend_auth(request: Request) -> Any:

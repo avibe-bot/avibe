@@ -1,10 +1,11 @@
 // Design frames for one-way Standard -> Protected Vault conversion (owner request 2026-12-14).
-// Covers all 5 required states in zh, phone (390x844) & desktop (1280x820), light theme:
+// Covers all required states in zh, phone (390x844) & desktop (1280x820), light theme:
 //   1. Where 「改为保护档」 lives on a Standard secret (`menu-phone`, `menu-desktop`)
 //   2. Confirmation dialog with finalized two-sentence disclosure (`confirm-phone`, `confirm-desktop`)
 //   3. Top-level `sandbox.avibe.bot` Passkey card showing only signed facts (`sandbox-card-phone`, `sandbox-card-desktop`)
 //   4. After-state showing Protected badge, preserved name/tags/skill tags, and confirmation (`after-phone`, `after-desktop`)
 //   5. Refused cases: signing key & temporary secret (`refused-signing-*`, `refused-temp-*`)
+//   6. Automatic background WAL cleanup end-state dialog & Protected row pending/cleared (`wal-cleanup-*`)
 import { CheckCircle2 } from 'lucide-react';
 
 import { VaultStandardUpgradeDialog } from '@/components/ui/vault-standard-upgrade-dialog';
@@ -37,6 +38,17 @@ const awsDeployProtected = secret('AWS_DEPLOY', {
   fields: ['access_key_id', 'secret_access_key'],
   use_count: 31,
   last_used_at: '2026-12-14T06:00:00Z',
+});
+
+const awsDeployProtectedWalPending = secret('AWS_DEPLOY', {
+  protection: 'protected',
+  description: '部署到 ap-east-1 的 IAM 用户',
+  tags: ['skill:deploy-aws', 'prod'],
+  default_field: 'access_key_id',
+  fields: ['access_key_id', 'secret_access_key'],
+  use_count: 31,
+  last_used_at: '2026-12-14T06:00:00Z',
+  wal_cleanup_pending: true,
 });
 
 const githubLoginWithTotp = secret('GITHUB_DEPLOY_AUTH', {
@@ -89,6 +101,16 @@ const afterFixtures = vaultFixtures({
   '/api/vault/vmk': { ok: true, exists: true, wrap_meta: '{"v":1}' },
 });
 
+const walCleanupPendingFixtures = vaultFixtures({
+  ...vaultApi({
+    secrets: [awsDeployProtectedWalPending, githubLoginWithTotp, mpcTreasuryKey, stagingTempToken],
+    grants: [],
+    requests: [],
+    capabilities: { totp_standard: true, totp_protected: true },
+  }),
+  '/api/vault/vmk': { ok: true, exists: true, wrap_meta: '{"v":1}' },
+});
+
 const afterToast = (
   <div
     role="status"
@@ -109,6 +131,19 @@ const confirmDialog = (
     description="部署到 ap-east-1 的 IAM 用户"
     fieldCount={2}
     tags={['skill:deploy-aws', 'prod']}
+    onConfirm={noop}
+    onClose={noop}
+  />
+);
+
+const walCleanupDialog = (
+  <VaultStandardUpgradeDialog
+    open
+    secretName="AWS_DEPLOY"
+    description="部署到 ap-east-1 的 IAM 用户"
+    fieldCount={2}
+    tags={['skill:deploy-aws', 'prod']}
+    walCleanupPending
     onConfirm={noop}
     onClose={noop}
   />
@@ -258,6 +293,75 @@ const designFrames = frames([
     fixtures: beforeFixtures,
     click: ['role=button[name="{t:vaults.rowActions}"] >> nth=3'],
     render: consolePage(<VaultsPage />),
+  },
+  // 6a. Dialog end state while background WAL cleanup is owed (desktop first, then phone)
+  {
+    name: 'wal-cleanup-dialog-desktop',
+    title: '标准档改为保护档 · 完成弹窗（旧密文后台清除中）· 桌面',
+    width: 1280,
+    height: 820,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: walCleanupPendingFixtures,
+    render: overDesktop(walCleanupDialog),
+  },
+  {
+    name: 'wal-cleanup-dialog-phone',
+    title: '标准档改为保护档 · 完成弹窗（旧密文后台清除中）· 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: walCleanupPendingFixtures,
+    render: overPhone(walCleanupDialog),
+  },
+  // 6b. Protected row while background WAL cleanup is owed (desktop first, then phone)
+  {
+    name: 'wal-cleanup-row-pending-desktop',
+    title: '标准档改为保护档 · 保护档列表行（旧标准档密文清除中）· 桌面',
+    width: 1280,
+    height: 820,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: walCleanupPendingFixtures,
+    render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'wal-cleanup-row-pending-phone',
+    title: '标准档改为保护档 · 保护档列表行（旧标准档密文清除中）· 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: walCleanupPendingFixtures,
+    render: phoneShell('/vaults', <VaultsPage />),
+  },
+  // 6c. Protected row after background WAL cleanup clears (line gone, nothing shown after)
+  {
+    name: 'wal-cleanup-row-cleared-desktop',
+    title: '标准档改为保护档 · 保护档列表行（后台清除完毕，状态行消失）· 桌面',
+    width: 1280,
+    height: 820,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: afterFixtures,
+    render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'wal-cleanup-row-cleared-phone',
+    title: '标准档改为保护档 · 保护档列表行（后台清除完毕，状态行消失）· 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: afterFixtures,
+    render: phoneShell('/vaults', <VaultsPage />),
   },
 ]);
 

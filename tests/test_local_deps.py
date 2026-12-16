@@ -315,6 +315,7 @@ def test_install_runner_does_not_persist_a_non_agent_cli_path(monkeypatch):
     out = api._run_install_command("tool", ["bash", "-c", "true"], lambda value: value, mode="install")
 
     assert out["ok"] is True
+    assert out["message"] == "tool installed successfully"
     assert out["path"] == "/usr/local/bin/tool"
     assert config_loads == []
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import functools
 import http.client
 import io
 import json
@@ -105,9 +104,9 @@ _ERROR_OBSERVATION_BYTES = 256 * 1024
 _LOCAL_PROJECTION_TIMEOUT_SECONDS = ENGINE_TRANSPORT_TIMEOUT_SECONDS
 # A streamed response that sends the gateway no byte for this long is stalled.
 # The engine sets no timeout once its upstream is connected, so the gateway,
-# its downstream client, bounds it. Only (Source vendor, protocol) pairs whose
-# untranslated streams were measured to keep sending in every phase are
-# bounded: Anthropic sends a ping every 10 s, even while a relay buffers a tool
+# its downstream client, bounds it. The 120 s bound only covers pairs whose
+# untranslated streams were measured to keep sending in every phase.
+# Anthropic sends a ping every 10 s, even while a relay buffers a tool
 # call's input, and OpenAI's Responses events never paused for more than 36 s,
 # including before the first event of a cold 250K-token prompt. The engine
 # holds SSE comments and its translators drop heartbeats, so an xAI tool call
@@ -115,6 +114,10 @@ _LOCAL_PROJECTION_TIMEOUT_SECONDS = ENGINE_TRANSPORT_TIMEOUT_SECONDS
 # (docs/plans/model-hub-inference-deadlines.md, "Stream idle bound").
 _STREAM_IDLE_TIMEOUT_SECONDS = 120.0
 _STREAM_IDLE_BOUNDED_SOURCES = frozenset({("anthropic", "anthropic"), ("openai", "openai_responses")})
+# Across 1,737 successful Vibey Gemini streams (2026-12-15 19:53 to 12-16 10:20 UTC+8),
+# even the longest whole request was ~240 s, an upper bound on silence. Leave
+# headroom: transcoding can drop heartbeats during healthy long thinking.
+_VIBEY_GEMINI_OUTPUT_IDLE_SECONDS = 300.0
 _OFFICIAL_BASE_URLS = official_api_key_base_urls()
 logger = logging.getLogger(__name__)
 _ProjectedJSON = TypeVar("_ProjectedJSON")
@@ -1053,6 +1056,15 @@ class EngineClient:
                 prelude.close()
                 return ended(prelude_outcome)
 
+            # Only Vibey supplies a silence bound. Keep it through the entire
+            # prelude; after model output the Hub can interrupt but not replay.
+            if (
+                silence_bound_s is not None
+                and source.vendor == "gemini"
+                and request_protocol == source.protocol == "openai_chat"
+            ):
+                manual_read_bound = min(silence_bound_s, _VIBEY_GEMINI_OUTPUT_IDLE_SECONDS)
+
             loop = asyncio.get_running_loop()
             outcome_future: asyncio.Future[RawCallOutcome] = loop.create_future()
             response_stream = _response_stream(
@@ -1344,11 +1356,8 @@ async def probe_models(
     if not root:
         raise EngineClientError("source requires a base URL for model discovery")
     if protocol == "google":
-        # A Gemini Source keeps the names Google lists (``models/<id>``), as it always has on the OpenAI-compatible
-        # endpoint, so its saved routes and sessions name the same models on either surface.
         return await _probe_google_models(
-            root, secret=secret, timeout=timeout, full_names=normalized_vendor == "gemini",
-            first_page_only=first_page_only,
+            root, secret=secret, timeout=timeout, first_page_only=first_page_only,
         )
     try:
         url = upstream_api_url(root, "/v1/models", protocol)
@@ -1400,12 +1409,11 @@ async def probe_models(
 
 
 def _project_google_inventory(
-    reader: BinaryIO, *, full_names: bool = False,
+    reader: BinaryIO,
 ) -> tuple[tuple[DiscoveredModel, ...], str | None]:
     """Project routing identities and the continuation token, never model limits.
 
-    A model's identity is its listed ``models/<id>`` name without the collection, or the whole name with
-    ``full_names``.
+    The ``models/`` collection is required on the wire, never part of the routing identity.
     """
     names: dict[JSONScope, str] = {}
     objects: set[JSONScope] = set()
@@ -1434,7 +1442,7 @@ def _project_google_inventory(
             if event == "replace":
                 names.pop(scope, None)
             elif event == "scalar" and isinstance(value, str) and value.startswith("models/") and value[7:]:
-                names[scope] = value if full_names else value[7:]
+                names[scope] = value[7:]
         elif path == ("nextPageToken",):
             if event == "replace":
                 page_token, valid_token = None, True
@@ -1452,7 +1460,7 @@ def _project_google_inventory(
 
 
 async def _probe_google_models(
-    root: str, *, secret: str | None, timeout: float, full_names: bool = False,
+    root: str, *, secret: str | None, timeout: float,
     first_page_only: bool = False,
 ) -> tuple[DiscoveredModel, ...]:
     """Follow only page tokens on the same declared, credential-gated endpoint."""
@@ -1485,8 +1493,7 @@ async def _probe_google_models(
                             await run_owned_in_thread(body.write, chunk)
                         await run_owned_in_thread(body.seek, 0)
                         page, page_token = await run_owned_in_thread(
-                            _project_before_deadline, body,
-                            functools.partial(_project_google_inventory, full_names=full_names), deadline=deadline,
+                            _project_before_deadline, body, _project_google_inventory, deadline=deadline,
                         )
                 models.update((model.id, model) for model in page)
                 if first_page_only or page_token is None:

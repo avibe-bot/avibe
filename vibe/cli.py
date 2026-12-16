@@ -13756,12 +13756,31 @@ def _present_status_device_storage(payload: dict) -> dict:
     return shown
 
 
+def _vault_wal_cleanup_status() -> dict:
+    """Never initialize or migrate the database to obtain optional diagnostics."""
+    try:
+        path = paths.get_sqlite_state_path()
+        if path.is_file():
+            from storage.db import sqlite_engine_scope
+            from storage.vault_service import wal_cleanup_owed_diagnostics
+
+            with sqlite_engine_scope(path, read_only=True) as engine, engine.connect() as conn:
+                diag = wal_cleanup_owed_diagnostics(conn)
+            if diag["pending"]:
+                return {"vault_wal_cleanup_owed": diag}
+    except Exception:
+        # Status and doctor must also work on an unreadable or partial install.
+        pass
+    return {}
+
+
 def cmd_status():
     from core.update_checker import UpdateState
     from vibe.upgrade import blocked_upgrade_for_cli, last_package_space_check, package_space_detail
 
     payload = _present_status_device_storage(json.loads(_render_status()))
     payload.update(last_package_space_check())
+    payload.update(_vault_wal_cleanup_status())
     status = UpdateState.load().package_status(__version__)
     if status["state"] != "ok":
         payload["auto_update_status"] = status
@@ -14683,8 +14702,9 @@ def cmd_doctor(args=None):
 
     deep = bool(getattr(args, "doctor_deep", False)) if args is not None else False
     result = _doctor(deep=deep)
+    cleanup = _vault_wal_cleanup_status()
     if getattr(args, "json", False):
-        _print_cli_payload("doctor_report", **result)
+        _print_cli_payload("doctor_report", **result, **cleanup)
         return 0 if result["ok"] else 1
 
     # Terminal-friendly output
@@ -14707,6 +14727,8 @@ def cmd_doctor(args=None):
             if item.get("action"):
                 print(f"      → {item['action']}")
 
+    if cleanup:
+        print(f"\n  vault_wal_cleanup_owed: {json.dumps(cleanup['vault_wal_cleanup_owed'])}")
     summary = result.get("summary", {})
     print("\n  " + "-" * 30)
     print(

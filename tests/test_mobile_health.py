@@ -284,10 +284,24 @@ def upload_days(phone, ctx, grant, payload=None):
     assert (ack["accepted_seq"], ack["grant_id"]) == (body["device_seq"], grant)
 
 
+@pytest.mark.parametrize('version,expected', [
+    ('1', '1'), ('1.0.0', '1.0.0'), ('1.0 (92.1)', '1.0 (92.1)'), ('1.0 (12345678.1)', '1.0 (12345678.1)'),
+    ('1.0 (123456789.1)', 'unknown'), ('', 'unknown'), ('1..0', 'unknown'), ('1.', 'unknown'),
+    ('1 (2.)', 'unknown'), ('1 ()', 'unknown'), ('1 (2', 'unknown'), ('1 (2))', 'unknown'),
+    ('１.０', 'unknown'), ('1  (2)', 'unknown'), ('1\t(2)', 'unknown'), ('1\n', 'unknown'),
+    ('1.0 beta', 'unknown'), ('1 code=other', 'unknown'),
+])
+def test_refusal_log_accepts_only_bounded_numeric_versions(caplog, version, expected):
+    from vibe.health_refusal_log import log_refusal
+    log_refusal('device_upload', MobileError('invalid_payload'), app_version=version)
+    assert caplog.messages == [f'health_refused route=device_upload status=422 code=invalid_payload '
+                               f'device=unknown app_version={expected} field=unknown']
+
+
 def test_health_refusal_warning_on_device_ingress(channel_owner, monkeypatch, caplog):
     from tests.fixtures.device_serving_origin import paired_http_client
     from tests.test_device_health_service import connect
-    from vibe.ui_device_channel_routes import DAYS_PATH, RESULT_PATH
+    from vibe.ui_device_channel_routes import DAYS_PATH, MANIFEST_PATH, RESULT_PATH
 
     phone, ctx, config, _ = channel_owner()
     grant = connect(phone, ctx, ['steps'])
@@ -295,11 +309,13 @@ def test_health_refusal_warning_on_device_ingress(channel_owner, monkeypatch, ca
     body = dict(upload_payload(seq=2, names=['steps']), stream='recent', grant_id=grant)
     prefix = f'health_refused route=device_upload status=422 code=invalid_payload device={phone.device[:8]} '
     with paired_http_client(monkeypatch, config) as client:
+        manifest = dict(contract=1, app_version='1.0 (92.1)', os_version='1', timezone='UTC', capabilities={})
+        assert client.put(MANIFEST_PATH, headers=headers, json=manifest).status_code == 200
         caplog.clear()
         body['items'][0]['value']['count'] = -2.5  # Fractional and remains invalid if positive fractions normalize.
         response = client.put(DAYS_PATH, headers=headers, json=body)
         assert (response.status_code, response.json()) == (422, {'ok': False, 'code': 'invalid_payload', 'device_channel': 1})
-        assert caplog.record_tuples == [('vibe.health_refusal_log', 30, prefix + 'app_version=1 field=steps')]
+        assert caplog.record_tuples == [('vibe.health_refusal_log', 30, prefix + 'app_version=1.0 (92.1) field=steps')]
 
         caplog.clear()
         body['items'][0]['value']['count'] = 3

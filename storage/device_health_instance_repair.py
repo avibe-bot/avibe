@@ -76,7 +76,7 @@ def reconcile(opener):
         candidate = _candidate(reg, scope[0])
     if candidate is None:
         return False
-    with devices._live_transaction() as (reg, owner, _, started):
+    with devices._live_transaction(exact=True) as (reg, owner, _, started):
         if scope != (owner.instance, owner.binding, owner.pairing_epoch) or _candidate(reg, scope[0]) != candidate:
             return False
         return retire_observed(reg, owner, started, retirement.paired(reg, opener))

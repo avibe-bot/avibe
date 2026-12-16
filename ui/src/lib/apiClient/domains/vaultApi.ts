@@ -316,6 +316,8 @@ export function createVaultApi(transport: ApiTransport) {
     ): Promise<{
       ok: boolean;
       secret?: VaultSecret;
+      wal_checkpoint_completed?: boolean;
+      wal_cleanup_pending?: boolean;
       verified_standard_removed?: boolean;
       code?: string;
       message?: string;

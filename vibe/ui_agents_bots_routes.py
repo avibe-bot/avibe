@@ -198,6 +198,7 @@ def bots_list():
     from sqlalchemy import select
 
     from core.bots import BotService, bot_limit_payload
+    from core.vibe_agents import VibeAgentStore
     from storage.db import get_cached_sqlite_engine
     from storage.models import agent_sessions
 
@@ -206,13 +207,17 @@ def bots_list():
     context = g.authorization_context
     try:
         if context.is_instance_owner:
-            with BotService() as service:
-                try:
-                    service.ensure_main_bot(authorization_context=context)
-                except Exception as exc:
-                    unavailable = ui_server._main_bot_unavailable_code(exc)
-                    if unavailable is None:
-                        raise
+            store = VibeAgentStore(track_changes=False)
+            try:
+                with BotService(store) as service:
+                    try:
+                        service.ensure_main_bot(authorization_context=context)
+                    except Exception as exc:
+                        unavailable = ui_server._main_bot_unavailable_code(exc)
+                        if unavailable is None:
+                            raise
+            finally:
+                store.close()
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             conn.exec_driver_sql("BEGIN")
             bots = BotService.roster(conn, authorization_context=context)
