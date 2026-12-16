@@ -1755,14 +1755,19 @@ class Agent:
                 gated.append((call, result, not ended))
                 end = end or ended
             running: dict[int, asyncio.Task[ToolResult]] = {}
+            started_times: dict[int, tuple[float, str]] = {}
             try:
                 for index, (call, result, _) in enumerate(gated):
                     if call.id not in (skip_calls or {}):
+                        started_mono = time.monotonic()
+                        started_iso = datetime.now(timezone.utc).isoformat()
+                        started_times[index] = (started_mono, started_iso)
                         await emit(
                             ToolStarted,
                             tool_call_id=call.id,
                             name=call.name,
                             preview=json.dumps(call.arguments, ensure_ascii=False)[:500],
+                            started_at=started_iso,
                         )
                     if result is None:
                         instance = CallInstance(response.session_id, response.row_id, response.context_seq, call.id)
@@ -1785,6 +1790,8 @@ class Agent:
                         result,
                         emit,
                         emit_finished=call.id not in (skip_calls or {}),
+                        response_id=response.row_id,
+                        started=started_times.get(index),
                     )
                     terminate = terminate or result.terminate
             finally:
@@ -1812,14 +1819,41 @@ class Agent:
         emit: Callable[..., Awaitable[None]],
         *,
         emit_finished: bool = True,
+        response_id: Optional[str] = None,
+        started: Optional[tuple[float, str]] = None,
     ) -> None:
         message = ToolResultMessage(call.id, call.name, result.content, result.is_error, hosted=result.hosted)
         validate_message_append(self._rows, session_id=self.session_id, kind="tool_result", message=message)
         await self._save_state()
-        row = await self._scope.call(
-            lambda: self.store.append_tool_result(self.session_id, deepcopy(message), details=deepcopy(result.details)),
-            interruptible=False,
-        )
+        display_facts: Optional[dict[str, Any]] = None
+        if emit_finished and response_id and started is not None and call.name != "reply":
+            started_mono, started_iso = started
+            ended_iso = datetime.now(timezone.utc).isoformat()
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            display_facts = {
+                "started_at": started_iso,
+                "ended_at": ended_iso,
+                "duration_ms": duration_ms,
+            }
+        commit_with_facts = getattr(self.store, "append_tool_result_with_display_facts", None)
+        if callable(commit_with_facts) and display_facts is not None:
+            row = await self._scope.call(
+                lambda: commit_with_facts(
+                    self.session_id,
+                    deepcopy(message),
+                    details=deepcopy(result.details),
+                    response_id=response_id,
+                    display_facts=display_facts,
+                ),
+                interruptible=False,
+            )
+            facts_committed = True
+        else:
+            row = await self._scope.call(
+                lambda: self.store.append_tool_result(self.session_id, deepcopy(message), details=deepcopy(result.details)),
+                interruptible=False,
+            )
+            facts_committed = False
         self._rows.append(row)
         # The committed result, which a settlement race may have taken from another writer, not this execution's.
         if (isinstance(row.message, ToolResultMessage) and row.message.tool_name == "reply"
@@ -1837,6 +1871,7 @@ class Agent:
                 event_id=row.row_id,
                 is_error=result.is_error,
                 watch_id=result.details.get("watch_id"),
+                display_facts_committed=facts_committed,
             )
 
     async def _execute(
