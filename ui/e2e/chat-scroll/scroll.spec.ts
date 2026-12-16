@@ -548,10 +548,14 @@ test('older rows appear at once after a chat opened on its skeleton', async ({ p
 // One that lands while the platform is still moving the transcript (momentum after a flick) shifts the
 // rows, and the write that holds the reader's place is taken back by iOS (measured on iOS 27); the page
 // jumps. They wait for rest and go in with the one write that holds, as an older page does.
-test('settled-turn chips that arrive while the reader is still moving wait for rest, and hold their place', async ({ page }) => {
+for (const input of ['wheel', 'assistive'] as const) {
+test(`settled-turn chips that arrive while the reader is still moving wait for rest, and hold their place (${input})`, async ({ page }) => {
   await open(page, 'delay=0&images=0&activity=1&records=1&summaryHold=1&count=400');
+  // 'assistive': no wheel, touch or key (VoiceOver, a scrollbar drag): the first scroll that leaves the tail
+  // must arm the hold itself, so the page is settled (2 s) and still before it.
+  if (input === 'assistive') await page.waitForTimeout(2800);
   // The reader flicks up at once: the transcript keeps moving frame after frame, as momentum does.
-  await page.evaluate(() => window.__scrollLab.reader());
+  if (input === 'wheel') await page.evaluate(() => window.__scrollLab.reader());
   await transcript(page).evaluate((el) => {
     const fling = { stop: false };
     (window as unknown as { fling: typeof fling }).fling = fling;
@@ -588,4 +592,81 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
   expect(Math.abs(after! - reference!)).toBeLessThanOrEqual(1);
   // A flick in the first moments never takes the page back to the bottom.
   expect(await fromBottom(page)).toBeGreaterThan(150);
+});
+}
+
+// A chat opened on a saved snapshot has Agent Activity off until its bootstrap lands. A reader whose finger is
+// already down (held still, no scroll event to come) is carried from the moment Activity turns on, so the chips
+// that then arrive wait for the finger to lift.
+test('chips that arrive after Agent Activity turns on under a held finger wait for it to lift', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'the touch events are built in Chromium');
+  const query = 'reader=local&delay=0&images=0&activity=1&records=1&count=400';
+  // First visit: the chat is saved.
+  await open(page, query);
+  await page.waitForTimeout(1500);
+  // Second visit: painted from the snapshot, its bootstrap held back, and the chips' list held back.
+  await page.goto(`/e2e/chat-scroll/fixture.html?${query}&boot=1500&summaryHold=1`);
+  await expect(transcript(page).locator('[data-message-id]').first()).toBeVisible();
+  await expect.poll(() => fromBottom(page)).toBeLessThan(1);
+  await page.evaluate(() => {
+    window.__scrollLab.reader();
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    el.scrollTop -= 1500;
+    // The finger goes down and stays there.
+    const touch = new Touch({ identifier: 1, target: el, clientX: 200, clientY: 300 });
+    el.dispatchEvent(new TouchEvent('touchstart', { touches: [touch], targetTouches: [touch], changedTouches: [touch], bubbles: true, cancelable: true }));
+  });
+  await page.waitForTimeout(400);
+  await page.evaluate(() => window.__scrollLab.pinRef(0));
+  const reference = await page.evaluate(() => window.__scrollLab.refTop());
+  // The bootstrap lands (Activity turns on), then the list of chips.
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => window.__scrollLab.releaseSummary());
+  await page.waitForTimeout(900);
+  expect(await transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBe(0);
+  expect(Math.abs((await page.evaluate(() => window.__scrollLab.refTop()))! - reference!)).toBeLessThanOrEqual(1);
+  // The finger lifts: the chips come, and the reader's row stays.
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+    el.dispatchEvent(new TouchEvent('touchend', { touches: [], targetTouches: [], changedTouches: [], bubbles: true, cancelable: true }));
+  });
+  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBeGreaterThan(0);
+  await page.waitForTimeout(900);
+  expect(Math.abs((await page.evaluate(() => window.__scrollLab.refTop()))! - reference!)).toBeLessThanOrEqual(1);
+});
+
+// The hold ends with the follow: a reader who comes back to the latest message gets the chips at once, without
+// waiting for the transcript to come to rest (scroll events here keep coming, as a long glide's do).
+test('chips held while the reader is carried are drawn the moment they are back at the latest message', async ({ page }) => {
+  await open(page, 'delay=0&images=0&activity=1&records=1&summaryHold=1&count=400');
+  await page.evaluate(() => window.__scrollLab.reader());
+  await transcript(page).evaluate((el) => {
+    const fling = { stop: false };
+    (window as unknown as { fling: typeof fling }).fling = fling;
+    const step = () => {
+      if (fling.stop) return;
+      el.scrollTop -= 6;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.__scrollLab.releaseSummary());
+  await page.waitForTimeout(500);
+  expect(await transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBe(0);
+  // The reader turns round and runs down to the latest message; the platform's scroll events keep coming.
+  await transcript(page).evaluate((el) => {
+    (window as unknown as { fling: { stop: boolean } }).fling.stop = true;
+    window.__scrollLab.reader();
+    const down = () => {
+      const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+      el.scrollTop += Math.min(gap, 120);
+      el.dispatchEvent(new Event('scroll'));
+      requestAnimationFrame(down);
+    };
+    requestAnimationFrame(down);
+  });
+  await expect.poll(() => fromBottom(page)).toBeLessThan(2);
+  // Well inside the quiet a rest needs (a scroll every frame never lets it come), the chips are there.
+  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count(), { timeout: 1000 }).toBeGreaterThan(0);
 });
