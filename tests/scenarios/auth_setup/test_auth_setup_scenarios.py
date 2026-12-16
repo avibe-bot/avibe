@@ -25,6 +25,7 @@ from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
+from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -1269,7 +1270,7 @@ def test_limited_show_identity_closed_loop_installs_guest_lease(monkeypatch, tmp
             assert token == assertion
             return SimpleNamespace(key=private_key.public_key())
 
-    monkeypatch.setattr(show_identity, "PyJWKClient", ScenarioJwkClient)
+    monkeypatch.setattr("vibe.account_assertion.PyJWKClient", ScenarioJwkClient)
     form = {"state": state, "assertion": assertion}
     callback = client.post(
         show_identity.CALLBACK_PATH,
@@ -8236,6 +8237,13 @@ def test_browser_instance_admission_to_live_connection(browser_channel_origin):
     with pytest.raises(WebSocketDisconnect) as replay, _connect(browser, protocols=protocols):
         pytest.fail("the instance accepted a second use of the channel ticket")
     assert replay.value.code == 1008
+
+
+def test_browser_account_assertion_to_authenticated_connection(account_socket):
+    """Scenario: AUTH-SETUP-946. Link and reconnect inside Noise over credential-free HTTP."""
+    from tests.test_browser_channel_identity import assert_account_link_and_reconnect_keep_credentials_inside_noise
+
+    assert_account_link_and_reconnect_keep_credentials_inside_noise(account_socket)
 
 
 def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_path, monkeypatch):

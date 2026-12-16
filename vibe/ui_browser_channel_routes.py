@@ -93,7 +93,8 @@ def register_browser_channel_routes(app):
             from vibe.ui_server import device_listener_ticket
 
             try:
-                if not device_channel_release.SHIPS_BROWSER_CONNECTION:
+                if (not device_channel_release.SHIPS_BROWSER_CONNECTION
+                        or device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL):
                     raise MobileError("not_found", 404)
                 if request.url.scheme != "https":
                     raise MobileError("secure_transport_required", 403)

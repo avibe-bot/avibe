@@ -1546,6 +1546,7 @@
     "blockerJoiner": ", "
   },
   "remote_access": {
+    "browser_extension_device_name": "Browser extension",
     "address_retired": {
       "line": "This Avibe has a new address. People who can access it can open it after signing in at avibe.bot."
     },

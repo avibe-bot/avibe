@@ -1530,6 +1530,13 @@ device_channel_link_kinds = Table(
     Column("device_kind", String, nullable=False),
 )
 
+browser_account_links = Table(
+    "browser_account_links", metadata,
+    Column("link_epoch", String, primary_key=True),
+    Column("binding_id", String, nullable=False),
+    Column("account_session_id", String, nullable=False),
+)
+
 device_channel_digests = Table(
     "device_channel_digests", metadata,
     Column("digest", String, primary_key=True), Column("adoption_id", String, unique=True),

@@ -13,8 +13,9 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from core import device_channel_release
 from core.browser_channel_contract import Click
+from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
-from core.handlers.browser_channel import BrowserChannel
+from core.handlers.browser_channel import AccountGrant, BrowserChannel
 from core.mobile_health_contract import MobileError, object_fields
 
 
@@ -27,6 +28,7 @@ async def _events(service, ticket):
     except (SQLAlchemyError, SQLiteError, OSError):
         yield _frame({"type": "refused", "code": "registry_unavailable"})
         return
+    supervisor = asyncio.create_task(service.supervise_account(connection)) if connection.admission.account else None
     try:
         yield _frame({"type": "ready", "device_id": connection.admission.link.device_id, "connection_id": connection.id})
         while True:
@@ -35,7 +37,9 @@ async def _events(service, ticket):
             try:
                 await asyncio.wait((next_frame, closed), return_when=asyncio.FIRST_COMPLETED)
                 if closed.done():
-                    if service.dropped_count(connection):
+                    if connection.terminal_code is not None:
+                        yield _frame({"type": "error", "code": connection.terminal_code})
+                    elif service.dropped_count(connection):
                         yield _frame({"type": "error", "code": "event_stream_overflow"})
                     break
                 frame = next_frame.result()
@@ -50,6 +54,9 @@ async def _events(service, ticket):
                 yield _frame(frame)
     finally:
         with CancelScope(shield=True):
+            if supervisor is not None:
+                supervisor.cancel()
+                await asyncio.gather(supervisor, return_exceptions=True)
             await service.detach(connection)
 
 
@@ -73,18 +80,38 @@ def _agent_caller(manager, env):
 
 def register_browser_channel_ipc(app, manager, read_body):
     service = manager.browser_channel = BrowserChannel(manager.browser_receiving_turn_live)
+    envelopes = CredentialEnvelopes()
 
     async def dispatch(request: Request, operation: str):
         try:
-            if not device_channel_release.SHIPS_BROWSER_CONNECTION:
+            if not device_channel_release.browser_channel_enabled():
                 raise MobileError("not_found", 404)
-            data = await read_body(request, limit=16384)
+            data = await read_body(request, limit=24576 if operation == "account-install" else 16384)
             if operation == "connection":
                 object_fields(data, {"ticket"})
                 return StreamingResponse(_events(service, data["ticket"]), media_type="application/x-ndjson")
             if operation == "ticket":
+                if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                    raise MobileError("not_found", 404)
                 object_fields(data, {"credential"})
                 return {"ticket": await service.issue_ticket(data["credential"])}
+            if operation in {"account-install", "account-recipient", "account-ticket", "account-revoke", "take-back"}:
+                if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                    raise MobileError("not_found", 404)
+                if operation == "account-revoke":
+                    object_fields(data, {"connection_id"})
+                    await service.revoke_account(data["connection_id"])
+                    return {"ok": True}
+                if operation == "take-back":
+                    object_fields(data, {"connection_id", "hold_id", "reason"})
+                    if data["reason"] not in ("taken_back", "browser_cancelled"):
+                        raise MobileError("invalid_frame")
+                    await service.take_back(data["connection_id"], data["hold_id"], data["reason"])
+                    return {"ok": True}
+                if operation == "account-recipient":
+                    object_fields(data, set())
+                    return {"recipient": envelopes.issue()}
+                return await _account_admission(service, envelopes, operation, data)
             if operation == "click":
                 object_fields(data, {"connection_id", "request_id", "target", "decision"})
                 connection_id = data.pop("connection_id")
@@ -113,3 +140,36 @@ def register_browser_channel_ipc(app, manager, read_body):
             return JSONResponse({"code": "registry_unavailable"}, status_code=503)
 
     app.add_api_route("/internal/browser-channel/{operation}", dispatch, methods=["POST"])
+
+
+async def _account_admission(service, envelopes, operation, data):
+    import time
+
+    from core.handlers.browser_account_channel import authenticate_browser_link, install_browser_link
+    from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
+
+    fields = {"binding_id", "key_version"}
+    if operation == "account-install":
+        fields |= {"assertion", "challenge", "digest"}
+    else:
+        fields |= {"recipient", "sealed_credential"}
+    object_fields(data, fields)
+    registration = await asyncio.to_thread(load_registered_browser_identity)
+    if (data["binding_id"] != registration.binding_id
+            or type(data["key_version"]) is not int or data["key_version"] != registration.key_version):
+        raise MobileError("invalid_link", 403)
+    if operation == "account-install":
+        await asyncio.to_thread(
+            install_browser_link, registration, data["assertion"], data["challenge"], data["digest"],
+        )
+        return {"ok": True}
+    checked_at = time.monotonic()
+    digest = credential_digest(envelopes.open_once(data["recipient"], data["sealed_credential"]))
+    result = await asyncio.to_thread(authenticate_browser_link, registration, digest)
+    admission = replace(
+        result.admission,
+        account=AccountGrant(
+            registration.binding_id, registration.key_version, result.account_session_id, result.authority, checked_at + 10,
+        ),
+    )
+    return {"ticket": await service.issue_admission_ticket(admission)}
