@@ -11041,6 +11041,8 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         return _cli_repair_refusal(name)
     command_env = _command_env_for(selected)
     if source.kind == "npm":
+        if name == "opencode" and version and version[0] != ("1" if source.package == "opencode-ai" else "2"):
+            return _cli_repair_refusal(name)
         npm = resolve_cli_path("npm")
         if not npm:
             return _cli_repair_refusal(name)
@@ -11202,6 +11204,10 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
     if name == "opencode":
         # Check the selected launcher under the install lock, including private
         # generations. A background pin alone never authorizes a major change.
+        if existing_path is None and configured_path == name and is_desktop_managed_runtime():
+            if upgrade is not None or version or restore:
+                return _cli_repair_refusal(name)
+            return _run_desktop_backend_install(name, _truncate_output)
         health = detect_cli(configured_path, name)
         current = health.get("version")
         if upgrade is not None:
@@ -11237,8 +11243,6 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
             selected = health["path"] or (_native_vendor_install_target(name) if configured_path == name else configured_path)
             source = identify_repair_source(name, selected)
             if not source or source.kind == "brew" or (source.kind == "native" and not (restore and version)):
-                return _cli_repair_refusal(name)
-            if source.kind == "npm" and version and version[0] != ("1" if source.package == "opencode-ai" else "2"):
                 return _cli_repair_refusal(name)
             return _repair_broken_cli(name, selected, _truncate_output, version=version)
 
@@ -11653,7 +11657,17 @@ def _run_install_command(
             version_ok = not expected_version or (
                 observed == expected_version if "." in expected_version else observed.startswith(expected_version + ".")
             )
-            if health is not None and (health["status"] != "ok" or not version_ok):
+            if health is not None and health["status"] == "ok" and not version_ok:
+                return {
+                    "ok": False,
+                    "code": "version_mismatch",
+                    "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
+                                         expected=expected_version, actual=observed),
+                    "path": installed_path,
+                    "output": output,
+                    "detection": health,
+                }
+            if health is not None and health["status"] != "ok":
                 return {
                     **({"install_failure": "enospc"} if installer_no_space(raw_output) else {}),
                     "ok": False,

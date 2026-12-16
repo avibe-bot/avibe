@@ -1346,6 +1346,7 @@
     "backendUpgrade": "This Codex backend belongs to an older Avibe desktop Runtime and cannot be updated in place. Reopen the current desktop app to install it privately."
   },
   "cliHealth": {
+    "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
     "installReadbackFailed": "The installer finished, but the selected CLI is missing or cannot run. Installation was not verified; repair it and try again.",
     "repairUnavailable": "Avibe could not safely identify a supported repair source for {backend}. Reinstall it with its original installer or select the correct CLI path; no installation was changed.",
     "repairPathConflict": "Another OpenCode command is still visible in the repair environment. Repair was not started. Remove the conflicting PATH entry or reinstall OpenCode with its original installer."

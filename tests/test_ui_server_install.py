@@ -427,3 +427,21 @@ def test_install_job_dedupes_running_backend(monkeypatch):
         + 4.0
     )
     assert first["poll_timeout_seconds"] > private_install_budget
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"upgrade": {"from": "1.19.6", "to": "2.5.1"}}])
+def test_opencode_install_route_preserves_only_explicit_upgrade(monkeypatch, tmp_path, payload):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_setup_host_config("192.168.2.3")
+    start = Mock(return_value={"ok": True, "job_id": "job-1"})
+    monkeypatch.setattr(api, "start_agent_install_job", start)
+    client = app.test_client()
+    origin = "http://192.168.2.3:15131"
+    response = client.post(
+        "/api/agent/opencode/install",
+        headers=csrf_headers(client, origin),
+        base_url=origin,
+        **({"json": payload} if payload is not None else {}),
+    )
+    assert response.status_code == 200
+    start.assert_called_once_with("opencode", **(payload or {}))

@@ -793,19 +793,43 @@ def test_codex_homebrew_upgrade_readback_rechecks_identity(tmp_path, monkeypatch
 def test_opencode_unknown_native_series_is_preserved(native_case):
     c = native_case
     old_cli(c)
-    original = c['target'].read_bytes()
-    result = api.install_agent('opencode')
-    assert not result['ok'] and result['code'] == 'repair_source_unknown'
-    assert not c['network'].exists() and c['target'].read_bytes() == original
+    original = c["target"].read_bytes()
+    result = api.install_agent("opencode")
+    assert not result["ok"] and result["code"] == "repair_source_unknown"
+    assert not c["network"].exists() and c["target"].read_bytes() == original
 
 
-@pytest.mark.parametrize('current,target', [('1.19.6', '2.5.1'), ('2.5.0', '2.5.1')])
+@pytest.mark.parametrize("current,target", [("1.19.6", "2.5.1"), ("2.5.0", "2.5.1")])
 def test_opencode_unattended_pin_cannot_cross_major_or_accept_noop(native_case, current, target):
     c = native_case
-    executable(c['target'], f'import sys\nfrom pathlib import Path\nif sys.argv[1] == "--version": print({current!r})\nelse: Path({str(c["old"])!r}).write_text(" ".join(sys.argv[1:]))\n')
-    result = api.install_agent('opencode', version=target)
-    assert not result['ok'] and not c['persist']
-    if current.startswith('1.'):
-        assert not c['old'].exists()
+    executable(
+        c["target"],
+        f'import sys\nfrom pathlib import Path\nif sys.argv[1] == "--version": print({current!r})\nelse: Path({str(c["old"])!r}).write_text(" ".join(sys.argv[1:]))\n',
+    )
+    result = api.install_agent("opencode", version=target)
+    assert not result["ok"] and not c["persist"]
+    if current.startswith("1."):
+        assert not c["old"].exists()
     else:
-        assert c['old'].read_text() == 'upgrade 2.5.1 --method curl'
+        assert c["old"].read_text() == "upgrade 2.5.1 --method curl"
+
+
+@pytest.mark.parametrize("after", ["1.19.6", "2.5.1"])
+def test_opencode_manual_major_requires_selected_path_to_reach_offer(native_case, after):
+    c = native_case
+    replacement = f'#!{sys.executable}\nprint("opencode v{after}")\n'
+    executable(
+        c["target"],
+        f"""import sys
+from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print('1.19.6')
+elif sys.argv[1:] == ['upgrade', '--major', '--method', 'curl']:
+    Path(__file__).write_text({replacement!r})
+""",
+    )
+    result = api.install_agent("opencode", upgrade={"from": "1.19.6", "to": "2.5.1"})
+    assert result["detection"]["version"] == after
+    assert result["ok"] == (after == "2.5.1")
+    if not result["ok"]:
+        assert result["code"] == "version_mismatch" and not c["persist"]

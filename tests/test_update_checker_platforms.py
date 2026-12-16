@@ -1814,17 +1814,27 @@ def test_opencode_auto_update_settles_same_series_despite_major_offer(monkeypatc
             return await operation()
 
     installs = []
-    runtime = {'auto_update': True, 'has_update': True, 'latest_version': '2.5.1',
-               'current_version': '1.19.5', 'status': 'ok'}
+    runtime = {
+        "auto_update": True,
+        "has_update": True,
+        "latest_version": "2.5.1",
+        "current_version": "1.19.5",
+        "status": "ok",
+    }
     checker = _backend_auto_update_checker(
-        monkeypatch, tmp_path, sqlite_schema_db_factory, Coordinator(),
-        {name: runtime if name == 'opencode' else {'auto_update': False}
-         for name in ('codex', 'claude', 'opencode', 'antigravity')},
-        lambda name, version: installs.append((name, version)) or {'ok': True},
+        monkeypatch,
+        tmp_path,
+        sqlite_schema_db_factory,
+        Coordinator(),
+        {
+            name: runtime if name == "opencode" else {"auto_update": False}
+            for name in ("codex", "claude", "opencode", "antigravity")
+        },
+        lambda name, version: installs.append((name, version)) or {"ok": True},
     )
-    monkeypatch.setattr('vibe.api._cached_latest', lambda name: '1.19.6' if name == 'opencode-v1' else '2.5.1')
+    monkeypatch.setattr("vibe.api._cached_latest", lambda name: "1.19.6" if name == "opencode-v1" else "2.5.1")
     asyncio.run(checker._do_check())
-    assert not installs and checker.state.backend_releases_seen['opencode']['version'] == '1.19.6'
-    _settled(checker, opencode='1.19.6')
+    assert not installs and checker.state.backend_releases_seen["opencode"]["version"] == "1.19.6"
+    _settled(checker, opencode="1.19.6")
     asyncio.run(checker._do_check())
-    assert installs == [('opencode', '1.19.6')]
+    assert installs == [("opencode", "1.19.6")]
