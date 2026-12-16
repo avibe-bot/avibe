@@ -43,6 +43,122 @@ UNUSABLE_SENTENCES = {
     'en': "The device data on this Avibe can't be used. Clear it, then link your phone again.",
     'zh': '这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。',
 }
+AGENT_RESTART_TAIL = ' Tell the user this; do not restart Avibe yourself.'
+RESTART_CLI_NEXT = RESTART_SENTENCES['en'] + AGENT_RESTART_TAIL
+LOW_SPACE_CLI_NEXT = LOW_SPACE_SENTENCES['en'] + AGENT_RESTART_TAIL
+UNUSABLE_CLI_NEXT = (
+    "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
+    "phone again."
+)
+PHONES_UNAVAILABLE_CLI_NEXT = (
+    'Avibe could not check iPhones just now. Try again in a minute; this does not mean no iPhone is linked.'
+)
+UNAVAILABLE_CLI_NEXT = (
+    'Avibe could not do this just now, so this command did nothing: nothing new was sent and nothing changed. '
+    'Try once more; if it fails again, tell the user.'
+)
+
+# All 96 (start_state x 32 marker sets) state words generated once from origin/master
+# (commit 6434e4791a, vibe/device_storage_state.py:recheck_state).
+# Bitmask bits: RESTAGE=1, UNUSABLE_KEY=2, INTENT=4, CLEANUP_ONLY=8, ADDRESS_CUTOFF=16.
+MASTER_RECHECK_STATE_WORDS = {
+    ('ready', 0): 'ready',
+    ('ready', 1): 'waiting',
+    ('ready', 2): 'waiting',
+    ('ready', 3): 'waiting',
+    ('ready', 4): 'waiting',
+    ('ready', 5): 'waiting',
+    ('ready', 6): 'waiting',
+    ('ready', 7): 'waiting',
+    ('ready', 8): 'waiting',
+    ('ready', 9): 'waiting',
+    ('ready', 10): 'waiting',
+    ('ready', 11): 'waiting',
+    ('ready', 12): 'waiting',
+    ('ready', 13): 'waiting',
+    ('ready', 14): 'waiting',
+    ('ready', 15): 'waiting',
+    ('ready', 16): 'waiting',
+    ('ready', 17): 'waiting',
+    ('ready', 18): 'waiting',
+    ('ready', 19): 'waiting',
+    ('ready', 20): 'waiting',
+    ('ready', 21): 'waiting',
+    ('ready', 22): 'waiting',
+    ('ready', 23): 'waiting',
+    ('ready', 24): 'waiting',
+    ('ready', 25): 'waiting',
+    ('ready', 26): 'waiting',
+    ('ready', 27): 'waiting',
+    ('ready', 28): 'waiting',
+    ('ready', 29): 'waiting',
+    ('ready', 30): 'waiting',
+    ('ready', 31): 'waiting',
+    ('waiting', 0): 'waiting',
+    ('waiting', 1): 'waiting',
+    ('waiting', 2): 'waiting',
+    ('waiting', 3): 'waiting',
+    ('waiting', 4): 'waiting',
+    ('waiting', 5): 'waiting',
+    ('waiting', 6): 'waiting',
+    ('waiting', 7): 'waiting',
+    ('waiting', 8): 'waiting',
+    ('waiting', 9): 'waiting',
+    ('waiting', 10): 'waiting',
+    ('waiting', 11): 'waiting',
+    ('waiting', 12): 'waiting',
+    ('waiting', 13): 'waiting',
+    ('waiting', 14): 'waiting',
+    ('waiting', 15): 'waiting',
+    ('waiting', 16): 'waiting',
+    ('waiting', 17): 'waiting',
+    ('waiting', 18): 'waiting',
+    ('waiting', 19): 'waiting',
+    ('waiting', 20): 'waiting',
+    ('waiting', 21): 'waiting',
+    ('waiting', 22): 'waiting',
+    ('waiting', 23): 'waiting',
+    ('waiting', 24): 'waiting',
+    ('waiting', 25): 'waiting',
+    ('waiting', 26): 'waiting',
+    ('waiting', 27): 'waiting',
+    ('waiting', 28): 'waiting',
+    ('waiting', 29): 'waiting',
+    ('waiting', 30): 'waiting',
+    ('waiting', 31): 'waiting',
+    ('unusable', 0): 'unusable',
+    ('unusable', 1): 'waiting',
+    ('unusable', 2): 'unusable',
+    ('unusable', 3): 'unusable',
+    ('unusable', 4): 'unusable',
+    ('unusable', 5): 'waiting',
+    ('unusable', 6): 'unusable',
+    ('unusable', 7): 'unusable',
+    ('unusable', 8): 'unusable',
+    ('unusable', 9): 'waiting',
+    ('unusable', 10): 'unusable',
+    ('unusable', 11): 'unusable',
+    ('unusable', 12): 'unusable',
+    ('unusable', 13): 'waiting',
+    ('unusable', 14): 'unusable',
+    ('unusable', 15): 'unusable',
+    ('unusable', 16): 'unusable',
+    ('unusable', 17): 'waiting',
+    ('unusable', 18): 'unusable',
+    ('unusable', 19): 'unusable',
+    ('unusable', 20): 'unusable',
+    ('unusable', 21): 'waiting',
+    ('unusable', 22): 'unusable',
+    ('unusable', 23): 'unusable',
+    ('unusable', 24): 'unusable',
+    ('unusable', 25): 'waiting',
+    ('unusable', 26): 'unusable',
+    ('unusable', 27): 'unusable',
+    ('unusable', 28): 'unusable',
+    ('unusable', 29): 'waiting',
+    ('unusable', 30): 'unusable',
+    ('unusable', 31): 'unusable',
+}
 
 QUIET_HEALTH = {'device_storage': 'waiting', 'device_quiet_home': True}
 QUIET_LOW_SPACE_HEALTH = {'device_storage': 'waiting', 'device_quiet_home': True, 'device_storage_reason': 'low_space'}
@@ -88,22 +204,13 @@ def vibe_device(line):
 
 
 def status_json(monkeypatch, capsys) -> dict:
-    monkeypatch.setattr(
-        cli,
-        '_render_status',
-        lambda: json.dumps({
-            **json.loads(runtime.render_status(detect_extra_processes=False)),
-            **(
-                {'device_storage': __import__('vibe.device_storage_state', fromlist=['current_state']).current_state().localized('en')}
-                if device_channel_release.SHIPS_V1
-                else {}
-            ),
-        }),
-    )
-    monkeypatch.setattr('vibe.upgrade.blocked_upgrade_for_cli', lambda _v: None)
-    capsys.readouterr()
-    assert cli.cmd_status() == 0
-    return json.loads(capsys.readouterr().out)
+    orig_render_status = runtime.render_status
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime, 'render_status', lambda: orig_render_status(detect_extra_processes=False))
+        mp.setattr('vibe.upgrade.blocked_upgrade_for_cli', lambda _v: None)
+        capsys.readouterr()
+        assert cli.cmd_status() == 0
+        return json.loads(capsys.readouterr().out)
 
 
 def _spawn_earlier_page(stack: ExitStack, tmp_path: Path, home: Path):
@@ -128,49 +235,90 @@ def _spawn_earlier_page(stack: ExitStack, tmp_path: Path, home: Path):
 
 
 # Constructible cause-table rows: each row is verified across /api/version (+503 hint),
-# Settings > Devices (/api/devices en & zh), vibe status, and vibe device list.
+# Settings > Devices (/api/devices en & zh), vibe status, vibe device list, and real
+# devices.require_ready_storage(ctx, 'health').
+# expected_precheck is either None (returns without raising) or (code, details, exact_cli_next).
 CAUSE_TABLE_ROWS = [
     # (case_id, health_payload, meta_keys, reset_active, sqlite_fail, expected_state,
-    #  expected_hint, expected_devices_next, expected_list_next, expected_precheck_code)
+    #  expected_hint, expected_devices_next, expected_list_next, expected_precheck)
     ('1_quiet_census', QUIET_HEALTH, (), False, False, 'waiting',
-     RESTART_SENTENCES, RESTART_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT, 'device_storage_waiting'),
+     RESTART_SENTENCES, RESTART_SENTENCES, RESTART_CLI_NEXT,
+     ('device_storage_waiting', None, RESTART_CLI_NEXT)),
     ('2_quiet_low_space', QUIET_LOW_SPACE_HEALTH, (), False, False, 'waiting',
-     LOW_SPACE_SENTENCES, LOW_SPACE_SENTENCES, cli_device_channel.DEVICE_STORAGE_LOW_SPACE_NEXT, 'device_storage_waiting:low_space'),
+     LOW_SPACE_SENTENCES, LOW_SPACE_SENTENCES, LOW_SPACE_CLI_NEXT,
+     ('device_storage_waiting', {'reason': 'low_space'}, LOW_SPACE_CLI_NEXT)),
     ('3_5_6_7b_populated_waiting', WAITING_HEALTH, (), False, False, 'waiting',
-     RESTART_SENTENCES, RESTART_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT, 'device_storage_waiting'),
+     RESTART_SENTENCES, RESTART_SENTENCES, RESTART_CLI_NEXT,
+     ('device_storage_waiting', None, RESTART_CLI_NEXT)),
     ('4_populated_low_space', LOW_SPACE_HEALTH, (), False, False, 'waiting',
-     LOW_SPACE_SENTENCES, LOW_SPACE_SENTENCES, cli_device_channel.DEVICE_STORAGE_LOW_SPACE_NEXT, 'device_storage_waiting:low_space'),
+     LOW_SPACE_SENTENCES, LOW_SPACE_SENTENCES, LOW_SPACE_CLI_NEXT,
+     ('device_storage_waiting', {'reason': 'low_space'}, LOW_SPACE_CLI_NEXT)),
     ('7a_waiting_during_reset', WAITING_HEALTH, (), True, False, 'waiting',
-     None, None, None, None),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
     ('7a_quiet_during_reset', QUIET_HEALTH, (), True, False, 'waiting',
-     None, None, None, None),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
     ('7a_low_space_during_reset', LOW_SPACE_HEALTH, (), True, False, 'waiting',
-     None, None, None, None),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
     ('8_unusable', UNUSABLE_HEALTH, (), False, False, 'unusable',
-     None, UNUSABLE_SENTENCES, cli_device_channel.DEVICE_STORAGE_UNUSABLE_NEXT, 'device_storage_unusable'),
+     None, UNUSABLE_SENTENCES, UNUSABLE_CLI_NEXT,
+     ('device_storage_unusable', None, UNUSABLE_CLI_NEXT)),
     ('8_unusable_during_reset', UNUSABLE_HEALTH, (), True, False, 'unusable',
-     None, None, None, None),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
     ('9a_restage_after_clear', UNUSABLE_HEALTH, (RESTAGE_KEY,), False, False, 'waiting',
-     RESTART_SENTENCES, RESTART_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT, 'device_storage_waiting'),
+     RESTART_SENTENCES, RESTART_SENTENCES, RESTART_CLI_NEXT,
+     ('device_storage_waiting', None, RESTART_CLI_NEXT)),
+    ('9a_unusable_restage_with_intent', UNUSABLE_HEALTH, (RESTAGE_KEY, INTENT), False, False, 'waiting',
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT,
+     ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
+    ('9a_unusable_restage_with_cleanup_only', UNUSABLE_HEALTH, (RESTAGE_KEY, CLEANUP_ONLY), False, False, 'waiting',
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT,
+     ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
     ('9b_restage_on_ready', READY_HEALTH, (RESTAGE_KEY,), False, False, 'waiting',
-     RESTART_SENTENCES, RESTART_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT, 'device_storage_waiting'),
+     RESTART_SENTENCES, RESTART_SENTENCES, RESTART_CLI_NEXT,
+     ('device_storage_waiting', None, RESTART_CLI_NEXT)),
     ('10_address_cutoff_on_ready', READY_HEALTH, (ADDRESS_CUTOFF,), False, False, 'waiting',
-     RESTART_SENTENCES, RESTART_SENTENCES, cli_device_channel.DEVICE_STORAGE_WAITING_NEXT, 'device_storage_waiting'),
+     RESTART_SENTENCES, RESTART_SENTENCES, RESTART_CLI_NEXT,
+     ('device_storage_waiting', None, RESTART_CLI_NEXT)),
     ('11_intent_on_ready', READY_HEALTH, (INTENT,), False, False, 'waiting',
-     None, None, None, 'private_storage_unavailable'),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT,
+     ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
     ('12_cleanup_only_on_ready', READY_HEALTH, (CLEANUP_ONLY,), False, False, 'waiting',
-     None, None, None, 'private_storage_unavailable'),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT,
+     ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
     ('13_unusable_key_on_ready', READY_HEALTH, (UNUSABLE_KEY,), False, False, 'waiting',
-     None, None, None, 'private_storage_unavailable'),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT,
+     ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
     ('14_health_none', None, (), False, False, 'waiting',
-     None, None, None, None),
-    ('15_health_missing_field', {}, (), False, False, 'waiting',
-     None, None, None, None),
-    ('15_ready_without_generation', {'device_storage': 'ready'}, (), False, False, 'waiting',
-     None, None, None, None),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
+    ('15a_health_missing_field', {}, (), False, False, 'waiting',
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
+    ('15b_ready_without_generation', {'device_storage': 'ready'}, (), False, False, 'waiting',
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT,
+     ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
     ('16_sqlite_busy_in_observed', READY_HEALTH, (), False, True, 'waiting',
-     None, None, None, None),
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
 ]
+
+
+def test_recheck_state_word_matches_master_for_all_96_combinations():
+    from vibe.device_storage_state import READY, UNUSABLE, WAITING, recheck_state
+
+    marker_order = (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY, ADDRESS_CUTOFF)
+    starts = {'ready': READY, 'waiting': WAITING, 'unusable': UNUSABLE}
+
+    class _FakeReg:
+        def __init__(self, keys: set[str]):
+            self._keys = keys
+
+        def execute(self, _sql, params):
+            allowed = set(params)
+            return [(k,) for k in self._keys if k in allowed]
+
+    assert len(MASTER_RECHECK_STATE_WORDS) == 96
+    for (start_name, mask), expected_word in MASTER_RECHECK_STATE_WORDS.items():
+        present = {key for bit, key in enumerate(marker_order) if (mask >> bit) & 1}
+        got = recheck_state(starts[start_name], _FakeReg(present))
+        assert got.state == expected_word, (start_name, mask, present, got)
 
 
 @pytest.mark.no_sqlite_template
@@ -210,7 +358,10 @@ def test_restart_hint_predicate_ignores_runtime_files_and_respects_release_switc
 def test_cause_table_contract_across_banner_settings_and_cli(
     tmp_path, monkeypatch, capsys, tagged_device_seed, request
 ):
-    from core.handlers import devices
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from core.handlers import device_health_service as health_service, devices
+    from storage import device_channel_registry as reg_mod
     from tests.fixtures.registry_positions import prepare_uninspected_main
 
     _, cfg = quiet_home(tmp_path, monkeypatch, tagged_device_seed, request)
@@ -218,12 +369,22 @@ def test_cause_table_contract_across_banner_settings_and_cli(
     prepare_uninspected_main(cfg, reg)
     monkeypatch.setattr(api, 'get_version_info', lambda: {'current': '3.2.11'})
     monkeypatch.setattr(cli_device_channel, '_service', lambda: devices)
+    # Allow require_ready_storage to reach its real storage check against this test's live SQLite DB.
+    monkeypatch.setattr(health_service, 'admitted', lambda _ctx: nullcontext())
+    monkeypatch.setattr(health_service, '_session', lambda _reg, _ctx: None)
+    monkeypatch.setattr(devices, '_scope', lambda _cfg: ('inst-test', 'bind-test', 'epoch-test'))
+    monkeypatch.setattr(reg_mod.device_registry, 'binding_retired', lambda _reg, _binding: False)
+    eligible_ctx = SimpleNamespace(
+        session_id='ses-test',
+        authority=SimpleNamespace(is_remote=False, instance_id='inst-test'),
+    )
     local = ui_server.app.test_client()
     headers = csrf_headers(local, LOCAL)
     all_meta = (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY, ADDRESS_CUTOFF)
+    orig_sqlite_connect = sqlite3.connect
 
     def set_meta(keys):
-        with closing(sqlite3.connect(reg)) as db:
+        with closing(orig_sqlite_connect(reg)) as db:
             db.execute('DELETE FROM state_meta WHERE key IN (?,?,?,?,?)', all_meta)
             for key in keys:
                 val = '"2026-12-17T00:00:00+00:00"' if key == ADDRESS_CUTOFF else 'true'
@@ -235,17 +396,19 @@ def test_cause_table_contract_across_banner_settings_and_cli(
 
     for (
         case_id, health_payload, meta_keys, reset_active, sqlite_fail, expected_state,
-        expected_hint, expected_devices_next, expected_list_next, expected_precheck_code,
+        expected_hint, expected_devices_next, expected_list_next, expected_precheck,
     ) in CAUSE_TABLE_ROWS:
         set_meta(meta_keys)
         with monkeypatch.context() as case_mp:
             serve(case_mp, health_payload)
             case_mp.setattr(binding_admission, 'reset_in_progress', lambda flag=reset_active: flag)
             if sqlite_fail:
-                def _busy(*_a, **_kw):
-                    raise sqlite3.OperationalError('database is locked')
+                def _busy_ro(target, *a, **kw):
+                    if sys._getframe(1).f_code.co_name == '_observed':
+                        raise sqlite3.OperationalError('database is locked')
+                    return orig_sqlite_connect(target, *a, **kw)
 
-                case_mp.setattr('vibe.device_storage_state.recheck_state', _busy)
+                case_mp.setattr(sqlite3, 'connect', _busy_ro)
 
             assert restart_hint() == expected_hint, case_id
 
@@ -274,6 +437,8 @@ def test_cause_table_contract_across_banner_settings_and_cli(
                     expected_storage['next'] = expected_devices_next[lang]
                 assert catalog['device_storage'] == expected_storage, (case_id, lang)
                 assert 'device_channel_restart' not in catalog, case_id
+                if expected_state != 'unusable' or expected_devices_next is None:
+                    assert catalog.get('device_clear_action') is None, (case_id, lang)
 
             status = status_json(case_mp, capsys)
             if expected_devices_next is not None:
@@ -285,45 +450,22 @@ def test_cause_table_contract_across_banner_settings_and_cli(
 
             listed = vibe_device('vibe device list')
             assert 'restart_to_link' not in listed and 'device_storage' not in listed, case_id
-            if expected_list_next is not None:
-                assert listed.get('next') == expected_list_next, case_id
+            assert listed.get('next') == expected_list_next, case_id
+
+            # Exercise the real require_ready_storage precheck and assert ONE expected outcome per row.
+            if expected_precheck is None:
+                assert devices.require_ready_storage(eligible_ctx, 'health') is None, case_id
             else:
-                assert 'next' not in listed, case_id
-
-            # Verify precheck code & CLI error sentence for rows where storage state is diagnosed.
-            if not sqlite_fail:
-                from vibe.device_storage_state import DeviceStorageState, recheck_state
-
-                with closing(sqlite3.connect(reg)) as db:
-                    sampled = DeviceStorageState.from_health(health_payload)
-                    rechecked = recheck_state(sampled, db) if sampled.state != 'waiting' else sampled
-                if expected_precheck_code is None:
-                    assert (
-                        reset_active
-                        or not isinstance(health_payload, dict)
-                        or health_payload.get('device_storage') not in ('ready', 'waiting', 'unusable')
-                        or (health_payload.get('device_storage') == 'ready' and not health_payload.get('device_staged_generation'))
-                    ), case_id
-                else:
-                    code, _, reason = expected_precheck_code.partition(':')
-                    if rechecked.state == 'unusable':
-                        got = ('device_storage_unusable', None)
-                    elif rechecked.state == 'waiting' and rechecked.restart_helps:
-                        got = ('device_storage_waiting', 'low_space' if rechecked.wait_reason == 'low_space' else None)
-                    else:
-                        got = ('private_storage_unavailable', None)
-                    assert got == (code, reason or None), case_id
-                    cli_next = cli_device_channel.next_for_error(
-                        None, got[0], {'reason': got[1]} if got[1] else {},
-                    )
-                    if got[0] == 'private_storage_unavailable':
-                        assert 'Restart' not in cli_next and 'restart' not in cli_next, case_id
-                    elif got == ('device_storage_waiting', 'low_space'):
-                        assert cli_next == cli_device_channel.DEVICE_STORAGE_LOW_SPACE_NEXT, case_id
-                    elif got[0] == 'device_storage_waiting':
-                        assert cli_next == cli_device_channel.DEVICE_STORAGE_WAITING_NEXT, case_id
-                    elif got[0] == 'device_storage_unusable':
-                        assert cli_next == cli_device_channel.DEVICE_STORAGE_UNUSABLE_NEXT, case_id
+                expected_code, expected_details, expected_cli_next = expected_precheck
+                with pytest.raises(MobileError) as raised:
+                    devices.require_ready_storage(eligible_ctx, 'health')
+                assert (raised.value.code, raised.value.status, raised.value.details) == (
+                    expected_code, 503, expected_details,
+                ), case_id
+                cli_next = cli_device_channel.next_for_error(
+                    None, raised.value.code, raised.value.details or {},
+                )
+                assert cli_next == expected_cli_next, case_id
 
     set_meta(())
     # Switch-off keeps the pre-switch response shape with no device_channel, hint, or device_storage fields.
@@ -411,7 +553,7 @@ def test_real_waiting_home_carries_restart_sentence_for_both_quiet_and_populated
             }
 
         listed = vibe_device('vibe device list')
-        assert listed['next'] == cli_device_channel.DEVICE_STORAGE_WAITING_NEXT
+        assert listed['next'] == RESTART_CLI_NEXT
         status = status_json(monkeypatch, capsys)
         assert status['device_storage'] == {'state': 'waiting', 'message': RESTART_SENTENCES['en']}
 
@@ -478,7 +620,7 @@ def test_real_low_space_home_carries_low_space_reason_and_sentence(
             }
 
         listed = vibe_device('vibe device list')
-        assert listed['next'] == cli_device_channel.DEVICE_STORAGE_LOW_SPACE_NEXT
+        assert listed['next'] == LOW_SPACE_CLI_NEXT
         status = status_json(monkeypatch, capsys)
         assert status['device_storage'] == {'state': 'waiting', 'message': LOW_SPACE_SENTENCES['en']}
 
@@ -535,7 +677,7 @@ def test_a_moved_home_does_not_say_it_and_ready_started_runtime_markers_keep_cha
                     catalog = browser.get('/api/devices', headers={'Accept-Language': lang}).json()
                     assert catalog['device_storage'] == {'state': 'waiting', 'next': RESTART_SENTENCES[lang]}
             listed = vibe_device('vibe device list')
-            assert listed['next'] == cli_device_channel.DEVICE_STORAGE_WAITING_NEXT
+            assert listed['next'] == RESTART_CLI_NEXT
             status = status_json(monkeypatch, capsys)
             assert status['device_storage'] == {'state': 'waiting', 'message': RESTART_SENTENCES['en']}
 

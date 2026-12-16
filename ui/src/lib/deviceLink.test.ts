@@ -562,6 +562,45 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       expect(getDeviceChannelRestartHint()).toBeNull();
     });
 
+    it('rejects whitespace-only hint strings and trims padded valid hint strings', async () => {
+      const request = vi.fn<DeviceLinkRequestFn>();
+
+      for (const badHint of [
+        { en: '   ', zh: '重启一次 Avibe，手机功能就能用了。' },
+        { en: 'Restart Avibe once to use phone features.', zh: '\t\n ' },
+        { en: '  ', zh: '  ' },
+      ]) {
+        request.mockResolvedValueOnce(jsonResponse({
+          current: '3.2.11',
+          device_channel: 0,
+          hint: badHint,
+        }));
+        await expect(probeDeviceChannelVersion(request)).resolves.toEqual({
+          kind: 'indeterminate',
+          retryAfterMs: null,
+          switched: true,
+        });
+      }
+
+      request.mockResolvedValueOnce(jsonResponse({
+        current: '3.2.11',
+        device_channel: 0,
+        hint: {
+          en: '  Restart Avibe once to use phone features.  ',
+          zh: ' \n重启一次 Avibe，手机功能就能用了。\t ',
+        },
+      }));
+      await expect(probeDeviceChannelVersion(request)).resolves.toEqual({
+        kind: 'indeterminate',
+        retryAfterMs: null,
+        switched: true,
+        restartHint: {
+          en: 'Restart Avibe once to use phone features.',
+          zh: '重启一次 Avibe，手机功能就能用了。',
+        },
+      });
+    });
+
     it('delegates to released legacy reportNativeDevice (with reactivation retry) on positive legacy evidence', async () => {
       let allowDescribe = false;
       const { call } = installIosBridge(async (method) => {

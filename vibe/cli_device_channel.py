@@ -674,8 +674,6 @@ REASON_NEXT = {
     "capability_unavailable": "Health is not available on {device}. Tell the user.",
 }
 
-_STORAGE_WAITING_SENTENCE = _t("device.storageWaiting", "en")
-_STORAGE_LOW_SPACE_SENTENCE = _t("device.storageLowSpace", "en")
 _AGENT_RESTART_TAIL = " Tell the user this; do not restart Avibe yourself."
 
 _UNAVAILABLE = (
@@ -784,9 +782,10 @@ ERROR_NEXT = {
         "No iPhone is linked to this Avibe yet, so there is no Health status to check. Tell the user to install "
         "the Avibe App, sign in, and open this instance in it; run this command again only after they say they have."
     ),
-    "device_storage_waiting": _STORAGE_WAITING_SENTENCE + _AGENT_RESTART_TAIL,
-    "device_storage_waiting:quiet": _STORAGE_WAITING_SENTENCE + _AGENT_RESTART_TAIL,
-    "device_storage_waiting:low_space": _STORAGE_LOW_SPACE_SENTENCE + _AGENT_RESTART_TAIL,
+    "device_storage_waiting": _t("device.storageWaiting", "en") + _AGENT_RESTART_TAIL,
+    # Pre-unification builds sent details={"reason": "quiet"} on device_storage_waiting.
+    "device_storage_waiting:quiet": _t("device.storageWaiting", "en") + _AGENT_RESTART_TAIL,
+    "device_storage_waiting:low_space": _t("device.storageLowSpace", "en") + _AGENT_RESTART_TAIL,
     "device_storage_unusable": (
         "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
         "phone again."
@@ -852,9 +851,13 @@ UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to upd
 
 #: Agent-facing device-storage texts shared across every `vibe device` command (same source as Settings > Devices).
 DEVICE_STORAGE_WAITING_NEXT = ERROR_NEXT["device_storage_waiting"]
-DEVICE_STORAGE_LOW_SPACE_NEXT = ERROR_NEXT["device_storage_waiting:low_space"]
+# Pre-#4903 builds emitted restart_to_link on list_devices; keep mapping it to the unified sentence.
 RESTART_TO_LINK_NEXT = ERROR_NEXT["device_storage_waiting:quiet"]
 DEVICE_STORAGE_UNUSABLE_NEXT = ERROR_NEXT["device_storage_unusable"]
+
+PHONES_UNAVAILABLE_NEXT = (
+    "Avibe could not check iPhones just now. Try again in a minute; this does not mean no iPhone is linked."
+)
 
 NO_PHONE_NEXT = (
     "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
@@ -1339,17 +1342,14 @@ def present_devices(body: dict) -> dict:
     if storage_state == "unusable" and storage_next:
         shown["next"] = DEVICE_STORAGE_UNUSABLE_NEXT
     elif storage_state == "waiting" and storage_next:
-        shown["next"] = (
-            DEVICE_STORAGE_LOW_SPACE_NEXT
-            if storage.get("reason") == "low_space" or storage_next == _STORAGE_LOW_SPACE_SENTENCE
-            else DEVICE_STORAGE_WAITING_NEXT
-        )
+        shown["next"] = storage_next + _AGENT_RESTART_TAIL
     elif storage_state in {"waiting", "unusable"}:
-        pass  # Non-restart waiting or reset in progress: never fall through to NO_PHONE_NEXT.
+        shown["next"] = PHONES_UNAVAILABLE_NEXT
     elif body.get("restart_to_link"):
+        # Pre-#4903 builds emitted restart_to_link on list_devices.
         shown["next"] = RESTART_TO_LINK_NEXT
     elif (body.get("phones") or {}).get("state") == "unavailable":
-        shown["next"] = "Avibe could not check iPhones just now. Try again in a minute; this does not mean no iPhone is linked."
+        shown["next"] = PHONES_UNAVAILABLE_NEXT
     elif not any(device.get("kind") == "iphone" for device in devices):
         shown["next"] = NO_PHONE_NEXT
     return shown

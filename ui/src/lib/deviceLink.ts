@@ -194,12 +194,12 @@ export function isEligiblePrimaryWorkbenchPath(): boolean {
  */
 function extractRestartSentence(body: Record<string, unknown>): DeviceChannelRestartHint | null {
   const hint = body.hint;
-  if (
-    isPlainObject(hint)
-    && typeof hint.en === 'string' && hint.en.length > 0
-    && typeof hint.zh === 'string' && hint.zh.length > 0
-  ) {
-    return { en: hint.en, zh: hint.zh };
+  if (isPlainObject(hint) && typeof hint.en === 'string' && typeof hint.zh === 'string') {
+    const en = hint.en.trim();
+    const zh = hint.zh.trim();
+    if (en.length > 0 && zh.length > 0) {
+      return { en, zh };
+    }
   }
   return null;
 }

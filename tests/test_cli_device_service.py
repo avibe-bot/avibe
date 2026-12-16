@@ -322,7 +322,7 @@ def test_device_commands_on_waiting_unusable_and_unreachable_homes(tmp_path, mon
 
             listed = vibe_device("vibe device list")
             assert listed["ok"] is True and [d["kind"] for d in listed["devices"]] == ["host"]
-            assert "next" not in listed
+            assert listed["next"] == cli_device.PHONES_UNAVAILABLE_NEXT
 
             status = vibe_device("vibe device health status")
             assert (status["ok"], status["read_allowed"], status["sync_state"], status["diagnostic"]) == (
