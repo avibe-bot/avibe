@@ -819,3 +819,85 @@ async def test_publish_tool_projection_facts_reserves_write_lock_before_read_and
         assert cap_calls["sibling_call"]["duration_ms"] == 1000
         assert cap_calls["hosted_call"]["source_names"] == {"src_1": "Grok"}
         assert cap_calls["hosted_call"]["source_states"] == {"src_1": {"enabled": True}}
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "started_at_committed", "expect_db_write"),
+    [
+        ("error", False, True),
+        ("aborted", False, True),
+        ("error", True, False),
+        ("aborted", True, False),
+        ("tool_use", False, False),
+    ],
+)
+async def test_tool_started_persists_only_uncommitted_error_or_aborted_responses(
+    shared_engine, session, tmp_path, published, monkeypatch, stop_reason, started_at_committed, expect_db_write
+):
+    """Direct ``VibeyAgent._on_event(ToolStarted)`` persists ``started_at`` ONLY when
+    ``stop_reason in ('error', 'aborted')`` and ``started_at_committed=False``; already-
+    committed starts never double-write, and normal ``tool_use`` stays 0-write."""
+    from modules.agents.vibey.agent import _Run
+
+    engine = shared_engine
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3)
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
+    with engine.begin() as conn:
+        fresh = _fresh_iso()
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == SESSION)
+            .values(last_active_at=fresh, updated_at=fresh)
+        )
+
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    harness.controller.im_client.formatter = AvibeFormatter()
+    request = harness.request("direct start")
+    harness.controller._native_start(request.context)
+    turn_id = _turn(request.context)
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("direct start"),)),
+    )
+
+    call = ToolCallBlock("c_start", "echo", {"k": "v"})
+    msg = assistant("", calls=(call,), stop_reason=stop_reason)
+    resp = await store.append_response(SESSION, msg, final=False, metadata=_mark(), turn_id=turn_id)
+    run = _Run(request=request, session_id=SESSION, turn_id=turn_id, instance="test")
+    run.responses[resp.row_id] = msg
+    run.tool_calls[call.id] = call
+    run.tool_responses[call.id] = resp.row_id
+
+    started_iso = "2026-12-16T05:00:00+00:00"
+    published.clear()
+    with _WriteCounter(engine) as counter:
+        await harness.agent._on_event(
+            run,
+            ToolStarted(
+                turn_id,
+                1,
+                call.id,
+                "echo",
+                '{"k": "v"}',
+                started_at=started_iso,
+                started_at_committed=started_at_committed,
+            ),
+        )
+
+    with engine.connect() as conn:
+        raw_meta = conn.execute(select(messages.c.metadata_json).where(messages.c.id == resp.row_id)).scalar()
+        cap = json.loads(raw_meta)["tool_projection"]
+        persisted_start = cap.get("calls", {}).get(call.id, {}).get("started_at")
+
+    if expect_db_write:
+        assert counter.commits == 1
+        assert counter.update_messages_metadata == 1
+        assert persisted_start == started_iso
+    else:
+        assert counter.commits == 0
+        assert counter.update_messages_metadata == 0
+        assert persisted_start is None
+
+    live = [p for t, p in published if t == "message.new" and p.get("type") == "tool_call"]
+    assert live and live[-1]["content"]["activity"]["status"] == "running"
+    assert live[-1]["content"]["activity"]["started_at"] == started_iso

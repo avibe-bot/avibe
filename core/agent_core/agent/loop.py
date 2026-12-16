@@ -1587,6 +1587,7 @@ class Agent:
                     emit,
                     skip=_SKIPPED if skip or end else None,
                     skip_calls=skip_calls,
+                    persist_tool_start=recovery_message.stop_reason in ("error", "aborted"),
                 )
                 if end or step_end:
                     self._open = False
@@ -1668,7 +1669,12 @@ class Agent:
                 continue
 
             terminate, step_end = await self._calls(
-                message.tool_calls, response, tools, emit, skip=_SKIPPED if skip or end else None
+                message.tool_calls,
+                response,
+                tools,
+                emit,
+                skip=_SKIPPED if skip or end else None,
+                persist_tool_start=message.stop_reason in ("error", "aborted"),
             )
             end = end or step_end
             if end:
@@ -1734,6 +1740,7 @@ class Agent:
         *,
         skip: Optional[str] = None,
         skip_calls: Optional[Mapping[str, str]] = None,
+        persist_tool_start: bool = False,
     ) -> tuple[bool, bool]:
         """A response's calls, group after group (C-3 sections 2 and 3): whether a result terminates the run, and
         whether a hook ended it. ``skip`` settles every call with that text instead, one at a time, running none;
@@ -1762,12 +1769,27 @@ class Agent:
                         started_mono = time.monotonic()
                         started_iso = datetime.now(timezone.utc).isoformat()
                         started_times[index] = (started_mono, started_iso)
+                        started_at_committed = False
+                        if persist_tool_start and result is None and response.row_id:
+                            record_started = getattr(self.store, "record_tool_started", None)
+                            if callable(record_started):
+                                started_at_committed = bool(
+                                    await self._scope.call(
+                                        lambda rs=record_started, cid=call.id, iso=started_iso: rs(
+                                            self.session_id,
+                                            response_id=response.row_id,
+                                            call_id=cid,
+                                            started_at=iso,
+                                        ),
+                                    )
+                                )
                         await emit(
                             ToolStarted,
                             tool_call_id=call.id,
                             name=call.name,
                             preview=json.dumps(call.arguments, ensure_ascii=False)[:500],
                             started_at=started_iso,
+                            started_at_committed=started_at_committed,
                         )
                     if result is None:
                         instance = CallInstance(response.session_id, response.row_id, response.context_seq, call.id)

@@ -726,3 +726,122 @@ def test_web_reset_errors_use_localized_catalog_text(monkeypatch, reset_web_app,
         reset.assert_awaited_once_with("ses_main", language=language)
         key = f"error.conversationReset.{code}"
         assert response.get_json()["message"] == t(key, language) == catalog[key] != key
+
+
+async def test_malformed_call_recovery_persists_tool_start_before_execution_for_reset_steer_guard(
+    engine, session, tmp_path,
+):
+    """P1 regression for #5656: malformed-call recovery (``stop_reason='error'``) MUST
+    persist ``started_at`` strictly BEFORE a valid sibling tool executes so a crash or
+    Stop+Reset before ``tool_result`` commits never replays an already-handled steer."""
+    from sqlalchemy import select
+
+    from core.agent_core.ai.provider import MalformedToolCall
+    from core.agent_core.messages import AssistantMessage, Usage
+    from storage.agent_transcript import _queue_reset_steers
+    from storage.models import messages
+    from tests.agent_core.fakes import ORIGIN, FakeTool
+
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+
+    pre_call = ToolCallBlock(id="call_pre", name="pre_step", arguments={})
+    valid = ToolCallBlock(id="call_valid", name="valid_sibling", arguments={"value": "ok"})
+    malformed = ToolCallBlock(id="call_bad", name="valid_sibling", arguments={})
+    partial = AssistantMessage(
+        (text("before"), valid, malformed), ORIGIN, "error", usage=Usage(input_tokens=17, output_tokens=23),
+    )
+    failure = ProviderError(
+        "invalid_request",
+        "malformed tool arguments: expected a JSON object",
+        False,
+        partial=partial,
+        continuable=True,
+        malformed_tool_calls=(MalformedToolCall(id=malformed.id, name=malformed.name),),
+    )
+
+    pre_entered = asyncio.Event()
+    pre_release = asyncio.Event()
+    sibling_entered = asyncio.Event()
+    sibling_release = asyncio.Event()
+    started_at_seen_inside_tool: list[str | None] = []
+
+    async def run_pre(_args, _ctx):
+        pre_entered.set()
+        await pre_release.wait()
+        return ToolResult((text("pre ok"),))
+
+    async def run_sibling(_args, _ctx):
+        # Strictly BEFORE the tool performs any side effect or returns a result,
+        # started_at MUST already be durable in SQLite on the stop_reason='error' response.
+        with engine.connect() as conn:
+            error_rows = conn.execute(
+                select(messages.c.metadata_json, messages.c.content_json)
+                .where(messages.c.session_id == bot_id, messages.c.context_seq.is_not(None))
+                .order_by(messages.c.context_seq.desc())
+            ).mappings().all()
+            found_started = None
+            for r in error_rows:
+                meta = json.loads(r["metadata_json"] or "{}")
+                cap = meta.get(PROJECTION_KEY) if isinstance(meta, dict) else None
+                calls = cap.get("calls") if isinstance(cap, dict) else None
+                if isinstance(calls, dict) and valid.id in calls:
+                    found_started = calls[valid.id].get("started_at")
+                    break
+            started_at_seen_inside_tool.append(found_started)
+        sibling_entered.set()
+        await sibling_release.wait()
+        return ToolResult((text("sibling ok"),))
+
+    bot = _Harness(
+        engine,
+        tmp_path,
+        "avibe",
+        [[Done(assistant("", calls=(pre_call,)))], [failure], [Done(assistant("recovered"))]],
+        tools=[FakeTool("pre_step", execute=run_pre), FakeTool("valid_sibling", execute=run_sibling)],
+        session_id=bot_id,
+    )
+    old = bot.request("old input")
+    turn_id = old.context.platform_specific["turn_token"]
+    turn_task = asyncio.create_task(bot.agent.handle_message(old))
+    try:
+        await asyncio.wait_for(pre_entered.wait(), timeout=5)
+        native, = bot.controller.started
+        # Steer arrived BEFORE the malformed-recovery response and will be consumed
+        # right after pre_step finishes (before Stream 2 returns stop_reason='error').
+        handled_id, handled_attempt = bot.open_steer("already handled", turn_id, native)
+        receipt = await bot.agent.steer_active_turn(
+            SteerRequest(bot_id, turn_id, native, "already handled", attempt_id=handled_attempt),
+            ActiveSteerTarget("runtime", turn_id, old.context, old, bot.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        bot.accept_steer(handled_id, handled_attempt, turn_id)
+        pre_release.set()
+
+        await asyncio.wait_for(sibling_entered.wait(), timeout=5)
+
+        # 1. started_at must already be durable inside tool.execute before any side effect.
+        assert started_at_seen_inside_tool and started_at_seen_inside_tool[0], (
+            "valid sibling in stop_reason='error' recovery ran without durable started_at"
+        )
+
+        # 2. Simulate crash / hard-stop before tool_result commits + a later unhandled steer
+        #    consumed after the error response; _queue_reset_steers must NOT replay the
+        #    already-handled steer, while still replaying the later unhandled steer.
+        unhandled_id, unhandled_attempt = bot.open_steer("unhandled steer", turn_id, native)
+        bot.accept_steer(unhandled_id, unhandled_attempt, turn_id)
+        await bot.agent.store.consume_input(bot_id, unhandled_id, UserMessage((text("unhandled steer"),)))
+
+        with engine.begin() as conn:
+            message_deliveries.terminalize_turn(
+                conn, turn_id, outcome="canceled", settled_by="test_crash", evidence_kind="test",
+            )
+            assert _queue_reset_steers(conn, bot_id, turn_id, after=0) is True
+            replayed = [row["text"] for row in message_deliveries.list_queued(conn, bot_id)]
+        assert replayed == ["unhandled steer"]
+    finally:
+        pre_release.set()
+        sibling_release.set()
+        turn_task.cancel()
+        await asyncio.gather(turn_task, return_exceptions=True)

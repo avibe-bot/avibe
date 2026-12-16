@@ -84,6 +84,7 @@ class ToolStarted:
     preview: str
     job_id: Optional[str] = None
     started_at: Optional[str] = None
+    started_at_committed: bool = False
 
 
 @dataclass(frozen=True)
