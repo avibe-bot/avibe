@@ -65,23 +65,26 @@ publication. A scheduled guard verifies that release and preserves a
 manifest-keyed backup that can restore missing assets without overwriting a
 mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.28-1`: `avibe-bot/CLIProxyAPI`
-`v8.1.28` at `8216e850597302e6c4c4cfb88397c0e3e20b891e` (upstream
+The packaged target is `model-hub-engine-v8.1.28-2`: `avibe-bot/CLIProxyAPI`
+`v8.1.28` at `f980f54fa1da9be349bbd2cf5e84b5fed6c37637` (upstream
 `v8.1.21..v8.1.28` plus the carried-forward fork commits, `perf(kvstore)` safe
-periodic defaults/corrupt-db recovery/zero-write no-ops, and the Antigravity
-stream logging `gin.Context` race fix), built with Go 1.26.10 for macOS, Linux
-and Windows on x64 and arm64. The packaged manifest is an exact copy of the
-[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-1/model-hub-engine-manifest.json).
+periodic defaults/corrupt-db recovery/zero-write no-ops, the Antigravity
+stream logging `gin.Context` race fix, and Antigravity native web search for
+models outside `webSearchModelIds` from fork PR #14 on top of `-1`), built with
+Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The packaged manifest
+is an exact copy of the
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-2/model-hub-engine-manifest.json).
 The seven-patch build series reuses five unchanged overlays from earlier pins
 (four from `patches/model-hub-cpa-v8.1.2/` and the Claude retry-header patch
 from `patches/model-hub-cpa-v8.1.20/`) together with two minimally ported
 overlays under `patches/model-hub-cpa-v8.1.28/`
 (`oauth-callback-forwarder-loopback.patch` and
 `codex-compat-upstream-item-ids.patch`); the Gemini Antigravity tool schema,
-CLI/AGY content-profile, negotiated native Responses, kvstore hardening, and
-Antigravity stream logging fixes live in the fork source. Reverting the pin and
-its frozen contract restores the previous engine target in subsequent Avibe
-builds; it does not alter already published releases.
+CLI/AGY content-profile, negotiated native Responses, kvstore hardening,
+Antigravity stream logging, and Antigravity native web search fixes live in the
+fork source. Reverting the pin and its frozen contract restores the previous
+engine target in subsequent Avibe builds; it does not alter already published
+releases.
 
 ### Hosted passthrough
 
