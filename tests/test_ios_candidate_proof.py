@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
 from pathlib import Path
+import posixpath
+import re
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -1729,3 +1733,842 @@ def test_consumer_rejects_v2_invalid_attempts_tampered_zips_drills_and_v1_downgr
     )
     with pytest.raises(ios_proof.IosCandidateProofError, match=expected):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Fail-Closed Ancestor Proof Tests (Scheme A1 Threat Matrix + AST Guard)
+# ---------------------------------------------------------------------------
+
+ANCESTOR_SHA = "11" * 20
+ANCESTOR_OLDER_SHA = "22" * 20
+MID_SHA = "33" * 20
+AHEAD_SHA = "44" * 20
+WF_BLOB_SHA = "55" * 20
+WF_BLOB_OTHER_SHA = "66" * 20
+DORMANT_BLOB_SHA = "77" * 20
+DORMANT_BLOB_OTHER_SHA = "88" * 20
+NOW_UTC = datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc)
+IOS_GATE_REAL_YAML = (ROOT / ios_proof.IOS_GATE_WORKFLOW_PATH).read_text(encoding="utf-8")
+DORMANT_REAL_TSV = (ROOT / ios_proof.DORMANT_FEATURE_RC_PATH).read_text(encoding="utf-8")
+PINNED_TOOLCHAIN = {
+    "arch": "arm64",
+    "developer": "/Applications/Xcode_27.2.app/Contents/Developer",
+    "xcode": "Xcode 27.2\nBuild version 27B100",
+    "sdk": "27.2",
+    "sdk_build": "27B100",
+}
+
+
+def _gh_file_with_sha(text: str, *, blob_sha: str) -> dict[str, Any]:
+    return {
+        "type": "file",
+        "encoding": "base64",
+        "sha": blob_sha,
+        "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+    }
+
+
+def _v2_clean_ancestor_run(
+    *,
+    run_id: int = 800,
+    proof_sha: str = ANCESTOR_SHA,
+    workflow_sha: str = WORKFLOW_SHA,
+    updated_at: str = "2026-12-15T12:00:00Z",
+    verdict_completed_at: str | None = "2026-12-15T12:00:00Z",
+    shard_toolchains: dict[int, dict[str, Any]] | None = None,
+    rc_tsv_text: str = RC_TSV_TEXT,
+    schema_version: int = 2,
+    display_title: str | None = None,
+    path: str = ios_proof.IOS_GATE_WORKFLOW_PATH,
+    event: str = "workflow_dispatch",
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[tuple[int, int], list[dict[str, Any]]], dict[int, bytes]]:
+    rc_entries, rc_digest = ios_proof.parse_rc_candidate_set(rc_tsv_text)
+    rc_sorted = sorted(rc_entries)
+    shard_methods = [rc_sorted[i::4] for i in range(4)]
+
+    run = _rc_run(
+        run_id,
+        attempt=1,
+        event=event,
+        head_sha=workflow_sha,
+        path=path,
+        display_title=ios_proof.expected_rc_run_name(proof_sha) if display_title is None else display_title,
+    )
+    run["updated_at"] = updated_at
+    run["created_at"] = updated_at
+
+    jobs_a1: list[dict[str, Any]] = [
+        {
+            "id": run_id * 10 + 1, "name": "gate-build", "status": "completed", "conclusion": "success",
+            "run_id": run_id, "run_attempt": 1, "head_sha": workflow_sha,
+            "started_at": "2026-12-15T11:30:00Z", "completed_at": "2026-12-15T11:38:00Z",
+            "runner_id": 10, "runner_name": "mac-build",
+        },
+        *[
+            {
+                "id": run_id * 10 + 2 + i, "name": f"gate-shard ({i})", "status": "completed", "conclusion": "success",
+                "run_id": run_id, "run_attempt": 1, "head_sha": workflow_sha,
+                "started_at": "2026-12-15T11:39:00Z", "completed_at": "2026-12-15T11:58:00Z",
+                "runner_id": 20 + i, "runner_name": f"mac-s{i}",
+            }
+            for i in range(4)
+        ],
+        {
+            "id": run_id * 10 + 9, "name": ios_proof.RC_VERDICT_JOB, "status": "completed", "conclusion": "success",
+            "run_id": run_id, "run_attempt": 1, "head_sha": workflow_sha,
+            "started_at": "2026-12-15T11:59:00Z",
+            **({"completed_at": verdict_completed_at} if verdict_completed_at is not None else {}),
+            "runner_id": 99, "runner_name": "linux-verdict",
+        },
+    ]
+
+    zips: dict[int, bytes] = {}
+    artifacts: list[dict[str, Any]] = [
+        {"id": run_id * 100 + 1, "name": "ios-gate-input-1", "expired": False},
+        {"id": run_id * 100 + 2, "name": "ios-gate-rc-proof-1", "expired": False},
+    ]
+    shard_provenance = []
+    for idx in range(4):
+        by_target: dict[str, list[str]] = {}
+        for m in shard_methods[idx]:
+            by_target.setdefault(m.split("/", 1)[0], []).append(m)
+        members: dict[str, bytes] = {}
+        executions: dict[str, dict[str, Any]] = {}
+        for target, t_methods in by_target.items():
+            btype = "UI test bundle" if target == "AvibeSheetFixtureTests" else "Unit test bundle"
+            children = [
+                {"nodeType": "Test Case", "nodeIdentifier": m.split("/", 1)[1] + "()", "result": "Passed"}
+                for m in t_methods
+            ]
+            rep_bytes = (json.dumps({"testNodes": [{"nodeType": btype, "name": target, "children": children}]}) + "\n").encode()
+            members[f"{target}.json"] = rep_bytes
+            executions[target] = {"exit": 0, "report": hashlib.sha256(rep_bytes).hexdigest()}
+        tc = dict(PINNED_TOOLCHAIN) if shard_toolchains is None else shard_toolchains.get(idx, dict(PINNED_TOOLCHAIN))
+        receipt = {
+            "index": idx,
+            "identity": {
+                "repository": REPO,
+                "workflow_path": ios_proof.IOS_GATE_WORKFLOW_PATH,
+                "workflow_ref": ios_proof.MASTER_REF,
+                "workflow_sha": workflow_sha,
+                "source_sha": proof_sha,
+                "run": str(run_id),
+                "attempt": "1",
+                "event": event,
+                "mode": "rc",
+            },
+            "toolchain": tc,
+            "plan": PLAN_SHA,
+            "products": PRODUCTS_SHA,
+            "products_id": str(run_id * 100 + 1),
+            "build_attempt": "1",
+            "executions": executions,
+        }
+        members["receipt.json"] = (json.dumps(receipt, sort_keys=True) + "\n").encode()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, raw in members.items():
+                zf.writestr(name, raw)
+        ev_art_id = run_id * 100 + 10 + idx
+        zips[ev_art_id] = buf.getvalue()
+        artifacts.append({"id": ev_art_id, "name": f"ios-gate-evidence-1-{idx}", "expired": False})
+        shard_provenance.append({
+            "shard_index": idx,
+            "producing_attempt": 1,
+            "producing_job_id": run_id * 10 + 2 + idx,
+            "cloned_from_attempt": None,
+            "evidence_artifact_id": ev_art_id,
+            "evidence_artifact_name": f"ios-gate-evidence-1-{idx}",
+            "methods": sorted(shard_methods[idx]),
+            "outcomes": {m: "Passed" for m in sorted(shard_methods[idx])},
+            "prior_attempts": [],
+        })
+
+    if schema_version == 1:
+        payload = _proof_payload(
+            schema_version=1,
+            run_id=str(run_id),
+            run_attempt="1",
+            workflow_sha=workflow_sha,
+            source_sha=proof_sha,
+            products_id=str(run_id * 100 + 1),
+            rc_candidate_count=len(rc_sorted),
+            assigned_count=len(rc_sorted),
+            passed_count=len(rc_sorted),
+            rc_set_sha256=rc_digest,
+        )
+    else:
+        payload = {
+            "schema_version": 2,
+            "publishable_rc_proof": True,
+            "repository": REPO,
+            "workflow_path": ios_proof.IOS_GATE_WORKFLOW_PATH,
+            "workflow_ref": ios_proof.MASTER_REF,
+            "workflow_sha": workflow_sha,
+            "event": event,
+            "run_id": str(run_id),
+            "run_attempt": "1",
+            "build_attempt": "1",
+            "build_job_id": run_id * 10 + 1,
+            "mode": "rc",
+            "source_sha": proof_sha,
+            "verdict_job": ios_proof.RC_VERDICT_JOB,
+            "plan_sha": PLAN_SHA,
+            "products_sha": PRODUCTS_SHA,
+            "products_id": str(run_id * 100 + 1),
+            "shard_count": 4,
+            "shards": [0, 1, 2, 3],
+            "shard_provenance": shard_provenance,
+            "mixed_attempt": False,
+            "had_prior_attempt_failures": False,
+            "rc_candidate_count": len(rc_sorted),
+            "rc_set_sha256": rc_digest,
+            "dormant_set_sha256": "e" * 64,
+            "assigned_count": len(rc_sorted),
+            "passed_count": len(rc_sorted),
+            "skipped_count": 0,
+            "retired": [],
+            "passed_on_retry": False,
+            "retried_methods": [],
+            "retry_records": [],
+            "unattributed_prior_failures": [],
+        }
+    zips[run_id * 100 + 2] = _zip_proof(payload)
+    return run, artifacts, {(run_id, 1): jobs_a1}, zips
+
+
+class AncestorFakeApi(FakeCandidateApi):
+    """Fake GitHub API supporting status-filtered runs, paginated compare, and ref-scoped blobs."""
+
+    def __init__(
+        self,
+        *,
+        compare_pages: dict[tuple[str, str], dict[int, dict[str, Any]]] | None = None,
+        master_shas: set[str] | None = None,
+        workflow_files: dict[str, dict[str, Any]] | None = None,
+        dormant_files: dict[str, dict[str, Any]] | None = None,
+        rc_tsv_by_ref: dict[str, str] | None = None,
+        total_count_override: dict[str, int] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.compare_pages = compare_pages or {}
+        self.master_shas = set(master_shas or {SOURCE_SHA, WORKFLOW_SHA, ANCESTOR_SHA, ANCESTOR_OLDER_SHA, MID_SHA, AHEAD_SHA})
+        self.workflow_files = workflow_files or {}
+        self.dormant_files = dormant_files or {}
+        self.rc_tsv_by_ref = rc_tsv_by_ref or {}
+        self.total_count_override = total_count_override or {}
+        self.recorded_queries: list[tuple[str, dict[str, Any] | None]] = []
+
+    def get_optional(self, path: str, *, query: dict[str, Any] | None = None) -> Any | None:
+        self.recorded_queries.append((path, query))
+        if path == f"contents/{ios_proof.IOS_GATE_WORKFLOW_PATH}":
+            ref = (query or {}).get("ref", SOURCE_SHA)
+            if ref in self.workflow_files:
+                return self.workflow_files[ref]
+            return _gh_file_with_sha(IOS_GATE_REAL_YAML, blob_sha=WF_BLOB_SHA) if self.has_ios_gate else None
+        return super().get_optional(path, query=query)
+
+    def get(self, path: str, *, query: dict[str, Any] | None = None) -> Any:
+        self.recorded_queries.append((path, query))
+        if path.startswith("compare/") and path.endswith("...master"):
+            sha = path[len("compare/"):-len("...master")]
+            if sha in self.master_shas:
+                return {"status": "ahead", "merge_base_commit": {"sha": sha}}
+            return {"status": "diverged", "merge_base_commit": {"sha": "0" * 40}}
+        if path.startswith("compare/") and "..." in path:
+            base, head = path[len("compare/"):].split("...", 1)
+            pages = self.compare_pages.get((base, head))
+            if pages is None:
+                raise AssertionError(f"Unexpected compare call: {path}")
+            page_num = int((query or {}).get("page", 1))
+            return pages[page_num]
+        if path == f"contents/{ios_proof.IOS_GATE_WORKFLOW_PATH}":
+            ref = (query or {}).get("ref", SOURCE_SHA)
+            if ref in self.workflow_files:
+                return self.workflow_files[ref]
+            return _gh_file_with_sha(IOS_GATE_REAL_YAML, blob_sha=WF_BLOB_SHA)
+        if path == f"contents/{ios_proof.DORMANT_FEATURE_RC_PATH}":
+            ref = (query or {}).get("ref", SOURCE_SHA)
+            if ref in self.dormant_files:
+                return self.dormant_files[ref]
+            return _gh_file_with_sha(DORMANT_REAL_TSV, blob_sha=DORMANT_BLOB_SHA)
+        if path == f"contents/{ios_proof.RC_CANDIDATE_SET_PATH}":
+            ref = (query or {}).get("ref", SOURCE_SHA)
+            return _gh_file(self.rc_tsv_by_ref.get(ref, self.rc_tsv_text))
+        if path == "actions/workflows/ios-gate.yml/runs":
+            q = query or {}
+            event = q.get("event")
+            status = q.get("status")
+            page = int(q.get("page", 1))
+            per_page = int(q.get("per_page", 50))
+            matched = []
+            for r in self.ios_runs:
+                if event is not None and r.get("event") != event:
+                    continue
+                if status == "completed" and r.get("status") != "completed":
+                    continue
+                elif status is not None and status != "completed" and r.get("conclusion") != status:
+                    continue
+                matched.append(r)
+            start = (page - 1) * per_page
+            total = self.total_count_override.get(str(status), len(matched))
+            return {"total_count": total, "workflow_runs": matched[start:start + per_page]}
+        return super().get(path, query=query)
+
+
+def _make_ancestor_api(
+    *,
+    files: list[dict[str, Any]] | None = None,
+    commits: list[dict[str, Any]] | None = None,
+    total_commits: int | None = None,
+    extra_runs: list[dict[str, Any]] | None = None,
+    compare_override: dict[int, dict[str, Any]] | None = None,
+    run_kwargs: dict[str, Any] | None = None,
+    api_kwargs: dict[str, Any] | None = None,
+) -> AncestorFakeApi:
+    run, artifacts, jobs_map, zips = _v2_clean_ancestor_run(**(run_kwargs or {}))
+    proof_sha = (run_kwargs or {}).get("proof_sha", ANCESTOR_SHA)
+    default_commits = [{"sha": MID_SHA}, {"sha": SOURCE_SHA}] if commits is None else commits
+    default_files = (
+        [{"filename": "docs/release.md", "status": "modified"}, {"filename": "vibe/backend.py", "status": "modified"}]
+        if files is None
+        else files
+    )
+    pages = (
+        compare_override
+        if compare_override is not None
+        else {
+            1: {
+                "status": "ahead",
+                "behind_by": 0,
+                "merge_base_commit": {"sha": proof_sha},
+                "total_commits": len(default_commits) if total_commits is None else total_commits,
+                "commits": default_commits,
+                "files": default_files,
+            }
+        }
+    )
+    extra = list(extra_runs or [])
+    all_runs = [run, *extra]
+    all_runs.sort(key=lambda r: r["id"], reverse=True)
+    return AncestorFakeApi(
+        ios_runs=all_runs,
+        ios_artifacts={run["id"]: artifacts},
+        ios_jobs=jobs_map,
+        artifact_bytes=zips,
+        compare_pages={(proof_sha, SOURCE_SHA): pages},
+        **(api_kwargs or {}),
+    )
+
+
+def test_ancestor_proof_succeeds_for_clean_non_a1_diff_and_records_provenance() -> None:
+    api = _make_ancestor_api()
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert proof.proof_mode == "ancestor"
+    assert proof.source_sha == SOURCE_SHA
+    assert proof.proof_sha == ANCESTOR_SHA
+    assert proof.workflow_sha == WORKFLOW_SHA
+    assert proof.run_id == 800
+    assert proof.schema_version == 2
+    assert proof.compared_files_count == 2
+    assert proof.compared_commits_count == 2
+    assert proof.trigger_list_sha256 == ios_proof.trigger_list_sha256()
+    assert proof.toolchain_sdk_build == "27B100"
+    summary = proof.summary_fragment()
+    assert "proof_mode=ancestor" in summary
+    assert f"proof_sha={ANCESTOR_SHA[:12]}" in summary
+    assert "compared_files=2" in summary
+    assert "compared_commits=2" in summary
+    assert f"trigger_list_sha256={ios_proof.trigger_list_sha256()[:12]}" in summary
+
+
+def test_ancestor_proof_supports_multi_page_compare_pagination() -> None:
+    shas = [f"{i:040x}" for i in range(1, 145)] + [SOURCE_SHA]
+    compare_pages = {
+        1: {
+            "status": "ahead",
+            "behind_by": 0,
+            "merge_base_commit": {"sha": ANCESTOR_SHA},
+            "total_commits": 145,
+            "commits": [{"sha": s} for s in shas[:100]],
+            "files": [{"filename": "core/service.py", "status": "modified"}],
+        },
+        2: {
+            "status": "ahead",
+            "behind_by": 0,
+            "merge_base_commit": {"sha": ANCESTOR_SHA},
+            "total_commits": 145,
+            "commits": [{"sha": s} for s in shas[100:]],
+            "files": [{"filename": "core/service.py", "status": "modified"}],
+        },
+    }
+    api = _make_ancestor_api(compare_override=compare_pages)
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert proof.proof_mode == "ancestor"
+    assert proof.compared_commits_count == 145
+    assert proof.compared_files_count == 1
+
+
+def test_exact_sha_proof_always_takes_priority_over_ancestor_and_allow_ancestor_false_refuses() -> None:
+    anc_run, anc_arts, anc_jobs, anc_zips = _v2_clean_ancestor_run(run_id=800, proof_sha=ANCESTOR_SHA)
+    exact_run, exact_arts, exact_jobs, exact_zips = _v2_clean_ancestor_run(run_id=801, proof_sha=SOURCE_SHA)
+    api = AncestorFakeApi(
+        ios_runs=[exact_run, anc_run],
+        ios_artifacts={800: anc_arts, 801: exact_arts},
+        ios_jobs={**anc_jobs, **exact_jobs},
+        artifact_bytes={**anc_zips, **exact_zips},
+        compare_pages={
+            (ANCESTOR_SHA, SOURCE_SHA): {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 1, "commits": [{"sha": SOURCE_SHA}],
+                    "files": [{"filename": "docs/x.md", "status": "modified"}],
+                }
+            }
+        },
+    )
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert proof.proof_mode == "exact"
+    assert proof.proof_sha == SOURCE_SHA
+    assert proof.run_id == 801
+
+    anc_only_api = _make_ancestor_api()
+    with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
+        ios_proof.prove_ios_candidate(anc_only_api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=False, now_utc=NOW_UTC)
+
+
+def test_threat_8_cancelled_runs_do_not_evict_green_ancestor_and_ahead_commit_is_skipped() -> None:
+    # 250 cancelled runs on unrelated commits ahead of the green ancestor run must not evict it,
+    # and a newer green run on AHEAD_SHA (ahead of SOURCE_SHA on master) is skipped cleanly.
+    ahead_run = _rc_run(900, display_title=ios_proof.expected_rc_run_name(AHEAD_SHA))
+    ahead_run["updated_at"] = "2026-12-16T14:00:00Z"
+    cancelled_runs = [
+        {
+            **_rc_run(
+                1000 + i,
+                conclusion="cancelled",
+                display_title=ios_proof.expected_rc_run_name(f"{9000 + i:040x}"),
+            ),
+            "updated_at": "2026-12-16T14:30:00Z",
+        }
+        for i in range(250)
+    ]
+    api = _make_ancestor_api(extra_runs=[ahead_run, *cancelled_runs])
+    api.compare_pages[(AHEAD_SHA, SOURCE_SHA)] = {
+        1: {"status": "behind", "behind_by": 2, "merge_base_commit": {"sha": SOURCE_SHA}, "total_commits": 0, "commits": [], "files": []}
+    }
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert proof.proof_mode == "ancestor"
+    assert proof.proof_sha == ANCESTOR_SHA
+
+
+@pytest.mark.parametrize(
+    ("files", "match"),
+    [
+        ([{"filename": "ios/Avibe/App.swift", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "ui/src/App.tsx", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "Dockerfile", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "vibe/message_types.json", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "scripts/ios_candidate_proof.py", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "tests/fixtures/push/sample.json", "status": "added"}], "modifies iOS-gate input path"),
+        ([{"filename": "assets/mascot/new.png", "status": "added"}], "modifies iOS-gate input path"),
+        ([{"filename": "packaging/iroh-apple/release.json", "status": "modified"}], "modifies iOS-gate input path"),
+        # Threat #1: rename OUT of ios/, rename INTO ui/, missing previous_filename, directory replacement, malformed paths.
+        ([{"filename": "docs/Old.swift", "previous_filename": "ios/Old.swift", "status": "renamed"}], "renames iOS-gate input path"),
+        ([{"filename": "ui/src/New.ts", "previous_filename": "docs/New.ts", "status": "renamed"}], "modifies iOS-gate input path"),
+        ([{"filename": "docs/Moved.md", "status": "renamed"}], "Invalid empty or non-string compare renamed previous_filename"),
+        ([{"filename": "docs/Moved.md", "previous_filename": "", "status": "renamed"}], "Invalid empty or non-string compare renamed previous_filename"),
+        ([{"filename": "ios", "status": "added"}], "modifies iOS-gate input path"),
+        ([{"filename": "../ios/Foo.swift", "status": "modified"}], "Invalid path segment"),
+        ([{"filename": "/docs/a.md", "status": "modified"}], "Invalid non-normalized"),
+        ([{"filename": "docs\\a.md", "status": "modified"}], "Invalid non-normalized"),
+        ([{"filename": "docs/a\x00.md", "status": "modified"}], "Invalid non-normalized"),
+        ([{"filename": "", "status": "modified"}], "Invalid empty or non-string"),
+    ],
+    ids=[
+        "ios", "ui", "dockerfile", "message-types", "proof-script", "push-fixture", "mascot", "iroh-apple",
+        "rename-out-of-ios", "rename-into-ui", "rename-missing-prev", "rename-empty-prev", "dir-to-file-ios",
+        "dotdot-path", "leading-slash", "backslash", "nul-byte", "empty-filename",
+    ],
+)
+def test_threat_1_trigger_paths_renames_and_malformed_paths_fail_closed(files: list[dict[str, Any]], match: str) -> None:
+    api = _make_ancestor_api(files=files)
+    with pytest.raises(ios_proof.IosCandidateProofError, match=match):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize(
+    ("compare_override", "match"),
+    [
+        (
+            {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 1, "commits": [{"sha": SOURCE_SHA}],
+                    "files": [{"filename": f"docs/f{i}.md", "status": "modified"} for i in range(300)],
+                }
+            },
+            "files list invalid or truncated",
+        ),
+        (
+            {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 250, "commits": [{"sha": SOURCE_SHA}],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                }
+            },
+            "total_commits=250",
+        ),
+        (
+            {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 145, "commits": [{"sha": f"{i:040x}"} for i in range(1, 101)],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                },
+                2: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 145, "commits": [{"sha": f"{i:040x}"} for i in range(101, 140)] + [{"sha": SOURCE_SHA}],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                },
+            },
+            "returned 140 commits != total_commits 145",
+        ),
+        (
+            {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 1, "commits": [{"sha": MID_SHA}],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                }
+            },
+            "commits omit source_sha",
+        ),
+        (
+            {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 2, "commits": [{"sha": SOURCE_SHA}, {"sha": SOURCE_SHA}],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                }
+            },
+            "returned duplicate commit",
+        ),
+    ],
+    ids=["files-300", "commits-250", "short-page2", "missing-source-sha", "duplicate-commit"],
+)
+def test_threat_2_compare_truncation_and_commit_integrity_fail_closed(
+    compare_override: dict[int, dict[str, Any]], match: str,
+) -> None:
+    api = _make_ancestor_api(compare_override=compare_override)
+    with pytest.raises(ios_proof.IosCandidateProofError, match=match):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize(
+    "compare_entry",
+    [
+        {"status": "ahead", "behind_by": 1, "merge_base_commit": {"sha": ANCESTOR_SHA}, "total_commits": 1, "commits": [{"sha": SOURCE_SHA}], "files": []},
+        {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": OTHER_SHA}, "total_commits": 1, "commits": [{"sha": SOURCE_SHA}], "files": []},
+        {"status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": OTHER_SHA}, "total_commits": 1, "commits": [{"sha": SOURCE_SHA}], "files": []},
+    ],
+    ids=["behind-by-1", "wrong-merge-base", "diverged"],
+)
+def test_threat_3_non_ancestors_are_rejected(compare_entry: dict[str, Any]) -> None:
+    api = _make_ancestor_api(compare_override={1: compare_entry})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="no qualifying <=7d ancestor RC proof"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+def test_threat_5_and_7_workflow_blob_toolchain_and_freshness_gates() -> None:
+    # Threat #7: workflow_sha != proof_sha with mismatched ios-gate.yml blob -> fail closed
+    # (even if proof_sha's own ios-gate.yml blob matched source_sha!).
+    api_wf_mismatch = _make_ancestor_api(
+        api_kwargs={
+            "workflow_files": {
+                SOURCE_SHA: _gh_file_with_sha(IOS_GATE_REAL_YAML, blob_sha=WF_BLOB_SHA),
+                ANCESTOR_SHA: _gh_file_with_sha(IOS_GATE_REAL_YAML, blob_sha=WF_BLOB_SHA),
+                WORKFLOW_SHA: _gh_file_with_sha(IOS_GATE_REAL_YAML + "\n# edited\n", blob_sha=WF_BLOB_OTHER_SHA),
+            }
+        }
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match=r"ios-gate\.yml blob differs"):
+        ios_proof.prove_ios_candidate(api_wf_mismatch, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5a: developer dir mismatch
+    bad_dev = {i: {**PINNED_TOOLCHAIN, "developer": "/xcode"} for i in range(4)}
+    api_bad_dev = _make_ancestor_api(run_kwargs={"shard_toolchains": bad_dev})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="toolchain developer"):
+        ios_proof.prove_ios_candidate(api_bad_dev, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5b: Xcode version mismatch
+    bad_xcode = {i: {**PINNED_TOOLCHAIN, "xcode": "Xcode 27.3\nBuild version 27C1"} for i in range(4)}
+    api_bad_xcode = _make_ancestor_api(run_kwargs={"shard_toolchains": bad_xcode})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="toolchain xcode"):
+        ios_proof.prove_ios_candidate(api_bad_xcode, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5c: SDK version mismatch
+    bad_sdk = {i: {**PINNED_TOOLCHAIN, "sdk": "27.3"} for i in range(4)}
+    api_bad_sdk = _make_ancestor_api(run_kwargs={"shard_toolchains": bad_sdk})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="toolchain sdk"):
+        ios_proof.prove_ios_candidate(api_bad_sdk, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5d: cross-shard toolchain disagreement
+    split_tc = {i: dict(PINNED_TOOLCHAIN) for i in range(4)}
+    split_tc[3]["sdk_build"] = "27B999"
+    api_split_tc = _make_ancestor_api(run_kwargs={"shard_toolchains": split_tc})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="does not match shard 0 toolchain"):
+        ios_proof.prove_ios_candidate(api_split_tc, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5e: run updated_at expired (> 7 days)
+    expired_ts = (NOW_UTC - timedelta(days=7, seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    api_expired_run = _make_ancestor_api(run_kwargs={"updated_at": expired_ts, "verdict_completed_at": expired_ts})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="expired"):
+        ios_proof.prove_ios_candidate(api_expired_run, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5f: verdict completed_at expired (> 7 days) even when run.updated_at is fresh
+    api_expired_verdict = _make_ancestor_api(run_kwargs={"verdict_completed_at": expired_ts})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="verdict completed_at .* exceeds 7-day freshness"):
+        ios_proof.prove_ios_candidate(api_expired_verdict, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #5g: gate-build or producing shard completed_at expired (> 7 days) even when verdict & updated_at are fresh
+    api_expired_build = _make_ancestor_api()
+    api_expired_build.ios_jobs[(800, 1)][0]["completed_at"] = expired_ts
+    with pytest.raises(ios_proof.IosCandidateProofError, match="gate-build completed_at .* exceeds 7-day freshness"):
+        ios_proof.prove_ios_candidate(api_expired_build, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Missing verdict completed_at fails closed
+    api_no_verdict_ts = _make_ancestor_api(run_kwargs={"verdict_completed_at": None})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="Missing or invalid UTC timestamp"):
+        ios_proof.prove_ios_candidate(api_no_verdict_ts, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_threat_6_non_green_runs_on_source_or_intermediate_and_truncation_fail_closed(conclusion: str) -> None:
+    # Non-green on source_sha itself -> fails closed immediately!
+    bad_source_run = {
+        **_rc_run(850, conclusion=conclusion, display_title=ios_proof.expected_rc_run_name(SOURCE_SHA)),
+        "updated_at": "2026-12-16T10:00:00Z",
+    }
+    api_bad_src = _make_ancestor_api(extra_runs=[bad_source_run])
+    with pytest.raises(ios_proof.IosCandidateProofError, match="non-green"):
+        ios_proof.prove_ios_candidate(api_bad_src, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Non-green on intermediate commit MID_SHA in (ANCESTOR_SHA, SOURCE_SHA] -> fails closed!
+    bad_mid_run = {
+        **_rc_run(851, conclusion=conclusion, display_title=ios_proof.expected_rc_run_name(MID_SHA)),
+        "updated_at": "2026-12-16T10:00:00Z",
+    }
+    api_bad_mid = _make_ancestor_api(extra_runs=[bad_mid_run])
+    with pytest.raises(ios_proof.IosCandidateProofError, match=f"non-green iOS RC run.*{MID_SHA[:12]}"):
+        ios_proof.prove_ios_candidate(api_bad_mid, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+def test_threat_6_truncated_negative_scan_and_no_skip_past_invalidated_newest_ancestor() -> None:
+    # Negative-evidence scan truncated at MAX_NEGATIVE_RUNS_SCANNED -> fails closed!
+    many_failed = [
+        {
+            **_rc_run(2000 + i, conclusion="failure", display_title=ios_proof.expected_rc_run_name(f"{5000 + i:040x}")),
+            "updated_at": "2026-12-16T10:00:00Z",
+        }
+        for i in range(ios_proof.MAX_NEGATIVE_RUNS_SCANNED + 2)
+    ]
+    api_trunc = _make_ancestor_api(extra_runs=many_failed)
+    with pytest.raises(ios_proof.IosCandidateProofError, match="negative-evidence scan truncated"):
+        ios_proof.prove_ios_candidate(api_trunc, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Newest true ancestor (ANCESTOR_SHA) fails Gate (c) -> MUST fail closed, NEVER skip to older ANCESTOR_OLDER_SHA!
+    old_run, old_arts, old_jobs, old_zips = _v2_clean_ancestor_run(run_id=700, proof_sha=ANCESTOR_OLDER_SHA)
+    new_run, new_arts, new_jobs, new_zips = _v2_clean_ancestor_run(run_id=800, proof_sha=ANCESTOR_SHA)
+    bad_mid = {
+        **_rc_run(850, conclusion="failure", display_title=ios_proof.expected_rc_run_name(MID_SHA)),
+        "updated_at": "2026-12-16T10:00:00Z",
+    }
+    api_two = AncestorFakeApi(
+        ios_runs=[bad_mid, new_run, old_run],
+        ios_artifacts={700: old_arts, 800: new_arts},
+        ios_jobs={**old_jobs, **new_jobs},
+        artifact_bytes={**old_zips, **new_zips},
+        compare_pages={
+            (ANCESTOR_SHA, SOURCE_SHA): {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                    "total_commits": 2, "commits": [{"sha": MID_SHA}, {"sha": SOURCE_SHA}],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                }
+            },
+            (ANCESTOR_OLDER_SHA, SOURCE_SHA): {
+                1: {
+                    "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_OLDER_SHA},
+                    "total_commits": 1, "commits": [{"sha": SOURCE_SHA}],
+                    "files": [{"filename": "docs/a.md", "status": "modified"}],
+                }
+            },
+        },
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match=f"non-green iOS RC run.*{MID_SHA[:12]}"):
+        ios_proof.prove_ios_candidate(api_two, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+def test_threat_9_10_12_drill_optional_pr_rc_set_dormant_and_v1_rejected_in_ancestor_mode() -> None:
+    # Threat #9: drill run title or optional-pr workflow path never qualifies as ancestor
+    api_drill = _make_ancestor_api(run_kwargs={"display_title": ios_proof.expected_drill_run_name(ANCESTOR_SHA)})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="no qualifying <=7d ancestor RC proof"):
+        ios_proof.prove_ios_candidate(api_drill, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    api_opt_pr = _make_ancestor_api(run_kwargs={"path": ios_proof.IOS_OPTIONAL_PR_WORKFLOW_PATH})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="no qualifying <=7d ancestor RC proof"):
+        ios_proof.prove_ios_candidate(api_opt_pr, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #10a: rc-candidate-set.tsv digest at source_sha != ancestor proof's rc_set_sha256
+    swapped_tsv, _c, _d = _swapped_rc_tsv()
+    api_rc_drift = _make_ancestor_api(api_kwargs={"rc_tsv_by_ref": {SOURCE_SHA: swapped_tsv}})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="rc_set_sha256"):
+        ios_proof.prove_ios_candidate(api_rc_drift, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #10b: dormant-feature-rc.tsv blob differs between source_sha and proof_sha
+    api_dormant_drift = _make_ancestor_api(
+        api_kwargs={
+            "dormant_files": {
+                SOURCE_SHA: _gh_file_with_sha(DORMANT_REAL_TSV, blob_sha=DORMANT_BLOB_SHA),
+                ANCESTOR_SHA: _gh_file_with_sha(DORMANT_REAL_TSV + "\n# changed\n", blob_sha=DORMANT_BLOB_OTHER_SHA),
+            }
+        }
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match="dormant-feature-rc.tsv blob differs"):
+        ios_proof.prove_ios_candidate(api_dormant_drift, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Threat #12: schema v1 proof is strictly rejected in ancestor mode
+    api_v1 = _make_ancestor_api(run_kwargs={"schema_version": 1})
+    with pytest.raises(ios_proof.IosCandidateProofError, match="schema_version=2 is strictly required"):
+        ios_proof.prove_ios_candidate(api_v1, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+
+def test_ios_gate_trigger_paths_ast_pbxproj_and_ui_out_of_tree_drift_guard() -> None:
+    """Fail CI if any external dependency of ios-gate scripts, Xcode project, or mobile UI escapes IOS_GATE_TRIGGER_PATHS."""
+    patterns = ios_proof.IOS_GATE_TRIGGER_PATHS
+    assert len(patterns) == 31
+    assert list(patterns) == sorted(set(patterns)), "IOS_GATE_TRIGGER_PATHS must be strictly sorted and deduplicated"
+    assert len(ios_proof.trigger_list_sha256()) == 64
+
+    # 1. Python AST import & ROOT / "..." closure for ios-gate entrypoints
+    ios_entries = (
+        "ios/scripts/method_gate.py",
+        "ios/scripts/prepare_iroh_app.py",
+        "ios/scripts/app_licenses.py",
+    )
+
+    def _top_level_imports(module: ast.Module) -> list[ast.AST]:
+        out: list[ast.AST] = []
+
+        def _walk(stmts: list[ast.stmt]) -> None:
+            for stmt in stmts:
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    out.append(stmt)
+                elif isinstance(stmt, ast.If):
+                    _walk(stmt.body)
+                    _walk(stmt.orelse)
+                elif isinstance(stmt, ast.Try):
+                    _walk(stmt.body)
+                    for handler in stmt.handlers:
+                        _walk(handler.body)
+                    _walk(stmt.orelse)
+                    _walk(stmt.finalbody)
+
+        _walk(module.body)
+        return out
+
+    visited: set[str] = set()
+    py_deps: set[str] = set()
+    queue: list[str] = list(ios_entries)
+    while queue:
+        rel = queue.pop()
+        if rel in visited:
+            continue
+        visited.add(rel)
+        path = ROOT / rel
+        assert path.is_file(), f"Missing ios-gate dependency file: {rel}"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        is_ios_script = rel.startswith("ios/")
+        nodes = list(ast.walk(tree)) if is_ios_script else _top_level_imports(tree)
+        rel_dir = posixpath.dirname(rel)
+        for node in nodes:
+            if isinstance(node, ast.ImportFrom) and node.module:
+                mod_parts = node.module.split(".")
+                if mod_parts[0] in {"scripts", "ios", "vibe"}:
+                    for alias in node.names:
+                        cand = "/".join([*mod_parts, alias.name]) + ".py"
+                        if (ROOT / cand).is_file():
+                            py_deps.add(cand)
+                            queue.append(cand)
+                    cand_mod = "/".join(mod_parts) + ".py"
+                    if (ROOT / cand_mod).is_file():
+                        py_deps.add(cand_mod)
+                        queue.append(cand_mod)
+                elif rel_dir == "scripts" and len(mod_parts) == 1:
+                    sibling = f"scripts/{mod_parts[0]}.py"
+                    if (ROOT / sibling).is_file():
+                        py_deps.add(sibling)
+                        queue.append(sibling)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    mod_parts = alias.name.split(".")
+                    if mod_parts[0] in {"scripts", "ios", "vibe"}:
+                        cand_mod = "/".join(mod_parts) + ".py"
+                        if (ROOT / cand_mod).is_file():
+                            py_deps.add(cand_mod)
+                            queue.append(cand_mod)
+                    elif rel_dir == "scripts" and len(mod_parts) == 1:
+                        sibling = f"scripts/{mod_parts[0]}.py"
+                        if (ROOT / sibling).is_file():
+                            py_deps.add(sibling)
+                            queue.append(sibling)
+            elif is_ios_script and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                if (
+                    isinstance(node.left, ast.Name)
+                    and node.left.id == "ROOT"
+                    and isinstance(node.right, ast.Constant)
+                    and isinstance(node.right.value, str)
+                ):
+                    target = node.right.value.rstrip("/")
+                    if (ROOT / target).exists():
+                        py_deps.add(target)
+                        if target.endswith(".py"):
+                            queue.append(target)
+
+    assert "scripts/ios_candidate_proof.py" in py_deps
+    assert "scripts/release_asset_download.py" in py_deps
+    assert "scripts/cargo_notices.py" in py_deps
+    for dep in sorted(py_deps):
+        assert ios_proof._path_matches_trigger(dep), f"ios-gate Python dependency not covered by IOS_GATE_TRIGGER_PATHS: {dep}"
+
+    # 2. Xcode project.pbxproj external ../ references
+    pbxproj = (ROOT / "ios/Avibe.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+    pbx_refs: set[str] = set()
+    for match in re.finditer(r'(?:path\s*=\s*"?|\$\(SRCROOT\)/)(\.\./[^";\s]+)', pbxproj):
+        norm = posixpath.normpath(posixpath.join("ios", match.group(1)))
+        if norm.startswith("Avibe/"):
+            # Internal group-relative path inside ios/Avibe/
+            continue
+        assert not norm.startswith(".."), f"Unexpected repo-escaping pbxproj ref: {norm}"
+        pbx_refs.add(norm)
+    assert pbx_refs, "Expected external ../ references in project.pbxproj"
+    for ref in sorted(pbx_refs):
+        assert ios_proof._path_matches_trigger(ref), f"project.pbxproj external ref not covered by IOS_GATE_TRIGGER_PATHS: {ref}"
+
+    # 3. Mobile UI out-of-tree imports (matching ui/scripts/validate-out-of-tree-imports.mjs) + Dockerfile
+    assert ios_proof._path_matches_trigger("Dockerfile")
+    ui_root = ROOT / "ui"
+    rel_import_re = re.compile(r"""(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]""")
+    ui_escaping: set[str] = set()
+    for ts_file in (ui_root / "src").rglob("*"):
+        if ts_file.suffix in {".ts", ".tsx"} and ts_file.is_file():
+            for match in rel_import_re.finditer(ts_file.read_text(encoding="utf-8")):
+                resolved = (ts_file.parent / match.group(1)).resolve()
+                if not str(resolved).startswith(str(ui_root) + "/"):
+                    ui_escaping.add(resolved.relative_to(ROOT).as_posix())
+    assert ui_escaping, "Expected out-of-tree imports from ui/src"
+    for target in sorted(ui_escaping):
+        assert ios_proof._path_matches_trigger(target), f"UI out-of-tree import not covered by IOS_GATE_TRIGGER_PATHS: {target}"

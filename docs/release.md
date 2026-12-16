@@ -234,12 +234,30 @@ remain mandatory.
   - a `tag` that is not a `gh-v` candidate tag;
   - a tag name that already exists as a git ref or a published release;
   - a commit that is not on `master`, or lacks the full master backstop proof,
-    or lacks the iOS release-candidate proof for that commit (an `ios-gate` run
-    named `ios-gate rc <sha>` with a passing `ios-gate-verdict` job); no
+    or lacks a verified iOS release-candidate proof (`ios-gate` run named
+    `ios-gate rc <sha>` with a passing `ios-gate-verdict` job); no
     unverified-job override is accepted.
 
-  The dry run can only start after `ios-gate` for that commit is green, so run
-  it after the iOS gate, not beside it. A green dry run means the notes
+  Exact-SHA iOS proof is always checked first. For the wheel/Desktop RC and
+  stable backstop (`scripts/ci_release_backstop.py`), when no exact-SHA
+  `ios-gate` run exists for the candidate, the verifier accepts a fail-closed
+  ancestor proof from the newest green schema-v2 `ios-gate` RC proof on
+  `master` within 7 days if and only if zero audited iOS-gate input paths
+  (Scheme A1) changed between `proof_sha` and the candidate (`<250` commits and
+  `<300` files), zero non-green `ios-gate` RC runs exist on the candidate or
+  any intermediate commit, `.github/workflows/ios-gate.yml` and
+  `ios/ci/dormant-feature-rc.tsv` blobs are identical, and all four shards
+  match the pinned Xcode/SDK toolchain. TestFlight / App Store signing
+  (`scripts/testflight_source_gate.py`) remains exact-SHA only. Every release
+  receipt and internal release note records `proof_mode` (`exact` or
+  `ancestor`) and `proof_sha`. During rollout, the first two candidates tagged
+  on an ancestor proof also dispatch a non-blocking exact-SHA `ios-gate` beside
+  them; any disagreement escalates to Product and turns ancestor mode off until
+  explained.
+
+  The dry run can only start once the candidate has either an exact-SHA green
+  `ios-gate` proof or a qualifying fail-closed ancestor proof (run any required
+  `ios-gate` before the dry run, not beside it). A green dry run means the notes
   provider probe and the build and verification jobs (`release-backstop`, Show
   Runtime resolution/build, and `build-assets`) pass, the `release` job shows as
   skipped, the run summary's first line is `DRY RUN: nothing published.`, and the

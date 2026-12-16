@@ -796,3 +796,78 @@ def test_stage1_line_round_trips_through_stage2() -> None:
     api = NotesApi(body=f"# Notes\n{line}\n{_marker(line)}\n", **_red())
 
     assert gate.unverified_from_notes(api, RC_TAG, SOURCE_SHA) == unverified
+
+
+@pytest.mark.parametrize("proof_mode", ["exact", "ancestor"])
+def test_ios_gate_provenance_outputs_stdout_and_ancestor_step_summary(
+    proof_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ancestor_sha = "1" * 40
+    trigger_sha = ios_proof.trigger_list_sha256()
+    ios_gate = ios_proof.IosCandidateProof(
+        run_id=888,
+        run_attempt=1,
+        workflow_sha="e" * 40,
+        source_sha=SOURCE_SHA,
+        event="workflow_dispatch",
+        mode="rc",
+        verdict_job=ios_proof.RC_VERDICT_JOB,
+        plan_sha="a" * 64,
+        products_sha="b" * 64,
+        products_id="777",
+        rc_candidate_count=329,
+        assigned_count=329,
+        passed_count=329,
+        rc_set_sha256="c" * 64,
+        schema_version=2,
+        proof_sha=SOURCE_SHA if proof_mode == "exact" else ancestor_sha,
+        proof_mode=proof_mode,
+        compared_files_count=0 if proof_mode == "exact" else 4,
+        compared_commits_count=0 if proof_mode == "exact" else 3,
+        trigger_list_sha256=trigger_sha,
+        toolchain_sdk_build="27B100",
+    )
+    backstop_proof = gate.BackstopProof(
+        run_id=1,
+        source_sha=SOURCE_SHA,
+        event="push",
+        run_attempt=2,
+        ios_gate=ios_gate,
+    )
+    monkeypatch.setattr(gate, "GitHubApi", lambda repository, token: FakeApi(runs=[], jobs={}))
+    monkeypatch.setattr(gate, "prove_release", lambda *args, **kwargs: backstop_proof)
+    gh_output = tmp_path / "github-output"
+    summary = tmp_path / "step-summary.md"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    assert gate.main(["--repository", "avibe-bot/avibe", "--token", "t", "--tag", RC_TAG]) == 0
+
+    out_lines = gh_output.read_text(encoding="utf-8").splitlines()
+    expected_proof_sha = SOURCE_SHA if proof_mode == "exact" else ancestor_sha
+    expected_files = "0" if proof_mode == "exact" else "4"
+    assert f"ios_gate_proof_sha={expected_proof_sha}" in out_lines
+    assert f"ios_gate_proof_mode={proof_mode}" in out_lines
+    assert f"ios_gate_compared_files_count={expected_files}" in out_lines
+    assert f"ios_gate_trigger_list_sha256={trigger_sha}" in out_lines
+
+    stdout = capsys.readouterr().out
+    assert f"ios_gate_proof_mode={proof_mode}" in stdout
+    assert f"ios_gate_proof_sha={expected_proof_sha}" in stdout
+    assert f"ios_gate_compared_files_count={expected_files}" in stdout
+    assert f"ios_gate_trigger_list_sha256={trigger_sha}" in stdout
+
+    if proof_mode == "ancestor":
+        assert f"proof_mode=ancestor, proof_sha={ancestor_sha[:12]}, compared_files=4, compared_commits=3" in stdout
+        summary_text = summary.read_text(encoding="utf-8")
+        assert "### iOS RC Ancestor Proof" in summary_text
+        assert f"`{ancestor_sha}`" in summary_text
+        assert "`compared_files_count`: `4`" in summary_text
+        assert "`compared_commits_count`: `3`" in summary_text
+        assert f"`{trigger_sha}`" in summary_text
+        assert "first two candidates tagged on an ancestor proof" in summary_text
+    else:
+        assert not summary.exists()

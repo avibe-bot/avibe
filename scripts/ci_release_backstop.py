@@ -803,7 +803,33 @@ def main(argv: list[str] | None = None) -> int:
             f"ios_gate_run_id={ios_gate.run_id}",
             f"ios_gate_run_attempt={ios_gate.run_attempt}",
             f"ios_rc_set_sha256={ios_gate.rc_set_sha256}",
+            f"ios_gate_proof_sha={ios_gate.proof_sha}",
+            f"ios_gate_proof_mode={ios_gate.proof_mode}",
+            f"ios_gate_compared_files_count={ios_gate.compared_files_count}",
+            f"ios_gate_trigger_list_sha256={ios_gate.trigger_list_sha256}",
         ])
+        print(
+            "iOS RC proof provenance: "
+            f"ios_gate_proof_mode={ios_gate.proof_mode} "
+            f"ios_gate_proof_sha={ios_gate.proof_sha} "
+            f"ios_gate_compared_files_count={ios_gate.compared_files_count} "
+            f"ios_gate_trigger_list_sha256={ios_gate.trigger_list_sha256}"
+        )
+        if ios_gate.proof_mode == "ancestor":
+            summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary:
+                with open(summary, "a", encoding="utf-8") as handle:
+                    handle.write(
+                        "\n### iOS RC Ancestor Proof\n"
+                        f"- `proof_mode`: `ancestor`\n"
+                        f"- `proof_sha`: `{ios_gate.proof_sha}`\n"
+                        f"- `compared_files_count`: `{ios_gate.compared_files_count}`\n"
+                        f"- `compared_commits_count`: `{ios_gate.compared_commits_count}`\n"
+                        f"- `trigger_list_sha256`: `{ios_gate.trigger_list_sha256}`\n"
+                        "- **Rollout shadow validation**: For the first two candidates tagged on an ancestor proof, "
+                        "dispatch a non-blocking exact-SHA `ios-gate` beside the candidate; any disagreement escalates "
+                        "to Product and turns ancestor mode off until explained.\n"
+                    )
         retry_notice = ios_gate.retry_notice()
         if is_rc_tag and retry_notice is not None:
             print(f"::warning title=iOS RC passed on retry::{retry_notice}")
