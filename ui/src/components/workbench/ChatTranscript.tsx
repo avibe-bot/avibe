@@ -644,6 +644,11 @@ export const Transcript = memo(function Transcript({
   type SettledChips = NonNullable<typeof settledChips>;
   const [heldChips, setHeldChips] = useState<SettledChips | null>(null);
   const drawnChipsRef = useRef<SettledChips | null>(settledChips);
+  const activityEnabledRef = useRef(false);
+  const activityIsEnabled = Boolean(activityProp?.enabled);
+  useLayoutEffect(() => {
+    activityEnabledRef.current = activityIsEnabled;
+  }, [activityIsEnabled]);
   // The platform is carrying the reader: from the first scroll the page did not write itself, until rest.
   const carriedRef = useRef(false);
   const chips = useMemo(
@@ -1028,7 +1033,8 @@ export const Transcript = memo(function Transcript({
   const carryReader = useCallback(() => {
     if (carriedRef.current) return;
     carriedRef.current = true;
-    setHeldChips(drawnChipsRef.current);
+    // Activity off: no chips will ever come, so no state and no extra render on the scroll path.
+    if (activityEnabledRef.current) setHeldChips(drawnChipsRef.current);
     void whenSettled().then(() => {
       carriedRef.current = false;
       setHeldChips(null);
