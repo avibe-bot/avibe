@@ -17,7 +17,7 @@ from modules.agents.native_sessions.types import NativeResumeSession
 from modules.agents.base import AgentRequest
 from modules.im import MessageContext, InlineKeyboard, InlineButton
 
-from .base import BaseHandler
+from .base import BaseHandler, agent_room_command
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +450,7 @@ class CommandHandlers(BaseHandler):
         )
         await self.handle_start(channel_context)
 
+    @agent_room_command
     async def handle_start(self, context: MessageContext, args: str = ""):
         """Handle /start command with interactive buttons"""
         im_client = self._get_im_client(context)
@@ -560,6 +561,7 @@ class CommandHandlers(BaseHandler):
         channel_context = self._get_channel_context(context)
         await im_client.send_message_with_buttons(channel_context, welcome_text, keyboard)
 
+    @agent_room_command
     async def handle_new(self, context: MessageContext, args: str = ""):
         """Handle /new command - reset active session state for a fresh start."""
         try:
@@ -646,6 +648,7 @@ class CommandHandlers(BaseHandler):
 
         await self.handle_new(context, args)
 
+    @agent_room_command
     async def handle_cwd(self, context: MessageContext, args: str = ""):
         """Handle cwd command - show current working directory"""
         try:
@@ -678,6 +681,7 @@ class CommandHandlers(BaseHandler):
             channel_context = self._get_channel_context(context)
             await im_client.send_message(channel_context, f"❌ {self._t('error.cwdGetFailed', error=str(e))}")
 
+    @agent_room_command
     async def handle_set_cwd(self, context: MessageContext, args: str):
         """Handle set_cwd command - change working directory"""
         try:
@@ -762,6 +766,7 @@ class CommandHandlers(BaseHandler):
                 f"❌ {self._t('error.cwdSetFailed', error=str(e))}",
             )
 
+    @agent_room_command
     async def handle_change_cwd_modal(self, context: MessageContext):
         """Handle Change Work Dir button - open modal for Slack"""
         platform = context.platform or (context.platform_specific or {}).get("platform") or self.config.platform
@@ -854,6 +859,7 @@ class CommandHandlers(BaseHandler):
                 f"📂 {self._t('command.cwd.clickButton')}",
             )
 
+    @agent_room_command
     async def handle_resume(self, context: MessageContext, args: str = ""):
         """Open resume-session modal (Slack) or explain availability."""
         platform = context.platform or (context.platform_specific or {}).get("platform") or self.config.platform
@@ -964,6 +970,7 @@ class CommandHandlers(BaseHandler):
             channel_context = self._get_channel_context(context)
             await im_client.send_message(channel_context, f"❌ {self._t('error.resumeFailed')}")
 
+    @agent_room_command
     async def handle_setup(self, context: MessageContext, args: str = ""):
         """Start or continue backend OAuth setup via IM."""
         await self.controller.agent_auth_service.handle_setup_command(context, args)
@@ -1095,8 +1102,13 @@ class CommandHandlers(BaseHandler):
             except Exception as send_error:
                 logger.error(f"Failed to send bind error message: {send_error}", exc_info=True)
 
+    @agent_room_command
+    async def handle_im_stop(self, context: MessageContext, args: str = ""):
+        """Only an incoming room command is subject to the current room route."""
+        return await self.handle_stop(context, args)
+
     async def handle_stop(self, context: MessageContext, args: str = ""):
-        """Handle /stop command - send interrupt message to the active agent"""
+        """Interrupt the captured Agent turn, even if its room was rebound mid-turn."""
         try:
             im_client = self._get_im_client(context)
             session_handler = self.controller.session_handler

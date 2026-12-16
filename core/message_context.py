@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from config.v2_settings import make_thread_settings_key
+from config.v2_settings import SettingsStore, make_thread_settings_key
 from modules.im import MessageContext
 
 
@@ -44,6 +44,31 @@ def resolve_context_thread_id(context: MessageContext) -> Optional[str]:
     if payload.get("is_forum") or payload.get("is_topic_message"):
         return "1"
     return None
+
+
+def implicit_scheduled_agent(context: MessageContext) -> bool:
+    payload = context.platform_specific or {}
+    target = payload.get("agent_session_target") or {}
+    return not (
+        payload.get("vibe_agent_name") or payload.get("vibe_agent_id") or payload.get("agent_session_id")
+        or payload.get("workbench_session_id") or (isinstance(target, dict) and target.get("id"))
+    )
+
+
+def bound_bot_handle(context: MessageContext, settings_manager) -> Optional[str]:
+    """Read only the actual DM or channel/topic, never a same-ID peer scope."""
+    platform = resolve_context_platform(context)
+    store = getattr(settings_manager, "store", None)
+    if not isinstance(store, SettingsStore) or not platform or platform == "avibe":
+        return None
+    store.maybe_reload()
+    if (context.platform_specific or {}).get("is_dm"):
+        row = store.get_user(str(context.user_id), platform=platform)
+    else:
+        row = store.find_effective_channel(
+            str(context.channel_id), platform=platform, thread_id=resolve_context_thread_id(context),
+        )
+    return row.routing.bot_handle if row else None
 
 
 def build_thread_session_anchor(platform: str, channel_id: str, thread_id: str) -> str:
