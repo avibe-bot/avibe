@@ -27,7 +27,7 @@ import { PlatformIcon } from '../visual';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
-import { scopeSettingsChange, USER_SCOPE_FIELDS } from '../../lib/scopeSettingsPatch';
+import { scopeSettingsChange, USER_SCOPE_FIELDS, type ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
 import { startVisibleTicker } from '../../lib/useVisibleNow';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
@@ -37,20 +37,15 @@ import { SearchBox } from '../ui/search-box';
 
 interface UserConfig {
   expected_agent_name?: string | null;
+  expected_bot_handle?: string | null;
+  bot_available?: boolean;
   display_name: string;
   is_admin: boolean;
   bound_at: string;
   enabled: boolean;
   show_message_types: string[];
   custom_cwd: string;
-  routing: {
-    agent_name?: string | null;
-    model?: string | null;
-    reasoning_effort?: string | null;
-    opencode_agent?: string | null;
-    claude_agent?: string | null;
-    codex_agent?: string | null;
-  };
+  routing: ScopeRoutingSettings;
 }
 
 interface BindCodeItem {
@@ -654,6 +649,8 @@ export const UserList: React.FC = () => {
       opencode_agent: null,
       claude_agent: null,
       codex_agent: null,
+      antigravity_agent: null,
+      bot_handle: null,
     },
   });
 

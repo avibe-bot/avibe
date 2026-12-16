@@ -3,11 +3,25 @@
 import asyncio
 import json
 import logging
+from functools import wraps
+
+from core.message_context import bound_bot_handle
 
 from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
+
+
+def agent_room_command(handler):
+    """Stop Agent commands before any room Session or directory side effect."""
+    @wraps(handler)
+    async def guarded(self, context, *args, **kwargs):
+        if await self._skip_bot_room(context):
+            return None
+        return await handler(self, context, *args, **kwargs)
+
+    return guarded
 
 
 class BaseHandler:
@@ -24,6 +38,12 @@ class BaseHandler:
             or controller.settings_manager
         )
         self.formatter = getattr(controller.im_client, "formatter", None)
+
+    async def _skip_bot_room(self, context: MessageContext) -> bool:
+        if await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context)):
+            logger.info("Skipping Agent command for Bot-bound IM scope on %s", context.platform)
+            return True
+        return False
 
     def _get_settings_key(self, context: MessageContext) -> str:
         return self.controller._get_settings_key(context)
