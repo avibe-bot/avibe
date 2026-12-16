@@ -25,6 +25,7 @@ from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
+from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -1480,7 +1481,7 @@ def test_limited_show_identity_closed_loop_installs_guest_lease(monkeypatch, tmp
             assert token == assertion
             return SimpleNamespace(key=private_key.public_key())
 
-    monkeypatch.setattr(show_identity, "PyJWKClient", ScenarioJwkClient)
+    monkeypatch.setattr("vibe.account_assertion.PyJWKClient", ScenarioJwkClient)
     form = {"state": state, "assertion": assertion}
     callback = client.post(
         show_identity.CALLBACK_PATH,
@@ -6277,9 +6278,12 @@ def test_manual_provider_connection_reaches_controller_confirmed_readiness(monke
             assert state["application"] == "applied" and state["ready"]
 
         async def apply(h):
+            from vibe import opencode_config
+
             renew.assert_awaited_once_with("opencode", False)
             assert len(callbacks) == 1
-            assert await api._read_opencode_config_api_key("test-provider") is None
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("test-provider")).get("apiKey") is None
 
         try:
             await runner.run(ScenarioStep("start", start), ScenarioStep("submit", submit), ScenarioStep("apply", apply))
@@ -8374,13 +8378,16 @@ def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypa
             assert not completed_calls
 
         async def complete_and_readback(h):
+            from vibe import opencode_config
+
             res = await auth.submit_web_code(h.web_flow.flow_id, "v2-consent-code")
             assert res["ok"] is True
             await h.web_flow.waiter_task
             assert h.web_flow.state == "success"
             assert completed_calls == [("test-provider", "att_v2_1", {"code": "v2-consent-code"})]
             renew.assert_awaited_once_with("opencode", False)
-            assert await api._read_opencode_config_api_key("test-provider") is None
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("test-provider")).get("apiKey") is None
 
             conn_state = await api.get_backend_connection("opencode")
             assert conn_state["auth"] == "subscription"
@@ -8441,6 +8448,13 @@ def test_browser_instance_admission_to_live_connection(browser_channel_origin):
     with pytest.raises(WebSocketDisconnect) as replay, _connect(browser, protocols=protocols):
         pytest.fail("the instance accepted a second use of the channel ticket")
     assert replay.value.code == 1008
+
+
+def test_browser_account_assertion_to_authenticated_connection(account_socket):
+    """Scenario: AUTH-SETUP-946. Link and reconnect inside Noise over credential-free HTTP."""
+    from tests.test_browser_channel_identity import assert_account_link_and_reconnect_keep_credentials_inside_noise
+
+    assert_account_link_and_reconnect_keep_credentials_inside_noise(account_socket)
 
 
 def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_path, monkeypatch):
@@ -8602,11 +8616,13 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
             assert failed["ok"] is False
             with sqlite3.connect(db_path) as con:
                 assert con.execute("SELECT active FROM credential WHERE id='cred_gh_944'").fetchone() == (1,)
-            assert await api._read_opencode_config_api_key("github-copilot") is None
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("github-copilot")).get("apiKey") is None
 
             retry = await api.save_opencode_provider_auth_async("github-copilot", replacement)
             assert retry["ok"] is True
-            assert await api._read_opencode_config_api_key("github-copilot") == replacement["api_key"]
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("github-copilot")).get("apiKey") == replacement["api_key"]
             with sqlite3.connect(db_path) as con:
                 assert con.execute("SELECT id FROM credential WHERE id='cred_gh_944'").fetchone() is None
         finally:

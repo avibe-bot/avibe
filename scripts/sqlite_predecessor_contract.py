@@ -65,6 +65,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261213_0115',  # Covering index on messages for unread_counts() scope aggregation; no required schema.
     '20261214_0116',  # Optional device link-kind metadata; released iPhone and ordinary openers do not use it.
     '20261214_0117',  # Browser handovers belong to the optional browser connection.
+    '20261215_0119',  # Account binding evidence is only read by the optional browser account channel.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

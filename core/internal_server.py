@@ -201,7 +201,7 @@ def create_app(
         controller.session_turns = manager
     manager.bind_context(_build_session_context)
     from core import device_channel_release
-    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+    if device_channel_release.browser_channel_enabled():
         from core.browser_channel_ipc import register_browser_channel_ipc
 
         register_browser_channel_ipc(app, manager, _bounded_json_object)

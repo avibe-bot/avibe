@@ -1221,13 +1221,14 @@ def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_setting
     Regression: _configured_opencode_provider_ids ignored V2 connections and dropped the only connected provider; config readers ignored V2 providers.*.settings.
     Gap: Existing provider-filter tests only exercised V1 auth.json and provider.*.options shapes.
     """
-    from vibe.api import (
-        _active_v2_connection_map,
-        _configured_opencode_provider_ids,
-        _read_opencode_config_api_key,
-        _read_opencode_config_api_key_provider_ids,
+    from vibe.api import _active_v2_connection_map, _configured_opencode_provider_ids
+    from vibe.opencode_config import (
+        load_first_opencode_user_config,
+        opencode_provider_settings,
+        read_opencode_custom_providers,
+        read_opencode_native_state,
+        read_opencode_provider_base_url,
     )
-    from vibe.opencode_config import read_opencode_custom_providers, read_opencode_provider_base_url
 
     # V2 active connection mapped by both direct id and integrationID
     v2_providers_raw = {
@@ -1276,8 +1277,9 @@ def test_configured_opencode_provider_ids_consumes_v2_connections_and_v2_setting
         },
     )
 
-    assert asyncio.run(_read_opencode_config_api_key_provider_ids()) == {"my-custom-v2"}
-    assert asyncio.run(_read_opencode_config_api_key("my-custom-v2")) == "sk-v2-only-fixture-key"
+    assert read_opencode_native_state().config_api_key_ids == {"my-custom-v2"}
+    providers = load_first_opencode_user_config(home=fake_home).providers
+    assert opencode_provider_settings(providers.get("my-custom-v2")).get("apiKey") == "sk-v2-only-fixture-key"
     assert read_opencode_provider_base_url("my-custom-v2", home=fake_home) == "http://127.0.0.1:8080/v1"
     assert set(read_opencode_custom_providers(home=fake_home)) == {"my-custom-v2"}
 
@@ -1288,9 +1290,11 @@ async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespac
     Regression: Write helpers mutated only legacy `provider.*.options` while readers preferred `providers.*.settings`, leaving old keys/baseURLs intact.
     Gap: Existing opencode_config tests only exercised V1 `provider.*.options`.
     """
-    from vibe.api import _read_opencode_config_api_key, _read_opencode_config_api_key_provider_ids
     from vibe.opencode_config import (
+        load_first_opencode_user_config,
+        opencode_provider_settings,
         read_opencode_custom_providers,
+        read_opencode_native_state,
         read_opencode_provider_base_url,
         read_opencode_provider_user_models,
         remove_opencode_custom_provider,
@@ -1327,7 +1331,7 @@ async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespac
         "custom-gw", "Updated GW", "openai-compatible", "http://127.0.0.1:9001/v1", home=home
     )
 
-    assert await _read_opencode_config_api_key("custom-gw") == "sk-new-key"
+    assert opencode_provider_settings(load_first_opencode_user_config(home=home).providers.get("custom-gw")).get("apiKey") == "sk-new-key"
     assert read_opencode_provider_base_url("custom-gw", home=home) == "http://127.0.0.1:9001/v1"
     assert "m-new" in read_opencode_provider_user_models("custom-gw", home=home)
     saved = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -1340,8 +1344,8 @@ async def test_opencode_config_writes_and_deletes_cover_v1_v2_and_mixed_namespac
     remove_opencode_provider_model("custom-gw", "m-new", home=home)
     remove_opencode_provider_model("custom-gw", "m-old", home=home)
 
-    assert await _read_opencode_config_api_key("custom-gw") is None
-    assert "custom-gw" not in await _read_opencode_config_api_key_provider_ids()
+    assert opencode_provider_settings(load_first_opencode_user_config(home=home).providers.get("custom-gw")).get("apiKey") is None
+    assert "custom-gw" not in read_opencode_native_state().config_api_key_ids
     assert read_opencode_provider_base_url("custom-gw", home=home) is None
     assert read_opencode_provider_user_models("custom-gw", home=home) == {}
 
@@ -1387,7 +1391,7 @@ def test_v2_list_variants_normalize_across_user_overlay_picker_and_settings(tmp_
     Gap: Existing variant tests only used V1 dict-shaped variants in opencode.json.
     """
     from modules.agents.opencode.utils import build_reasoning_effort_options
-    from vibe import api
+    from vibe import api, opencode_config
     from vibe.opencode_config import read_opencode_provider_user_models
 
     home = _setup_isolated_home(
@@ -1483,7 +1487,7 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
     """
     from types import SimpleNamespace
     from config.v2_config import V2Config
-    from vibe import api
+    from vibe import api, opencode_config
 
     config = V2Config.default()
     config.model_hub.agents["opencode"].mode = "direct"
@@ -1597,7 +1601,8 @@ def test_v2_aliased_provider_auth_resolution_and_shared_integration_guard(tmp_pa
             res_own_key = await api.delete_opencode_provider_auth_async("openai-alias")
             assert res_own_key["ok"] is True, res_own_key
             assert {c["id"] for c in state["credentials"]} == {"cred_openai", "cred_anthropic"}
-            assert await api._read_opencode_config_api_key("openai-alias") is None
+            providers_after = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_after.get("openai-alias")).get("apiKey") is None
 
             res_primary = await api.delete_opencode_provider_auth_async("openai")
             assert res_primary["ok"] is True, res_primary
@@ -2574,5 +2579,92 @@ def test_generation_record_persistence_offloads_serializes_and_prevents_stale_re
             monkeypatch.setattr(oc_server, "write_atomic", orig_write)
         assert not mgr_stub._leases
         assert binding_stub.release.await_count == 1
+
+    asyncio.run(_run())
+
+
+def test_v2_provider_settings_bundle_fetches_once_and_inherits_alias_auth(tmp_path, monkeypatch):
+    """Contract: OpenCodeV2ServerClient.get_provider_settings_bundle and _get_opencode_providers_async load Settings via 1 round of V2 catalog requests (3 HTTP GETs) and inherit alias auth methods.
+
+    Regression: _get_opencode_providers_async and _fetch_provider_auth_methods issued duplicate /api/model, /api/provider, and /api/integration GETs (9 calls instead of 3).
+    Gap: Existing V2 catalog tests mocked separate client methods rather than exercising the bundled HTTP path against a counting V2 server.
+    """
+    from types import SimpleNamespace
+    from vibe import api
+
+    _setup_isolated_home(tmp_path, monkeypatch, "v2_bundle_home")
+    hits = {"model": 0, "provider": 0, "integration": 0}
+
+    async def handle_model(_req):
+        hits["model"] += 1
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "gpt-5",
+                        "providerID": "openai-alias",
+                        "name": "GPT-5",
+                        "variants": [{"id": "high"}],
+                    }
+                ]
+            }
+        )
+
+    async def handle_provider(_req):
+        hits["provider"] += 1
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai-alias", "name": "OpenAI Alias", "integrationID": "openai"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        hits["integration"] += 1
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "methods": [{"id": "oauth-main", "type": "oauth", "label": "OpenAI OAuth"}],
+                        "connections": [{"type": "credential", "method": "oauth"}],
+                    },
+                    {
+                        "id": "openai-alias",
+                        "name": "OpenAI Alias",
+                        "methods": [{"id": "key", "type": "api", "label": "API Key"}],
+                        "connections": [],
+                    },
+                ]
+            }
+        )
+
+    routes = [
+        ("GET", "/api/model", handle_model),
+        ("GET", "/api/provider", handle_provider),
+        ("GET", "/api/integration", handle_integration),
+    ]
+
+    async def _run():
+        async with _v2_client_server(routes) as (client, _base_url, _port):
+            async def _fake_lease(_purpose):
+                return SimpleNamespace(server=client, release=lambda: asyncio.sleep(0))
+
+            monkeypatch.setattr(api, "_opencode_lease", _fake_lease)
+            monkeypatch.setattr(
+                api, "load_config", lambda: SimpleNamespace(agents=SimpleNamespace(opencode=SimpleNamespace()))
+            )
+
+            settings_res = await api._get_opencode_providers_async()
+            assert settings_res["ok"] is True
+            assert hits == {"model": 1, "provider": 1, "integration": 1}
+
+            alias_row = next(p for p in settings_res["providers"] if p["id"] == "openai-alias")
+            assert alias_row["oauth_available"] is True
+            assert alias_row["configured"] is True
+            assert alias_row["active_auth_type"] == "oauth"
+            assert [m["id"] for m in alias_row["model_entries"]] == ["gpt-5"]
 
     asyncio.run(_run())

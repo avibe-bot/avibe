@@ -257,7 +257,10 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
-    if device_channel_release.SHIPS_BROWSER_CONNECTION:
+    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        from vibe.ui_browser_account_channel import register_browser_account_channel
+        register_browser_account_channel(app)
+    elif device_channel_release.SHIPS_BROWSER_CONNECTION:
         from vibe.ui_browser_channel_routes import register_browser_channel_routes
         register_browser_channel_routes(app)
 register_mobile_routes(app)
@@ -2709,13 +2712,19 @@ def enforce_remote_access_cookie():
     docker_probe_request = _is_trusted_docker_loopback_probe()
     from vibe.ui_mobile_routes import canonical_device_route, is_device_route, retired_device_response, retired_device_route
 
-    channel_route = False
+    channel_route = browser_account_route = False
     if device_channel_release.SHIPS_V1:
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
         from vibe.ui_browser_channel_routes import TICKET_ROUTE
         route = (request.method, request.path)
-        channel_route = route in CHANNEL_NATIVE_ROUTES or (
-            device_channel_release.SHIPS_BROWSER_CONNECTION and route == TICKET_ROUTE
+        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            from vibe.ui_browser_account_channel import CONNECTION_METHODS, CONNECTION_PATH
+
+            browser_account_route = request.path == CONNECTION_PATH and request.method in CONNECTION_METHODS
+        channel_route = browser_account_route or route in CHANNEL_NATIVE_ROUTES or (
+            device_channel_release.SHIPS_BROWSER_CONNECTION
+            and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+            and route == TICKET_ROUTE
         )
     if channel_route or is_device_route(request.method, request.path):
         if channel_route:
@@ -2739,7 +2748,9 @@ def enforce_remote_access_cookie():
             binding_state(config) is BindingState.UNBOUND and _is_loopback_origin_proxy_request()
         )):
             return jsonify({"ok": False, "error": "remote_access_host_mismatch"}), 503
-        if _auth_rate_limited():
+        # The long GET holds the admission budget. Its bounded POST stream and
+        # CORS preflight do not spend the shared login budget on every frame.
+        if (not browser_account_route or request.method == "GET") and _auth_rate_limited():
             return _auth_rate_limit_response()
         g.mobile_device_route = True
         if device_channel_release.SHIPS_V1 and not channel_route:
@@ -10117,6 +10128,11 @@ async def device_list():
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
+        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and row['kind'] == 'browser_extension':
+            name = row['display_name']
+            if name in {None, '', 'Browser extension'}:
+                name = t('remote_access.browser_extension_device_name', _request_ui_language())
+            row = {**row, 'kind': 'browser', 'display_name': name}
         groups[row['group']].append(row)
     if owner and _desktop_computer_use_supported():
         from vibe import internal_client

@@ -1893,6 +1893,18 @@ scenarios:
       - tests/test_vault_standard_upgrade_signing_keys.py
       - ui/src/lib/vaultStandardUpgrade.test.ts
       - ui/src/components/ui/vault-standard-upgrade-dialog.test.tsx
+  - id: AUTH-SETUP-946
+    name: A signed browser account link authenticates and reconnects inside the encrypted channel
+    status: covered
+    kind: happy_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_browser_account_assertion_to_authenticated_connection
+    reason: >-
+      The credential-free HTTP stream returns its routing header before the
+      Noise handshake POST. The client verifies the pinned instance key, redeems
+      a signed assertion tied to the connection challenge, authenticates the
+      locally stored link, and reconnects after an account-service outage.
   - id: AUTH-SETUP-947
     name: Android onboarding recovers an established session and honors second factors before instance discovery
     status: covered

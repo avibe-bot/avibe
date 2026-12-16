@@ -36,6 +36,7 @@ class Owner:
     subject: str
     pairing_epoch: str
     email: str = field(default='', compare=False, repr=False)
+    instance_name: str = field(default='', compare=False)
 
 
 def reserve_observation(conn, binding, instance):
@@ -268,7 +269,10 @@ def settings_writer():
 
 
 def known_device(conn, credential, now, *, expected_kind=None):
-    key = digest(credential)
+    return _known_device_digest(conn, digest(credential), now, expected_kind=expected_kind)
+
+
+def _known_device_digest(conn, key, now, *, expected_kind):
     rows = read_links(conn, links.c.credential_hash == key, now)
     if not rows:
         # Only recognized, previously issued credentials get a revocation answer.
@@ -458,6 +462,16 @@ def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='ipho
     active = old is not None
     if active:
         require_pairing(old, owner)
+    epoch = _persist_link(conn, owner, subject, installation, candidate_digest, now, device_kind, old)
+    from storage.device_legacy_attach import bind_first_link
+    bind_first_link(conn, owner, installation, epoch, now)
+    _consume(conn, code)
+    return {'device_id': installation['device_id'], 'instance_id': owner.instance, 'link_epoch': epoch, 'device_channel': 1}
+
+
+def _persist_link(conn, owner, subject, installation, candidate_digest, now, device_kind, old):
+    key = scoped(links, owner, installation['device_id'], link_subject=subject)
+    active = old is not None
     epoch = old['epoch'] if active else secrets.token_hex(16)
     common = dict(credential_hash=candidate_digest, last_seen=now, display_name=installation['display_name'])
     if active:
@@ -483,10 +497,7 @@ def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='ipho
     conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
     if active:
         conn.execute(digests.update().where(digests.c.digest == old['credential_hash']).values(state='retired'))
-    from storage.device_legacy_attach import bind_first_link
-    bind_first_link(conn, owner, installation, epoch, now)
-    _consume(conn, code)
-    return {'device_id': installation['device_id'], 'instance_id': owner.instance, 'link_epoch': epoch, 'device_channel': 1}
+    return epoch
 
 
 def close_admission(conn, credential, now, *, code=None):

@@ -1,0 +1,404 @@
+"""Credential-free HTTP transport for the protected browser account channel."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import asdict
+
+import httpx
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    create_memory_object_stream,
+    create_task_group,
+    fail_after,
+)
+from fastapi import Request, Response
+from starlette.requests import ClientDisconnect
+from starlette.responses import StreamingResponse
+
+from core import device_channel_release
+from core.browser_channel_contract import Click, _unique_object
+from core.browser_credential_ipc import seal_credential
+from core.mobile_health_contract import MobileError, object_fields
+from vibe import internal_client
+from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
+from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES
+
+CONNECTION_PATH = "/api/device/v1/browser/connection"
+CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
+STREAM_HEADER = "X-Avibe-Stream"
+EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
+_EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
+_BINARY = "application/octet-stream"
+_MAX_STREAMS = 32
+_MAX_PROVISIONAL_STREAMS = 8
+_QUEUE_SIZE = 8
+_FRAME_TIMEOUT = 5
+_CHALLENGE_TTL = 60
+_SILENCE_TIMEOUT = 30
+_BOOTSTRAP_TIMEOUT = 90
+_LINK_ERRORS = {"invalid_assertion", "credential_reused", "authorization_unavailable"}
+_INVALID_ATTACH_LINK = {"account_changed", "target_changed", "invalid_link"}
+
+
+class _ProtectedStream:
+    def __init__(
+        self, transport: BrowserNoise,
+        receive_message: Callable[[], Awaitable[bytes]],
+        send_message: Callable[[bytes], Awaitable[None]],
+    ):
+        self.transport = transport
+        self._receive_message = receive_message
+        self._send_message = send_message
+        self.send_lock = asyncio.Lock()
+
+    async def read(self) -> dict:
+        plaintext = await self._receive_message()
+        try:
+            frame = json.loads(plaintext.decode("utf-8"), object_pairs_hook=_unique_object)
+            if not isinstance(frame, dict):
+                raise ValueError
+            return frame
+        except (ValueError, RecursionError):
+            raise MobileError("invalid_frame") from None
+
+    async def send(self, frame: dict) -> None:
+        plaintext = json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        async with self.send_lock:
+            await self._send_message(self.transport.encrypt(plaintext))
+
+
+async def _bootstrap(stream: _ProtectedStream, registration) -> str:
+    challenge = None
+    deadline = 0.0
+    attempted = False
+    scope = {"binding_id": registration.binding_id, "key_version": registration.key_version}
+    while True:
+        frame = (await asyncio.wait_for(stream.read(), timeout=_FRAME_TIMEOUT)
+                 if challenge is None else await stream.read())
+        kind = frame.get("type")
+        if kind == "link_challenge" and challenge is None and not attempted:
+            object_fields(frame, {"type"})
+            challenge = secrets.token_urlsafe(32)
+            deadline = time.monotonic() + _CHALLENGE_TTL
+            await stream.send({"type": "link_challenge", "challenge": challenge, "expires_in": _CHALLENGE_TTL})
+        elif kind == "link":
+            object_fields(frame, {"type", "assertion", "credential"})
+            if challenge is None or time.monotonic() >= deadline:
+                raise MobileError("invalid_assertion", 401)
+            consumed, challenge, attempted = challenge, None, True
+            await internal_client.browser_channel_request("account-install", {
+                **scope, "challenge": consumed, "assertion": frame["assertion"],
+                "digest": credential_digest(frame["credential"]),
+            })
+            await stream.send({"type": "linked"})
+        elif kind == "authenticate":
+            object_fields(frame, {"type", "credential"})
+            credential = frame["credential"]
+            # Reject malformed input before allocating a one-use recipient.
+            credential_digest(credential)
+            exchange = await internal_client.browser_channel_request("account-recipient", {})
+            result = await internal_client.browser_channel_request("account-ticket", {
+                **scope, "recipient": exchange["recipient"],
+                "sealed_credential": seal_credential(exchange["recipient"], credential),
+            })
+            return result["ticket"]
+        else:
+            raise MobileError("invalid_frame")
+
+
+async def _from_browser(stream, connection_id):
+    deadline = time.monotonic() + _SILENCE_TIMEOUT
+    last_ping = -1
+    while True:
+        try:
+            frame = await asyncio.wait_for(stream.read(), timeout=max(0, deadline - time.monotonic()))
+            kind = frame.get("type")
+            data = {"connection_id": connection_id}
+            if kind == "ping":
+                object_fields(frame, {"type", "seq"})
+                seq = frame["seq"]
+                if type(seq) is not int or not last_ping < seq < 2**53:
+                    raise MobileError("invalid_frame")
+                last_ping = seq
+                deadline = time.monotonic() + _SILENCE_TIMEOUT
+                await stream.send({"type": "pong", "seq": seq})
+            elif kind == "handover.click":
+                click = Click.from_frame(json.dumps(frame, ensure_ascii=False))
+                await stream.send(await internal_client.browser_channel_request("click", {**data, **asdict(click)}))
+            elif kind == "hold.take_back":
+                object_fields(frame, {"type", "hold_id", "reason"})
+                await internal_client.browser_channel_request("take-back", {
+                    **data, "hold_id": frame["hold_id"], "reason": frame["reason"],
+                })
+            elif kind == "link.revoke":
+                object_fields(frame, {"type"})
+                await internal_client.browser_channel_request("account-revoke", data)
+                await stream.send({"type": "link.revoked"})
+                return
+            else:
+                raise MobileError("invalid_frame")
+        except MobileError as error:
+            if error.code not in {"invalid_frame", "invalid_payload"}:
+                raise
+            await stream.send({"type": "error", "code": "invalid_frame"})
+
+
+async def _run_stream(stream, ticket, on_ready):
+    async with aclosing(internal_client.browser_channel_events(ticket)) as events:
+        try:
+            with fail_after(_FRAME_TIMEOUT):
+                ready = await anext(events)
+        except TimeoutError:
+            raise MobileError("authorization_unavailable", 503) from None
+        if ready.get("type") != "ready":
+            code = ready.get("code") if ready.get("type") == "refused" else None
+            if isinstance(code, str) and code in _INVALID_ATTACH_LINK:
+                raise MobileError("invalid_link", 403)
+            # A duplicate live stream, unavailable registry, or stale internal
+            # ticket says nothing about the browser's saved credential.
+            raise MobileError("authorization_unavailable", 503)
+        on_ready()
+        await stream.send({"type": "ready"})
+
+        async def from_instance():
+            async for frame in events:
+                await stream.send(frame)
+
+        tasks = (asyncio.create_task(_from_browser(stream, ready["connection_id"])),
+                 asyncio.create_task(from_instance()))
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class _HttpTransport:
+    """Own one Noise state and its bounded queues for the lifetime of the GET."""
+
+    def __init__(self, registration, origin: str):
+        self.registration = registration
+        self.origin = origin
+        self.noise = BrowserNoise(registration.private_key)
+        self.uplink, receive = create_memory_object_stream[bytes](_QUEUE_SIZE)
+        self.outgoing, self.downlink = create_memory_object_stream[bytes](_QUEUE_SIZE)
+        self.protected = _ProtectedStream(self.noise, receive.receive, self.send)
+        self.handshake = asyncio.Event()
+        self.worker = None
+        self.posting = False
+        self.closed = False
+        self.ready = False
+
+    def mark_ready(self) -> None:
+        self.ready = True
+
+    async def send(self, packet: bytes) -> None:
+        with fail_after(_SILENCE_TIMEOUT):
+            await self.outgoing.send(packet)
+
+    async def accept(self, packet: bytes) -> None:
+        if not self.handshake.is_set():
+            await self.send(self.noise.handshake(packet))
+            self.handshake.set()
+        else:
+            await self.uplink.send(self.noise.decrypt(packet))
+
+    def abort(self) -> None:
+        self.closed = True
+        self.downlink.close()
+        self.uplink.close()
+        if self.worker is not None and not self.worker.done():
+            self.worker.cancel()
+
+    async def run(self) -> None:
+        try:
+            await asyncio.wait_for(self.handshake.wait(), timeout=_FRAME_TIMEOUT)
+            ticket = await asyncio.wait_for(_bootstrap(self.protected, self.registration), timeout=_BOOTSTRAP_TIMEOUT)
+            await _run_stream(self.protected, ticket, self.mark_ready)
+        except MobileError as error:
+            code = error.code if error.code in _LINK_ERRORS else "invalid_link"
+            if error.status >= 500:
+                code = "authorization_unavailable"
+            elif error.code in {"invalid_payload", "invalid_frame"}:
+                code = "invalid_frame"
+            try:
+                await self.protected.send({"type": "error", "code": code})
+            except (TimeoutError, BrokenResourceError, ClosedResourceError):
+                pass
+        except (asyncio.TimeoutError, TimeoutError, InvalidBrowserTransport, OSError,
+                StopAsyncIteration, BrokenResourceError, ClosedResourceError,
+                internal_client.InternalServerUnavailable, httpx.TransportError):
+            pass
+        finally:
+            self.closed = True
+            self.uplink.close()
+            self.outgoing.close()
+
+
+class _DownlinkResponse(StreamingResponse):
+    def __init__(self, stream, streams, token, headers):
+        self.stream = stream
+        self.streams = streams
+        self.token = token
+        super().__init__(self.frames(), media_type=_BINARY, headers={
+            **headers, STREAM_HEADER: token, "X-Accel-Buffering": "no",
+        })
+
+    async def frames(self):
+        try:
+            async for message in self.stream.downlink:
+                yield len(message).to_bytes(4, "big") + message
+        except ClosedResourceError:
+            return
+
+    async def __call__(self, scope, receive, send):
+        # Register before sending the response headers. The first POST can
+        # arrive as soon as fetch reads X-Avibe-Stream, before any body bytes.
+        if _at_stream_capacity(self.streams) or self.token in self.streams:
+            headers = {name: value for name, value in self.headers.items() if name.lower() != STREAM_HEADER.lower()}
+            await Response(status_code=503, headers=headers)(scope, receive, send)
+            return
+        stream = self.streams[self.token] = self.stream
+        stream.worker = asyncio.create_task(stream.run(), name="browser-account-downlink")
+        try:
+            async def send_bounded(message):
+                with fail_after(_SILENCE_TIMEOUT):
+                    await send(message)
+
+            # Listen even when the ASGI server offers disconnect-on-send:
+            # there may be nothing to send when the browser closes the GET.
+            async with create_task_group() as tasks:
+                async def write_frames():
+                    try:
+                        await self.stream_response(send_bounded)
+                    except OSError:
+                        pass
+                    finally:
+                        tasks.cancel_scope.cancel()
+
+                tasks.start_soon(write_frames)
+                await self.listen_for_disconnect(receive)
+                tasks.cancel_scope.cancel()
+        finally:
+            del self.streams[self.token]
+            stream.abort()
+            with CancelScope(shield=True):
+                await asyncio.gather(stream.worker, return_exceptions=True)
+
+
+async def _read_packet(request: Request) -> bytes:
+    packet = bytearray()
+    async for chunk in request.stream():
+        if len(packet) + len(chunk) > MAX_MESSAGE_BYTES:
+            raise InvalidBrowserTransport
+        packet.extend(chunk)
+    if not packet:
+        raise InvalidBrowserTransport
+    return bytes(packet)
+
+
+def _allowed_origin(request: Request) -> str | None:
+    origins = request.headers.getlist("origin")
+    if len(origins) != 1 or not _EXTENSION_ORIGIN.fullmatch(origins[0]):
+        return None
+    allowed = os.environ.get(EXTENSION_ORIGINS_ENV, "").split(",")
+    return origins[0] if any(origin.strip() == origins[0] for origin in allowed) else None
+
+
+def _at_stream_capacity(streams: dict[str, _HttpTransport]) -> bool:
+    return len(streams) >= _MAX_STREAMS or sum(not stream.ready for stream in streams.values()) >= _MAX_PROVISIONAL_STREAMS
+
+
+async def _post(request: Request, stream: _HttpTransport) -> int:
+    if stream.posting:
+        stream.abort()
+        return 409
+    stream.posting = True
+    try:
+        if request.headers.getlist("content-type") != [_BINARY]:
+            raise InvalidBrowserTransport
+        with fail_after(_FRAME_TIMEOUT):
+            packet = await _read_packet(request)
+            if stream.closed:
+                return 404
+            await stream.accept(packet)
+        return 204
+    except (BrokenResourceError, ClosedResourceError):
+        return 404
+    except (InvalidBrowserTransport, ClientDisconnect, TimeoutError):
+        stream.abort()
+        return 400
+    except asyncio.CancelledError:
+        stream.abort()
+        raise
+    finally:
+        stream.posting = False
+
+
+def register_browser_account_channel(app):
+    streams: dict[str, _HttpTransport] = {}
+
+    async def connect(request: Request):
+        if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            return Response(status_code=404)
+        if (
+            "cookie" in request.headers or "authorization" in request.headers
+            or request.url.scheme != "https"
+            or request.scope.get("raw_path") != CONNECTION_PATH.encode("ascii")
+            or request.scope.get("query_string")
+        ):
+            return Response(status_code=403)
+        origin = _allowed_origin(request)
+        if origin is None:
+            return Response(status_code=403)
+        cors = {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Expose-Headers": STREAM_HEADER,
+            "Cache-Control": "no-store, no-transform",
+            "Vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        }
+
+        async def handler():
+            if request.method == "OPTIONS":
+                method = request.headers.getlist("access-control-request-method")
+                requested = request.headers.getlist("access-control-request-headers")
+                keys = {key.strip().lower() for value in requested for key in value.split(",")}
+                if method not in (["GET"], ["POST"]) or keys - {"content-type", STREAM_HEADER.lower()}:
+                    return Response(status_code=403)
+                return Response(status_code=204, headers={
+                    "Access-Control-Allow-Methods": "GET, POST",
+                    "Access-Control-Allow-Headers": f"Content-Type, {STREAM_HEADER}",
+                })
+            if request.method == "POST":
+                tokens = request.headers.getlist(STREAM_HEADER)
+                stream = streams.get(tokens[0]) if len(tokens) == 1 else None
+                if stream is None or stream.closed or stream.origin != origin:
+                    return Response(status_code=404)
+                return Response(status_code=await _post(request, stream))
+            if _at_stream_capacity(streams):
+                return Response(status_code=503)
+            try:
+                registration = await asyncio.to_thread(load_registered_browser_identity)
+            except MobileError:
+                return Response(status_code=503)
+            return _DownlinkResponse(_HttpTransport(registration, origin), streams, secrets.token_urlsafe(16), cors)
+
+        response = await app.dispatch_native_request(request, handler, parse_json=False)
+        response.headers.update(cors)
+        return response
+
+    app.add_api_route(CONNECTION_PATH, connect, methods=CONNECTION_METHODS, include_in_schema=False)
