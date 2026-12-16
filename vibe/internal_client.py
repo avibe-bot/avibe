@@ -856,6 +856,31 @@ async def release_opencode_generation_lease(
     return {"status_code": response.status_code, "body": response.json() if response.content else {}}
 
 
+def run_opencode_major_upgrade_sync(
+    upgrade: dict[str, Any],
+    *,
+    socket_path: Optional[Path] = None,
+    timeout: float = 330.0,
+) -> dict[str, Any]:
+    """Run a manual OpenCode 1.x -> 2.x upgrade under the controller's idle gate."""
+    endpoint = _resolve_endpoint(socket_path)
+    transport = _sync_transport(endpoint)
+    try:
+        with httpx.Client(
+            transport=transport,
+            base_url=endpoint.base_url,
+            headers=endpoint.headers,
+            timeout=httpx.Timeout(timeout, connect=5.0),
+        ) as client:
+            response = client.post("/internal/opencode/major-upgrade", json={"upgrade": upgrade})
+            _validate_response(response, endpoint)
+    except _SOCKET_CONNECT_ERRORS as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    except httpx.TimeoutException as exc:
+        raise InternalServerTimeout(str(exc)) from exc
+    return {"status_code": response.status_code, "body": response.json() if response.content else {}}
+
+
 async def reconcile_agent_backends(
     backends: list[str],
     *,

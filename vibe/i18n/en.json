@@ -1354,6 +1354,8 @@
   "agentInstall": {
     "installFailed": "Could not install {backend}.",
     "upgradeFailed": "Could not upgrade {backend}.",
+    "opencodeMajorUpgradeBusy": "OpenCode is running an active task. Wait for it to finish, then upgrade to 2.x again.",
+    "opencodeMajorUpgradeUnavailable": "Could not reach the running Avibe service to coordinate the OpenCode 2.x upgrade. Try again in a moment.",
     "hint": {
       "npmLeftoverDirectory": "npm left a temporary folder behind from an earlier interrupted update: {path}. Delete that folder, then try again.",
       "permissionDenied": "The installer is not allowed to write to {path}. Make sure your user account can write to that folder, then try again.",
