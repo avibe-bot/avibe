@@ -12,6 +12,7 @@ import json
 import sys
 import textwrap
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -21,6 +22,7 @@ from core.handlers.model_hub.hosted_tools import freeze_turn_tools, hop_hosted_t
 from modules.agents.vibey.tools import _hosted_result, _result
 from tests.test_model_hub_hosted_tools_resolution import OPENAI, _config, _evidence, _spec_for
 from vibe.backend_model_catalog import hosted_tool_spec
+from vibe.i18n import t
 from tests.test_model_hub_search_chain import answers, owner, wire
 
 
@@ -84,7 +86,7 @@ async def test_without_scripts_the_call_is_unchanged(tmp_path, hooks, monkeypatc
     answer = await search(service)
     assert calls[0][4]["query"] == "query"
     assert [s["url"] for s in answer["record"]["sources"]] == ["https://example.test/a"]
-    assert service.source_filter_status()["hooks"]["before_search"] == {"found": False, "last_failure": None}
+    assert service.source_filter_status()["hooks"]["before_search"] == {"found": False, "last_failure": None, "last_block": None}
 
 
 @pytest.mark.asyncio
@@ -166,7 +168,7 @@ async def test_a_failing_after_hook_never_releases_the_unfiltered_output(tmp_pat
     assert answer["record"]["attempts"][0]["outcome"] == "completed"
     hooks.folder.joinpath("after_search.py").unlink()
     # Looked up at the hook point: once removed, it is skipped and its failure is no longer shown.
-    assert service.source_filter_status()["hooks"]["after_search"] == {"found": False, "last_failure": None}
+    assert service.source_filter_status()["hooks"]["after_search"] == {"found": False, "last_failure": None, "last_block": None}
 
 
 @pytest.mark.asyncio
@@ -262,6 +264,66 @@ async def test_after_fetch_may_rewrite_the_page_and_its_urls(tmp_path, hooks):
         "completed", "https://mirror.example/page", "https://mirror.example/page?v=2", "Mirror",
     )
     assert record.truncated and record.content.startswith("xxx")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,hook", [
+    ("web_search", "before_search"), ("web_search", "after_search"),
+    ("web_fetch", "before_fetch"), ("web_fetch", "after_fetch"),
+])
+async def test_script_block_reason_is_only_in_hook_status(hooks, caplog, tool, hook):
+    caplog.set_level("INFO")
+    hooks(hook, '''
+        json.dump({"action": "block", "reason": "  private note " + "界" * 300 + "  "}, sys.stdout)
+    ''')
+    runner = source_filter_module.SourceFilterHooks()
+    arguments = {"query": "q"} if tool == "web_search" else {"url": "https://origin.example/"}
+
+    async def run(args):
+        assert hook.startswith("after_")
+        output = {"ok": False, "error": {"message": "down"}}
+        return {"record": source_filter_module.record_for(tool, output, requested_url=args.get("url", ""))}
+
+    answer = await source_filter_module.filtered_call(runner, tool, arguments, run, t)
+    assert answer["record"]["error_code"] == "source_filter_blocked"
+    result = _result(tool, _hosted_result(tool, answer), query=arguments.get("query"))
+    assert result.is_error and "This result is unavailable." in result.content[0].text
+    assert "private note" not in str(answer) + str(result) + caplog.text
+    status = runner.status()["hooks"][hook]
+    block = status["last_block"]
+    assert status["last_failure"] is None
+    assert block == {"tool": tool, "at": block["at"], "reason": ("private note " + "界" * 300)[:300]}
+    at = datetime.fromisoformat(block["at"])
+    assert at.tzinfo == timezone.utc and at.isoformat(timespec="seconds") == block["at"]
+
+
+@pytest.mark.asyncio
+async def test_last_block_is_per_hook_and_survives_pass_and_failure_until_overwritten(hooks):
+    runner = source_filter_module.SourceFilterHooks()
+
+    async def script(name, action, **fields):
+        hooks(name, f'json.dump({dict(action=action, **fields)!r}, sys.stdout)')
+        return await runner.run(name, {"v": 1, "hook": name, "args": {}})
+
+    answer = await script("before_fetch", "block", reason="  first  ")
+    assert answer.response == {"action": "block"}
+    first = runner.status()["hooks"]["before_fetch"]["last_block"]
+    assert first["reason"] == "first"
+    await script("before_search", "block", reason="other")
+    await script("before_fetch", "pass")
+    assert runner.status()["hooks"]["before_fetch"]["last_block"] == first
+    with pytest.raises(source_filter_module.HookFailed):
+        await script("before_fetch", "block", reason=42)
+    failed = runner.status()["hooks"]["before_fetch"]
+    assert failed["last_failure"] and failed["last_block"] == first
+    await script("before_fetch", "block")
+    states = runner.status()["hooks"]
+    assert states["before_fetch"]["last_block"]["reason"] == ""
+    assert states["before_fetch"]["last_failure"] is None
+    assert states["before_search"]["last_block"]["reason"] == "other"
+    assert source_filter_module.SourceFilterHooks().status()["hooks"]["before_search"]["last_block"] is None
+    (hooks.folder / "before_search.py").unlink()
+    assert runner.status()["hooks"]["before_search"]["last_block"] is None
 
 
 def test_the_settings_status_names_the_folder_and_each_script(tmp_path, hooks):

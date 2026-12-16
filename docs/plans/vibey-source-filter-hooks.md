@@ -228,8 +228,9 @@ The run facts (attempts, usage, cost) are not part of the request (§6).
   are the canonical argument check (for example an empty query) and, for fetch, the full safety gate
   (`web-fetch.md` §3.1). A check that fails becomes the gateway's ordinary error output, which then reaches
   `after_*`.
-- **What the model sees on `block`:** a tool error "blocked by information cocoon", with the hook's `reason` (truncated)
-  if it gave one.
+- **Script blocks:** the model receives a neutral tool error. Only owner Settings gets the optional `reason` through
+  `hooks[name].last_block`, not the tool record, transcript, action log or rewrite log. See the
+  [owner status contract](vibey-source-filter-simple-mode.md#owner-settings-api).
 
 ### 5.4 Python environment
 
@@ -304,7 +305,7 @@ Hub gateway, without holding any provider key.
 | File not found at the hook point | skipped; the record says `skipped: not_found` |
 | All six files missing | normal gateway behavior |
 | File found, then fails to start, exits non-zero, times out, or writes oversized / non-JSON / off-protocol stdout | the call is blocked with `filter_error` |
-| `block` from a hook | the call is blocked with the hook's reason |
+| `block` from a hook | the call is blocked; the hook's reason is for owner Settings only |
 
 When a call is blocked, the unhooked output is never released and nothing is retried or fetched again. "Not found"
 and "found but failed" are separate states in the record and in the runtime log.
