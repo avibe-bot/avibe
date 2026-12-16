@@ -553,26 +553,16 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
   // The reader flicks up at once: the transcript keeps moving frame after frame, as momentum does.
   await page.evaluate(() => window.__scrollLab.reader());
   await transcript(page).evaluate((el) => {
-    const fling = { stop: false, moved: 0 };
+    const fling = { stop: false };
     (window as unknown as { fling: typeof fling }).fling = fling;
     const step = () => {
       if (fling.stop) return;
-      const before = el.scrollTop;
-      el.scrollTop = before - 6;
-      fling.moved += before - el.scrollTop;
+      el.scrollTop -= 6;
       requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
   });
   await page.waitForTimeout(300);
-  // The reader's row (the first that starts on screen: a chip landing below it is not above the reader, and
-  // moves what is under it by its height by design), and how far they have scrolled by then; the recording
-  // starts without picking another.
-  await page.evaluate(() => window.__scrollLab.pinRef(0));
-  const { reference, movedBefore } = await page.evaluate(() => ({
-    reference: window.__scrollLab.refTop(),
-    movedBefore: (window as unknown as { fling: { moved: number } }).fling.moved,
-  }));
   await page.evaluate(() => window.__scrollLab.start());
   // The chips' list arrives in the middle of the movement.
   await page.evaluate(() => window.__scrollLab.releaseSummary());
@@ -581,19 +571,21 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
   // Nothing of the page's own has written the scroll position while the transcript moved.
   const during = await page.evaluate(() => window.__scrollLab.resolveSites());
   expect(restoreWrites(during.filter((write) => Math.abs(write.to - write.from) > 2))).toEqual([]);
-  const moved = await page.evaluate(() => {
-    const fling = (window as unknown as { fling: { stop: boolean; moved: number } }).fling;
-    fling.stop = true;
-    return fling.moved;
-  });
-  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBeGreaterThan(0);
+  await page.evaluate(() => { (window as unknown as { fling: { stop: boolean } }).fling.stop = true; });
+  // The reader's row: the first that starts on screen, which is what the page holds, taken as the
+  // movement ends and before the chips come (they wait for rest, a beat of 150 ms or more).
   await nextFrames(page);
+  await page.evaluate(() => window.__scrollLab.pinRef(0));
+  const reference = await page.evaluate(() => window.__scrollLab.refTop());
+  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBeGreaterThan(0);
+  // Let what the chips bring in finish its own motion.
+  await page.waitForTimeout(900);
   const { writes } = await stop(page);
   // The one write that holds the reader's place came at rest.
   expect(restoreWrites(writes.filter((write) => Math.abs(write.to - write.from) > 2)).length).toBeGreaterThan(0);
-  // And the reader is where they were: the row they looked at moved by their own scroll and no more.
+  // And the reader is where they were.
   const after = await page.evaluate(() => window.__scrollLab.refTop());
-  expect(Math.abs(after! - reference! - (moved - movedBefore))).toBeLessThanOrEqual(1);
+  expect(Math.abs(after! - reference!)).toBeLessThanOrEqual(1);
   // A flick in the first moments never takes the page back to the bottom.
   expect(await fromBottom(page)).toBeGreaterThan(150);
 });
