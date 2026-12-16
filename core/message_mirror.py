@@ -848,6 +848,12 @@ def _persist_agent_message_attempt(
                 identity = _author_identity(context, session_row)
                 metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
+                    # Acquire SQLite's write lock right before _write_committed_row's
+                    # SELECT+UPDATE (after rewrite_agent_media's filesystem I/O) so we
+                    # never hold the write lock across the first file's resolve/stat
+                    # while still serializing metadata_json updates against concurrent
+                    # append_tool_result_with_display_facts and record_tool_started commits.
+                    reserve_write_lock(conn)
                     appended_row = _write_committed_row(
                         conn,
                         existing_row_id,

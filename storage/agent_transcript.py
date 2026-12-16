@@ -583,6 +583,35 @@ class SQLiteTranscriptStore:
             display_facts=(response_id, display_facts),
         )
 
+    async def record_tool_started(
+        self,
+        session_id: str,
+        *,
+        response_id: str,
+        call_id: str,
+        started_at: str,
+    ) -> bool:
+        """Durably record ``started_at`` before executing a call on an error/aborted response.
+
+        Preserves ``_queue_reset_steers``'s conservative no-replay boundary if the
+        process crashes or resets before ``tool_result`` commits.
+        """
+        if not response_id or not call_id or not started_at:
+            return False
+
+        def work(conn: Connection) -> bool:
+            from storage import tool_activity_service
+
+            return tool_activity_service.record_display_facts(
+                conn,
+                session_id=session_id,
+                response_id=response_id,
+                call_id=call_id,
+                started_at=started_at,
+            )
+
+        return await self._write(session_id, work)
+
     async def append_payload(
         self, session_id: str, kind: PayloadKind, payload: Mapping[str, Any], *, agent_name: Optional[str] = None,
         turn_id: Optional[str] = None,

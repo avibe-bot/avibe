@@ -228,6 +228,21 @@ class AdapterTranscriptStore:
             display_facts=(response_id, display_facts),
         )
 
+    async def record_tool_started(
+        self,
+        session_id: str,
+        *,
+        response_id: str,
+        call_id: str,
+        started_at: str,
+    ) -> bool:
+        return await self._store.record_tool_started(
+            session_id,
+            response_id=response_id,
+            call_id=call_id,
+            started_at=started_at,
+        )
+
     async def append_payload(
         self, session_id: str, kind: Literal["compaction", "context_edit", "agent_state", "replay_refusal"], payload: Mapping[str, Any]
     ) -> ContextEntry:

@@ -1577,10 +1577,22 @@ class VibeyAgent(BaseAgent):
             await self._emit_tool_started(run, event)
             response_id = run.tool_responses.get(event.tool_call_id)
             if response_id:
-                await self.controller.message_dispatcher.publish_tool_projection(
-                    run.request.context, response_id, call_id=event.tool_call_id,
-                    live_facts={"started_at": started_iso}, unhosted_only=True,
+                response_msg = run.responses.get(response_id)
+                persist_start = (
+                    response_msg is not None
+                    and response_msg.stop_reason in ("error", "aborted")
+                    and not event.started_at_committed
                 )
+                if persist_start:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        facts={"started_at": started_iso}, unhosted_only=True,
+                    )
+                else:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        live_facts={"started_at": started_iso}, unhosted_only=True,
+                    )
         elif isinstance(event, ToolFinished):
             call = run.tool_calls.get(event.tool_call_id)
             if call is not None and call.name == "reply":
