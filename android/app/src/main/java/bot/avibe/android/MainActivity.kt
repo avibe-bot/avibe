@@ -358,7 +358,7 @@ open class MainActivity : Activity() {
         }
         val browser = InstanceWebView(
             this, origin, NavigationPolicy(origin, auth),
-            enableBridge = !isolatedProcess && (!directFixture || origin != fixtureBrowserMode),
+            enableBridge = !directFixture || origin != fixtureBrowserMode,
             openExternal = ::openExternal,
             showUnsupportedSignIn = { toast(R.string.sign_in_with_email) },
             showLoadFailure = {
@@ -377,6 +377,7 @@ open class MainActivity : Activity() {
             instanceName = selected?.name,
             loading = loading,
             onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
+            compatibility = compatibilityChrome,
         )
         if (compatibilityChrome) {
             // On the compatibility path, hardware composition can retain stale

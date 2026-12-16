@@ -36,6 +36,7 @@ internal class InstanceWebView(
     instanceName: String? = null,
     private val loading: WorkbenchLoading? = null,
     private val onBrandHeader: (Boolean) -> Unit = {},
+    private val compatibility: Boolean = false,
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -49,7 +50,7 @@ internal class InstanceWebView(
     private var pendingBack: Any? = null
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount, setAccountActionAvailable, instanceName)
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount, setAccountActionAvailable, instanceName, compatibility)
     val bridgeInstalled: Boolean
 
     init {
@@ -71,6 +72,7 @@ internal class InstanceWebView(
     private fun configure() {
         view.settings.apply {
             javaScriptEnabled = true
+            if (compatibility) userAgentString += " AvibeAndroidCompat/1"
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
@@ -151,6 +153,9 @@ internal class InstanceWebView(
             override fun onPageCommitVisible(view: WebView, url: String) {
                 if (policy.isEmbedded(url)) {
                     committedOrigin = WebOrigin.fromUrl(url)
+                    if (committedOrigin == origin && Uri.parse(url).path != "/login") {
+                        bridge.installOnCommittedDocument()
+                    }
                     updateBrandHeader(url)
                     if (url == pendingDocumentUrl) {
                         loading?.documentVisible()

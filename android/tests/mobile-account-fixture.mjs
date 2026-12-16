@@ -24,6 +24,7 @@ const verified = (req, session) => session && (!session.needsFactor || cookie(re
 const storedCookie = (name, value, age = 3600) => `${name}=${value}; HttpOnly; SameSite=Lax; Max-Age=${age}; Path=/`;
 const failAfterCallback = process.argv.includes('--fail-first-discovery');
 const compatibilityChat = process.argv.includes('--compat-chat');
+const compatibilityVoice = process.argv.includes('--compat-voice');
 const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
 const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
 const failSecondFactor = new Set(['totp', 'recovery']);
@@ -169,6 +170,30 @@ if (process.argv.includes('--workbench')) {
     };
     const session = sessions.get(sessionKeyFor(req));
     if (compatibilityChat && verified(req, session)) {
+      if (compatibilityVoice && path === '/api/asr/status') {
+        return json({ available: true, consent: 'granted', app_hold: true });
+      }
+      if (compatibilityVoice && path === '/api/cloud/token') {
+        return json({ token: 'local-fixture', base_url: rows[0].url, expires_at: Date.now() / 1000 + 3600 });
+      }
+      if (compatibilityVoice && path === '/api/cloud/voice/dictations' && req.method === 'POST') {
+        let bytes = 0;
+        const chunks = [];
+        for await (const chunk of req) {
+          bytes += chunk.length;
+          if (bytes > 2_000_000) return json({}, 413);
+          chunks.push(chunk);
+        }
+        const body = Buffer.concat(chunks).toString('latin1');
+        const sequence = Number(body.match(/name="sequence"\r\n\r\n(\d+)\r\n/)?.[1]);
+        const final = /name="final"\r\n\r\ntrue\r\n/.test(body);
+        if (!Number.isSafeInteger(sequence) || (!body.includes('RIFF') && !body.includes('name="finalize_only"'))) {
+          return json({}, 400);
+        }
+        console.log('POST /api/cloud/voice/dictations 200');
+        return final ? json({ text: 'Isolated fixture transcript.', cleanup: 'success' })
+          : json({ receipt: `fixture-audio-${sequence}`, sequence });
+      }
       let person = chat.get(session.kind);
       if (!person) {
         person = { messages: [], listeners: new Set() };
