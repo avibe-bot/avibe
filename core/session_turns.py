@@ -2468,6 +2468,28 @@ class SessionTurnManager:
         if callable(notify_lane_after):
             notify_lane_after(RuntimeWorkLane.SESSION_DELIVERIES, delay)
 
+    def _reload_committed_delivery_result_best_effort(
+        self,
+        delivery_id: str,
+        *,
+        attempted_turn_id: str | None = None,
+        reason: str | None = None,
+    ) -> DeliveryResult | None:
+        """Best-effort read-only reload of a Delivery's live committed receipt."""
+        try:
+            return self._committed_delivery_result(
+                delivery_id,
+                attempted_turn_id=attempted_turn_id,
+                reason=reason,
+            )
+        except Exception:
+            logger.warning(
+                "Best-effort Delivery reload failed for Delivery=%s; falling back to durable snapshot",
+                delivery_id,
+                exc_info=True,
+            )
+            return None
+
     async def _reload_committed_delivery_result_off_loop(
         self,
         delivery_id: str,
@@ -4594,7 +4616,7 @@ class SessionTurnManager:
             rearm_caught_cancellation()
         if turn_id:
             await self._start_persisted_turn(turn_id, context=start_context)
-            live_result = await self._reload_committed_delivery_result_off_loop(
+            live_result = self._reload_committed_delivery_result_best_effort(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id if not retry_denial else None,
                 reason=retry_denial,
@@ -5010,7 +5032,7 @@ class SessionTurnManager:
             rearm_caught_cancellation()
         if delivery["state"] == "claimed" and turn_id:
             await self._start_persisted_turn(turn_id, context=context)
-            live_result = await self._reload_committed_delivery_result_off_loop(
+            live_result = self._reload_committed_delivery_result_best_effort(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id,
             )
@@ -5540,7 +5562,7 @@ class SessionTurnManager:
         leader = claimed_rows[0]
         if leader["state"] == "claimed" and turn_id:
             await self._start_persisted_turn(turn_id)
-            live_result = await self._reload_committed_delivery_result_off_loop(
+            live_result = self._reload_committed_delivery_result_best_effort(
                 delivery_id,
                 attempted_turn_id=turn_id,
             )
