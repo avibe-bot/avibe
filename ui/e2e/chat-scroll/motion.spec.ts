@@ -1714,3 +1714,5 @@ test('closing something opens nothing: a read that adds to another opened group 
   await page.waitForTimeout(300);
   expect(await disclosed(page)).toBe(0);
 });
+
+// control run (throwaway)

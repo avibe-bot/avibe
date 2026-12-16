@@ -525,3 +525,5 @@ test('the same upward scroll right after the person\'s own wheel ends the follow
   await page.waitForTimeout(200);
   expect(await fromBottom(page)).toBeGreaterThan(600);
 });
+
+// control run (throwaway)
