@@ -8,7 +8,7 @@ from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.models import device_health_links
-from tests.fixtures.released_health_phone import seed_day
+from tests.fixtures.device_storage.released_health_days import seed_day
 from tests.test_mobile_health import (  # noqa: F401
     IDENTITY, channel_owner, clock, device_for, mobile_http, pair_device, store, upload_days, upload_payload,
 )

@@ -479,6 +479,6 @@ if __name__ == '__main__':
     # -I excludes siblings. Import only the fixture adapter, then let main
     # select the archived checkout for all product and payload imports.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from released_health_phone import dated_upload, health_days
+    from device_storage.released_health_days import dated_upload, health_days
     sys.path.pop(0)
     main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3])

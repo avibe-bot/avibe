@@ -803,7 +803,7 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
             assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
             assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
         assert devices.erase_health(ctx) == {'purged': True}
-    from tests.fixtures.released_health_phone import dated_upload
+    from tests.fixtures.device_storage.released_health_days import dated_upload
     stale_upload = dict(dated_upload(seq=22, day=day, names=['steps']),
                         grant_id=manifest.get('grant_id', '0' * 32), stream='recent')
     with pytest.raises(MobileError) as retired:

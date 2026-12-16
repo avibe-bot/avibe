@@ -179,7 +179,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
 def _assert_unassociated_denied(monkeypatch, config, paired, old, grant):
     from hashlib import sha256
     from tests.fixtures.device_serving_origin import paired_http_client
-    from tests.fixtures.released_health_phone import dated_upload
+    from tests.fixtures.device_storage.released_health_days import dated_upload
     from vibe import remote_access, ui_device_channel_routes as channel
     from vibe.authorization import context_from_session_payload
 

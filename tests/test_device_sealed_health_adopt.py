@@ -21,7 +21,7 @@ from tests.test_device_channel_service import candidate
 from tests.fixtures.device_legacy_upgrade import upgraded_home
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
-from tests.fixtures.released_health_phone import dated_upload
+from tests.fixtures.device_storage.released_health_days import dated_upload
 from vibe.authorization import AuthorizationContext
 
 

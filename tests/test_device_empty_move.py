@@ -869,7 +869,7 @@ def test_copied_home_resumes_its_cut(tmp_path, monkeypatch, tagged_device_seed, 
     import subprocess
     import sys
     from pathlib import Path
-    from tests.fixtures.released_health_phone import seed_day
+    from tests.fixtures.device_storage.released_health_days import seed_day
     from tests.test_device_health_release_compat import phone_env
 
     original, restored = tmp_path / 'original', tmp_path / 'restored'

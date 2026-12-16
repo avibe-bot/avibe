@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tests.fixtures.device_test_helpers import reap_child
-from tests.fixtures.released_health_phone import dated_upload, health_days
+from tests.fixtures.device_storage.released_health_days import dated_upload, health_days
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
 
 PROBE = ROOT / 'tests/fixtures/released_cutover.py'

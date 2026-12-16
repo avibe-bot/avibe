@@ -16,7 +16,7 @@ from storage.models import (
     remote_device_sessions as sessions,
     system_schedule_operations as ops,
 )
-from tests.fixtures.released_health_phone import seed_day
+from tests.fixtures.device_storage.released_health_days import seed_day
 from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import install  # noqa: F401
 from tests.test_system_schedule_service import _create, _seed_schedule_session

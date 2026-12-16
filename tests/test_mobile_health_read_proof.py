@@ -11,7 +11,7 @@ from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage import device_health_owner_checks, device_health_registry, mobile_read_proof
 from storage.db import get_cached_sqlite_engine
-from tests.fixtures.released_health_phone import dated_upload
+from tests.fixtures.device_storage.released_health_days import dated_upload
 from tests.test_device_health_cleanup import install, pair_health_install, phone  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
 from tests.test_mobile_health import clock, mobile_http  # noqa: F401

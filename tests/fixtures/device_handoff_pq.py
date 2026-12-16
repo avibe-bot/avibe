@@ -19,7 +19,7 @@ import psutil
 
 from tests.fixtures.control_files import complete, publish
 from tests.fixtures.device_test_helpers import reap_child, reap_psutil_process
-from tests.fixtures.released_health_phone import seed_day
+from tests.fixtures.device_storage.released_health_days import seed_day
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
 
 _PQ_POLL_TIMEOUT_SECONDS = 40.0
