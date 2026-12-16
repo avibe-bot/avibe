@@ -100,6 +100,26 @@ describe('AddAssistantDialog', () => {
     outerTrigger.remove();
   });
 
+  it('does not offer the withdrawn Agoragentic preset while keeping existing presets', () => {
+    renderDialog();
+    const dialog = screen.getByRole('dialog');
+
+    expect(dialog.querySelector('[data-preset-id="agoragentic-acp"]')).toBeNull();
+    expect(screen.queryByText(/Agoragentic/i)).toBeNull();
+
+    // Existing presets remain available.
+    expect(dialog.querySelector('[data-preset-id="gemini"]')).toBeTruthy();
+    expect(dialog.querySelector('[data-preset-id="cursor"]')).toBeTruthy();
+
+    // Searching for the withdrawn preset yields the empty state.
+    const search = within(dialog).getByRole('textbox');
+    fireEvent.change(search, { target: { value: 'Agoragentic' } });
+    expect(dialog.querySelectorAll('[data-preset-id]')).toHaveLength(0);
+    expect(
+      within(dialog).getByText('No matching assistants. Switch to "Enter command" to add it directly.'),
+    ).toBeTruthy();
+  });
+
   it('reveals capability rows incrementally on NDJSON progress, supports optional trial reply, and saves with trial_id', async () => {
     let resolveProbe!: (value: TrialResult) => void;
     let progressCb: ((e: TrialProgressEvent) => void) | undefined;
