@@ -62,11 +62,15 @@ try {
   await page.goto(site + '/fixture/page');
   await page.bringToFront();
   const popupUrl = extensionOrigin + '/popup.html';
-  const opened = browser.waitForEvent('page');
-  await worker.evaluate((url) => chrome.windows.create({ url, type: 'popup', width: 380, height: 600 }), popupUrl);
-  const popup = await opened;
-  await popup.waitForURL(popupUrl);
-  popup.on('pageerror', (error) => console.error('Popup error:', error.message));
+  async function openPopup() {
+    const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+    const opened = browser.waitForEvent('page');
+    await background.evaluate((url) => chrome.windows.create({ url, type: 'popup', width: 380, height: 600 }), popupUrl);
+    const popup = await opened;
+    await popup.waitForURL(popupUrl);
+    return popup;
+  }
+  let popup = await openPopup();
   await popup.getByRole('button', { name: 'Sign in to Avibe' }).click();
   await expect(popup.getByText('Local café')).toBeVisible();
   assert.equal((await control()).gets, 0, 'Directory browsing must not connect without confirmation');
@@ -90,9 +94,10 @@ try {
     await expect.poll(async () => (await control()).ended.length).toBe(before + 1);
     assert.equal((await control()).ended.at(-1), 'taken_back');
     assert.equal((await control()).active.length, 0);
-    const done = popup.getByRole('button', { name: 'Done', exact: true });
-    await done.click();
-    await expect(done).not.toBeVisible();
+    const closed = popup.waitForEvent('close');
+    await popup.getByRole('button', { name: 'Done', exact: true }).click();
+    await closed;
+    popup = await openPopup();
   }
   async function snapshot(hold) {
     return control({ snapshot: hold });
