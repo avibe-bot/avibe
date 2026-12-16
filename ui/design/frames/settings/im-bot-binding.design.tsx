@@ -8,9 +8,11 @@ import type { ReactNode } from 'react';
 
 import { TelegramTopicList } from '@/components/steps/TelegramTopicList';
 
+import { UserList } from '@/components/steps/UserList';
+
 import { frames, type FrameSpec } from '../../frame';
 import { BindPanel, botMeta, dmSentence, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
-import { settingsFixtures, settingsPage } from './fixtures';
+import { bindCodesApi, scopeSettingsApi, settingsFixtures, settingsPage, usersApi } from './fixtures';
 
 const orange: BindBot = { handle: 'main', name: '阿橙', role: '你的第一个伙伴', avatar: { kind: 'emoji', emoji: '🍊', hue: 30 } };
 const pm: BindBot = { handle: 'pm', name: '产品经理', role: '需求池整理与优先级', avatar: { kind: 'emoji', emoji: '🧭', hue: 42 } };
@@ -36,6 +38,14 @@ const justEnabled = (body: ReactNode) =>
     ...rest.slice(0, 3),
     { id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta: 'vibey' },
   ]} />);
+
+/** The bind-code card's description: the shipped first half, then the fact in one of three lengths. */
+const bindCodeLead = '生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。';
+export const bindCodeLines = {
+  s: '用这个码绑定的人，私聊会进阿橙的对话。',
+  m: '用这个码绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
+  l: '谁拿到这个码都能用它绑定；绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
+};
 
 const route = '/settings/platforms/groups';
 const fixtures = settingsFixtures();
@@ -142,10 +152,10 @@ const designFrames: FrameSpec[] = frames([
       ]} />
     )),
   },
-  // 8b. PROPOSED, not approved: a DM user who is not an admin, just bound, routed to the main Bot by default
-  //     (12-16 12:01). Whoever holds a bind code redeems it, so a narrower default (admins only) is with the owner; the sentence says what the Bot does for this one person (clause A, for one).
+  // 8b. A DM user who is not an admin, just bound (owner, 12-16 12:09, 「照原样：所有新绑定的」): routed to the
+  //     main Bot by default; the sentence says what the Bot does for this one person (clause A, for one).
   {
-    ...D, status: 'proposed', name: 'dm-just-bound', title: '私聊 · 刚绑定的一位用户（不是管理员）：默认绑到主伙伴（待主人定：也可能只有管理员默认绑伙伴）',
+    ...D, name: 'dm-just-bound', title: '私聊 · 刚绑定的一位用户（不是管理员）：默认绑到主伙伴',
     route: '/settings/platforms/users',
     render: settingsPage('platforms/users', (
       <UsersPage rows={[
@@ -158,6 +168,18 @@ const designFrames: FrameSpec[] = frames([
       ]} />
     )),
   },
+  // 8c. Where the owner creates a bind code (owner, 12-16 12:09): the shipped card says, as a fact, where a person
+  //     bound with the code is heard, in three lengths for him. The shipped description's 「即可按照下方路由规则绑定到此
+  //     Avibe 实例」 gives way to it; nothing else on the card changes. PROPOSED until he picks a length.
+  ...(Object.entries(bindCodeLines) as ['s' | 'm' | 'l', string][]).map(([length, line]) => ({
+    ...D, status: 'proposed' as const, name: `dm-bind-code-${length}`,
+    title: `私聊 · 绑定码卡片上的一句（${{ s: '短', m: '中', l: '长' }[length]}）`,
+    route: '/settings/platforms/users',
+    fixtures: settingsFixtures({ ...scopeSettingsApi, ...usersApi, ...bindCodesApi }, {
+      copy: { 'bindCode.inviteDescription': { zh: `${bindCodeLead}${line}`, en: 'Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc.' } },
+    }),
+    render: settingsPage('platforms/users', <UserList />),
+  })),
   // 9. Phone: the same panel stacked.
   {
     ...D, width: 390, height: 960, name: 'phone-groups-bot', title: '手机 · 群组 · 已绑定伙伴',
