@@ -408,6 +408,68 @@ async def test_stat_cache_hits_and_invalidates_on_config_edit_and_env_override(t
         await proof._origin_service()
 
 
+@pytest.mark.asyncio
+async def test_localhost_origin_bypasses_stat_cache_for_dynamic_family_resolution(tmp_path, monkeypatch):
+    """When ui.setup_host is 'localhost', origin resolution depends on dynamic loopback family
+    lookup and must never be pinned in the stat cache; literal loopback IPs still hit the cache."""
+    import socket
+
+    home = tmp_path / 'home-localhost'
+    monkeypatch.setenv('AVIBE_HOME', str(home))
+    monkeypatch.delenv('VIBE_UI_PORT', raising=False)
+    _write_config(home, host='localhost', port=19001)
+
+    with proof._ORIGIN_CACHE_LOCK:
+        proof._ORIGIN_CACHE = None
+
+    resolver_mode = 'fail'
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        assert host == 'localhost'
+        if resolver_mode == 'fail':
+            raise socket.gaierror('temporary localhost lookup failure')
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 0, 0, 0))]
+
+    # Keep _origin_cache_eligible() True so this exercises the real POSIX stat-cache path.
+    monkeypatch.setattr(proof.socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(proof, '_DEFAULT_GETADDRINFO', fake_getaddrinfo)
+    if os.name == 'posix':
+        assert proof._origin_cache_eligible() is True
+
+    # 1. Initial resolver failure falls back to IPv4 without pinning it in the stat cache.
+    assert await proof._origin_service() == 'http://127.0.0.1:19001'
+
+    # 2. Once localhost resolves as IPv6-only, the next lookup immediately sees [::1]:19001.
+    resolver_mode = 'inet6'
+    assert await proof._origin_service() == 'http://[::1]:19001'
+
+    # 3. Bracketed/case-insensitive localhost spelling is also never cached.
+    _write_config(home, host=' [LOCALHOST] ', port=19002)
+    resolver_mode = 'fail'
+    assert await proof._origin_service() == 'http://127.0.0.1:19002'
+    resolver_mode = 'inet6'
+    assert await proof._origin_service() == 'http://[::1]:19002'
+
+    # 4. Literal loopback IP still hits the stat cache on POSIX.
+    _write_config(home, host='127.0.0.1', port=19003)
+    read_calls = 0
+    real_read_revision = V2Config._read_revision.__func__
+
+    @classmethod
+    def counting_read_revision(cls, *args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_revision(cls, *args, **kwargs)
+
+    monkeypatch.setattr(V2Config, '_read_revision', counting_read_revision)
+
+    assert await proof._origin_service() == 'http://127.0.0.1:19003'
+    for _ in range(3):
+        assert await proof._origin_service() == 'http://127.0.0.1:19003'
+    if os.name == 'posix':
+        assert read_calls == 1
+
+
 def test_prune_closed_clients_handles_reentrant_weakref_removal():
     """Cyclic GC triggering _remove_loop_entry under RLock must not raise RuntimeError."""
 

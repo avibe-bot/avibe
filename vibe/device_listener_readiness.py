@@ -128,6 +128,13 @@ def _origin_cache_key() -> tuple[object, ...] | None:
     )
 
 
+def _uses_dynamic_localhost_host(config: V2Config) -> bool:
+    host = (config.ui.setup_host or '').strip()
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1].strip()
+    return host.lower() == 'localhost'
+
+
 def _origin_service_sync() -> str:
     global _ORIGIN_CACHE
 
@@ -137,13 +144,18 @@ def _origin_service_sync() -> str:
             cached = _ORIGIN_CACHE
         if cached is not None and cached[0] == before_key:
             return cached[1]
-    origin = origin_service_for_pairing()
-    if before_key is not None:
+        config = V2Config.load()
+        origin = origin_service_for_pairing(config)
+        if _uses_dynamic_localhost_host(config):
+            with _ORIGIN_CACHE_LOCK:
+                _ORIGIN_CACHE = None
+            return origin
         after_key = _origin_cache_key()
         if after_key == before_key:
             with _ORIGIN_CACHE_LOCK:
                 _ORIGIN_CACHE = (after_key, origin)
-    return origin
+        return origin
+    return origin_service_for_pairing()
 
 
 async def _origin_service() -> str:

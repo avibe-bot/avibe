@@ -504,6 +504,104 @@ def test_hfr_137_opencode_turn_claim_that_loses_to_cleanup_during_write_is_compe
     assert rows[0]["turn_id"] is None
 
 
+def test_hfr_137_opencode_turn_claim_that_loses_to_idle_cleanup_wakes_on_fresh_generation(
+    managers,
+    monkeypatch,
+) -> None:
+    """HFR-137: when idle cleanup retires AND evicts the shared-server generation during
+    an off-loop commit, the losing claim compensates off the retired generation and
+    immediately wakes via drain_delivery_queue on a fresh generation instead of staying queued."""
+
+    manager, _other, engine, engine_b, starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_backend="opencode", agent_variant="opencode")
+        )
+    registry = RuntimeActivationRegistry()
+    identity = registry.attach("opencode", "http://127.0.0.1:4096")
+    current_identity = [identity]
+    manager.controller.runtime_activation = registry
+    manager.controller.agent_service.activation_registry = registry
+    manager.controller.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda _backend, **_binding: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+    claim_entered = threading.Event()
+    allow_claim = threading.Event()
+    retired: list[bool] = []
+    delivered: list = []
+    claimed_turn_ids: list[str] = []
+    original_claim = delivery_store.claim_start_batch
+    paused_once = False
+
+    def claim_with_barrier(*args, **kwargs):
+        nonlocal paused_once
+        result = original_claim(*args, **kwargs)
+        if result is not None and "turn" in result:
+            claimed_turn_ids.append(str(result["turn"]["id"]))
+        if not paused_once:
+            paused_once = True
+            claim_entered.set()
+            assert allow_claim.wait(timeout=2)
+        return result
+
+    monkeypatch.setattr(delivery_store, "claim_start_batch", claim_with_barrier)
+
+    def admit() -> None:
+        delivered.append(
+            asyncio.run(
+                manager.deliver(
+                    DeliveryRequest(
+                        session_id="ses_fsm",
+                        priority="p3",
+                        content="OpenCode prompt",
+                    ),
+                    context=_context(),
+                )
+            )
+        )
+
+    def retire() -> None:
+        def final_predicate() -> bool:
+            with engine_b.connect() as conn:
+                return delivery_store.active_turn(conn, "ses_fsm") is None
+
+        if registry.retire_if_current(identity, final_predicate):
+            current_identity[0] = None
+            retired.append(True)
+        else:
+            retired.append(False)
+
+    admission_thread = threading.Thread(target=admit)
+    retirement_thread = threading.Thread(target=retire)
+    admission_thread.start()
+    assert claim_entered.wait(timeout=2)
+    retirement_thread.start()
+    retirement_thread.join(timeout=2)
+    assert not retirement_thread.is_alive()
+    assert retired == [True]
+
+    allow_claim.set()
+    admission_thread.join(timeout=2)
+    assert not admission_thread.is_alive()
+
+    assert len(claimed_turn_ids) == 2
+    retired_turn_id, fresh_turn_id = claimed_turn_ids
+    assert retired_turn_id != fresh_turn_id
+    assert delivered[0].state == "claimed"
+    assert delivered[0].turn_id == fresh_turn_id
+    assert starts == [(fresh_turn_id, "OpenCode prompt")]
+    with engine.connect() as conn:
+        retired_turn = delivery_store.get_turn(conn, retired_turn_id)
+        active = delivery_store.active_turn(conn, "ses_fsm")
+    assert retired_turn is not None and retired_turn["state"] == "terminal"
+    assert active is not None and active["id"] == fresh_turn_id
+
+
 def test_hfr_137_opencode_turn_claim_confirmed_before_cleanup_blocks_retirement(
     managers,
 ) -> None:
