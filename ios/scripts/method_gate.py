@@ -9,6 +9,7 @@ actually run Show fixture tests. `verdict` runs on Linux from the trusted
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -25,7 +26,14 @@ import tarfile
 import time
 
 from ios.scripts import pr_xctest_shards as transport
-from ios.scripts.method_gate_plan import MODE_EVENTS, Policy, SHARDS, TARGETS
+from ios.scripts.method_gate_plan import (
+    MODE_EVENTS,
+    PLANNER_VERSION,
+    Policy,
+    SHARDS,
+    SUPPORTED_PLANNER_VERSIONS,
+    TARGETS,
+)
 from ios.scripts.xctest_stall_retry import (
     XCRESULT_CLOCK_NAME,
     XCRESULT_TIMING_SCHEMA_VERSION,
@@ -282,6 +290,91 @@ def _validate_node_fixture_spec(plan: dict, *, check_lockfile: bool) -> None:
 
 
 POLICY_FILES = ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
+PLANNER_MODULE_PATH = 'ios/scripts/method_gate_plan.py'
+
+
+def _parse_planner_version_source(source: str, *, context: str) -> int:
+    """Statically parse top-level ``PLANNER_VERSION`` from candidate planner source without executing it."""
+    try:
+        tree = ast.parse(source, filename=context)
+    except SyntaxError:
+        raise ValueError(f'Invalid Python syntax in candidate planner module {context}') from None
+
+    canonical: list[tuple[int, int]] = []
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == 'PLANNER_VERSION'
+            and isinstance(node.targets[0].ctx, ast.Store)
+        ):
+            if not isinstance(node.value, ast.Constant) or type(node.value.value) is not int:
+                raise ValueError(f'Non-literal PLANNER_VERSION in {context}')
+            canonical.append((id(node.targets[0]), node.value.value))
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == 'PLANNER_VERSION'
+            and isinstance(node.target.ctx, ast.Store)
+        ):
+            if node.value is None or not isinstance(node.value, ast.Constant) or type(node.value.value) is not int:
+                raise ValueError(f'Non-literal PLANNER_VERSION in {context}')
+            canonical.append((id(node.target), node.value.value))
+
+    if len(canonical) > 1:
+        raise ValueError(f'Duplicate PLANNER_VERSION assignments in {context}')
+    allowed_target_id = canonical[0][0] if canonical else None
+
+    # Walk the entire module AST to reject any other binding, redefinition, import, or deletion of PLANNER_VERSION
+    # (including walrus := in any RHS/expression, del, AugAssign, nested/conditional assigns, imports, defs, classes).
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and node.id == 'PLANNER_VERSION'
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and id(node) != allowed_target_id
+        ):
+            raise ValueError(f'Unsupported or non-canonical PLANNER_VERSION binding in {context}')
+        if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) == 'PLANNER_VERSION':
+            raise ValueError(f'Imported PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == 'PLANNER_VERSION':
+            raise ValueError(f'Function or class PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, ast.arg) and node.arg == 'PLANNER_VERSION':
+            raise ValueError(f'Parameter PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == 'PLANNER_VERSION':
+            raise ValueError(f'Pattern or handler PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, ast.MatchMapping) and node.rest == 'PLANNER_VERSION':
+            raise ValueError(f'Pattern PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and 'PLANNER_VERSION' in node.names:
+            raise ValueError(f'Global/nonlocal PLANNER_VERSION declaration is not allowed in {context}')
+
+    if not canonical:
+        return 1
+    version = canonical[0][1]
+    if version not in SUPPORTED_PLANNER_VERSIONS:
+        raise ValueError(f'Unsupported PLANNER_VERSION={version!r} in {context}')
+    return version
+
+
+def load_candidate_planner_version(
+    source_sha: str,
+    workflow_sha: str,
+    *,
+    checkout_role: str,
+) -> int:
+    """Resolve Git-authenticated candidate ``PLANNER_VERSION`` statically (never executes candidate code)."""
+    if checkout_role == 'candidate' or source_sha == workflow_sha:
+        return PLANNER_VERSION
+    try:
+        blob = subprocess.check_output(['git', 'show', f'{source_sha}:{PLANNER_MODULE_PATH}'])
+    except subprocess.CalledProcessError:
+        raise ValueError(f'Missing candidate planner module {PLANNER_MODULE_PATH} at {source_sha}') from None
+    try:
+        source = blob.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError(f'Invalid UTF-8 in candidate planner module {PLANNER_MODULE_PATH} at {source_sha}') from None
+    return _parse_planner_version_source(source, context=f'{PLANNER_MODULE_PATH}@{source_sha}')
 
 
 def load_candidate_policy(
@@ -348,8 +441,18 @@ def load_plan(file, *, mac: bool, checkout_role: str = 'candidate', expected_bui
         checkout_role=checkout_role,
         temp=file.parent.parent,
     )
-    if (set(plan['specs']) != set(TARGETS) or not SHA64.fullmatch(plan['products']) or
-            policy.select(plan['catalogs'], [], ident['event'], ident['mode']) != plan['assignment']):
+    planner_version = load_candidate_planner_version(
+        ident['source_sha'],
+        ident['workflow_sha'],
+        checkout_role=checkout_role,
+    )
+    if (
+        set(plan['specs']) != set(TARGETS)
+        or not SHA64.fullmatch(plan['products'])
+        or policy.select(
+            plan['catalogs'], [], ident['event'], ident['mode'], planner_version=planner_version,
+        ) != plan['assignment']
+    ):
         raise ValueError('Plan does not cover the expected assignments')
     if checkout_role == 'trusted' and policy.dormant_entries:
         policy.verify_dormant_shipping_flags(
