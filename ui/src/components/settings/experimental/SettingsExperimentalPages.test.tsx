@@ -17,7 +17,8 @@ import {
   type InstanceAuthorizationValue,
 } from '@/context/InstanceAuthorizationContext';
 import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
-import { SettingsExperimentalPage, SettingsSourceFilterPage } from './SettingsExperimentalPages';
+import { HookRow, SettingsExperimentalPage, SettingsSourceFilterPage } from './SettingsExperimentalPages';
+import { sourceFilterApi, type SourceFilterHook } from './sourceFilterApi';
 
 const { apiFetch, launchApp } = vi.hoisted(() => ({ apiFetch: vi.fn(), launchApp: vi.fn() }));
 
@@ -388,4 +389,146 @@ it('loads persisted context-rewrite flag directly on the source-filter page afte
   await page('zh', true);
   const link = await screen.findByRole('link', { name: /改写会话上下文/ });
   expect(link.getAttribute('href')).toBe('/settings/experimental/source-filter/context');
+});
+
+async function renderHookRow(lng: 'en' | 'zh', hookData: SourceFilterHook, file = 'after_fetch.py') {
+  const i18n = createInstance();
+  await i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
+  return render(
+    <I18nextProvider i18n={i18n}>
+      <HookRow file={file} hook={hookData} onOpen={() => {}} />
+    </I18nextProvider>,
+  );
+}
+
+describe.each([
+  {
+    lng: 'en' as const,
+    foundBadge: 'Found',
+    lastFailedBadge: 'Last run failed',
+    prefix: 'Latest block ',
+    colon: ': ',
+    failureSuffix: 'that call was blocked',
+  },
+  {
+    lng: 'zh' as const,
+    foundBadge: '已找到',
+    lastFailedBadge: '上次运行失败',
+    prefix: '最近一次拦截 ',
+    colon: '：',
+    failureSuffix: '那次调用已拦下',
+  },
+])('HookRow latest block line ($lng)', ({ lng, foundBadge, lastFailedBadge, prefix, colon, failureSuffix }) => {
+  it('renders latest block with reason on one truncated line with full text in title, without turning the card red', async () => {
+    const reason = 'blocked domain policy violation for external research query';
+    const { container } = await renderHookRow(lng, {
+      found: true,
+      last_failure: null,
+      last_block: { tool: 'web_fetch', at: '2026-12-16T10:15:00Z', reason },
+    });
+
+    const row = container.querySelector('[data-hook="after_fetch.py"]')!;
+    expect(row.className).not.toContain('bg-destructive');
+    expect(within(row as HTMLElement).getByText(foundBadge)).toBeTruthy();
+    expect(within(row as HTMLElement).queryByText(lastFailedBadge)).toBeNull();
+
+    const line = container.querySelector('span.truncate.text-muted') as HTMLSpanElement | null;
+    expect(line).not.toBeNull();
+    expect(line!.textContent).toMatch(new RegExp(`^${prefix}.+ · web_fetch${colon}${reason}$`));
+    expect(line!.textContent).not.toContain('2026-12-16T10:15:00Z');
+    expect(line!.getAttribute('title')).toBe(line!.textContent);
+    expect(line!.className).toContain('truncate');
+    expect(line!.className).toContain('text-[11.5px]');
+  });
+
+  it.each(['', '   '])('renders latest block without reason when reason is %j', async (emptyReason) => {
+    const { container } = await renderHookRow(lng, {
+      found: true,
+      last_failure: null,
+      last_block: { tool: 'bash', at: '2026-12-16T10:15:00Z', reason: emptyReason },
+    }, 'after_bash.py');
+
+    const row = container.querySelector('[data-hook="after_bash.py"]')!;
+    expect(row.className).not.toContain('bg-destructive');
+    const line = container.querySelector('span.truncate.text-muted') as HTMLSpanElement | null;
+    expect(line).not.toBeNull();
+    expect(line!.textContent).toMatch(new RegExp(`^${prefix}.+ · bash$`));
+    expect(line!.textContent).not.toContain(colon);
+    expect(line!.getAttribute('title')).toBe(line!.textContent);
+  });
+
+  it('renders no block line when last_block is null or script is not found', async () => {
+    const first = await renderHookRow(lng, { found: true, last_failure: null, last_block: null });
+    expect(first.container.querySelector('[data-hook="after_fetch.py"] > span.text-muted')).toBeNull();
+    expect(screen.queryByText(new RegExp(prefix))).toBeNull();
+    first.unmount();
+
+    const second = await renderHookRow(lng, {
+      found: false,
+      last_failure: null,
+      last_block: { tool: 'web_fetch', at: '2026-12-16T10:15:00Z', reason: 'stale' },
+    });
+    expect(second.container.querySelector('[data-hook="after_fetch.py"] > span.text-muted')).toBeNull();
+    expect(screen.queryByText(new RegExp(prefix))).toBeNull();
+  });
+
+  it('renders both failure and latest block lines in order (failure first) when both exist', async () => {
+    const { container } = await renderHookRow(lng, {
+      found: true,
+      last_failure: { at: '2026-12-16T09:00:00Z', reason: 'timed out after 600 s' },
+      last_block: { tool: 'web_fetch', at: '2026-12-16T08:30:00Z', reason: 'blocked internal host' },
+    });
+
+    const row = container.querySelector('[data-hook="after_fetch.py"]')!;
+    expect(row.className).toContain('bg-destructive');
+    expect(within(row as HTMLElement).getByText(lastFailedBadge)).toBeTruthy();
+
+    const mutedLines = Array.from(row.querySelectorAll(':scope > span.text-muted'));
+    expect(mutedLines).toHaveLength(2);
+    expect(mutedLines[0].textContent).toContain(failureSuffix);
+    expect(mutedLines[0].getAttribute('title')).toBe('timed out after 600 s');
+    expect(mutedLines[1].textContent).toMatch(new RegExp(`^${prefix}.+ · web_fetch${colon}blocked internal host$`));
+    expect(mutedLines[1].getAttribute('title')).toBe(mutedLines[1].textContent);
+  });
+});
+
+it('normalizes missing last_block to null and preserves valid last_block payloads in sourceFilterApi.get()', async () => {
+  apiFetch.mockResolvedValueOnce(answer({
+    ok: true,
+    enabled: true,
+    mode: 'scripts',
+    dir: '/home/demo/.avibe/hooks/source_filter',
+    hooks: {
+      before_search: { found: true, last_failure: null },
+      after_search: {
+        found: true,
+        last_failure: null,
+        last_block: { tool: 'web_search', at: '2026-12-16T10:15:00Z', reason: 'restricted query' },
+      },
+      before_fetch: {
+        found: true,
+        last_failure: null,
+        last_block: { tool: 'web_fetch', at: '2026-12-16T10:10:00Z', reason: '' },
+      },
+      after_fetch: { found: false, last_failure: null, last_block: null },
+      after_read: { found: true, last_failure: null, last_block: { tool: '', at: '2026-12-16T10:00:00Z', reason: 'invalid' } },
+      after_bash: { found: false, last_failure: null },
+    },
+  }));
+
+  const normalized = await sourceFilterApi.get();
+  expect(normalized.hooks.before_search.last_block).toBeNull();
+  expect(normalized.hooks.after_search.last_block).toEqual({
+    tool: 'web_search',
+    at: '2026-12-16T10:15:00Z',
+    reason: 'restricted query',
+  });
+  expect(normalized.hooks.before_fetch.last_block).toEqual({
+    tool: 'web_fetch',
+    at: '2026-12-16T10:10:00Z',
+    reason: '',
+  });
+  expect(normalized.hooks.after_fetch.last_block).toBeNull();
+  expect(normalized.hooks.after_read.last_block).toBeNull();
+  expect(normalized.hooks.after_bash.last_block).toBeNull();
 });

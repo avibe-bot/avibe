@@ -30,10 +30,18 @@ export type SourceFilterSimpleConfig = {
 
 export type SourceFilterSimplePatch = Partial<SourceFilterSimpleConfig>;
 
+export type SourceFilterHookLastBlock = {
+  tool: string;
+  at: string;
+  reason: string;
+};
+
 export type SourceFilterHook = {
   found: boolean;
   /** The last run that failed and blocked its call, until the script next runs cleanly. ISO time. */
   last_failure: { at: string; reason: string } | null;
+  /** The latest call this script blocked (in memory only; cleared on restart). ISO time. */
+  last_block: SourceFilterHookLastBlock | null;
 };
 
 export type SourceFilterScope = 'selected' | 'all';
@@ -205,6 +213,39 @@ export function isSimpleConfigReady(simple: SourceFilterSimpleConfig): boolean {
   return simple.tools.length > 0 && simple.model.trim().length > 0 && simple.prompt.trim().length > 0;
 }
 
+function normalizeLastFailure(raw: unknown): { at: string; reason: string } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.at !== 'string' || !record.at.trim()) return null;
+  const reason = typeof record.reason === 'string' ? record.reason : '';
+  return { at: record.at, reason };
+}
+
+function normalizeLastBlock(raw: unknown): SourceFilterHookLastBlock | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const tool = typeof record.tool === 'string' ? record.tool.trim() : '';
+  const at = typeof record.at === 'string' ? record.at.trim() : '';
+  if (!tool || !at) return null;
+  const reason = typeof record.reason === 'string' ? record.reason : '';
+  return { tool, at, reason };
+}
+
+function normalizeHooks(raw: unknown): Record<SourceFilterHookName, SourceFilterHook> {
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const hooks = {} as Record<SourceFilterHookName, SourceFilterHook>;
+  for (const name of SOURCE_FILTER_HOOKS) {
+    const entry = source[name];
+    const record = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+    hooks[name] = {
+      found: Boolean(record.found),
+      last_failure: normalizeLastFailure(record.last_failure),
+      last_block: normalizeLastBlock(record.last_block),
+    };
+  }
+  return hooks;
+}
+
 function readStatus(response: Response, payload: RawStatusPayload | null): SourceFilterStatus {
   if (!response.ok || !payload || payload.ok === false) {
     throw new SourceFilterApiError(payload?.code ?? payload?.error ?? `http_${response.status}`, response.status);
@@ -235,7 +276,7 @@ function readStatus(response: Response, payload: RawStatusPayload | null): Sourc
     simple_ready,
     x_search_supported,
     dir,
-    hooks: payload.hooks as Record<SourceFilterHookName, SourceFilterHook>,
+    hooks: normalizeHooks(payload.hooks),
     scope,
     session_ids,
     selected_sessions,

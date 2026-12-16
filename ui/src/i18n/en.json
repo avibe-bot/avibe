@@ -3872,6 +3872,8 @@
         "copyFolder": "Copy the folder path",
         "lastFailed": "Last run failed",
         "failure": "{{time}} · that call was blocked",
+        "latestBlock": "Latest block {{time}} · {{tool}}",
+        "latestBlockWithReason": "Latest block {{time}} · {{tool}}: {{reason}}",
         "badgeAll": "On · All sessions",
         "badgeEmpty": "On · No sessions",
         "badgeZeroActive": "On · 0 active",
