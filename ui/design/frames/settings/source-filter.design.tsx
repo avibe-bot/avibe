@@ -154,11 +154,11 @@ const designFrames = frames([
     hover: '[data-hook="after_fetch.py"] button',
   },
   {
-    ...page('desktop', withBlocks, '桌面 · 实验性 › 信息茧房 · 脚本卡片：最近一次拦截（有原因、无原因、同时失败、无记录）', 900),
+    ...page('desktop', withBlocks, '桌面 · 实验性 › 信息茧房 · 脚本卡片：最近一次拦下（有原因、无原因、同时失败、无记录）', 900),
     name: 'desktop-blocks',
   },
   {
-    ...page('phone', withBlocks, '手机 · 实验性 › 信息茧房 · 脚本卡片：最近一次拦截（有原因、无原因、同时失败、无记录）', 1720),
+    ...page('phone', withBlocks, '手机 · 实验性 › 信息茧房 · 脚本卡片：最近一次拦下（有原因、无原因、同时失败、无记录）', 1720),
     name: 'phone-blocks',
   },
 ]);

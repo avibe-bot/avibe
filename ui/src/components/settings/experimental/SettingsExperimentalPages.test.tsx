@@ -414,7 +414,7 @@ describe.each([
     lng: 'zh' as const,
     foundBadge: '已找到',
     lastFailedBadge: '上次运行失败',
-    prefix: '最近一次拦截 ',
+    prefix: '最近一次拦下 ',
     colon: '：',
     failureSuffix: '那次调用已拦下',
   },
