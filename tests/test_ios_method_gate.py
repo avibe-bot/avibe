@@ -326,6 +326,195 @@ def test_secondary_target_colocation_overhead_toy_safety_oversized_split_and_det
     assert len(huge_ui_shards) >= 2
     assert sum(res_huge['estimated_tenths']) == 12 * 300 + 6 * 500
 
+    # 5. P3 guard: secondary target holding >1 of the top-4 slowest individual methods must NOT be co-located,
+    # even when it fits fair share (14 x 300 primary + 350, 340 secondary -> top 4 land on 4 distinct shards).
+    primary_14 = [(f'{APP}/MainTests/testP{i:02d}', 300) for i in range(14)]
+    secondary_top2 = [
+        (f'{UI}/HeavySheetTests/testSlowA', 350),
+        (f'{UI}/HeavySheetTests/testSlowB', 340),
+    ]
+    p_top2 = _synthetic_policy(primary_14 + secondary_top2)
+    res_top2 = p_top2.select(
+        {APP: [m for m, _ in primary_14], UI: [m for m, _ in secondary_top2]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    shard_of_top2 = {m: idx for idx, s in enumerate(res_top2['shards']) for m in s}
+    top4_methods = sorted(p_top2.rc_methods, key=lambda m: (-p_top2.tenths[m], m))[:4]
+    assert len({shard_of_top2[m] for m in top4_methods}) == 4
+    assert shard_of_top2[secondary_top2[0][0]] != shard_of_top2[secondary_top2[1][0]]
+
+    # 6. Invalid planner_version values (including bool) fail closed.
+    for bad_version in (0, 3, 99, True, False, '2', None):
+        with pytest.raises(ValueError, match='Unsupported iOS gate planner_version'):
+            p_small.select(cat_small, [], 'workflow_dispatch', 'rc', planner_version=bad_version)
+
+
+def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_shas(tmp_path, monkeypatch):
+    """Cross-SHA trusted verdict reads candidate PLANNER_VERSION statically from Git without executing candidate code."""
+    repo = tmp_path / 'cross-sha-repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', repo], check=True)
+    git_cfg = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+
+    def commit_tree(label: str, files: dict[str, bytes | None]) -> str:
+        for rel, content in files.items():
+            dst = repo / rel
+            if content is None:
+                if dst.exists():
+                    dst.unlink()
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
+        subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '--allow-empty', '-qm', label], check=True)
+        return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+
+    legacy_planner_src = b'"""Legacy v1 planner without PLANNER_VERSION."""\nSHARDS = {"rc": 4}\n'
+    swift_files = {
+        'ios/Avibe/DeviceLink.swift': (ROOT / 'ios/Avibe/DeviceLink.swift').read_bytes(),
+        'ios/Avibe/TurnActivityCoordinator.swift': (ROOT / 'ios/Avibe/TurnActivityCoordinator.swift').read_bytes(),
+    }
+    current_ci = {
+        f'ios/ci/{name}': (DATA / name).read_bytes()
+        for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
+    }
+    legacy_sha = commit_tree(
+        'pre-5673-v1',
+        {**current_ci, **swift_files, 'ios/scripts/method_gate_plan.py': legacy_planner_src},
+    )
+    current_planner_src = (ROOT / 'ios/scripts/method_gate_plan.py').read_bytes()
+    rebalanced_sha = commit_tree(
+        'post-5673-v2',
+        {**current_ci, **swift_files, 'ios/scripts/method_gate_plan.py': current_planner_src},
+    )
+    trusted_tip_sha = commit_tree('trusted-master-tip', {'README.marker': b'tip\n'})
+
+    # Negative-control candidate commits for static AST planner_version parsing.
+    bad_commits = {
+        'missing-module': commit_tree('missing-module', {'ios/scripts/method_gate_plan.py': None}),
+        'syntax-error': commit_tree('syntax-error', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = (\n'}),
+        'unsupported-int': commit_tree('unsupported-int', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 99\n'}),
+        'bool-literal': commit_tree('bool-literal', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = True\n'}),
+        'non-literal-expr': commit_tree('non-literal-expr', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 1 + 1\n'}),
+        'duplicate-assign': commit_tree(
+            'duplicate-assign',
+            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\nPLANNER_VERSION = 2\n'},
+        ),
+        'conditional-assign': commit_tree(
+            'conditional-assign',
+            {'ios/scripts/method_gate_plan.py': b'if True:\n    PLANNER_VERSION = 2\n'},
+        ),
+    }
+
+    subprocess.run(['git', '-C', repo, 'checkout', '-q', trusted_tip_sha], check=True)
+    monkeypatch.chdir(repo)
+
+    assert gate.load_candidate_planner_version(legacy_sha, trusted_tip_sha, checkout_role='trusted') == 1
+    assert gate.load_candidate_planner_version(rebalanced_sha, trusted_tip_sha, checkout_role='trusted') == 2
+
+    for case_name, bad_sha in bad_commits.items():
+        with pytest.raises(ValueError, match='PLANNER_VERSION|planner module|syntax'):
+            gate.load_candidate_planner_version(bad_sha, trusted_tip_sha, checkout_role='trusted')
+
+    def write_plan_file(case_name: str, *, source_sha: str, assignment: dict, catalog: dict) -> Path:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        ident = dict(
+            repository='toy/test',
+            workflow_path='.github/workflows/ios-gate.yml',
+            workflow_ref='refs/heads/master',
+            workflow_sha=trusted_tip_sha,
+            source_sha=source_sha,
+            run='77',
+            attempt='1',
+            event='workflow_dispatch',
+            mode='rc',
+        )
+        tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
+        plan = dict(
+            version=2, identity=ident, toolchain=tools, products='a' * 64,
+            specs={t: t + '.xctestrun' for t in TARGETS}, catalogs=catalog,
+            assignment=assignment, node_fixture=None,
+        )
+        plan_file = case_dir / 'gate-input/plan.json'
+        plan_file.parent.mkdir()
+        write(plan_file, plan)
+        for key, value in {
+            'SOURCE_SHA': source_sha,
+            'WORKFLOW_SHA': trusted_tip_sha,
+            'WORKFLOW_REF': 'refs/heads/master',
+            'WORKFLOW_PATH': '.github/workflows/ios-gate.yml',
+            'GITHUB_REPOSITORY': 'toy/test',
+            'GITHUB_RUN_ID': '77',
+            'GITHUB_RUN_ATTEMPT': '1',
+            'BUILD_ATTEMPT': '1',
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'IOS_GATE_MODE': 'rc',
+            'PLAN_SHA': sha(plan_file),
+        }.items():
+            monkeypatch.setenv(key, value)
+        return plan_file
+
+    # 1. Pre-#5673 source_sha: trusted verdict reproduces v1 bit-for-bit, rejects v2 or tampered assignment.
+    legacy_policy, _ = gate.load_candidate_policy(
+        legacy_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-legacy',
+    )
+    legacy_cat = current_catalog(legacy_policy)
+    legacy_v1 = legacy_policy.select(legacy_cat, [], 'workflow_dispatch', 'rc', planner_version=1)
+    legacy_v2 = legacy_policy.select(legacy_cat, [], 'workflow_dispatch', 'rc', planner_version=2)
+    assert legacy_v1 != legacy_v2
+    legacy_ui_shards_v1 = {
+        idx for idx, s in enumerate(legacy_v1['shards']) if any(m.startswith(UI + '/') for m in s)
+    }
+    assert len(legacy_ui_shards_v1) == 2
+
+    loaded_v1 = gate.load_plan(
+        write_plan_file('legacy-ok', source_sha=legacy_sha, assignment=legacy_v1, catalog=legacy_cat),
+        mac=False,
+        checkout_role='trusted',
+    )
+    assert loaded_v1['assignment'] == legacy_v1
+
+    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+        gate.load_plan(
+            write_plan_file('legacy-wrong-v2', source_sha=legacy_sha, assignment=legacy_v2, catalog=legacy_cat),
+            mac=False,
+            checkout_role='trusted',
+        )
+
+    tampered_v1 = {**legacy_v1, 'shards': [list(s) for s in legacy_v1['shards']]}
+    tampered_v1['shards'][0][0], tampered_v1['shards'][1][0] = tampered_v1['shards'][1][0], tampered_v1['shards'][0][0]
+    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+        gate.load_plan(
+            write_plan_file('legacy-tampered', source_sha=legacy_sha, assignment=tampered_v1, catalog=legacy_cat),
+            mac=False,
+            checkout_role='trusted',
+        )
+
+    # 2. Post-#5673 source_sha: trusted verdict requires v2 and rejects v1.
+    new_policy, _ = gate.load_candidate_policy(
+        rebalanced_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-new',
+    )
+    new_cat = current_catalog(new_policy)
+    new_v2 = new_policy.select(new_cat, [], 'workflow_dispatch', 'rc', planner_version=2)
+    new_v1 = new_policy.select(new_cat, [], 'workflow_dispatch', 'rc', planner_version=1)
+    assert new_v2 != new_v1
+    assert new_v2['estimated_tenths'] == [2841, 2841, 2841, 2841]
+
+    loaded_v2 = gate.load_plan(
+        write_plan_file('rebalanced-ok', source_sha=rebalanced_sha, assignment=new_v2, catalog=new_cat),
+        mac=False,
+        checkout_role='trusted',
+    )
+    assert loaded_v2['assignment'] == new_v2
+
+    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+        gate.load_plan(
+            write_plan_file('rebalanced-wrong-v1', source_sha=rebalanced_sha, assignment=new_v1, catalog=new_cat),
+            mac=False,
+            checkout_role='trusted',
+        )
+
 
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):
     """Dormant shipping-flag guard: real Swift flags vs actual RC selection (Linux-executable)."""
@@ -1122,6 +1311,9 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
             f'enum DeviceChannelRelease {{\n    static let shipsV1 = {"true" if flag_enabled else "false"}\n}}\n',
             encoding='utf-8',
         )
+        planner_path = repo / 'ios/scripts/method_gate_plan.py'
+        planner_path.parent.mkdir(parents=True, exist_ok=True)
+        planner_path.write_text('PLANNER_VERSION = 2\n', encoding='utf-8')
         subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
         subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '-qm', label], check=True)
         return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
