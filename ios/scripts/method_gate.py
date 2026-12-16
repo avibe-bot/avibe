@@ -1095,6 +1095,277 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
         print(f'simulator log read skipped: {reason}', flush=True)
 
 
+CI_SCREENTIME_AGENT_LABEL = 'com.apple.ScreenTimeSettingsAgent'
+CI_SCREENTIME_SERVICE_TARGET = f'system/{CI_SCREENTIME_AGENT_LABEL}'
+CI_SCREENTIME_CMD_TIMEOUT_S = 15
+CI_SCREENTIME_SUMMARY_TIMEOUT_S = 20
+CI_SCREENTIME_SUMMARY_LOG_MAX_BYTES = 256 * 1024
+CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT = 5
+CI_SCREENTIME_SUMMARY_SAMPLE_CHARS = 240
+CI_SCREENTIME_DETAIL_CHARS = 200
+CI_SCREENTIME_SUMMARY_PREDICATE = (
+    'process == "ScreenTimeSettingsAgent" OR eventMessage CONTAINS "webBrowserSettings"'
+)
+_CI_SCREENTIME_COMPACT_ENTRY_RE = re.compile(
+    r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?'
+    r'\s+\S+\s+([^\s\[:]+)'
+)
+
+
+def _sanitize_ci_screentime_text(raw: bytes | str | None, *, limit: int) -> str:
+    if raw is None:
+        return ''
+    text = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
+    cleaned = _CONTROL_CHARS_RE.sub(' ', text)
+    return ' '.join(cleaned.split())[:limit]
+
+
+def _run_ci_screentime_cmd(cmd: list[str], *, timeout: float) -> dict[str, object]:
+    if timeout <= 0:
+        return {'rc': None, 'detail': 'timeout(0.0s)', 'timed_out': True}
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        out = _sanitize_ci_screentime_text(proc.stdout, limit=CI_SCREENTIME_DETAIL_CHARS)
+        err = _sanitize_ci_screentime_text(proc.stderr, limit=CI_SCREENTIME_DETAIL_CHARS)
+        detail = ' | '.join(part for part in (out, err) if part)[:CI_SCREENTIME_DETAIL_CHARS]
+        return {'rc': proc.returncode, 'detail': detail, 'timed_out': False}
+    except subprocess.TimeoutExpired as exc:
+        out = _sanitize_ci_screentime_text(getattr(exc, 'output', None), limit=CI_SCREENTIME_DETAIL_CHARS)
+        err = _sanitize_ci_screentime_text(getattr(exc, 'stderr', None), limit=CI_SCREENTIME_DETAIL_CHARS)
+        extra = ' | '.join(part for part in (out, err) if part)
+        detail = f'timeout({timeout}s)' + (f': {extra}' if extra else '')
+        return {'rc': None, 'detail': detail[:CI_SCREENTIME_DETAIL_CHARS], 'timed_out': True}
+    except Exception as exc:
+        detail = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
+        return {'rc': None, 'detail': detail, 'timed_out': False}
+
+
+def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
+    """Best-effort bounded neutralization of unmigrated ScreenTimeSettingsAgent in CI simulators.
+
+    Runs only when ``GITHUB_ACTIONS == 'true'`` and ``simulator_id`` is non-empty.
+    Never raises and never touches receipt, evidence, verdict, or exit code.
+    """
+    sim_id = (simulator_id or '').strip()
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or not sim_id:
+        return {'skipped': True, 'gone': False, 'steps': {}}
+    try:
+        steps_spec = (
+            ('before', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]),
+            ('disable', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_SERVICE_TARGET]),
+            ('bootout', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_SERVICE_TARGET]),
+            ('remove', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'remove', CI_SCREENTIME_AGENT_LABEL]),
+            ('after', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]),
+        )
+        results: dict[str, dict[str, object]] = {}
+        for name, cmd in steps_spec:
+            results[name] = _run_ci_screentime_cmd(cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
+        after_rc = results['after']['rc']
+        gone = isinstance(after_rc, int) and after_rc != 0
+        parts = [f'gone={str(gone).lower()}']
+        for name, _ in steps_spec:
+            step = results[name]
+            rc = step['rc']
+            rc_str = 'timeout' if step['timed_out'] else ('err' if rc is None else str(rc))
+            detail = str(step['detail'] or '')
+            parts.append(f'{name}=rc:{rc_str}({detail})' if detail else f'{name}=rc:{rc_str}')
+        print(f'[ci-screentime] neutralize {" ".join(parts)}', flush=True)
+        return {
+            'skipped': False,
+            'simulator_id': sim_id,
+            'label': CI_SCREENTIME_AGENT_LABEL,
+            'gone': gone,
+            'steps': results,
+        }
+    except Exception as exc:
+        reason = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
+        print(f'[ci-screentime] neutralize skipped: {reason}', flush=True)
+        return {'skipped': False, 'simulator_id': sim_id, 'label': CI_SCREENTIME_AGENT_LABEL, 'gone': False, 'steps': {}}
+
+
+def _read_bounded_command_output(
+    cmd: list[str],
+    *,
+    timeout: float,
+    max_bytes: int,
+) -> tuple[int | None, bytes, bytes, int, bool, str | None]:
+    """Run ``cmd`` with a wall-clock timeout and bounded stdout capture."""
+    if timeout <= 0:
+        return None, b'', b'', 0, True, f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except Exception as exc:
+        return None, b'', b'', 0, False, _sanitize_ci_screentime_text(
+            f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS,
+        )
+    deadline = time.monotonic() + timeout
+    out_buf = bytearray()
+    err_buf = bytearray()
+    dropped_bytes = 0
+    timed_out = False
+    try:
+        streams = [stream for stream in (proc.stdout, proc.stderr) if stream is not None]
+        with selectors.DefaultSelector() as sel:
+            for stream in streams:
+                sel.register(stream, selectors.EVENT_READ)
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = sel.select(timeout=min(remaining, 0.2))
+                if not events:
+                    continue
+                for key, _ in events:
+                    chunk = os.read(key.fd, 16384)
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    if key.fileobj is proc.stdout:
+                        if len(out_buf) < max_bytes:
+                            take = max_bytes - len(out_buf)
+                            out_buf.extend(chunk[:take])
+                            if len(chunk) > take:
+                                dropped_bytes += len(chunk) - take
+                        else:
+                            dropped_bytes += len(chunk)
+                    elif len(err_buf) < 4096:
+                        err_buf.extend(chunk[:4096 - len(err_buf)])
+        if timed_out:
+            proc.kill()
+            proc.wait()
+            return None, bytes(out_buf), bytes(err_buf), dropped_bytes, True, f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return None, bytes(out_buf), bytes(err_buf), dropped_bytes, True, f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
+        return returncode, bytes(out_buf), bytes(err_buf), dropped_bytes, False, None
+    except Exception as exc:
+        return None, bytes(out_buf), bytes(err_buf), dropped_bytes, False, _sanitize_ci_screentime_text(
+            f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS,
+        )
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def _summarize_ci_screentime_log(text: str) -> tuple[int, int, list[str]]:
+    """Count ScreenTimeSettingsAgent and webBrowserSettings lines in compact `log show` output."""
+    agent_lines = 0
+    wbs_lines = 0
+    samples: list[str] = []
+    in_entries = False
+    entry_counted_wbs = False
+    for raw_line in text.splitlines():
+        if _SIMLOG_TIMESTAMP_RE.match(raw_line):
+            in_entries = True
+            entry_match = _CI_SCREENTIME_COMPACT_ENTRY_RE.match(raw_line)
+            proc_name = entry_match.group(1) if entry_match else ''
+            is_agent = proc_name == 'ScreenTimeSettingsAgent'
+            has_wbs = 'webBrowserSettings' in raw_line
+            entry_counted_wbs = has_wbs
+            if is_agent:
+                agent_lines += 1
+            if has_wbs:
+                wbs_lines += 1
+            if is_agent or has_wbs:
+                sample = _sanitize_ci_screentime_text(raw_line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS)
+                if len(samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
+                    samples.append(sample)
+                elif has_wbs and not any('webBrowserSettings' in s for s in samples):
+                    samples[-1] = sample
+        elif in_entries and not entry_counted_wbs and 'webBrowserSettings' in raw_line:
+            wbs_lines += 1
+            entry_counted_wbs = True
+            sample = _sanitize_ci_screentime_text(raw_line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS)
+            if len(samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
+                samples.append(sample)
+            elif not any('webBrowserSettings' in s for s in samples):
+                samples[-1] = sample
+    return agent_lines, wbs_lines, samples
+
+
+def log_ci_screentime_summary(simulator_id: str) -> None:
+    """Best-effort bounded post-shard ScreenTimeSettingsAgent presence and simulator log summary.
+
+    Runs once at the end of ``collect()`` only when ``GITHUB_ACTIONS == 'true'`` and
+    ``simulator_id`` is non-empty. Never raises and never mutates receipt, evidence, or verdict.
+    """
+    sim_id = (simulator_id or '').strip()
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or not sim_id:
+        return
+    try:
+        deadline = time.monotonic() + CI_SCREENTIME_SUMMARY_TIMEOUT_S
+        list_timeout = min(CI_SCREENTIME_CMD_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
+        list_res = _run_ci_screentime_cmd(
+            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL],
+            timeout=list_timeout,
+        )
+        list_rc = list_res['rc']
+        if isinstance(list_rc, int):
+            agent_present = 'true' if list_rc == 0 else 'false'
+        else:
+            agent_present = 'unknown'
+
+        remaining = deadline - time.monotonic()
+        log_cmd = [
+            'xcrun', 'simctl', 'spawn', sim_id,
+            'log', 'show', '--last', '25m',
+            '--predicate', CI_SCREENTIME_SUMMARY_PREDICATE,
+            '--style', 'compact',
+        ]
+        rc, out_bytes, err_bytes, dropped_bytes, timed_out, err_note = _read_bounded_command_output(
+            log_cmd,
+            timeout=remaining,
+            max_bytes=CI_SCREENTIME_SUMMARY_LOG_MAX_BYTES,
+        )
+        if timed_out or rc is None:
+            reason = err_note or f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
+            print(
+                f'[ci-screentime] post-shard agent_present={agent_present} '
+                f'agent_log_lines=unknown webBrowserSettings_lines=unknown log_show_error={reason}',
+                flush=True,
+            )
+            return
+        if rc != 0:
+            err_detail = _sanitize_ci_screentime_text(err_bytes, limit=CI_SCREENTIME_DETAIL_CHARS)
+            suffix = f'({err_detail})' if err_detail else ''
+            print(
+                f'[ci-screentime] post-shard agent_present={agent_present} '
+                f'agent_log_lines=unknown webBrowserSettings_lines=unknown log_show_error=exit:{rc}{suffix}',
+                flush=True,
+            )
+            return
+
+        agent_lines, wbs_lines, samples = _summarize_ci_screentime_log(
+            out_bytes.decode('utf-8', errors='replace'),
+        )
+        trunc_flag = ' truncated=true' if dropped_bytes > 0 else ''
+        print(
+            f'[ci-screentime] post-shard agent_present={agent_present} '
+            f'agent_log_lines={agent_lines} webBrowserSettings_lines={wbs_lines}{trunc_flag}',
+            flush=True,
+        )
+        for idx, sample in enumerate(samples, 1):
+            print(f'[ci-screentime] sample {idx}/{len(samples)}: {sample}', flush=True)
+    except Exception as exc:
+        reason = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
+        print(f'[ci-screentime] post-shard skipped: {reason}', flush=True)
+
+
 def validate_retry_log_clean(log_lines: list[str], target: str) -> None:
     """Reject crashes, restarts, and independent driver errors in an isolated in-shard retry log."""
     prev_raw: str | None = None
@@ -1245,6 +1516,8 @@ def collect(temp, index):
             # A preceding XCTest run can shut the simulator down. Preparation and
             # grants/install on fixture-owned devices remain in run_methods.
             subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
+            if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
             result = raw / f'{target}.xcresult'
             log_path = raw / f'{target}.log'
             inject_drill_failure = (
@@ -1327,6 +1600,9 @@ def collect(temp, index):
                         })
                     entry['retries'] = retries
             executions[target] = entry
+
+    if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+        log_ci_screentime_summary(os.environ['SIMULATOR_ID'])
 
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
     try:
