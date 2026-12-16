@@ -498,9 +498,8 @@ def build_source_release(
                     "bin_path": binary.name,
                 }
             )
-            (output_dir / f"{archive_name}.sha256").write_text(
-                f"{generated_assets[-1]['sha256']}  {archive_name}\n",
-                encoding="utf-8",
+            (output_dir / f"{archive_name}.sha256").write_bytes(
+                f"{generated_assets[-1]['sha256']}  {archive_name}\n".encode("utf-8")
             )
 
     # Import lazily so the builder can be unit-tested without importing the

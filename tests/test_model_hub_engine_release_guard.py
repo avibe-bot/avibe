@@ -251,9 +251,8 @@ def test_fetch_source_verifies_upstream_bytes_and_builds_publishable_release(
             name = Path(raw["url"]).name
             archive = built[name]
             (output / name).write_bytes(archive)
-            (output / f"{name}.sha256").write_text(
-                f"{hashlib.sha256(archive).hexdigest()}  {name}\n",
-                encoding="utf-8",
+            (output / f"{name}.sha256").write_bytes(
+                f"{hashlib.sha256(archive).hexdigest()}  {name}\n".encode("utf-8")
             )
         return output_manifest
 
@@ -281,9 +280,8 @@ def test_fetch_source_single_target_verifies_target_and_fails_closed(
         assert archive_spec is not None
         archive = built[archive_spec.name]
         (output / archive_spec.name).write_bytes(archive)
-        (output / f"{archive_spec.name}.sha256").write_text(
-            f"{hashlib.sha256(archive).hexdigest()}  {archive_spec.name}\n",
-            encoding="utf-8",
+        (output / f"{archive_spec.name}.sha256").write_bytes(
+            f"{hashlib.sha256(archive).hexdigest()}  {archive_spec.name}\n".encode("utf-8")
         )
         return output / archive_spec.name
 
@@ -343,6 +341,10 @@ def test_fetch_source_single_target_verifies_target_and_fails_closed(
     with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
         guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
 
+    sidecar_file.write_bytes(original_sidecar[:-1] + b"\r\n")
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
     sidecar_file.write_text("0" * 64 + f"  {archive_file.name}\n", encoding="utf-8")
     with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
         guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
@@ -363,9 +365,8 @@ def test_assemble_source_verifies_all_thirteen_assets_and_rejects_tampering(
             target_dir.mkdir()
             data = built[archive.name]
             (target_dir / archive.name).write_bytes(data)
-            (target_dir / f"{archive.name}.sha256").write_text(
-                f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n",
-                encoding="utf-8",
+            (target_dir / f"{archive.name}.sha256").write_bytes(
+                f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n".encode("utf-8")
             )
         return dest
 
