@@ -558,6 +558,214 @@ def test_migration_lock_private_writers_and_json_import_use_synchronous_full(
         sqlite_db.dispose_cached_sqlite_engines()
 
 
+@pytest.mark.parametrize(
+    ("resource_kind", "resource_id"),
+    [("vault_secret", "vlt_1"), ("agent", "agent_1"), ("skill", "skill_1")],
+    ids=["vault_secret", "agent", "skill"],
+)
+def test_org_acl_sync_uses_synchronous_full_for_all_resource_kinds(
+    tmp_path: Path,
+    monkeypatch,
+    resource_kind: str,
+    resource_id: str,
+) -> None:
+    """vibe.remote_access._sync_one_organization commits on FULL for Vault, Agent, and Skill ACL intents."""
+    from storage import resource_access_service
+    from vibe import remote_access
+
+    db_path = tmp_path / f"acl_{resource_kind}.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+    seed_engine = sqlite_db.create_sqlite_engine(db_path)
+    try:
+        with seed_engine.begin() as seed_conn:
+            resource_access_service.ensure_resource_policy(
+                seed_conn,
+                resource_kind=resource_kind,
+                resource_id=resource_id,
+                organization_id="org-1",
+                owner_user_id="owner-1",
+                access_level="public",
+            )
+    finally:
+        seed_engine.dispose()
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+
+    real_get_cached = sqlite_db.get_cached_sqlite_engine
+    observed_calls: list[dict[str, object]] = []
+    observed_sync: list[int] = []
+
+    def _spy_get_cached(*args, **kwargs):
+        observed_calls.append({"args": args, "kwargs": kwargs})
+        eng = real_get_cached(*args, **kwargs)
+        with eng.connect() as conn:
+            observed_sync.append(int(conn.exec_driver_sql("PRAGMA synchronous").scalar_one()))
+        return eng
+
+    monkeypatch.setattr(sqlite_db, "get_cached_sqlite_engine", _spy_get_cached)
+    monkeypatch.setattr(
+        remote_access,
+        "publish_resource_index",
+        lambda *_a, **_kw: {"organization_id": "org-1", "resources": []},
+    )
+    monkeypatch.setattr(
+        remote_access,
+        "pull_resource_acl_intents",
+        lambda *_a, **_kw: {
+            "organization_id": "org-1",
+            "intents": [
+                {
+                    "resource_kind": resource_kind,
+                    "resource_id": resource_id,
+                    "revision": 2,
+                    "access_level": "private",
+                    "group_ids": [],
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(remote_access, "acknowledge_resource_acl_intent", lambda *_a, **_kw: {})
+
+    try:
+        result = remote_access._sync_one_organization(None, organization_id="org-1", resources=[])
+        assert result["applied"] == 1
+        assert result["acknowledged"] == 1
+        assert observed_calls == [{"args": (), "kwargs": {"synchronous_full": True}}]
+        assert observed_sync == [2]
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
+
+def test_device_pool_detachment_and_settings_writer_use_synchronous_full(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """device_channel_registry.settings_writer and device_pool_erase.reset_pool receipts commit on FULL (2)."""
+    from storage import device_channel_registry, device_pool_erase
+    from vibe import binding_admission
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "vibe.sqlite"
+    mobile_dir = state_dir / "mobile"
+    mobile_dir.mkdir()
+    (mobile_dir / "marker.txt").write_text("device-pool-data", encoding="utf-8")
+
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+    monkeypatch.setattr("config.paths.get_state_dir", lambda: state_dir)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+    monkeypatch.setattr(binding_admission, "owns_reset_admission", lambda: True)
+    monkeypatch.setattr(binding_admission, "reset_in_progress", lambda: True)
+
+    observed_sync: list[tuple[str, int]] = []
+    real_begin = device_pool_erase.begin
+    real_fence = device_pool_erase._fence
+
+    def _spy_begin(reg, *, reset=False):
+        observed_sync.append(("begin", int(reg.exec_driver_sql("PRAGMA synchronous").scalar_one())))
+        return real_begin(reg, reset=reset)
+
+    def _spy_fence(reg, item, *, clear=False):
+        observed_sync.append(("fence", int(reg.exec_driver_sql("PRAGMA synchronous").scalar_one())))
+        return real_fence(reg, item, clear=clear)
+
+    monkeypatch.setattr(device_pool_erase, "begin", _spy_begin)
+    monkeypatch.setattr(device_pool_erase, "_fence", _spy_fence)
+
+    try:
+        with device_channel_registry.settings_writer() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+
+        device_pool_erase.reset_pool({"phase": "health", "operation": "reset-op-1"})
+        assert observed_sync == [("begin", 2), ("fence", 2)]
+        assert not mobile_dir.exists()
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
+
+@pytest.mark.parametrize(
+    ("clearing", "expected_sync"),
+    [(True, 2), (False, 1)],
+    ids=["remote_clear_full", "remote_read_normal"],
+)
+def test_remote_device_health_access_uses_synchronous_full_when_clearing(
+    tmp_path: Path,
+    monkeypatch,
+    clearing: bool,
+    expected_sync: int,
+) -> None:
+    """Remote _device_health_access(clearing=True) yields a FULL connection so pool.begin commits receipts on FULL."""
+    from contextlib import nullcontext
+
+    from config import v2_config
+    from storage import device_functions, device_pool_erase, remote_access_authorization_service
+    from vibe import account_session_revoke, authorization, binding_admission, remote_access, ui_server
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "vibe.sqlite"
+    mobile_dir = state_dir / "mobile"
+    mobile_dir.mkdir()
+    (mobile_dir / "marker.txt").write_text("device-pool-data", encoding="utf-8")
+
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+    monkeypatch.setattr("config.paths.get_state_dir", lambda: state_dir)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+
+    fake_ctx = SimpleNamespace(
+        can_read_instance=True,
+        is_remote=True,
+        subject="user-1",
+        instance_id="inst-1",
+        is_instance_owner=True,
+        instance_access_source="owner",
+    )
+    fake_cfg = SimpleNamespace(
+        remote_access=SimpleNamespace(
+            vibe_cloud=SimpleNamespace(enabled=True, instance_id="inst-1"),
+        )
+    )
+    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: fake_ctx)
+    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: fake_cfg)
+    monkeypatch.setattr(v2_config, "config_file_lock", lambda: nullcontext())
+    monkeypatch.setattr(authorization, "current_invocation_authority", lambda: None)
+    monkeypatch.setattr(authorization, "context_from_session_payload", lambda _payload: fake_ctx)
+    monkeypatch.setattr(binding_admission, "reset_in_progress", lambda: False)
+    monkeypatch.setattr(account_session_revoke, "pairing_epoch", lambda _cfg: 1)
+    monkeypatch.setattr(remote_access, "device_binding", lambda _cfg: "binding-1")
+    monkeypatch.setattr(
+        remote_access,
+        "resolve_current_authorization",
+        lambda *_a, **_kw: SimpleNamespace(state="active", reason=None, current=True, payload={"sub": "user-1"}),
+    )
+    monkeypatch.setattr(remote_access, "live_authorization_is_current", lambda *_a, **_kw: True)
+    monkeypatch.setattr(device_functions, "live_caller", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        remote_access_authorization_service,
+        "current_instance_binding_generation",
+        lambda ensure=False: 1,
+    )
+
+    viewer = ("binding-1", "user-1", False, "sid-1")
+    try:
+        with ui_server.app.test_request_context("/api/devices/storage/clear", method="POST"):
+            ui_server.g.remote_session_identity = SimpleNamespace(session_id="sid-1")
+            with ui_server._device_health_access(viewer, clearing=clearing) as (_live, reg, _identity):
+                assert reg is not None
+                assert reg.exec_driver_sql("PRAGMA synchronous").scalar_one() == expected_sync
+                if clearing:
+                    item = device_pool_erase.begin(reg)
+                    assert item is not None
+                    assert reg.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+        if clearing:
+            with sqlite_db.get_cached_sqlite_engine(db_path).connect() as verify_conn:
+                assert device_pool_erase._get(verify_conn, device_pool_erase.INTENT) is not None
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
+
 def test_explicit_caller_wal_autocheckpoint_zero_override_is_preserved(tmp_path: Path) -> None:
     """Callers can still override PRAGMA wal_autocheckpoint = 0 on a connection for snapshot/backup flows."""
     db_path = tmp_path / "override.sqlite"

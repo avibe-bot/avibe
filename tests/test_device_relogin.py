@@ -193,9 +193,10 @@ def in_lock_order(monkeypatch, first, second, *, first_in, second_in):
             held.set()
             assert go.wait(10), "the second never reached its lock"
 
-    engine = get_cached_sqlite_engine()
-    event.listen(engine, "before_cursor_execute", before)
-    event.listen(engine, "after_cursor_execute", after)
+    from sqlalchemy import Engine
+
+    event.listen(Engine, "before_cursor_execute", before)
+    event.listen(Engine, "after_cursor_execute", after)
     out = {}
 
     def run():
@@ -213,8 +214,8 @@ def in_lock_order(monkeypatch, first, second, *, first_in, second_in):
         held.set()
         go.set()
         worker.join(10)
-        event.remove(engine, "before_cursor_execute", before)
-        event.remove(engine, "after_cursor_execute", after)
+        event.remove(Engine, "before_cursor_execute", before)
+        event.remove(Engine, "after_cursor_execute", after)
     if "error" in out:
         raise out["error"]
     assert out.get("first held the lock"), "the second took its lock without waiting on the first"

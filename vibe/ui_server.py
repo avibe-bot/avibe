@@ -9716,7 +9716,7 @@ def _device_health_access(viewer, *, clearing=False):
             return None
         return epoch, current_instance_binding_generation(ensure=False)
 
-    engine = get_cached_sqlite_engine()
+    engine = get_cached_sqlite_engine(synchronous_full=clearing)
     config = _load_remote_access_config()
     before = fence(config)
     if before is None:

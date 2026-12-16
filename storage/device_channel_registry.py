@@ -333,7 +333,7 @@ def settings_writer():
     """Translate only acquisition errors; the operation owns its errors and disposition."""
     with ExitStack() as transaction:
         try:
-            conn = transaction.enter_context(get_cached_sqlite_engine().begin())
+            conn = transaction.enter_context(get_cached_sqlite_engine(synchronous_full=True).begin())
             conn.exec_driver_sql('BEGIN IMMEDIATE')
         except (SQLAlchemyError, sqlite3.Error, OSError):
             raise ChannelRegistryUnavailable() from None
