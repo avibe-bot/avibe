@@ -530,6 +530,7 @@ class SQLiteTranscriptStore:
         details: Mapping[str, Any],
         agent_name: Optional[str] = None,
         turn_id: Optional[str] = None,
+        display_facts: Optional[tuple[str, Mapping[str, Any]]] = None,
     ) -> ContextEntry:
         if not isinstance(message, ToolResultMessage):
             raise TypeError("append_tool_result takes a ToolResultMessage")
@@ -545,9 +546,42 @@ class SQLiteTranscriptStore:
             settled = _settled_result(conn, session_id, message.tool_call_id)
             if settled is not None:
                 return settled
-            return self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
+            entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
+            if display_facts is not None:
+                response_id, facts = display_facts
+                if response_id and facts:
+                    from storage import tool_activity_service
+
+                    tool_activity_service.record_display_facts(
+                        conn,
+                        session_id=session_id,
+                        response_id=response_id,
+                        call_id=message.tool_call_id,
+                        **dict(facts),
+                    )
+            return entry
 
         return await self._write(session_id, work)
+
+    async def append_tool_result_with_display_facts(
+        self,
+        session_id: str,
+        message: ToolResultMessage,
+        *,
+        details: Mapping[str, Any],
+        response_id: str,
+        display_facts: Mapping[str, Any],
+        agent_name: Optional[str] = None,
+        turn_id: Optional[str] = None,
+    ) -> ContextEntry:
+        return await self.append_tool_result(
+            session_id,
+            message,
+            details=details,
+            agent_name=agent_name,
+            turn_id=turn_id,
+            display_facts=(response_id, display_facts),
+        )
 
     async def append_payload(
         self, session_id: str, kind: PayloadKind, payload: Mapping[str, Any], *, agent_name: Optional[str] = None,
