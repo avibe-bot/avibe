@@ -442,57 +442,6 @@ def test_hide_details_is_on_until_turned_off_for_that_bot_alone(service):
     assert service.set_bot("alpha", display_name="Alpha").hide_details is False
 
 
-def test_reply_while_working_belongs_to_the_active_bots_permanent_session(service):
-    from sqlalchemy import event, update
-
-    from core.bots import reply_while_working
-    from storage import bot_reply_setting
-    from storage.models import agent_sessions, agents
-
-    main = service.ensure_main_bot()
-    alpha = service.create_bot(display_name="Alpha")
-
-    def allowed(session_id):
-        with service.engine.connect() as conn:
-            return reply_while_working(conn, session_id)
-
-    # The old per-Bot opt-in in an upgraded database is inert. The owner
-    # enables the experiment afresh; a newly created Bot inherits it too.
-    with service.engine.begin() as conn:
-        metadata = dict(alpha.agent.metadata)
-        metadata["bot"] = {**metadata["bot"], "reply_while_working": True}
-        conn.execute(update(agents).where(agents.c.id == alpha.agent.id).values(metadata_json=json.dumps(metadata)))
-    assert not allowed(alpha.session_id) and not allowed(main.session_id)
-    with service.engine.begin() as conn:
-        bot_reply_setting.set_enabled(conn, True)
-    beta = service.create_bot(display_name="Beta")
-    assert all(allowed(bot.session_id) for bot in (main, alpha, beta))
-    service.remove_bot("alpha")
-    assert not allowed(alpha.session_id)
-    service.set_bot("alpha", display_name="Alpha")
-
-    # A Turn-start gate must not scan the entire catalog or the conversation.
-    statements = []
-    with service.engine.connect() as conn:
-        event.listen(conn, "before_cursor_execute", lambda _, __, sql, args, *rest: statements.append((sql, args)))
-        assert not reply_while_working(conn, "ordinary") and not statements
-        assert reply_while_working(conn, alpha.session_id)
-        plan = [row[-1] for sql, args in list(statements)
-                for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
-        assert all(any(f"SEARCH {table} " in step for step in plan) for table in ("agents", "agent_sessions", "state_meta")), plan
-        assert not any("SCAN" in step or "TEMP B-TREE" in step for step in plan), plan
-
-    # Even the right namespace, handle, and an opted-in Agent cannot grant access
-    # without both the actual owning Agent and the Bot's permanent Session row.
-    for wrong in ({"agent_id": main.agent.id}, {"agent_id": alpha.agent.id, "metadata_json": "{}"}):
-        with service.engine.begin() as conn:
-            conn.execute(update(agent_sessions).where(agent_sessions.c.id == alpha.session_id).values(**wrong))
-        assert not allowed(alpha.session_id)
-    with service.engine.begin() as conn:
-        bot_reply_setting.set_enabled(conn, False)
-    assert not allowed(main.session_id) and not allowed(beta.session_id)
-
-
 # --- at most eight custom Bots (D12) ---------------------------------------------------------------------------------
 
 

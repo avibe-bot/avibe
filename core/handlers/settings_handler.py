@@ -26,7 +26,7 @@ from core.modals import (
     RoutingModalSelection,
 )
 
-from .base import BaseHandler
+from .base import BaseHandler, agent_room_command
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +100,7 @@ class SettingsHandler(BaseHandler):
             lines.append(f"⚠️ {self._t('error.languageUpdateFailed')}")
         return "\n".join(lines)
 
+    @agent_room_command
     async def handle_settings(self, context: MessageContext, args: str = ""):
         """Handle settings command - show settings menu"""
         try:
@@ -418,6 +419,7 @@ class SettingsHandler(BaseHandler):
             logger.error(f"Error in info_msg_types handler: {e}", exc_info=True)
             await self._get_im_client(context).send_message(context, f"❌ {self._t('error.messageTypesInfoFailed')}")
 
+    @agent_room_command
     async def handle_info_how_it_works(self, context: MessageContext):
         """Show information about how the bot works"""
         try:
@@ -452,6 +454,7 @@ class SettingsHandler(BaseHandler):
             logger.error(f"Error in handle_info_how_it_works: {e}", exc_info=True)
             await self._get_im_client(context).send_message(context, f"❌ {self._t('error.helpInfoFailed')}")
 
+    @agent_room_command
     async def handle_routing(self, context: MessageContext, args: str = ""):
         """Handle routing command - show agent/model selection"""
         try:
@@ -1044,6 +1047,8 @@ class SettingsHandler(BaseHandler):
                 platform=platform or self.config.platform,
                 platform_specific={"is_dm": is_dm, "platform": platform or self.config.platform},
             )
+            if await self._skip_bot_room(context):
+                return
             settings_key = self._get_settings_key(context)
             im_client = self._get_im_client(context)
             settings_manager = self._get_settings_manager(context)

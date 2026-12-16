@@ -127,6 +127,28 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --text-device-body: 12px;
   --text-device-meta: 11px;
 }
+/* An IM room bound to a Bot (ui/design: settings/im-bot-binding/*): the route column beside its sentence
+   (the 40% the shipped route picker takes), and the type ramp and sizes of the groups and DM pages around it. */
+:root {
+  --im-binding-route: 40%;
+  --im-binding-columns: minmax(0, var(--im-binding-route)) 1fr;
+}
+@theme {
+  --text-scope-title: 28px;
+  --text-scope-heading: 15px;
+  --text-scope-lead: 14px;
+  --text-scope-row: 13px;
+  --text-scope-sentence: 12.5px;
+  --text-scope-body: 12px;
+  --text-scope-meta: 11px;
+  --text-scope-badge: 10px;
+  --tracking-scope-title: -0.4px;
+  --leading-scope-lead: 1.55;
+  --spacing-scope-icon: 34px;
+  --spacing-scope-avatar: 40px;
+  --spacing-scope-corner: 20px;
+  --spacing-scope-search: 240px;
+}
 /* The Vault's Passkey section and its sandbox cards (ui/design: vault/passkey/*): their type ramp. */
 @theme {
   --text-passkey-title: 15px;

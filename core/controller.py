@@ -1097,7 +1097,7 @@ class Controller:
             "setup": inbound(self.command_handler.handle_setup),
             "settings": inbound(self.settings_handler.handle_settings),
             "agent": inbound(self.settings_handler.handle_routing),
-            "stop": inbound(self.command_handler.handle_stop),
+            "stop": inbound(self.command_handler.handle_im_stop),
             "bind": inbound(self.command_handler.handle_bind),
         }
 
@@ -2361,6 +2361,12 @@ class Controller:
             settings_key = self._get_settings_key(context)
             settings_manager = self.get_settings_manager_for_context(context)
             routing = settings_manager.get_channel_routing(settings_key)
+            if getattr(routing, "bot_handle", None) and not target and not override_agent_id and not override_agent_name:
+                from config.v2_settings import BotRoute
+                from core.message_context import implicit_scheduled_agent
+
+                if (context.platform_specific or {}).get("turn_source") != "scheduled" or implicit_scheduled_agent(context):
+                    raise BotRoute(BotRoute.agent_required)
         agent_name = override_agent_name or (target.get("agent_name") if target else None) or (
             routing.agent_name if routing else None
         )

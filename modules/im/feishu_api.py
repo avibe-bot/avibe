@@ -127,6 +127,8 @@ class FeishuApi:
             ) as reply:
                 raw = await reply.read()
         payload = json.loads(raw.decode("utf-8"))
+        if method == "POST" and reply.status >= 500:
+            raise FeishuApiError("Feishu gateway failure")
         if payload is None:
             return FeishuApiResponse()
         if not isinstance(payload, dict):

@@ -10,7 +10,6 @@ on ``tool_result`` continues to hit the inline skeleton with zero query changes:
 * ``$.message.tool_call_id``
 * ``$.message.tool_name``
 * ``$.message.is_error``
-* ``$.details.reply_sent`` (when boolean)
 * ``$.details.recovered`` (when boolean/int)
 * ``$.details.watch_id`` (when scalar non-null)
 
@@ -201,8 +200,6 @@ def _build_tool_result_skeleton(obj: Mapping[str, Any], digest: str) -> dict[str
     details = obj.get("details")
     if isinstance(details, dict):
         skeleton_details: dict[str, Any] = {}
-        if type(details.get("reply_sent")) is bool:
-            skeleton_details["reply_sent"] = details["reply_sent"]
         if isinstance(details.get("recovered"), (bool, int)):
             skeleton_details["recovered"] = details["recovered"]
         if "watch_id" in details and details["watch_id"] is not None:

@@ -1945,23 +1945,22 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
 @pytest.mark.parametrize(("scenario", "input_kind"), [
     *(pytest.param(scenario, "original", id=scenario) for scenario in (
         "recovery", "exhaustion", "exhaustion-blank", "harness", "receipt", "mixed", "harness-first",
-        "mixed-reply", "harness-first-reply", "mixed-file", "harness-first-file", "harness-first-forwarded",
+        "harness-first-forwarded",
         "queued-after-harness", "group", "show-annotation",
     )),
     # The old delivery rule handled typed originals only. Prove the new inputs
-    # owe the same reply at start and in both mixed orders, unless already answered.
+    # owe the same reply at start and in both mixed orders.
     *(pytest.param(scenario, kind, id=f"{kind}-{scenario}")
       for kind in ("dictated", "quick_reply", "edited")
       for scenario in (
-          "exhaustion", "direct-reply", "direct-file", "mixed", "harness-first",
-          "mixed-reply", "harness-first-reply", "mixed-file", "harness-first-file",
+          "exhaustion", "mixed", "harness-first",
       )),
     pytest.param("exhaustion", "unknown", id="unknown-exhaustion"),
     pytest.param("direct", "forwarded", id="forwarded-direct"),
     pytest.param("direct", "system", id="system-direct"),
 ])
 async def test_silent_only_result_for_accepted_turn_inputs(
-    engine, session, tmp_path, published, continuation_policy, scenario, input_kind, monkeypatch,
+    engine, session, tmp_path, published, continuation_policy, scenario, input_kind,
 ):
     """Unlike blank output, silent markup looked like a reply until delivery stripped it."""
     from storage import messages_service
@@ -1976,13 +1975,7 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     human_kind = "original" if input_kind == "dictated" else input_kind
     human_metadata = {"input": "voice"} if input_kind == "dictated" else None
     mixed = scenario.startswith(("mixed", "harness-first"))
-    earlier_reply = "Earlier answer" if scenario.endswith("-reply") else None
-    attachment = tmp_path / "answer.txt" if scenario.endswith("-file") else None
-    if attachment is not None:
-        attachment.write_text("An answer.")
-        earlier_reply = f"[Answer file]({attachment.as_uri()})"
-    mixed_exhaustion = mixed and earlier_reply is None and scenario != "harness-first-forwarded"
-    call = ToolCallBlock(id="call_reply", name="reply", arguments={"text": earlier_reply}) if earlier_reply else None
+    mixed_exhaustion = mixed and scenario != "harness-first-forwarded"
     if mixed:
         entered, steered = asyncio.Event(), asyncio.Event()
 
@@ -1992,12 +1985,8 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             yield silent
 
         scripts = [answer, [silent]]
-        if call is not None:
-            scripts.insert(1, [Done(assistant("", calls=(call,)))])
-        elif mixed_exhaustion:
+        if mixed_exhaustion:
             scripts.append([silent])
-    elif call is not None:
-        scripts = [[Done(assistant("", calls=(call,)))], [silent]]
     elif scenario == "queued-after-harness":
         async def queue_human(_request, _cancel):
             assert harness.controller.started
@@ -2018,9 +2007,6 @@ async def test_silent_only_result_for_accepted_turn_inputs(
 
     platform = "telegram" if scenario == "group" else "avibe"
     harness = _Harness(engine, tmp_path, platform, scripts)
-    if earlier_reply is not None:
-        # Use the real reply tool and dispatcher; only enable the Bot feature.
-        monkeypatch.setattr(harness.agent, "_offer_reply", lambda *_: True)
     harness_starts = scenario.startswith("harness") or scenario in {"receipt", "queued-after-harness"}
     show_annotation = scenario == "show-annotation"
     if show_annotation:
@@ -2099,13 +2085,6 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         with engine.begin() as conn:
             retry = reserve_failure_retry(conn, notice)
         assert message_deliveries.is_vibey_resume_payload(message_deliveries.delivery_payload(retry))
-    elif earlier_reply is not None:
-        [reply] = harness.rows("result")
-        if attachment is not None:
-            assert reply["content_text"].startswith("[Answer file](/api/media/")
-        else:
-            assert reply["content_text"] == earlier_reply
-        assert not harness.rows("notify")
     else:
         assert harness.controller.im_client.sent == []
         assert not harness.rows("notify") and not harness.rows("result")
@@ -2155,56 +2134,8 @@ async def test_a_second_silent_stop_keeps_the_existing_empty_response_failure(
     assert harness.controller.terminals[-1]["is_error"] is True
 
 
-@pytest.mark.parametrize(("ending", "expected", "continues"), [
-    (assistant(" \n"), "", False),
-    (AssistantMessage((ThinkingBlock("private"),), ORIGIN, "stop"), "", False),
-    (assistant("<silent>done</silent>"), "", False),
-    (assistant(""), "", True),
-    (assistant("Final answer"), "Final answer", False),
-    (assistant("Partial answer", stop_reason="length"), "Partial answer", False),
-    (assistant("", stop_reason="safety"), None, False),
-])
-async def test_confirmed_tool_reply_counts_only_for_a_normal_stop(
-    engine, session, tmp_path, published, continuation_policy, ending, expected, continues,
-) -> None:
-    from core.agent_core.ai.provider import ProviderError
-
-    continuation_policy(initial_delay_s=0)
-    # MESSAGE-DELIVERY-335: the delivery boundary supplied both the Run's last reply and this call's receipt.
-    async def sent(arguments, ctx):
-        assert harness.controller.session_turns.record_turn_reply(_turn(request.context), "Earlier answer")
-        return ToolResult((text("Reply sent."),), details={"reply_sent": True})
-
-    call = ToolCallBlock(id="call_1", name="reply", arguments={})
-    transient = [[ProviderError("server", "temporary upstream failure", False, continuable=True)]] if continues else []
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("", calls=(call,)))], *transient, [Done(ending)]],
-                       tools=[FakeTool("reply", execute=sent)])
-    request = harness.request("keep working after replying")
-    await harness.agent.handle_message(request)
-
-    failed = ending.stop_reason != "stop"
-    assert len(harness.provider.requests) == 2 + len(transient)  # No empty-response continuation or replay.
-    assert harness.controller.terminals[-1]["is_error"] is failed
-    if not failed:
-        assert harness.controller.terminal_texts == [expected or "Earlier answer"]
-    final = (await harness.context_rows())[-1]
-    [row] = [row for row in harness.rows("error" if failed else "result" if expected else "assistant")
-             if row["id"] == final.row_id]
-    if expected is None:
-        assert row["content_text"].strip()
-    else:
-        assert row["content_text"].strip() == expected
-
-
-@pytest.mark.parametrize(("name", "is_error", "details", "same_turn", "success"), [
-    ("reply", False, {"reply_sent": True}, True, True),
-    ("reply", False, {"reply_sent": True}, False, False),
-    ("reply", False, {}, True, False),
-    ("reply", True, {"reply_sent": True}, True, False),
-    ("echo", False, {"reply_sent": True}, True, False),
-])
-async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
-    engine, session, tmp_path, published, name, is_error, details, same_turn, success,
+async def test_restart_loads_historic_bot_reply_without_crediting_a_web_answer(
+    engine, session, tmp_path, published,
 ) -> None:
     from dataclasses import replace
 
@@ -2215,14 +2146,11 @@ async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
     store = harness.agent.store
     store.bind_agent(SESSION, None, turn_id=owner)
     await store.consume_input(SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("original"),)))
-    call = ToolCallBlock(id="call_1", name=name, arguments={})
+    call = ToolCallBlock(id="call_1", name="reply", arguments={"text": "Earlier answer"})
     response = await store.append_response(SESSION, assistant("", calls=(call,)), final=False)
-    await store.append_tool_result(SESSION, ToolResultMessage(call.id, call.name, (text("Reply sent."),), is_error),
-                                   details=details)
-    if not same_turn:
-        request = harness.request("new turn")
-        harness.controller._native_start(request.context)
-        await store.consume_input(SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("new turn"),)))
+    await store.append_tool_result(
+        SESSION, ToolResultMessage(call.id, call.name, (text("Reply sent."),)), details={"reply_sent": True},
+    )
     cut_turn = _turn(request.context)
     with engine.begin() as conn:
         turn = message_deliveries.get_turn(conn, cut_turn)
@@ -2234,15 +2162,16 @@ async def test_transcript_resume_counts_only_this_turns_confirmed_tool_reply(
     await harness.agent.handle_message(replace(request, message="", user_message=""))
 
     assert len(harness.provider.requests) == 1
-    assert harness.controller.terminals[-1]["is_error"] is not success
+    assert harness.controller.terminals[-1]["is_error"]
     assert not harness.rows("result")
-    notices = harness.rows("notify")
-    if success:
-        assert not notices
-    else:
-        [notice] = notices
-        assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["content_text"]
-    assert len([row for row in await harness.context_rows() if row.kind == "tool_result"]) == 1
+    [notice] = harness.rows("notify")
+    assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["content_text"]
+    rows = await harness.context_rows()
+    [owner] = [row for row in rows if row.row_id == response.row_id]
+    assert owner.message.tool_calls == (call,)
+    [receipt] = [row for row in rows if row.kind == "tool_result"]
+    assert receipt.message.content == (text("Reply sent."),)
+    assert receipt.payload["details"]["reply_sent"] is True
 
 
 @pytest.mark.parametrize("ending", [

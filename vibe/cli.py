@@ -4039,11 +4039,10 @@ def _agent_write_guard_ids(
 
 
 def _resolve_scope_routing_target(session_key: str) -> _ScopeRoutingTarget:
+    from config.v2_settings import BotRoute
     from core.scheduled_tasks import parse_scope_id, parse_session_key
-    from sqlalchemy import select
     from storage.db import create_sqlite_engine
-    from storage.models import agents, scope_settings
-    from storage.settings_service import make_scope_id
+    from storage.settings_service import scope_agent_for_background_run
 
     if not session_key:
         return _ScopeRoutingTarget(None, None)
@@ -4054,24 +4053,13 @@ def _resolve_scope_routing_target(session_key: str) -> _ScopeRoutingTarget:
             parsed = parse_session_key(session_key)
         except ValueError:
             return _ScopeRoutingTarget(None, None)
-    scope_id = make_scope_id(parsed.platform, parsed.scope_type, parsed.scope_id)
     _ensure_cli_sqlite_state()
     engine = create_sqlite_engine(paths.get_sqlite_state_path(), read_only=True)
     try:
         with engine.connect() as conn:
-            row = conn.execute(
-                select(scope_settings.c.agent_name, agents.c.id.label("agent_id"))
-                .select_from(
-                    scope_settings.outerjoin(agents, agents.c.name == scope_settings.c.agent_name)
-                )
-                .where(scope_settings.c.scope_id == scope_id)
-                .limit(1)
-            ).first()
-            if row is None:
-                return _ScopeRoutingTarget(None, None)
-            agent_name = str(row.agent_name).strip() if row.agent_name else None
-            agent_id = str(row.agent_id).strip() if row.agent_id else None
-            return _ScopeRoutingTarget(agent_name, agent_id)
+            return _ScopeRoutingTarget(*scope_agent_for_background_run(conn, parsed))
+    except BotRoute as exc:
+        raise TaskCliError(str(exc), code="room_bound_to_bot") from exc
     finally:
         engine.dispose()
 
@@ -4196,7 +4184,7 @@ def _resolve_agent_for_session_reservation(
 ) -> Optional[VibeAgent]:
     resolved_agent_name = agent_name
     scope_target = _ScopeRoutingTarget(None, None)
-    if not resolved_agent_name:
+    if not resolved_agent_name and not agent_id:
         scope_target = _resolve_scope_routing_target(deliver_key)
         resolved_agent_name = scope_target.agent_name
 

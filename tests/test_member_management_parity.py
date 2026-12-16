@@ -109,8 +109,6 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
-    ("GET", "/api/settings/experimental/bot-replies"),
-    ("PUT", "/api/settings/experimental/bot-replies"),
     ("GET", "/api/settings/experimental/context-rewrite"),
     ("PUT", "/api/settings/experimental/context-rewrite"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
@@ -242,51 +240,8 @@ _RETAINED_OWNER_ROUTES = {
 }
 
 
-_BOT_REPLIES_PATH = "/api/settings/experimental/bot-replies"
-
-
-def test_owner_bot_replies_setting_persists_and_turn_read_is_keyed(management_http):
-    from sqlalchemy import event
-
-    from storage import bot_reply_setting
-    from storage.db import create_sqlite_engine
-
-    owner = management_http("owner")
-    assert owner("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": False}
-    for value in (True, False):
-        response = owner("PUT", _BOT_REPLIES_PATH, payload={"enabled": value})
-        assert response.status_code == 200 and response.get_json() == {"enabled": value}
-        # A controller with its own connection sees the committed value, without reloading config.
-        engine = create_sqlite_engine(read_only=True)
-        try:
-            with engine.connect() as conn:
-                reads = []
-                event.listen(conn, "before_cursor_execute", lambda c, cur, sql, params, ctx, many: reads.append((sql, params)))
-                assert bot_reply_setting.enabled(conn) is value
-                (sql, params), = reads
-                plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).scalars(index=3).all()
-                assert len(plan) == 1 and "SEARCH state_meta" in plan[0] and "key=?" in plan[0], plan
-        finally:
-            engine.dispose()
-        assert owner("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": value}
-
-
-def test_bot_replies_setting_rejects_non_boolean_or_non_exact_payload(management_http):
-    owner = management_http("owner")
-    assert owner("PUT", _BOT_REPLIES_PATH, payload={"enabled": True}).status_code == 200
-    for body in (None, False, [], {}, {"enabled": None}, {"enabled": 0}, {"enabled": "false"},
-                 {"enabled": False, "bot": "main"}):
-        assert owner("PUT", _BOT_REPLIES_PATH, payload=body).status_code == 400, body
-    assert owner("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": True}
-
-
-@pytest.mark.parametrize("role", ["member", "editor", "viewer"])
-def test_bot_replies_setting_is_owner_only(management_http, role):
-    request = management_http(role)
-    for method in ("GET", "PUT"):
-        response = request(method, _BOT_REPLIES_PATH, payload={"enabled": True} if method == "PUT" else None)
-        assert response.status_code == 403 and response.get_json()["required_role"] == "owner"
-    assert management_http("owner")("GET", _BOT_REPLIES_PATH).get_json() == {"enabled": False}
+def test_retired_bot_reply_setting_has_no_route():
+    assert not any(getattr(route, "path", None) == "/api/settings/experimental/bot-replies" for route in ui_server.app.routes)
 
 
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
@@ -363,7 +318,7 @@ def test_complete_registered_api_management_inventory():
     # + 1 Owner-only read-only resident avault helper status route (GET /api/vault/agent/status).
     # + 4 Owner-only Standard->Protected Vault conversion routes (challenge, rebox, commit, cleanup).
     # + 1 Member diagnostic report of a chat that opened away from its latest message (POST /api/ui/chat-open; numbers and names only).
-    assert len(endpoints) == 471
+    assert len(endpoints) == 469
     assert ("GET", "/api/vault/agent/status") in endpoints
     assert http_authorization_policy("GET", "/api/vault/agent/status").minimum_role == "owner"
     assert ("GET", "/api/media/{token}/thumb") in endpoints
@@ -1013,6 +968,29 @@ def test_member_channel_and_dm_preferences_preserve_access_state(management_http
         assert request("POST", "/api/users", payload={"platform": "telegram", "users": patch}).status_code == 403
     assert set(store.get_users_for_platform("telegram")) == {"bound"}
     assert not store.get_user("bound", platform="telegram").enabled
+
+
+def test_scope_bot_patch_requires_web_owner(management_http):
+    """PERMISSIONS-013: use the signed role, never an identity in the request body."""
+    from core.vibe_agents import VibeAgentStore
+
+    agents = VibeAgentStore()
+    agents.ensure_main_bot_agent()
+    agents.close()
+    owner, member = management_http("owner"), management_http("member")
+    path = "/api/settings/scope"
+    body = {
+        "platform": "telegram", "scope": "channel", "id": "chat", "expected_agent_name": None,
+        "changes": {"routing": {"bot_handle": "main"}, "require_bind": False},
+    }
+    assert member("PATCH", path, payload=body).status_code == 403
+    missing = owner("PATCH", path, payload={**body, "changes": {"routing": {"bot_handle": "missing"}}})
+    assert missing.status_code == 400 and missing.get_json()["code"] == "bot_not_found"
+    saved = owner("PATCH", path, payload=body).get_json()
+    assert saved["settings"]["bot_available"] is True and "needs_new_session" not in saved
+    clear = {**body, "expected_bot_handle": "main", "changes": {"routing": {"bot_handle": None}}}
+    assert member("PATCH", path, payload=clear).status_code == 403
+    assert owner("PATCH", path, payload=clear).status_code == 200
 
 
 def test_member_scope_patch_preserves_access_state(management_http):

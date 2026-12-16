@@ -67,7 +67,6 @@ function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
     const handler = handlers[key] ?? handlers[key.split('?')[0]];  // The model query reads the same status.
     if (handler) return handler(init);
     if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
-    if (path === '/api/settings/experimental/bot-replies') return answer({ enabled: false });
     if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
     if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
     return answer({ ok: false, error: 'unexpected' }, 500);
@@ -133,7 +132,6 @@ describe('voice hardware settings', () => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === BASE) return new Promise<Response>((resolve) => { settleVoicebox = resolve; });
       if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
-      if (path === '/api/settings/experimental/bot-replies') return answer({ enabled: false });
       if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
       return answer({ ok: false, error: 'unexpected' }, 500);

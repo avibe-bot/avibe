@@ -11,6 +11,7 @@ import aiohttp
 from aiohttp_socks import ProxyConnector
 
 from core.live_database_files import read_non_database_bytes
+from .base import SendRejected
 from .download_target import open_download_target
 
 
@@ -46,8 +47,10 @@ async def call_api(
         else:
             async with session.post(_api_url(bot_token, method), json=payload or {}) as resp:
                 data = await resp.json()
+        if method == "sendMessage" and isinstance(resp.status, int) and resp.status >= 500:
+            raise ConnectionError("Telegram gateway failure")
     if not data.get("ok"):
-        raise RuntimeError(data.get("description") or f"Telegram API call failed: {method}")
+        raise SendRejected(data.get("description") or f"Telegram API call failed: {method}")
     return data
 
 

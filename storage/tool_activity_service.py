@@ -161,10 +161,7 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
         turn_id = metadata.get("turn_id")
         if turn_id and latest.get(turn_id, -1) > row["context_seq"]:
             row["metadata_json"] = {**metadata, PROJECTION_KEY: {**cap, "retried": True}}
-        # The reply's ordinary message is its only Activity presentation. The
-        # canonical tool_calls query still includes the call for diagnostics.
-        result.extend(step for step in project_response(row, results[row["id"]], turns.get(turn_id), formatters=formatters)
-                      if step.get("name") != "reply")
+        result.extend(project_response(row, results[row["id"]], turns.get(turn_id), formatters=formatters))
     tokens = sorted({
         token for event in result if event.get("platform") == "avibe"
         for image in (event["content"].get("hosted") or {}).get("images", [])

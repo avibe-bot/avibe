@@ -116,8 +116,7 @@ def _fast_summary_calls(model_msg: dict[str, Any]) -> list[tuple[int, str, bool]
                 return None
             if "signature" in block and (type(block["signature"]) is not str or not block["signature"]):
                 return None
-            if name != "reply":
-                calls.append((index, call_id, False))
+            calls.append((index, call_id, False))
         elif kind == "thinking":
             if not (block.keys() <= _THINKING_SIMPLE_KEYS) or type(block.get("text")) is not str:
                 return None
@@ -142,7 +141,7 @@ def project_response_summary(
     """Lightweight summary projection for ``list_turn_groups`` (no tool_result or formatting).
 
     Emits the exact same step identities, response anchors, timestamps, and order
-    keys as ``project_response`` filtered by ``name != "reply"``, while skipping
+    keys as ``project_response``, while skipping
     tool-result settlement, formatter rendering, and media resolution that
     group summaries never consume.
     """
@@ -176,12 +175,11 @@ def project_response_summary(
         deferred: dict[str, HostedToolBlock] | None = None
         for index, block in enumerate(message.content):
             if isinstance(block, ToolCallBlock):
-                if block.name != "reply":
-                    calls.append((index, block.id, False))
+                calls.append((index, block.id, False))
             elif isinstance(block, HostedToolBlock):
                 if deferred is None:
                     deferred = pending_hosted(message)
-                if block.id not in deferred and block.tool != "reply":
+                if block.id not in deferred:
                     calls.append((index, block.id, True))
 
     if not calls:
