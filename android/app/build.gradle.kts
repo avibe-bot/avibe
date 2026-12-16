@@ -44,16 +44,17 @@ dependencies {
 
 val mobileUiDir = rootProject.file("../ui")
 val mobileAssets = layout.buildDirectory.dir("generated/mobileOnboarding/assets")
-val appLicensesScript = rootProject.file("../ios/scripts/app_licenses.py")
+val appLicensesScript = rootProject.file("scripts/generate_app_licenses.py")
+val appLicensesHelpers = rootProject.file("../ios/scripts/app_licenses.py")
 val buildMobileOnboarding by tasks.registering(Exec::class) {
     workingDir(mobileUiDir)
     commandLine("npm", "run", "build:mobile", "--", "--mode", "android")
     inputs.files(fileTree(mobileUiDir) { exclude("node_modules/**", "dist/**", "*.tsbuildinfo") })
-    inputs.file(appLicensesScript)
+    inputs.files(appLicensesScript, appLicensesHelpers)
     outputs.dir(mobileAssets)
     doLast {
         providers.exec {
-            commandLine("python3", appLicensesScript, "generate-web", "--bundle", mobileAssets.get().dir("mobile").asFile)
+            commandLine("python3", appLicensesScript, "--bundle", mobileAssets.get().dir("mobile").asFile)
         }.result.get().assertNormalExitValue()
     }
 }

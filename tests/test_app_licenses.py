@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import stat
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -133,7 +134,11 @@ WEB = json.dumps({"schema_version": 1, "local_modules": 3, "virtual_modules": {}
 
 def test_android_build_groups_web_notices_without_an_apple_release_pin(tmp_path):
     (tmp_path / licenses.WEB_NAME).write_bytes(WEB)
-    assert licenses.main(["generate-web", "--bundle", str(tmp_path), "--pin", str(tmp_path / "missing")]) == 0
+    subprocess.run(
+        [sys.executable, str(ROOT / "android/scripts/generate_app_licenses.py"), "--bundle", str(tmp_path)],
+        cwd=tmp_path,
+        check=True,
+    )
     result = json.loads((tmp_path / licenses.OUTPUT_NAME).read_text())
     assert result["schema_version"] == 1
     assert result["native"] is None
