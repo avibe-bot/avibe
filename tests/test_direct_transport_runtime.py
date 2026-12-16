@@ -110,6 +110,8 @@ def test_install_selects_exact_platform_without_execution(tmp_path, monkeypatch,
     (3, "4e8d24e55583738e5bbf443d4e40e721e43b9a30", False),
     (4, "9d382198906d3e7ae92d02453efbdc5e0db33fea", True),
     (4, "9d382198906d3e7ae92d02453efbdc5e0db33feb", False),
+    (5, "ea09c2e1674a7c5c539a3b6d9bce88a03575f260", True),
+    (5, "ea09c2e1674a7c5c539a3b6d9bce88a03575f261", False),
 ])
 def test_public_trial_requires_reviewed_source_and_verified_install(tmp_path, published, revision, source, compatible):
     payload, manifest, _, sources = published
