@@ -42,6 +42,7 @@ HOOKS: Final[Mapping[str, tuple[str, str]]] = {
     "web_search": ("before_search", "after_search"),
     "web_fetch": ("before_fetch", "after_fetch"),
 }
+_HOSTED_TOOL_BY_HOOK: Final = {hook: tool for tool, names in HOOKS.items() for hook in names}
 LOCAL_HOOK_NAMES: Final = ("after_read", "after_bash")
 HOOK_NAMES: Final = ("before_search", "after_search", "before_fetch", "after_fetch", *LOCAL_HOOK_NAMES)
 # One hook run, inside the call. A hook may call a model, so it is not a few seconds.
@@ -104,7 +105,7 @@ class HookFailed(Exception):
 
 @dataclass(frozen=True)
 class HookAnswer:
-    """``None`` when the script was not there (skipped); else its validated response."""
+    """A validated response without block diagnostics, or ``None`` for a missing script."""
 
     response: Optional[dict[str, Any]]
 
@@ -205,11 +206,12 @@ async def _exchange(process: asyncio.subprocess.Process, data: bytes) -> tuple[b
 
 
 class SourceFilterHooks:
-    """Runs the hook scripts and keeps each hook's last failure for Settings (in memory: a restart clears it)."""
+    """Run scripts and keep each hook's latest failure and block in memory for owner Settings."""
 
     def __init__(self, *, timeout: float = HOOK_TIMEOUT_SECONDS) -> None:
         self.timeout = timeout
         self._failures: dict[str, dict[str, str]] = {}
+        self._last_blocks: dict[str, dict[str, str]] = {}
         # Set by the turn gateway: each run gets ``AVIBE_GATEWAY_URL`` and a key that lives only while it runs.
         self.gateway: Optional[Callable[[], AsyncContextManager[Mapping[str, str]]]] = None
 
@@ -221,7 +223,12 @@ class SourceFilterHooks:
         for name in HOOK_NAMES:
             found = (directory / f"{name}.py").is_file()
             failure = self._failures.get(name) if found else None
-            hooks[name] = {"found": found, "last_failure": dict(failure) if failure else None}
+            block = self._last_blocks.get(name) if found else None
+            hooks[name] = {
+                "found": found,
+                "last_failure": dict(failure) if failure else None,
+                "last_block": dict(block) if block else None,
+            }
         return {"dir": str(directory), "hooks": hooks}
 
     async def run(self, name: str, request: Mapping[str, Any]) -> HookAnswer:
@@ -239,6 +246,16 @@ class SourceFilterHooks:
             self.note_failure(name, failed)
             raise
         self._failures.pop(name, None)
+        if response["action"] == "block":
+            # A deliberate block is a successful script run. Only owner status gets its reason.
+            reason = (response.get("reason") or "").strip()[:REASON_MAX_CHARS]
+            self._last_blocks[name] = {
+                "tool": request["tool"] if name in LOCAL_HOOK_NAMES else _HOSTED_TOOL_BY_HOOK[name],
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                # JSON can carry unpaired surrogates; keep the status response UTF-8 encodable.
+                "reason": reason.encode("utf-8", errors="replace").decode("utf-8"),
+            }
+            return HookAnswer({"action": "block"})
         return HookAnswer(response)
 
     def note_failure(self, name: str, failed: HookFailed) -> None:
@@ -475,12 +492,6 @@ async def filtered_call(
             args, execution, attempts,
         )
 
-    def block_text(response: Mapping[str, Any]) -> str:
-        reason = response.get("reason")
-        if isinstance(reason, str) and reason.strip():
-            return say("modelHub.sourceFilter.blocked", reason=reason.strip()[:REASON_MAX_CHARS])
-        return say("modelHub.sourceFilter.blockedNoReason")
-
     args = dict(arguments)
     answer: Optional[dict[str, Any]] = None
     origin = "gateway"
@@ -492,7 +503,7 @@ async def filtered_call(
         action = first.response["action"]
         logger.info("Source filter %s: %s", before, action)
         if action == "block":
-            return blocked("source_filter_blocked", block_text(first.response), args)
+            return blocked("source_filter_blocked", say("modelHub.sourceFilter.blocked"), args)
         if action == "replace":
             args = dict(first.response["args"])
         elif action == "respond":
@@ -522,7 +533,7 @@ async def filtered_call(
     action = second.response["action"]
     logger.info("Source filter %s: %s", after, action)
     if action == "block":
-        return blocked("source_filter_blocked", block_text(second.response), args, execution, attempts)
+        return blocked("source_filter_blocked", say("modelHub.sourceFilter.blocked"), args, execution, attempts)
     try:
         replaced = await asyncio.to_thread(
             record_for, tool, second.response["output"], requested_url=url_of(args), attempts=attempts,

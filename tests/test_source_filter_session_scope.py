@@ -17,6 +17,7 @@ from sqlalchemy import event
 from config.v2_config import ModelHubHostedToolConfig, ModelHubSourceFilterPolicy
 from core.handlers.model_hub import ModelHubError
 from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
+from core.handlers.model_hub.source_filter import hook_dir
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.services.sessions import list_source_filter_sessions, source_filter_session_entries, source_filter_session_eligible
 from modules.agents.model_hub import ModelHubRuntimeRouter
@@ -427,6 +428,12 @@ async def test_real_router_freezes_identity_once_for_web_and_local_hooks(tmp_pat
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
 def test_http_rpc_preserves_partial_payload_and_owner_boundary(tmp_path, catalog, monkeypatch, role):
     service, store, _ = _service(tmp_path)
+    folder = hook_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "before_search.py").write_text(
+        'import json, sys\njson.dump({"action": "block", "reason": "owner note"}, sys.stdout)\n', encoding="utf-8",
+    )
+    asyncio.run(service.source_filter_hooks.run("before_search", {"v": 1, "hook": "before_search", "args": {}}))
     calls = []
 
     async def rpc(operation, payload=None):
@@ -441,11 +448,17 @@ def test_http_rpc_preserves_partial_payload_and_owner_boundary(tmp_path, catalog
     for path in (PATH, PATH + "/sessions?q=sesSel&include_background=false&page=1&limit=2"):
         response = client.get(path, **options)
         assert response.status_code == (200 if role == "owner" else 403)
+        if role == "owner" and path == PATH:
+            state = response.get_json()["hooks"]["before_search"]
+            assert state["last_block"]["reason"] == "owner note" and state["last_failure"] is None
+        else:
+            assert b"owner note" not in response.content
     response = client.put(PATH, json={"enabled": True, "session_ids": ["sesSelected"]}, **options)
     assert response.status_code == (200 if role == "owner" else 403)
     if role != "owner":
         assert calls == []
         return
+    assert response.get_json()["hooks"]["before_search"]["last_block"]["reason"] == "owner note"
     assert response.get_json()["session_ids"] == ["sesSelected"]
     assert calls[-1] == ("set_source_filter", {"enabled": True, "session_ids": ["sesSelected"]})
     assert client.put(PATH, json={"scope": "all"}, **options).status_code == 200
