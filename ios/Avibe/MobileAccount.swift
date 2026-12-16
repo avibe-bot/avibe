@@ -860,19 +860,19 @@ final class MobileSessionCoordinator {
         let id: UUID
         let generation: Int
         let store: UUID
-        let email: String
+        var email: String?
         let formEmail: String?
         let isSecondFactor: Bool
         var evidence: MobileSignInEvidence?
         var needsReconciliation = false
         var accountID: String?
 
-        init(id: UUID, generation: Int, store: UUID, email: String, formEmail: String?, isSecondFactor: Bool) {
+        init(id: UUID, generation: Int, store: UUID, email: String?, isSecondFactor: Bool) {
             self.id = id
             self.generation = generation
             self.store = store
             self.email = email
-            self.formEmail = formEmail
+            self.formEmail = email
             self.isSecondFactor = isSecondFactor
         }
     }
@@ -1492,7 +1492,7 @@ final class MobileSessionCoordinator {
         guard let id else { return nil }
         let attempt = SignInAttempt(
             id: id, generation: loginGeneration, store: websiteDataStore.identifier,
-            email: email, formEmail: email, isSecondFactor: false
+            email: email, isSecondFactor: false
         )
         signInAttempt = attempt
         signedOutStoreIsFresh = false
@@ -1583,17 +1583,26 @@ final class MobileSessionCoordinator {
 
     private func requireMatchingDiscovery(_ discovery: MobileSessionDiscovery, attempt: SignInAttempt?) throws {
         guard let attempt else { return }
+        // A second factor may start from an email-less challenge already read in this store.
+        // The challenge and proof stay on this generation, and the first named result binds it.
+        let discoveredEmail: String?
         switch discovery {
         case .signedIn(let fresh):
-            guard Self.sameEmail(fresh.account.email, attempt.email),
-                  attempt.accountID == nil || attempt.accountID == fresh.account.id else {
+            if let accountID = attempt.accountID, accountID != fresh.account.id {
                 throw MobileAccountError.resumeAccountMismatch
             }
-            attempt.accountID = fresh.account.id
+            discoveredEmail = fresh.account.email
         case .secondFactorRequired(let requirement):
-            if let email = requirement.email, !Self.sameEmail(email, attempt.email) {
+            discoveredEmail = requirement.email
+        }
+        if let discoveredEmail {
+            if let email = attempt.email, !Self.sameEmail(discoveredEmail, email) {
                 throw MobileAccountError.resumeAccountMismatch
             }
+            attempt.email = discoveredEmail
+        }
+        if case .signedIn(let fresh) = discovery {
+            attempt.accountID = fresh.account.id
         }
     }
 
@@ -1739,12 +1748,9 @@ final class MobileSessionCoordinator {
                 guard Self.sameEmail(requirement.email, email?.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                     throw MobileAccountError.resumeAccountMismatch
                 }
-                guard let subject = requirement.email else {
-                    return try await self.expireSignIn(generation: requestGeneration)
-                }
                 attempt = SignInAttempt(
                     id: id, generation: requestGeneration, store: self.websiteDataStore.identifier,
-                    email: subject, formEmail: requirement.email, isSecondFactor: true
+                    email: requirement.email, isSecondFactor: true
                 )
                 attempt?.accountID = self.signInAttempt?.accountID
                 self.signInAttempt = attempt

@@ -2242,11 +2242,13 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
     // AUTH-SETUP-948: all credential writes use the same read-only recovery path.
     func testAcceptedCredentialsResumeWithOnlyOneSessionReadPerRetry() async throws {
         for step in SignInRetryFixture.Step.allCases {
-            let fixture = SignInRetryFixture(step: step, session: Self.sessionJSON)
-            let (coordinator, store) = try await makeSignInRetryCoordinator(fixture)
+            // A cold iOS launch can find a challenge that doesn't name its account.
+            let coldChallenge = step == .totp
+            let fixture = SignInRetryFixture(step: step, session: Self.sessionJSON, coldChallenge: coldChallenge)
+            let (coordinator, store) = try await makeSignInRetryCoordinator(fixture, coldChallenge: coldChallenge)
             let attempt = UUID()
             let formEmail = "alex@example.com"
-            if step.isSecondFactor {
+            if step.isSecondFactor, !coldChallenge {
                 let requirement = try await coordinator.verifyOTP(email: formEmail, code: "123456", attemptID: UUID())
                 guard case .twoFactorRequired = requirement else { return XCTFail("Expected the first factor to leave a challenge") }
             }
@@ -2260,7 +2262,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
                 case .totp, .recovery:
                     _ = try await coordinator.verifySecondFactor(
                         method: step == .totp ? .totp : .recovery, code: step == .totp ? "287082" : "fixture-recovery",
-                        attemptID: attempt, email: formEmail
+                        attemptID: attempt, email: coldChallenge ? nil : formEmail
                     )
                 }
                 XCTFail("Expected an uncertain \(step) result")
@@ -2295,7 +2297,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
                 XCTAssertNil(coordinator.currentAccount)
                 fixture.sessionEmail = formEmail
             }
-            let recovered = try await coordinator.resumeSignIn(id: attempt, email: "ALEX@example.com")
+            let recovered = try await coordinator.resumeSignIn(id: attempt, email: coldChallenge ? nil : "ALEX@example.com")
             guard case .signedIn(let snapshot, _) = recovered.state else { return XCTFail("Expected to resume \(step)") }
             XCTAssertEqual(snapshot.account.id, "account-1")
             XCTAssertEqual(recovered.weakPasswordReasons, step == .password ? [.length] : nil)
@@ -2303,8 +2305,14 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
             let retry = Array(fixture.state.requests().dropFirst(beforeRetry))
             XCTAssertEqual(retry.count, step == .password ? 3 : 1)
             XCTAssertTrue(retry.allSatisfy { $0.method == "GET" && $0.path == "/api/mobile/session" })
-            fixture.assertWrites(step.isSecondFactor ? ["/auth/v1/verify", "/auth/callback", "/api/two-factor/verify"]
-                : [step == .password ? "/auth/v1/token" : "/auth/v1/verify", "/auth/callback"])
+            let writes: [String]
+            switch step {
+            case .password: writes = ["/auth/v1/token", "/auth/callback"]
+            case .emailCode: writes = ["/auth/v1/verify", "/auth/callback"]
+            case .totp: writes = ["/api/two-factor/verify"]
+            case .recovery: writes = ["/auth/v1/verify", "/auth/callback", "/api/two-factor/verify"]
+            }
+            fixture.assertWrites(writes)
             _ = try await coordinator.logout()
             do {
                 _ = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
@@ -2406,7 +2414,7 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
     }
 
     private func makeSignInRetryCoordinator(
-        _ fixture: SignInRetryFixture
+        _ fixture: SignInRetryFixture, coldChallenge: Bool = false
     ) async throws -> (MobileSessionCoordinator, AccountWebsiteDataStore) {
         let server = try LocalHTTPServer(handler: fixture.response)
         addTeardownBlock { server.stop() }
@@ -2434,7 +2442,9 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         addTeardownBlock { @MainActor in coordinator.deactivateAccountSurface() }
         coordinator.activateAccountSurface()
         let state = try await coordinator.bootstrap()
-        XCTAssertEqual(state, .signedOut)
+        let expected: MobileSessionState = coldChallenge
+            ? .twoFactorRequired(.init(email: nil, gate: .challenge, methods: [.totp])) : .signedOut
+        XCTAssertEqual(state, expected)
         return (coordinator, store)
     }
 
@@ -2827,6 +2837,7 @@ private final class SignInRetryFixture: @unchecked Sendable {
     private let gate: MobileSecondFactorGate?
     private let dropProof: Bool
     private var unavailableReads = 0
+    private var seedChallenge: Bool
     private var storedEmail: String? = "alex@example.com"
 
     var sessionEmail: String? {
@@ -2834,11 +2845,15 @@ private final class SignInRetryFixture: @unchecked Sendable {
         set { lock.withLock { storedEmail = newValue } }
     }
 
-    init(step: Step, session: String, gate: MobileSecondFactorGate? = nil, dropProof: Bool = false) {
+    init(
+        step: Step, session: String, gate: MobileSecondFactorGate? = nil,
+        dropProof: Bool = false, coldChallenge: Bool = false
+    ) {
         self.step = step
         self.session = session
         self.gate = gate
         self.dropProof = dropProof
+        seedChallenge = coldChallenge
     }
 
     func response(_ request: LocalHTTPRequest) -> LocalHTTPResponse {
@@ -2847,7 +2862,9 @@ private final class SignInRetryFixture: @unchecked Sendable {
             let cookie = request.headers["cookie"] ?? ""
             switch (request.method, request.path) {
             case ("GET", "/api/config/auth"):
-                return .json(#"{"supabase_url":"\#(state.baseURL!.absoluteString)","supabase_anon_key":"fixture"}"#)
+                let headers = seedChallenge ? sessionCookie("anonymous-challenge") : []
+                seedChallenge = false
+                return .json(#"{"supabase_url":"\#(state.baseURL!.absoluteString)","supabase_anon_key":"fixture"}"#, headers: headers)
             case ("POST", "/auth/v1/otp"):
                 return .json("{}")
             case ("POST", "/auth/v1/token"), ("POST", "/auth/v1/verify"):
@@ -2859,7 +2876,7 @@ private final class SignInRetryFixture: @unchecked Sendable {
                 return .json("{}", headers: sessionCookie(step.isSecondFactor || gate != nil ? "first-factor" : "proved"))
             case ("POST", "/api/two-factor/verify"):
                 // The proof is consumed on the first POST, including when the cookie never arrives.
-                guard cookie.contains("avibe_session=first-factor"),
+                guard cookie.contains("avibe_session=first-factor") || cookie.contains("avibe_session=anonymous-challenge"),
                       state.requests().filter({ $0.path == request.path }).count == 1 else { return .status(400) }
                 if dropProof { return .status(503) }
                 unavailableReads = 1
@@ -2872,8 +2889,9 @@ private final class SignInRetryFixture: @unchecked Sendable {
                 if cookie.contains("avibe_session=proved") {
                     return .json(session.replacingOccurrences(of: "alex@example.com", with: storedEmail ?? ""))
                 }
-                if cookie.contains("avibe_session=first-factor") {
-                    let email = storedEmail.map { #""\#($0)""# } ?? "null"
+                let anonymousChallenge = cookie.contains("avibe_session=anonymous-challenge")
+                if anonymousChallenge || cookie.contains("avibe_session=first-factor") {
+                    let email = (anonymousChallenge ? nil : storedEmail).map { #""\#($0)""# } ?? "null"
                     let body = #"{"error":"two_factor_required","email":\#(email),"gate":"\#((gate ?? .challenge).rawValue)","methods":["totp"]}"#
                     return LocalHTTPResponse(status: 403, headers: [("Content-Type", "application/json")], body: Data(body.utf8))
                 }

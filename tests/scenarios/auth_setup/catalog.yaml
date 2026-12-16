@@ -1922,9 +1922,10 @@ scenarios:
     layer: scenario
     surface: mobile
     backend: ios
-    test: ios/AvibeTests/MobileAuthTransportIntegrationTests.swift::testAcceptedCredentialsResumeWithOnlyOneSessionReadPerRetry
-    supporting_tests:
-      - ios/AvibeTests/MobileAuthTransportIntegrationTests.swift::testBundledRecoveryRetryKeepsTheChallengeWhenProofNeverReachesTheStore
-      - ios/AvibeTests/MobileAuthTransportIntegrationTests.swift::testReadbackRoutesOnlyTheBoundAccountsServerStage
-    notes: The loopback server records credential writes and session reads, and the bundled WebView exercises the recovery form with the real native bridge.
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_ios_onboarding_resumes_the_bound_sign_in
+    notes: >-
+      Run on macOS with AVIBE_IOS_AUTH_SCENARIO_XCTESTRUN pointing to the
+      Avibe build-for-testing product and AVIBE_IOS_AUTH_SCENARIO_SIMULATOR
+      set to the isolated simulator UUID. The loopback server records writes
+      and reads, and the bundled WebView exercises the real native bridge.
 next_priority: []
