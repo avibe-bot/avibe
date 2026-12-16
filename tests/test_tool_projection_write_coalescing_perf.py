@@ -901,3 +901,105 @@ async def test_tool_started_persists_only_uncommitted_error_or_aborted_responses
     live = [p for t, p in published if t == "message.new" and p.get("type") == "tool_call"]
     assert live and live[-1]["content"]["activity"]["status"] == "running"
     assert live[-1]["content"]["activity"]["started_at"] == started_iso
+
+
+@pytest.mark.parametrize("ordering", ["narration_first", "tool_result_first"])
+async def test_narration_write_committed_row_reserves_write_lock_and_preserves_tool_display_facts(
+    shared_engine, session, tmp_path, published, monkeypatch, ordering
+):
+    """P2 regression for #5656: ``_persist_agent_message_attempt(existing_row_id=...)``
+    must acquire SQLite's write lock (``BEGIN IMMEDIATE``) before ``_write_committed_row``
+    reads and updates ``messages.metadata_json``, so concurrent ``append_tool_result_with_display_facts``
+    commits never get clobbered in either commit order."""
+    import threading
+
+    engine = shared_engine
+    monkeypatch.setattr("storage.compatibility.VERIFIED_COMPACT_WRITER_EPOCH", 3)
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
+
+    loop = asyncio.get_running_loop()
+    release_tool = asyncio.Event()
+    producer_entered_commit = threading.Event()
+    producer_committed = threading.Event()
+    tx_observations: list[tuple[str, bool]] = []
+    statements: list[str] = []
+
+    async def run_tool(_args, _ctx):
+        if ordering == "narration_first":
+            await asyncio.wait_for(release_tool.wait(), timeout=5)
+        return ToolResult((text("ok"),))
+
+    call = ToolCallBlock("demo", "echo", {"test": "yes"})
+    harness = _Harness(
+        engine,
+        tmp_path,
+        "avibe",
+        [[Done(assistant("Looking now.", calls=(call,)))], [Done(assistant("All done."))]],
+        tools=[FakeTool("echo", execute=run_tool)],
+    )
+    harness.controller.im_client.formatter = AvibeFormatter()
+
+    orig_commit = harness.agent.store._store._commit
+
+    def observed_commit(work):
+        producer_entered_commit.set()
+        res = orig_commit(work)
+        producer_committed.set()
+        return res
+
+    monkeypatch.setattr(harness.agent.store._store, "_commit", observed_commit)
+
+    orig_emit_narration = harness.agent._emit_narration
+
+    async def delayed_narration(run, row_id):
+        if ordering == "tool_result_first":
+            # Let the tool result + display facts commit right before narration opens its tx.
+            await asyncio.to_thread(producer_committed.wait, 5)
+        await orig_emit_narration(run, row_id)
+
+    monkeypatch.setattr(harness.agent, "_emit_narration", delayed_narration)
+
+    saw_narration_update = False
+
+    def before_exec(conn, _cursor, statement: str, _parameters, _context, _many) -> None:
+        nonlocal saw_narration_update
+        norm = " ".join(statement.lstrip().split()).upper()
+        statements.append(norm)
+        in_tx = bool(conn.connection.driver_connection.in_transaction)
+        if norm.startswith("SELECT MESSAGES.ID") and "MESSAGES.AUTHOR =" in norm:
+            tx_observations.append(("select", in_tx))
+        elif not saw_narration_update and norm.startswith("UPDATE MESSAGES SET") and "CONTENT_JSON" in norm and "METADATA_JSON" in norm:
+            saw_narration_update = True
+            tx_observations.append(("update", in_tx))
+            if ordering == "narration_first":
+                # Release the producer tool while narration holds BEGIN IMMEDIATE; wait
+                # until producer enters _commit (blocked on busy_timeout, NOT committed yet).
+                producer_entered_commit.clear()
+                loop.call_soon_threadsafe(release_tool.set)
+                producer_entered_commit.wait(2.0)
+
+    event.listen(engine, "before_cursor_execute", before_exec)
+    try:
+        await asyncio.wait_for(harness.agent.handle_message(harness.request("please check")), timeout=10)
+    finally:
+        release_tool.set()
+        event.remove(engine, "before_cursor_execute", before_exec)
+
+    # 1. _write_committed_row MUST run inside an active transaction (BEGIN IMMEDIATE) at
+    #    both SELECT and UPDATE (pre-fix in_transaction was False at SELECT/UPDATE).
+    assert ("select", True) in tx_observations, tx_observations
+    assert ("update", True) in tx_observations, tx_observations
+    select_idx = next(
+        i for i, s in enumerate(statements) if s.startswith("SELECT MESSAGES.ID") and "MESSAGES.AUTHOR =" in s
+    )
+    assert any(s == "BEGIN IMMEDIATE" for s in statements[:select_idx]), statements[:select_idx + 1]
+
+    # 2. Both narration text AND tool display facts survive intact in both commit orders.
+    assistant_row = harness.rows("assistant")[0]
+    assert assistant_row["content_text"] == "Looking now."
+    with engine.connect() as conn:
+        [step] = tool_activity_service.response_steps(conn, session_id=session, response_ids=(assistant_row["id"],))
+    assert step["status"] == "completed"
+    assert step["started_at"] is not None
+    assert step["ended_at"] is not None
+    assert step["duration_ms"] is not None and step["duration_ms"] >= 0

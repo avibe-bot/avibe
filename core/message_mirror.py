@@ -719,6 +719,12 @@ def _persist_agent_message_attempt(
 
                     return _MirrorCommit(None, publish_omitted)
         with engine.begin() as conn:
+            if existing_row_id:
+                # Acquire SQLite's write lock before _session_row and _write_committed_row
+                # read messages.metadata_json so concurrent producer-side
+                # append_tool_result_with_display_facts / record_tool_started commits
+                # serialize via busy_timeout instead of getting clobbered.
+                reserve_write_lock(conn)
             if context.platform == "avibe":
                 # Inbox groups by the avibe session's project scope; never invent
                 # a 'channel' scope for avibe (projects are pre-created via
