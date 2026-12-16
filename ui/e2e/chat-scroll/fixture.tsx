@@ -226,6 +226,8 @@ setTurnState(params.get('running') === '1');
 let turnStateReads = 0;
 
 let loads = 0;
+/** How many times the page has reported an open to `/api/ui/chat-open`. */
+let chatOpenReports = 0;
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 const designFetch = window.fetch;
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -249,6 +251,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     serverFirstUnreadId = null;
     return json({ updated: 1, unread_counts: {}, unread_by_session: {} });
   }
+  if (url.pathname === '/api/ui/chat-open') chatOpenReports += 1;
   if (url.pathname === `${base}/turn-state`) turnStateReads += 1;
   if (url.pathname === `${base}/messages` && (init?.method ?? 'GET').toUpperCase() === 'POST') {
     // A sent message: the server's row for it, or a refusal.
@@ -332,6 +335,8 @@ declare global {
       push(text?: string, author?: 'user' | 'agent'): WorkbenchMessage;
       /** A turn starting or ending over the event stream; `/turn-state` and the bootstrap report it from then on. */
       turn(phase: 'start' | 'end'): void;
+      /** How many reports of an open the page has sent to `/api/ui/chat-open`. */
+      chatOpenReports(): number;
       /** How often the page has asked for `/turn-state` so far. */
       turnStateReads(): number;
       /** A row the conversation already has, changed over the event stream (its text replaced). */
@@ -445,6 +450,7 @@ window.__scrollLab = Object.assign(recorder, {
     } as (typeof settledGroups)[number]);
   },
   turnStateReads: () => turnStateReads,
+  chatOpenReports: () => chatOpenReports,
   turn(phase: 'start' | 'end') {
     // The server's state changes first, then it says so.
     setTurnState(phase === 'start');

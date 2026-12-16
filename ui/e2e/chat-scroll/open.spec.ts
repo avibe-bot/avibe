@@ -527,11 +527,9 @@ test('the same upward scroll right after the person\'s own wheel ends the follow
 });
 
 test('a normal open, with its pins and the late growth that follows, sends no report', async ({ page }) => {
-  const reports: string[] = [];
-  page.on('request', (request) => { if (request.url().includes('/api/ui/chat-open')) reports.push(request.url()); });
   await openLab(page, 'delay=0&images=1&count=120&activity=1&records=1&summaryDelay=250', 120);
   // The record closes 1.5 s after the last write; wait it out.
   await page.waitForTimeout(3500);
   expect(await fromBottom(page)).toBeLessThanOrEqual(1);
-  expect(reports).toEqual([]);
+  expect(await page.evaluate(() => window.__scrollLab.chatOpenReports())).toBe(0);
 });

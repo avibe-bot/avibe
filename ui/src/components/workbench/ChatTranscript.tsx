@@ -1575,7 +1575,9 @@ export const Transcript = memo(function Transcript({
     pinWhenSettledRef.current = false;
     pendingWriteScrollEndRef.current = false;
     lastInputAtRef.current = Number.NEGATIVE_INFINITY;
-    // Nothing the reader did on the previous chat is theirs on this one.
+    // Nothing the reader did on the previous chat is theirs on this one, and nothing is held for it.
+    carriedRef.current = false;
+    setHeldChips(null);
     personInputAtRef.current = Number.NEGATIVE_INFINITY;
     personScrollAtRef.current = Number.NEGATIVE_INFINITY;
     pointerHeldRef.current = 0;
