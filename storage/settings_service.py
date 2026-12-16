@@ -319,6 +319,7 @@ class SQLiteSettingsService:
         user_context: Any = None,
         baseline: SettingsState | None = None,
         mutate: Callable[[SettingsState], ChannelSettings | None] | None = None,
+        new_dm_keys: frozenset[str] = frozenset(),
     ) -> str:
         """Persist ``state``, or apply ``mutate`` to the state held under the write lock.
 
@@ -351,14 +352,31 @@ class SQLiteSettingsService:
                 state = _merge_settings_changes(current, draft, baseline)
             # IM, bind codes and import have ambient local authority for other
             # settings, but never supply the Web caller's explicit identity.
+            explicit_owner = user_context is not None and context.can_manage_access_members
             _check_bot_bindings(
-                conn, current, state,
-                explicit_owner=user_context is not None and context.can_manage_access_members,
-                snapshot=mutate is None,
-                default_room=default_room,
+                conn, current, state, explicit_owner=explicit_owner, snapshot=mutate is None, default_room=default_room,
             )
             if not context.can_manage_access_members:
                 _require_preserved_access_policy(current, state)
+            # Check all caller-supplied routes first, even on creation. Only the
+            # server may supply the default, and only for these exact inserts.
+            if new_dm_keys and (mutate is not None or explicit_owner):
+                from config.platform_registry import im_platform_ids
+
+                if mutate is None:
+                    # A Web add prepared before another writer created the user
+                    # must not overwrite that winner's membership or Agent route.
+                    for key in new_dm_keys & current.users.keys():
+                        platform, uid = _split_scoped_key(key)
+                        raise StaleScopeAgentBindingError(scope_id=make_scope_id(platform or "unknown", "user", uid))
+                inserts = (new_dm_keys & state.users.keys()) - current.users.keys()
+                handle = available_main_bot_handle(conn) if inserts else None
+                if handle:
+                    for key in inserts:
+                        if _split_scoped_key(key)[0] in im_platform_ids():
+                            state.users[key] = replace(
+                                state.users[key], custom_cwd=None, routing=RoutingSettings(bot_handle=handle),
+                            )
             now = _utc_now_iso()
             # Per-row reconcile (NOT a delete-everything rewrite): upsert each
             # managed scope's settings, then delete only the managed rows that

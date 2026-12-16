@@ -47,7 +47,7 @@ from config.v2_settings import (
     ChannelSettings,
     GuildSettings,
     UserSettings,
-    RoutingSettings,
+    SettingsState,
     _UNSET_AGENT_BINDING,
     LEGACY_ROUTING_ALIASES,
     normalize_show_message_types,
@@ -19112,7 +19112,7 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
     """Save user settings (bulk update from UI)."""
     from vibe.authorization import require_instance_role
 
-    require_instance_role(user_context, "member")
+    authority = require_instance_role(user_context, "member")
     # Keep unvalidated request candidates out of the process-wide cache.
     with contextlib.closing(SettingsStore()) as store:
         platform = payload.get("platform") or _current_platform()
@@ -19129,8 +19129,11 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
                 bound_at=up.get("bound_at", existing.bound_at if existing else ""),
                 enabled=up.get("enabled", existing.enabled if existing else True),
                 show_message_types=scope_settings.normalize_scope_message_types(up.get("show_message_types"), platform),
-                custom_cwd=up.get("custom_cwd"),
-                routing=_parse_routing(scope_settings.normalize_scope_routing(up.get("routing") or {})),
+                custom_cwd=up.get("custom_cwd", existing.custom_cwd if existing else None),
+                routing=(
+                    existing.routing if existing and "routing" not in up
+                    else _parse_routing(scope_settings.normalize_scope_routing(up.get("routing") or {}))
+                ),
                 dm_chat_id=existing.dm_chat_id if existing else "",
                 pending_bind_menu_hint=existing.pending_bind_menu_hint if existing else False,
                 _agent_name_at_load=up.get("expected_agent_name", _UNSET_AGENT_BINDING),
@@ -19139,10 +19142,14 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
         # Merge instead of replace: update existing users and add new ones,
         # but preserve users not included in the payload (e.g. concurrently bound)
         current_users = store.get_users_for_platform(platform)
-        for uid, user_settings in users.items():
-            current_users[uid] = user_settings
+        added = users.keys() - current_users.keys()
+        current_users.update(users)
         store.set_users_for_platform(platform, current_users)
-        store.save(user_context=user_context)
+        if added and user_context is not None and authority.can_manage_access_members:
+            keys = frozenset(store._user_key(uid, platform) for uid in added)
+            store.save(user_context=user_context, new_dm_keys=keys)
+        else:
+            store.save(user_context=user_context)
         return get_users(platform)
 
 
@@ -19245,43 +19252,26 @@ def auto_bind_wechat_user(user_id: str) -> dict:
     from config.v2_settings import _now_iso
 
     store = SettingsStore.get_instance()
-    platform = "wechat"
+    key = store._user_key(user_id, "wechat")
+    # Loading config can acquire its own lock. Do it before the SQLite write;
+    # a hint re-arm does not need a configured Agent directory.
+    default_cwd = None if store.is_bound_user(user_id, "wechat") else load_config().runtime.default_cwd or None
+    already_bound = is_admin = False
 
-    if store.is_bound_user(user_id, platform=platform):
-        existing = store.get_user(user_id, platform=platform)
-        if existing is None:
-            logger.warning("WeChat user %s is marked bound but missing settings", user_id)
-        else:
-            existing.pending_bind_menu_hint = True
-            store.update_user(user_id, existing, platform=platform)
-            store.save()
-            logger.info("Re-armed WeChat bind menu hint for already-bound user %s", user_id)
-        return {
-            "ok": True,
-            "already_bound": True,
-            "is_admin": bool(getattr(existing, "is_admin", False)),
-            "pending_bind_menu_hint": bool(getattr(existing, "pending_bind_menu_hint", True)),
-        }
+    def bind(state: SettingsState) -> None:
+        nonlocal already_bound, is_admin
+        user = state.users.get(key)
+        already_bound = user is not None
+        if user is None:
+            user = state.users[key] = UserSettings(
+                display_name=user_id, is_admin=not state.has_enabled_admin("wechat"),
+                bound_at=_now_iso(), custom_cwd=default_cwd,
+            )
+        is_admin = user.is_admin
+        user.pending_bind_menu_hint = True
 
-    config = load_config()
-    is_admin = not store.has_enabled_admin(platform=platform)
-    user = UserSettings(
-        display_name=user_id,
-        is_admin=is_admin,
-        bound_at=_now_iso(),
-        enabled=True,
-        custom_cwd=config.runtime.default_cwd or None,
-        routing=RoutingSettings(),
-        pending_bind_menu_hint=True,
-    )
-
-    current_users = store.get_users_for_platform(platform)
-    current_users[user_id] = user
-    store.set_users_for_platform(platform, current_users)
-    store.save()
-
-    logger.info("Auto-bound WeChat user %s (admin=%s)", user_id, is_admin)
-    return {"ok": True, "already_bound": False, "is_admin": is_admin, "pending_bind_menu_hint": True}
+    store.apply(bind, new_dm_key=key)
+    return {"ok": True, "already_bound": already_bound, "is_admin": is_admin, "pending_bind_menu_hint": True}
 
 
 # ---------------------------------------------------------------------------

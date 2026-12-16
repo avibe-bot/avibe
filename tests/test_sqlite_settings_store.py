@@ -498,8 +498,8 @@ def test_settings_save_does_not_absorb_a_newer_external_revision(
     external = SQLiteSettingsService(tmp_path / "vibe.sqlite")
     original_save = store._service.save_state
 
-    def save_then_race(state: SettingsState, *, user_context=None, baseline=None) -> str:
-        committed_revision = original_save(state, user_context=user_context, baseline=baseline)
+    def save_then_race(state: SettingsState, **kwargs) -> str:
+        committed_revision = original_save(state, **kwargs)
         external.save_state(
             SettingsState(
                 channels={
