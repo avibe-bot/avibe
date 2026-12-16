@@ -1915,4 +1915,16 @@ scenarios:
     supporting_tests:
       - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 offers Android the authenticator and recovery paths without a passkey action
       - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 gives Android passkey-only and enrollment accounts a way to continue
+  - id: AUTH-SETUP-948
+    name: iOS sign-in resumes the same account session after an accepted credential submission
+    status: covered
+    kind: recovery
+    layer: scenario
+    surface: mobile
+    backend: ios
+    test: ios/AvibeTests/MobileAuthTransportIntegrationTests.swift::testAcceptedCredentialsResumeWithOnlyOneSessionReadPerRetry
+    supporting_tests:
+      - ios/AvibeTests/MobileAuthTransportIntegrationTests.swift::testBundledRecoveryRetryKeepsTheChallengeWhenProofNeverReachesTheStore
+      - ios/AvibeTests/MobileAuthTransportIntegrationTests.swift::testReadbackRoutesOnlyTheBoundAccountsServerStage
+    notes: The loopback server records credential writes and session reads, and the bundled WebView exercises the recovery form with the real native bridge.
 next_priority: []
