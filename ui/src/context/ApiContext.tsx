@@ -23,12 +23,48 @@ import type { SettingsApi } from '../lib/apiClient/domains/settingsApi';
 import type { ShowPagesApi } from '../lib/apiClient/domains/showPagesApi';
 import type { SystemApi } from '../lib/apiClient/domains/systemApi';
 import type { VaultApi } from '../lib/apiClient/domains/vaultApi';
-import { createLazyApiDomain } from '../lib/apiClient/lazyDomain';
-import { createApiTransport } from '../lib/apiClient/transport';
+import { createLazyApiDomain, type LazyApiDomainOptions } from '../lib/apiClient/lazyDomain';
+import { createApiTransport, type ApiTransport } from '../lib/apiClient/transport';
 import type { WorkbenchEventHandlers } from '../lib/apiClient/types';
 import { createWorkbenchEventsController } from '../lib/apiClient/workbenchEvents';
+import { isChunkLoadError } from '../lib/chunkLoadError';
+import { reportNativePageReloadReason } from '../lib/native';
 import { useLatestRef } from '../lib/useLatestRef';
 import { useToast } from './ToastContext';
+
+const API_CHUNK_LOAD_TOAST_KEY = 'api-chunk-load';
+const API_CHUNK_LOAD_TOAST_DEDUPE_MS = 4000;
+
+function createLazyDomainErrorOptions(
+  showToast: ReturnType<typeof useToast>['showToast'],
+  tRef: ApiTransport['tRef'],
+): LazyApiDomainOptions {
+  let lastChunkLoadToastAt = Number.NEGATIVE_INFINITY;
+  return {
+    onLoadError: (error: unknown): unknown => {
+      if (!isChunkLoadError(error)) return undefined;
+      console.error('[API] Failed to load API module chunk', error);
+      const message = tRef.current('errorBoundary.chunkLoadBody');
+      const now = Date.now();
+      if (now - lastChunkLoadToastAt >= API_CHUNK_LOAD_TOAST_DEDUPE_MS) {
+        lastChunkLoadToastAt = now;
+        showToast(
+          message,
+          'error',
+          {
+            label: tRef.current('errorBoundary.reload'),
+            onClick: () => {
+              reportNativePageReloadReason('error_reload');
+              window.location.reload();
+            },
+          },
+          { replaceKey: API_CHUNK_LOAD_TOAST_KEY },
+        );
+      }
+      return new Error(message, { cause: error });
+    },
+  };
+}
 
 export { ApiError, INBOX_READ_CACHE_TTL_MS } from '../lib/apiClient/transport';
 export type * from '../lib/apiClient/types';
@@ -317,11 +353,14 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     emitLocalSessionActivity = workbenchEvents.emitLocalSessionActivity;
 
+    const lazyDomainOptions = createLazyDomainErrorOptions(showToast, transport.tRef);
+
     const agentActivityQueue = createAgentActivityConfigMutationQueue();
     const lazySettings = createLazyApiDomain<Omit<SettingsApi, keyof InitialSettingsApi>>(
       () => import('../lib/apiClient/domains/settingsApi').then((m) =>
         m.createSettingsApi(transport, { queueAgentActivity: false })),
       SETTINGS_DEFERRED_METHODS,
+      lazyDomainOptions,
     );
 
     const value: ApiContextType = {
@@ -336,15 +375,18 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         () => import('../lib/apiClient/domains/systemApi').then((m) =>
           m.createSystemApi({ transport, readAuthSession: workbenchEvents.readAuthSession })),
         SYSTEM_DEFERRED_METHODS,
+        lazyDomainOptions,
       ),
       ...createInitialSystemApi({ transport, readAuthSession: workbenchEvents.readAuthSession }),
       ...createLazyApiDomain<ShowPagesApi>(
         () => import('../lib/apiClient/domains/showPagesApi').then((m) => m.createShowPagesApi(transport)),
         SHOW_PAGES_DEFERRED_METHODS,
+        lazyDomainOptions,
       ),
       ...createLazyApiDomain<Omit<ModelsApi, keyof InitialModelsApi>>(
         () => import('../lib/apiClient/domains/modelsApi').then((m) => m.createModelsApi(transport)),
         MODELS_DEFERRED_METHODS,
+        lazyDomainOptions,
       ),
       ...createInitialModelsApi(transport),
       ...createProjectsApi(transport),
@@ -352,16 +394,19 @@ export const ApiProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...createLazyApiDomain<Omit<BotsAgentsApi, keyof InitialBotsAgentsApi>>(
         () => import('../lib/apiClient/domains/botsAgentsApi').then((m) => m.createBotsAgentsApi(transport)),
         BOTS_AGENTS_DEFERRED_METHODS,
+        lazyDomainOptions,
       ),
       ...createInitialBotsAgentsApi(transport),
       ...createLazyApiDomain<Omit<VaultApi, keyof InitialVaultApi>>(
         () => import('../lib/apiClient/domains/vaultApi').then((m) => m.createVaultApi(transport)),
         VAULT_DEFERRED_METHODS,
+        lazyDomainOptions,
       ),
       ...createInitialVaultApi(transport),
       ...createLazyApiDomain<HarnessApi>(
         () => import('../lib/apiClient/domains/harnessApi').then((m) => m.createHarnessApi(transport)),
         HARNESS_DEFERRED_METHODS,
+        lazyDomainOptions,
       ),
       connectWorkbenchEvents: workbenchEvents.connectWorkbenchEvents,
     };

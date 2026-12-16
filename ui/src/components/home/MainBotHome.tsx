@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ChevronRight } from 'lucide-react';
+import { AlertTriangle, ChevronRight, Loader2, RotateCw } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import { useBots } from '../../context/BotsContext';
@@ -11,6 +11,8 @@ import { useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext
 import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
 import { MAIN_BOT_SESSION_ID, botSessionPath } from '../../lib/bots';
+import { isChunkLoadError } from '../../lib/chunkLoadError';
+import { reportNativePageReloadReason } from '../../lib/native';
 import { sortProjectsByRecent } from '../../lib/projectOrder';
 import { useRouteSurfaceActive } from '../../lib/routeSurfaceActivity';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
@@ -27,6 +29,55 @@ import { HomeLayout } from './HomeLayout';
 import { useMainBotRoute, useNoModel } from './useMainBot';
 
 const MAIN_BOT_PATH = botSessionPath({ session_id: MAIN_BOT_SESSION_ID });
+
+/**
+ * Compact inline reload card shown in place of `LazyHomeGuide` when its chunk fails to load
+ * (ui/design: home/guide-chunk-load/*). Matches `ErrorFallback` and browser ES module-map
+ * semantics: Reload is the single primary action.
+ */
+export function HomeGuideChunkLoadFallback() {
+  const { t } = useTranslation();
+  const [reloading, setReloading] = useState(false);
+  const reload = () => {
+    if (reloading) return;
+    setReloading(true);
+    reportNativePageReloadReason('error_reload');
+    window.location.reload();
+  };
+  return (
+    <div
+      role="alert"
+      className="flex w-full flex-col gap-3 rounded-2xl border border-gold/40 bg-surface px-4 py-3 shadow-elevation-0 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex min-w-0 items-start gap-3">
+        <span
+          className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-lg bg-gold-soft text-gold-ink"
+          aria-hidden="true"
+        >
+          <AlertTriangle className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-semibold text-foreground">{t('errorBoundary.chunkLoadTitle')}</p>
+          <p className="mt-0.5 text-xs text-muted">{t('errorBoundary.chunkLoadBody')}</p>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center pl-11 sm:pl-0">
+        <Button
+          type="button"
+          size="sm"
+          variant="brand"
+          className="gap-1.5"
+          onClick={reload}
+          disabled={reloading}
+          aria-busy={reloading}
+        >
+          {reloading ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCw className="size-3.5" />}
+          {t(reloading ? 'errorBoundary.reloading' : 'errorBoundary.reload')}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 /**
  * The Owner's home (ui/design: home/home/a-new-desktop … c-ready-phone; unavailable:
@@ -197,7 +248,13 @@ export function MainBotHome() {
   return (
     <HomeLayout>
       <HomeGreeting bot={mainBot} name={name} introduce={noModel} />
-      <ErrorBoundary variant="inline" onError={LazyHomeGuide.reset} fallback={() => null}>
+      <ErrorBoundary
+        variant="inline"
+        onError={LazyHomeGuide.reset}
+        fallback={({ error: caught }) => (
+          isChunkLoadError(caught) ? <HomeGuideChunkLoadFallback /> : null
+        )}
+      >
         <Suspense fallback={null}>
           <LazyHomeGuide owner noModel={noModel} name={name} onAsk={(ask) => composerRef.current?.setDraft(ask)} />
         </Suspense>

@@ -1,5 +1,14 @@
 export type AsyncApiMethod = (...args: never[]) => Promise<unknown>;
 
+export type LazyApiDomainOptions = {
+  /**
+   * Called once per failed dynamic `load()` attempt (shared across concurrent
+   * callers awaiting the same in-flight load). Return a replacement error to
+   * normalize what callers receive, or `undefined` to rethrow the original error.
+   */
+  onLoadError?: (error: unknown) => unknown;
+};
+
 /**
  * Builds an object with real own async methods that dynamically load their domain
  * module on the first call. Requiring a `Record<keyof T, true>` map makes missing
@@ -8,6 +17,7 @@ export type AsyncApiMethod = (...args: never[]) => Promise<unknown>;
 export function createLazyApiDomain<T extends Record<string, AsyncApiMethod>>(
   load: () => Promise<T>,
   methods: Record<keyof T, true>,
+  options?: LazyApiDomainOptions,
 ): T {
   let loaded: T | null = null;
   let pending: Promise<T> | null = null;
@@ -21,7 +31,8 @@ export function createLazyApiDomain<T extends Record<string, AsyncApiMethod>>(
         },
         (error) => {
           pending = null;
-          throw error;
+          const mapped = options?.onLoadError?.(error);
+          throw mapped === undefined ? error : mapped;
         },
       );
     }
