@@ -1,6 +1,7 @@
 import { ArrowLeft } from 'lucide-react';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
+import { isAndroidCompatibility } from '@/lib/native';
 
 import { Button } from '../ui/button';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
@@ -51,7 +52,7 @@ function BubbleSkeleton({ side, width, lines }: BubbleShape) {
         )}
         <div
           className={clsx(
-            'flex w-full flex-col rounded-2xl border border-transparent bg-foreground/[0.04] px-3.5 py-2.5 text-[14px] leading-[1.6]',
+            'chat-skeleton-bubble flex w-full flex-col rounded-2xl border border-transparent bg-foreground/[0.04] px-3.5 py-2.5 text-[14px] leading-[1.6]',
             side === 'user' ? 'rounded-tr-md' : 'rounded-tl-md',
           )}
         >
@@ -75,7 +76,10 @@ function BubbleSkeleton({ side, width, lines }: BubbleShape) {
 export function TranscriptSkeleton({ older = false }: { older?: boolean }) {
   const { t } = useTranslation();
   return (
-    <SkeletonShimmer label={t('common.loading')} className="flex w-full flex-col gap-3">
+    <SkeletonShimmer label={t('common.loading')} className={clsx(
+      'flex w-full flex-col gap-3',
+      isAndroidCompatibility() && 'android-compat-chat-skeleton',
+    )}>
       {(older ? OLDER : OPENING).map((bubble, index) => (
         <BubbleSkeleton key={index} {...bubble} />
       ))}
@@ -93,7 +97,10 @@ export function ChatPageSkeleton({ onBack }: { onBack: () => void }) {
     // fills exactly the same box.
     <div
       data-chat-skeleton="page"
-      className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
+      className={clsx(
+        'fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent',
+        isAndroidCompatibility() && 'android-compat-chat-skeleton',
+      )}
     >
       {/* The header bar as ChatHeaderBar draws it: the way back, and the title's place. */}
       <div className="h-[calc(2.75rem+env(safe-area-inset-top))] shrink-0 border-b border-border bg-background/92 px-4 pt-[env(safe-area-inset-top)] backdrop-blur md:h-auto md:bg-surface/70 md:px-8 md:py-2.5 md:pt-2.5">

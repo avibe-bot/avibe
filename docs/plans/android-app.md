@@ -168,8 +168,12 @@ shows a native skeleton and top progress line during the initial instance
 load. An avatar sits at the trailing edge of the Workbench header and opens
 the native account page, which includes Switch instance. The instance uses a
 software layer to avoid stale tiles observed with hardware composition in the
-API 35 fixture. Voice, haptics, and local unread notifications in this mode
-are outside this step.
+API 35 fixture. A voice-only bridge is installed on the committed instance
+main frame through the origin-scoped message listener. It uses the same native
+PCM recorder as the full-capability path. The Workbench bundle discovers it
+when it becomes ready, so compatibility voice requires both the APK and an
+updated instance. Haptics and local unread notifications still require the
+full-capability path.
 
 This Android onboarding slice
 shows email and password sign-in. It omits provider and primary passkey

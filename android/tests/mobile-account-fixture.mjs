@@ -25,6 +25,7 @@ const storedCookie = (name, value, age = 3600) => `${name}=${value}; HttpOnly; S
 const failAfterCallback = process.argv.includes('--fail-first-discovery');
 const compatibilityChat = process.argv.includes('--compat-chat');
 const compatibilityVoice = process.argv.includes('--compat-voice');
+const compatibilityVisual = process.argv.includes('--compat-visual');
 const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
 const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
 const failSecondFactor = new Set(['totp', 'recovery']);
@@ -170,6 +171,14 @@ if (process.argv.includes('--workbench')) {
     };
     const session = sessions.get(sessionKeyFor(req));
     if (compatibilityChat && verified(req, session)) {
+      if (compatibilityVisual && path === '/api/bots') {
+        return json({ ok: true, bots: [
+          { handle: 'main', display_name: 'Vibey', avatar: { kind: 'mascot' }, role: 'Main Bot',
+            agent_name: 'main', session_id: 'ses_main', builtin: true },
+          { handle: 'review', display_name: 'Review Bot', avatar: null, role: 'Review Bot',
+            agent_name: 'main', session_id: 'ses_review', builtin: false },
+        ] });
+      }
       if (compatibilityVoice && path === '/api/asr/status') {
         return json({ available: true, consent: 'granted', app_hold: true });
       }
@@ -228,22 +237,27 @@ if (process.argv.includes('--workbench')) {
         }, 250);
         return;
       }
-      if (path.includes('/ses_main') && req.method === 'GET') {
+      const chatId = /\/(ses_main|ses_review|ses_fresh)(?:\/|$)/.exec(path)?.[1];
+      if (chatId && req.method === 'GET') {
+        const active = chatId === 'ses_main' ? chatSession : { ...chatSession, id: chatId, title: 'Fixture chat' };
         const read = path.split('/').pop();
-        if (read === 'ses_main') return json({ ok: true, session: chatSession });
-        if (read === 'bootstrap') return json({
-          session: chatSession, capabilities: { can_chat: true }, config: config('en'),
-          agents: [{ name: 'main', backend: 'codex', enabled: true }], default_agent_name: 'main',
-          unread_count: 0, first_unread_message_id: null,
-          messages: person.messages, queued: [], draft: { text: '', updated_at: null },
-          next_after_id: null, next_before_id: null, turn_state: turnState,
-        });
+        if (read === active.id && !path.startsWith('/chat/')) return json({ ok: true, session: active });
+        if (read === 'bootstrap') {
+          if (compatibilityVisual && chatId === 'ses_fresh') await new Promise((resolve) => setTimeout(resolve, 9500));
+          return json({
+            session: active, capabilities: { can_chat: true }, config: config('en'),
+            agents: [{ name: 'main', backend: 'codex', enabled: true }], default_agent_name: 'main',
+            unread_count: 0, first_unread_message_id: null,
+            messages: person.messages, queued: [], draft: { text: '', updated_at: null },
+            next_after_id: null, next_before_id: null, turn_state: turnState,
+          });
+        }
         if (read === 'messages') return json({ messages: person.messages, next_after_id: null, next_before_id: null });
         if (read === 'turn-state') return json(turnState);
         if (read === 'activity') return json({ groups: [] });
         if (read === 'queue') return json({ queued: [] });
       }
-      if (path === '/chat/ses_main' && req.method === 'GET') {
+      if (chatId && path === `/chat/${chatId}` && req.method === 'GET') {
         return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
       }
     }
