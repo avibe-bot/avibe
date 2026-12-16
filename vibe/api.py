@@ -82,6 +82,7 @@ from vibe.desktop_backends import (
     DesktopBackendError,
     desktop_backend_toolchain,
     install_desktop_backend,
+    private_opencode_version,
     is_desktop_backend_path,
 )
 from vibe.desktop_runtime import is_private_desktop_runtime_path
@@ -11115,22 +11116,6 @@ def _native_vendor_install_target(name: str) -> str | None:
     return str(target) if target is not None else None
 
 
-def _private_opencode_version(selected: str) -> str | None:
-    # A private release retains its package even when its binary is damaged.
-    for parent in Path(selected).parents:
-        if parent.name == "node_modules" and is_desktop_backend_path(str(parent)):
-            for package, major in (("opencode-ai", "1"), ("@opencode/cli", "2")):
-                try:
-                    manifest = json.loads((parent / package / "package.json").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if isinstance(manifest, dict) and manifest.get("name") == package:
-                    version = manifest.get("version")
-                    if isinstance(version, str) and re.fullmatch(major + r"\.\d+\.\d+", version):
-                        return version
-    return None
-
-
 def _install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool.
 
@@ -11234,7 +11219,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
         private = _owned_path(is_desktop_backend_path)
         if private:
             if not current:
-                current = _private_opencode_version(private)
+                current = private_opencode_version(private)
                 if not current or (version and version[0] != current[0]):
                     return _cli_repair_refusal(name)
             if not version:
@@ -15256,6 +15241,27 @@ def _fetch_latest_version(name: str) -> str | None:
     if not isinstance(raw, str):
         return None
     return raw.lstrip("v").strip() or None
+
+
+def opencode_auto_update_target(runtime: dict) -> str | None:
+    """Choose a release independently of the manual major upgrade offer."""
+    current = runtime.get("current_version")
+    if runtime.get("status") == "broken":
+        selected = runtime.get("resolved_path")
+        if not selected:
+            return None
+        if is_desktop_backend_path(selected):
+            return private_opencode_version(selected)
+        source = identify_repair_source("opencode", selected)
+        if not source or source.kind != "npm":
+            return None
+        return _cached_latest("opencode-v1" if source.package == "opencode-ai" else "opencode")
+    if not current or not current.startswith(("1.", "2.")):
+        return None
+    latest = _cached_latest("opencode-v1") if current.startswith("1.") else runtime.get("latest_version")
+    if latest and latest.startswith(current[0] + ".") and _compare_versions(current, latest):
+        return latest
+    return None
 
 
 def _cached_latest(name: str) -> str | None:

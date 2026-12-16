@@ -1818,6 +1818,21 @@ def _installed_package_version(package_dir: Path, expected_package: str) -> str:
     return version
 
 
+def private_opencode_version(selected: str) -> str | None:
+    """Recover a damaged launcher's release from its own private npm tree."""
+    for parent in Path(selected).parents:
+        if parent.name != "node_modules" or not is_desktop_backend_path(parent):
+            continue
+        for spec, major in ((_OPENCODE_V1, "1"), (BACKEND_SPECS["opencode"], "2")):
+            try:
+                version = _installed_package_version(parent / spec.package, spec.package)
+            except DesktopBackendError:
+                continue
+            if re.fullmatch(major + r"\.\d+\.\d+", version):
+                return version
+    return None
+
+
 def _installed_native_executable(
     backend: str,
     spec: DesktopBackendSpec,

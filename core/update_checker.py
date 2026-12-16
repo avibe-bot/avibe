@@ -695,16 +695,14 @@ class UpdateChecker:
                     and runtime.get("auto_update_supported", True)
                     and runtime.get("auto_update")
                     and runtime.get("installed")
-                    and (broken or runtime.get("has_update"))
-                    and latest
                 ):
                     continue
-                if backend == "opencode" and not broken:
-                    current = runtime.get("current_version") or ""
-                    if current.startswith("1.") and not latest.startswith("1."):
-                        latest = await asyncio.to_thread(api._cached_latest, "opencode-v1")
-                    if not latest or current.split(".")[0] != latest.split(".")[0] or not api._compare_versions(current, latest):
-                        continue
+                if backend == "opencode":
+                    latest = await asyncio.to_thread(api.opencode_auto_update_target, runtime)
+                elif not broken and not runtime.get("has_update"):
+                    continue
+                if not latest:
+                    continue
                 if not broken and not await asyncio.to_thread(self._backend_release_settled, backend, latest):
                     continue
                 attempt = self.state.backend_auto_update_attempts.get(backend)
@@ -743,7 +741,7 @@ class UpdateChecker:
                     logger.info("Backend %s %s deferred: another install is running", backend, action)
                 elif not result.get("ok"):
                     logger.warning("Backend %s %s failed: %s", backend, action, result.get("install_failure") or result.get("message"))
-                elif (await asyncio.to_thread(api.get_backend_runtime, backend)).get("has_update"):
+                elif backend != "opencode" and (await asyncio.to_thread(api.get_backend_runtime, backend)).get("has_update"):
                     logger.info("Backend %s installer left it behind %s; retrying on a later check", backend, latest)
                 else:
                     logger.info("Backend %s %s succeeded", backend, action)
