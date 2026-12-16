@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from sqlalchemy import select
@@ -24,8 +25,14 @@ from storage.settings_service import make_scope_id
 logger = logging.getLogger(__name__)
 
 
+# Bot attachments appear in an unquoted file list. Keep only a bounded media
+# type, never client-supplied prose or parameters from the IM document.
+_MIME_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}"
+_BOT_MIME = re.compile(rf"{_MIME_NAME}/{_MIME_NAME}")
+
+
 def register_im_files(
-    conn: Connection, session_id: str, scope_id: str | None, files: list[FileAttachment]
+    conn: Connection, session_id: str, scope_id: str | None, files: list[FileAttachment], *, for_bot: bool = False
 ) -> list[dict[str, Any]]:
     refs = []
     for file in files:
@@ -34,7 +41,12 @@ def register_im_files(
         # Vibey lists files in a system block. Neither field can start a new line.
         if str(file.local_path).splitlines() != [str(file.local_path)]:
             raise ValueError("Invalid IM attachment path")
-        mime = " ".join((file.mimetype or "").splitlines())
+        if for_bot:
+            mime = (file.mimetype or "").partition(";")[0].strip(" \t")
+            if not _BOT_MIME.fullmatch(mime):
+                mime = "application/octet-stream"
+        else:
+            mime = " ".join((file.mimetype or "").splitlines())
         token = media_service.register(
             conn, scope_id=scope_id, session_id=session_id, kind="image" if mime.startswith("image/") else "file",
             source="im_inbound", local_path=file.local_path, file_name=file.name, content_type=mime,
@@ -77,7 +89,7 @@ def reserve_bot_input(
         if not _still_bound(conn, context, handle) or not visible_bot_session_agent_id(conn, session_id):
             logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
             return None
-        refs = register_im_files(conn, session_id, None, files)
+        refs = register_im_files(conn, session_id, None, files, for_bot=True)
         row = admit_bot_im_input(conn, context, session_id=session_id, sender_name=sender_name,
                                  text=text, attachments=refs, delivery_id=delivery_id).delivery
         if row["id"] != delivery_id:
