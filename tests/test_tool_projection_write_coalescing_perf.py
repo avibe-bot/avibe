@@ -918,11 +918,14 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
     monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
 
     loop = asyncio.get_running_loop()
+    loop_tid = threading.get_ident()
     release_tool = asyncio.Event()
-    producer_entered_commit = threading.Event()
-    producer_committed = threading.Event()
+    entered_append = threading.Event()
+    tool_result_committed = asyncio.Event()
     tx_observations: list[tuple[str, bool]] = []
+    order_observations: list[tuple[bool, bool, bool, bool]] = []
     statements: list[str] = []
+    recorded_durations: list[int | None] = []
 
     async def run_tool(_args, _ctx):
         if ordering == "narration_first":
@@ -939,22 +942,29 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
     )
     harness.controller.im_client.formatter = AvibeFormatter()
 
-    orig_commit = harness.agent.store._store._commit
+    orig_append_tool_result = harness.agent.store._store.append_tool_result
 
-    def observed_commit(work):
-        producer_entered_commit.set()
-        res = orig_commit(work)
-        producer_committed.set()
-        return res
+    async def observed_append_tool_result(*args, **kwargs):
+        entered_append.set()
+        row = await orig_append_tool_result(*args, **kwargs)
+        with engine.connect() as c:
+            recorded_durations.append(
+                c.exec_driver_sql(
+                    "SELECT json_extract(metadata_json, '$.tool_projection.calls.demo.duration_ms') "
+                    "FROM messages WHERE type = 'assistant'"
+                ).scalar()
+            )
+        tool_result_committed.set()
+        return row
 
-    monkeypatch.setattr(harness.agent.store._store, "_commit", observed_commit)
+    monkeypatch.setattr(harness.agent.store._store, "append_tool_result", observed_append_tool_result)
 
     orig_emit_narration = harness.agent._emit_narration
 
     async def delayed_narration(run, row_id):
         if ordering == "tool_result_first":
-            # Let the tool result + display facts commit right before narration opens its tx.
-            await asyncio.to_thread(producer_committed.wait, 5)
+            # Wait specifically for append_tool_result (not consume_input / append_response) to commit.
+            await asyncio.wait_for(tool_result_committed.wait(), timeout=5)
         await orig_emit_narration(run, row_id)
 
     monkeypatch.setattr(harness.agent, "_emit_narration", delayed_narration)
@@ -971,12 +981,15 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
         elif not saw_narration_update and norm.startswith("UPDATE MESSAGES SET") and "CONTENT_JSON" in norm and "METADATA_JSON" in norm:
             saw_narration_update = True
             tx_observations.append(("update", in_tx))
-            if ordering == "narration_first":
-                # Release the producer tool while narration holds BEGIN IMMEDIATE; wait
-                # until producer enters _commit (blocked on busy_timeout, NOT committed yet).
-                producer_entered_commit.clear()
-                loop.call_soon_threadsafe(release_tool.set)
-                producer_entered_commit.wait(2.0)
+            loop.call_soon_threadsafe(release_tool.set)
+            order_observations.append(
+                (
+                    threading.get_ident() != loop_tid,
+                    in_tx,
+                    entered_append.wait(2.0),
+                    tool_result_committed.is_set(),
+                )
+            )
 
     event.listen(engine, "before_cursor_execute", before_exec)
     try:
@@ -989,6 +1002,7 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
     #    both SELECT and UPDATE (pre-fix in_transaction was False at SELECT/UPDATE).
     assert ("select", True) in tx_observations, tx_observations
     assert ("update", True) in tx_observations, tx_observations
+    assert order_observations == [(True, True, True, ordering == "tool_result_first")], order_observations
     select_idx = next(
         i for i, s in enumerate(statements) if s.startswith("SELECT MESSAGES.ID") and "MESSAGES.AUTHOR =" in s
     )
@@ -1002,4 +1016,76 @@ async def test_narration_write_committed_row_reserves_write_lock_and_preserves_t
     assert step["status"] == "completed"
     assert step["started_at"] is not None
     assert step["ended_at"] is not None
-    assert step["duration_ms"] is not None and step["duration_ms"] >= 0
+    assert step["duration_ms"] is not None and recorded_durations == [step["duration_ms"]]
+
+
+async def test_final_reply_with_file_link_does_not_hold_write_lock_during_first_media_resolve(
+    shared_engine, session, tmp_path, published, monkeypatch
+):
+    """P2 regression: ``_persist_agent_message_attempt(existing_row_id=...)`` must acquire
+    ``reserve_write_lock(conn)`` right before ``_write_committed_row`` — AFTER
+    ``rewrite_agent_media``'s first filesystem ``Path.resolve()`` — so a final reply
+    with a ``file://`` link never holds SQLite's write lock across filesystem I/O."""
+    from contextlib import closing
+    from pathlib import Path
+    import sqlite3
+    import threading
+
+    from core import message_mirror, workbench_media
+
+    engine = shared_engine
+    original_attempt = message_mirror._persist_agent_message_attempt
+    worker = threading.local()
+
+    def track_attempt(ctx, canonical_type, body, **kw):
+        worker.row = kw.get("existing_row_id")
+        worker.kind = canonical_type
+        return original_attempt(ctx, canonical_type, body, **kw)
+
+    monkeypatch.setattr(message_mirror, "_persist_agent_message_attempt", track_attempt)
+
+    report = tmp_path / "report.txt"
+    report.write_text("fixture only")
+    body = f"[report]({report.as_uri()})"
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(body))]])
+
+    loop_tid = threading.get_ident()
+    observations: list[tuple[str, bool, bool, bool, str]] = []
+    orig_rewrite = workbench_media.rewrite_agent_media
+
+    def track_rewrite(conn, **kw):
+        worker.connection = conn
+        try:
+            return orig_rewrite(conn, **kw)
+        finally:
+            worker.connection = None
+
+    monkeypatch.setattr(workbench_media, "rewrite_agent_media", track_rewrite)
+
+    orig_resolve = Path.resolve
+    db_path = Path(engine.url.database).resolve(strict=True)
+
+    def probe_resolve(self, *args, **kwargs):
+        conn = getattr(worker, "connection", None)
+        if self == report and conn is not None and not observations:
+            owns_tx = bool(conn.connection.driver_connection.in_transaction)
+            with closing(sqlite3.connect(str(db_path), timeout=0)) as other:
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    other.rollback()
+                    lock_result = "acquired"
+                except sqlite3.OperationalError as exc:
+                    lock_result = str(exc)
+            observations.append(
+                (worker.kind, bool(worker.row), threading.get_ident() != loop_tid, owns_tx, lock_result)
+            )
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", probe_resolve)
+
+    await asyncio.wait_for(harness.agent.handle_message(harness.request("check")), timeout=10)
+
+    assert len(observations) == 1, observations
+    assert observations[0][1:3] == (True, True), observations
+    assert observations[0][3:] == (False, "acquired"), observations
+    assert "/api/media/" in harness.rows("result")[0]["content_text"]
