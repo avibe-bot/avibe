@@ -1,7 +1,9 @@
 import { defineBackground } from 'wxt/utils/define-background';
-import { fixtureOrigin } from '../config';
+import { encryptedFixture, fixtureOrigin } from '../config';
+import { LinkController } from '../lib/link-controller';
 import { FixtureController } from '../lib/controller';
 
 export default defineBackground(() => {
-  if (fixtureOrigin) new FixtureController(fixtureOrigin).start();
+  if (encryptedFixture) new LinkController(encryptedFixture, encryptedFixture.pageOrigin).start();
+  else if (fixtureOrigin) new FixtureController(fixtureOrigin).start();
 });

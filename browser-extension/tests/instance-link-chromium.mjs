@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, X509Certificate } from 'node:crypto';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { chromium, expect } from '@playwright/test';
+
+const { AVIBE_LINK_FIXTURE_ACCOUNT_ORIGIN: account, AVIBE_LINK_FIXTURE_INSTANCE_ORIGIN: instance,
+  AVIBE_LINK_FIXTURE_PAGE_ORIGIN: site, AVIBE_LINK_FIXTURE_TLS_CERT: pem,
+  AVIBE_LINK_FIXTURE_CONTROL: controlKey, AVIBE_LINK_FIXTURE_TMP: scratch,
+  AVIBE_LINK_FIXTURE_DIALOG_CHECK: dialogCheck, AVIBE_LINK_FIXTURE_EVIDENCE: evidence,
+  AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: snapshotMode } = process.env;
+assert.ok(account && instance && site && pem && controlKey && scratch);
+if (process.platform === 'darwin') assert.ok(dialogCheck, 'Set a macOS system dialog check before starting Chromium');
+const checkDialogs = () => {
+  if (dialogCheck) assert.equal(execFileSync(dialogCheck, [], { encoding: 'utf8' }).trim(), '0', 'System authorization dialog detected');
+};
+checkDialogs();
+const cert = readFileSync(pem);
+const publicKey = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
+const trust = createHash('sha256').update(publicKey).digest('base64');
+const extension = join(import.meta.dirname, '../.output/encrypted-fixture/chrome-mv3');
+const profile = join(scratch, 'chromium-profile');
+const flags = ['--use-mock-keychain', '--password-store=basic'];
+const browser = await chromium.launchPersistentContext(profile, {
+  channel: 'chromium', headless: true, locale: 'en-US',
+  args: [...flags, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
+    `--ignore-certificate-errors-spki-list=${trust}`, '--disable-background-networking', '--disable-sync', '--no-proxy-server',
+    '--host-resolver-rules=MAP *.fixture.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+});
+let dialogFailure;
+const dialogTimer = setInterval(() => {
+  try { checkDialogs(); }
+  catch (error) { dialogFailure = error; void browser.close(); }
+}, 500);
+try {
+  if (process.platform === 'darwin') {
+    const processes = execFileSync('/bin/ps', ['-axww', '-o', 'command='], { encoding: 'utf8' });
+    const browserProcess = processes.split('\n').find((line) => line.includes(`--user-data-dir=${profile}`) && line.includes(`--load-extension=${extension}`));
+    assert.ok(browserProcess && flags.every((flag) => browserProcess.split(/\s+/).includes(flag)), 'Missing live Chromium isolation flags');
+    console.log('Chromium process arguments verified');
+  }
+  checkDialogs();
+  const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+  const extensionOrigin = `chrome-extension://${new URL(worker.url()).host}`;
+  const api = await (await import('playwright')).request.newContext({ ignoreHTTPSErrors: true });
+  async function control(body = {}) {
+    const response = await api.post(account + '/fixture/control', { headers: { 'X-Fixture-Control': controlKey }, data: body });
+    assert.equal(response.status(), 200, 'Fixture control request failed');
+    return response.json();
+  }
+  await control({ origin: extensionOrigin });
+  const channelUrl = account + '/api/device/v1/browser/connection';
+  for (const headers of [
+    { Origin: `chrome-extension://${'a'.repeat(32)}` },
+    { Origin: extensionOrigin, Cookie: '__Host-vibe_remote_session=synthetic-lax' },
+    { Origin: extensionOrigin, Authorization: 'Bearer synthetic-denied' },
+  ]) assert.equal((await api.get(channelUrl, { headers })).status(), 403);
+  const page = browser.pages()[0] ?? await browser.newPage();
+  await page.goto(instance + '/fixture/seed');
+  assert.deepEqual((await browser.cookies(instance)).map(({ name }) => name).sort(), ['__Host-vibe_remote_session', 'fixture_cross_site']);
+  await page.goto(site + '/fixture/page');
+  await page.bringToFront();
+  const popupUrl = extensionOrigin + '/popup.html';
+  const opened = browser.waitForEvent('page');
+  await worker.evaluate((url) => chrome.windows.create({ url, type: 'popup', width: 380, height: 600 }), popupUrl);
+  const popup = await opened;
+  await popup.waitForURL(popupUrl);
+  popup.on('pageerror', (error) => console.error('Popup error:', error.message));
+  await popup.getByRole('button', { name: 'Sign in to Avibe' }).click();
+  await expect(popup.getByText('Local café')).toBeVisible();
+  assert.equal((await control()).gets, 0, 'Directory browsing must not connect without confirmation');
+  await popup.getByRole('button', { name: 'Connect selected (1)' }).click();
+  await expect.poll(async () => (await control()).connections, { timeout: 20_000 }).toBe(1);
+  await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
+  console.log('Signed manifest, Noise handshake, and authenticated link passed');
+  async function accept() {
+    await control({ create: true });
+    const handover = popup.getByRole('button', { name: 'Hand over this tab' }).first();
+    await expect(handover).toBeVisible({ timeout: 12_000 });
+    await expect(handover).toBeEnabled();
+    await handover.click();
+    await expect.poll(async () => (await control()).active.length).toBe(1);
+    await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+    return (await control()).active[0];
+  }
+  async function takeBack() {
+    const before = (await control()).ended.length;
+    await popup.getByRole('button', { name: 'Take back', exact: true }).click();
+    await expect.poll(async () => (await control()).ended.length).toBe(before + 1);
+    assert.equal((await control()).ended.at(-1), 'taken_back');
+    assert.equal((await control()).active.length, 0);
+    const done = popup.getByRole('button', { name: 'Done', exact: true });
+    await done.click();
+    await expect(done).not.toBeVisible();
+  }
+  async function snapshot(hold) {
+    return control({ snapshot: hold });
+  }
+  const firstHold = await accept();
+  if (evidence) await popup.screenshot({ path: join(evidence, 'encrypted-handover.png') });
+  if (snapshotMode === '1') {
+    const result = await snapshot(firstHold);
+    assert.equal(result.code, 'ok');
+    assert.match(result.snapshot, /Example invoice café/);
+  }
+  await takeBack();
+  if (snapshotMode === '1') {
+    assert.deepEqual(await snapshot(firstHold), { code: 'hold_inactive' });
+    await page.goto(site + '/fixture/sensitive');
+    const sensitive = await accept();
+    const masked = await snapshot(sensitive);
+    assert.equal(masked.code, 'ok');
+    assert.match(masked.snapshot, /Visible fixture receipt/);
+    assert.doesNotMatch(masked.snapshot, /synthetic-(?:password|card|cvv)-marker/);
+    await takeBack();
+    await page.goto(site + '/fixture/uncertain');
+    const uncertain = await accept();
+    const refusal = await snapshot(uncertain);
+    assert.equal(refusal.code, 'user_turn');
+    assert.equal(Object.hasOwn(refusal, 'snapshot'), false);
+    await takeBack();
+    await page.goto(site + '/fixture/page');
+  }
+  const before = await control();
+  const disconnectedAt = Date.now();
+  await control({ disconnect: true });
+  await expect.poll(async () => {
+    const state = await control();
+    return state.gets > before.gets && state.connections === 1;
+  }, { timeout: 29_500 }).toBe(true);
+  const after = await control();
+  assert.ok(Date.now() - disconnectedAt < 30_000);
+  assert.equal(after.active.length, 0);
+  assert.deepEqual(after.ended, before.ended);
+  assert.ok(after.posts >= 7, 'The fixture did not carry the expected encrypted messages');
+  if (snapshotMode === '1') assert.deepEqual(await snapshot(firstHold), { code: 'hold_inactive' });
+  const reconnectMs = Date.now() - disconnectedAt;
+  await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
+  console.log(JSON.stringify({ reconnectMs, oldHoldActive: false }));
+  await accept();
+  await control({ silence: true });
+  await expect.poll(async () => (await control()).ended.at(-1), { timeout: 32_000 }).toBe('device_disconnected');
+  await expect.poll(async () => {
+    const current = await control();
+    return current.gets > after.gets && current.connections === 1;
+  }, { timeout: 10_000 }).toBe(true);
+  const final = await control();
+  assert.equal(final.active.length, 0);
+  assert.ok(final.silence_ms >= 27_000 && final.silence_ms <= 32_000, `Silence ended at ${final.silence_ms} ms`);
+  assert.ok(final.requests.filter((request) => request.dropped).length >= 2);
+  const admitted = final.requests.filter((request) => [200, 204].includes(request.status) || request.dropped);
+  assert.ok(admitted.some(({ method }) => method === 'OPTIONS'));
+  assert.ok(admitted.every((request) => request.origin === extensionOrigin && !request.cookie && !request.authorization && !request.query));
+  const result = { reconnectMs, streamGets: final.gets, admittedPosts: final.posts, silenceMs: final.silence_ms,
+    previousHoldEnded: true, activeHolds: final.active.length, deniedOriginAndCredentials: true,
+    credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
+  console.log(JSON.stringify(result));
+  if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests }, null, 2) + '\n');
+  await api.dispose();
+} catch (error) {
+  throw dialogFailure ?? error;
+} finally {
+  clearInterval(dialogTimer);
+  await browser.close();
+  rmSync(profile, { recursive: true, force: true });
+}

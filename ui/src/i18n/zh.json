@@ -10066,7 +10066,9 @@
     "since": "{{time}} 起",
     "ended": {
       "taken-back": "你已收回浏览器。",
-      "group-emptied": "没有标签页留在 Agent 那里。"
+      "group-emptied": "没有标签页留在 Agent 那里。",
+      "instance-ended": "实例结束了这次交接。",
+      "connection-lost": "连接断开，交接已结束。"
     }
   }
 }
