@@ -92,9 +92,40 @@ HARNESS_SOURCE_FIELDS = (
     "callback_mode",
     "no_reply",
     "suppress_report_hint",
+    "im_origin",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
+
+
+def im_dispatch_text(origin: Mapping[str, Any], text: str) -> str:
+    """Quote each body separately, before any FIFO join. Never quote a system line."""
+    return f"<{origin['sender_id']}> " + "\n> ".join(text.splitlines())
+
+
+def recovered_steer_text(metadata: Mapping[str, Any], text: str) -> str:
+    """Accepted steers retain display text, not the Turn's dispatch copy.
+
+    A merged Message joins nonempty bodies with LF. Slice by the original
+    lengths, never by looking for a delimiter an author could type.
+    """
+    provenance = metadata.get("scheduled_provenance")
+    spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
+    sources = metadata.get("merged_harness_sources") or [spec]
+    origins = [source.get("im_origin") if isinstance(source, Mapping) else None for source in sources]
+    if not any(origins):
+        return text
+    if not all(isinstance(origin, Mapping) and origin for origin in origins):
+        # Incomplete attribution: quote the whole batch without guessing boundaries.
+        return "> " + "\n> ".join(text.splitlines())
+    parts = []
+    offset = 0
+    for origin in origins:
+        size = origin["body_chars"]
+        parts.append(im_dispatch_text(origin, text[offset : offset + size]))
+        if size:
+            offset += size + 1
+    return "\n".join(parts)
 
 
 def harness_source(spec: Mapping[str, Any]) -> str:
@@ -104,6 +135,18 @@ def harness_source(spec: Mapping[str, Any]) -> str:
     run's ``source_kind``), never from the text, so a prompt that quotes a user cannot
     pass for one. Every id and name is one sanitized line; a name is quoted.
     """
+    im = spec.get("im_origin")
+    if isinstance(im, Mapping):
+        # IDs are bounded native tokens checked at admission. Never shorten the room:
+        # the model must be able to use it verbatim, including a thread segment.
+        name = _token(im.get("sender_name")).translate(str.maketrans({'"': "'", "\\": "/", "=": ":", ";": ","}))
+        name = "".join(char for char in name if unicodedata.category(char) != "Cf").strip()
+        name = f'"{name}"' if name else ""
+        reply = " in_reply=true" if im.get("is_reply") else ""
+        return (
+            f"IM {im['platform']} room={im['room']} message={im['message_id']}{reply} "
+            f"sender={name}<{im['sender_id']}> role={im['role']}"
+        )
     trigger = _token(spec.get("task_trigger_kind"))
     run_id = _token(spec.get("task_execution_id"))
     definition = _token(spec.get("task_definition_id"))

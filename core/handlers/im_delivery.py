@@ -1,0 +1,86 @@
+"""Native IM ingress: address an existing Bot home, never an Agent anchor."""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.engine import Connection
+
+from config.v2_settings import make_thread_native_id
+from core.bots import bot_session_id
+from core.im_input import admit_bot_im_input
+from core.message_context import resolve_context_platform, resolve_context_thread_id
+from modules.im import MessageContext
+from modules.im.base import FileAttachment
+from storage import media_service, message_deliveries
+from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+from storage.db import get_cached_sqlite_engine
+from storage.models import scope_settings
+from storage.settings_service import make_scope_id
+
+logger = logging.getLogger(__name__)
+
+
+def register_im_files(
+    conn: Connection, session_id: str, scope_id: str | None, files: list[FileAttachment]
+) -> list[dict[str, Any]]:
+    refs = []
+    for file in files:
+        if not file.local_path:
+            continue
+        # Vibey lists files in a system block. Neither field can start a new line.
+        if str(file.local_path).splitlines() != [str(file.local_path)]:
+            raise ValueError("Invalid IM attachment path")
+        mime = " ".join((file.mimetype or "").splitlines())
+        token = media_service.register(
+            conn, scope_id=scope_id, session_id=session_id, kind="image" if mime.startswith("image/") else "file",
+            source="im_inbound", local_path=file.local_path, file_name=file.name, content_type=mime,
+        )
+        refs.append({"token": token, "name": file.name, "mimetype": mime, "size": file.size})
+    return refs
+
+
+def _still_bound(conn: Connection, context: MessageContext, handle: str) -> bool:
+    """A download or name lookup may have raced a rebind, disable, or revocation."""
+    platform = resolve_context_platform(context)
+    if platform == "feishu":
+        platform = "lark"
+    sender = make_scope_id(platform, "user", context.user_id)
+    dm = (context.platform_specific or {}).get("is_dm")
+    room = sender if dm else make_scope_id(platform, "channel", context.channel_id)
+    thread = resolve_context_thread_id(context)
+    topic = make_scope_id(platform, "thread", make_thread_native_id(context.channel_id, thread)) if thread else None
+    rows = {row.scope_id: row for row in conn.execute(
+        select(scope_settings.c.scope_id, scope_settings.c.enabled, scope_settings.c.settings_json)
+        .where(scope_settings.c.scope_id.in_([sender, room, topic]))
+    )}
+    route = rows.get(topic) or rows.get(room)
+    if not route or not route.enabled:
+        return False
+    settings = json.loads(route.settings_json)
+    if not dm and settings.get("require_bind") and not (sender in rows and rows[sender].enabled):
+        return False
+    return (settings.get("routing") or {}).get("bot_handle") == handle
+
+
+def reserve_bot_input(
+    context: MessageContext, handle: str, text: str, sender_name: str, files: list[FileAttachment]
+) -> dict[str, Any] | None:
+    """Commit the input and its media together, or leave both with the caller."""
+    session_id = bot_session_id(handle)
+    delivery_id = message_deliveries.new_delivery_id()
+    with get_cached_sqlite_engine().begin() as conn:
+        reserve_write_lock(conn)
+        if not _still_bound(conn, context, handle) or not visible_bot_session_agent_id(conn, session_id):
+            logger.info("Skipping unavailable Bot or changed IM binding for %s", session_id)
+            return None
+        refs = register_im_files(conn, session_id, None, files)
+        row = admit_bot_im_input(conn, context, session_id=session_id, sender_name=sender_name,
+                                 text=text, attachments=refs, delivery_id=delivery_id).delivery
+        if row["id"] != delivery_id:
+            conn.rollback()  # A duplicate doesn't own its new downloads or their media rows.
+            return None
+        return row

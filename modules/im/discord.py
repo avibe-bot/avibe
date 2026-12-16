@@ -1085,7 +1085,12 @@ class DiscordBot(BaseIMClient):
 
         # Determine if this is a DM
         is_dm = isinstance(channel, discord.DMChannel)
-        referenced_anchor_base = None if is_dm else await self._get_reply_anchor_base(
+        # An old Agent anchor does not address a Bot (nor does scheduled thread activity).
+        from core.message_context import bound_bot_handle
+
+        scope = MessageContext(str(message.author.id), channel_id, "discord", thread_id)
+        bot_room = not is_dm and await asyncio.to_thread(bound_bot_handle, scope, self.settings_manager)
+        referenced_anchor_base = None if is_dm or bot_room else await self._get_reply_anchor_base(
             channel_id,
             self._get_reference_message_id(message),
         )
@@ -1116,7 +1121,10 @@ class DiscordBot(BaseIMClient):
             )
 
         if effective_require_mention and not is_dm:
-            if isinstance(channel, discord.Thread):
+            if bot_room:
+                if not mentioned_bot:
+                    return
+            elif isinstance(channel, discord.Thread):
                 if not mentioned_bot and not self.is_scheduled_thread_active(channel_id, str(channel.id)):
                     return
             else:

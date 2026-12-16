@@ -167,6 +167,51 @@ class ProcessingIndicatorHandle:
         )
 
 
+def im_receipt_context(origin: dict[str, Any]) -> MessageContext:
+    """Rebuild a reaction/typing target, never an execution or output destination."""
+    from core.scheduled_tasks_models import parse_session_key
+
+    room = parse_session_key(origin["room"])
+    return MessageContext(
+        user_id=origin["sender_id"], channel_id=origin["channel_id"], platform=room.platform,
+        thread_id=room.thread_id, message_id=origin["message_id"],
+        platform_specific={"is_dm": room.scope_type == "user", "indicator_only": True},
+    )
+
+
+@asynccontextmanager
+async def bot_im_indicators(controller, context: MessageContext):
+    """The durable runner, not a shared Bot response, owns the initial messages' acks."""
+    service = getattr(controller, "processing_indicator", None)
+    handles = []
+    try:
+        spec = context.platform_specific or {}
+        if service:
+            # A restart restores an accepted singleton's origin from its Message,
+            # not its spent snapshot. Retire a dead runner's reaction on finish.
+            resume = spec.get("vibey_resume")
+            origins = [spec["im_origin"]] if resume and spec.get("im_origin") else spec.get("bot_im_origins", ())
+            for origin in origins:
+                try:
+                    native = im_receipt_context(origin)
+                    if resume:
+                        native.platform_specific["vibey_resume"] = True
+                        handles.append(ProcessingIndicatorHandle(context=native))
+                        continue
+                    handle = await service.start(native, "vibey")
+                    handles.append(handle)
+                    await service.promote_reaction_to_running(handle)
+                except Exception:
+                    logger.debug("Could not start Bot IM indicator", exc_info=True)
+        yield
+    finally:
+        for handle in handles:
+            try:
+                await service.finish(handle)
+            except Exception:
+                logger.debug("Could not finish Bot IM indicator", exc_info=True)
+
+
 class ProcessingIndicatorService:
     """Start and finish processing indicators through one owner."""
 
@@ -178,6 +223,9 @@ class ProcessingIndicatorService:
         self._admission_ack_locks: dict[str, asyncio.Lock] = {}
 
     def _get_im_client(self, context: MessageContext):
+        if (context.platform_specific or {}).get("indicator_only") and hasattr(self.controller, "im_clients"):
+            # A transport may disappear while queued. Never fall back to the primary platform.
+            return self.controller.im_clients[context.platform]
         getter = getattr(self.controller, "get_im_client_for_context", None)
         if callable(getter):
             return getter(context)
@@ -204,7 +252,7 @@ class ProcessingIndicatorService:
         if mode == "reaction":
             return capabilities.supports_reaction_indicator and bool(self._reaction_target_message_id(context))
         if mode == "message":
-            return capabilities.supports_message_indicator
+            return capabilities.supports_message_indicator and not (context.platform_specific or {}).get("indicator_only")
         return False
 
     def _reaction_target_message_id(self, context: MessageContext) -> Optional[str]:
