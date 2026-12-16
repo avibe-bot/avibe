@@ -31,6 +31,7 @@ const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passke
 const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
 const failSecondFactor = new Set(['totp', 'recovery']);
 const observations = { grants: 0, callbacks: 0, discoveryFailures: 0, reads: 0, factorPosts: 0, sends: 0, signOuts: 0 };
+const compatibilityObservations = { failedSignOutsWithSession: 0, signedOutReads: 0 };
 const sentCodes = new Set();
 let nextSession = 0;
 async function readJson(req) {
@@ -55,8 +56,9 @@ const server = createServer(async (req, res) => {
   }
   const sessionKey = sessionKeyFor(req);
   const session = sessions.get(sessionKey);
-  if (failAfterCallback && req.method === 'GET' && path === '/__fixture/observations') {
-    return finish(200, observations);
+  if (req.method === 'GET' && path === '/__fixture/observations') {
+    if (compatibilityChat) return finish(200, { ...observations, ...compatibilityObservations });
+    if (failAfterCallback) return finish(200, observations);
   }
   if (req.method === 'GET' && ['/privacy', '/account/delete'].includes(path)) {
     console.log(`GET ${path} 200`);
@@ -104,13 +106,20 @@ const server = createServer(async (req, res) => {
   if (path === '/api/mobile/session' && req.method === 'DELETE') {
     observations.signOuts++;
     if (req.headers.origin !== origin) return finish(403, {});
-    if (compatibilityChat) return finish(503, {}); // Leave the old account's cookies valid on the server.
+    if (compatibilityChat) {
+      // Leave the old account's cookies valid on the server.
+      if (verified(req, session)) compatibilityObservations.failedSignOutsWithSession++;
+      return finish(503, {});
+    }
     sessions.delete(sessionKey);
     return finish(200, { ok: true }, { 'Set-Cookie': [storedCookie('fixture_account', '', 0), storedCookie('fixture_proof', '', 0)] });
   }
   if (path === '/api/mobile/session' && req.method === 'GET') {
     observations.reads++;
-    if (!session) return finish(401, {});
+    if (!session) {
+      if (compatibilityChat) compatibilityObservations.signedOutReads++;
+      return finish(401, {});
+    }
     if (session.failReads > 0) {
       session.failReads--;
       observations.discoveryFailures++;

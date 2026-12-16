@@ -104,6 +104,8 @@ import {
   writeActionShortcuts,
 } from '../../lib/actionShortcuts';
 import { nativeCaptureFactory } from '../../lib/nativeVoiceCapture';
+import { isAnyVoiceCaptureActive } from '../../lib/voiceRuntimeLoader';
+import { ANDROID_COMPAT_BRIDGE_READY } from '../../lib/native';
 import { Composer, type ComposerHandle } from './Composer';
 import { DeferredMentionEditor } from './deferredMentionEditor';
 
@@ -227,6 +229,34 @@ describe('Composer voice shortcut', () => {
   const telemetrySent = () => apiFetch.mock.calls
     .filter(([path]) => path === '/api/asr/telemetry')
     .map(([, init]) => JSON.parse((init as RequestInit).body as string) as Record<string, unknown>);
+
+  it('releases an unavailable Android compatibility take and records on the next click after bridge readiness', async () => {
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    try {
+      renderComposer();
+      const dictation = await screen.findByRole('button', { name: en.chat.compose.voice });
+      fireEvent.click(dictation);
+      await screen.findByText(en.voice.micFailed);
+      expect(isAnyVoiceCaptureActive()).toBe(false);
+      expect(voiceMocks.pipelineStart).not.toHaveBeenCalled();
+      expect(voiceMocks.getUserMedia).not.toHaveBeenCalled();
+
+      Object.defineProperty(window, 'avibeAndroidVoice', {
+        configurable: true,
+        value: { contract: 1, platform: 'android', capabilities: { voiceCapture: 1 }, call: vi.fn(), on: () => () => undefined },
+      });
+      act(() => window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY)));
+      fireEvent.click(screen.getByRole('button', { name: en.chat.compose.voice }));
+      await waitFor(() => expect(voiceMocks.pipelineStart).toHaveBeenCalledOnce());
+      expect(voiceMocks.createCapture).toBe(nativeCaptureFactory);
+      expect(isAnyVoiceCaptureActive()).toBe(true);
+      await act(async () => voiceMocks.onStopped?.('abort', { pendingSegmentCount: 0 }));
+    } finally {
+      cleanup();
+      delete (window as { avibeAndroidVoice?: unknown }).avibeAndroidVoice;
+      userAgent.mockRestore();
+    }
+  });
 
   // Composition contract: a saved input changes capture constraints, never consent admission.
   // Existing shortcut cases use legacy status without consent and the system-default input.

@@ -1446,6 +1446,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       const nativeCapture = await voiceRuntime.nativeCaptureAllowed();
       if (!desktopVoiceLock.current(lockToken)) return;
       if (isAndroidCompatibility() && !nativeCapture) {
+        captureClaim.release();
+        if (voiceCaptureClaimRef.current === captureClaim) voiceCaptureClaimRef.current = null;
         showToast(t('voice.micFailed'), 'error');
         return;
       }
