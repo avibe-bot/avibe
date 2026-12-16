@@ -42,8 +42,7 @@ internal class InstanceWebView(
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
     private var committedOrigin: WebOrigin? = null
-    private var pendingDocumentUrl: String? = null
-    private var documentFinished = false
+    private var loadingDocument = 0L
     private var initialLoadFinished = false
     private var visitedAuthentication = false
     private var destroyed = false
@@ -138,10 +137,7 @@ internal class InstanceWebView(
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
                 statusBar.pageStarted()
-                if (loading != null && !initialLoadFinished) {
-                    pendingDocumentUrl = url
-                    documentFinished = false
-                }
+                loadingDocument++
                 updateBrandHeader(url)
                 pendingBack = null
                 voice.invalidate()
@@ -163,9 +159,9 @@ internal class InstanceWebView(
                         bridge.installOnCommittedDocument()
                     }
                     updateBrandHeader(url)
-                    if (url == pendingDocumentUrl) {
+                    if (!initialLoadFinished) {
                         loading?.documentVisible()
-                        if (documentFinished) finishInitialLoad()
+                        finishInitialLoadIfReady()
                     }
                     if (committedOrigin == origin && visitedAuthentication) {
                         visitedAuthentication = false
@@ -183,9 +179,7 @@ internal class InstanceWebView(
             }
 
             override fun onPageFinished(view: WebView, url: String) {
-                if (url != pendingDocumentUrl || view.url != url) return
-                documentFinished = true
-                if (committedOrigin != null) finishInitialLoad()
+                finishInitialLoadIfReady()
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -213,10 +207,18 @@ internal class InstanceWebView(
         val brandHeaderPaths = setOf("/", "/inbox", "/projects", "/agents", "/skills", "/harness", "/vaults")
     }
 
-    private fun finishInitialLoad() {
-        initialLoadFinished = true
-        pendingDocumentUrl = null
-        loading?.documentFinished()
+    private fun finishInitialLoadIfReady() {
+        val overlay = loading ?: return
+        if (initialLoadFinished || destroyed || rendererGone || committedOrigin == null) return
+        // History changes can produce finish callbacks before the document's load event.
+        val document = loadingDocument
+        view.evaluateJavascript("document.readyState === 'complete'") { ready ->
+            if (ready != "true" || document != loadingDocument || committedOrigin == null || destroyed || rendererGone) {
+                return@evaluateJavascript
+            }
+            initialLoadFinished = true
+            overlay.documentFinished()
+        }
     }
 
     fun restorableRoute(): String? =

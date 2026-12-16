@@ -26,6 +26,7 @@ const failAfterCallback = process.argv.includes('--fail-first-discovery');
 const compatibilityChat = process.argv.includes('--compat-chat');
 const compatibilityVoice = process.argv.includes('--compat-voice');
 const compatibilityVisual = process.argv.includes('--compat-visual');
+const changeRouteDuringLoad = process.argv.includes('--route-during-load');
 const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
 const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
 const failSecondFactor = new Set(['totp', 'recovery']);
@@ -262,9 +263,22 @@ if (process.argv.includes('--workbench')) {
       }
     }
     if (req.method !== 'GET') return res.writeHead(405).end();
+    if (changeRouteDuringLoad && path === '/fixture-delayed-image') {
+      await new Promise((resolve) => setTimeout(resolve, 6000));
+      return res.writeHead(204).end();
+    }
     if (path === '/') {
       if (process.argv.includes('--slow-workbench')) await new Promise((resolve) => setTimeout(resolve, 5000));
-      return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+      const page = changeRouteDuringLoad
+        ? index.toString().replace('</body>', `
+          <img src="/fixture-delayed-image" hidden alt="" />
+          <script>
+            history.replaceState(null, '', '/?fixture-route=changed');
+            window.addEventListener('load', () => { document.documentElement.dataset.fixtureLoaded = 'true'; });
+          </script>
+          </body>`)
+        : index;
+      return res.writeHead(200, { 'Content-Type': 'text/html' }).end(page);
     }
     if (path === '/api/session') {
       if (!verified(req, session) || session.kind === 'empty') {
