@@ -5937,7 +5937,6 @@
     "inviteTitle": "Invite a new user from any platform",
     "inviteDescription": "Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc.",
     "inviteDescriptionWithBot": "Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc. A person who binds with this code has their DM go into {{bot}}'s one conversation.",
-    "defaultBotNote": "A person who binds with this code has their DM go into {{bot}}'s one conversation.",
     "noActiveCode": "No active code",
     "noActiveHint": "Generate one to invite a user.",
     "activeCodeLabel": "ACTIVE CODE",

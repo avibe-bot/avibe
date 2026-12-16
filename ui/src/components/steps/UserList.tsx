@@ -312,11 +312,6 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
                 />
               </div>
             )}
-            {usableMainBotName && (
-              <p className="text-[12px] leading-relaxed text-muted">
-                {t('bindCode.defaultBotNote', { bot: usableMainBotName })}
-              </p>
-            )}
             <Button
               type="button"
               variant="brand"

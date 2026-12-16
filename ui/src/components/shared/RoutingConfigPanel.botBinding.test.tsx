@@ -1111,7 +1111,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     expect(api.patchScopeSettings.mock.calls[0][0]).not.toHaveProperty('default_bot_on_enable');
   });
 
-  it('shows the bind-code main-Bot sentence for Owners when a usable main Bot exists (incl. reusable codes and create modal) and hides it otherwise', async () => {
+  it('shows the bind-code main-Bot sentence once on BindCodeCard for Owners when a usable main Bot exists (incl. reusable codes) and hides it otherwise', async () => {
     api.getConfig.mockResolvedValue({ platform: 'lark', platforms: { enabled: ['lark'] } });
     api.getSettings.mockResolvedValue({ agent_catalog: agentCatalog });
     api.getUsers.mockResolvedValue({ ok: true, users: {} });
@@ -1135,14 +1135,6 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
         '生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。用这个码绑定的人，私聊会进阿橙的同一个对话。',
       ),
     ).toBeTruthy();
-
-    // Opening the create-code modal shows the plain line next to type/expiry controls too (incl. reusable/expiring).
-    await userEvent.click(screen.getByRole('button', { name: '新建绑定码' }));
-    const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByText('用这个码绑定的人，私聊会进阿橙的同一个对话。')).toBeTruthy();
-    await userEvent.click(within(dialog).getByLabelText('有效期'));
-    expect(within(dialog).getByText('用这个码绑定的人，私聊会进阿橙的同一个对话。')).toBeTruthy();
-    await userEvent.keyboard('{Escape}');
 
     // English copy matches exact specification.
     await testI18n.changeLanguage('en');

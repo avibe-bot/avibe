@@ -5937,7 +5937,6 @@
     "inviteTitle": "从任意平台邀请新用户",
     "inviteDescription": "生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。",
     "inviteDescriptionWithBot": "生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。用这个码绑定的人，私聊会进{{bot}}的同一个对话。",
-    "defaultBotNote": "用这个码绑定的人，私聊会进{{bot}}的同一个对话。",
     "noActiveCode": "暂无可用绑定码",
     "noActiveHint": "生成一个邀请用户。",
     "activeCodeLabel": "可用绑定码",
