@@ -30,6 +30,8 @@ class ExecutorSlot:
     results: int | None = None
     enabled: bool = True
     label: str = ""
+    # The turn's own Google Search executor, tried before the user's saved chain while prefer_native is on.
+    preferred: bool = False
 
 
 @dataclass(frozen=True)

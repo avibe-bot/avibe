@@ -960,6 +960,27 @@ def source_executor_models(vendor: str, protocol: str) -> tuple[str, ...]:
     )
 
 
+def executor_wire_protocol(vendor: str, protocol: str, kind: str, model_id: str) -> str:
+    """The wire protocol a Source model speaks when it runs a proxied search as the executor.
+
+    A Gemini hub subscription (Antigravity) is pinned to ``openai_chat`` for agent traffic, but its
+    account runs Google Search only on the search-only Gemini surface, and only on an executor model
+    the google overlay declares ``web_search`` for. Every other model keeps the Source protocol.
+    """
+
+    if vendor.strip().lower() != "gemini" or protocol != "openai_chat" or kind != "subscription":
+        return protocol
+    from core.handlers.model_hub.identifiers import normalized_model_id
+
+    bare = normalized_model_id(model_id).removeprefix("models/")
+    if not any(
+        bare == entry or (bare.startswith(entry) and re.fullmatch(r"-\d{8}", bare[len(entry):]))
+        for entry in provider_executor_models("gemini")
+    ):
+        return protocol
+    return "google" if hosted_tool_spec("gemini", "google", model_id, "web_search") is not None else protocol
+
+
 def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tuple[ImageModelSpec, ...]:
     """The image models a Source of ``vendor`` and ``protocol`` may offer, in catalog order (§7.2).
 
