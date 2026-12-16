@@ -7850,7 +7850,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
     """
     from vibe.authorization import require_instance_role
 
-    require_instance_role(user_context, "member")
+    context = require_instance_role(user_context, "member")
     platform = str(payload.get("platform") or _current_platform())
     kind = payload.get("scope")
     native_id = str(payload.get("id") or "").strip()
@@ -7907,6 +7907,9 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 expected_agent_name=expected_agent_name,
                 expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
+                default_bot_on_enable=(
+                    payload.get("default_bot_on_enable") is True and user_context is not None and context.is_instance_owner
+                ),
                 user_context=user_context,
             )
         except scope_settings.InvalidBotRouteError as exc:

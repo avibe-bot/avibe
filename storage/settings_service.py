@@ -181,17 +181,27 @@ def scope_agent_for_background_run(conn: Connection, target) -> tuple[str | None
     return None, None
 
 
-def available_scope_bots(conn: Connection) -> set[str]:
+def available_scope_bots(conn: Connection, *, builtin_only: bool = False) -> set[str]:
     from core.bots import BOT_BACKEND, is_valid_handle, list_bots_in
 
     return {
         bot.handle for bot in list_bots_in(conn)
         if bot.agent.enabled and bot.agent.backend == BOT_BACKEND and is_valid_handle(bot.handle)
+        and (not builtin_only or bot.builtin)
     }
+
+
+def available_main_bot_handle(conn: Connection) -> str | None:
+    """Optional creation default only. Never create or repair a Bot from a settings write."""
+    try:
+        return next(iter(available_scope_bots(conn, builtin_only=True)), None)
+    except Exception:
+        return None
 
 
 def _check_bot_bindings(
     conn: Connection, current: SettingsState, candidate: SettingsState, *, explicit_owner: bool, snapshot: bool,
+    default_room: ChannelSettings | None = None,
 ) -> None:
     """Only explicit Owner edits under the write lock may change Bot destinations.
 
@@ -207,6 +217,13 @@ def _check_bot_bindings(
     ):
         for key in before.keys() | after.keys():
             old, new = before.get(key), after.get(key)
+            default_handle = None
+            if explicit_owner and old is None and new is default_room and isinstance(new, ChannelSettings) and new.enabled:
+                default_handle = available_main_bot_handle(conn)
+                if default_handle is not None:
+                    new.routing = RoutingSettings(bot_handle=default_handle)
+                    new.custom_cwd = None
+                    new.require_bind = True
             previous = old.routing.bot_handle if old else None
             handle = new.routing.bot_handle if new else None
             changed = previous != handle
@@ -227,7 +244,7 @@ def _check_bot_bindings(
             )):
                 platform, native_id = _split_scoped_key(key)
                 raise StaleScopeAgentBindingError(scope_id=make_scope_id(platform or "unknown", kind, native_id))
-            if changed and handle is not None:
+            if changed and handle is not None and handle != default_handle:
                 if handle not in available_scope_bots(conn):
                     raise ScopeBotUnavailableError(handle)
 
@@ -301,7 +318,7 @@ class SQLiteSettingsService:
         *,
         user_context: Any = None,
         baseline: SettingsState | None = None,
-        mutate: Callable[[SettingsState], None] | None = None,
+        mutate: Callable[[SettingsState], ChannelSettings | None] | None = None,
     ) -> str:
         """Persist ``state``, or apply ``mutate`` to the state held under the write lock.
 
@@ -321,9 +338,10 @@ class SQLiteSettingsService:
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
             current = self._load_state(conn)
+            default_room = None
             if mutate is not None:
                 state = copy.deepcopy(current)
-                mutate(state)
+                default_room = mutate(state)
             elif baseline is not None:
                 if not context.can_manage_access_members:
                     # A protected-field echo may equal the loaded value but no
@@ -337,6 +355,7 @@ class SQLiteSettingsService:
                 conn, current, state,
                 explicit_owner=user_context is not None and context.can_manage_access_members,
                 snapshot=mutate is None,
+                default_room=default_room,
             )
             if not context.can_manage_access_members:
                 _require_preserved_access_policy(current, state)

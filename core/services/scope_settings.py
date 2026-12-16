@@ -15,7 +15,7 @@ import logging
 from dataclasses import fields
 from typing import Any, Optional
 
-from config.platform_registry import get_platform_descriptor
+from config.platform_registry import get_platform_descriptor, im_platform_descriptors
 from config.v2_settings import (
     ChannelSettings,
     RoutingSettings,
@@ -136,6 +136,7 @@ def apply_scope_change(
     expected_agent_name: Any = MISSING,
     expected_bot_handle: Optional[str] = None,
     new_topic_require_mention: Optional[bool] = None,
+    default_bot_on_enable: bool = False,
     user_context: Any = None,
 ) -> ChannelSettings | UserSettings:
     """Write ``changes`` to one scope and return its stored row.
@@ -204,9 +205,19 @@ def apply_scope_change(
             if name in routing_patch or value != stored_routing.get(name)
         }
 
-    def mutate(state: SettingsState) -> None:
+    seed_room = (
+        default_bot_on_enable
+        and changes.get("enabled") is True
+        and routing_patch is None
+        and (kind == "channel" or (kind == "thread" and platform == "telegram"))
+        and any(p.id == platform and p.capabilities.supports_channels for p in im_platform_descriptors())
+    )
+
+    def mutate(state: SettingsState) -> ChannelSettings | None:
         existing = rows(state).get(key)
         source = source_of(state)
+        # A topic may already be on through its parent, without a topic row.
+        first_enable = seed_room and existing is None and not source.enabled
         stored_agent = _stored_agent_name(source)
         stored_bot = source.routing.bot_handle
         if routing_changes is not None:
@@ -237,6 +248,9 @@ def apply_scope_change(
         for name, value in changes.items():
             if name == "routing":
                 continue
+            # A second tab's platform seeds must not reopen the room.
+            if seed_room and not first_enable and name in {"require_bind", "require_mention"}:
+                continue
             if name == "show_message_types":
                 value = normalize_scope_message_types(value, platform)
             setattr(updated, name, value)
@@ -259,6 +273,7 @@ def apply_scope_change(
             inherited = source.require_mention
             updated.require_mention = inherited if inherited is not None else new_topic_require_mention
         rows(state)[key] = updated
+        return updated if first_enable else None
 
     store.apply(mutate, user_context=user_context)
     return rows(store.settings)[key]
