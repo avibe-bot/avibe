@@ -601,7 +601,7 @@ def doctor_config(monkeypatch, tmp_path):
         "get_logs_dir",
         lambda: tmp_path / "logs",
     )
-    monkeypatch.setattr(cli, "_vault_agent_doctor_items", lambda **_kwargs: [])
+    monkeypatch.setattr(vibe.api, "get_vault_agent_status", lambda: {"supported": True, "running": False})
     monkeypatch.setattr(cli, "_stable_launcher_items", lambda **_kwargs: [])
     monkeypatch.setattr(cli, "_service_generation_items", lambda **_kwargs: [])
     monkeypatch.setattr(cli, "_scheduled_task_weekday_items", lambda **_kwargs: [])
@@ -610,21 +610,48 @@ def doctor_config(monkeypatch, tmp_path):
     return config
 
 
+@pytest.fixture
+def passive_doctor(doctor_config, monkeypatch, tmp_path):
+    """Only the normal report (redirected outside AVIBE_HOME) may be written."""
+    home = tmp_path / "doctor-home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+
+    def run(language="en"):
+        def forbidden(*args, **kwargs):
+            pytest.fail("Doctor must not start processes, open credentials or create state")
+
+        before = set(home.rglob("*"))
+        with monkeypatch.context() as guard:
+            guard.setattr("vibe.avault_agent.AvaultAgentManager.ensure_running", forbidden)
+            guard.setattr("subprocess.Popen", forbidden)
+            guard.setattr("os.mkdir", forbidden)
+            guard.setattr("os.open", forbidden)
+            guard.setattr(system_secrets, "read_snapshot", forbidden)
+            guard.setattr(vibe.api, "avault_system_unseal", forbidden)
+            result = cli._doctor(language=language)
+        assert set(home.rglob("*")) == before
+        assert any(i.get("code") == "vault.agent.not_running" for g in result["groups"] for i in g["items"])
+        return result
+
+    return run
+
+
 @pytest.mark.parametrize("language", ["en", "zh"])
 @pytest.mark.parametrize(
     ("bot", "app"),
     [
-        ("inline", "inline"), ("stored", "stored"), ("unreadable", "stored"),
-        ("stored", "unreadable"), ("missing", "missing"), ("inline", "stored"),
+        ("inline", "inline"), ("stored", "stored"), ("absent", "stored"),
+        ("stored", "absent"), ("missing", "missing"), ("inline", "stored"),
+        ("invalid", "stored"), ("stored", "denied"),
     ],
 )
-def test_doctor_slack_tokens(doctor_config, monkeypatch, caplog, capsys, language, bot, app):
+def test_doctor_slack_tokens(doctor_config, passive_doctor, monkeypatch, caplog, capsys, language, bot, app):
     caplog.set_level("DEBUG")
     config = doctor_config
     config.platforms.enabled = ["slack"]
     store = system_secrets.SystemSecretStore()
     monkeypatch.setattr(system_secrets, "_verify", lambda key, value: {})
-    stored, readable = {}, {}
+    stored = {}
     for field, state, token in (
         ("bot_token", bot, "xoxb-doctor-private-bot"),
         ("app_token", app, "xapp-doctor-private-app"),
@@ -632,32 +659,38 @@ def test_doctor_slack_tokens(doctor_config, monkeypatch, caplog, capsys, languag
         if state == "inline":
             setattr(config.slack, field, token)
         elif state != "missing":
+            stored[f"sys.im.slack.default.{field}"] = token
+
+    prepared = store.prepare(stored)
+    with store.publishing(None, config, prepared):
+        for field, state in (("bot_token", bot), ("app_token", app)):
             key = f"sys.im.slack.default.{field}"
-            stored[key] = token
-            if state == "stored":
-                readable[key] = token.encode()
+            if state == "absent":
+                store.path(key, prepared[key].generation).unlink()
+            elif state == "invalid":
+                config.slack.bot_token_ref = "sys.im.discord.default.bot_token"
+            elif state == "denied":
+                denied = store.path(key, prepared[key].generation)
+                lstat = Path.lstat
 
-    def unseal(items):
-        return [
-            {"key": key, "ok": True, "plaintext_bytes": readable[key]}
-            if key in readable else {"key": key, "ok": False, "code": "corrupt_envelope"}
-            for key in (item["key"] for item in items)
-        ]
+                def restricted(path):
+                    if path == denied:
+                        raise PermissionError("doctor-private-error")
+                    return lstat(path)
 
-    monkeypatch.setattr(system_secrets, "_unseal", unseal)
-    with store.publishing(None, config, store.prepare(stored)):
-        result = cli._doctor(language=language)
+                monkeypatch.setattr(Path, "lstat", restricted)
+        result = passive_doctor(language)
     items = next(group["items"] for group in result["groups"] if group["name"] == "Slack")
     expected = [{"status": "pass", "message": t("doctor.item.slackTokenValid", language)}]
     for name, state in (("Bot", bot), ("App", app)):
         if state in ("inline", "stored"):
             expected.append({"status": "pass", "message": t(f"doctor.item.slack{name}Configured", language)})
         else:
-            key = f"slack{name}{state.title()}"
+            reason = "Missing" if state == "missing" else "NotFound"
             expected.append({
                 "status": "warn",
-                "message": t(f"doctor.item.{key}", language),
-                "action": t(f"doctor.action.{key}", language),
+                "message": t(f"doctor.item.slack{name}{reason}", language),
+                "action": t(f"doctor.action.slack{name}Missing", language),
             })
     assert items == expected
     assert "doctor." not in json.dumps(items)
@@ -665,6 +698,14 @@ def test_doctor_slack_tokens(doctor_config, monkeypatch, caplog, capsys, languag
     saved = cli.paths.get_runtime_doctor_path().read_text()
     assert json.loads(saved) == result
     assert "doctor-private" not in saved + caplog.text + str(capsys.readouterr())
+
+
+def test_doctor_skips_disabled_slack(doctor_config, passive_doctor, monkeypatch):
+    doctor_config.platforms.enabled = ["discord"]
+    doctor_config.slack.bot_token_ref = "sys.im.slack.default.bot_token"
+    doctor_config.slack.bot_token_generation = "b" * 32
+    monkeypatch.setattr(system_secrets.SystemSecretStore, "path", lambda *_: pytest.fail("disabled Slack lookup"))
+    assert all(group["name"] != "Slack" for group in passive_doctor()["groups"])
 
 
 @pytest.mark.parametrize(
@@ -676,7 +717,7 @@ def test_doctor_slack_tokens(doctor_config, monkeypatch, caplog, capsys, languag
         ("telegram", v2_config.TelegramConfig, "bot_token"),
     ],
 )
-def test_doctor_leaves_unchecked_platforms_alone(doctor_config, monkeypatch, platform, owner, field):
+def test_doctor_leaves_unchecked_platforms_alone(doctor_config, passive_doctor, monkeypatch, platform, owner, field):
     config = doctor_config
     config.platforms.enabled = ["slack", platform]
     section = owner()
@@ -685,16 +726,18 @@ def test_doctor_leaves_unchecked_platforms_alone(doctor_config, monkeypatch, pla
     config.slack.bot_token_generation = "b" * 32
     reads = []
 
-    def record_read(store, item, *args):
-        reads.append(item.key)
-        return None, "envelope_missing"
+    path = system_secrets.SystemSecretStore.path
 
-    monkeypatch.setattr(system_secrets.SystemSecretStore, "_read", record_read)
-    baseline = cli._doctor()
+    def record_path(store, key, generation):
+        reads.append(key)
+        return path(store, key, generation)
+
+    monkeypatch.setattr(system_secrets.SystemSecretStore, "path", record_path)
+    baseline = passive_doctor()
     reads.clear()
     setattr(section, field + "_ref", f"sys.im.{platform}.default.{field}")
     setattr(section, field + "_generation", "a" * 32)
-    assert cli._doctor() == baseline
+    assert passive_doctor() == baseline
     assert reads == ["sys.im.slack.default.bot_token"]
 
 
