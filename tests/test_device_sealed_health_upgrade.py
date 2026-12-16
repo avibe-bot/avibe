@@ -97,7 +97,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
         assert days
         if historical_intent:
             assert health.status(ctx,open_source=cut.open_paired_source)['connected']
-            values = health.read(ctx,['steps'],start='2026-11-17',end='2026-11-17',open_source=cut.open_paired_source)
+            values = health.read(ctx,['steps'],start=old['days'][0],end=old['days'][0],open_source=cut.open_paired_source)
             assert values['metrics']['steps']['items'][0]['value'] == {'count':987654321}
         else:
             # An unassociated enrollment alone never authorizes a read.
@@ -148,7 +148,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
             if phase == 'pair-local':
                 from tests.test_instance_device_registry import client, listing
                 assert listing(client(cookie))['health_history'] is email_matches
-                historical = health.read(ctx, ['steps'], start='2026-11-17', end='2026-11-17', open_source=ctx.open_source)
+                historical = health.read(ctx, ['steps'], start=old['days'][0], end=old['days'][0], open_source=ctx.open_source)
                 values = [row['value'] for row in historical['metrics']['steps']['items'] if row.get('value') is not None]
                 assert values == ([{'count': 987654321}] if email_matches else [])
             assert p.upload(grant,1,['steps'])['accepted_seq'] == 1
@@ -179,7 +179,7 @@ def test_first_private_work_without_an_index(tmp_path, monkeypatch, tag, phase, 
 def _assert_unassociated_denied(monkeypatch, config, paired, old, grant):
     from hashlib import sha256
     from tests.fixtures.device_serving_origin import paired_http_client
-    from tests.test_mobile_health import upload_payload
+    from tests.fixtures.device_storage.released_health_days import dated_upload
     from vibe import remote_access, ui_device_channel_routes as channel
     from vibe.authorization import context_from_session_payload
 
@@ -194,7 +194,7 @@ def _assert_unassociated_denied(monkeypatch, config, paired, old, grant):
     with paired_http_client(monkeypatch, config) as client:
         before = snapshot()
         auth = {'Authorization': 'Bearer ' + old['credential']}
-        upload = dict(upload_payload(seq=22, names=['steps']), stream='recent', grant_id=grant)
+        upload = dict(dated_upload(seq=22, day=old['days'][1], names=['steps']), stream='recent', grant_id=grant)
         manifest = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health':'available'})
         for method, path, payload in (
             ('PUT', channel.DAYS_PATH, upload), ('PUT', channel.MANIFEST_PATH, manifest),
@@ -213,6 +213,6 @@ def _assert_unassociated_denied(monkeypatch, config, paired, old, grant):
         assert identity is None
         caller = schedule.Invocation(None, context_from_session_payload(identity or {}), open_source=cut.open_paired_source)
         with pytest.raises(MobileError) as denied:
-            health.read(caller, ['steps'], start='2026-11-17', end='2026-11-17', open_source=cut.open_paired_source)
+            health.read(caller, ['steps'], start=old['days'][0], end=old['days'][0], open_source=cut.open_paired_source)
         assert (denied.value.status, denied.value.code) == (403, 'health_sign_in_required')
         assert snapshot() == before
