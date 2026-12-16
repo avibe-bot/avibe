@@ -75,6 +75,7 @@ from .usage import ServiceCatalogEntry, SourceIdentity
 
 # Keep the service logger name so log-level filters and caplog assertions stay identical.
 logger = logging.getLogger("core.handlers.model_hub.service")
+PROVENANCE_SETTLEMENT_WAIT_SECONDS: Final[float] = 2.0
 
 
 def _service():
@@ -1803,6 +1804,13 @@ class _ModelHubUsageAndProbeMixin:
             mode if mode in {"direct", "hub"} else None,
         )
 
+    def _turn_correlation(self) -> Any:
+        correlation = getattr(self, "correlation", None)
+        if correlation is not None:
+            return correlation
+        gateway = getattr(self, "turn_gateway", None) or getattr(self, "gateway", None)
+        return getattr(gateway, "correlation", None)
+
     def get_turn_provenance(self, turn_id: object) -> dict:
         normalized = str(turn_id or "").strip()
         if not normalized:
@@ -1823,6 +1831,29 @@ class _ModelHubUsageAndProbeMixin:
             status=409,
             detail=detail,
         )
+
+    async def get_turn_provenance_async(
+        self,
+        turn_id: object,
+        *,
+        settlement_wait_seconds: float | None = None,
+    ) -> dict:
+        normalized = str(turn_id or "").strip()
+        if not normalized:
+            raise ModelHubError("turn_not_found", status=404)
+        record = self.provenance.get(normalized)
+        if record is not None:
+            return record
+        correlation = self._turn_correlation()
+        waiter = getattr(correlation, "wait_for_finishing_settlement", None)
+        if callable(waiter):
+            timeout = (
+                PROVENANCE_SETTLEMENT_WAIT_SECONDS
+                if settlement_wait_seconds is None
+                else settlement_wait_seconds
+            )
+            await waiter(normalized, timeout=timeout)
+        return self.get_turn_provenance(normalized)
 
     def get_model_provenance(self, backend: str, model_id: object) -> dict | None:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or normalized_model_id(model_id) != model_id:
