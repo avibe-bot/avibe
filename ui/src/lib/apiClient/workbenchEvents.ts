@@ -2,7 +2,11 @@ import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '.
 import { rememberAddressReceipt, setAddressStreamProbe } from '../addressRetired';
 import { apiFetch, recoverRemoteAuthFromSessionProbe } from '../apiFetch';
 import { isAuthorizationSensitiveReadPath } from '../authorizationCache';
-import { shouldReprobeDeviceChannelOnStreamReconnect } from '../deviceLinkState';
+import {
+  observeBrowserVersionRestartHint,
+  shouldRefreshBrowserRestartHintOnStreamReconnect,
+  shouldReprobeDeviceChannelOnStreamReconnect,
+} from '../deviceLinkState';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
 import { setLiveStreamVia } from '../liveStreamVia';
@@ -96,6 +100,7 @@ export function createWorkbenchEventsController(
   let eventLastFrameAt: number | null = null;
   let eventHeartbeatSeq = 0;
   let eventFrameSeq = 0;
+  let browserRestartHintRefreshInFlight = false;
 
   const dispatchToWorkbenchHandlers = (dispatch: (handlers: WorkbenchEventHandlers) => void) => {
     for (const handlers of Array.from(eventHandlers)) {
@@ -150,7 +155,10 @@ export function createWorkbenchEventsController(
     return session;
   };
 
-  const announceStreamGap = ({ evictInFlight = true }: { evictInFlight?: boolean } = {}) => {
+  const announceStreamGap = ({
+    evictInFlight = true,
+    reconnected = false,
+  }: { evictInFlight?: boolean; reconnected?: boolean } = {}) => {
     if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
@@ -160,6 +168,24 @@ export function createWorkbenchEventsController(
       void import('../deviceLink')
         .then((mod) => mod.reprobeDeviceChannelOnStreamReconnect(apiFetch))
         .catch(() => undefined);
+    }
+    if (reconnected) {
+      transport.deleteReadCacheKey('/api/version');
+      if (shouldRefreshBrowserRestartHintOnStreamReconnect() && !browserRestartHintRefreshInFlight) {
+        browserRestartHintRefreshInFlight = true;
+        void apiFetch('/api/version', { cache: 'no-store' })
+          .then(async (res) => {
+            if (!res.ok) return;
+            const payload: unknown = await res.json();
+            if (payload && typeof payload === 'object' && typeof (payload as { current?: unknown }).current === 'string') {
+              observeBrowserVersionRestartHint(payload);
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            browserRestartHintRefreshInFlight = false;
+          });
+      }
     }
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
   };
@@ -503,6 +529,7 @@ export function createWorkbenchEventsController(
     getWorkbenchEventReconnectLoop().attemptStarted();
     source.addEventListener('connected', (e: MessageEvent) => {
       if (eventSource !== source) return;
+      const wasConnected = eventStreamHasConnected;
       noteWorkbenchStreamFrame('other');
       try {
         const parsed = JSON.parse(e.data) as {
@@ -537,7 +564,7 @@ export function createWorkbenchEventsController(
       }
       if (eventConnection) {
         getWorkbenchEventReconnectLoop().streamOpened();
-        announceStreamGap();
+        announceStreamGap({ reconnected: wasConnected });
       }
     });
     source.addEventListener('heartbeat', (e: MessageEvent) => {
@@ -571,7 +598,7 @@ export function createWorkbenchEventsController(
           handlers.onEventBridgeStatus?.(envelope.data);
         });
         if (previousLeg === 'disconnected' && connected) {
-          announceStreamGap();
+          announceStreamGap({ reconnected: true });
         }
       },
     });

@@ -2,6 +2,7 @@ import {
   clearStoreRetryTimer,
   currentProbeStore,
   documentLinkStateFor,
+  extractRestartSentence,
   forgetDeviceLinkAttempts,
   getDeviceChannelRestartHint,
   getDeviceChannelVersionStatus,
@@ -186,22 +187,6 @@ export function isEligiblePrimaryWorkbenchPath(): boolean {
     if (path === prefix || path.startsWith(`${prefix}/`)) return false;
   }
   return true;
-}
-
-/**
- * Only the instance's own restart sentence is a reason to say anything: a bare `device_channel: 0`,
- * which a starting/migrating home or a non-restart wait also answers, is not.
- */
-function extractRestartSentence(body: Record<string, unknown>): DeviceChannelRestartHint | null {
-  const hint = body.hint;
-  if (isPlainObject(hint) && typeof hint.en === 'string' && typeof hint.zh === 'string') {
-    const en = hint.en.trim();
-    const zh = hint.zh.trim();
-    if (en.length > 0 && zh.length > 0) {
-      return { en, zh };
-    }
-  }
-  return null;
 }
 
 /**

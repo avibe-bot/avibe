@@ -1,3 +1,5 @@
+import { hasNativeDeviceLinkV1 } from './native';
+
 export type DeviceLinkRequestFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type DeviceChannelVersionStatus = 'pending' | 'v1' | 'legacy' | 'indeterminate';
@@ -121,7 +123,43 @@ export function setRestartHint(store: VersionProbeStore, next: DeviceChannelRest
   for (const listener of [...store.hintListeners]) listener();
 }
 
-/** The one writer outside the link session: a design frame primes the notice with it. */
+/**
+ * Only the instance's own restart sentence is a reason to say anything: a bare `device_channel: 0`,
+ * which a starting/migrating home or a non-restart wait also answers, is not.
+ */
+export function extractRestartSentence(body: unknown): DeviceChannelRestartHint | null {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
+  const hint = (body as Record<string, unknown>).hint;
+  if (
+    typeof hint === 'object' && hint !== null && !Array.isArray(hint)
+    && typeof (hint as Record<string, unknown>).en === 'string'
+    && typeof (hint as Record<string, unknown>).zh === 'string'
+  ) {
+    const en = ((hint as Record<string, unknown>).en as string).trim();
+    const zh = ((hint as Record<string, unknown>).zh as string).trim();
+    if (en.length > 0 && zh.length > 0) {
+      return { en, zh };
+    }
+  }
+  return null;
+}
+
+/**
+ * Updates the shared restart notice from a browser tab's or Desktop app's `/api/version` read.
+ * Inert when the iPhone App's native device-link bridge is present, so the device-link probe
+ * (with its three back-offs) remains the sole writer there.
+ */
+export function observeBrowserVersionRestartHint(body: unknown): void {
+  if (hasNativeDeviceLinkV1()) return;
+  setRestartHint(currentProbeStore(), extractRestartSentence(body));
+}
+
+/** True when a non-iOS-bridge tab has a restart notice lit and a stream reconnect should re-read `/api/version` once to clear it. */
+export function shouldRefreshBrowserRestartHintOnStreamReconnect(): boolean {
+  return !hasNativeDeviceLinkV1() && currentProbeStore().restartHint !== null;
+}
+
+/** The one writer outside the link session and `/api/version` reads: a design frame primes the notice with it. */
 export function setDeviceChannelRestartHint(next: DeviceChannelRestartHint | null): void {
   setRestartHint(currentProbeStore(), next);
 }

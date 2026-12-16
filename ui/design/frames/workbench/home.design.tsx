@@ -125,6 +125,30 @@ const designFrames = frames([
     render: home,
   },
   {
+    name: 'desktop-restart-to-link',
+    title: '工作台 · 桌面 · 电脑浏览器标签页读取 /api/version 收到重启提示：通知条原样显示',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route: '/',
+    wait: 500,
+    fixtures: {
+      ...fixtures,
+      api: {
+        ...fixtures.api,
+        '/api/version': {
+          ...(fixtures.api?.['/api/version'] as Record<string, unknown> | undefined),
+          device_channel: 0,
+          hint: {
+            en: 'Restart Avibe once to use phone features.',
+            zh: '重启一次 Avibe，手机功能就能用了。',
+          },
+        },
+      },
+    },
+    render: home,
+  },
+  {
     name: 'desktop-stale-session',
     title: '工作台 · 桌面 · 服务所在的登录会话已结束（错误）',
     width: 1440,

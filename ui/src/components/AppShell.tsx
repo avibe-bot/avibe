@@ -115,7 +115,8 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
     };
   }, [api]);
 
-  // The phone link has failed through every back-off on an answer carrying the instance's restart sentence.
+  // Inside the iPhone App, the device-link probe lights this after its three back-offs; in a
+  // computer browser tab or Desktop app, the page's existing `/api/version` read lights it directly.
   const restartHint = useDeviceChannelRestartHint();
   // An ended session breaks everything the service starts; outside the desktop session only the
   // Keychain is out of reach, so that one is a warning. The restart sentence is a warning too.
