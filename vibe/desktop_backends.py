@@ -1828,7 +1828,7 @@ def private_opencode_version(selected: str) -> str | None:
                 version = _installed_package_version(parent / spec.package, spec.package)
             except DesktopBackendError:
                 continue
-            if re.fullmatch(major + r"\.\d+\.\d+", version):
+            if re.fullmatch(major + r"\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", version):
                 return version
     return None
 

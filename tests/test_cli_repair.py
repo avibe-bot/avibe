@@ -833,3 +833,88 @@ elif sys.argv[1:] == ['upgrade', '--major', '--method', 'curl']:
     assert result["ok"] == (after == "2.5.1")
     if not result["ok"]:
         assert result["code"] == "version_mismatch" and not c["persist"]
+
+
+def test_opencode_unattended_pin_refuses_brew_without_running_cli(native_case, monkeypatch):
+    c = native_case
+    cli = executable(
+        c["home"] / "Cellar/opencode/1.18.0/bin/opencode",
+        f'import sys\nfrom pathlib import Path\nif sys.argv[1:] == ["--version"]: print("1.18.0")\nelse: Path({str(c["old"])!r}).write_text(" ".join(sys.argv[1:]))\n',
+    )
+    monkeypatch.setattr(api, "_configured_agent_cli_path", lambda _name: str(cli))
+    monkeypatch.setattr(api, "resolve_cli_path", lambda binary, **_: str(cli) if binary == str(cli) else None)
+    assert api.opencode_auto_update_target({
+        "status": "ok",
+        "current_version": "1.18.0",
+        "resolved_path": str(cli),
+        "latest_version": "2.5.1",
+    }) is None
+    result = api.install_agent("opencode", version="1.19.6")
+    assert not result["ok"] and result["code"] == "pinned_version_unsupported"
+    assert not c["old"].exists() and not c["persist"]
+
+
+@pytest.mark.parametrize(
+    "source_kind,from_version,to_version,after,expect_ok",
+    [
+        ("npm", "1.19.6", "2.5.1", "2.5.2", True),
+        ("brew", "1.19.6", "2.5.1", "2.5.0", True),
+        ("brew", "1.19.6", "2.5.1", "1.19.6", False),
+        ("brew", "2.5.0", "2.5.1", "2.5.2", True),
+        ("brew", "2.5.0", "2.5.1", "2.5.0", False),
+    ],
+)
+def test_opencode_manual_upgrade_accepts_unpinned_drift_and_rejects_noop(
+    native_case, monkeypatch, source_kind, from_version, to_version, after, expect_ok
+):
+    c = native_case
+    if source_kind == "npm":
+        prefix = c["home"] / "owned-npm-prefix"
+        pkg = prefix / "lib/node_modules/opencode-ai"
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"name": "opencode-ai"}))
+        target = executable(pkg / "bin/opencode", "")
+        cli = prefix / "bin/opencode"
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cli.symlink_to(target)
+    else:
+        cli = c["home"] / "Cellar/opencode" / from_version / "bin/opencode"
+        target = cli
+    replacement = f'#!{sys.executable}\nprint("opencode v{after}")\n'
+    executable(
+        target,
+        f"""import sys
+from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print({from_version!r})
+elif sys.argv[1] == 'upgrade':
+    Path(__file__).write_text({replacement!r})
+""",
+    )
+    monkeypatch.setattr(api, "_configured_agent_cli_path", lambda _name: str(cli))
+    monkeypatch.setattr(api, "resolve_cli_path", lambda binary, **_: str(cli) if binary == str(cli) else None)
+    result = api.install_agent("opencode", upgrade={"from": from_version, "to": to_version})
+    assert result["detection"]["version"] == after
+    assert result["ok"] is expect_ok
+    if expect_ok:
+        assert c["persist"] == [("opencode", str(cli))]
+    else:
+        assert result["code"] == "version_mismatch" and not c["persist"]
+
+
+def test_opencode_prerelease_restore_is_accepted(native_case):
+    c = native_case
+    old_cli(c)
+    c["script"].write_text(r"""set -euo pipefail
+specific_version=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--version" ]]; then specific_version="$2"; shift 2; else shift; fi
+done
+mkdir -p "$HOME/.opencode/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$specific_version" > "$HOME/.opencode/bin/opencode"
+chmod 755 "$HOME/.opencode/bin/opencode"
+""")
+    result = api.install_agent("opencode", version="1.19.6-beta.1", restore=True)
+    assert result["ok"], result
+    assert result["detection"]["version"] == "1.19.6-beta.1"
+    assert c["persist"] == [("opencode", str(c["target"]))]

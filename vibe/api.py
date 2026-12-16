@@ -11116,6 +11116,16 @@ def _native_vendor_install_target(name: str) -> str | None:
     return str(target) if target is not None else None
 
 
+_OPENCODE_VERSION_RE = re.compile(r"[12]\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+
+
+def _opencode_supports_pinned_update(selected: str) -> bool:
+    if is_desktop_backend_path(selected):
+        return True
+    source = identify_repair_source("opencode", selected)
+    return bool(source and source.kind in {"npm", "native"})
+
+
 def _install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool.
 
@@ -11201,7 +11211,7 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
             version = upgrade.get("to")
             if not version:
                 return _cli_repair_refusal(name)
-        if version is not None and (not isinstance(version, str) or not re.fullmatch(r"[12]\.\d+\.\d+", version)):
+        if version is not None and (not isinstance(version, str) or not _OPENCODE_VERSION_RE.fullmatch(version)):
             return _cli_repair_refusal(name)
         if current:
             if not current.startswith(("1.", "2.")) or restore:
@@ -11263,6 +11273,8 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
     existing_path = health["path"]
     if existing_path:
         readback_validator = None
+        expected_opencode_version: str | None = None
+        require_newer_than: str | None = None
         if name == "codex":
             brew_path = resolve_cli_path("brew")
             homebrew_target = _homebrew_codex_target(brew_path, existing_path) if brew_path else None
@@ -11281,6 +11293,18 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
                 cmd.append(version)
             command_env = _command_env_for(existing_path)
             source = identify_repair_source(name, existing_path)
+            pinned_source = bool(source and source.kind in {"npm", "native"})
+            if upgrade is None and version and not pinned_source:
+                return {
+                    "ok": False,
+                    "code": "pinned_version_unsupported",
+                    "message": backend_t(
+                        "cliHealth.repairUnavailable",
+                        _configured_backend_language(),
+                        backend=display_name_for_backend(name),
+                    ),
+                    "output": None,
+                }
             if source and source.kind == "npm":
                 command_env["npm_config_prefix"] = str(source.prefix)
                 cmd.extend(["--method", "npm"])
@@ -11288,6 +11312,15 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
                 cmd.extend(["--method", "curl"])
                 if major_upgrade:
                     command_env["VERSION"] = version
+            if major_upgrade:
+                expected_opencode_version = version if (source and source.kind == "native") else "2"
+                require_newer_than = None
+            elif version and upgrade is not None and not pinned_source:
+                expected_opencode_version = version[0]
+                require_newer_than = current
+            else:
+                expected_opencode_version = version
+                require_newer_than = None
         elif name == "codex":
             upgrade = _codex_upgrade_command(existing_path, version=version)
             if isinstance(upgrade, dict):
@@ -11313,7 +11346,8 @@ def _install_agent(name: str, *, version: str | None = None, upgrade: dict | Non
                 expected_path=declared_target or existing_path,
                 preserve_selected_path=existing_path if declared_target else None,
                 readback_validator=readback_validator,
-                expected_version=version if name == "opencode" else None,
+                expected_version=expected_opencode_version if name == "opencode" else None,
+                require_newer_than=require_newer_than if name == "opencode" else None,
             )
 
     # A damaged private toolchain must fail closed. Falling through here would
@@ -11580,6 +11614,7 @@ def _run_install_command(
     preserve_selected_path: str | None = None,
     readback_validator: Callable[[str], bool] | None = None,
     expected_version: str | None = None,
+    require_newer_than: str | None = None,
 ) -> dict:
     """Shared subprocess + post-success bookkeeping for install / upgrade.
 
@@ -11642,12 +11677,15 @@ def _run_install_command(
             version_ok = not expected_version or (
                 observed == expected_version if "." in expected_version else observed.startswith(expected_version + ".")
             )
+            if version_ok and require_newer_than:
+                version_ok = _compare_versions(require_newer_than, observed)
             if health is not None and health["status"] == "ok" and not version_ok:
+                expected_label = expected_version if "." in expected_version else f"{expected_version}.x"
                 return {
                     "ok": False,
                     "code": "version_mismatch",
                     "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
-                                         expected=expected_version, actual=observed),
+                                         expected=expected_label, actual=observed),
                     "path": installed_path,
                     "output": output,
                     "detection": health,
@@ -15257,6 +15295,9 @@ def opencode_auto_update_target(runtime: dict) -> str | None:
             return None
         return _cached_latest("opencode-v1" if source.package == "opencode-ai" else "opencode")
     if not current or not current.startswith(("1.", "2.")):
+        return None
+    selected = runtime.get("resolved_path")
+    if selected and not _opencode_supports_pinned_update(selected):
         return None
     latest = _cached_latest("opencode-v1") if current.startswith("1.") else runtime.get("latest_version")
     if latest and latest.startswith(current[0] + ".") and _compare_versions(current, latest):
