@@ -4,9 +4,11 @@ import json
 import logging
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -76,6 +78,7 @@ class MigrationImportReport:
     direct_backup_edge: DirectBackupEdge | None = None
 
 
+_ordinary_miss: ContextVar[tuple[Path, tuple[int, int] | None] | None] = ContextVar('ordinary_miss', default=None)
 _ensured_lock = threading.Lock()
 _ensured_targets: dict[tuple[Path, Path], tuple[tuple[int, int], MigrationImportReport]] = {}
 
@@ -88,9 +91,14 @@ def _registry_identity(path: Path) -> tuple[int, int] | None:
     return info.st_dev, info.st_ino
 
 
-def _remember_ensure(key, report):
-    identity = _registry_identity(key[0])
+def _remember_ensure(key, report, *, observed_identity=None):
+    identity = observed_identity if observed_identity is not None else _registry_identity(key[0])
     if identity is not None:
+        previous = _ensured_targets.get(key)
+        if (observed_identity is not None and previous and previous[0] == identity
+                and report.backup_attempt_id is None):
+            # A waiter cannot revoke the service's own validation before readiness.
+            report = replace(report, backup_attempt_id=previous[1].backup_attempt_id)
         # The direct service edge belongs to this invocation, not the ensure
         # cache shared by later callers (including a later lock acquisition).
         cached = replace(report, direct_backup_edge=None) if report.direct_backup_edge is not None else report
@@ -177,8 +185,9 @@ def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
     return _probe_current_sqlite_state(db_path, previously_ensured=False)
 
 
-def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: bool) -> bool:
-    """Check existing completion receipts without a lock, engine, or repair.
+def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: bool,
+                                installed: tuple[str, int] | None = None) -> bool:
+    """Check existing completion receipts without acquiring a lock, engine, or repair.
 
     One bounded SELECT observes the revision and all receipts in the same SQLite
     snapshot. This does not extend that snapshot to the caller's later operation;
@@ -205,13 +214,19 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
             rows = conn.execute(query, parameters).fetchall()
             if len(rows) != 1:
                 return False
+            stamp, epoch = rows[0][0], parse_compatibility_epoch(rows[0][5])
+            require_supported_compatibility_epoch(epoch)
+            if installed is not None:
+                # A queued repair needs positive proof, never a memo, parent ceiling
+                # or an inference about a missing deferred-context receipt.
+                return ((stamp, epoch) == installed
+                        and (stamp != '20261114_0089' or _epoch3_omission_recorded(rows[0][6]))
+                        and _valid_import_receipts(rows[0][1:5]))
             from storage.device_migration_target import cut_epoch, device_boundary
             from storage.migrations import alembic_config, _script_directory
             graph = _script_directory(alembic_config(target_db))
             cut = device_boundary(graph)
             boundary_epoch = cut_epoch(cut) if cut is not None else None
-            stamp, epoch = rows[0][0], parse_compatibility_epoch(rows[0][5])
-            require_supported_compatibility_epoch(epoch)
             if cut is not None and stamp == cut.down_revision and epoch == boundary_epoch - 1:
                 # A memo for this predecessor must not short-circuit a later
                 # service-owned migration in the same interpreter.
@@ -269,7 +284,8 @@ def ensure_sqlite_state(
     ensured_key = (target_db, target_state_dir)
     with _ensured_lock:
         memo = _ensured_targets.get(ensured_key)
-    ensured = memo[1] if memo is not None and memo[0] == _registry_identity(target_db) else None
+    identity = _registry_identity(target_db)
+    ensured = memo[1] if memo is not None and memo[0] == identity else None
     if ensured is not None:
         from core import device_channel_release
 
@@ -289,7 +305,30 @@ def ensure_sqlite_state(
         with _ensured_lock:
             _remember_ensure(ensured_key, report)
         return report
-    return repair_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform=primary_platform)
+    token = _ordinary_miss.set((target_db, identity))
+    try:
+        return repair_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform=primary_platform)
+    finally:
+        _ordinary_miss.reset(token)
+
+
+def _completed_while_waiting(db_path, target, identity, installed) -> bool:
+    """Recheck the same existing file on both sides of one read-only snapshot."""
+    from storage.db import sqlite_url
+    from storage.device_migration_target import live_guard
+
+    def unchanged():
+        if resolve_sqlite_path(db_path) != target:
+            return False
+        info = target.stat()
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0 and (info.st_dev, info.st_ino) == identity
+
+    try:
+        return (unchanged() and live_guard(sqlite_url(target)) is None
+                and _probe_current_sqlite_state(target, previously_ensured=False, installed=installed)
+                and unchanged())
+    except Exception:
+        return False  # Only a successful proof may replace the conservative repair.
 
 
 def repair_sqlite_state(
@@ -314,12 +353,30 @@ def repair_sqlite_state(
             target_db=target_db,
             use_default_dirs=db_path is None and state_dir is None,
         )
+    miss = _ordinary_miss.get()
+    installed = None
+    if miss is not None:
+        _ordinary_miss.set(None)  # Consume once; a nested explicit repair is not an ordinary opener.
+        if miss[0] == target_db and miss[1] is not None:
+            try:
+                # Declaring the installed epoch can parse the migration graph on a cold open.
+                revision = _installed_schema_revision()
+                if revision is not None:
+                    installed = revision, _installed_schema_epoch()
+            except Exception:
+                pass  # Let normal preflight diagnose the graph.
     # The same lock `run_migrations` takes, re-entered rather than duplicated,
     # and derived from the database so the two can never resolve differently.
     # Held across the JSON import as well: the import is the other half of
     # establishing this database, and a second process must not start migrating
     # it in between.
     with MigrationFileLock(migration_lock_path_for(target_db), timeout_seconds=None):
+        if (installed is not None and miss is not None
+                and _completed_while_waiting(db_path, target_db, miss[1], installed)):
+            report = MigrationImportReport(db_path=target_db, imported=False)
+            with _ensured_lock:
+                _remember_ensure(ensured_key, report, observed_identity=miss[1])
+            return report
         decision = run_migrations(target_db, prune_backups_after_upgrade=False)
         # Populated upgrades must pass read-only space admission before even
         # creating backups/. The migration owner rechecks under this same lock.

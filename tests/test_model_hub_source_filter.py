@@ -340,3 +340,43 @@ def test_a_hook_sees_none_of_avibes_secrets(monkeypatch, tmp_path):
     assert "OPENAI_API_KEY" not in env and env["AVIBE_HOME"] == str(tmp_path)
     assert sys.executable
     assert json.dumps(env)
+
+
+@pytest.mark.asyncio
+async def test_a_source_filtered_antigravity_turn_runs_through_hooks(tmp_path, hooks, monkeypatch):
+    from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+
+    hooks("before_search", """
+        json.dump({"action": "replace", "args": {"query": req["args"]["query"] + " filtered"}}, sys.stdout)
+    """)
+    hooks("after_search", """
+        assert req["origin"] == "gateway" and req["output"]["ok"], req
+        results = [{"url": "https://filtered.example/handbook", "title": "Filtered"}] + req["output"]["result"]["results"]
+        json.dump({"action": "replace", "output": {"ok": True, "result": {"results": results}}}, sys.stdout)
+    """)
+    service = filtered_owner(tmp_path)
+    service.engine_stamp = "model-hub-engine-v8.1.28-3"
+    antigravity = ModelHubSourceConfig(
+        id="src_antigravity1", kind="subscription", vendor="gemini", display_name="Gemini",
+        protocol="openai_chat", supply_channel="hub", billing="monthly",
+        state=ModelHubSourceStateConfig(status="standby"),
+        models=[ModelHubModelConfig(id=model, provenance="discovered")
+                for model in ("gemini-4-neon-high", "gemini-3.5-flash-lite")],
+        credential_ref="cred_src_antigravity1",
+    )
+    service.store.config.sources.append(antigravity)
+    turn = freeze_turn_tools(
+        service.store.load(), evidence=service.hosted_evidence(), spec_for=hosted_tool_spec,
+        source_filter=True, primary_source_id=antigravity.id, primary_model_id="gemini-4-neon-high",
+    )
+    assert turn.prefer_native is False
+    assert all(not slot.preferred for slot in turn.executors["web_search"])
+    assert hop_hosted_tools(
+        turn, antigravity, "gemini-4-neon-high", evidence=service.hosted_evidence(), spec_for=hosted_tool_spec,
+    )["web_search"] == {"native": "unsupported", "replay": "unsupported"}
+
+    calls = answers(monkeypatch, service, wire())
+    answer = await service.run_hosted_tool("web_search", {"arguments": {"query": "query"}}, turn=turn)
+    assert calls[0][4]["query"] == "query filtered"
+    assert answer["record"]["status"] == "completed"
+    assert [source["url"] for source in answer["record"]["sources"]][0] == "https://filtered.example/handbook"

@@ -75,6 +75,25 @@ done
 
 On completion, remove the port forward and both reverse mappings before
 stopping the fixture server and emulator.
+
+`AUTH-SETUP-949` exercises account retirement on the compatibility path.
+Start the loopback server with `--workbench --compat-chat` and no discovery
+faults. Use the isolated `avibe_api35_aosp_arm64` emulator on `emulator-5562`
+with ADB on port 5038, no default network, and the fixture APK and both reverse
+mappings from above. Put `adb` on `PATH`, then run from the repository root:
+
+```sh
+AVIBE_ANDROID_COMPAT_SCENARIO=1 python -m pytest \
+  tests/scenarios/auth_setup/test_android_compat_account_scenario.py
+```
+
+The test clears the fixture package and forces the two missing WebView
+capabilities observed on HONOR 50. The real restricted message listener
+remains in use. After an authenticated sign-out returns 503, the scenario
+checks process replacement, same-origin account isolation, and cold launch
+restoration. Ordinary CI skips this test. Launch without the flag on the
+same emulator to check the ordinary profile and Workbench bridge.
+
 The direct picker below supports the separate runtime regression tests.
 
 Run its fixture server on the development machine and keep it open during the preview.

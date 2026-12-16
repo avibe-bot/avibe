@@ -1839,8 +1839,10 @@ describe('ChatPage transcript hydration', () => {
       expect(screen.getByText('current phase live step')).toBeTruthy();
       expect(screen.getByText('chat.agentActivity.running')).toBeTruthy();
       expect(screen.queryByText(previousRow.text)).toBeNull();
-      // The old phase remains available only in its durable, settled chip.
-      act(() => screen.getByTitle('chat.agentActivity.expand').click());
+      // The old phase remains available only in its durable, settled chip. A reader scrolled up gets the
+      // chip once the transcript is at rest, so it is waited for.
+      const expand = await screen.findByTitle('chat.agentActivity.expand');
+      act(() => expand.click());
       await screen.findByText(previousRow.text);
       expect(screen.getAllByText(previousRow.text)).toHaveLength(1);
       expect(screen.getByText('current phase live step')).toBeTruthy();

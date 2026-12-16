@@ -372,23 +372,35 @@ def build_source_release(
     output_dir: Path,
     *,
     candidate: bool = False,
+    target: str | None = None,
     source_repository: str | None = DEFAULT_SOURCE_REPOSITORY,
     go_binary: str = "go",
 ) -> Path:
-    """Build a pinned release or a freshly-digested candidate manifest.
+    """Build a pinned release, a single target, or a freshly-digested candidate manifest.
 
     Candidate mode accepts source/patch metadata and owned planned asset URLs,
     but never trusts or requires asset digests from the input. It writes a new
     manifest containing the bytes produced by this build before running the
     same release guard used by strict pinned mode.
+
+    When ``target`` is provided, only that platform archive and ``.sha256``
+    sidecar are built, verified against the pinned manifest, and written into
+    ``output_dir`` (without a partial manifest).
     """
+    if target is not None:
+        if candidate:
+            raise BuildError("single-target --target build cannot be combined with --candidate")
+        if target not in TARGETS:
+            raise BuildError(f"unsupported Model Hub build target: {target}")
     payload = _load_manifest(manifest_path)
     if source_repository is None:
         source_repository = _source_repository(_manifest_source(payload))
     candidate_urls = _candidate_asset_urls(payload) if candidate else None
+    if output_dir.is_symlink():
+        raise BuildError("Model Hub build output must not be a symlink")
     output_dir = output_dir.resolve()
     if output_dir.exists():
-        if not output_dir.is_dir() or output_dir.is_symlink() or any(output_dir.iterdir()):
+        if not output_dir.is_dir() or any(output_dir.iterdir()):
             raise BuildError("Model Hub build output must be a fresh empty directory")
     else:
         output_dir.mkdir(parents=True)
@@ -424,8 +436,9 @@ def build_source_release(
                 f"Go toolchain {go_version} differs from pinned manifest toolchain {pinned_go_version}"
             )
 
+        selected_targets = [target] if target is not None else sorted(TARGETS)
         generated_assets: list[dict[str, Any]] = []
-        for platform in sorted(TARGETS):
+        for platform in selected_targets:
             goos, goarch, _asset_arch = TARGETS[platform]
             build_dir = Path(temporary) / "artifacts" / platform
             build_dir.mkdir(parents=True)
@@ -485,10 +498,28 @@ def build_source_release(
                     "bin_path": binary.name,
                 }
             )
-            (output_dir / f"{archive_name}.sha256").write_text(
-                f"{generated_assets[-1]['sha256']}  {archive_name}\n",
-                encoding="utf-8",
+            (output_dir / f"{archive_name}.sha256").write_bytes(
+                f"{generated_assets[-1]['sha256']}  {archive_name}\n".encode("utf-8")
             )
+
+    # Import lazily so the builder can be unit-tested without importing the
+    # network-facing release guard during source preparation.
+    try:
+        from scripts.model_hub_engine_release_guard import (
+            verify_release_assets,
+            verify_target_release_asset,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name != "scripts":
+            raise
+        from model_hub_engine_release_guard import (
+            verify_release_assets,
+            verify_target_release_asset,
+        )
+
+    if target is not None:
+        verify_target_release_asset(manifest_path, output_dir, target)
+        return output_dir / _asset_name(str(payload["version"]), target)
 
     generated_manifest = output_dir / "model-hub-engine-manifest.json"
     if candidate:
@@ -508,15 +539,6 @@ def build_source_release(
         generated_manifest.write_bytes(manifest_path.read_bytes())
         verification_manifest = manifest_path
 
-    # Import lazily so the builder can be unit-tested without importing the
-    # network-facing release guard during source preparation.
-    try:
-        from scripts.model_hub_engine_release_guard import verify_release_assets
-    except ModuleNotFoundError as exc:
-        if exc.name != "scripts":
-            raise
-        from model_hub_engine_release_guard import verify_release_assets
-
     # Candidate mode uses the same release guard, but verifies the freshly
     # generated manifest rather than the checked-in pinned contract.
     verify_release_assets(verification_manifest, output_dir)
@@ -533,6 +555,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="write a freshly-digested candidate manifest instead of checking pinned digests",
     )
+    parser.add_argument(
+        "--target",
+        default=None,
+        help="build and verify only one platform target instead of all six",
+    )
     parser.add_argument("output_dir", type=Path)
     return parser
 
@@ -540,17 +567,21 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        generated_manifest = build_source_release(
+        result_path = build_source_release(
             args.manifest,
             args.output_dir,
             candidate=args.candidate,
+            target=args.target,
             source_repository=args.source_repository,
             go_binary=args.go_binary,
         )
     except BuildError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
-    print(json.dumps({"ok": True, "manifest": str(generated_manifest)}))
+    if args.target is not None:
+        print(json.dumps({"ok": True, "target": args.target, "archive": str(result_path)}))
+    else:
+        print(json.dumps({"ok": True, "manifest": str(result_path)}))
     return 0
 
 

@@ -152,8 +152,13 @@ class SearchChain:
                     final, _, final_skip = await self.classify(slot, locked=True)
                     return final if final_skip is None else None
 
+                attempt_deadline = self.deadline
+                if slot.preferred:
+                    # A preferred own-Source search gets its own attempt budget so a hung upstream still leaves
+                    # time for the user's saved search chain.
+                    attempt_deadline = min(self.deadline, asyncio.get_running_loop().time() + ATTEMPT_SECONDS)
                 attempt = await self.owner._executor_attempt(
-                    self.call, slot, deadline=self.deadline, say=self.say, admission=admitted,
+                    self.call, slot, deadline=attempt_deadline, say=self.say, admission=admitted,
                 )
                 skip = final_skip
             if attempt is None:
