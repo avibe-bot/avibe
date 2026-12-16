@@ -234,6 +234,7 @@ from . import card_action
 from .card_fences import CardFences
 from .quota import QuotaSourceRef, SubscriptionQuotaCache, SubscriptionQuotaError
 from .provenance import (
+    PROVENANCE_WRITE_COALESCE_SECONDS,
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     BoundedProvenanceStore,
     ENGINE_DOWN_TURN_OUTCOME,
@@ -1856,6 +1857,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)
         await self.quota.close()
+        close_provenance = getattr(self.provenance, "close", None)
+        if callable(close_provenance):
+            await asyncio.to_thread(close_provenance)
         async with self._runtime_lifecycle_lock:
             await self.adapter.stop()
 
@@ -9885,6 +9889,10 @@ def create_default_service(
         store=V2ModelHubConfigStore(),
         adapter=adapter,
         events=BoundedEventLog(paths.get_state_dir() / "model_hub_resolution_events.json"),
+        provenance=BoundedProvenanceStore(
+            paths.get_state_dir() / "model_hub_turn_provenance.json",
+            coalesce_seconds=PROVENANCE_WRITE_COALESCE_SECONDS,
+        ),
         usage=BoundedUsageLedger(paths.get_state_dir() / "model_hub_usage.json"),
         native_oauth_adapter=native_oauth_adapter,
         oauth_flows=OAuthFlowRegistry(paths.get_state_dir() / "model_hub_oauth_flows.json"),
