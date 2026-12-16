@@ -543,3 +543,5 @@ test('older rows appear at once after a chat opened on its skeleton', async ({ p
   });
   expect(opacity).toBe('1');
 });
+
+// control run (throwaway)
