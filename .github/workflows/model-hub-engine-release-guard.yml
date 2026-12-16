@@ -65,6 +65,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version: ${{ steps.go_pin.outputs.go_version }}
+          cache: false
 
       - name: Build and verify patched source assets
         run: |
@@ -162,9 +163,11 @@ jobs:
           python3 scripts/model_hub_engine_release_guard.py fetch \
             --output-dir "$RUNNER_TEMP/model-hub-engine-published"
 
-  # Guard master and shipped bundles even when the signed channel withdraws
-  # them. The authenticated index adds live releases and rollback targets, not
-  # former targets retained only to explain an earlier withdrawal.
+  # On push and schedule, guard master and shipped bundles even when the signed
+  # channel withdraws them; the authenticated index adds live releases and
+  # rollback targets, not former targets retained only to explain an earlier
+  # withdrawal. On workflow_dispatch, guard and back up only the dispatched
+  # ref's newly published manifest.
   plan:
     name: List guarded releases
     if: >-
@@ -177,15 +180,37 @@ jobs:
     permissions:
       contents: read
     outputs:
-      releases: ${{ steps.plan.outputs.releases }}
+      releases: ${{ github.event_name == 'workflow_dispatch' && steps.plan_dispatch.outputs.releases || steps.plan.outputs.releases }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Check out dispatched ref
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Check out master and release tags
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: refs/heads/master  # A manual dispatch may select another ref.
+          ref: refs/heads/master
           fetch-depth: 0  # Read pins from the tags that shipped wheels.
+
+      - name: Collect the dispatched manifest to guard
+        id: plan_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases="$(
+            python3 scripts/model_hub_engine_release_guard.py \
+              --manifest vibe/model_hub_runtime/cliproxyapi_manifest.json \
+              plan \
+              --single-manifest \
+              --output-dir "$RUNNER_TEMP/guarded-manifests" | jq -ec '.releases'
+          )"
+          printf 'releases=%s\n' "$releases" >> "$GITHUB_OUTPUT"
 
       - name: Collect the manifests to guard
         id: plan
+        if: github.event_name != 'workflow_dispatch'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -217,7 +242,7 @@ jobs:
   packaged-plan:
     name: Plan bundled recovery after channel guard failure
     needs: [plan]
-    if: "!cancelled() && needs.plan.result == 'failure'"
+    if: "!cancelled() && github.event_name != 'workflow_dispatch' && needs.plan.result == 'failure'"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
