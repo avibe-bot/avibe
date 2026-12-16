@@ -33,6 +33,40 @@ env:
   ASSET_RELEASE_TAG: ${{ inputs.asset_release_tag }}
 
 jobs:
+  # Resolves released Avibe wheels and their bundled manifests without executing
+  # them so hosted-wire can run in parallel with platform-smoke and released-avibe-e2e.
+  resolve-context:
+    name: resolve-context
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve released Avibe context and bundled manifests
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ASSET_RELEASE_TAG" =~ ^model-hub-engine-v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then
+            echo "::error::not an engine release tag"
+            exit 1
+          fi
+          python3 scripts/model_hub_engine_qualification.py trusted-released-context \
+            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
+            --output-dir "$RUNNER_TEMP/context"
+
+      - name: Upload qualification context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: qualification-context
+          path: ${{ runner.temp }}/context
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     name: build
     # A rehearsal has no publish authority. The trusted caller, not a branch
@@ -220,7 +254,7 @@ jobs:
   # also runs. Qualification itself has not run: it needs stable 3.2.6.
   released-avibe-e2e:
     name: released-avibe-e2e (${{ matrix.role }})
-    needs: build
+    needs: [build, resolve-context]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -238,9 +272,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Published stable releases only; a draft, a pre-release or a wheel
-      # without GitHub's digest is refused.
-      - name: Resolve and download the released wheel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: qualification-context
+          path: ${{ runner.temp }}/context
+
+      # Consume the single immutable wheel resolution from resolve-context so
+      # hosted-wire, released-avibe-e2e and untrusted_rehearsal cannot drift if
+      # a new stable Avibe publishes mid-run.
+      - name: Download and verify the resolved released wheel
         id: released
         shell: bash
         env:
@@ -249,25 +289,29 @@ jobs:
           set -euo pipefail
           work="$RUNNER_TEMP/released"
           mkdir -p "$work/record"
-          python3 scripts/model_hub_engine_qualification.py released-avibe \
-            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
-            --role "$ROLE" --output "$work/record/$ROLE.json"
+          cp "$RUNNER_TEMP/context/$ROLE.json" "$work/record/$ROLE.json"
           python3 - "$work" <<'EOF'
-          import hashlib, json, os, pathlib, sys
+          import hashlib, os, pathlib, sys
+          from scripts import model_hub_engine_qualification as q
           from scripts.release_asset_download import download_to_path
 
           work = pathlib.Path(sys.argv[1])
-          released = json.loads((work / "record" / f"{os.environ['ROLE']}.json").read_text(encoding="utf-8"))
-          wheel = work / released["wheel_name"]
-          download_to_path(released["wheel_url"], wheel, max_bytes=released["wheel_size"])
-          if hashlib.sha256(wheel.read_bytes()).hexdigest() != released["wheel_sha256"]:
-              raise SystemExit(f"{wheel.name} is not the wheel GitHub published")
+          role = os.environ["ROLE"]
+          candidate = q.load_candidate(pathlib.Path("patches/model-hub-engine-candidates") / os.environ["ASSET_RELEASE_TAG"])
+          released = q._load_released(work / "record" / f"{role}.json")
+          if role == "minimum" and released.version != candidate.min_avibe_version:
+              raise SystemExit(f"minimum role {released.version} does not match candidate {candidate.min_avibe_version}")
+          wheel = work / released.wheel_name
+          download_to_path(released.wheel_url, wheel, max_bytes=released.wheel_size)
+          if wheel.stat().st_size != released.wheel_size or hashlib.sha256(wheel.read_bytes()).hexdigest() != released.wheel_sha256:
+              raise SystemExit(f"{wheel.name} is not the wheel resolved by resolve-context")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"tag={released['tag']}\nwheel={wheel}\n")
+              output.write(f"tag={released.tag}\nwheel={wheel}\n")
           EOF
           python3 scripts/model_hub_engine_qualification.py bundled-manifest \
             --wheel "$work/$(jq -er .wheel_name "$work/record/$ROLE.json")" \
             --output "$work/record/bundled-manifest-$ROLE.json"
+          cmp "$work/record/bundled-manifest-$ROLE.json" "$RUNNER_TEMP/context/bundled-manifest-$ROLE.json"
 
       - name: Check out that release's own tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -387,11 +431,12 @@ jobs:
 
   # The hosted passthrough, compared with every engine a machine may be running
   # when the candidate arrives: each release the signed index still lists, and
-  # the engine each qualifying Avibe release bundles.
+  # the engine each qualifying Avibe release bundles. Runs in parallel with
+  # platform-smoke and released-avibe-e2e using the manifests from resolve-context.
   hosted-wire:
     name: hosted-wire
-    needs: [build, released-avibe-e2e]
-    if: always()
+    needs: [build, resolve-context]
+    if: success()
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -420,11 +465,9 @@ jobs:
           path: ${{ runner.temp }}/candidate-assets
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        continue-on-error: true
         with:
-          pattern: qualification-released-*
+          name: qualification-context
           path: ${{ runner.temp }}/released
-          merge-multiple: true
 
       # The engines the published index lists, read through the shipped keys,
       # the engines the qualifying Avibe releases bundle, and the packaged
@@ -509,7 +552,7 @@ jobs:
   # and failed source data easy for the trusted finalizer and owner to see.
   untrusted-rehearsal:
     name: untrusted_rehearsal
-    needs: [build, platform-smoke, released-avibe-e2e, hosted-wire]
+    needs: [resolve-context, build, platform-smoke, released-avibe-e2e, hosted-wire]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -526,13 +569,12 @@ jobs:
           path: ${{ runner.temp }}/evidence
           merge-multiple: false
 
-      - name: Collect released Avibe context when available
+      - name: Collect qualification context when available
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         continue-on-error: true
         with:
-          pattern: qualification-released-*
+          name: qualification-context
           path: ${{ runner.temp }}/released
-          merge-multiple: true
 
       - name: Collect baseline context when available
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8

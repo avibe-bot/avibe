@@ -195,6 +195,7 @@ def test_publication_workflow_produces_bare_go_semver_for_setup_go(tmp_path: Pat
     assert "raw_go_version" in resolve["run"]
     assert "${raw_go_version#go}" in resolve["run"]
     assert setup["with"]["go-version"] == "${{ steps.go_pin.outputs.go_version }}"
+    assert setup["with"]["cache"] is False
     assert 'go-version: "1.26.9"' not in (guard.REPO_ROOT / ".github/workflows/model-hub-engine-release-guard.yml").read_text(
         encoding="utf-8"
     )
@@ -701,13 +702,126 @@ def test_release_inventory_outage_fails_primary_but_leaves_master_recoverable(tm
     assert guard.plan_guarded_releases(packaged, None, tmp_path / "fallback", repo=tmp_path) == ["model-hub-engine-v7.2.149-1"]
 
 
+def test_plan_single_manifest_copies_dispatched_manifest_byte_identically_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    expected_bytes = manifest_path.read_bytes()
+
+    def unexpected_history_scan(*_args, **_kwargs):
+        raise AssertionError("single-manifest plan must not scan shipped release tags")
+
+    monkeypatch.setattr(guard, "shipped_bundle_manifests", unexpected_history_scan)
+
+    api_out = tmp_path / "api-out"
+    assert guard.plan_guarded_releases(
+        manifest_path, None, api_out, repo=tmp_path, single_manifest=True,
+    ) == ["model-hub-engine-v7.2.149-1"]
+    assert {p.name: p.read_bytes() for p in api_out.iterdir()} == {
+        "model-hub-engine-v7.2.149-1.json": expected_bytes,
+    }
+
+    cli_out = tmp_path / "cli-out"
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "plan", "--single-manifest", "--output-dir", str(cli_out),
+    ]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"ok": True, "releases": ["model-hub-engine-v7.2.149-1"]}
+    assert {p.name: p.read_bytes() for p in cli_out.iterdir()} == {
+        "model-hub-engine-v7.2.149-1.json": expected_bytes,
+    }
+
+    with pytest.raises(guard.ReleaseGuardError, match="cannot be combined"):
+        guard.plan_guarded_releases(
+            manifest_path, tmp_path / "listed", tmp_path / "both-out", repo=tmp_path, single_manifest=True,
+        )
+    with pytest.raises(SystemExit) as exc_info:
+        guard.main([
+            "--manifest", str(manifest_path),
+            "plan", "--single-manifest", "--listed-dir", str(tmp_path / "listed"), "--output-dir", str(tmp_path / "both-cli"),
+        ])
+    assert exc_info.value.code == 2
+
+    invalid_manifest = tmp_path / "invalid.json"
+    invalid_manifest.write_text('{"asset_release_tag": "model-hub-engine-v7.2.149-1"}\n', encoding="utf-8")
+    invalid_out = tmp_path / "invalid-out"
+    assert guard.main([
+        "--manifest", str(invalid_manifest),
+        "plan", "--single-manifest", "--output-dir", str(invalid_out),
+    ]) == 1
+    assert not invalid_out.exists()
+
+
+def _run_workflow_dispatch_plan_step(
+    tmp_path: Path,
+    manifest_bytes: bytes,
+) -> tuple[subprocess.CompletedProcess[str], bytes, Path]:
+    import yaml
+
+    workflow = yaml.safe_load(
+        (guard.REPO_ROOT / ".github/workflows/model-hub-engine-release-guard.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = workflow["jobs"]["plan"]["steps"]
+    step_run = next(step for step in steps if step.get("id") == "plan_dispatch")["run"]
+    staged = tmp_path / "workflow"
+    (staged / "scripts").mkdir(parents=True)
+    (staged / "vibe/model_hub_runtime").mkdir(parents=True)
+    for name in ("model_hub_engine_release_guard.py", "release_asset_download.py"):
+        shutil.copy2(guard.REPO_ROOT / "scripts" / name, staged / "scripts" / name)
+    (staged / "core").mkdir()
+    for name in ("__init__.py", "model_hub_engine_manifest.py"):
+        shutil.copy2(guard.REPO_ROOT / "core" / name, staged / "core" / name)
+    manifest = staged / "vibe/model_hub_runtime/cliproxyapi_manifest.json"
+    manifest.write_bytes(manifest_bytes)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    output = staged / "github-output"
+    environment = os.environ.copy()
+    environment["GITHUB_OUTPUT"] = str(output)
+    environment["RUNNER_TEMP"] = str(runner_temp)
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step_run],
+        cwd=staged,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, output.read_bytes() if output.exists() else b"", runner_temp / "guarded-manifests"
+
+
+def test_workflow_dispatch_plan_step_emits_only_dispatched_manifest_and_fails_closed(tmp_path: Path) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    manifest_bytes = manifest_path.read_bytes()
+
+    result, output, guarded_dir = _run_workflow_dispatch_plan_step(tmp_path / "valid", manifest_bytes)
+    assert result.returncode == 0, result.stderr
+    assert output == b'releases=["model-hub-engine-v7.2.149-1"]\n'
+    assert {p.name: p.read_bytes() for p in guarded_dir.iterdir()} == {
+        "model-hub-engine-v7.2.149-1.json": manifest_bytes,
+    }
+
+    bad_result, bad_output, bad_guarded_dir = _run_workflow_dispatch_plan_step(
+        tmp_path / "invalid", b'{"schema_version": 1}\n',
+    )
+    assert bad_result.returncode != 0
+    assert bad_output == b""
+    assert not bad_guarded_dir.exists()
+
+
 def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_through_the_script() -> None:
     import yaml
 
     text = (guard.REPO_ROOT / ".github/workflows/model-hub-engine-release-guard.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
     plan, job = workflow["jobs"]["plan"], workflow["jobs"]["guard"]
-    plan_run = "\n".join(step.get("run", "") for step in plan["steps"])
+    dispatch_plan_step = next(step for step in plan["steps"] if step.get("id") == "plan_dispatch")
+    sweep_plan_step = next(step for step in plan["steps"] if step.get("id") == "plan")
     guard_run = "\n".join(step.get("run", "") for step in job["steps"])
 
     assert "schedule" in workflow[True] and len(workflow[True]["schedule"]) == 2
@@ -716,17 +830,34 @@ def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_throug
     assert "needs.publish-patched-source.result == 'success'" in plan["if"]
     assert text.count("model_hub_engine_release_guard.py publish-draft") == 1
     assert '--target "$GITHUB_SHA"' in text and "--latest=false" in text and "--clobber" not in text
-    # The plan reads the channel through the shipped keys and keeps the packaged engine in the list.
+    # workflow_dispatch checks out the dispatched ref and guards only its manifest;
+    # push/schedule keep the full master + shipped tags + live channel sweep.
     assert plan["permissions"] == {"contents": "read"}
-    assert "model_hub_engine_channel.py commissioned" in plan_run
-    assert "model_hub_engine_channel.py listed" in plan_run
-    assert "model_hub_engine_release_guard.py plan" in plan_run
+    assert plan["outputs"]["releases"] == (
+        "${{ github.event_name == 'workflow_dispatch' && steps.plan_dispatch.outputs.releases || steps.plan.outputs.releases }}"
+    )
+    plan_checkouts = [step for step in plan["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert len(plan_checkouts) == 2
+    dispatch_checkout = next(step for step in plan_checkouts if step.get("if") == "github.event_name == 'workflow_dispatch'")
+    sweep_checkout = next(step for step in plan_checkouts if step.get("if") == "github.event_name != 'workflow_dispatch'")
+    assert "ref" not in dispatch_checkout.get("with", {}) and "fetch-depth" not in dispatch_checkout.get("with", {})
+    assert sweep_checkout["with"]["ref"] == "refs/heads/master" and sweep_checkout["with"]["fetch-depth"] == 0
+    assert dispatch_plan_step["if"] == "github.event_name == 'workflow_dispatch'"
+    assert "model_hub_engine_release_guard.py" in dispatch_plan_step["run"]
+    assert "--single-manifest" in dispatch_plan_step["run"]
+    assert "model_hub_engine_channel.py" not in dispatch_plan_step["run"]
+    assert "--listed-dir" not in dispatch_plan_step["run"]
+    assert sweep_plan_step["if"] == "github.event_name != 'workflow_dispatch'"
+    assert "model_hub_engine_channel.py commissioned" in sweep_plan_step["run"]
+    assert "model_hub_engine_channel.py listed" in sweep_plan_step["run"]
+    assert "model_hub_engine_release_guard.py plan" in sweep_plan_step["run"]
+    assert "--listed-dir" in sweep_plan_step["run"]
     # Each release is verified and recovered by the tested script, then backed up under its manifest digest.
     fallback = workflow["jobs"]["packaged-plan"]
-    for job_name in ("plan", "packaged-plan"):
-        checkout = workflow["jobs"][job_name]["steps"][0]["with"]
-        assert checkout["ref"] == "refs/heads/master" and checkout["fetch-depth"] == 0
-    assert fallback["needs"] == ["plan"] and fallback["if"] == "!cancelled() && needs.plan.result == 'failure'"
+    fallback_checkout = fallback["steps"][0]["with"]
+    assert fallback_checkout["ref"] == "refs/heads/master" and fallback_checkout["fetch-depth"] == 0
+    assert fallback["needs"] == ["plan"]
+    assert fallback["if"] == "!cancelled() && github.event_name != 'workflow_dispatch' && needs.plan.result == 'failure'"
     assert fallback["permissions"] == {"contents": "read"}
     fallback_run = "\n".join(step.get("run", "") for step in fallback["steps"])
     assert "release_guard.py plan" in fallback_run and "--listed-dir" not in fallback_run
