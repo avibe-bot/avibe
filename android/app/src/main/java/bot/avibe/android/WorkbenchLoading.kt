@@ -22,11 +22,11 @@ internal class WorkbenchLoading(context: Context) {
 }
 
 private class WorkbenchSkeleton(context: Context) : View(context) {
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x16707880 }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.workbench_skeleton_fill) }
     private val density = resources.displayMetrics.density
 
     init {
-        setBackgroundColor(Color.WHITE)
+        setBackgroundColor(context.getColor(R.color.page_background))
         isClickable = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }

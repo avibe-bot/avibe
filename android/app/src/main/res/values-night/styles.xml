@@ -1,3 +1,5 @@
 <resources>
     <style name="AvibeTheme" parent="android:style/Theme.Material.NoActionBar" />
+    <color name="page_background">#080812</color>
+    <color name="workbench_skeleton_fill">#32979FAA</color>
 </resources>

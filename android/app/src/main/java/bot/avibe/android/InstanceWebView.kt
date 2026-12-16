@@ -37,6 +37,7 @@ internal class InstanceWebView(
     private val loading: WorkbenchLoading? = null,
     private val onBrandHeader: (Boolean) -> Unit = {},
     private val compatibility: Boolean = false,
+    onStatusBarColor: (Int) -> Unit = {},
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
@@ -48,6 +49,8 @@ internal class InstanceWebView(
     private var destroyed = false
     private var rendererGone = false
     private var pendingBack: Any? = null
+    private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
+    val statusBarColor get() = statusBar.color
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
         openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount, setAccountActionAvailable, instanceName, compatibility)
@@ -55,6 +58,7 @@ internal class InstanceWebView(
 
     init {
         configure()
+        statusBar.install()
         bridgeInstalled = enableBridge && bridge.install()
     }
 
@@ -133,6 +137,7 @@ internal class InstanceWebView(
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
+                statusBar.pageStarted()
                 if (loading != null && !initialLoadFinished) {
                     pendingDocumentUrl = url
                     documentFinished = false
@@ -153,6 +158,7 @@ internal class InstanceWebView(
             override fun onPageCommitVisible(view: WebView, url: String) {
                 if (policy.isEmbedded(url)) {
                     committedOrigin = WebOrigin.fromUrl(url)
+                    statusBar.pageVisible()
                     if (committedOrigin == origin && Uri.parse(url).path != "/login") {
                         bridge.installOnCommittedDocument()
                     }
@@ -288,6 +294,7 @@ internal class InstanceWebView(
         documents.cancel(this)
         if (!rendererGone) {
             view.stopLoading()
+            statusBar.close()
             bridge.close()
         }
         view.destroy()

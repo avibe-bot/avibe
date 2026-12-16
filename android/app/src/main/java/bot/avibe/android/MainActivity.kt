@@ -7,6 +7,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
@@ -31,6 +32,7 @@ import androidx.webkit.WebViewCompat
 
 open class MainActivity : Activity() {
     private lateinit var root: FrameLayout
+    private lateinit var statusBarBackdrop: View
     private var runtime: InstanceWebView? = null
     private var runtimeContainer: View? = null
     private var onboarding: MobileOnboardingView? = null
@@ -52,27 +54,43 @@ open class MainActivity : Activity() {
     private val documents = DocumentActions(this)
     private val unreadNotifications = UnreadNotifications(this)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
+    private val initialPageColor get() = getColor(R.color.page_background)
 
+    @Suppress("DEPRECATION") // Android 14 and earlier need explicit status bar transparency.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         root = FrameLayout(this)
+        statusBarBackdrop = View(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        val windowContent = FrameLayout(this).apply {
+            addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(statusBarBackdrop, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, Gravity.TOP))
+        }
+        if (Build.VERSION.SDK_INT < 35) {
+            window.statusBarColor = if (Build.VERSION.SDK_INT >= 30) Color.TRANSPARENT else initialPageColor
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
-            root.setOnApplyWindowInsetsListener { view, insets ->
+            window.setStatusBarContrastEnforced(false)
+            windowContent.setOnApplyWindowInsetsListener { _, insets ->
                 val padding = insets.getInsets(
                     WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
                 )
-                view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+                root.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+                val strip = statusBarBackdrop.layoutParams
+                if (strip.height != padding.top) {
+                    strip.height = padding.top
+                    statusBarBackdrop.layoutParams = strip
+                }
                 WindowInsets.CONSUMED
             }
         }
-        setContentView(root)
+        setContentView(windowContent)
         if (Build.VERSION.SDK_INT >= 30) {
             val light = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
-            val bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (light) bars else 0, bars)
+            val navigation = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (light) navigation else 0, navigation)
         }
+        setStatusBarBackdrop(initialPageColor)
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
@@ -102,6 +120,21 @@ open class MainActivity : Activity() {
             returnRoute = savedInstanceState?.getString(STATE_ROUTE)
             returnAccount = savedInstanceState?.getString(STATE_ACCOUNT)
             showOnboarding(restore = true)
+        }
+    }
+
+    @Suppress("DEPRECATION") // Status bar color and icon flags remain the API 26–29 path.
+    private fun setStatusBarBackdrop(color: Int) {
+        statusBarBackdrop.setBackgroundColor(color)
+        val darkIcons = Color.luminance(color) > 0.179
+        if (Build.VERSION.SDK_INT >= 30) {
+            val status = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            window.insetsController?.setSystemBarsAppearance(if (darkIcons) status else 0, status)
+        } else {
+            window.statusBarColor = color
+            val status = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            val flags = window.decorView.systemUiVisibility
+            window.decorView.systemUiVisibility = if (darkIcons) flags or status else flags and status.inv()
         }
     }
 
@@ -263,6 +296,7 @@ open class MainActivity : Activity() {
 
     private fun showOnboarding(fragment: String = "", restore: Boolean = false, coverRuntime: Boolean = false) {
         closeOnboarding()
+        setStatusBarBackdrop(initialPageColor)
         if (coverRuntime) {
             runtime?.background()
             runtimeContainer?.visibility = View.INVISIBLE
@@ -284,6 +318,7 @@ open class MainActivity : Activity() {
                 ) {
                     closeOnboarding()
                     runtimeContainer?.visibility = View.VISIBLE
+                    setStatusBarBackdrop(runtime?.statusBarColor ?: initialPageColor)
                     if (isForeground) runtime?.foreground()
                     return@MobileOnboardingView
                 }
@@ -311,6 +346,7 @@ open class MainActivity : Activity() {
             beforeLogout = ::retireCoveredRuntime,
             leaveOnboarding = ::finish,
             showInstances = { showOnboarding("instances") },
+            onStatusBarColor = ::setStatusBarBackdrop,
         )
         onboarding = browser
         root.addView(browser.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -340,6 +376,7 @@ open class MainActivity : Activity() {
     private fun openInstance(origin: WebOrigin, route: String? = null) {
         closeOnboarding()
         closeRuntime()
+        setStatusBarBackdrop(initialPageColor)
         activeOrigin = origin
         val provider = WebViewCompat.getCurrentWebViewPackage(this)
         if (provider == null) {
@@ -378,6 +415,7 @@ open class MainActivity : Activity() {
             loading = loading,
             onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
             compatibility = compatibilityChrome,
+            onStatusBarColor = { color -> if (onboarding == null) setStatusBarBackdrop(color) },
         )
         if (compatibilityChrome) {
             // On the compatibility path, hardware composition can retain stale
@@ -520,6 +558,8 @@ open class MainActivity : Activity() {
     }
 
     private fun screen(title: Int): LinearLayout {
+        setStatusBarBackdrop(initialPageColor)
+        root.setBackgroundColor(initialPageColor)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(36), dp(24), dp(24))

@@ -28,12 +28,15 @@ internal class MobileOnboardingView(
     private val beforeLogout: () -> Unit,
     private val leaveOnboarding: () -> Unit,
     private val showInstances: () -> Unit,
+    onStatusBarColor: (Int) -> Unit,
 ) {
     val view = WebView(activity)
     private var closed = false
     private var busy = false
     private var restored = false
     private var handlingBack = false
+    private val statusBar = PageStatusBar(view, requireNotNull(WebOrigin.fromUrl(ORIGIN)),
+        { !closed && trustedPage(view.url?.let(Uri::parse)) }, onStatusBarColor)
 
     @SuppressLint("SetJavaScriptEnabled")
     fun open(fragment: String) {
@@ -52,6 +55,9 @@ internal class MobileOnboardingView(
         }
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                if (trustedPage(Uri.parse(url))) statusBar.pageVisible()
+            }
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
                 if (request.method == "GET" && trustedAsset(request.url) && (!request.isForMainFrame || trustedPage(request.url))) {
                     if (bundledPage != null && trustedPage(request.url)) {
@@ -59,6 +65,7 @@ internal class MobileOnboardingView(
                     } else loader.shouldInterceptRequest(request.url) ?: denied()
                 } else denied()
         }
+        statusBar.install()
         WebViewCompat.addWebMessageListener(view, PORT, setOf(ORIGIN)) { source, message, origin, mainFrame, reply ->
             if (closed || source !== view || origin.toString() != ORIGIN || !mainFrame || !trustedPage(view.url?.let(Uri::parse))) {
                 return@addWebMessageListener
@@ -167,6 +174,7 @@ internal class MobileOnboardingView(
 
     fun close() {
         closed = true
+        statusBar.close()
         WebViewCompat.removeWebMessageListener(view, PORT)
         view.stopLoading()
         view.destroy()
