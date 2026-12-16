@@ -1018,6 +1018,54 @@ def test_ra_tq_037_performance_retry_streak_cap_expiry_and_success(monkeypatch):
     assert remote_access._parse_timestamp(remote_access._recovery_payload()["next_attempt_at"]) == now + 60
 
 
+@pytest.fixture
+def after_tail_improvement(monkeypatch):
+    epoch = now = 2_000_000_000.0
+    monkeypatch.setattr(remote_access.time, "time", lambda: now)
+    monkeypatch.setattr(remote_access, "status", lambda config=None: {"running": True})
+    started = []
+    monkeypatch.setattr(remote_access.threading.Thread, "start", lambda thread: started.append(thread))
+    remote_access._finish_recovery(
+        trigger="tail_latency", result="improved", manual=False, previous_median=None, result_median=None,
+        previous_protocol="quic", result_protocol="http2", previous_p95=900, previous_p99=1800,
+        result_p95=380, result_p99=620,
+    )
+
+    def retry(seconds, path, *, trigger="tail_latency", connections=4):
+        nonlocal now
+        now = epoch + seconds
+        remote_access._normalize_recovery_schedule(legacy=False, now=now)
+        evidence = {"protocol": "http2", "ha_connections": connections, "request_path": path}
+        return remote_access.optimize_route(trigger=trigger, automatic_snapshot=evidence)
+
+    return retry, started
+
+
+def test_ra_tq_037_improved_tail_does_not_switch_back_on_the_same_wobble(after_tail_improvement):
+    retry, started = after_tail_improvement
+    wobble = _request_path(200, 930, 1850)
+    for elapsed in (240, 480, 539):
+        result = retry(elapsed, wobble)
+        assert not result["ok"]
+        assert result["error"] == "route_optimization_auto_wait"
+        assert result["retry_after_seconds"] == 540 - elapsed
+    assert not started
+    assert retry(540, wobble)["optimization_started"]
+    assert len(started) == 1
+
+
+@pytest.mark.parametrize(("trigger", "connections", "path"), [
+    ("tail_latency", 4, _request_path(350, 1800, 2200)),
+    ("tail_latency", 4, _request_path(250, 900, 3200)),
+    ("tail_latency", 4, _request_path(250, 900, 1800, failure_rate=0.15)),
+    ("availability", 0, None),
+])
+def test_ra_tq_037_real_degradation_can_switch_after_tail_improvement(after_tail_improvement, trigger, connections, path):
+    retry, started = after_tail_improvement
+    assert retry(180, path, trigger=trigger, connections=connections)["optimization_started"]
+    assert len(started) == 1
+
+
 @pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("age", [30, 1800])
 def test_ra_tq_038_legacy_history_rebases_once_and_discards_bypass(monkeypatch, version, age):

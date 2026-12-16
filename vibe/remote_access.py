@@ -145,6 +145,7 @@ CLEANUP_LOCK_WAIT_SECONDS = 60.0
 RECOVERY_EVALUATION_SECONDS = 45.0
 RECOVERY_DRAIN_SECONDS = 35.0
 RECOVERY_MANUAL_DEBOUNCE_SECONDS = 10
+TAIL_RECOVERY_COOLDOWN_SECONDS = 3 * tunnel_quality.REQUEST_PATH_WINDOW_SECONDS
 RECOVERY_RETRY_POLICY_VERSION = 2
 QUALITY_COMPARISON_MAX_AGE_SECONDS = 2 * QUALITY_SAMPLE_SECONDS
 REQUEST_PATH_PROBE_ATTEMPTS = 3
@@ -3726,10 +3727,38 @@ def _fresh_active_comparison_snapshot(
     return snapshot
 
 
-def _optimization_refused(current: dict[str, Any], error: str, now: float) -> dict[str, Any]:
+def _tail_retry_at(snapshot: dict[str, Any], now: float) -> float | None:
+    """Hold comparable automatic trials, not failure retries or manual requests."""
     recovery = _recovery_payload()
-    retry_at = recovery.get("next_attempt_at") if error == "route_optimization_auto_wait" else None
+    last = _parse_timestamp(recovery.get("last_attempt_at"))
+    if (
+        recovery.get("last_trigger") != "tail_latency"
+        or recovery.get("last_result") != "improved"
+        or recovery.get("result_protocol") != snapshot.get("protocol")
+        or last is None
+        or not 0 <= now - last < TAIL_RECOVERY_COOLDOWN_SECONDS
+        or tunnel_quality.route_unavailable(snapshot)
+    ):
+        return None
+    path = snapshot.get("request_path") or {}
+    if float(path.get("failure_rate") or 0) >= 0.10:
+        return None
+    # Reverse request_path_is_better's material gains against the pre-switch
+    # window. Comparing to the brief good trial would let the same wobble through.
+    for metric, ratio in (("p95", 0.80), ("p99", 0.60)):
+        before = recovery.get(f"previous_{metric}_ms")
+        current = _request_path_metric(path, metric)
+        if isinstance(before, (int, float)) and before > 0 and current is not None and current * ratio >= before:
+            return None
+    return last + TAIL_RECOVERY_COOLDOWN_SECONDS
+
+
+def _optimization_refused(
+    current: dict[str, Any], error: str, now: float, *, retry_at: str | None = None,
+) -> dict[str, Any]:
+    recovery = _recovery_payload()
     if error == "route_optimization_auto_wait":
+        retry_at = retry_at or recovery.get("next_attempt_at")
         last = _parse_timestamp(recovery.get("last_attempt_at"))
         if last is not None and now < last + QUALITY_SAMPLE_SECONDS:
             retry_at = tunnel_quality.utc_timestamp(max(last + QUALITY_SAMPLE_SECONDS, _parse_timestamp(retry_at) or 0))
@@ -3765,6 +3794,12 @@ def optimize_route(
             previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now) if manual else automatic_snapshot
             if previous is None:
                 return _optimization_refused(current, "route_optimization_evidence_unavailable", now)
+            if trigger == "tail_latency":
+                retry_at = _tail_retry_at(previous, now)
+                if retry_at is not None:
+                    return _optimization_refused(
+                        current, "route_optimization_auto_wait", now, retry_at=tunnel_quality.utc_timestamp(retry_at),
+                    )
             effective_trigger = trigger
             if manual and (int(previous.get("ha_connections") or 0) < 4 or tunnel_quality.route_unavailable(previous)):
                 effective_trigger = "availability"
