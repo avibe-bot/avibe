@@ -6,8 +6,10 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import json
 import re
 import secrets
+import uuid
 
 import sqlite3
 import math
@@ -46,7 +48,61 @@ def reserve_observation(conn, binding, instance):
     return conn.scalar(select(observations.c.issued).where(key))
 
 
-def observe(conn, owner, sequence, now):
+def _run_key(binding, instance):
+    from storage.device_health_source import fingerprint
+    return 'device.health.observation-run.v1:' + fingerprint(binding, instance)
+
+
+def _incarnation(conn, key, applied):
+    """Only an unbroken run ending at this exact applied number is usable."""
+    raw = conn.exec_driver_sql(
+        "SELECT CASE WHEN typeof(value_json)='text' AND length(CAST(value_json AS BLOB))<=256 "
+        "THEN CAST(value_json AS BLOB) END FROM state_meta WHERE key=?", (key,)).scalar()
+    if raw is None:
+        return None
+    try:
+        # Reject duplicate fields as well as extra ones, rather than taking the last value.
+        record = json.loads(raw.decode('utf-8'), object_pairs_hook=lambda pairs: dict(pairs) if len(pairs) == 2 else None)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(record, dict) or record.keys() != {'inc', 'through'}:
+        return None
+    inc, through = record['inc'], record['through']
+    if (isinstance(inc, str) and re.fullmatch('[0-9a-f]{32}', inc)
+            and type(through) is int and 0 <= through == applied):
+        return inc
+    return None
+
+
+def _write_run(conn, key, inc, through):
+    conn.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) '
+                         'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at',
+                         (key, json.dumps({'inc': inc, 'through': through})))
+
+
+def reserve_release(conn, binding: str, instance: str) -> tuple[int, str | None]:
+    """Capture continuity in the reservation writer, never after the live lookup."""
+    ticket = reserve_observation(conn, binding, instance)
+    applied = conn.scalar(select(observations.c.applied).where(observations.c.binding == binding,
+                                                               observations.c.instance_id == instance))
+    if type(applied) is not int or type(ticket) is not int or not 0 <= applied < ticket:
+        return ticket, None
+    key = _run_key(binding, instance)
+    inc = _incarnation(conn, key, applied)
+    if inc is None:
+        inc = uuid.uuid4().hex
+        _write_run(conn, key, inc, applied)
+    return ticket, inc
+
+
+def _overtaken(conn, owner, current, sequence, anchor):
+    applied, issued = current['applied'], current['issued']
+    return (anchor is not None and type(sequence) is type(applied) is type(issued) is int
+            and 0 < sequence < applied <= issued
+            and _incarnation(conn, _run_key(owner.binding, owner.instance), applied) == anchor)
+
+
+def observe(conn, owner, sequence, now, *, anchor=None):
     key = and_(observations.c.binding == owner.binding, observations.c.instance_id == owner.instance)
     current = conn.execute(select(observations).where(key)).mappings().one()
     contrary = (current['subject'], current['pairing_epoch']) != (owner.subject, owner.pairing_epoch)
@@ -56,13 +112,24 @@ def observe(conn, owner, sequence, now):
         revoke(conn, and_(links.c.binding == owner.binding, links.c.instance_id == owner.instance), now)
         conn.execute(codes.update().where(codes.c.binding == owner.binding, codes.c.instance_id == owner.instance)
                      .values(digest=None))
+        conn.exec_driver_sql('DELETE FROM state_meta WHERE key=?', (_run_key(owner.binding, owner.instance),))
     if sequence <= current['applied']:
         if contrary:
             # The older result is evidence of a discontinuity, not the current owner.
             # Invalidate every already-started release, including one between its two writers.
             barrier = current['issued'] + 1
             conn.execute(observations.update().where(key).values(issued=barrier, applied=barrier))
-        return False
+            return False
+        return _overtaken(conn, owner, current, sequence, anchor)
+    if not contrary:
+        # Even strict writers maintain the run. Never bridge a gap left by an older build,
+        # or infer continuity from a subject that could have changed away and back.
+        run_key = _run_key(owner.binding, owner.instance)
+        inc = _incarnation(conn, run_key, current['applied'])
+        if inc is not None and 0 < current['applied'] < sequence <= current['issued']:
+            _write_run(conn, run_key, inc, sequence)
+        else:
+            conn.exec_driver_sql('DELETE FROM state_meta WHERE key=?', (run_key,))
     # A first observation, a changed pairing epoch for the same account, and
     # a replay are not an account transfer. Commit the read fence with main's
     # accepted owner, before any private erasure can run.
@@ -75,10 +142,15 @@ def observe(conn, owner, sequence, now):
     return True
 
 
-def observation_current(conn, owner, sequence):
-    return conn.scalar(select(observations.c.applied).where(observations.c.binding == owner.binding,
-                       observations.c.instance_id == owner.instance, observations.c.subject == owner.subject,
-                       observations.c.pairing_epoch == owner.pairing_epoch)) == sequence
+def observation_current(conn, owner, sequence, *, anchor=None):
+    current = conn.execute(select(observations.c.applied, observations.c.issued).where(
+        observations.c.binding == owner.binding, observations.c.instance_id == owner.instance,
+        observations.c.subject == owner.subject, observations.c.pairing_epoch == owner.pairing_epoch,
+    )).mappings().first()
+    if current is None:
+        return False
+    # A damaged or missing run must never turn an exact ticket into a refusal.
+    return current['applied'] == sequence or _overtaken(conn, owner, current, sequence, anchor)
 
 
 def digest(value: str) -> str:
