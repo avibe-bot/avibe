@@ -105,9 +105,9 @@ _ERROR_OBSERVATION_BYTES = 256 * 1024
 _LOCAL_PROJECTION_TIMEOUT_SECONDS = ENGINE_TRANSPORT_TIMEOUT_SECONDS
 # A streamed response that sends the gateway no byte for this long is stalled.
 # The engine sets no timeout once its upstream is connected, so the gateway,
-# its downstream client, bounds it. Only (Source vendor, protocol) pairs whose
-# untranslated streams were measured to keep sending in every phase are
-# bounded: Anthropic sends a ping every 10 s, even while a relay buffers a tool
+# its downstream client, bounds it. The 120 s bound only covers pairs whose
+# untranslated streams were measured to keep sending in every phase.
+# Anthropic sends a ping every 10 s, even while a relay buffers a tool
 # call's input, and OpenAI's Responses events never paused for more than 36 s,
 # including before the first event of a cold 250K-token prompt. The engine
 # holds SSE comments and its translators drop heartbeats, so an xAI tool call
@@ -115,6 +115,10 @@ _LOCAL_PROJECTION_TIMEOUT_SECONDS = ENGINE_TRANSPORT_TIMEOUT_SECONDS
 # (docs/plans/model-hub-inference-deadlines.md, "Stream idle bound").
 _STREAM_IDLE_TIMEOUT_SECONDS = 120.0
 _STREAM_IDLE_BOUNDED_SOURCES = frozenset({("anthropic", "anthropic"), ("openai", "openai_responses")})
+# Across 1,737 successful Vibey Gemini streams (2026-12-15 19:53 to 12-16 10:20 UTC+8),
+# even the longest whole request was ~240 s, an upper bound on silence. Leave
+# headroom: transcoding can drop heartbeats during healthy long thinking.
+_VIBEY_GEMINI_OUTPUT_IDLE_SECONDS = 300.0
 _OFFICIAL_BASE_URLS = official_api_key_base_urls()
 logger = logging.getLogger(__name__)
 _ProjectedJSON = TypeVar("_ProjectedJSON")
@@ -1052,6 +1056,15 @@ class EngineClient:
                     return handle
                 prelude.close()
                 return ended(prelude_outcome)
+
+            # Only Vibey supplies a silence bound. Keep it through the entire
+            # prelude; after model output the Hub can interrupt but not replay.
+            if (
+                silence_bound_s is not None
+                and source.vendor == "gemini"
+                and request_protocol == source.protocol == "openai_chat"
+            ):
+                manual_read_bound = min(silence_bound_s, _VIBEY_GEMINI_OUTPUT_IDLE_SECONDS)
 
             loop = asyncio.get_running_loop()
             outcome_future: asyncio.Future[RawCallOutcome] = loop.create_future()

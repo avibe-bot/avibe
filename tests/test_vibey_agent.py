@@ -6237,6 +6237,75 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     assert harness.controller.im_client.sent == ["hi"]
 
 
+async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
+    engine, session, tmp_path, published, continuation_policy, monkeypatch,
+) -> None:
+    """MH-RUNTIME-013: only the Turn resumes after output, not the Hub or a request retry."""
+    from aiohttp import web
+
+    from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
+    from modules.agents.model_hub import ModelHubRuntimeRouter
+    from modules.agents.vibey.models import registry_providers
+    from tests.test_model_hub_l3 import _source
+    from tests.test_model_hub_retry_lifecycle import loopback_engine
+    from tests.test_model_hub_vibey_consumer import _vibey_service
+    from vibe.model_hub_runtime import client as engine_client
+
+    # Scale the 300s idle bound and the shorter 120s request retry window together.
+    idle = 0.5
+    monkeypatch.setattr(engine_client, "_VIBEY_GEMINI_OUTPUT_IDLE_SECONDS", idle)
+    monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
+    continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
+    source = _source("src_gemini01", "Gemini", vendor="gemini", protocol="openai_chat")
+    source.base_url = "https://example.invalid/v1"
+    service = _vibey_service(tmp_path, [source])
+    gateway = ModelHubTurnGateway(service)
+    harness = _Harness(engine, tmp_path, "telegram", [], providers=registry_providers(media_loader=None))
+    harness.controller.model_hub_runtime = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+    request = harness.request("hello")
+    request.vibe_agent_model = "menu-alias"
+    sent = []
+    cancelled = asyncio.Event()
+
+    async def respond(incoming: web.Request) -> web.StreamResponse:
+        sent.append((await incoming.json())["messages"])
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(incoming)
+        await response.write(b": metadata\n\n")
+        if len(sent) == 2:
+            # Metadata is not model output. This longer prelude must survive.
+            await asyncio.sleep(idle * 1.2)
+        await response.write(b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking"}}]}\n\n')
+        if len(sent) == 1:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        # Two shorter gaps must survive even though together they exceed the bound.
+        await asyncio.sleep(idle * 0.7)
+        await response.write(b": keep-alive\n\n")
+        await asyncio.sleep(idle * 0.7)
+        await response.write(_TEXT_STREAMS["openai_chat"][1].encode())
+        return response
+
+    try:
+        async with loopback_engine(tmp_path, service, respond):
+            await asyncio.wait_for(harness.agent.handle_message(request), timeout=6)
+    finally:
+        await gateway.close()
+
+    assert cancelled.is_set() and len(sent) == 2
+    assert [m for m in sent[1] if m["role"] == "user"] == [m for m in sent[0] if m["role"] == "user"]
+    assert harness.controller.im_client.sent == ["hi"]
+    assert harness.controller.terminals == [
+        {"turn": _turn(request.context), "is_error": False, "settled_by": "terminal_result"}
+    ]
+    rows = await harness.context_rows()
+    assert [entry.kind for entry in rows] == ["input", "response", "response"]
+    assert rows[1].message.stop_reason == "error"
+
+
 async def test_a_turn_runs_bash_through_the_real_job_host(engine, session, tmp_path, published) -> None:
     command = "printf 'hi from bash'"
     call = ToolCallBlock(id="call_bash", name="bash", arguments={"command": command})
