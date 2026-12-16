@@ -11,6 +11,7 @@ from config.platform_registry import im_platform_ids
 from config.v2_settings import RoutingSettings, SettingsStore, UserSettings, parse_settings_payload
 from core.auth import check_auth
 from core.bots import BotService
+from core.im_reply import destination, parse_room
 from core.message_context import bound_bot_handle
 from core.vibe_agents import VibeAgentStore
 from modules.im import MessageContext
@@ -119,6 +120,11 @@ def test_wechat_qr_rearms_only_hint_for_an_existing_disabled_user(store, monkeyp
     }
     new = store._service.load_state().users["wechat::new"]
     assert new.routing == RoutingSettings(bot_handle="main") and new.custom_cwd is None
+    assert not new.dm_chat_id
+    with BotService() as bots:
+        main = bots.ensure_main_bot()
+    target = destination(store._service.engine, main.session_id, parse_room("wechat::user::new"), None)
+    assert target.user_id == target.channel_id == "new"
 
 
 @pytest.mark.parametrize("race", ["revoke", "consume", "disabled", "enabled", "admin", "archive"])

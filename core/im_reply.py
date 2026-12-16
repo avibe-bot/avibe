@@ -18,7 +18,7 @@ from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
 from storage.agent_session_rows import visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
-from storage.models import message_deliveries, messages, scope_settings
+from storage.models import message_deliveries, messages, scope_settings, scopes
 from storage.settings_service import make_scope_id
 
 
@@ -42,7 +42,7 @@ def parse_room(room: str) -> ParsedSessionKey:
     return key
 
 
-def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None) -> bool:
+def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None, *, channel: str | None = None) -> dict | None:
     """One indexed SL identity, or the first in the exact room's prefix range.
 
     Lark addresses a reply by message alone. Never let an arbitrary message id
@@ -60,20 +60,38 @@ def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None) -
         query = query.where(column >= key[:-1], column < key[:-2] + ";").order_by(column)
     row = conn.execute(query.limit(1)).mappings().first()
     if not row:
-        return False
+        return None
     payload = execution_delivery_payload(conn, dict(row))
     if payload.get("author") != "harness":
-        return False
+        return None
     metadata = payload.get("metadata") or {}
     # Accepted batch members point at one Message. Match the full address and
     # message id on one stored origin, never across different batch members.
     first = (metadata.get("scheduled_provenance") or {}).get("platform_specific")
     for source in (first, *(metadata.get("merged_harness_sources") or [])):
         origin = source.get("im_origin") if isinstance(source, dict) else None
-        if isinstance(origin, dict) and origin.get("room") == room.to_key():
-            if message_id is None or origin.get("message_id") == message_id:
-                return True
-    return False
+        if not isinstance(origin, dict) or origin.get("room") != room.to_key():
+            continue
+        if message_id is not None and origin.get("message_id") != message_id:
+            continue
+        if room.is_dm and (origin.get("platform") != platform or origin.get("sender_id") != room.scope_id
+                           or (channel is not None and origin.get("channel_id") != channel)):
+            raise Refused("not_bound")
+        return origin
+    return None
+
+
+def _last_dm_channel(conn: Connection, room: ParsedSessionKey) -> str | None:
+    # Read by user scope and exact native identity, never by scanning Session history.
+    metadata = conn.scalar(select(scopes.c.metadata_json).where(scopes.c.id == room.session_scope))
+    last = json.loads(metadata or "{}").get("last_bot_dm")
+    if not isinstance(last, dict) or not last.get("message_id"):
+        return None
+    source = parse_room(last.get("room"))
+    if source.session_scope != room.session_scope:
+        return None
+    origin = _witness(conn, source, last["message_id"])
+    return origin.get("channel_id") if origin else None
 
 
 def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
@@ -95,18 +113,18 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
         if (settings.get("routing") or {}).get("bot_handle") != handle:
             raise Refused("not_bound")
         channel = settings.get("dm_chat_id") if room.is_dm else room.scope_id
-        if not channel or not _NATIVE_ID.fullmatch(channel):
+        # WeChat QR pairing stores no separate chat id: the DM channel is the user.
+        if room.is_dm and channel in (None, ""):
+            channel = room.scope_id if platform == "wechat" else _last_dm_channel(conn, room)
+        if not isinstance(channel, str) or not _NATIVE_ID.fullmatch(channel):
             raise Refused("not_bound")
         if room.is_dm and platform in {"telegram", "wechat"} and channel != room.scope_id:
             raise Refused("not_bound")
-        if platform in {"slack", "lark"}:
-            if thread and not _witness(conn, room, None):
-                raise Refused("unknown_thread")
-            if reply_to and not _witness(conn, room, reply_to):
-                raise Refused("unknown_reply_to")
-        elif platform == "telegram":
-            if reply_to and not _witness(conn, room, reply_to):
-                raise Refused("unknown_reply_to")
+        if platform in {"slack", "lark"} and thread and not _witness(conn, room, None, channel=channel):
+            raise Refused("unknown_thread")
+        if platform in {"slack", "lark", "telegram"} and reply_to and not _witness(conn, room, reply_to, channel=channel):
+            raise Refused("unknown_reply_to")
+        if platform == "telegram":
             # Telegram addresses General by omitting message_thread_id.
             if thread == "1":
                 thread = None

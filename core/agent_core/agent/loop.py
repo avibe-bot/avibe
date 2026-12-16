@@ -1841,7 +1841,7 @@ class Agent:
         validate_message_append(self._rows, session_id=self.session_id, kind="tool_result", message=message)
         await self._save_state()
         display_facts: Optional[dict[str, Any]] = None
-        if emit_finished and response_id and started is not None and call.name != "reply":
+        if emit_finished and response_id and started is not None:
             started_mono, started_iso = started
             ended_iso = datetime.now(timezone.utc).isoformat()
             duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))

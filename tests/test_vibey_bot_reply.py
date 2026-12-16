@@ -37,11 +37,14 @@ def bot(engine, session):
 def bind(engine, room, *, handle="research", enabled=True, chat=""):
     platform, scope, native = room.split("::")
     now = "2026-12-15T00:00:00Z"
+    settings = {"routing": {"bot_handle": handle}}
+    if chat is not None:
+        settings["dm_chat_id"] = chat
     with engine.begin() as conn:
         key = upsert_scope(conn, platform, scope, native, now=now)
         conn.execute(scope_settings.insert().values(
             scope_id=key, enabled=enabled, settings_version=1, created_at=now, updated_at=now,
-            settings_json=json.dumps({"routing": {"bot_handle": handle}, "dm_chat_id": chat}),
+            settings_json=json.dumps(settings),
             agent_name=None if handle else "agent",
         ))
 
@@ -56,11 +59,15 @@ def test_authorization_uses_exact_live_scope(engine, bot):
     bind(engine, "telegram::thread::C/9", handle=None)
     bind(engine, "slack::user::A", chat="D")
     bind(engine, "slack::user::B", chat="D2", enabled=False)
-    bind(engine, "slack::user::C")
+    bind(engine, "slack::user::C", chat=None)
+    bind(engine, "wechat::user::A", chat="other")
+    bind(engine, "wechat::user::B", chat=None, enabled=False)
+    bind(engine, "wechat::user::C", chat=None, handle="other")
     assert resolve("telegram::channel::C::thread::8").thread_id == "8"
     assert resolve("slack::user::A").channel_id == "D"
     bind(engine, "telegram::user::A", chat="other")
     for room in ("telegram::user::A", "telegram::channel::C", "telegram::channel::C::thread::1", "telegram::channel::C::thread::9",
+                 "wechat::user::A", "wechat::user::B", "wechat::user::C",
                  "slack::channel::A", "slack::channel::A::thread::T", "slack::user::B", "slack::user::C"):
         with pytest.raises(Refused, match="not_bound"):
             resolve(room)
@@ -73,13 +80,15 @@ def test_authorization_uses_exact_live_scope(engine, bot):
         resolve("slack::user::A")
 
 
+@pytest.mark.parametrize("dm", [False, True], ids=["channel", "dm-without-chat-id"])
 @pytest.mark.parametrize("steer", [False, True], ids=["start", "steer"])
-def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bot, steer):
+def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bot, steer, dm):
     sid = bot[0].session_id
-    bind(engine, "lark::channel::C2")
+    scope = "lark::user::A" if dm else "lark::channel::C2"
+    bind(engine, scope)
     with engine.begin() as conn:
         def admit(channel, thread, mid):
-            context = MessageContext("A", channel, "lark", thread, mid)
+            context = MessageContext("A", channel, "lark", thread, mid, {"is_dm": dm and channel == "C2"})
             return admit_bot_im_input(conn, context, session_id=sid, sender_name="Pat", text="hi").delivery
 
         start = [admit("C0", "T0", "M0")] if steer else [admit("C1", "T1", "M1"), admit("C2", "T2", "M2")]
@@ -102,8 +111,9 @@ def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bo
             )
         first, later = accepted
         assert first["message_id"] == later["message_id"] and later["snapshot_json"] is None
-    room = parse_room("lark::channel::C2::thread::T2")
-    assert destination(engine, sid, room, "M2").thread_id == "T2"
+    room = parse_room(scope + "::thread::T2")
+    target = destination(engine, sid, room, "M2")
+    assert (target.channel_id, target.thread_id) == ("C2", "T2")
     with pytest.raises(Refused, match="unknown_reply_to"):
         destination(engine, sid, room, "M1")
 
@@ -205,6 +215,56 @@ async def test_telegram_reply_targets_message_within_topic(send, engine, bot, mo
     payload = post.await_args.args[2]
     assert payload["chat_id"] == "C" and payload["message_thread_id"] == 7
     assert payload["reply_parameters"] == {"message_id": 123}
+
+
+@pytest.mark.parametrize("platform,channel", [("slack", "D1"), ("discord", "123"), ("lark", "oc_1"), ("telegram", "A")])
+async def test_missing_dm_chat_uses_only_latest_admitted_dm(send, engine, bot, platform, channel):
+    invoke, client, _ = send
+    sid = bot[0].session_id
+    room = f"{platform}::user::A"
+    bind(engine, room)
+    bind(engine, f"{platform}::user::B")
+    bind(engine, f"{platform}::user::C", enabled=False)
+
+    def admit(user, chat, mid, *, dm=True, thread=None):
+        context = MessageContext(user, chat, platform, thread, mid, {"is_dm": dm})
+        with engine.begin() as conn:
+            admit_bot_im_input(conn, context, session_id=sid, sender_name=user, text="hello")
+
+    admit("B", "other", "1")
+    admit("A", "group", "2", dm=False)
+    admit("C", "C", "3")
+    for user in ("A", "C"):
+        with pytest.raises(Refused, match="not_bound"):
+            destination(engine, sid, parse_room(f"{platform}::user::{user}"), None)
+    admit("A", "old", "99")
+    admit("A", channel, "4", thread="T" if platform in {"slack", "lark"} else None)
+    admit("A", "old", "99")  # A retry must not rewind the address.
+    admit("B", "other", "5")
+    assert (await invoke(room))["ok"]
+    target = client.send_message.await_args.args[0]
+    assert (target.user_id, target.channel_id) == ("A", channel)
+
+
+def test_lark_dm_stored_chat_cannot_be_overridden_by_a_different_native_parent(engine, bot):
+    sid = bot[0].session_id
+    bind(engine, "lark::user::A", chat="stored")
+    with engine.begin() as conn:
+        context = MessageContext("A", "other", "lark", None, "M", {"is_dm": True})
+        admit_bot_im_input(conn, context, session_id=sid, sender_name="A", text="hello")
+    room = parse_room("lark::user::A")
+    assert destination(engine, sid, room, None).channel_id == "stored"
+    with pytest.raises(Refused, match="not_bound"):
+        destination(engine, sid, room, "M")
+
+
+async def test_legacy_wechat_dm_without_chat_id_uses_bound_recipient(send, engine):
+    invoke, client, _ = send
+    room = "wechat::user::wx-user"
+    bind(engine, room, chat=None)
+    assert (await invoke(room))["ok"]
+    target = client.send_message.await_args.args[0]
+    assert target.user_id == target.channel_id == "wx-user"
 
 
 @pytest.mark.parametrize("room,channel", [("discord::channel::C", "C"), ("wechat::user::A", "A")])

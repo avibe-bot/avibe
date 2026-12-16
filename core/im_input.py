@@ -6,7 +6,7 @@ from dataclasses import replace
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
 from core.agent_input import im_dispatch_text
@@ -15,7 +15,7 @@ from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_context
 from modules.im import MessageContext
 from storage import message_deliveries
-from storage.models import scope_settings
+from storage.models import scope_settings, scopes
 from storage.settings_service import make_scope_id
 
 
@@ -115,10 +115,19 @@ def admit_bot_im_input(
         metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}}},
         to_bot=True,
     )
-    return admit_input(
+    delivery_id = delivery_id or message_deliveries.new_delivery_id()
+    admitted = admit_input(
         conn,
         envelope,
-        delivery_id=delivery_id or message_deliveries.new_delivery_id(),
+        delivery_id=delivery_id,
         dedupe_key=message_deliveries.native_dedupe_key(envelope.provenance.platform, native_id),
         reuse_existing=True,
     )
+    if address.is_dm and address.platform != "wechat" and admitted.delivery["id"] == delivery_id:
+        # Index the latest admitted DM across threads, not a replay or the newest
+        # lexical message id. The immutable origin remains the source of the chat id.
+        conn.execute(scopes.update().where(scopes.c.id == address.session_scope).values(
+            metadata_json=func.json_set(scopes.c.metadata_json, "$.last_bot_dm",
+                                        func.json_object("room", room, "message_id", message_id)),
+        ))
+    return admitted
