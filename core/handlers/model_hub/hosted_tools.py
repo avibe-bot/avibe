@@ -54,6 +54,8 @@ from vibe.backend_model_catalog import (
     source_image_models,
 )
 
+from core.model_hub_engine_manifest import EngineManifestError, release_revision
+
 from .capability_evidence import (
     HOSTED_TOOL_ASPECTS,
     CapabilityEvidenceStore,
@@ -151,6 +153,37 @@ class HostedEvidence:
         return self.refusal(source, model_id, feature) is not None
 
 
+# The engine release that stops injecting AGY built-in function declarations into a search-only request.
+_ANTIGRAVITY_SEARCH_EXECUTOR_REVISION: Final = (8, 1, 28, 3)
+
+
+def _engine_supports_antigravity_search_executor(engine: str | None) -> bool:
+    if not engine:
+        return False
+    try:
+        return release_revision(engine) >= _ANTIGRAVITY_SEARCH_EXECUTOR_REVISION
+    except EngineManifestError:
+        return False
+
+
+def _executor_on_engine(source: ModelHubSourceConfig, model_id: str, evidence: HostedEvidence) -> bool:
+    """Whether the running engine can serve this Source executor without a wasted upstream rejection.
+
+    Before engine ``v8.1.28-3`` the AGY content profile adds built-in function declarations to a search-only
+    request, so an Antigravity source executor would always be rejected as mixed tools; do not offer it as one.
+    """
+
+    if not (
+        source.vendor.strip().lower() == "gemini"
+        and source.protocol == "openai_chat"
+        and source.kind == "subscription"
+    ):
+        return True
+    if executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) != "google":
+        return True
+    return _engine_supports_antigravity_search_executor(evidence.engine)
+
+
 # A provider's dated snapshot of a model id, as `claude-haiku-4-5-20251001` is of `claude-haiku-4-5`.
 _DATED_SNAPSHOT: Final = re.compile(r"-\d{8}")
 
@@ -234,6 +267,8 @@ def executor_candidates(
     candidates: dict[str, ExecutorCandidate] = {}
     for source in _vibey_order(config):
         model_id = listed_executor_model(source, tool, spec_for=spec_for)
+        if model_id is not None and not _executor_on_engine(source, model_id, evidence):
+            model_id = None
         candidate = executor_candidate(source, model_id, tool, evidence=evidence, spec_for=spec_for) if model_id else None
         if candidate is not None:
             candidates[source.id] = candidate
@@ -351,7 +386,11 @@ def refused_executors(
     refused = []
     for source in _vibey_order(config):
         model_id = listed_executor_model(source, tool, spec_for=spec_for)
-        if model_id is not None and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call")):
+        if (
+            model_id is not None
+            and _executor_on_engine(source, model_id, evidence)
+            and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call"))
+        ):
             refused.append(source)
     return tuple(refused)
 
@@ -367,6 +406,8 @@ def executor_candidate(
     """
 
     if not any(model.id == model_id and not model.retired for model in source.models):
+        return None
+    if not _executor_on_engine(source, model_id, evidence):
         return None
     spec = _executor_runs_on(source, model_id, tool, spec_for=spec_for)
     if spec is None or evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call")):

@@ -424,6 +424,7 @@ async def test_an_antigravity_subscription_runs_google_search_on_its_own_source(
     service = _vibey_service(tmp_path, [_antigravity_source()], handles=[
         LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=ANTIGRAVITY), (json.dumps(GEMINI_SEARCH).encode(),)),
     ])
+    service.engine_stamp = "model-hub-engine-v8.1.28-3"
     _bind(service, "web_search", (ANTIGRAVITY, "gemini-3.5-flash-lite"))
     status, answer = await _call(service, "web_search", {"arguments": {"query": "CLIProxyAPI latest release"}})
 
@@ -466,6 +467,7 @@ async def test_antigravity_google_search_follows_prefer_native_and_falls_back(tm
         else [LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER))]
     )
     service = _vibey_service(tmp_path, [_antigravity_source(), *_sources()], handles=handles)
+    service.engine_stamp = "model-hub-engine-v8.1.28-3"
     _chain(service, "web_search", (XAI, "grok-4.6"))
     _EXECUTOR_MODELS["gemini"] = ("gemini-3.5-flash-lite",)
     if not prefer_native:

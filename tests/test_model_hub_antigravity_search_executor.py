@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 
+import pytest
+
 from config.v2_config import (
     KEYLESS_EXA_SOURCE_ID,
     ModelHubAgentSupplyConfig,
@@ -80,7 +82,7 @@ def _config(*, prefer_native: bool = True) -> ModelHubConfig:
 
 
 def _evidence(tmp_path) -> HostedEvidence:
-    return HostedEvidence(CapabilityEvidenceStore(tmp_path / "evidence.json"), "engine", "avibe")
+    return HostedEvidence(CapabilityEvidenceStore(tmp_path / "evidence.json"), "model-hub-engine-v8.1.28-3", "avibe")
 
 
 def test_a_gemini_subscription_model_keeps_the_function_and_runs_google_search_as_executor(tmp_path):
@@ -101,6 +103,16 @@ def test_a_gemini_subscription_model_keeps_the_function_and_runs_google_search_a
     assert request["tools"] == [{"googleSearch": {}}]
     assert "with Google Search" in request["systemInstruction"]["parts"][0]["text"]
     assert request["contents"] == [{"role": "user", "parts": [{"text": "今天的 BTC 价格"}]}]
+
+
+@pytest.mark.parametrize(
+    "engine", ["model-hub-engine-v8.1.28-2", "unknown-engine"], ids=["engine-2", "unknown-engine"],
+)
+def test_before_engine_3_the_antigravity_source_is_not_offered_as_executor(tmp_path, engine):
+    evidence = HostedEvidence(CapabilityEvidenceStore(tmp_path / "evidence.json"), engine, "avibe")
+    turn = freeze_turn_tools(_config(), evidence=evidence, spec_for=hosted_tool_spec, primary_source_id=ANTIGRAVITY)
+    slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID]
+    assert [(slot.source_id, slot.preferred) for slot in slots] == [(XAI, False)]
 
 
 def test_prefer_native_tries_the_turns_own_google_search_executor_before_the_saved_order(tmp_path):
