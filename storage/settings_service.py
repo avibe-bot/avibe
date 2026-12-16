@@ -158,6 +158,105 @@ def _require_preserved_access_policy(current: SettingsState, candidate: Settings
         raise InstanceAuthorizationError("owner")
 
 
+def scope_agent_for_background_run(conn: Connection, target) -> tuple[str | None, str | None]:
+    """Resolve implicit task/watch placement. A Bot is never the default Agent."""
+    from config.v2_settings import BotRoute
+
+    ids = [target.session_scope]
+    if target.platform == "telegram" and target.scope_type == "channel" and target.thread_id:
+        ids.insert(0, make_scope_id("telegram", "thread", make_thread_native_id(target.scope_id, target.thread_id)))
+    rows = conn.execute(
+        select(scope_settings.c.scope_id, scope_settings.c.agent_name, scope_settings.c.settings_json,
+               agents.c.id.label("agent_id"))
+        .select_from(scope_settings.outerjoin(agents, agents.c.name == scope_settings.c.agent_name))
+        .where(scope_settings.c.scope_id.in_(ids))
+    )
+    by_id = {row.scope_id: row for row in rows}
+    for scope_id in ids:
+        row = by_id.get(scope_id)
+        if row is not None:
+            if (_json_loads(row.settings_json, {}).get("routing") or {}).get("bot_handle") is not None:
+                raise BotRoute(BotRoute.agent_required)
+            return row.agent_name, row.agent_id
+    return None, None
+
+
+def available_scope_bots(conn: Connection, *, builtin_only: bool = False) -> set[str]:
+    from core.bots import BOT_BACKEND, is_valid_handle, list_bots_in
+
+    return {
+        bot.handle for bot in list_bots_in(conn)
+        if bot.agent.enabled and bot.agent.backend == BOT_BACKEND and is_valid_handle(bot.handle)
+        and (not builtin_only or bot.builtin)
+    }
+
+
+def available_main_bot_handle(conn: Connection) -> str | None:
+    """Optional creation default only. Never create or repair a Bot from a settings write."""
+    try:
+        return next(iter(available_scope_bots(conn, builtin_only=True)), None)
+    except Exception:
+        return None
+
+
+def _check_bot_bindings(
+    conn: Connection, current: SettingsState, candidate: SettingsState, *, explicit_owner: bool, snapshot: bool,
+    default_room: ChannelSettings | None = None,
+) -> None:
+    """Only explicit Owner edits under the write lock may change Bot destinations.
+
+    A topic override also pins or masks its parent's destination. Protect both
+    creating that override and deleting it to expose the parent's Bot again.
+    """
+    from vibe.authorization import InstanceAuthorizationError
+
+    for kind, before, after in (
+        ("channel", current.channels, candidate.channels),
+        ("thread", current.threads, candidate.threads),
+        ("user", current.users, candidate.users),
+    ):
+        for key in before.keys() | after.keys():
+            old, new = before.get(key), after.get(key)
+            default_handle = None
+            if explicit_owner and old is None and new is default_room and isinstance(new, ChannelSettings) and new.enabled:
+                default_handle = available_main_bot_handle(conn)
+                if default_handle is not None:
+                    new.routing = RoutingSettings(bot_handle=default_handle)
+                    new.custom_cwd = None
+                    new.require_bind = True
+            previous = old.routing.bot_handle if old else None
+            handle = new.routing.bot_handle if new else None
+            changed = previous != handle
+            if kind == "thread" and (old is None or new is None):
+                platform, native_id = _split_scoped_key(key)
+                channel_id, _ = split_thread_native_id(native_id)
+                parent_key = _make_scoped_key(platform, channel_id) if platform else channel_id
+                parent = (current if old is None else candidate).channels.get(parent_key)
+                changed = changed or bool(parent and parent.routing.bot_handle)
+            if changed and not explicit_owner:
+                raise InstanceAuthorizationError("owner")
+            # A bulk replacement has no Bot CAS token, even for an omitted
+            # channel. Only dedicated DELETE removes a user or topic row:
+            # the user POST merges, and the topic POST only upserts.
+            deletion = kind in {"thread", "user"} and new is None
+            if (changed and snapshot and not deletion) or (handle is not None and (
+                new.custom_cwd or new.routing != RoutingSettings(bot_handle=handle)
+            )):
+                platform, native_id = _split_scoped_key(key)
+                raise StaleScopeAgentBindingError(scope_id=make_scope_id(platform or "unknown", kind, native_id))
+            if changed and handle is not None and handle != default_handle:
+                if handle not in available_scope_bots(conn):
+                    raise ScopeBotUnavailableError(handle)
+
+
+class ScopeBotUnavailableError(ValueError):
+    code = "bot_not_found"
+
+    def __init__(self, handle: str) -> None:
+        super().__init__(self.code)
+        self.handle = handle
+
+
 class StaleScopeAgentBindingError(ValueError):
     code = "settings_conflict"
 
@@ -219,7 +318,7 @@ class SQLiteSettingsService:
         *,
         user_context: Any = None,
         baseline: SettingsState | None = None,
-        mutate: Callable[[SettingsState], None] | None = None,
+        mutate: Callable[[SettingsState], ChannelSettings | None] | None = None,
     ) -> str:
         """Persist ``state``, or apply ``mutate`` to the state held under the write lock.
 
@@ -239,9 +338,10 @@ class SQLiteSettingsService:
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
             current = self._load_state(conn)
+            default_room = None
             if mutate is not None:
                 state = copy.deepcopy(current)
-                mutate(state)
+                default_room = mutate(state)
             elif baseline is not None:
                 if not context.can_manage_access_members:
                     # A protected-field echo may equal the loaded value but no
@@ -249,6 +349,14 @@ class SQLiteSettingsService:
                     # snapshot before delta merging could silently drop the echo.
                     _require_preserved_access_policy(current, baseline)
                 state = _merge_settings_changes(current, draft, baseline)
+            # IM, bind codes and import have ambient local authority for other
+            # settings, but never supply the Web caller's explicit identity.
+            _check_bot_bindings(
+                conn, current, state,
+                explicit_owner=user_context is not None and context.can_manage_access_members,
+                snapshot=mutate is None,
+                default_room=default_room,
+            )
             if not context.can_manage_access_members:
                 _require_preserved_access_policy(current, state)
             now = _utc_now_iso()

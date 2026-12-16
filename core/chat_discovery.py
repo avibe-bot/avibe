@@ -1091,15 +1091,19 @@ def delete_scope(
             if row is None:
                 return {"removed": False, "dismissed": False}
             descendants = _descendant_scope_rows(conn, scope_id)
-            if not context.can_manage_access_members:
+            if user_context is None or not context.can_manage_access_members:
                 removed_ids = [scope_id, *(item["id"] for item in descendants)]
                 settings = conn.execute(
                     select(scope_settings.c.settings_json).where(scope_settings.c.scope_id.in_(removed_ids))
                 ).scalars()
                 # Removing a parent also removes thread overrides. All would
                 # return to the open default if rediscovered.
-                if any(json.loads(value or "{}").get("require_bind") for value in settings):
-                    raise InstanceAuthorizationError("owner")
+                for value in settings:
+                    payload = json.loads(value or "{}")
+                    if (payload.get("routing") or {}).get("bot_handle") or (
+                        not context.can_manage_access_members and payload.get("require_bind")
+                    ):
+                        raise InstanceAuthorizationError("owner")
             runtime_settings_changed = False
             for descendant in reversed(descendants):
                 _, descendant_changed = _remove_scope_row_preserving_history(conn, descendant)

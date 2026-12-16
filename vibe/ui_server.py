@@ -11059,7 +11059,7 @@ async def _scope_needs_new_session(result: dict) -> bool | None:
 async def scope_settings_patch(starlette_request: FastAPIRequest):
     async def handler():
         from vibe import api
-        from storage.settings_service import ScopeAgentUnavailableError, StaleScopeAgentBindingError
+        from storage.settings_service import ScopeAgentUnavailableError, ScopeBotUnavailableError, StaleScopeAgentBindingError
 
         body = await starlette_request.body()
         payload = await starlette_request.json() if body else {}
@@ -11068,9 +11068,14 @@ async def scope_settings_patch(starlette_request: FastAPIRequest):
         try:
             result = await asyncio.to_thread(api.patch_scope_settings, payload, user_context=user_context)
             changes = payload.get("changes")
-            if isinstance(changes, dict) and "routing" in changes:
+            if isinstance(changes, dict) and "routing" in changes and not result["settings"].get("expected_bot_handle"):
                 result["needs_new_session"] = await _scope_needs_new_session(result)
             return result
+        except ScopeBotUnavailableError as exc:
+            return _coded_error_response(
+                exc.code, t("error.bots.bot_not_found", _request_ui_language(), handle=exc.handle),
+                400, details={"handle": exc.handle},
+            )
         except api.ScopeSettingsRequestError as exc:
             return _coded_error_response(exc.code, exc.message, exc.status)
         except StaleScopeAgentBindingError as exc:
@@ -15713,7 +15718,7 @@ def users_delete(user_id):
     forbidden = _access_administration_forbidden()
     if forbidden is not None:
         return forbidden
-    result = api.remove_user(user_id, request.args.get("platform") or None)
+    result = api.remove_user(user_id, request.args.get("platform") or None, user_context=_request_authorization_context())
     if not result.get("ok"):
         return jsonify(result), 400
     return jsonify(result)

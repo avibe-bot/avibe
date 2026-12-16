@@ -54,6 +54,34 @@ existing settings writes):
 The bulk endpoints remain for the setup wizard and existing callers; the
 settings pages no longer use them.
 
+## Bot routes
+
+`routing.bot_handle` selects a Bot instead of a room Agent. `PATCH` with
+an explicit instance Owner is the only way to set or change it. Send the
+stored `expected_bot_handle` alongside `expected_agent_name`; an absent Bot
+token means no Bot. A new topic uses the parent's expectations. Selecting a
+Bot clears Agent overrides and cwd and sets `require_bind` on the channel or
+topic unless explicitly set to false. Selecting an Agent clears the Bot.
+A bound row returns `bot_available` even when its Bot has disappeared; its
+handle remains reserved as the destination, not an invitation to use the
+instance default. Compatibility snapshots cannot change a Bot route.
+Dedicated deletion of a bound scope requires an explicit Owner, as does
+masking or exposing an inherited Bot by adding or deleting a topic override.
+
+## First room enable
+
+The Web Owner can include `default_bot_on_enable: true` at the top level of
+`PATCH /api/settings/scope` with `changes.enabled: true` and no `changes.routing`.
+Only a new IM channel or group, or a new Telegram topic override whose parent
+is off or absent, gets the available main Bot. The same write clears Agent
+settings and cwd and sets `require_bind: true` even over a false platform seed.
+If the main Bot cannot be resolved, the ordinary enable stands. There is no
+backfill. With this intent, mention and binding flags are seeds, not edits:
+replaying it against an existing row or an already-on inherited topic preserves
+the gates. Use a separate ordinary PATCH to change them. Deleting a row removes
+its history. Members and callers without an explicit Owner keep ordinary PATCH
+semantics; snapshots, IM writes and imports do not request the default.
+
 ## Web pages
 
 Users, groups, and Telegram topics send each edit as a diff of the row before

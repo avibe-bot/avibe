@@ -131,6 +131,12 @@ def _infer_user_platform(user_id: str) -> str:
     return "unknown"
 
 
+class BotRoute(LookupError):
+    """A room bound to a Bot cannot be resolved as an Agent Session."""
+
+    agent_required = "room is bound to a Bot; name an Agent"
+
+
 @dataclass
 class RoutingSettings:
     agent_name: Optional[str] = None
@@ -142,6 +148,8 @@ class RoutingSettings:
     claude_agent: Optional[str] = None
     codex_agent: Optional[str] = None
     antigravity_agent: Optional[str] = None
+    # Alternative IM destination. Never resolve it through the Agent namespace.
+    bot_handle: Optional[str] = None
 
 
 # Retired per-backend spellings of a scope's model and effort (``claude_model``,
@@ -192,6 +200,7 @@ def routing_from_stored_payload(payload: Optional[dict]) -> RoutingSettings:
         claude_agent=payload.get("claude_agent"),
         codex_agent=payload.get("codex_agent"),
         antigravity_agent=payload.get("antigravity_agent"),
+        bot_handle=payload.get("bot_handle"),
     )
 
 
@@ -311,12 +320,20 @@ def _parse_routing(payload: dict) -> RoutingSettings:
         claude_agent=payload.get("claude_agent"),
         codex_agent=payload.get("codex_agent"),
         antigravity_agent=payload.get("antigravity_agent"),
+        bot_handle=payload.get("bot_handle"),
     )
 
 
 def routing_to_dict(routing: Optional[RoutingSettings]) -> dict:
     """A scope route as the settings API and storage spell it."""
     return asdict(normalize_routing_settings(routing))
+
+
+def _import_routing(payload: dict) -> RoutingSettings:
+    # Pre-SQLite settings never had authority to bind a Bot.
+    routing = _parse_routing(payload)
+    routing.bot_handle = None
+    return routing
 
 
 def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
@@ -346,7 +363,7 @@ def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
                         enabled=cp.get("enabled", False),
                         show_message_types=normalize_show_message_types(cp.get("show_message_types")),
                         custom_cwd=cp.get("custom_cwd"),
-                        routing=_parse_routing(cp.get("routing") or {}),
+                        routing=_import_routing(cp.get("routing") or {}),
                         require_mention=cp.get("require_mention"),
                         require_bind=cp.get("require_bind"),
                     )
@@ -386,7 +403,7 @@ def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
                         enabled=up.get("enabled", True),
                         show_message_types=normalize_show_message_types(up.get("show_message_types")),
                         custom_cwd=up.get("custom_cwd"),
-                        routing=_parse_routing(up.get("routing") or {}),
+                        routing=_import_routing(up.get("routing") or {}),
                         dm_chat_id=up.get("dm_chat_id", ""),
                         pending_bind_menu_hint=bool(up.get("pending_bind_menu_hint", False)),
                     )
@@ -404,7 +421,7 @@ def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
                 enabled=cp.get("enabled", False),
                 show_message_types=normalize_show_message_types(cp.get("show_message_types")),
                 custom_cwd=cp.get("custom_cwd"),
-                routing=_parse_routing(cp.get("routing") or {}),
+                routing=_import_routing(cp.get("routing") or {}),
                 require_mention=cp.get("require_mention"),
                 require_bind=cp.get("require_bind"),
             )
@@ -424,7 +441,7 @@ def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
                     enabled=up.get("enabled", True),
                     show_message_types=normalize_show_message_types(up.get("show_message_types")),
                     custom_cwd=up.get("custom_cwd"),
-                    routing=_parse_routing(up.get("routing") or {}),
+                    routing=_import_routing(up.get("routing") or {}),
                     dm_chat_id=up.get("dm_chat_id", ""),
                     pending_bind_menu_hint=bool(up.get("pending_bind_menu_hint", False)),
                 )
@@ -568,8 +585,11 @@ class SettingsStore:
             self._loaded_state = copy.deepcopy(self.settings)
             self._generation += 1
 
-    def apply(self, mutate: Callable[[SettingsState], None], *, user_context=None) -> None:
+    def apply(self, mutate: Callable[[SettingsState], ChannelSettings | None], *, user_context=None) -> None:
         """Run ``mutate`` on the authoritative settings inside one write transaction.
+
+        The mutation may return the newly enabled room to request the Owner's
+        main Bot default; all other mutations return None.
 
         Unlike ``save``, nothing this store loaded earlier is written back, so an
         edit cannot revert what another writer changed in the meantime. The store
@@ -917,11 +937,11 @@ class SettingsStore:
             expected = getattr(getattr(previous, "routing", None), "agent_name", None)
         setattr(current, "_agent_name_at_load", expected)
 
-    def remove_user(self, user_id: str, platform: Optional[str] = None) -> bool:
+    def remove_user(self, user_id: str, platform: Optional[str] = None, *, user_context=None) -> bool:
         key = self._user_key(user_id, platform)
         if key in self.settings.users:
             del self.settings.users[key]
-            self.save()
+            self.save(user_context=user_context)
             return True
         return False
 
