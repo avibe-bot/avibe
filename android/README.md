@@ -75,6 +75,15 @@ done
 
 On completion, remove the port forward and both reverse mappings before
 stopping the fixture server and emulator.
+For the first compatibility step on older WebView providers, start the same
+fixture with `--compat-chat` and launch the test APK with
+`--ez fixture_compatibility true`. This fixture-only flag forces the two
+missing capabilities observed on HONOR 50, while still checking the real
+restricted message listener. The server accepts a test chat message, emits
+its reply, and refuses remote sign-out so a second account can prove the app
+retired the old cookie and DOM storage on its own. Launch without the flag
+on the same emulator to check the ordinary profile and Workbench bridge.
+
 The direct picker below supports the separate runtime regression tests.
 
 Run its fixture server on the development machine and keep it open during the preview.

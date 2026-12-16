@@ -10,7 +10,6 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -20,6 +19,7 @@ internal class MobileOnboardingView(
     activity: Activity,
     private val session: MobileAccountSession,
     private val canRestore: Boolean,
+    private val documentStart: Boolean,
     private val onSelected: (InstanceSelection) -> Unit,
     private val openExternal: (String) -> Boolean,
     private val openPage: (String, () -> Unit) -> Boolean,
@@ -44,11 +44,19 @@ internal class MobileOnboardingView(
             allowContentAccess = false
             javaScriptCanOpenWindowsAutomatically = false
         }
+        val assets = view.context.assets
+        val script = assets.open("mobile-bridge.js").bufferedReader().use { it.readText() }
+            .replace("__AVIBE_MOBILE_ORIGIN__", JSONObject.quote(ORIGIN))
+        val bundledPage = if (documentStart) null else assets.open("mobile/mobile.html").bufferedReader().use {
+            installBundledMobileBridge(it.readText(), script).toByteArray(Charsets.UTF_8)
+        }
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
                 if (request.method == "GET" && trustedAsset(request.url) && (!request.isForMainFrame || trustedPage(request.url))) {
-                    loader.shouldInterceptRequest(request.url) ?: denied()
+                    if (bundledPage != null && trustedPage(request.url)) {
+                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(bundledPage))
+                    } else loader.shouldInterceptRequest(request.url) ?: denied()
                 } else denied()
         }
         WebViewCompat.addWebMessageListener(view, PORT, setOf(ORIGIN)) { source, message, origin, mainFrame, reply ->
@@ -127,8 +135,7 @@ internal class MobileOnboardingView(
                 })
             }
         }
-        val script = view.context.assets.open("mobile-bridge.js").bufferedReader().use { it.readText() }
-        WebViewCompat.addDocumentStartJavaScript(view, script.replace("__AVIBE_MOBILE_ORIGIN__", JSONObject.quote(ORIGIN)), setOf(ORIGIN))
+        if (documentStart) WebViewCompat.addDocumentStartJavaScript(view, script, setOf(ORIGIN))
         view.loadUrl("$ORIGIN/mobile/mobile.html${if (fragment.isEmpty()) "" else "#$fragment"}")
     }
 
@@ -205,8 +212,11 @@ internal class MobileOnboardingView(
             "app.openExternal" to setOf("url"), "app.dismiss" to emptySet(), "app.returnToInstance" to emptySet(),
             "app.openPage" to setOf("page"),
         )
-        fun supported(): Boolean = listOf(
-            WebViewFeature.MULTI_PROFILE, WebViewFeature.WEB_MESSAGE_LISTENER, WebViewFeature.DOCUMENT_START_SCRIPT,
-        ).all(WebViewFeature::isFeatureSupported)
     }
+}
+
+/** Runs the packaged bridge before any account page modules on older providers. */
+internal fun installBundledMobileBridge(page: String, script: String): String {
+    check("<head>" in page && !script.contains("</script", ignoreCase = true))
+    return page.replaceFirst("<head>", "<head><script>$script</script>")
 }

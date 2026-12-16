@@ -157,8 +157,17 @@ the guide has a Back action on both platforms.
 
 Native reuses the existing email, password, TOTP, and recovery-code endpoints.
 The current WebView profile holds the control plane and runtime cookies. Logout
-retires that profile locally, even if the server cannot be reached. Android
-requires support for isolated WebView profiles. This Android onboarding slice
+retires that profile locally, even if the server cannot be reached. On API 28
+and later, a provider with the restricted message listener can use a dedicated
+app process and a private WebView data directory when profiles are unavailable.
+Account changes start a fresh process and data directory. A cold launch under the
+same account restores the last available instance. Changing between storage modes
+requires a fresh sign-in. If document-start scripts are unavailable, the bundled
+account page loads its bridge before React. The instance uses browser mode with
+native Account and Switch instance buttons on the compatibility path. Voice,
+haptics, and local unread notifications in that mode are outside this step.
+
+This Android onboarding slice
 shows email and password sign-in. It omits provider and primary passkey
 sign-in. A passkey-only account can use a recovery code or add an authenticator
 from account settings. An enrollment gate directs the user to set up two-step

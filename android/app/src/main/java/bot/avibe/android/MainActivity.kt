@@ -25,7 +25,7 @@ import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import androidx.webkit.WebViewCompat
 
-class MainActivity : Activity() {
+open class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private var runtime: InstanceWebView? = null
     private var runtimeContainer: View? = null
@@ -36,6 +36,10 @@ class MainActivity : Activity() {
     private var returnOrigin: String? = null
     private var returnAccount: String? = null
     private var directFixture = false
+    private var waitingForCompatibility = false
+    private var compatibilityScope: String? = null
+    private lateinit var webFeatures: AccountWebViewFeatures
+    private val isolatedProcess get() = this is CompatibilityActivity
     private var activeOrigin: WebOrigin? = null
     private var isForeground = false
     private var sawInstanceBadge = false
@@ -47,7 +51,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (WebViewCompat.getCurrentWebViewPackage(this) != null) WebView.setWebContentsDebuggingEnabled(BuildConfig.LOCAL_FIXTURE)
         root = FrameLayout(this)
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
@@ -70,6 +73,23 @@ class MainActivity : Activity() {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
         directFixture = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra("fixture_picker", false)
+        if (this is CompatibilityActivity && !CompatibilityWebView.prepare(this, intent.getStringExtra(COMPATIBILITY_SCOPE))) {
+            showAccountUnavailable()
+            return
+        }
+        webFeatures = AccountWebViewFeatures(forceCompatibility())
+        if (!directFixture && !isolatedProcess) {
+            if (!prepareLauncherStorage()) {
+                showAccountUnavailable()
+                return
+            }
+            if (webFeatures.storage == AccountStorage.PROCESS) {
+                waitingForCompatibility = savedInstanceState?.getBoolean(STATE_WAITING_FOR_COMPATIBILITY) == true
+                if (!waitingForCompatibility) launchCompatibility()
+                return
+            }
+        }
+        if (WebViewCompat.getCurrentWebViewPackage(this) != null) WebView.setWebContentsDebuggingEnabled(BuildConfig.LOCAL_FIXTURE)
         if (directFixture) {
             val initial = fixtureInstances.firstOrNull { it.url == savedInstanceState?.getString(STATE_INSTANCE) }
             if (initial == null) showFixtureInstances() else openInstance(initial, savedInstanceState?.getString(STATE_ROUTE))
@@ -83,6 +103,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_WAITING_FOR_COMPATIBILITY, waitingForCompatibility)
         activeOrigin?.let { outState.putString(STATE_INSTANCE, it.url) }
         selected?.accountId?.let { outState.putString(STATE_ACCOUNT, it) }
         runtime?.restorableRoute()?.let { outState.putString(STATE_ROUTE, it) }
@@ -144,7 +165,16 @@ class MainActivity : Activity() {
     @Deprecated("Uses platform results for the document picker and browser.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == ACCOUNT_PAGE) {
+        if (requestCode == COMPATIBILITY_ACTIVITY) {
+            waitingForCompatibility = false
+            if (resultCode == RESULT_FIRST_USER) {
+                CompatibilityWebView.afterProcessExit(this) { ready ->
+                    if (!isDestroyed && !isFinishing) {
+                        if (ready) launchCompatibility() else showAccountUnavailable()
+                    }
+                }
+            } else finish()
+        } else if (requestCode == ACCOUNT_PAGE) {
             val complete = accountPageResult
             accountPageResult = null
             complete?.invoke()
@@ -189,6 +219,44 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun forceCompatibility() = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra(FORCE_COMPATIBILITY, false)
+
+    private fun prepareLauncherStorage(): Boolean {
+        val state = getSharedPreferences("account_launcher", MODE_PRIVATE)
+        val scope = state.getString(COMPATIBILITY_SCOPE, null)
+        when (webFeatures.storage) {
+            AccountStorage.PROCESS -> {
+                compatibilityScope = scope ?: CompatibilityWebView.newGeneration()
+                return scope != null || state.edit().putString(COMPATIBILITY_SCOPE, compatibilityScope).commit()
+            }
+            AccountStorage.PROFILE -> if (scope != null) {
+                // A change of storage mechanism requires a fresh sign-in. Never reopen the previous profile.
+                val account = getSharedPreferences("mobile_account", MODE_PRIVATE)
+                return account.edit().remove("profile").remove("account").commit() &&
+                    state.edit().remove(COMPATIBILITY_SCOPE).commit()
+            }
+            AccountStorage.UNAVAILABLE -> return false
+        }
+        return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchCompatibility() {
+        waitingForCompatibility = true
+        val activity = Intent(this, CompatibilityActivity::class.java).putExtra(COMPATIBILITY_SCOPE, compatibilityScope)
+        if (forceCompatibility()) activity.putExtra(FORCE_COMPATIBILITY, true)
+        startActivityForResult(activity, COMPATIBILITY_ACTIVITY)
+    }
+
+    private fun showAccountUnavailable() {
+        screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+    }
+
+    internal fun closeAccountForRestart() {
+        closeOnboarding()
+        retireCoveredRuntime()
+    }
+
     private fun showOnboarding(fragment: String = "", restore: Boolean = false, coverRuntime: Boolean = false) {
         closeOnboarding()
         if (coverRuntime) {
@@ -198,12 +266,13 @@ class MainActivity : Activity() {
             closeRuntime()
             activeOrigin = null
         }
-        if (!MobileOnboardingView.supported()) {
-            screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+        val expectedStorage = if (isolatedProcess) AccountStorage.PROCESS else AccountStorage.PROFILE
+        if (webFeatures.storage != expectedStorage || (isolatedProcess && CompatibilityWebView.retired)) {
+            showAccountUnavailable()
             return
         }
-        val session = account ?: MobileAccountSession.get(this).also { account = it }
-        val browser = MobileOnboardingView(this, session, restore, { selection ->
+        val session = account ?: MobileAccountSession.get(this, isolatedProcess).also { account = it }
+        val browser = MobileOnboardingView(this, session, restore, webFeatures.documentStart, { selection ->
             if (session.confirmsAccount(selection.accountId)) {
                 val currentSelection = selected
                 if (runtime != null && currentSelection?.accountId == selection.accountId &&
@@ -282,7 +351,7 @@ class MainActivity : Activity() {
         }
         val browser = InstanceWebView(
             this, origin, NavigationPolicy(origin, auth),
-            enableBridge = !directFixture || origin != fixtureBrowserMode,
+            enableBridge = !isolatedProcess && (!directFixture || origin != fixtureBrowserMode),
             openExternal = ::openExternal,
             showUnsupportedSignIn = { toast(R.string.sign_in_with_email) },
             showLoadFailure = {
@@ -295,7 +364,7 @@ class MainActivity : Activity() {
             documents = documents,
             setUnreadCount = ::setUnreadCount,
             resetUnreadCount = ::resetUnreadCount,
-            profileName = account?.profile()?.name,
+            profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
             setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
             instanceName = selected?.name,
@@ -428,6 +497,10 @@ class MainActivity : Activity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private companion object {
+        const val FORCE_COMPATIBILITY = "fixture_compatibility"
+        const val COMPATIBILITY_ACTIVITY = 46
+        const val COMPATIBILITY_SCOPE = "compatibility_scope"
+        const val STATE_WAITING_FOR_COMPATIBILITY = "waiting_for_compatibility"
         const val STATE_INSTANCE = "instance_origins"
         const val STATE_ACCOUNT = "workbench_account"
         const val STATE_ROUTE = "workbench_route"

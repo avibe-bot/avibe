@@ -23,12 +23,22 @@ const sessionKeyFor = (req) => cookie(req, 'fixture_account');
 const verified = (req, session) => session && (!session.needsFactor || cookie(req, 'fixture_proof') === session.proof);
 const storedCookie = (name, value, age = 3600) => `${name}=${value}; HttpOnly; SameSite=Lax; Max-Age=${age}; Path=/`;
 const failAfterCallback = process.argv.includes('--fail-first-discovery');
+const compatibilityChat = process.argv.includes('--compat-chat');
 const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
 const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
 const failSecondFactor = new Set(['totp', 'recovery']);
 const observations = { grants: 0, callbacks: 0, discoveryFailures: 0, reads: 0, factorPosts: 0, sends: 0, signOuts: 0 };
 const sentCodes = new Set();
 let nextSession = 0;
+async function readJson(req) {
+  let text = '';
+  for await (const chunk of req) {
+    text += chunk;
+    if (text.length > 4096) throw new Error('fixture request too large');
+  }
+  return JSON.parse(text);
+}
+
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, origin).pathname;
   const finish = (status, data, headers = {}) => {
@@ -38,16 +48,7 @@ const server = createServer(async (req, res) => {
   };
   let body = {};
   if (req.method === 'POST') {
-    try {
-      let text = '';
-      for await (const chunk of req) {
-        text += chunk;
-        if (text.length > 4096) return finish(413, {});
-      }
-      body = JSON.parse(text);
-    } catch {
-      return finish(400, {});
-    }
+    try { body = await readJson(req); } catch { return finish(400, {}); }
   }
   const sessionKey = sessionKeyFor(req);
   const session = sessions.get(sessionKey);
@@ -100,6 +101,7 @@ const server = createServer(async (req, res) => {
   if (path === '/api/mobile/session' && req.method === 'DELETE') {
     observations.signOuts++;
     if (req.headers.origin !== origin) return finish(403, {});
+    if (compatibilityChat) return finish(503, {}); // Leave the old account's cookies valid on the server.
     sessions.delete(sessionKey);
     return finish(200, { ok: true }, { 'Set-Cookie': [storedCookie('fixture_account', '', 0), storedCookie('fixture_proof', '', 0)] });
   }
@@ -144,6 +146,15 @@ if (process.argv.includes('--workbench')) {
       if (pattern !== '**/*') routes.unshift([pattern.slice(2), handler]);
     },
   });
+  const chat = new Map();
+  const chatSession = {
+    id: 'ses_main', scope_id: 'fixture', title: 'Fixture chat', agent_id: 'agt-main', agent_name: 'main',
+    agent_backend: 'codex', status: 'active', agent_status: 'idle', metadata: {},
+  };
+  const turnState = {
+    foreground: 'idle', in_flight: false, native_turn_started: false, pending_input_count: 0,
+    background_activities: [], pending_activity_output_count: 0, connection: 'connected',
+  };
   const assetTypes = {
     '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml',
     '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json',
@@ -156,14 +167,68 @@ if (process.argv.includes('--workbench')) {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(value));
     };
+    const session = sessions.get(sessionKeyFor(req));
+    if (compatibilityChat && verified(req, session)) {
+      let person = chat.get(session.kind);
+      if (!person) {
+        person = { messages: [], listeners: new Set() };
+        chat.set(session.kind, person);
+      }
+      if (path === '/api/events' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(': fixture\n\n');
+        person.listeners.add(res);
+        res.on('close', () => person.listeners.delete(res));
+        return;
+      }
+      if (path === '/api/sessions/ses_main/messages' && req.method === 'POST') {
+        let body;
+        try { body = await readJson(req); } catch { return json({}, 400); }
+        if (typeof body.text !== 'string' || !body.text.trim()) return json({}, 400);
+        const row = (type, text, metadata = {}) => ({
+          id: `fixture-${person.messages.length + 1}-${type}`, session_id: chatSession.id,
+          scope_id: chatSession.scope_id, type, author: type === 'result' ? 'agent' : 'user',
+          source: type === 'result' ? 'agent' : 'user', platform: 'avibe',
+          author_id: account(session.kind).id, text, content: {}, metadata, created_at: new Date().toISOString(),
+        });
+        const sent = row('user', body.text, body.metadata);
+        const reply = row('result', 'Isolated fixture reply');
+        person.messages.push(sent, reply);
+        console.log('POST /api/sessions/ses_main/messages 200');
+        json({ ok: true, id: sent.id });
+        setTimeout(() => {
+          for (const listener of person.listeners) {
+            listener.write(`event: message.new\ndata: ${JSON.stringify({ type: 'message.new', data: reply })}\n\n`);
+          }
+        }, 250);
+        return;
+      }
+      if (path.includes('/ses_main') && req.method === 'GET') {
+        const read = path.split('/').pop();
+        if (read === 'ses_main') return json({ ok: true, session: chatSession });
+        if (read === 'bootstrap') return json({
+          session: chatSession, capabilities: { can_chat: true }, config: config('en'),
+          agents: [{ name: 'main', backend: 'codex', enabled: true }], default_agent_name: 'main',
+          unread_count: 0, first_unread_message_id: null,
+          messages: person.messages, queued: [], draft: { text: '', updated_at: null },
+          next_after_id: null, next_before_id: null, turn_state: turnState,
+        });
+        if (read === 'messages') return json({ messages: person.messages, next_after_id: null, next_before_id: null });
+        if (read === 'turn-state') return json(turnState);
+        if (read === 'activity') return json({ groups: [] });
+        if (read === 'queue') return json({ queued: [] });
+      }
+      if (path === '/chat/ses_main' && req.method === 'GET') {
+        return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+      }
+    }
     if (req.method !== 'GET') return res.writeHead(405).end();
     if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
     if (path === '/api/session') {
-      const session = sessions.get(sessionKeyFor(req));
       if (!verified(req, session) || session.kind === 'empty') {
         return json({ authenticated: false }, 401);
       }
-      return json({ remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner' });
+      return json({ remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner', author_id: account(session.kind).id });
     }
     if (path === '/api/config') return json({ ...config('en'), setup_completed: true });
     for (const [pattern, handler] of routes) {
