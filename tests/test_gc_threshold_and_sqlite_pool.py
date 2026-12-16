@@ -125,27 +125,30 @@ def test_configure_service_gc_respects_custom_threshold_disabled_gc_free_threade
 
 
 @pytest.mark.parametrize(
-    ("read_only", "expected_pool_size"),
+    ("read_only", "binding_read", "expected_pool_size"),
     [
-        (False, 6),
-        (True, 4),
+        (False, False, 4),
+        (True, False, 2),
+        (True, True, 1),
     ],
 )
 def test_sqlite_pool_caps_idle_retention_while_burst_overflow_succeeds(
     tmp_path: Path,
     read_only: bool,
+    binding_read: bool,
     expected_pool_size: int,
 ) -> None:
-    """Pool sizing (6 rw / 4 ro, 16 overflow) handles 16-way bursts and closes surplus connections on checkin."""
+    """Pool sizing (4 rw / 2 ro / 1 binding-read, 16 overflow) handles 16-way bursts and closes surplus connections on checkin."""
     db_path = tmp_path / "pool.sqlite"
     run_migrations(db_path)
     sqlite_db.dispose_cached_sqlite_engines(db_path)
-    engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=read_only)
+    engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=read_only, binding_read=binding_read)
     try:
-        assert sqlite_db.SQLITE_POOL_SIZE == 6
-        assert sqlite_db.SQLITE_READ_ONLY_POOL_SIZE == 4
+        assert sqlite_db.SQLITE_POOL_SIZE == 4
+        assert sqlite_db.SQLITE_READ_ONLY_POOL_SIZE == 2
+        assert sqlite_db.SQLITE_BINDING_READ_POOL_SIZE == 1
         assert sqlite_db.SQLITE_MAX_OVERFLOW == 16
-        assert sqlite_db.SQLITE_CACHE_SIZE_PRAGMA == -16384
+        assert sqlite_db.SQLITE_CACHE_SIZE_PRAGMA == -4096
         assert engine.pool.size() == expected_pool_size
         assert engine.pool._max_overflow == sqlite_db.SQLITE_MAX_OVERFLOW == 16
 

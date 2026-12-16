@@ -26,19 +26,23 @@ _T = TypeVar("_T")
 #: Pauses between the attempts of ``retry_sqlite_write``: three attempts in all.
 SQLITE_WRITE_RETRY_DELAYS = (0.05, 0.1)
 _SQLITE_BUSY = 5
-#: QueuePool sizing for file-backed SQLite engines. Keep a small warm pool per
-#: engine (6 writable, 4 read-only) so normal concurrency stays hot without
-#: pinning dozens of 16 MiB SQLite page caches indefinitely, while overflow
-#: handles burst checkouts (up to 22 writable / 20 read-only concurrent
-#: connections) and closes surplus connections cleanly on checkin.
-SQLITE_POOL_SIZE = 6
-SQLITE_READ_ONLY_POOL_SIZE = 4
+#: QueuePool sizing for file-backed SQLite engines. Keep a right-sized warm pool
+#: per engine (4 writable, 2 read-only, 1 binding-read) so normal concurrency
+#: stays hot without pinning excessive per-connection SQLite page caches when
+#: idle (7 * 4 MiB = 28 MiB steady-state ceiling per process across all 3 pools),
+#: while overflow handles burst checkouts (up to 20 writable / 18 read-only /
+#: 17 binding-read concurrent connections) and closes surplus connections cleanly
+#: on checkin.
+SQLITE_POOL_SIZE = 4
+SQLITE_READ_ONLY_POOL_SIZE = 2
+SQLITE_BINDING_READ_POOL_SIZE = 1
 SQLITE_MAX_OVERFLOW = 16
-#: Per-connection SQLite page cache budget (negative = KiB, so -16384 = 16 MiB).
-#: Doubles SQLite's 2000-page (~8 MiB) default to keep hot B-tree index pages
-#: resident on multi-GB databases while staying bounded across QueuePool(6/4, 16)
-#: and working on both read-only and writable connections with zero write I/O.
-SQLITE_CACHE_SIZE_PRAGMA = -16384
+#: Per-connection SQLite page cache budget (negative = KiB, so -4096 = 4 MiB,
+#: or 1,024 4-KiB pages). Upper B-tree index nodes fit comfortably in 4 MiB per
+#: connection while leaf pages on multi-GB databases are shared across processes
+#: by the OS page cache, working on both read-only and writable connections with
+#: zero write I/O.
+SQLITE_CACHE_SIZE_PRAGMA = -4096
 #: Default per-connection SQLite busy timeout in milliseconds.
 SQLITE_BUSY_TIMEOUT_MS = 5000
 #: Busy timeout (ms) for lightweight read-only ``SqliteInvalidationProbe`` handles.
@@ -156,13 +160,19 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         URL.create("sqlite", database=path.as_uri(), query={"mode": "ro", "uri": "true"})
         if read_only else URL.create("sqlite", database=str(path))
     )
+    if binding_read:
+        pool_size = SQLITE_BINDING_READ_POOL_SIZE
+    elif read_only:
+        pool_size = SQLITE_READ_ONLY_POOL_SIZE
+    else:
+        pool_size = SQLITE_POOL_SIZE
     # Every connection is a ``CensusConnection`` so the loop-writer census (#2710)
     # can time a loop transaction to the end of SQLite's own commit.
     engine = create_engine(
         url,
         future=True,
         hide_parameters=True,
-        pool_size=SQLITE_READ_ONLY_POOL_SIZE if read_only else SQLITE_POOL_SIZE,
+        pool_size=pool_size,
         max_overflow=SQLITE_MAX_OVERFLOW,
         connect_args={"factory": loop_writers.CensusConnection},
     )
@@ -552,6 +562,59 @@ def dispose_cached_sqlite_engines(db_path: Path | None = None) -> None:
         engine.dispose()
 
 
+def _read_pool_metric(pool: object, method_name: str) -> int:
+    getter = getattr(pool, method_name, None)
+    if not callable(getter):
+        return 0
+    try:
+        value = int(getter())
+    except (NotImplementedError, AttributeError, TypeError, ValueError):
+        return 0
+    return max(0, value)
+
+
+def sqlite_pool_stats() -> dict[str, int]:
+    """Return privacy-safe aggregate counts for process-local cached SQLite pools.
+
+    Snapshots ``_cached_engines`` under ``_cached_engine_lock`` without I/O or
+    opening connections, returning only static keys and non-negative integer
+    counts (never database paths, URLs, or credentials).
+    """
+    with _cached_engine_lock:
+        snapshot = list(_cached_engines.items())
+
+    cached_engines = len(snapshot)
+    writable_engines = 0
+    readonly_engines = 0
+    pool_size = 0
+    checkedin = 0
+    checkedout = 0
+    overflow = 0
+
+    for key, engine in snapshot:
+        if bool(key[1]):
+            readonly_engines += 1
+        else:
+            writable_engines += 1
+        pool = getattr(engine, "pool", None)
+        if pool is None:
+            continue
+        pool_size += _read_pool_metric(pool, "size")
+        checkedin += _read_pool_metric(pool, "checkedin")
+        checkedout += _read_pool_metric(pool, "checkedout")
+        overflow += _read_pool_metric(pool, "overflow")
+
+    return {
+        "cached_engines": cached_engines,
+        "writable_engines": writable_engines,
+        "readonly_engines": readonly_engines,
+        "pool_size": pool_size,
+        "checkedin": checkedin,
+        "checkedout": checkedout,
+        "overflow": overflow,
+    }
+
+
 def _sqlite_probe_file_path(engine: Engine) -> Path | None:
     """Return the resolved existing file path for a file-backed SQLite engine, or None."""
     url = getattr(engine, "url", None)
@@ -609,7 +672,7 @@ class SqliteInvalidationProbe:
     connection for its lifetime. For file-backed SQLite engines, it opens a
     lightweight read-only ``sqlite3`` connection with ``PRAGMA cache_size = 0``
     and autocommit (``isolation_level=None``) so it never pins a pooled engine
-    connection, a 16 MiB SQLite page cache, or a WAL read snapshot.
+    connection, a 4 MiB SQLite page cache, or a WAL read snapshot.
     """
 
     def __init__(self, engine: Engine):
