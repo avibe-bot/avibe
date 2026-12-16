@@ -697,6 +697,9 @@ class EngineSupervisor:
             return EngineClient(self._connection)
 
     def _start_locked(self) -> EngineConnection:
+        return self._start_once_locked(allow_kv_retry=True)
+
+    def _start_once_locked(self, *, allow_kv_retry: bool) -> EngineConnection:
         self._start_attempted = True
         # A survivor shares the watched OAuth auth dir, whose grants the engine
         # rotates in place; a second engine beside it is never safe. Each later
@@ -817,7 +820,8 @@ class EngineSupervisor:
                 return connection
             time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
         os_errno = self._health_os_errno if exit_code is None else None
-        self._stop_locked()
+        answered = self._engine_answered
+        stopped = self._stop_locked()
         logger.warning(
             "Model Hub engine startup outcome=%s managed_version=%s exit_code=%s "
             "elapsed_seconds=%.3f readiness_budget_seconds=%.3f "
@@ -828,6 +832,16 @@ class EngineSupervisor:
             time.monotonic() - started_at,
             self.startup_timeout,
         )
+        if allow_kv_retry and exit_code is not None and not answered and stopped:
+            quarantined = self.state_store.quarantine_corrupt_kv_store(force=True)
+            if quarantined is not None:
+                logger.warning(
+                    "Model Hub engine exited before readiness (exit_code=%s); "
+                    "quarantined kv.db to %s and retrying startup once",
+                    exit_code,
+                    quarantined.name,
+                )
+                return self._start_once_locked(allow_kv_retry=False)
         raise EngineUnavailableError("models.engine.health_failed", os_errno=os_errno)
 
     def _oauth_grants_listed_locked(self, connection: EngineConnection) -> bool:

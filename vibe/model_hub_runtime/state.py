@@ -54,10 +54,15 @@ _CODEX_REFRESH_DIRECTORY = ".codex-refresh"
 ENGINE_LOG_DIR = "logs"
 _KV_STORE_FILENAME = "kv.db"
 _KV_STORE_CORRUPT_PREFIX = "kv.db.corrupt."
+_CORRUPT_KV_BACKUP_NAME_RE = re.compile(r"^kv\.db\.corrupt\.\d{8}T\d{6}Z-[0-9a-f]{8}$")
 _KV_STORE_MAX_CORRUPT_BACKUPS = 2
 _BBOLT_MAGIC = 0xED0CDAED
 _BBOLT_VERSION = 2
+_BBOLT_BRANCH_PAGE_FLAG = 0x01
+_BBOLT_LEAF_PAGE_FLAG = 0x02
 _BBOLT_META_PAGE_FLAG = 0x04
+_BBOLT_FREELIST_PAGE_FLAG = 0x10
+_BBOLT_PGID_NO_FREELIST = 0xFFFFFFFFFFFFFFFF
 _BBOLT_PAGE_HEADER_STRUCT = struct.Struct("<QHHI")
 _BBOLT_META_STRUCT = struct.Struct("<IIIIQQQQQQ")
 _BBOLT_META_READ_SIZE = _BBOLT_PAGE_HEADER_STRUCT.size + _BBOLT_META_STRUCT.size
@@ -1460,7 +1465,7 @@ class EngineStateStore:
             except EngineStateError:
                 logger.warning("Could not remove the engine lock beside a deleted OAuth grant", exc_info=True)
 
-    def quarantine_corrupt_kv_store(self) -> Path | None:
+    def quarantine_corrupt_kv_store(self, *, force: bool = False) -> Path | None:
         """Quarantine a corrupt engine bbolt ``kv.db`` cache before engine startup.
 
         In ``periodic`` sync mode an abrupt power loss can leave a torn ``kv.db``
@@ -1469,18 +1474,24 @@ class EngineStateStore:
         grants), moving an unreadable file aside lets the engine initialize a
         fresh cache cleanly on start.
 
+        When ``force`` is ``False`` (default), only files failing bbolt meta,
+        active root, or active freelist header checks are quarantined. When
+        ``force`` is ``True`` (used for a single bounded retry after the engine
+        exits before readiness), any existing regular non-empty unlocked ``kv.db``
+        is moved aside under the same safety guards.
+
         Returns the quarantined backup path when ``kv.db`` is moved aside, or
         ``None`` when the file is absent, empty, valid, held by another process,
         unsafe, or cannot be inspected safely.
         """
         with self._lock:
             try:
-                return self._quarantine_corrupt_kv_store_locked()
+                return self._quarantine_corrupt_kv_store_locked(force=force)
             except OSError as exc:
                 logger.warning("Skipping corrupt kv.db quarantine due to filesystem error: %s", exc)
                 return None
 
-    def _quarantine_corrupt_kv_store_locked(self) -> Path | None:
+    def _quarantine_corrupt_kv_store_locked(self, *, force: bool) -> Path | None:
         try:
             auth_stat = self.auth_dir.lstat()
         except FileNotFoundError:
@@ -1501,10 +1512,10 @@ class EngineStateStore:
             return None
 
         if os.name == "nt":
-            return self._quarantine_corrupt_kv_store_windows_locked(kv_path)
-        return self._quarantine_corrupt_kv_store_posix_locked(kv_path)
+            return self._quarantine_corrupt_kv_store_windows_locked(kv_path, force=force)
+        return self._quarantine_corrupt_kv_store_posix_locked(kv_path, force=force)
 
-    def _quarantine_corrupt_kv_store_posix_locked(self, kv_path: Path) -> Path | None:
+    def _quarantine_corrupt_kv_store_posix_locked(self, kv_path: Path, *, force: bool) -> Path | None:
         import fcntl
 
         open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1533,7 +1544,7 @@ class EngineStateStore:
                 raise
 
             fd_stat = os.fstat(fd)
-            if fd_stat.st_size == 0 or _has_valid_bbolt_meta(fd, fd_stat.st_size):
+            if fd_stat.st_size == 0 or (not force and _has_valid_bbolt_headers(fd, fd_stat.st_size)):
                 return None
 
             try:
@@ -1554,7 +1565,7 @@ class EngineStateStore:
         finally:
             os.close(fd)
 
-    def _quarantine_corrupt_kv_store_windows_locked(self, kv_path: Path) -> Path | None:
+    def _quarantine_corrupt_kv_store_windows_locked(self, kv_path: Path, *, force: bool) -> Path | None:
         import msvcrt
 
         open_flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
@@ -1578,7 +1589,7 @@ class EngineStateStore:
                 return None
 
             fd_stat = os.fstat(fd)
-            if fd_stat.st_size == 0 or _has_valid_bbolt_meta(fd, fd_stat.st_size):
+            if fd_stat.st_size == 0 or (not force and _has_valid_bbolt_headers(fd, fd_stat.st_size)):
                 return None
 
             try:
@@ -1646,7 +1657,7 @@ class EngineStateStore:
             logger.warning("Unable to list auth directory while pruning corrupt kv.db backups: %s", exc)
             return
         for entry in entries:
-            if not entry.name.startswith(_KV_STORE_CORRUPT_PREFIX):
+            if _CORRUPT_KV_BACKUP_NAME_RE.fullmatch(entry.name) is None:
                 continue
             try:
                 entry_stat = entry.lstat()
@@ -2091,6 +2102,8 @@ def _read_exact_at(fd: int, offset: int, size: int) -> bytes:
 @dataclass(frozen=True)
 class _BboltMeta:
     page_size: int
+    root_pgid: int
+    freelist_pgid: int
     total_pgid: int
     txid: int
 
@@ -2110,9 +2123,9 @@ def _parse_bbolt_meta_page(
         version,
         page_size,
         _mflags,
-        _root_pgid,
+        root_pgid,
         _root_seq,
-        _freelist_pgid,
+        freelist_pgid,
         total_pgid,
         txid,
         checksum,
@@ -2130,14 +2143,21 @@ def _parse_bbolt_meta_page(
     )
     if not is_valid:
         return None, candidate_page_size
-    return _BboltMeta(page_size=page_size, total_pgid=total_pgid, txid=txid), candidate_page_size
+    return (
+        _BboltMeta(
+            page_size=page_size,
+            root_pgid=root_pgid,
+            freelist_pgid=freelist_pgid,
+            total_pgid=total_pgid,
+            txid=txid,
+        ),
+        candidate_page_size,
+    )
 
 
-def _has_valid_bbolt_meta(fd: int, file_size: int) -> bool:
-    if file_size == 0:
-        return True
+def _select_active_bbolt_meta(fd: int, file_size: int) -> _BboltMeta | None:
     if file_size < _BBOLT_META_READ_SIZE:
-        return False
+        return None
     meta0_bytes = _read_exact_at(fd, 0, _BBOLT_META_READ_SIZE)
     meta0, meta0_page_size = _parse_bbolt_meta_page(
         meta0_bytes,
@@ -2176,15 +2196,52 @@ def _has_valid_bbolt_meta(fd: int, file_size: int) -> bool:
                 break
 
     if meta0 is not None and meta1 is not None:
-        active = meta1 if meta1.txid > meta0.txid else meta0
-    elif meta0 is not None:
-        active = meta0
-    elif meta1 is not None:
-        active = meta1
-    else:
+        return meta1 if meta1.txid > meta0.txid else meta0
+    if meta0 is not None:
+        return meta0
+    return meta1
+
+
+def _has_valid_bbolt_headers(fd: int, file_size: int) -> bool:
+    """Validate active bbolt meta, root page, and freelist page headers only."""
+    if file_size == 0:
+        return True
+    active = _select_active_bbolt_meta(fd, file_size)
+    if active is None:
+        return False
+    page_size = active.page_size
+    if active.total_pgid < 2 or active.total_pgid * page_size > file_size:
+        return False
+    if not (2 <= active.root_pgid < active.total_pgid):
         return False
 
-    return active.total_pgid >= 2 and active.total_pgid * active.page_size <= file_size
+    root_hdr = _read_exact_at(fd, active.root_pgid * page_size, _BBOLT_PAGE_HEADER_STRUCT.size)
+    if len(root_hdr) != _BBOLT_PAGE_HEADER_STRUCT.size:
+        return False
+    root_pgid, root_flags, _root_count, root_overflow = _BBOLT_PAGE_HEADER_STRUCT.unpack_from(root_hdr, 0)
+    if root_pgid != active.root_pgid or root_flags not in (_BBOLT_BRANCH_PAGE_FLAG, _BBOLT_LEAF_PAGE_FLAG):
+        return False
+    root_end = active.root_pgid + 1 + root_overflow
+    if root_end > active.total_pgid:
+        return False
+
+    if active.freelist_pgid not in (0, _BBOLT_PGID_NO_FREELIST):
+        freelist_pgid = active.freelist_pgid
+        if not (2 <= freelist_pgid < active.total_pgid) or freelist_pgid == active.root_pgid:
+            return False
+        fl_hdr = _read_exact_at(fd, freelist_pgid * page_size, _BBOLT_PAGE_HEADER_STRUCT.size)
+        if len(fl_hdr) != _BBOLT_PAGE_HEADER_STRUCT.size:
+            return False
+        fl_pgid, fl_flags, _fl_count, fl_overflow = _BBOLT_PAGE_HEADER_STRUCT.unpack_from(fl_hdr, 0)
+        if fl_pgid != freelist_pgid or fl_flags != _BBOLT_FREELIST_PAGE_FLAG:
+            return False
+        fl_end = freelist_pgid + 1 + fl_overflow
+        if fl_end > active.total_pgid:
+            return False
+        if not (fl_end <= active.root_pgid or freelist_pgid >= root_end):
+            return False
+
+    return True
 
 
 def _oauth_account_label(payload: dict[str, Any]) -> str | None:
