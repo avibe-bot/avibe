@@ -660,10 +660,14 @@ export const Transcript = memo(function Transcript({
   useLayoutEffect(() => {
     drawnChipsRef.current = chips;
   });
-  const activity = useMemo(
-    () => (activityProp && chips ? { ...activityProp, beforeAnchor: chips.beforeAnchor, afterAnchor: chips.afterAnchor, topGroups: chips.topGroups } : activityProp),
-    [activityProp, chips],
+  // The props as they are, unless chips are held back: then the held lists stand in for them.
+  const heldView = useMemo(
+    () => (activityProp && heldChips && chips !== settledChips
+      ? { ...activityProp, beforeAnchor: chips!.beforeAnchor, afterAnchor: chips!.afterAnchor, topGroups: chips!.topGroups }
+      : null),
+    [activityProp, heldChips, chips, settledChips],
   );
+  const activity = heldView ?? activityProp;
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const lastIsAgentTerminal =
     !!lastMessage && isTerminalAgentMessage(lastMessage) && !isRetriedFailureNotice(lastMessage);
@@ -1031,10 +1035,10 @@ export const Transcript = memo(function Transcript({
   }), [isAtRest]);
   // The platform is carrying the reader: hold the chips as drawn until rest (see above).
   const carryReader = useCallback(() => {
-    if (carriedRef.current) return;
+    // Activity off: no chips will ever come, so nothing is tracked, held or re-rendered on the scroll path.
+    if (carriedRef.current || !activityEnabledRef.current) return;
     carriedRef.current = true;
-    // Activity off: no chips will ever come, so no state and no extra render on the scroll path.
-    if (activityEnabledRef.current) setHeldChips(drawnChipsRef.current);
+    setHeldChips(drawnChipsRef.current);
     void whenSettled().then(() => {
       carriedRef.current = false;
       setHeldChips(null);
