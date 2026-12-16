@@ -404,6 +404,30 @@ def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_sha
             'conditional-assign',
             {'ios/scripts/method_gate_plan.py': b'if True:\n    PLANNER_VERSION = 2\n'},
         ),
+        'walrus-only': commit_tree(
+            'walrus-only',
+            {'ios/scripts/method_gate_plan.py': b'ALSO = (PLANNER_VERSION := 2)\n'},
+        ),
+        'walrus-rebind': commit_tree(
+            'walrus-rebind',
+            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\nALSO = (PLANNER_VERSION := 1)\n'},
+        ),
+        'from-import': commit_tree(
+            'from-import',
+            {'ios/scripts/method_gate_plan.py': b'from foo import PLANNER_VERSION\n'},
+        ),
+        'import-as': commit_tree(
+            'import-as',
+            {'ios/scripts/method_gate_plan.py': b'import foo as PLANNER_VERSION\n'},
+        ),
+        'def-rebind': commit_tree(
+            'def-rebind',
+            {'ios/scripts/method_gate_plan.py': b'def PLANNER_VERSION():\n    return 2\n'},
+        ),
+        'del-binding': commit_tree(
+            'del-binding',
+            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\ndel PLANNER_VERSION\n'},
+        ),
     }
 
     subprocess.run(['git', '-C', repo, 'checkout', '-q', trusted_tip_sha], check=True)

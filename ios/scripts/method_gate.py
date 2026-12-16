@@ -299,42 +299,59 @@ def _parse_planner_version_source(source: str, *, context: str) -> int:
         tree = ast.parse(source, filename=context)
     except SyntaxError:
         raise ValueError(f'Invalid Python syntax in candidate planner module {context}') from None
-    found: list[int] = []
+
+    canonical: list[tuple[int, int]] = []
     for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-            names = [n for target in targets for n in ast.walk(target) if isinstance(n, ast.Name) and n.id == 'PLANNER_VERSION']
-            if not names:
-                continue
-            if len(targets) != 1 or not isinstance(targets[0], ast.Name) or targets[0].id != 'PLANNER_VERSION':
-                raise ValueError(f'Unsupported PLANNER_VERSION assignment form in {context}')
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == 'PLANNER_VERSION'
+            and isinstance(node.targets[0].ctx, ast.Store)
+        ):
             if not isinstance(node.value, ast.Constant) or type(node.value.value) is not int:
                 raise ValueError(f'Non-literal PLANNER_VERSION in {context}')
-            found.append(node.value.value)
-        elif isinstance(node, ast.AnnAssign):
-            target = node.target
-            names = [n for n in ast.walk(target) if isinstance(n, ast.Name) and n.id == 'PLANNER_VERSION']
-            if not names:
-                continue
-            if not isinstance(target, ast.Name) or target.id != 'PLANNER_VERSION':
-                raise ValueError(f'Unsupported PLANNER_VERSION annotated assignment form in {context}')
+            canonical.append((id(node.targets[0]), node.value.value))
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == 'PLANNER_VERSION'
+            and isinstance(node.target.ctx, ast.Store)
+        ):
             if node.value is None or not isinstance(node.value, ast.Constant) or type(node.value.value) is not int:
                 raise ValueError(f'Non-literal PLANNER_VERSION in {context}')
-            found.append(node.value.value)
-        elif isinstance(node, ast.AugAssign):
-            if any(isinstance(n, ast.Name) and n.id == 'PLANNER_VERSION' for n in ast.walk(node.target)):
-                raise ValueError(f'Unsupported augmented PLANNER_VERSION assignment in {context}')
-        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if any(
-                isinstance(n, ast.Name) and n.id == 'PLANNER_VERSION' and isinstance(n.ctx, ast.Store)
-                for n in ast.walk(node)
-            ):
-                raise ValueError(f'Conditional or nested PLANNER_VERSION assignment in {context}')
-    if not found:
-        return 1
-    if len(found) > 1:
+            canonical.append((id(node.target), node.value.value))
+
+    if len(canonical) > 1:
         raise ValueError(f'Duplicate PLANNER_VERSION assignments in {context}')
-    version = found[0]
+    allowed_target_id = canonical[0][0] if canonical else None
+
+    # Walk the entire module AST to reject any other binding, redefinition, import, or deletion of PLANNER_VERSION
+    # (including walrus := in any RHS/expression, del, AugAssign, nested/conditional assigns, imports, defs, classes).
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and node.id == 'PLANNER_VERSION'
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and id(node) != allowed_target_id
+        ):
+            raise ValueError(f'Unsupported or non-canonical PLANNER_VERSION binding in {context}')
+        if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) == 'PLANNER_VERSION':
+            raise ValueError(f'Imported PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == 'PLANNER_VERSION':
+            raise ValueError(f'Function or class PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, ast.arg) and node.arg == 'PLANNER_VERSION':
+            raise ValueError(f'Parameter PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == 'PLANNER_VERSION':
+            raise ValueError(f'Pattern or handler PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, ast.MatchMapping) and node.rest == 'PLANNER_VERSION':
+            raise ValueError(f'Pattern PLANNER_VERSION binding is not allowed in {context}')
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and 'PLANNER_VERSION' in node.names:
+            raise ValueError(f'Global/nonlocal PLANNER_VERSION declaration is not allowed in {context}')
+
+    if not canonical:
+        return 1
+    version = canonical[0][1]
     if version not in SUPPORTED_PLANNER_VERSIONS:
         raise ValueError(f'Unsupported PLANNER_VERSION={version!r} in {context}')
     return version
