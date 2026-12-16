@@ -2789,31 +2789,32 @@ final class DirectPathAppTests: XCTestCase {
         let runtime = try await select("instance-1", in: app)
         let attemptID = try XCTUnwrap(app.runtimeOpenAttempt?.id)
         let trace = SameOriginTrace()
-        defer { trace.report() }
+        defer { trace.report(terminated: record.page?.webContentProcessTerminated) }
         let steps = ScheduleSteps(route: "same-origin")
         let page = try await showRuntimePage(app, runtime, recording: record, fixtureDocumentOnly: true,
             reportingNavigationFor: attemptID, onScheduleDelivery: { _ in
-                trace.mark("js-delivered")
+                trace.mark("js-delivered") // Entry to the schedule callback; app-return is its defer.
                 steps.note("JS request delivered")
-            }, onScheduleRequestReturn: { trace.mark("app-return") })
+            }, scheduleTrace: trace)
         trace.mark("document")
         steps.note("document loaded")
         defer { page.close() }
 
         let requestEnded = CurrentValueSubject<Bool, Never>(false)
         let request = Task { @MainActor in
-            trace.mark("js-start")
+            trace.startJavaScript()
             steps.note("JS request started")
             defer {
                 trace.mark("js-task-end")
                 requestEnded.send(true)
             }
-            return try await page.systemScheduleRequest(
+            return try await page.tracedSystemScheduleRequest(
                 scheduleParams(
                     requestID: "request-same-origin-return",
                     operationID: "operation-same-origin-return",
                     now: now
-                )
+                ),
+                trace: trace
             )
         }
         let outcome = try await steps.waitForSameOriginReceipt(
@@ -2828,6 +2829,13 @@ final class DirectPathAppTests: XCTestCase {
             // Drive the production provisional delegate before the old WebKit
             // document is replaced, so its outstanding JS call can read the
             // native rejection. Then actually replace it with a same-origin page.
+            // finishSystemSchedule publishes nil just before it resumes the
+            // pending request. Observe only this synchronous delegate call:
+            // the private resume itself is between this willSet and exit.
+            let clearing = app.$systemScheduleConfirmation.dropFirst().first(where: { $0 == nil }).sink { _ in
+                trace.mark("confirmation-nil-published")
+            }
+            defer { clearing.cancel() }
             trace.mark("provisional-enter")
             try page.beginPrimaryProvisionalNavigation()
             trace.mark("provisional-exit")
@@ -10458,11 +10466,11 @@ final class DirectPathAppTests: XCTestCase {
         fixtureDocumentOnly: Bool = false,
         reportingNavigationFor attemptID: Int? = nil,
         onScheduleDelivery: ((SystemScheduleAdmission) -> Void)? = nil,
-        onScheduleRequestReturn: (@MainActor () -> Void)? = nil
+        scheduleTrace: SameOriginTrace? = nil
     ) async throws -> RuntimePage {
         let controller = try makeRuntimeController(app, runtime, fixtureDocumentOnly: fixtureDocumentOnly,
             reportingNavigationFor: attemptID, onScheduleDelivery: onScheduleDelivery,
-            onScheduleRequestReturn: onScheduleRequestReturn)
+            scheduleTrace: scheduleTrace)
         app.registerRuntimeController(controller, for: runtime)
         let page = try RuntimePage(controller: controller)
         // Recorded before its first load, which is also the page's.
@@ -10514,7 +10522,7 @@ final class DirectPathAppTests: XCTestCase {
         reportingNavigationFor attemptID: Int? = nil,
         afterScheduleAdmission: ((SystemScheduleAdmission?) -> Void)? = nil,
         onScheduleDelivery: ((SystemScheduleAdmission) -> Void)? = nil,
-        onScheduleRequestReturn: (@MainActor () -> Void)? = nil
+        scheduleTrace: SameOriginTrace? = nil
     ) throws -> WebViewController {
         let origin = try XCTUnwrap(WebOrigin(url: runtime.instance.url))
         let loadGate: DirectLoadGateProvider?
@@ -10543,8 +10551,12 @@ final class DirectPathAppTests: XCTestCase {
             // As the root view wires them: the old bridge's own entry points.
             systemScheduleRequest: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
-                defer { onScheduleRequestReturn?() }
-                return await app?.requestPageSystemSchedule(request, admission: admission)
+                defer { scheduleTrace?.mark("app-return") } // Fixture wrapper's last observable point.
+                let result = await app?.requestPageSystemSchedule(request, admission: admission)
+                // First test-visible instruction after the App's await, not
+                // the instant its continuation started running again.
+                scheduleTrace?.mark("app-await-returned")
+                return result
             },
             systemScheduleCancel: { [weak app] request, admission in
                 onScheduleDelivery?(admission)
@@ -11132,25 +11144,68 @@ private final class RuntimePageRecord {
 @MainActor
 private final class SameOriginTrace {
     private let started = ContinuousClock.now
-    private var previous: ContinuousClock.Instant?
-    private var longest = Duration.zero
-    private var clocks = ""
-    private var marks: [String] = []
+    private typealias Mark = (stage: String, elapsed: Duration, clocks: String)
+    private var marks: [Mark] = []
+    private var longestFixedGap = Duration.zero
+    private var jsStartMilliseconds = 0.0
 
     func mark(_ stage: StaticString) {
-        let now = ContinuousClock.now
-        let gap = (previous ?? started).duration(to: now)
-        previous = now
-        marks.append("\(stage)=\(started.duration(to: now))")
-        if gap > longest {
-            longest = gap
-            clocks = "at \(stage): " + ClockBeats.summary(since: started)
+        let elapsed = started.duration(to: .now)
+        let gap = elapsed - (marks.last?.elapsed ?? .zero)
+        let name = String(describing: stage)
+        // Only these two native gaps can still be split by the page's result.
+        let clocks = gap > longestFixedGap ? "at \(name): " + ClockBeats.summary(since: started) : ""
+        if name != "js-delivered" && name != "js-completion" {
+            longestFixedGap = max(longestFixedGap, gap)
         }
+        marks.append((name, elapsed, clocks))
     }
 
-    func report() {
+    func startJavaScript() {
+        jsStartMilliseconds = Date().timeIntervalSince1970 * 1000
+        mark("js-start")
+    }
+
+    // Date.now shares the host's epoch, not ContinuousClock's. Keep only the
+    // offset from js-start, bounded by the neighboring native events for
+    // clock rounding. Never log the page's result or its absolute times.
+    func pageTimes(_ result: [String: Any]?) {
+        guard let start = marks.first(where: { $0.stage == "js-start" }),
+              let created = result?["created"] as? Double,
+              let resolved = result?["resolved"] as? Double,
+              created <= resolved else { return }
+
+        func insert(_ stage: StaticString, _ ms: Double, before next: String) {
+            guard let i = marks.firstIndex(where: { $0.stage == next }), i > 0 else { return }
+            let lower = marks[i - 1].elapsed
+            let upper = marks[i].elapsed
+            let offset = ms - jsStartMilliseconds
+            guard offset >= WebKitReadiness.seconds(lower - start.elapsed) * 1000 - 1,
+                  offset <= WebKitReadiness.seconds(upper - start.elapsed) * 1000 + 1 else { return }
+            let elapsed = min(upper, max(lower, start.elapsed + .milliseconds(offset)))
+            // The next native event is our first chance to sample the clocks.
+            marks.insert((String(describing: stage), elapsed, marks[i].clocks), at: i)
+        }
+        insert("js-created", created, before: "js-delivered")
+        insert("js-resolved", resolved, before: "js-completion")
+    }
+
+    func report(terminated: Bool?) {
         mark("exit")
-        print("\n[gate-notice] same-origin \(marks.joined(separator: "; ")); longest gap \(clocks)")
+        var previous: Mark = ("start", .zero, "")
+        var longest = Duration.zero
+        var detail = ""
+        for mark in marks {
+            let gap = mark.elapsed - previous.elapsed
+            if gap > longest {
+                longest = gap
+                detail = "\(previous.stage) -> \(mark.stage) (\(gap)); beats \(mark.clocks)"
+            }
+            previous = mark
+        }
+        let stages = marks.map { "\($0.stage)=\($0.elapsed)" }.joined(separator: "; ")
+        let process = terminated.map { $0 ? "terminated" : "no-termination-seen" } ?? "unknown"
+        print("\n[gate-notice] same-origin \(stages); web-content=\(process); longest gap \(detail)")
     }
 }
 
@@ -11422,6 +11477,34 @@ private final class RuntimePage {
             in: nil,
             contentWorld: .page
         ) as? String
+    }
+
+    /// Only the same-origin scenario needs to separate WebKit's main-actor
+    /// callback from the request task's next turn. Keep the receipt as JSON
+    /// and propagate WebKit errors, including loss of the page's process.
+    func tracedSystemScheduleRequest(_ params: [String: Any], trace: SameOriginTrace) async throws -> String? {
+        guard let webView else { return nil }
+        let result: Result<String?, Error> = await withCheckedContinuation { continuation in
+            webView.callAsyncJavaScript(
+                """
+                const request = window.avibeNative.call("systemSchedule.request", params);
+                const created = Date.now();
+                const receipt = await request;
+                const resolved = Date.now();
+                return { created, resolved, receipt: JSON.stringify(receipt) };
+                """,
+                arguments: ["params": params], in: nil, in: .page
+            ) { result in
+                trace.mark("js-completion")
+                continuation.resume(returning: result.map { value in
+                    let envelope = value as? [String: Any]
+                    trace.pageTimes(envelope)
+                    return envelope?["receipt"] as? String
+                })
+            }
+        }
+        trace.mark("js-resumed")
+        return try result.get()
     }
 
     func systemScheduleOutcome(method: String, params: [String: Any]) async throws -> String? {

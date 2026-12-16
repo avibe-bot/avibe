@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
 import type { DownloadState, SavedAttachmentActions } from '@/lib/attachmentDownload';
-import { formatBytes } from '@/lib/filePreview';
+import { formatBytes } from '@/lib/formatBytes';
 import { isDesktopViewport } from '@/lib/useIsDesktop';
 import { cn } from '@/lib/utils';
 import { avoidMiniOcclusion } from '@/lib/attachmentToastPlacement';

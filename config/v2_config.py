@@ -249,9 +249,8 @@ def on_gemini_openai_compatible_endpoint(vendor: object, protocol: object, base_
 def _migrate_gemini_native_sources(payload: dict) -> dict:
     """Move every Gemini API key saved on Google's OpenAI-compatible endpoint to the native protocol it now speaks.
 
-    Only the protocol and the endpoint change. The Source keeps its id, credential, models and routes: a Gemini Source
-    names its models as Google lists them on either surface (``models/<id>``). Idempotent: a moved Source no longer
-    matches.
+    Only the protocol and endpoint change here. Keep model ids and routes intact until Model Hub can also
+    rename persisted SQLite selections. Idempotent: a moved Source no longer matches.
     """
 
     def moves(source: object) -> bool:

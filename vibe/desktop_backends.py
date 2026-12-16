@@ -150,8 +150,8 @@ BACKEND_SPECS: dict[str, DesktopBackendSpec] = {
         package_path=("@anthropic-ai", "claude-code"),
     ),
     "opencode": DesktopBackendSpec(
-        package="opencode-ai",
-        package_path=("opencode-ai",),
+        package="@opencode/cli",
+        package_path=("@opencode", "cli"),
     ),
     "antigravity": DesktopBackendSpec(
         package="google-antigravity/antigravity-cli",
@@ -159,6 +159,9 @@ BACKEND_SPECS: dict[str, DesktopBackendSpec] = {
         install_kind="release_archive",
     ),
 }
+
+
+_OPENCODE_V1 = DesktopBackendSpec(package="opencode-ai", package_path=("opencode-ai",))
 
 
 ActivationCallback = Callable[[str], None]
@@ -223,7 +226,7 @@ def resolve_published_desktop_backend(
     if (
         payload.get("schema_version") != CURRENT_DESCRIPTOR_SCHEMA_VERSION
         or payload.get("backend") != backend
-        or payload.get("package") != spec.package
+        or (payload.get("package") != spec.package and not (backend == "opencode" and payload.get("package") == _OPENCODE_V1.package))
         or not isinstance(payload.get("version"), str)
     ):
         return None
@@ -343,6 +346,8 @@ def install_desktop_backend(
             code="unknown_backend",
         )
     requested_version = _normalize_requested_version(version)
+    if backend == "opencode" and requested_version and requested_version.lstrip("vV").startswith("1."):
+        spec = _OPENCODE_V1
     toolchain = desktop_backend_toolchain(base_env, backend=backend)
     if toolchain is None:
         raise DesktopBackendError(
@@ -388,6 +393,8 @@ def install_desktop_backend(
             user_config.write_text("", encoding="utf-8")
             global_config.write_text("", encoding="utf-8")
             package_spec = f"{spec.package}@{requested_version}" if requested_version is not None else spec.package
+            if backend == "opencode" and requested_version is None:
+                package_spec += "@2"
             command = [
                 str(toolchain.node),
                 str(toolchain.npm_cli),
@@ -434,7 +441,7 @@ def install_desktop_backend(
                 )
             executable = _installed_native_executable(backend, spec, staging, package_dir)
             runtime_paths = _backend_runtime_path_entries(backend, executable, root=staging)
-            _verify_backend_executable(
+            probed = _verify_backend_executable(
                 backend,
                 executable,
                 root=staging,
@@ -445,6 +452,9 @@ def install_desktop_backend(
                     backend=backend,
                 ),
             )
+
+            if backend == "opencode" and probed != installed_version:
+                raise DesktopBackendError("OpenCode executable version differs from its package.", code="version_mismatch")
 
         releases_root = backend_root / "releases"
         releases_root.mkdir(mode=0o700, exist_ok=True)
@@ -1808,6 +1818,21 @@ def _installed_package_version(package_dir: Path, expected_package: str) -> str:
     return version
 
 
+def private_opencode_version(selected: str) -> str | None:
+    """Recover a damaged launcher's release from its own private npm tree."""
+    for parent in Path(selected).parents:
+        if parent.name != "node_modules" or not is_desktop_backend_path(parent):
+            continue
+        for spec, major in ((_OPENCODE_V1, "1"), (BACKEND_SPECS["opencode"], "2")):
+            try:
+                version = _installed_package_version(parent / spec.package, spec.package)
+            except DesktopBackendError:
+                continue
+            if re.fullmatch(major + r"\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", version):
+                return version
+    return None
+
+
 def _installed_native_executable(
     backend: str,
     spec: DesktopBackendSpec,
@@ -1832,8 +1857,10 @@ def _installed_native_executable(
     elif backend == "opencode":
         target_os = "windows" if os_name == "win32" else os_name
         executable_name = "opencode.exe" if os_name == "win32" else "opencode"
-        target_package = staging / "node_modules" / f"opencode-{target_os}-{arch}"
-        target_roots = [target_package, package_dir / "node_modules" / target_package.name]
+        # With lifecycle scripts disabled, the public bin is an error stub.
+        package = (Path(f"opencode-{target_os}-{arch}") if spec == _OPENCODE_V1
+                   else Path("@opencode", f"cli-{target_os}-{arch}"))
+        target_roots = [staging / "node_modules" / package, package_dir / "node_modules" / package]
         candidates = [target_root / "bin" / executable_name for target_root in target_roots]
     else:  # BACKEND_SPECS and callers keep this unreachable.
         candidates = []

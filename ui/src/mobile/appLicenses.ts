@@ -27,7 +27,7 @@ export interface AppSourceOffer {
 }
 export interface AppLicenses {
   schema_version: 1;
-  native: { state: 'pending' | 'published'; release_tag: string };
+  native: { state: 'pending' | 'published'; release_tag: string } | null;
   web: { sha256: string; packages: number };
   components: number;
   sources: AppSourceOffer[];

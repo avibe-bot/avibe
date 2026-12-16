@@ -7,6 +7,9 @@ permissions:
   contents: read
 
 jobs:
+  # Driver retry: full rerun only (Re-run all jobs, not --failed). Both legs
+  # and verify must share a run attempt: bind checks it inside each sealed
+  # receipt, so renaming an earlier attempt's artifact cannot make it valid.
   native:
     name: Windows driver (${{ matrix.leg }})
     runs-on: windows-latest

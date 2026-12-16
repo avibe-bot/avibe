@@ -849,6 +849,9 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     assert build_early_boot_index < build_schemes_index < build_boot_index
 
     shard_steps = workflow["jobs"]["gate-shard"]["steps"]
+    shard_toolchain_index = step_index(shard_steps, "Check pinned Xcode toolchain")
+    shard_select_index = step_index(shard_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
+    shard_early_boot_index = step_index(shard_steps, "Request early simulator boot")
     shard_download_products = step_index(shard_steps, "Download prebuilt test products and gate plan")
     shard_inspect_node = step_index(shard_steps, "Inspect shard Node fixture requirement")
     shard_download_node = step_index(shard_steps, "Download sealed pinned Node fixture bundle (consumer shard only)")
@@ -856,20 +859,55 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     assert shard_steps[shard_setup_node_index]["uses"].startswith("actions/setup-node@")
     assert shard_steps[shard_setup_node_index]["with"]["node-version"] == "26.13.1"
     shard_install_ui_index = step_index(shard_steps, "Install UI dependencies (consumer shard fallback only)")
-    shard_select_index = step_index(shard_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
-    shard_early_boot_index = step_index(shard_steps, "Request early simulator boot")
+    shard_fallback_early_boot_index = step_index(
+        shard_steps, "Request early simulator boot (consumer shard fallback only)",
+    )
     shard_boot_index = step_index(shard_steps, "Boot the pinned simulator")
 
     assert (
-        shard_download_products
+        shard_toolchain_index
+        < shard_select_index
+        < shard_early_boot_index
+        < shard_download_products
         < shard_inspect_node
         < shard_download_node
         < shard_setup_node_index
         < shard_install_ui_index
-        < shard_select_index
+        < shard_fallback_early_boot_index
+        < shard_boot_index
     )
     assert shard_select_index + 1 == shard_early_boot_index
-    assert shard_early_boot_index < shard_boot_index
+    assert shard_install_ui_index + 1 == shard_fallback_early_boot_index
+    assert shard_fallback_early_boot_index + 1 == shard_boot_index
+
+    early_boot = shard_steps[shard_early_boot_index]
+    fallback_boot = shard_steps[shard_fallback_early_boot_index]
+    boot_step = shard_steps[shard_boot_index]
+    assert early_boot.get("id") == "early_boot"
+    assert early_boot["if"].strip() == (
+        "needs.gate-build.outputs.node_fixture != '' || "
+        "(needs.gate-build.outputs.node_fixture_shards != '' && "
+        "!contains(fromJSON(needs.gate-build.outputs.node_fixture_shards), matrix.shard))"
+    )
+    assert fallback_boot["if"] == "steps.early_boot.outcome == 'skipped'"
+    expected_early_boot_cmd = 'xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."'
+    assert early_boot["run"] == expected_early_boot_cmd
+    assert fallback_boot["run"] == expected_early_boot_cmd
+    assert "if" not in boot_step and not boot_step.get("continue-on-error")
+    assert boot_step["run"] == 'xcrun simctl bootstatus "$SIMULATOR_ID" -b'
+
+    # Verify the early-boot gating truth table: normal/artifact/non-consumer shards overlap
+    # simulator boot with artifact download & inspection; fallback shards defer until after npm ci.
+    def eval_early_boot(node_fixture: str, node_fixture_shards: str, shard: int) -> bool:
+        return bool(node_fixture) or (
+            bool(node_fixture_shards) and shard not in json.loads(node_fixture_shards)
+        )
+
+    assert eval_early_boot("", "[]", 0) is True
+    assert eval_early_boot("12345", "[2]", 2) is True
+    assert eval_early_boot("", "[2]", 0) is True
+    assert eval_early_boot("", "[2]", 2) is False
+    assert eval_early_boot("", "", 0) is False
 
 
 @pytest.mark.parametrize("pin_state", ["pending", "published"])
@@ -1471,7 +1509,11 @@ def test_windows_platform_checks_route_prs_and_always_run_on_master() -> None:
     for win_job_name, win_steps in (("windows-model-hub", wmh_steps), ("windows-control-ipc", ipc_steps)):
         uv_env = next(step for step in win_steps if step.get("name") == "Point uv at the saved cache")
         assert r"UV_CACHE_DIR=$HOME\.cache\uv" in uv_env["run"], win_job_name
-        uv_restore = next(step for step in win_steps if step.get("uses", "").startswith("actions/cache/restore@"))
+        uv_restore = next(
+            step for step in win_steps
+            if step.get("uses", "").startswith("actions/cache/restore@")
+            and step.get("with", {}).get("path") == "~/.cache/uv"
+        )
         assert uv_restore["with"]["path"] == agent_cache["with"]["path"], win_job_name
         assert uv_restore["with"]["key"] == agent_cache["with"]["key"], win_job_name
     assert jobs["windows-agent"]["if"] == "fromJSON(needs.changes.outputs.dispatch_jobs)['windows-agent'] == 'run'"
@@ -2121,6 +2163,17 @@ def test_desktop_shell_moves_full_clippy_to_nightly_and_reuses_workspace_targets
     assert test_rust_step.get("if") is None
     assert test_rust_step.get("timeout-minutes") == 20
     assert "run_desktop_main_flow_smoke.py" not in (test_rust_step.get("run") or "")
+
+    # Desktop crate builds only the `rlib` consumed by desktop binaries, probes,
+    # and tests; mobile-only `staticlib`/`cdylib` targets would archive and link
+    # the full dependency graph on every `avibe_desktop_lib` build.
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+    tauri_manifest = tomllib.loads((ROOT / "desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))
+    assert tauri_manifest["lib"]["name"] == "avibe_desktop_lib"
+    assert tauri_manifest["lib"]["crate-type"] == ["rlib"]
 
     # Every --all-features test/build invocation stays on the unified workspace
     # feature graph rather than recompiling a single `-p` package.
@@ -3149,6 +3202,7 @@ exit 0''',
         step_env = {**leg_env, "HARNESS_STEP": step_name}
         for key, raw_val in (step.get("env") or {}).items():
             val = str(raw_val).replace("${{ github.workspace }}", str(ws))
+            val = val.replace("${{ matrix.os }}", matrix_os)
             py_rel = "Scripts/python.exe" if runner_os == "Windows" else "bin/python"
             val = val.replace(
                 "${{ runner.os == 'Windows' && 'Scripts/python.exe' || 'bin/python' }}",
@@ -3232,6 +3286,7 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
         workbench_build = find_indices(records, lambda r: r["tool"] == "node" and r["cwd"] == "ui" and r["argv"] == ["node_modules/vite/bin/vite.js", "build"])
         test_i18n = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "test:i18n"])
         test_bootstrap = find_indices(records, lambda r: r["tool"] == "npm" and r["cwd"] == "desktop" and r["argv"] == ["run", "test:bootstrap"])
+        cargo_fetch = find_indices(records, lambda r: r["tool"] == "cargo" and r["cwd"] == "desktop" and r["argv"] == ["fetch", "--locked"])
         cargo_fmt = find_indices(records, lambda r: r["tool"] == "cargo" and r["cwd"] == "desktop" and r["argv"] == ["fmt", "--all", "--", "--check"])
         test_lib_bins_tests = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["test", "--locked", "--workspace", "--all-features", "--lib", "--bins", "--tests"])
         test_doc = find_indices(records, lambda r: r["tool"] == "cargo" and r["argv"] == ["test", "--locked", "--workspace", "--all-features", "--doc"])
@@ -3256,6 +3311,7 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
             ("workbench build", workbench_build),
             ("test:i18n", test_i18n),
             ("test:bootstrap", test_bootstrap),
+            ("cargo fetch", cargo_fetch),
             ("cargo fmt", cargo_fmt),
             ("cargo test --lib --bins --tests", test_lib_bins_tests),
             ("cargo test --doc", test_doc),
@@ -3277,6 +3333,7 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
         assert max(desktop_npm_ci[0], ui_npm_ci[0]) < min(bootstrap_build[0], workbench_build[0]), matrix_os
         assert pip_uv[0] < uv_sync[0], matrix_os
         assert pip_yaml[0] < check_manifest[0], matrix_os
+        assert cargo_fetch[0] < test_lib_bins_tests[0], matrix_os
         assert max(bootstrap_build[0], workbench_build[0]) < test_lib_bins_tests[0], matrix_os
         assert sidecar_fixture[0] < sidecar_connect[0], matrix_os
         assert uv_sync[0] < cmd_eof[0] < cmd_timeout[0] < dsmoke_run[0], matrix_os
@@ -3298,6 +3355,13 @@ def _assert_desktop_shell_matrix_behavior(steps: list[dict], base_dir: Path) -> 
             assert len(vault_probes) == 3, matrix_os
             assert sdk_check and retired_probe and show_probe, matrix_os
             assert (bool(composer_probe)) == (matrix_os == "macos-26"), matrix_os
+            composer_prebuild = find_indices(
+                records,
+                lambda r: r["step"] == "Verify the Vault sandbox window boundary in a real WebView"
+                and r["tool"] == "cargo"
+                and "composer_caret_probe" in r["argv"],
+            )
+            assert bool(composer_prebuild) == (matrix_os == "macos-26"), matrix_os
             assert not (win_cred or win_elevated or win_cu or win_update), matrix_os
         else:
             assert win_cred and win_elevated and win_cu and win_update, matrix_os
@@ -3418,6 +3482,7 @@ def test_desktop_shell_matrix_parity_and_exclusive_timing_gates(tmp_path: Path) 
         ("Install bootstrap, shared UI, and startup fixture dependencies", "ui_npm_ci", 12, "ui-npm-ci"),
         ("Install bootstrap, shared UI, and startup fixture dependencies", "pip_uv", 13, "startup-venv"),
         ("Install bootstrap, shared UI, and startup fixture dependencies", "uv_sync", 14, "startup-venv"),
+        ("Install bootstrap, shared UI, and startup fixture dependencies", "cargo_fetch", 15, "cargo-fetch"),
         ("Build bootstrap and Workbench UI bundles and run static checks", "none", 0, None),
         ("Build bootstrap and Workbench UI bundles and run static checks", "bootstrap_build", 21, "bootstrap-build"),
         ("Build bootstrap and Workbench UI bundles and run static checks", "workbench_build", 22, "workbench-build"),
@@ -3513,7 +3578,14 @@ exit 0''',
         '''dir="$(basename "$(pwd)")"
 echo "cargo:$dir:$*"
 echo "cargo:$dir:$*" >> "$TRACE"
-[ "$FAIL_TARGET" = "cargo_fmt" ] && exit 25
+case "$*" in
+  "fetch --locked")
+    [ "$FAIL_TARGET" = "cargo_fetch" ] && exit 15
+    ;;
+  "fmt --all -- --check")
+    [ "$FAIL_TARGET" = "cargo_fmt" ] && exit 25
+    ;;
+esac
 exit 0''',
     )
 
@@ -3538,19 +3610,23 @@ exit 0''',
     recorded = set(trace.read_text(encoding="utf-8").splitlines())
 
     if step_name == "Install bootstrap, shared UI, and startup fixture dependencies":
-        all_lanes = ("desktop-npm-ci", "ui-npm-ci", "startup-venv")
+        all_lanes = ("desktop-npm-ci", "ui-npm-ci", "startup-venv", "cargo-fetch")
         if fail_target == "none":
             assert {
                 "npm:desktop:ci",
                 "npm:ui:ci",
                 "python:ws:-m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7",
                 "uv:ws:sync --frozen --no-install-project --no-dev",
+                "cargo:desktop:fetch --locked",
             } == recorded
         elif fail_target == "pip_uv":
             assert "uv:ws:sync --frozen --no-install-project --no-dev" not in recorded
-            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded
+            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded and "cargo:desktop:fetch --locked" in recorded
         elif fail_target == "uv_sync":
             assert "uv:ws:sync --frozen --no-install-project --no-dev" in recorded
+            assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded and "cargo:desktop:fetch --locked" in recorded
+        elif fail_target == "cargo_fetch":
+            assert "cargo:desktop:fetch --locked" in recorded
             assert "npm:desktop:ci" in recorded and "npm:ui:ci" in recorded
     else:
         all_lanes = ("bootstrap-build", "workbench-build", "bootstrap-checks", "rustfmt")
@@ -3979,6 +4055,7 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     log_file = tmp_path / "npm-calls.log"
+    barrier_dir = tmp_path / "barrier"
     fake_npm = fake_bin / "npm"
     fake_npm.write_text(
         "#!/usr/bin/env bash\n"
@@ -3986,6 +4063,24 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
         f'printf "%s\\n" "$*" >> {shlex.quote(str(log_file))}\n'
         'if [ "$1" = "run" ] && [ "${2:-}" = "validate:theme" ]; then\n'
         '  echo "THEME_OUTPUT_MARKER"\n'
+        "fi\n"
+        'if [ "$1" = "run" ] && [ "${2:-}" = "lint" ]; then\n'
+        '  echo "LINT_OUTPUT_MARKER"\n'
+        "fi\n"
+        'if [ "${CHECK_OVERLAP:-0}" = "1" ] && [ "$1" = "run" ] && [[ "${2:-}" =~ ^(validate:theme|lint|typecheck:tests)$ ]]; then\n'
+        f'  bdir={shlex.quote(str(barrier_dir))}\n'
+        '  mkdir -p "$bdir"\n'
+        '  touch "$bdir/${2//:/_}"\n'
+        '  for _ in $(seq 1 100); do\n'
+        '    if [ -f "$bdir/validate_theme" ] && [ -f "$bdir/lint" ] && [ -f "$bdir/typecheck_tests" ]; then\n'
+        '      break\n'
+        '    fi\n'
+        '    sleep 0.05\n'
+        '  done\n'
+        '  if [ ! -f "$bdir/validate_theme" ] || [ ! -f "$bdir/lint" ] || [ ! -f "$bdir/typecheck_tests" ]; then\n'
+        '    echo "OVERLAP_BARRIER_TIMEOUT_${2}" >&2\n'
+        '    exit 23\n'
+        '  fi\n'
         "fi\n"
         'if [ "$1" = "run" ] && [ "${2:-}" = "${FAIL_SCRIPT:-}" ]; then\n'
         '  echo "FAILING_${2}" >&2\n'
@@ -3999,6 +4094,7 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
         **os.environ,
         "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
         "FAIL_SCRIPT": failing_script or "",
+        "CHECK_OVERLAP": "1" if failing_script is None else "0",
     }
     res = subprocess.run(
         [bash, "-e", "-c", script_body],
@@ -4010,6 +4106,7 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
         check=False,
     )
     assert "THEME_OUTPUT_MARKER" in res.stdout
+    assert "LINT_OUTPUT_MARKER" in res.stdout
     called = log_file.read_text(encoding="utf-8").splitlines()
     if failing_script is None:
         assert res.returncode == 0, res.stdout + res.stderr
@@ -4025,6 +4122,67 @@ def test_ui_checks_static_step_overlaps_theme_safely_and_fails_closed(
     else:
         assert res.returncode != 0, f"Expected failure when {failing_script} fails"
         assert f"FAILING_{failing_script}" in (res.stdout + res.stderr)
+
+
+def test_windows_arm_x64_python_toolcache_is_cached_cleanly_before_package_installs() -> None:
+    """Every windows-11-arm job requesting x64 Python 3.12 caches only the pristine x64 toolcache."""
+    jobs = _jobs()
+    expected_jobs = {"model-hub-lifecycle-native", "windows-model-hub", "windows-agent"}
+    expected_key = "${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1"
+    expected_paths = [
+        "${{ runner.tool_cache }}/Python/3.12.*/x64",
+        "${{ runner.tool_cache }}/Python/3.12.*/x64.complete",
+    ]
+
+    discovered_arm_x64_jobs = set()
+    for job_name, job in jobs.items():
+        if "windows-11-arm" not in yaml.safe_dump(job.get("strategy", {})) and job.get("runs-on") != "windows-11-arm":
+            continue
+        for step in job.get("steps", []):
+            if not step.get("uses", "").startswith("actions/setup-python@"):
+                continue
+            step_with = step.get("with", {})
+            if str(step_with.get("python-version")) == "3.12" and step.get("if") != "matrix.runner == 'windows-latest'":
+                discovered_arm_x64_jobs.add(job_name)
+    assert discovered_arm_x64_jobs == expected_jobs
+
+    for job_name in sorted(expected_jobs):
+        steps = jobs[job_name]["steps"]
+        restore_idx, restore = next(
+            (i, s) for i, s in enumerate(steps)
+            if s.get("name") == "Restore Windows Arm x64 Python 3.12 toolcache"
+        )
+        save_idx, save = next(
+            (i, s) for i, s in enumerate(steps)
+            if s.get("name") == "Save Windows Arm x64 Python 3.12 toolcache"
+        )
+        setup_indices = [
+            i for i, s in enumerate(steps)
+            if s.get("uses", "").startswith("actions/setup-python@")
+        ]
+        verify_idx, verify = next(
+            (i, s) for i, s in enumerate(steps)
+            if s.get("name") in {"Require requested interpreter", "Require the requested Python"}
+        )
+        first_pkg_install_idx = next(
+            i for i, s in enumerate(steps)
+            if "uv==0.13.7" in s.get("run", "") or "uv pip install" in s.get("run", "")
+        )
+        assert restore["uses"] == "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        assert save["uses"] == "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        assert restore["id"] == "python_toolcache"
+        assert "runner.os == 'Windows' && runner.arch == 'ARM64'" in restore["if"]
+        assert "runner.os == 'Windows' && runner.arch == 'ARM64'" in save["if"]
+        assert "steps.python_toolcache.outputs.cache-hit != 'true'" in save["if"]
+        assert any(s.get("id") == "python_retry" for s in steps)
+        assert not verify.get("if") and not verify.get("continue-on-error")
+        assert "win-amd64" in verify["run"]
+        assert "3.12" in verify["run"] or "(3, 12)" in verify["run"]
+        for cache_step in (restore, save):
+            assert [p.strip() for p in cache_step["with"]["path"].splitlines() if p.strip()] == expected_paths
+            assert cache_step["with"]["key"] == expected_key
+            assert "restore-keys" not in cache_step["with"]
+        assert restore_idx < setup_indices[0] <= setup_indices[-1] < verify_idx < save_idx < first_pkg_install_idx
 
 
 def test_manifest_consistency_lanes_run_concurrently_and_fail_closed(tmp_path: Path) -> None:

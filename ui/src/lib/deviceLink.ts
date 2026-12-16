@@ -1,3 +1,25 @@
+import {
+  clearStoreRetryTimer,
+  currentProbeStore,
+  documentLinkStateFor,
+  forgetDeviceLinkAttempts,
+  getDeviceChannelRestartHint,
+  getDeviceChannelVersionStatus,
+  getLinkedDeviceId,
+  notifyProbeStore,
+  probeStoreFor,
+  resetAttemptState,
+  setDeviceChannelRestartHint,
+  setLinkedDeviceId,
+  setRestartHint,
+  subscribeDeviceChannelRestartHint,
+  subscribeDeviceChannelVersion,
+  subscribeLinkedDeviceId,
+  type DeviceChannelVersionStatus,
+  type DeviceLinkRequestFn,
+  type VersionProbeResult,
+  type VersionProbeStore,
+} from './deviceLinkState';
 import { reportNativeDevice, reportNativeDeviceV1 } from './deviceReport';
 import {
   subscribeLocalSnapshotEpoch,
@@ -14,7 +36,19 @@ import {
 import { onPageReactivated } from './pageActivity';
 import { readSignOutGeneration, SIGN_OUT_GENERATION_KEY } from './signOutGeneration';
 
-export type DeviceLinkRequestFn = (input: string, init?: RequestInit) => Promise<Response>;
+export {
+  forgetDeviceLinkAttempts,
+  getDeviceChannelRestartHint,
+  getDeviceChannelVersionStatus,
+  getLinkedDeviceId,
+  setDeviceChannelRestartHint,
+  subscribeDeviceChannelRestartHint,
+  subscribeDeviceChannelVersion,
+  subscribeLinkedDeviceId,
+  type DeviceChannelVersionStatus,
+  type DeviceLinkRequestFn,
+  type VersionProbeResult,
+};
 
 // Mirror event names from remoteAuth.ts / addressRetired.ts without importing
 // addressRetired.ts's module-level window/document listeners on off builds.
@@ -41,99 +75,6 @@ const MAX_RETRY_AFTER_SECONDS = 86_400;
 
 const EXCLUDED_PATH_PREFIXES = ['/show', '/p', '/api', '/auth', '/pet'] as const;
 
-export type DeviceChannelVersionStatus = 'pending' | 'v1' | 'legacy' | 'indeterminate';
-
-type VersionProbeStore = {
-  /** One-way per-document pin: once v1 is seen, never fall back to legacy. */
-  v1Pinned: boolean;
-  /** Resolved version probe status for this document/bridge context. */
-  status: DeviceChannelVersionStatus;
-  /** Earliest timestamp (ms) when the next retry after `indeterminate` may run. */
-  retryNotBefore: number;
-  /** Automatic bounded backoff attempts consumed while `indeterminate`. */
-  autoRetryCount: number;
-  /** Shared bounded backoff timer for subscribed consumers while `indeterminate`. */
-  retryTimer: ReturnType<typeof setTimeout> | null;
-  /** Coalesced in-flight `/api/version` probe, if any. */
-  inFlight: Promise<VersionProbeResult> | null;
-  /** Abort controller for the active in-flight probe (aborted on auth/pagehide reset). */
-  inFlightController: AbortController | null;
-  /** Whether the last answered probe was `device_channel: 0` carrying the instance's restart sentence. */
-  hintSeen: boolean;
-  /** Shown to the person: the link failed through all three back-offs on an answer that carried the sentence. */
-  restartHint: boolean;
-  /** Subscribers of `restartHint` alone (they never arm the probe's retry timer). */
-  hintListeners: Set<() => void>;
-  /** Subscribers notified when `status` changes. */
-  listeners: Set<() => void>;
-  /** Active link-session owners notified when `v1Pinned` transitions from false to true. */
-  v1Listeners: Set<() => void>;
-};
-
-type DocumentLinkState = {
-  /** Whether POST /api/devices/self confirmed 200 { ok: true } for current principal. */
-  deviceReportedConfirmed: boolean;
-  /** Principal under which document attempt state was observed. */
-  hasPrincipal: boolean;
-  principal: string | null;
-  /** Terminal outcome for this document + principal. */
-  terminal: 'linked' | 'link_exists' | 'unsupported' | 'invalid_argument' | null;
-  /** Whole-document consecutive link_changed count; resets only on non-link_changed outcomes. */
-  consecutiveLinkChanged: number;
-  /** Automatic foreground retry count for the current failure sequence. */
-  autoRetryCount: number;
-  /** Whether an automatic retry timer was armed before an unmount/remount. */
-  autoRetryPending: boolean;
-  /** Earliest timestamp (ms) when the next attempt may start. */
-  retryNotBefore: number;
-  /** Token of the currently running probe/link attempt, if any. */
-  activeAttempt: symbol | null;
-  /** Whether a reactivation arrived while an attempt was running. */
-  pendingReactivation: boolean;
-  /** The instance-assigned device_id confirmed for this iPhone on the current principal. */
-  linkedDeviceId: string | null;
-  /** Subscribers notified when linkedDeviceId changes. */
-  linkedDeviceListeners: Set<() => void>;
-};
-
-/**
- * Module-scoped per-bridge state (matching `pages` in deviceReport.ts).
- * Survives NativeDeviceReporter remounts across AppShell branches without
- * ever persisting to storage; the App owns the cross-document v1 pin.
- */
-const bridgeStates = new WeakMap<object, DocumentLinkState>();
-const probeStores = new WeakMap<object, VersionProbeStore>();
-const browserProbeKey = {};
-
-function probeStoreFor(key: object): VersionProbeStore {
-  let store = probeStores.get(key);
-  if (!store) {
-    store = {
-      v1Pinned: false,
-      status: 'pending',
-      retryNotBefore: 0,
-      autoRetryCount: 0,
-      retryTimer: null,
-      inFlight: null,
-      inFlightController: null,
-      hintSeen: false,
-      restartHint: false,
-      hintListeners: new Set(),
-      listeners: new Set(),
-      v1Listeners: new Set(),
-    };
-    probeStores.set(key, store);
-  }
-  return store;
-}
-
-function clearStoreRetryTimer(store: VersionProbeStore): void {
-  if (store.retryTimer !== null) {
-    clearTimeout(store.retryTimer);
-    store.retryTimer = null;
-  }
-}
-
 function armStoreRetryTimer(
   store: VersionProbeStore,
   request: DeviceLinkRequestFn,
@@ -151,156 +92,6 @@ function armStoreRetryTimer(
       scheduleAutoRetry: true,
     });
   }, Math.max(0, delayMs));
-}
-
-function currentProbeStore(): VersionProbeStore {
-  const key = typeof window !== 'undefined' && window.avibeNative
-    ? window.avibeNative
-    : browserProbeKey;
-  return probeStoreFor(key);
-}
-
-function setRestartHint(store: VersionProbeStore, on: boolean): void {
-  if (store.restartHint === on) return;
-  store.restartHint = on;
-  for (const listener of [...store.hintListeners]) listener();
-}
-
-/** The one writer outside the link session: a design frame primes the notice with it. */
-export function setDeviceChannelRestartHint(on: boolean): void {
-  setRestartHint(currentProbeStore(), on);
-}
-
-export function getDeviceChannelRestartHint(): boolean {
-  return currentProbeStore().restartHint;
-}
-
-export function subscribeDeviceChannelRestartHint(listener: () => void): () => void {
-  const store = currentProbeStore();
-  store.hintListeners.add(listener);
-  return () => {
-    store.hintListeners.delete(listener);
-  };
-}
-
-function notifyProbeStore(store: VersionProbeStore): void {
-  for (const listener of store.listeners) {
-    listener();
-  }
-}
-
-function resetProbeStore(store: VersionProbeStore): void {
-  clearStoreRetryTimer(store);
-  store.inFlightController?.abort();
-  store.inFlightController = null;
-  store.inFlight = null;
-  store.retryNotBefore = 0;
-  store.autoRetryCount = 0;
-  store.hintSeen = false;
-  setRestartHint(store, false);
-  if (!store.v1Pinned && store.status !== 'pending') {
-    store.status = 'pending';
-    notifyProbeStore(store);
-  }
-}
-
-function setLinkedDeviceId(state: DocumentLinkState, next: string | null): void {
-  if (state.linkedDeviceId === next) return;
-  state.linkedDeviceId = next;
-  for (const listener of [...state.linkedDeviceListeners]) {
-    try {
-      listener();
-    } catch {
-      // Keep other subscribers running.
-    }
-  }
-}
-
-function documentLinkStateFor(native: object): DocumentLinkState {
-  let state = bridgeStates.get(native);
-  if (!state) {
-    state = {
-      deviceReportedConfirmed: false,
-      hasPrincipal: false,
-      principal: null,
-      terminal: null,
-      consecutiveLinkChanged: 0,
-      autoRetryCount: 0,
-      autoRetryPending: false,
-      retryNotBefore: 0,
-      activeAttempt: null,
-      pendingReactivation: false,
-      linkedDeviceId: null,
-      linkedDeviceListeners: new Set(),
-    };
-    bridgeStates.set(native, state);
-  }
-  return state;
-}
-
-/** Returns the instance-assigned device_id for this iPhone once linked in the current document. */
-export function getLinkedDeviceId(): string | null {
-  const native = typeof window !== 'undefined' ? window.avibeNative : undefined;
-  if (!native) return null;
-  return bridgeStates.get(native)?.linkedDeviceId ?? null;
-}
-
-/** Subscribes to changes in the current document's linked iPhone device_id. */
-export function subscribeLinkedDeviceId(listener: () => void): () => void {
-  const native = typeof window !== 'undefined' ? window.avibeNative : undefined;
-  if (!native) return () => {};
-  const state = documentLinkStateFor(native);
-  state.linkedDeviceListeners.add(listener);
-  return () => {
-    state.linkedDeviceListeners.delete(listener);
-  };
-}
-
-function resetAttemptState(state: DocumentLinkState, probeStore: VersionProbeStore): void {
-  state.deviceReportedConfirmed = false;
-  state.hasPrincipal = false;
-  state.principal = null;
-  state.terminal = null;
-  state.consecutiveLinkChanged = 0;
-  state.autoRetryCount = 0;
-  state.autoRetryPending = false;
-  state.retryNotBefore = 0;
-  state.activeAttempt = null;
-  state.pendingReactivation = false;
-  setLinkedDeviceId(state, null);
-  resetProbeStore(probeStore);
-}
-
-/**
- * Forgets page-local attempt state when the signed-in Workbench session ends
- * without replacing the document, while preserving any one-way v1 pin.
- */
-export function forgetDeviceLinkAttempts(): void {
-  const native = typeof window !== 'undefined' ? window.avibeNative : undefined;
-  const probeStore = currentProbeStore();
-  if (native) {
-    const state = bridgeStates.get(native);
-    if (state) {
-      resetAttemptState(state, probeStore);
-      return;
-    }
-  }
-  resetProbeStore(probeStore);
-}
-
-export function getDeviceChannelVersionStatus(): DeviceChannelVersionStatus {
-  return currentProbeStore().status;
-}
-
-export function subscribeDeviceChannelVersion(listener: () => void): () => void {
-  const store = currentProbeStore();
-  store.listeners.add(listener);
-  return () => {
-    store.listeners.delete(listener);
-    if (store.listeners.size === 0) {
-      clearStoreRetryTimer(store);
-    }
-  };
 }
 
 async function withDeadline<T>(
@@ -405,11 +196,6 @@ function carriesRestartSentence(body: Record<string, unknown>): boolean {
     && typeof hint.en === 'string' && hint.en.length > 0
     && typeof hint.zh === 'string' && hint.zh.length > 0;
 }
-
-export type VersionProbeResult =
-  | { kind: 'v1' }
-  | { kind: 'legacy' }
-  | { kind: 'indeterminate'; retryAfterMs: number | null; switched?: boolean; restartHint?: boolean };
 
 /**
  * Reads `/api/version` directly (same-origin, no cache, no redirect) without

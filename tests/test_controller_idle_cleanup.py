@@ -63,6 +63,7 @@ def test_a_saved_idle_timeout_applies_without_a_backend_restart(monkeypatch) -> 
     )
     reap = AsyncMock()
     controller.agent_service = SimpleNamespace(agents={"codex": SimpleNamespace(name="codex", reap_runtime_generations=reap)})
+    controller._maybe_cleanup_vault_wal = AsyncMock()
     sweeps = []
 
     async def sleep(_seconds):

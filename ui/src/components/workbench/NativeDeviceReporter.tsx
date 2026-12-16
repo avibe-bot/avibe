@@ -2,8 +2,7 @@ import { useEffect, type FC } from 'react';
 
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { apiFetch } from '@/lib/apiFetch';
-import { forgetDeviceLinkAttempts, startDeviceLinkSession } from '@/lib/deviceLink';
-import { reportNativeDevice } from '@/lib/deviceReport';
+import { forgetDeviceLinkAttempts } from '@/lib/deviceLinkState';
 import {
   DESKTOP_DEVICE_EVENT,
   desktopDeviceDescription,
@@ -13,12 +12,61 @@ import {
 import { onPageReactivated } from '@/lib/pageActivity';
 import { useDeviceChannelVersion } from '@/lib/useDeviceChannelVersion';
 
+type DeviceReportModule = typeof import('@/lib/deviceReport');
+type DeviceLinkModule = typeof import('@/lib/deviceLink');
+
+let loadedDeviceReport: DeviceReportModule | null = null;
+let deviceReportPromise: Promise<DeviceReportModule> | null = null;
+
+function loadDeviceReport(): Promise<DeviceReportModule> {
+  if (loadedDeviceReport) return Promise.resolve(loadedDeviceReport);
+  deviceReportPromise ??= import('@/lib/deviceReport').then(
+    (mod) => {
+      loadedDeviceReport = mod;
+      return mod;
+    },
+    (error) => {
+      deviceReportPromise = null;
+      throw error;
+    },
+  );
+  return deviceReportPromise;
+}
+
+let loadedDeviceLink: DeviceLinkModule | null = null;
+let deviceLinkPromise: Promise<DeviceLinkModule> | null = null;
+
+function loadDeviceLink(): Promise<DeviceLinkModule> {
+  if (loadedDeviceLink) return Promise.resolve(loadedDeviceLink);
+  deviceLinkPromise ??= import('@/lib/deviceLink').then(
+    (mod) => {
+      loadedDeviceLink = mod;
+      return mod;
+    },
+    (error) => {
+      deviceLinkPromise = null;
+      throw error;
+    },
+  );
+  return deviceLinkPromise;
+}
+
 /** Desktop & browser reporter: handles Desktop's ticketless description with no version probe. */
 const DesktopNativeDeviceReporter: FC = () => {
   useEffect(() => {
+    let active = true;
     const report = () => {
       if (desktopDeviceDescription() === undefined) return;
-      void reportNativeDevice(apiFetch, { healthBinding: false });
+      if (loadedDeviceReport) {
+        void loadedDeviceReport.reportNativeDevice(apiFetch, { healthBinding: false });
+        return;
+      }
+      void loadDeviceReport()
+        .then((mod) => {
+          if (!active || desktopDeviceDescription() === undefined) return;
+          void mod.reportNativeDevice(apiFetch, { healthBinding: false });
+        })
+        .catch(() => undefined);
     };
     report();
     // The Desktop app describes the computer once this page is its committed view of the
@@ -28,6 +76,7 @@ const DesktopNativeDeviceReporter: FC = () => {
     // refused while it was still confirming the account.
     const stop = onPageReactivated(report);
     return () => {
+      active = false;
       window.removeEventListener(DESKTOP_DEVICE_EVENT, report);
       stop();
     };
@@ -46,14 +95,27 @@ const LegacyIosNativeDeviceReporter: FC = () => {
 
   useEffect(() => {
     if (channelVersion !== 'legacy' && channelVersion !== 'v1') return undefined;
+    let active = true;
     const healthBinding = channelVersion === 'legacy';
     const report = () => {
       if (!hasNativeCapability('device')) return;
-      void reportNativeDevice(apiFetch, { healthBinding });
+      if (loadedDeviceReport) {
+        void loadedDeviceReport.reportNativeDevice(apiFetch, { healthBinding });
+        return;
+      }
+      void loadDeviceReport()
+        .then((mod) => {
+          if (!active || !hasNativeCapability('device')) return;
+          void mod.reportNativeDevice(apiFetch, { healthBinding });
+        })
+        .catch(() => undefined);
     };
     report();
     const stop = onPageReactivated(report);
-    return stop;
+    return () => {
+      active = false;
+      stop();
+    };
   }, [channelVersion]);
 
   return null;
@@ -69,10 +131,25 @@ const V1NativeDeviceReporter: FC = () => {
       return undefined;
     }
     if (provisional) return undefined;
-    return startDeviceLinkSession({
+    const options = {
       request: apiFetch,
       principal: readerPrincipal ?? null,
-    });
+    };
+    if (loadedDeviceLink) {
+      return loadedDeviceLink.startDeviceLinkSession(options);
+    }
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    void loadDeviceLink()
+      .then((mod) => {
+        if (cancelled) return;
+        stop = mod.startDeviceLinkSession(options);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
   }, [remote, instanceRole, provisional, readerPrincipal]);
 
   return null;

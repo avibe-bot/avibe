@@ -366,6 +366,10 @@ struct DirectConnectPlan: Sendable {
 /// Decides each accepted CONNECT. `nil` refuses it.
 typealias DirectConnectPlanner = @Sendable (DirectAuthority) async -> DirectConnectPlan?
 
+/// Decides each accepted CONNECT, carrying the listener's per-CONNECT `UUID`
+/// across any fenced/rewrite replans of that same accepted connection.
+typealias DirectConnectIdentifiedPlanner = @Sendable (DirectAuthority, UUID) async -> DirectConnectPlan?
+
 /// The App's loopback HTTP CONNECT proxy. There is one per App process, and
 /// every route the App writes points at its port. WebKit reaches it through
 /// the account data stores' `proxyConfigurations`. For each CONNECT it relays
@@ -402,7 +406,7 @@ actor DirectConnectListener {
     }
 
     private let limits: DirectConnectLimits
-    private let planner: DirectConnectPlanner
+    private let planner: DirectConnectIdentifiedPlanner
     // A plan sampled across a host drain must not start a candidate after the
     // drain's snapshot. Only routed hosts can reach this table.
     private var drainEpoch: [String: UInt64] = [:]
@@ -441,14 +445,26 @@ actor DirectConnectListener {
 
     init(
         limits: DirectConnectLimits = .standard,
-        planner: @escaping DirectConnectPlanner,
+        identifiedPlanner: @escaping DirectConnectIdentifiedPlanner,
         onListenerFailure: @escaping @Sendable () -> Void
     ) {
         self.limits = limits
         self.lifecycle = DirectListenerLifecycle()
         self.ownershipNonce = UUID().uuidString
-        self.planner = planner
+        self.planner = identifiedPlanner
         self.onListenerFailure = onListenerFailure
+    }
+
+    init(
+        limits: DirectConnectLimits = .standard,
+        planner: @escaping DirectConnectPlanner,
+        onListenerFailure: @escaping @Sendable () -> Void
+    ) {
+        self.init(
+            limits: limits,
+            identifiedPlanner: { authority, _ in await planner(authority) },
+            onListenerFailure: onListenerFailure
+        )
     }
 
     /// Adds one host to those a CONNECT may name.
@@ -1146,7 +1162,7 @@ actor DirectConnectListener {
         allowedHosts: Set<String>,
         ownershipNonce: String,
         limits: DirectConnectLimits,
-        planner: DirectConnectPlanner
+        planner: DirectConnectIdentifiedPlanner
     ) async {
         let authority: DirectAuthority
         let earlyData: Data
@@ -1229,7 +1245,7 @@ actor DirectConnectListener {
             let race = DirectRaceHandle()
             guard
                 !Task.isCancelled,
-                let plan = await planner(authority),
+                let plan = await planner(authority, id),
                 scope == nil || plan.scope == scope
             else {
                 if !Task.isCancelled, deadline == nil {

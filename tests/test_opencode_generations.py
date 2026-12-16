@@ -709,17 +709,23 @@ def test_runtime_gen_022_a_restored_poll_resumes_on_the_generation_that_runs_it(
     result through the current generation. A poll bound elsewhere than it
     names is rewritten to name that generation, so another restart finds it."""
 
+    from modules.agents.opencode.agent import _RestoredPollUnrecorded
+
     named, legacy, current = _Generation("ocg_named"), _Generation("ocg_legacy"), _Generation("ocg_current")
     legacy.active_run_sessions = {"native-legacy"}
     bound: list[object] = []
+    released: list[object] = []
 
     async def bind(generation):
         bound.append(generation)
-        return SimpleNamespace(generation=SimpleNamespace(runtime=generation))
+        return SimpleNamespace(generation=SimpleNamespace(runtime=generation), release=AsyncMock())
 
     async def acquire(_spec):
         bound.append("acquired")
-        return SimpleNamespace(generation=SimpleNamespace(runtime=current))
+        return SimpleNamespace(
+            generation=SimpleNamespace(runtime=current),
+            release=AsyncMock(side_effect=lambda: released.append(current)),
+        )
 
     renamed: dict[str, str] = {}
     agent = object.__new__(OpenCodeAgent)
@@ -744,15 +750,18 @@ def test_runtime_gen_022_a_restored_poll_resumes_on_the_generation_that_runs_it(
         return SimpleNamespace(opencode_session_id=native_session_id, processing_indicator=indicator)
 
     async def scenario():
-        return [
+        rebound = [
             (await agent._bind_restored_poll(poll("native-named", "ocg_named"))).generation.runtime,
             (await agent._bind_restored_poll(poll("native-legacy"))).generation.runtime,
-            (await agent._bind_restored_poll(poll("native-gone", "ocg_stopped"))).generation.runtime,
         ]
+        with pytest.raises(_RestoredPollUnrecorded):
+            await agent._bind_restored_poll(poll("native-gone", "ocg_stopped"))
+        return rebound
 
-    assert asyncio.run(scenario()) == [named, legacy, current]
+    assert asyncio.run(scenario()) == [named, legacy]
     assert bound == [named, legacy, "acquired"]
-    assert renamed == {"native-legacy": "ocg_legacy", "native-gone": "ocg_current"}
+    assert released == [current]
+    assert renamed == {"native-legacy": "ocg_legacy"}
 
 
 @pytest.mark.parametrize(("config_save", "renews"), [(True, False), (False, True)])

@@ -307,7 +307,7 @@ final class MobileOnboardingTests: XCTestCase {
         }
         XCTAssertTrue(emailReady)
         let enteredEmail = try await replaceText(
-            "alex@example.com",
+            "account-1@example.com",
             in: webView,
             selector: "#mobile-login-email"
         )
@@ -481,7 +481,7 @@ final class MobileOnboardingTests: XCTestCase {
     func testBundledPageSendsACompletedAuthenticatorCodeThroughTheBridge() async throws {
         let transport = FakeMobileAuthTransport()
         transport.secondFactor = MobileSecondFactorRequirement(
-            email: "alex@example.com",
+            email: "account-1@example.com",
             gate: .challenge,
             methods: [.totp]
         )
@@ -508,7 +508,7 @@ final class MobileOnboardingTests: XCTestCase {
         let owed = try await waitForJavaScriptValue(in: webView) {
             """
             document.querySelector("#mobile-login-code") !== null
-              && document.body.textContent.includes("alex@example.com")
+              && document.body.textContent.includes("account-1@example.com")
             """
         }
         XCTAssertTrue(owed)
@@ -540,6 +540,7 @@ final class MobileOnboardingTests: XCTestCase {
                 "auth.verifyOtp",
                 "auth.signInWithPassword",
                 "auth.verifySecondFactor",
+                "auth.resume",
                 "auth.verifyPasskey",
                 "session.refresh",
                 "session.selectInstance",
@@ -2270,7 +2271,7 @@ final class MobileOnboardingTests: XCTestCase {
         }
         XCTAssertTrue(passwordReady)
         let enteredEmail = try await replaceText(
-            "alex@example.com",
+            "account-1@example.com",
             in: webView,
             selector: "#mobile-login-email"
         )
@@ -2301,7 +2302,7 @@ final class MobileOnboardingTests: XCTestCase {
             """
         }
         XCTAssertTrue(reachedInstances)
-        XCTAssertEqual(loginTransport.passwordAttempts.map(\.email), ["alex@example.com"])
+        XCTAssertEqual(loginTransport.passwordAttempts.map(\.email), ["account-1@example.com"])
         XCTAssertEqual(
             loginTransport.passwordAttempts.map(\.password),
             ["correct horse battery"]

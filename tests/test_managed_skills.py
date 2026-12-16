@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import os
 import stat
 import sys
@@ -1647,6 +1648,42 @@ def test_bound_reader_uses_previous_catalog_while_live_is_missing(
     assert [skill.name for skill in resolve_skills(cwd)] == ["previous"]
 
 
+def test_startup_retires_source_filter_skill_from_the_live_catalog_and_cli(monkeypatch, tmp_path, capsys):
+    from vibe import cli
+
+    home, cwd = _isolate_live_commands(monkeypatch, tmp_path)
+    monkeypatch.chdir(cwd)
+    retired = "use-source-filter-hooks"
+    old_source = tmp_path / "old-source"
+    _write_requiring_skill(old_source, retired, retired, "cocoon")
+    live = publish_builtin_skills(source_root=old_source, destination_root=home / ".avibe" / "builtin-skills")
+    monkeypatch.setenv(BUILTIN_SKILLS_ROOT_ENV, str(live))
+    config = managed_skills.paths.get_config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        json.dumps({"model_hub": {"hosted_tools": {"web_search": {"source_filter": True}}}}), encoding="utf-8",
+    )
+    # Reproduce the old release's enabled gate only while rendering its catalog.
+    with monkeypatch.context() as old:
+        old.setitem(managed_skills.BUILTIN_SKILL_REQUIREMENTS, "cocoon", managed_skills._source_filter_enabled)
+        assert retired in render_skill_catalog_prompt(resolve_skills())
+
+    assert prepare_builtin_skills() == live
+    assert not (live / retired).exists()
+    assert (live.parent / ".builtin-skills.previous" / retired / "SKILL.md").is_file()
+    skills = resolve_skills()
+    assert retired not in {skill.name for skill in skills}
+    prompt = render_skill_catalog_prompt(skills)
+    assert "use-avibe:" in prompt and retired not in prompt
+    parser = cli.build_parser()
+    assert cli.cmd_skill(parser.parse_args(["skill", "list"])) == 0
+    names = {row["name"] for row in json.loads(capsys.readouterr().out)["skills"]}
+    assert "use-avibe" in names and retired not in names
+    assert cli.cmd_skill(parser.parse_args(["skill", "load", "--", retired])) == 1
+    result = capsys.readouterr()
+    assert not result.out and json.loads(result.err)["code"] == "skill_not_found"
+
+
 def test_publication_keeps_previous_catalog_after_successful_swap(
     tmp_path: Path,
 ) -> None:
@@ -2142,6 +2179,5 @@ def test_packaged_builtin_requirements_are_known_capabilities() -> None:
         assert skill is not None
         if skill.requires:
             declared[skill.name] = skill.requires
-    assert declared == {"use-source-filter-hooks": "cocoon"}
-    assert "source-filter" in BUILTIN_SKILL_REQUIREMENTS
-    assert set(declared.values()) <= set(BUILTIN_SKILL_REQUIREMENTS)
+    assert declared == {}
+    assert set(BUILTIN_SKILL_REQUIREMENTS) == {"source-filter"}

@@ -1,4 +1,4 @@
-"""Take a credential's address out of persisted model selections.
+"""Repair persisted model selections alongside Model Hub catalog ids.
 
 A model id is a *selection* in these stores, not a record of one: a turn reads
 them back to decide what it asks for. The precedence a turn resolves is the
@@ -24,16 +24,15 @@ A run's recorded model and a usage ledger's key are deliberately *not* here.
 Those are records of a call that was made, not inputs to one that will be, and
 rewriting them would restate history.
 
-Ownership is proven by the caller, never guessed: only an address the engine
-actually mints for a bound credential is removed, so an upstream identity that
-happens to be spelled like one is untouched.
+The caller proves ownership with either the engine's credential addresses
+or exact model id pairs. Storage does not infer ownership from spelling.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from sqlalchemy import select, update
@@ -83,6 +82,17 @@ def remove_credential_addresses_from_selections(
     known = frozenset(value for value in addresses if value)
     if not known:
         return 0
+    return _rewrite_model_selections(lambda value: model_id_without_credential_addresses(value, known), engine)
+
+
+def rename_model_selections(renames: Mapping[str, str], *, engine: Engine | None = None) -> int:
+    """Rewrite exact model ids, not a namespace shared by unrelated Sources."""
+    if not renames:
+        return 0
+    return _rewrite_model_selections(lambda value: renames.get(value, value), engine)
+
+
+def _rewrite_model_selections(rename: Callable[[str], str], engine: Engine | None) -> int:
     engine = engine or get_cached_sqlite_engine()
     moved = 0
     scope_moved = 0
@@ -94,7 +104,7 @@ def remove_credential_addresses_from_selections(
             for row_key, value in rows:
                 if not isinstance(value, str):
                     continue
-                identity = model_id_without_credential_addresses(value, known)
+                identity = rename(value)
                 if identity == value:
                     continue
                 connection.execute(
@@ -103,10 +113,10 @@ def remove_credential_addresses_from_selections(
                 moved += 1
                 if table is scope_settings:
                     scope_moved += 1
-        routing_moved = _repaired_routing_payloads(connection, known)
+        routing_moved = _repaired_routing_payloads(connection, rename)
         moved += routing_moved
         scope_moved += routing_moved
-        moved += _repaired_session_snapshots(connection, known)
+        moved += _repaired_session_snapshots(connection, rename)
         if scope_moved:
             # Published in the same transaction, so a reader sees the repaired
             # rows and the new revision together or neither. Without it the
@@ -117,7 +127,7 @@ def remove_credential_addresses_from_selections(
     return moved
 
 
-def _repaired_routing_payloads(connection: Any, known: frozenset[str]) -> int:
+def _repaired_routing_payloads(connection: Any, rename: Callable[[str], str]) -> int:
     """Rewrite the model a scope's routing payload spells, under any of its keys."""
 
     rows = connection.execute(
@@ -143,7 +153,7 @@ def _repaired_routing_payloads(connection: Any, known: frozenset[str]) -> int:
             value = routing.get(routing_key)
             if not isinstance(value, str) or not value:
                 continue
-            identity = model_id_without_credential_addresses(value, known)
+            identity = rename(value)
             if identity == value:
                 continue
             repaired[routing_key] = identity
@@ -165,7 +175,7 @@ def _repaired_routing_payloads(connection: Any, known: frozenset[str]) -> int:
     return moved
 
 
-def _repaired_session_snapshots(connection: Any, known: frozenset[str]) -> int:
+def _repaired_session_snapshots(connection: Any, rename: Callable[[str], str]) -> int:
     """Rewrite the model a reclaimed Session's settings snapshot still pins.
 
     ``run_definitions`` carries no model column, so a ``create_once`` Task that
@@ -205,7 +215,7 @@ def _repaired_session_snapshots(connection: Any, known: frozenset[str]) -> int:
         value = snapshot.get("model")
         if not isinstance(value, str) or not value:
             continue
-        identity = model_id_without_credential_addresses(value, known)
+        identity = rename(value)
         if identity == value:
             continue
         connection.execute(

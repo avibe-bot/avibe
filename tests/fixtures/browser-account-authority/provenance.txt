@@ -1,0 +1,3 @@
+Backend commit: 325cd85fb37528abbd3c81dd9b0644eaeb95bb12
+Source: tests/browser-extension-account-postgres.test.ts, live personal and organization binding cases.
+Actual route handler response.text() bytes from disposable PostgreSQL, with synthetic account-directory results and isolated HOME and AVIBE_HOME.

@@ -8,9 +8,12 @@ publish.workspace = true
 
 [lib]
 # `_lib` keeps the library name distinct from the binary on Windows, as the
-# Tauri v2 scaffold requires.
+# Tauri v2 scaffold requires. Avibe Desktop ships only desktop binaries (iOS is
+# a native Swift app under `ios/`), so omitting mobile-only `staticlib` and
+# `cdylib` avoids archiving and linking the full dependency graph on every
+# `avibe_desktop_lib` compilation.
 name = "avibe_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = []

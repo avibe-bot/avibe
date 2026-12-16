@@ -76,13 +76,14 @@ conversion table is in `agent-core-contracts/conversion-tables.md` ("Google Gemi
   interleaving); a result's images ride in `functionResponse.parts` on Gemini 3 and later, else in a following user
   content.
 - **Effort tokens** for a `google` hop on a public Gemini API key use the adapter's effective `thinkingConfig`
-  level or budget (`thinkingLevel` on Gemini 3+ and `-latest` aliases, where `xhigh` maps to `high` across all
-  level models including `gemini-4-neon` and `gemini-4-hydrogen`; `thinkingBudget` on Gemini 2.5) for both
-  Model Hub refusal evidence and menu deduplication. Declared choices that serialize to the same known level or
-  budget collapse to one representative (`effort_menu.aliases` maps duplicates to the declared matching spelling
-  when present, otherwise the first declared spelling, while raw saved spellings survive and all-hop refusals
-  remain in `effort_menu.omitted` rather than as aliases). Unknown controls, custom Google relays, and omitted
-  efforts keep their existing behavior.
+  level or budget (`thinkingLevel` on Gemini 3+ and `-latest` aliases, where `gemini-4-neon` and `gemini-4-hydrogen`
+  serialize `xhigh`/`max` as native `xhigh` — verified 2026-12-16 against the live public Gemini API with HTTP 200,
+  while `gemini-4-carbon` returned HTTP 400 `INVALID_ARGUMENT` — and `gemini-4-carbon`, `gemini-4-argon`, and Gemini 3
+  cap `xhigh`/`max` at `high`; `thinkingBudget` on Gemini 2.5) for both Model Hub refusal evidence and menu
+  deduplication. Declared choices that serialize to the same known level or budget collapse to one representative
+  (`effort_menu.aliases` maps duplicates to the declared matching spelling when present, otherwise the first declared
+  spelling, while raw saved spellings survive and all-hop refusals remain in `effort_menu.omitted` rather than as
+  aliases). Unknown controls, custom Google relays, and omitted efforts keep their existing behavior.
 - **Hop resolution** (`modules/agents/vibey/models.py`) stops rewriting a `google` hop to Chat, so every Vibey path is
   untranslated and `hosted_tools.runs_on` no longer excludes `google` Sources; their native hosted payloads are not
   replayed until §4 adds Gemini to `NATIVE_REPLAY_PROTOCOLS`.
@@ -97,10 +98,10 @@ included (owner, 2026-10-27: "统一都走原生").
 
 - `vibe/data/api_key_vendors.json`'s `gemini` row pins `google` on `https://generativelanguage.googleapis.com`, and a
   `google` Source's vendor is `custom` or `gemini`.
-- **Names do not move.** A Gemini Source keeps Google's `models/<id>` names (its OpenAI-compatible listing always used
-  them), so no hop, route key, menu row or Session changes. Discovery keeps them for the `gemini` vendor only (a
-  `custom` Google Source keeps bare ids), and the engine's `gemini-api-key` entry routes each model by that alias while
-  calling the bare id upstream (measured on the pinned engine: `prefix/models/gemini-4-argon` is served).
+- **One id on every Source.** Both Google vendors discover `models/<id>` as `<id>`, matching relays and subscriptions.
+  At startup and on engine demand, Model Hub moves legacy Google ids and their route, menu and selection references
+  together, not in the config loader. A non-Google Source listing the same prefixed name protects that name in shared
+  collections. See [Google protocol](model-hub-contracts/google-protocol.md) for collision and retry rules.
 - **Existing keys move on load.** A Gemini API-key Source saved on Google's official OpenAI-compatible endpoint, named
   or by default, changes only its protocol and endpoint, through the shared on-load migration (projected on every
   load, persisted at service start, `model-hub-upgrade-config-compatibility.md`). A relay URL under the vendor keeps
@@ -110,7 +111,8 @@ included (owner, 2026-10-27: "统一都走原生").
   so a Gemini Source also registers its image models on an internal OpenAI-compatible entry of the same key and
   prefix, on Google's `/v1beta/openai` root (measured: both entries register under one prefix). `IMAGE_PROTOCOLS`
   gains `google`. A Chat relay serving Gemini keeps Gemini's image priors (`prior_vendors`).
-- **Downgrade:** a release before v22 refuses a `gemini` Source on `google`, so once a v22 build has saved the moved
+- **Downgrade:** v22 accepts bare ids, but refreshing a `gemini` Source there can restore prefixed inventory until the
+  next upgrade. A release before v22 refuses a `gemini` Source on `google`, so once a v22 build has saved the moved
   Source an older build cannot load Model Hub's Sources; removing the Gemini Source first avoids it.
 
 ## 4. Google Search as Gemini's native `web_search` (PR 3)
@@ -118,8 +120,7 @@ included (owner, 2026-10-27: "统一都走原生").
 - The overlay's `gemini` provider rows (prefixes `gemini-3`, `gemini-4`; ids `gemini-flash-latest`,
   `gemini-flash-lite-latest`, `gemini-pro-latest`) declare `web_search` on `google` as `{"type": "google_search"}`
   with the per-query price ($14 per 1,000, as of 2026-10-27). Gemini 2.5 is not declared: it refuses a server-side
-  tool next to functions (measured). A Source keeps Google's `models/<id>` names, so the overlay matches the id
-  without that prefix.
+  tool next to functions (measured). The overlay also tolerates legacy `models/<id>` spellings.
 - The adapter sends that declaration as `{"googleSearch": {}}` after the `functionDeclarations`, with
   `toolConfig.includeServerSideToolInvocations: true`, which Gemini requires to run it next to functions (measured).
 - A response's `toolCall`/`toolResponse` pair (`toolType: GOOGLE_SEARCH_WEB`) becomes one `HostedToolBlock`

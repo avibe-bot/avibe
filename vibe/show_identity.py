@@ -11,11 +11,10 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
-import jwt
-from jwt import PyJWKClient
 from jwt.exceptions import PyJWKClientConnectionError
 
 from vibe import instance_address
+from vibe.account_assertion import verify_rs256_assertion
 from config.v2_config import V2Config
 from core.show_pages import (
     ACCESS_ENTRY_KIND_EMAIL,
@@ -336,38 +335,17 @@ def verify_show_identity_assertion(
     if not isinstance(token, str) or not token or len(token.encode("utf-8")) > MAX_ASSERTION_BYTES:
         raise ShowIdentityError("invalid_assertion")
     try:
-        header = jwt.get_unverified_header(token)
-        if (
-            header.get("alg") != "RS256"
-            or header.get("typ") != "JWT"
-            or not isinstance(header.get("kid"), str)
-            or not header["kid"]
-        ):
-            raise ShowIdentityError("invalid_assertion")
-        signing_key = PyJWKClient(cloud.jwks_uri, timeout=5).get_signing_key_from_jwt(token)
-        claims = jwt.decode(
+        claims = verify_rs256_assertion(
             token,
-            signing_key.key,
-            algorithms=["RS256"],
+            token_type="JWT",
             audience=f"avibe-show-identity:{cloud.client_id}",
             issuer=cloud.issuer,
+            jwks_uri=cloud.jwks_uri,
             leeway=ASSERTION_CLOCK_LEEWAY_SECONDS,
-            options={
-                "require": [
-                    "iss",
-                    "aud",
-                    "sub",
-                    "iat",
-                    "exp",
-                    "jti",
-                    "nonce",
-                    "instance_id",
-                    "verified_email",
-                ]
-            },
+            required_claims=(
+                "iss", "aud", "sub", "iat", "exp", "jti", "nonce", "instance_id", "verified_email",
+            ),
         )
-    except ShowIdentityError:
-        raise
     except PyJWKClientConnectionError as exc:
         raise ShowIdentityError("identity_unavailable") from exc
     except Exception as exc:

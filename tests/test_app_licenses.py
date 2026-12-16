@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import stat
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -129,6 +130,23 @@ WEB = json.dumps({"schema_version": 1, "local_modules": 3, "virtual_modules": {}
     {"name": "react-dom", "version": "19.3.1", "license": "MIT", "modules": 4, "files": [{"name": "LICENSE", "text": REACT_MIT}]},
     {"name": "clsx", "version": "2.1.1", "license": "MIT", "modules": 1, "files": [{"name": "license", "text": MIT_BODY}]},
 ]}).encode()
+
+
+def test_android_build_groups_web_notices_without_an_apple_release_pin(tmp_path):
+    (tmp_path / licenses.WEB_NAME).write_bytes(WEB)
+    subprocess.run(
+        [sys.executable, str(ROOT / "android/scripts/generate_app_licenses.py"), "--bundle", str(tmp_path)],
+        cwd=tmp_path,
+        check=True,
+    )
+    result = json.loads((tmp_path / licenses.OUTPUT_NAME).read_text())
+    assert result["schema_version"] == 1
+    assert result["native"] is None
+    assert result["sources"] == []
+    assert result["web"]["sha256"] == digest(WEB)
+    assert [[component["name"] for component in group["components"]] for group in result["groups"]] == [
+        ["react", "react-dom"], ["clsx"],
+    ]
 
 
 def pending_pin():

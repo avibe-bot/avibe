@@ -209,20 +209,102 @@ def test_no_published_pin_without_all_public_proofs(packet, monkeypatch, defect)
         release.verify_public(TAG, SOURCE, directory, BEFORE)
 
 
+def master_dispatch(monkeypatch, revision=SOURCE):
+    for key, value in {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": release.REPO,
+                       "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": revision}.items():
+        monkeypatch.setenv(key, value)
+
+
+@pytest.mark.parametrize("source", ["master", "refs/heads/master", TAG, "a" * 39, "A" * 40])
+def test_source_must_be_a_full_commit_not_a_ref(packet, monkeypatch, source):
+    master_dispatch(monkeypatch)
+    monkeypatch.setattr(release.backstop.GitHubApi, "get", lambda *a, **kw: pytest.fail("unvalidated ref"))
+    with pytest.raises(ValueError, match="full lowercase commit"):
+        release.prepare(TAG, source, RUN, 1, packet[0])
+
+
+def test_ancestor_checkout_uses_source_data_but_keeps_dispatch_code(tmp_path, monkeypatch):
+    # Like Actions, start with only the trusted revision in a shallow checkout.
+    root = tmp_path / "repo"
+    root.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
+                                        "-c", "commit.gpgsign=false", *args], cwd=root, text=True).strip()
+    git("init", "-q")
+    inputs = ["direct-transport/Cargo.toml", "direct-transport/Cargo.lock", "direct-transport/rust-toolchain.toml",
+              "direct-transport/license-policy-overlay.json", "packaging/iroh-apple/license-sources.json"]
+    for path in inputs:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(release.ROOT / path, root / path)
+    script = root / "scripts/direct_transport_release.py"
+    script.parent.mkdir()
+    script.write_text("old")
+    git("add", ".")
+    git("commit", "-qm", "source")
+    source = git("rev-parse", "HEAD")
+    for path in inputs:
+        (root / path).write_text("changed")
+    script.write_text("trusted")
+    git("commit", "-qam", "dispatch")
+    revision = git("rev-parse", "HEAD")
+    master_dispatch(monkeypatch, revision)
+    git("clone", "-q", "--depth=1", root.as_uri(), str(tmp_path / "shallow"))
+    root = tmp_path / "shallow"
+    monkeypatch.setattr(release, "ROOT", root)
+    gh = release.backstop.GitHubApi(release.REPO, "fixture")
+    def compare(path, **kwargs):
+        assert path in (f"compare/{source}...{revision}", f"compare/{source}...master")
+        return {"status": "ahead", "merge_base_commit": {"sha": source}}
+    monkeypatch.setattr(gh, "get", compare)
+    release.checkout_source_inputs(gh, source)
+    assert git("diff", source, "--", *inputs) == ""
+    assert (root / "scripts/direct_transport_release.py").read_text() == "trusted"
+    assert git("rev-parse", "HEAD") == revision
+
+
+def test_source_no_longer_on_master_is_refused(packet, monkeypatch):
+    master_dispatch(monkeypatch)
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: SOURCE)
+    monkeypatch.setattr(release.backstop.GitHubApi, "get", lambda *a, **kw: {"status": "diverged"})
+    with pytest.raises(release.backstop.ReleaseBackstopError, match="not on master"):
+        release.prepare(TAG, SOURCE, RUN, 1, packet[0])
+
+
+@pytest.mark.parametrize("status,base", [("diverged", "c" * 40), ("behind", SOURCE), ("ahead", "c" * 40)])
+def test_publish_refuses_source_outside_dispatch_even_if_on_later_master(packet, monkeypatch, status, base):
+    revision = "b" * 40
+    master_dispatch(monkeypatch, revision)
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **kw: revision)
+    def compare(self, path, **kwargs):
+        if path == f"compare/{SOURCE}...master":
+            return {"status": "ahead", "merge_base_commit": {"sha": SOURCE}}
+        assert path == f"compare/{SOURCE}...{revision}"
+        return {"status": status, "merge_base_commit": {"sha": base}}
+    monkeypatch.setattr(release.backstop.GitHubApi, "get", compare)
+    monkeypatch.setattr(release, "api", lambda *a, **kw: pytest.fail("unexpected release access"))
+    with pytest.raises(ValueError, match="ancestor"):
+        release.publish(TAG, SOURCE, packet[0], f"publish {TAG} {SOURCE} {RUN}/1")
+
+
 def test_publish_requires_exact_confirmation_and_workflow_before_any_mutation(packet, monkeypatch):
     directory, _ = packet
     monkeypatch.setattr(release, "api", lambda *args, **kwargs: pytest.fail("unexpected API mutation"))
     with pytest.raises(ValueError, match="confirmation"):
         release.publish(TAG, SOURCE, directory, "yes")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    with pytest.raises(ValueError, match="master workflow"):
+        release.publish(TAG, SOURCE, directory, f"publish {TAG} {SOURCE} {RUN}/1")
+    master_dispatch(monkeypatch, "b" * 40)
+    with pytest.raises(ValueError, match="prepared source"):
+        release.publish(TAG, "b" * 40, directory, f"publish {TAG} {'b' * 40} {RUN}/1")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/sidecar")
     with pytest.raises(ValueError, match="master workflow"):
         release.publish(TAG, SOURCE, directory, f"publish {TAG} {SOURCE} {RUN}/1")
 
 
 def test_publish_uses_explicit_non_latest_flags_and_never_clobbers(packet, monkeypatch):
     directory, state = packet
-    for key, value in {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": release.REPO,
-                       "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": SOURCE}.items():
-        monkeypatch.setenv(key, value)
+    master_dispatch(monkeypatch)
 
     def reprove(tag, source, run_id, attempt, dest):
         import shutil
@@ -319,6 +401,7 @@ def test_notice_policy_identity_survives_windows_checkout_line_endings(tmp_path,
 
 def test_real_prepare_packet_is_stable_across_successful_backstop_rerun(packet, tmp_path, monkeypatch):
     directory, _ = packet
+    master_dispatch(monkeypatch)
     proof = {"run_id": 1234, "run_attempt": 1}
     monkeypatch.setattr(release.subprocess, "check_output", lambda *args, **kwargs: SOURCE + "\n")
     monkeypatch.setattr(release.backstop, "_require_on_master", lambda *args: None)
@@ -354,9 +437,7 @@ def test_real_prepare_packet_is_stable_across_successful_backstop_rerun(packet, 
 
 
 def retry_context(directory, monkeypatch):
-    for key, value in {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": release.REPO,
-                       "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": SOURCE}.items():
-        monkeypatch.setenv(key, value)
+    master_dispatch(monkeypatch)
     def reprove(tag, source, run_id, attempt, dest):
         shutil.copytree(directory, dest)
         release.write_json(dest.parent / "backstop-proof.json", {"source_sha": SOURCE, "run_id": 999, "run_attempt": 2})

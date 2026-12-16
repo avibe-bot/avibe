@@ -128,10 +128,10 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
             ]
         )
         guard response.boolean("ok") else {
-            throw Self.mappedError(for: .verifyOTP, response: response)
+            throw Self.signInError(for: .verifyOTP, response: response)
         }
         return MobileOTPVerificationDiscovery(
-            discovery: try decodeDiscovery(response),
+            discovery: try decodeSignInDiscovery(response, operation: .verifyOTP),
             accountCreated: response.boolean("accountCreated")
         )
     }
@@ -149,10 +149,10 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
             ]
         )
         guard response.boolean("ok") else {
-            throw Self.mappedError(for: .signInWithPassword, response: response)
+            throw Self.signInError(for: .signInWithPassword, response: response)
         }
         return MobilePasswordSignInDiscovery(
-            discovery: try decodeDiscovery(response),
+            discovery: try decodeSignInDiscovery(response, operation: .signInWithPassword),
             weakPasswordReasons: Self.decodeWeakPasswordReasons(
                 response["weakPassword"]
             )
@@ -206,9 +206,9 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
             arguments: ["proof": proof.jsonObject]
         )
         guard response.boolean("ok") else {
-            throw Self.mappedError(for: .verifySecondFactor, response: response)
+            throw Self.signInError(for: .verifySecondFactor, response: response)
         }
-        return try decodeDiscovery(response)
+        return try decodeSignInDiscovery(response, operation: .verifySecondFactor)
     }
 
     func signInMethods() async -> MobileSignInMethods? {
@@ -682,6 +682,32 @@ final class MobileAuthTransport: NSObject, MobileAuthTransporting {
         }
     }
 
+    private func decodeSignInDiscovery(
+        _ response: [String: Any], operation: MobileAuthTransportOperation
+    ) throws -> MobileSessionDiscovery {
+        do {
+            return try decodeDiscovery(response)
+        } catch {
+            throw Self.signInError(for: operation, response: response, error: .network)
+        }
+    }
+
+    private static func signInError(
+        for operation: MobileAuthTransportOperation,
+        response: [String: Any],
+        error: MobileAccountError? = nil
+    ) -> MobileAccountError {
+        let mapped = error ?? mappedError(for: operation, response: response)
+        let accepted = response.string("stage") == MobileAuthTransportStage.session.rawValue
+        let created = response.boolean("accountCreated")
+        let weakPassword = decodeWeakPasswordReasons(response["weakPassword"])
+        guard accepted || created || weakPassword != nil else { return mapped }
+        return MobileAccountError(
+            code: mapped.code, message: mapped.message, retryAfterSeconds: mapped.retryAfterSeconds,
+            signInEvidence: MobileSignInEvidence(accepted: accepted, accountCreated: created, weakPasswordReasons: weakPassword)
+        )
+    }
+
     static func mappedError(
         for operation: MobileAuthTransportOperation,
         response: [String: Any]
@@ -971,6 +997,7 @@ extension MobileAuthTransport: WKNavigationDelegate {
         const timeoutMilliseconds = Math.max(1, Number(deadlineMilliseconds) || 1);
         let timedOut = false;
         let stage = "\(initialStage.rawValue)";
+        let signInEvidence = {};
         const timeout = window.setTimeout(() => {
           timedOut = true;
           controller.abort();
@@ -993,7 +1020,8 @@ extension MobileAuthTransport: WKNavigationDelegate {
           failure,
           code,
           retryAfter,
-          message
+          message,
+          ...signInEvidence
         });
         try {
         \(body)
@@ -1131,15 +1159,14 @@ extension MobileAuthTransport: WKNavigationDelegate {
             && Number.isFinite(lastSignInAt)
             && signInDeltaMs >= -5000
             && signInDeltaMs <= 60000;
+          signInEvidence = {accountCreated};
 
         \(callbackBody(tokens: "verified"))
 
           const discover = async () => {
         \(sessionDiscoveryBody)
           };
-          const discovered = JSON.parse(await discover());
-          if (discovered.ok) discovered.accountCreated = accountCreated;
-          return JSON.stringify(discovered);
+          return JSON.stringify({...JSON.parse(await discover()), ...signInEvidence});
         """
     )
 
@@ -1198,15 +1225,14 @@ extension MobileAuthTransport: WKNavigationDelegate {
                   : []
               }
             : null;
+          signInEvidence = {weakPassword};
 
         \(callbackBody(tokens: "granted"))
 
           const discover = async () => {
         \(sessionDiscoveryBody)
           };
-          const discovered = JSON.parse(await discover());
-          if (discovered.ok && weakPassword) discovered.weakPassword = weakPassword;
-          return JSON.stringify(discovered);
+          return JSON.stringify({...JSON.parse(await discover()), ...signInEvidence});
         """
     )
 
@@ -1241,7 +1267,8 @@ extension MobileAuthTransport: WKNavigationDelegate {
               stage,
               status: callbackResponse.status,
               code: callbackPayload.code || callbackPayload.error || null,
-              message: callbackPayload.message || callbackPayload.error || "Session callback failed."
+              message: callbackPayload.message || callbackPayload.error || "Session callback failed.",
+              ...signInEvidence
             });
           }
         """

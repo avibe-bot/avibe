@@ -190,7 +190,13 @@ async def _fenced(manager, adapter, sid, operation, *, returning=False):
     manager._resetting_conversations.add(sid)
     manager._point_writers[sid] = asyncio.Event()
     try:
+        join_admission = getattr(manager, "_join_session_delivery_admission", None)
+        if callable(join_admission):
+            await join_admission(sid)
         if sid in manager.in_flight or manager._pending_terminal_for_session(sid):
+            raise PointError("busy")
+        has_durable_active = getattr(manager, "_has_active_durable_turn_async", None)
+        if callable(has_durable_active) and await has_durable_active(sid):
             raise PointError("busy")
         async with adapter._held(sid, wait=False) as runtime:
             if runtime is None:
