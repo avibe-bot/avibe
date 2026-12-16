@@ -860,7 +860,7 @@ def run_opencode_major_upgrade_sync(
     upgrade: dict[str, Any],
     *,
     socket_path: Optional[Path] = None,
-    timeout: float = 330.0,
+    timeout: float = 389.0,
 ) -> dict[str, Any]:
     """Run a manual OpenCode 1.x -> 2.x upgrade under the controller's idle gate."""
     endpoint = _resolve_endpoint(socket_path)

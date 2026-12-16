@@ -510,7 +510,14 @@ def test_internal_opencode_major_upgrade_route(
 
 @pytest.mark.parametrize(
     "case",
-    ["busy_409", "idle_200_refreshed", "ipc_down_service_running", "ipc_down_service_stopped", "same_major_bypass"],
+    [
+        "busy_409",
+        "idle_200_refreshed",
+        "controller_503_raw_error",
+        "ipc_down_service_running",
+        "ipc_down_service_stopped",
+        "same_major_bypass",
+    ],
 )
 def test_start_agent_install_job_coordinates_opencode_major_upgrades(monkeypatch, tmp_path, case):
     from vibe import internal_client, runtime
@@ -523,7 +530,7 @@ def test_start_agent_install_job_coordinates_opencode_major_upgrades(monkeypatch
 
     install_calls: list[tuple[str, dict | None]] = []
     restart_calls: list[str] = []
-    ipc_calls: list[dict] = []
+    ipc_calls: list[tuple[dict, float | None]] = []
 
     healthy = {
         "ok": True,
@@ -554,12 +561,15 @@ def test_start_agent_install_job_coordinates_opencode_major_upgrades(monkeypatch
         lambda name, **_kw: restart_calls.append(name) or {"ok": True},
     )
 
-    def fake_ipc(upgrade, **_kw):
-        ipc_calls.append(upgrade)
+    def fake_ipc(upgrade, **kw):
+        timeout = kw.get("timeout")
+        ipc_calls.append((upgrade, timeout))
         if case == "busy_409":
             return {"status_code": 409, "body": {"ok": False, "code": "backend_busy"}}
         if case == "idle_200_refreshed":
             return {"status_code": 200, "body": {"ok": True, "result": healthy, "refreshed": True}}
+        if case == "controller_503_raw_error":
+            return {"status_code": 503, "body": {"ok": False, "error": "coordinator_unavailable"}}
         raise internal_client.InternalServerUnavailable("socket missing")
 
     monkeypatch.setattr(internal_client, "run_opencode_major_upgrade_sync", fake_ipc)
@@ -569,19 +579,29 @@ def test_start_agent_install_job_coordinates_opencode_major_upgrades(monkeypatch
     started = api.start_agent_install_job("opencode", upgrade=upgrade)
     done = _wait_for_install_job(started["job_id"])
 
+    for _, timeout in ipc_calls:
+        assert timeout is not None and timeout >= api._AGENT_INSTALL_POLL_TIMEOUT_SECONDS
+
     if case == "busy_409":
         assert done["ok"] is False and done["code"] == "backend_busy"
         assert "OpenCode" in done["message"]
         assert install_calls == [] and restart_calls == []
     elif case == "idle_200_refreshed":
         assert done["ok"] is True and done["restart"] == {"ok": True}
-        assert ipc_calls == [upgrade] and install_calls == [] and restart_calls == []
+        assert [u for u, _ in ipc_calls] == [upgrade] and install_calls == [] and restart_calls == []
+    elif case == "controller_503_raw_error":
+        expected_msg = api.backend_t("agentInstall.opencodeMajorUpgradeUnavailable", api._configured_backend_language())
+        assert done["ok"] is False and done["code"] == "coordinator_unavailable"
+        assert "coordinator_unavailable" not in done["message"]
+        assert done["message"] == expected_msg
+        assert install_calls == [] and restart_calls == []
     elif case == "ipc_down_service_running":
         assert done["ok"] is False and done["code"] == "controller_unavailable"
         assert install_calls == [] and restart_calls == []
     elif case == "ipc_down_service_stopped":
         assert done["ok"] is True
-        assert ipc_calls == [upgrade] and install_calls == [("opencode", upgrade)] and restart_calls == ["opencode"]
+        assert [u for u, _ in ipc_calls] == [upgrade]
+        assert install_calls == [("opencode", upgrade)] and restart_calls == ["opencode"]
     else:
         assert done["ok"] is True
         assert ipc_calls == [] and install_calls == [("opencode", upgrade)] and restart_calls == ["opencode"]

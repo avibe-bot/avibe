@@ -10683,7 +10683,7 @@ def _run_opencode_major_upgrade_via_controller(upgrade: dict) -> tuple[dict, boo
     try:
         response = internal_client.run_opencode_major_upgrade_sync(
             upgrade,
-            timeout=float(_AGENT_INSTALL_TIMEOUT_SECONDS) + 30.0,
+            timeout=float(_AGENT_INSTALL_POLL_TIMEOUT_SECONDS),
         )
     except internal_client.InternalServerUnavailable:
         if not runtime.service_process_running():
@@ -10713,14 +10713,18 @@ def _run_opencode_major_upgrade_via_controller(upgrade: dict) -> tuple[dict, boo
             "message": backend_t("agentInstall.opencodeMajorUpgradeBusy", lang),
             "output": None,
         }, False
+    error_code = str(body.get("code") or body.get("error") or "controller_error")
+    raw_detail = body.get("message") or body.get("error") or error_code
+    logger.warning(
+        "OpenCode major upgrade controller call failed: status=%s code=%s detail=%s",
+        status_code,
+        error_code,
+        raw_detail,
+    )
     return {
         "ok": False,
-        "code": str(body.get("code") or body.get("error") or "controller_error"),
-        "message": str(
-            body.get("message")
-            or body.get("error")
-            or backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang)
-        ),
+        "code": error_code,
+        "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
         "output": None,
     }, False
 
