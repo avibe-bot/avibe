@@ -17,7 +17,7 @@ from config.v2_config import (
     model_hub_search_service,
 )
 from core.agent_core.messages import HostedCost
-from vibe.backend_model_catalog import ImageModelSpec
+from vibe.backend_model_catalog import ImageModelSpec, executor_wire_protocol
 from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
 
@@ -153,11 +153,16 @@ class _ExecutorAttempt:
         return "metered" if self.kind == "service" else self.source.billing
 
     def execution(self) -> dict[str, Any]:
+        protocol = (
+            "search_api"
+            if self.kind == "service"
+            else executor_wire_protocol(self.source.vendor, self.source.protocol, self.source.kind, self.model_id)
+        )
         execution: dict[str, Any] = {
             "mode": "proxy",
             "executor_origin": {
                 "provider": self.source.vendor,
-                "api": "search_api" if self.kind == "service" else self.source.protocol,
+                "api": protocol,
                 "model": self.model_id,
             },
             "executor_source_id": self.source.id,
@@ -447,13 +452,14 @@ class _ModelHubHostedToolsMixin:
         """
 
         prices = self.usage_writer.held_prices
+        protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
         priced = _service().hosted_response_cost(
             billing=source.billing,
             reported_usd=reported_usd,
             model_price=prices.price(model_id) if prices is not None else None,
             usage=usage,
             tool_prices={
-                tool: (spec.price if (spec := _service().hosted_tool_spec(source.vendor, source.protocol, model_id, tool)) else None)
+                tool: (spec.price if (spec := _service().hosted_tool_spec(source.vendor, protocol, model_id, tool)) else None)
                 for tool in tools
             },
             counts=counts,
@@ -912,16 +918,17 @@ class _ModelHubHostedToolsMixin:
         source = called.source
         outcome = called.outcome
         failed = _executor_failure(outcome, say, refused=called.refused)
+        protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
         if reader is not None:
             result = await asyncio.to_thread(responses_result, tool, reader.readout, say, failed=failed)
         elif failed is not None:
             result = None
         else:
             # The bytearray itself goes to the worker: no copy of up to the response budget on the loop.
-            parse = google_result if source.protocol == "google" else anthropic_result
+            parse = google_result if protocol == "google" else anthropic_result
             result = await asyncio.to_thread(parse, body, say)
         # The call's cost is the pricing module's, from what the meter saw and what the provider reported.
-        counts, reported_usd = provider_charges(source.protocol, result.usage if result is not None else None)
+        counts, reported_usd = provider_charges(protocol, result.usage if result is not None else None)
         cost = self.hosted_call_cost(
             source, model_id, (tool,), usage=called.usage, counts=counts, reported_usd=reported_usd,
         )
@@ -936,6 +943,10 @@ class _ModelHubHostedToolsMixin:
             and called.refused is None and not called.timed_out
         ):
             moves_on = await self._executor_moves_on(source, model_id, tool, request, outcome)
+        if slot.preferred and (result is None or result.record["status"] != "completed"):
+            # The turn's own Source Google Search is tried first; any failure or empty answer falls back to the
+            # user's saved search order instead of ending the call.
+            moves_on = True
         return _ExecutorAttempt(
             source=source,
             model_id=model_id,
@@ -1128,6 +1139,7 @@ class _ModelHubHostedToolsMixin:
 
     def freeze_turn_hosted_tools(
         self, config: ModelHubConfig, *, session_id: str | None = None, turn_id: str | None = None,
+        primary_source_id: str | None = None,
     ) -> TurnHostedTools:
         """First-resolution snapshot; a Session lookup is needed only when the policy includes it."""
         from core.services.sessions import source_filter_session_eligible
@@ -1141,7 +1153,8 @@ class _ModelHubHostedToolsMixin:
         if active and session_id and policy.effective_mode == "simple":
             rewrite = RewriteRunner(policy.simple, session_id, turn_id, self.source_filter_hooks.gateway)
         return freeze_turn_tools(
-            config, evidence=self.hosted_evidence(), spec_for=_service().hosted_tool_spec, source_filter=active, rewrite=rewrite,
+            config, evidence=self.hosted_evidence(), spec_for=_service().hosted_tool_spec, source_filter=active,
+            rewrite=rewrite, primary_source_id=primary_source_id,
         )
 
     def hosted_tools_for_hop(

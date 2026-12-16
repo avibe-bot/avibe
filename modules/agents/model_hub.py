@@ -1394,7 +1394,9 @@ class ModelHubRuntimeRouter:
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
         description = self._describe_launch(config, "vibey", requested_model, resolution)
-        frozen = await asyncio.to_thread(self.service.freeze_turn_hosted_tools, config)
+        frozen = await asyncio.to_thread(
+            self.service.freeze_turn_hosted_tools, config, primary_source_id=resolution.source.id,
+        )
         hosted = await asyncio.to_thread(
             self.service.hosted_tools_for_hop, resolution.source, resolution.target_model, frozen,
         )
@@ -1497,6 +1499,7 @@ class ModelHubRuntimeRouter:
                 )
                 frozen = await asyncio.to_thread(
                     self.service.freeze_turn_hosted_tools, config, session_id=session_id, turn_id=turn_id,
+                    primary_source_id=source.id,
                 )
             hosted_tools = (
                 await asyncio.to_thread(self.service.hosted_tools_for_hop, source, target_model, frozen)

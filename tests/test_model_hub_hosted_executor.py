@@ -26,6 +26,7 @@ from config.v2_config import (
     ModelHubModelConfig,
     ModelHubRouteConfig,
     ModelHubRouteHopConfig,
+    ModelHubSourceConfig,
 )
 from core.agent_core.messages import HostedCost, message_from_dict
 from core.handlers.model_hub import search_chain as search_chain_module
@@ -397,6 +398,93 @@ async def test_a_gemini_executor_is_buffered_and_reads_googles_grounding(tmp_pat
     ]}
     assert "chips" not in json.dumps(answer)
     assert answer["execution"]["executor_origin"] == {"provider": "gemini", "api": "google", "model": GEMINI_LITE}
+
+
+ANTIGRAVITY = "src_antigravity1"
+
+
+def _antigravity_source() -> ModelHubSourceConfig:
+    source = _source(
+        ANTIGRAVITY, "Gemini subscription", vendor="gemini", protocol="openai_chat",
+        model_id="gemini-4-neon-high",
+    )
+    return replace(
+        source, kind="subscription", billing="monthly",
+        models=[
+            ModelHubModelConfig(id=model, provenance="discovered")
+            for model in ("gemini-4-neon-high", "gemini-3.5-flash-lite")
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_antigravity_subscription_runs_google_search_on_its_own_source(tmp_path):
+    """Antigravity refuses native Google Search next to functions; its Source runs the proxy search itself."""
+
+    service = _vibey_service(tmp_path, [_antigravity_source()], handles=[
+        LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=ANTIGRAVITY), (json.dumps(GEMINI_SEARCH).encode(),)),
+    ])
+    _bind(service, "web_search", (ANTIGRAVITY, "gemini-3.5-flash-lite"))
+    status, answer = await _call(service, "web_search", {"arguments": {"query": "CLIProxyAPI latest release"}})
+
+    assert status == 200, answer
+    assert answer["record"]["status"] == "completed"
+    # The account's registry search model runs the search, never the turn's gemini-4-neon-high.
+    assert service.adapter.invocations == [(ANTIGRAVITY, "gemini-3.5-flash-lite", "vibey")]
+    sent = service.adapter.requests[0]
+    assert sent.protocol == "google"
+    assert set(sent) == {"systemInstruction", "contents", "tools", "generationConfig"}
+    assert sent["tools"] == [{"googleSearch": {}}]
+    assert answer["execution"]["executor_origin"] == {
+        "provider": "gemini", "api": "google", "model": "gemini-3.5-flash-lite",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefer_native", "empty_answer"),
+    [
+        (True, {"candidates": [{"content": {"role": "model", "parts": [{"text": "From memory."}]}, "finishReason": "STOP"}]}),
+        (True, {"candidates": [{"content": {"role": "model", "parts": [{"text": "From memory."}]}, "finishReason": "STOP",
+                                "groundingMetadata": {}}]}),
+        (False, None),
+    ],
+    ids=["preferred-falls-back-no-grounding", "preferred-falls-back-no-queries", "switch-off-uses-order"],
+)
+async def test_antigravity_google_search_follows_prefer_native_and_falls_back(tmp_path, prefer_native, empty_answer):
+    """With prefer_native on, a Google answer without grounding or queries is a failed search and falls back;
+    with the switch off only the saved order runs. The executor model is the account's search model, not the turn's."""
+
+    handles = (
+        [
+            LiveInvokeHandle(
+                _outcome(RawOutcomeKind.SUCCESS, source_id=ANTIGRAVITY), (json.dumps(empty_answer).encode(),),
+            ),
+            LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER)),
+        ]
+        if prefer_native
+        else [LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER))]
+    )
+    service = _vibey_service(tmp_path, [_antigravity_source(), *_sources()], handles=handles)
+    _chain(service, "web_search", (XAI, "grok-4.6"))
+    _EXECUTOR_MODELS["gemini"] = ("gemini-3.5-flash-lite",)
+    if not prefer_native:
+        service.store.config.hosted_tools["web_search"] = replace(
+            service.store.config.hosted_tools["web_search"], prefer_native=False,
+        )
+
+    status, answer = await _call(service, "web_search", {"arguments": {"query": "CLIProxyAPI latest release"}})
+
+    assert status == 200, answer
+    assert answer["record"]["status"] == "completed"
+    invoked = [(entry[0], entry[1]) for entry in service.adapter.invocations]
+    if prefer_native:
+        assert invoked == [(ANTIGRAVITY, "gemini-3.5-flash-lite"), (XAI, "grok-4.6")]
+        failed = answer["execution"].get("failed_attempts", [])
+        assert [attempt["source_id"] for attempt in failed] == [ANTIGRAVITY]
+    else:
+        assert invoked == [(XAI, "grok-4.6")]
+    assert answer["execution"]["executor_source_id"] == XAI
 
 
 @pytest.mark.parametrize(("response", "status", "error"), [
