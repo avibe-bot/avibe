@@ -19,12 +19,15 @@ import {
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
+import { useBots } from '../../context/BotsContext';
 import { useToast } from '../../context/ToastContext';
 import { getEnabledPlatforms, platformSupportsToolcallDelivery } from '../../lib/platforms';
 import { FolderBrowser } from '../ui/folder-browser';
 import { copyTextToClipboard } from '../../lib/utils';
 import { PlatformIcon } from '../visual';
+import { BotRouteMeta } from '../shared/BotRouteMeta';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
+import { ApiError } from '../../lib/apiClient/transport';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { scopeSettingsChange, USER_SCOPE_FIELDS, type ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
@@ -115,7 +118,9 @@ interface BindCodeCardProps {
 const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChanged }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { mainBot, mainBotUnavailable, displayName: botDisplayName } = useBots();
   const { showToast } = useToast();
+  const usableMainBotName = mainBot && !mainBotUnavailable ? botDisplayName(mainBot) : null;
   const [codes, setCodes] = useState<BindCodeItem[]>([]);
   const [showFormModal, setShowFormModal] = useState(false);
   const [showAllModal, setShowAllModal] = useState(false);
@@ -265,7 +270,9 @@ const BindCodeCard: React.FC<BindCodeCardProps> = ({ refreshTrigger, onCodesChan
             {t('bindCode.inviteTitle')}
           </h3>
           <p className="max-w-[560px] text-[13px] leading-[1.55] text-muted">
-            {t('bindCode.inviteDescription')}
+            {usableMainBotName
+              ? t('bindCode.inviteDescriptionWithBot', { bot: usableMainBotName })
+              : t('bindCode.inviteDescription')}
           </p>
         </div>
       </div>
@@ -575,8 +582,9 @@ export const UserList: React.FC = () => {
       if (stored) {
         setUsersByPlatform((prev) => ({ ...prev, [platform]: { ...(prev[platform] || {}), [userId]: stored } }));
       }
-    } catch {
-      showToast(t('userList.settingsSaveFailed'), 'error');
+    } catch (err) {
+      const isConflict = err instanceof ApiError && (err.status === 409 || err.code === 'settings_conflict');
+      showToast(t(isConflict ? 'userList.routeChangedElsewhere' : 'userList.settingsSaveFailed'), 'error');
       const result = await api.getUsers(platform).catch(() => null);
       if (result?.ok && userSaveVersionRef.current[rowKey] === version) {
         setUsersByPlatform((prev) => ({ ...prev, [platform]: result.users || {} }));
@@ -727,8 +735,9 @@ export const UserList: React.FC = () => {
               const tone = AVATAR_TONES[hashCode(u.userId) % AVATAR_TONES.length];
               const initials = getInitials(userConfig.display_name, u.userId);
               const displayName = displayNameForUser(u);
+              const botHandle = userConfig.routing.bot_handle ?? null;
               const metaPrefix = userConfig.enabled
-                ? scopeRouteSummary(userConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend)
+                ? (botHandle ? '' : scopeRouteSummary(userConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend))
                 : t('userList.disabled');
               const saving = (savingRows[u.key] || 0) > 0;
 
@@ -797,8 +806,15 @@ export const UserList: React.FC = () => {
                       <span className="block truncate text-[13px] font-semibold text-foreground">
                         {displayName}
                       </span>
-                      <span className="block truncate font-mono text-[11px] text-muted">
-                        {metaPrefix} · {u.userId}
+                      <span className="flex items-center gap-1 truncate font-mono text-[11px] text-muted">
+                        {userConfig.enabled && botHandle ? (
+                          <>
+                            <BotRouteMeta handle={botHandle} available={userConfig.bot_available} className="font-sans" />
+                            <span className="truncate">{t('userList.botRouteMetaSuffix', { id: u.userId })}</span>
+                          </>
+                        ) : (
+                          `${metaPrefix} · ${u.userId}`
+                        )}
                       </span>
                     </span>
 
@@ -859,6 +875,8 @@ export const UserList: React.FC = () => {
                       defaultAgentName={defaultAgentName}
                       availableMessageTypes={availableMessageTypes(u.platform)}
                       showRequireMention={false}
+                      scopeKind="user"
+                      dmUser={{ name: displayName, isAdmin: userConfig.is_admin }}
                       saving={saving}
                       routeNotice={newSessionRows[u.key] ? t('channelList.newSessionHint') : null}
                       footerActions={

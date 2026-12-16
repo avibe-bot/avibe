@@ -59,7 +59,9 @@ export function createSettingsApi(
         settings,
       }),
     patchScopeSettings: (request: ScopeSettingsPatchRequest): Promise<ScopeSettingsPatchResult> =>
-      patchJson<ScopeSettingsPatchResult>('/api/settings/scope', request),
+      patchJson<ScopeSettingsPatchResult>('/api/settings/scope', request, {
+        expectedCodes: ['settings_conflict'],
+      }),
     deleteThreadSettings: (platform: string, channelId: string, threadId: string) =>
       deleteJson(
         `/api/settings/thread?platform=${encodeURIComponent(platform)}&channel_id=${encodeURIComponent(channelId)}&thread_id=${encodeURIComponent(threadId)}`,

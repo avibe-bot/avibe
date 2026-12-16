@@ -27,7 +27,9 @@ import { getEnabledPlatforms, platformSupportsChannels, platformSupportsToolcall
 import { hasUsableSecret } from '../../lib/secretFields';
 import { setConfigField } from '../../lib/configMutations';
 import { EyebrowBadge, PlatformIcon, WizardCard } from '../visual';
+import { BotRouteMeta } from '../shared/BotRouteMeta';
 import { RoutingConfigPanel } from '../shared/RoutingConfigPanel';
+import { ApiError } from '../../lib/apiClient/transport';
 import { scopeRouteSummary } from '../../lib/scopeRouteSummary';
 import { useAllKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { CHANNEL_SCOPE_FIELDS, scopeSettingsChange, type ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
@@ -107,6 +109,7 @@ const scopeRowKey = (platformId: string, channelId: string, topicId?: string) =>
 
 export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onBack, isPage, forcedPlatform, wizardPlatforms }) => {
   const { capabilities } = useInstanceAuthorization();
+  const isOwner = capabilities.is_instance_owner === true;
   const canManageAccessMembers = capabilities.can_manage_access_members;
   const { t } = useTranslation();
   const knownEffortMenusByBackend = useAllKnownEffortMenus();
@@ -151,6 +154,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
   // change left a session that keeps its previous Agent.
   const [savingRows, setSavingRows] = useState<Record<string, number>>({});
   const [newSessionRows, setNewSessionRows] = useState<Record<string, boolean>>({});
+  const [bindTurnedOnRows, setBindTurnedOnRows] = useState<Record<string, boolean>>({});
   const currentPlatformRef = useRef<string>('');
   // Directory browser state — tracks which channel's cwd picker is open
   const [browsingCwdFor, setBrowsingCwdFor] = useState<string | null>(null);
@@ -731,21 +735,64 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
     const routeVersion = 'routing' in change.changes ? (routeSaveVersionRef.current[rowKey] || 0) + 1 : null;
     if (routeVersion !== null) routeSaveVersionRef.current[rowKey] = routeVersion;
     setSavingRows((prev) => ({ ...prev, [rowKey]: (prev[rowKey] || 0) + 1 }));
+    const requestDefaultBotOnEnable =
+      isOwner && change.changes.enabled === true && !('routing' in change.changes);
     try {
       const result = await api.patchScopeSettings({
         platform: platformId,
         scope: scope.kind,
         id: scope.id,
         ...(scope.threadId ? { thread_id: scope.threadId } : {}),
+        ...(requestDefaultBotOnEnable ? { default_bot_on_enable: true } : {}),
         ...change,
       });
       if (routeVersion !== null && routeSaveVersionRef.current[rowKey] === routeVersion) {
         setNewSessionRows((prev) => ({ ...prev, [rowKey]: result.needs_new_session === true }));
       }
       if (scopeSaveVersionRef.current[rowKey] !== version) return null;
-      return result.settings as ChannelConfig;
-    } catch {
-      showToast(t('channelList.settingsSaveFailed'), 'error');
+      const stored = result.settings as ChannelConfig;
+      setBindTurnedOnRows((prev) => {
+        const wasBot = base.routing?.bot_handle ?? null;
+        const nowBot = stored.routing?.bot_handle ?? null;
+        if (nowBot && nowBot !== wasBot && base.require_bind !== true && stored.require_bind === true) {
+          return { ...prev, [rowKey]: true };
+        }
+        if (!nowBot || stored.require_bind !== true) {
+          if (!prev[rowKey]) return prev;
+          const nextRows = { ...prev };
+          delete nextRows[rowKey];
+          return nextRows;
+        }
+        return prev;
+      });
+      if (
+        requestDefaultBotOnEnable &&
+        !base.enabled &&
+        stored.enabled &&
+        Boolean(stored.routing?.bot_handle) &&
+        !base.routing?.bot_handle
+      ) {
+        if (scope.kind === 'channel') {
+          setExpandedChannelId(rowKey);
+        } else if (scope.kind === 'thread' && scope.threadId) {
+          setExpandedTopicKey(`${scope.id}::${scope.threadId}`);
+        }
+      }
+      return stored;
+    } catch (err) {
+      const isConflict = err instanceof ApiError && (err.status === 409 || err.code === 'settings_conflict');
+      showToast(
+        isConflict
+          ? t(scope.kind === 'thread' ? 'channelList.topicRouteChangedElsewhere' : 'channelList.routeChangedElsewhere')
+          : t('channelList.settingsSaveFailed'),
+        'error',
+      );
+      setBindTurnedOnRows((prev) => {
+        if (!prev[rowKey]) return prev;
+        const nextRows = { ...prev };
+        delete nextRows[rowKey];
+        return nextRows;
+      });
       if (scopeSaveVersionRef.current[rowKey] === version) await reloadChannelConfigs(platformId);
       return null;
     } finally {
@@ -837,6 +884,19 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
         return { ...current, [channelId]: nextChannel };
       });
       setExpandedTopicKey((current) => current === `${channelId}::${topicId}` ? null : current);
+      const topicRowKey = scopeRowKey('telegram', channelId, topicId);
+      setBindTurnedOnRows((prev) => {
+        if (!prev[topicRowKey]) return prev;
+        const nextRows = { ...prev };
+        delete nextRows[topicRowKey];
+        return nextRows;
+      });
+      setNewSessionRows((prev) => {
+        if (!prev[topicRowKey]) return prev;
+        const nextRows = { ...prev };
+        delete nextRows[topicRowKey];
+        return nextRows;
+      });
       showToast(t('channelList.settingsSaved'));
     } catch {
       showToast(t('channelList.settingsSaveFailed'), 'error');
@@ -1528,7 +1588,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                 updateRow(patch);
               };
 
-              const agentSummary = scopeRouteSummary(channelConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend);
+              const botHandle = channelConfig.routing.bot_handle ?? null;
+              const agentSummary = botHandle
+                ? ''
+                : scopeRouteSummary(channelConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend);
 
               return (
                 <div
@@ -1575,10 +1638,19 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                       <span className="block truncate font-mono text-[13px] font-semibold text-foreground">
                         {channel.name || channel.id}
                       </span>
-                      <span className="block truncate text-[11px] text-muted">
-                        {channelEnabled
-                          ? `${agentSummary} · ID: ${channel.id}`
-                          : `ID: ${channel.id}`}
+                      <span className="flex items-center gap-1 truncate text-[11px] text-muted">
+                        {channelEnabled ? (
+                          botHandle ? (
+                            <>
+                              <BotRouteMeta handle={botHandle} available={channelConfig.bot_available} />
+                              <span className="truncate">{t('channelList.botRouteMetaSuffix', { id: channel.id })}</span>
+                            </>
+                          ) : (
+                            `${agentSummary} · ID: ${channel.id}`
+                          )
+                        ) : (
+                          `ID: ${channel.id}`
+                        )}
                       </span>
                     </span>
 
@@ -1651,6 +1723,8 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                         defaultAgentName={defaultAgentName}
                         availableMessageTypes={availableMessageTypes(channelPlatform)}
                         showRequireMention={true}
+                        scopeKind="group"
+                        bindTurnedOn={Boolean(bindTurnedOnRows[rowKey])}
                         inheritsFromKey={channelPlatform}
                         saving={saving}
                         routeNotice={newSessionRows[rowKey] ? t('channelList.newSessionHint') : null}
@@ -1683,14 +1757,15 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                             if (topicConfig) void saveTelegramTopicConfig(channel.id, topicId, { enabled });
                           }}
                           renderEditor={(topicId, topicConfig) => {
+                            const topicRowKey = scopeRowKey('telegram', channel.id, topicId);
                             return (
                               <RoutingConfigPanel
                                 value={topicConfig}
                                 onChange={(patch) => void saveTelegramTopicConfig(channel.id, topicId, patch)}
-                                onBrowseDirectory={() => setBrowsingCwdFor(scopeRowKey('telegram', channel.id, topicId))}
-                                saving={(savingRows[scopeRowKey('telegram', channel.id, topicId)] || 0) > 0}
+                                onBrowseDirectory={() => setBrowsingCwdFor(topicRowKey)}
+                                saving={(savingRows[topicRowKey] || 0) > 0}
                                 routeNotice={
-                                  newSessionRows[scopeRowKey('telegram', channel.id, topicId)]
+                                  newSessionRows[topicRowKey]
                                     ? t('channelList.newSessionHint')
                                     : null
                                 }
@@ -1699,8 +1774,10 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                                 defaultAgentName={defaultAgentName}
                                 availableMessageTypes={availableMessageTypes('telegram')}
                                 showRequireMention={true}
+                                scopeKind="topic"
+                                bindTurnedOn={Boolean(bindTurnedOnRows[topicRowKey])}
                                 inheritsFromKey="telegram"
-                                containerClass="border-t border-cyan/20 bg-background/35"
+                                containerClass="border-t border-cyan/20 bg-background/35 px-5 py-4"
                               />
                             );
                           }}

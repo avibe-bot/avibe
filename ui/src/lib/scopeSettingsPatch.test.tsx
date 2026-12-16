@@ -12,7 +12,7 @@ import {
 import { RoutingConfigPanel, type RoutingConfigValue } from '../components/shared/RoutingConfigPanel';
 
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_manage_access_members: true } }),
+  useInstanceAuthorization: () => ({ capabilities: { is_instance_owner: true, can_manage_access_members: true } }),
 }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../components/workbench/AgentRoutePicker', () => ({
@@ -195,7 +195,7 @@ describe('scopeSettingsChange', () => {
 });
 
 describe('RoutingConfigPanel Bot-route switch-back', () => {
-  it('clears bot_handle when picking an explicit Agent or Default, and leaves routing untouched on non-routing edits', async () => {
+  it('clears bot_handle when switching back to Agent, keeps routing untouched on non-routing edits, and lets Agent picks update routing', async () => {
     const onChange = vi.fn();
     const botValue: RoutingConfigValue = {
       custom_cwd: '',
@@ -205,7 +205,7 @@ describe('RoutingConfigPanel Bot-route switch-back', () => {
       routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: 'main' },
     };
 
-    render(
+    const { rerender } = render(
       <RoutingConfigPanel
         value={botValue}
         onChange={onChange}
@@ -216,17 +216,36 @@ describe('RoutingConfigPanel Bot-route switch-back', () => {
       />,
     );
 
-    // Non-routing edit: show_message_types toggle does not emit routing.
+    // Bot routes hide Agent-only message-type chips while keeping non-routing toggles routing-free.
+    expect(screen.queryByRole('button', { name: 'channelList.messageType.toolcall' })).toBeNull();
+    await userEvent.click(screen.getByRole('switch', { name: 'channelList.requireBind' }));
+    expect(onChange).toHaveBeenLastCalledWith({ require_bind: false });
+
+    // Switching the target from Bot to Agent clears bot_handle back to the default Agent.
+    await userEvent.click(screen.getByRole('radio', { name: 'channelList.bindTargetAgent' }));
+    expect(onChange).toHaveBeenLastCalledWith({
+      routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: null },
+    });
+
+    // Once on the Agent side, picking an Agent or Default works normally and shows message-type chips.
+    rerender(
+      <RoutingConfigPanel
+        value={{ ...botValue, routing: { ...botValue.routing, bot_handle: null } }}
+        onChange={onChange}
+        onBrowseDirectory={vi.fn()}
+        globalConfig={{}}
+        showRequireMention
+        inheritsFromKey="slack"
+      />,
+    );
     await userEvent.click(screen.getByRole('button', { name: 'channelList.messageType.toolcall' }));
     expect(onChange).toHaveBeenLastCalledWith({ show_message_types: ['assistant', 'toolcall'] });
 
-    // Switching to an explicit Agent clears bot_handle so the server accepts the Agent route.
     await userEvent.click(screen.getByRole('button', { name: 'pick:reviewer' }));
     expect(onChange).toHaveBeenLastCalledWith({
       routing: { agent_name: 'reviewer', model: null, reasoning_effort: null, bot_handle: null },
     });
 
-    // Switching back to the Default Agent also clears bot_handle instead of producing a no-op diff.
     await userEvent.click(screen.getByRole('button', { name: 'pick:default' }));
     expect(onChange).toHaveBeenLastCalledWith({
       routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: null },
