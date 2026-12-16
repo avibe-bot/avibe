@@ -65,10 +65,11 @@ def recheck_state(state, reg):
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
     keys = {key for key, in execute('SELECT key FROM state_meta WHERE key IN (?,?,?,?,?)',
                                     (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY, ADDRESS_CUTOFF))}
+    blocking = keys & {UNUSABLE_KEY, INTENT, CLEANUP_ONLY}
     if RESTAGE_KEY in keys and not (state == UNUSABLE and UNUSABLE_KEY in keys):
-        return UNCLASSIFIED_WAITING if keys & {INTENT, CLEANUP_ONLY} else WAITING
+        return UNCLASSIFIED_WAITING if blocking else WAITING
     if state == READY and keys:
-        return UNCLASSIFIED_WAITING if keys & {UNUSABLE_KEY, INTENT, CLEANUP_ONLY} else WAITING
+        return UNCLASSIFIED_WAITING if blocking else WAITING
     return state
 
 

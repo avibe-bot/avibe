@@ -160,6 +160,120 @@ MASTER_RECHECK_STATE_WORDS = {
     ('unusable', 31): 'unusable',
 }
 
+# All 96 (start_state x 32 marker sets) expected restart_helps bits, written directly from the
+# Product Lead / devices lead decisions (not generated from recheck_state):
+# - ready start (no marker, mask 0): False — healthy ready state never instructs a restart.
+# - ready start (RESTAGE=1 and/or ADDRESS_CUTOFF=16, none of UNUSABLE_KEY=2 / INTENT=4 /
+#   CLEANUP_ONLY=8 — masks 1, 16, 17): True — causes #9b and #10 need a restart.
+# - ready start (any of UNUSABLE_KEY / INTENT / CLEANUP_ONLY present — remaining 28 masks):
+#   False — clear/erase in progress or unusable marker on a ready start says nothing.
+# - waiting start (all 32 masks): True when starting from WAITING (passes through unchanged;
+#   UNCLASSIFIED_WAITING is checked separately below to stay False across all 32 masks).
+# - unusable start (RESTAGE=1 with or without ADDRESS_CUTOFF=16, none of UNUSABLE_KEY / INTENT /
+#   CLEANUP_ONLY — masks 1, 17): True — cause #9a (Clear finished and wrote RESTAGE_KEY).
+# - unusable start (all other 30 masks): False — either still unusable (remedy is Clear, masks 0/16)
+#   or a blocking erase/unusable marker is present (says nothing or Clear).
+DECISION_RECHECK_RESTART_HELPS = {
+    ('ready', 0): False,
+    ('ready', 1): True,
+    ('ready', 2): False,
+    ('ready', 3): False,
+    ('ready', 4): False,
+    ('ready', 5): False,
+    ('ready', 6): False,
+    ('ready', 7): False,
+    ('ready', 8): False,
+    ('ready', 9): False,
+    ('ready', 10): False,
+    ('ready', 11): False,
+    ('ready', 12): False,
+    ('ready', 13): False,
+    ('ready', 14): False,
+    ('ready', 15): False,
+    ('ready', 16): True,
+    ('ready', 17): True,
+    ('ready', 18): False,
+    ('ready', 19): False,
+    ('ready', 20): False,
+    ('ready', 21): False,
+    ('ready', 22): False,
+    ('ready', 23): False,
+    ('ready', 24): False,
+    ('ready', 25): False,
+    ('ready', 26): False,
+    ('ready', 27): False,
+    ('ready', 28): False,
+    ('ready', 29): False,
+    ('ready', 30): False,
+    ('ready', 31): False,
+    ('waiting', 0): True,
+    ('waiting', 1): True,
+    ('waiting', 2): True,
+    ('waiting', 3): True,
+    ('waiting', 4): True,
+    ('waiting', 5): True,
+    ('waiting', 6): True,
+    ('waiting', 7): True,
+    ('waiting', 8): True,
+    ('waiting', 9): True,
+    ('waiting', 10): True,
+    ('waiting', 11): True,
+    ('waiting', 12): True,
+    ('waiting', 13): True,
+    ('waiting', 14): True,
+    ('waiting', 15): True,
+    ('waiting', 16): True,
+    ('waiting', 17): True,
+    ('waiting', 18): True,
+    ('waiting', 19): True,
+    ('waiting', 20): True,
+    ('waiting', 21): True,
+    ('waiting', 22): True,
+    ('waiting', 23): True,
+    ('waiting', 24): True,
+    ('waiting', 25): True,
+    ('waiting', 26): True,
+    ('waiting', 27): True,
+    ('waiting', 28): True,
+    ('waiting', 29): True,
+    ('waiting', 30): True,
+    ('waiting', 31): True,
+    ('unusable', 0): False,
+    ('unusable', 1): True,
+    ('unusable', 2): False,
+    ('unusable', 3): False,
+    ('unusable', 4): False,
+    ('unusable', 5): False,
+    ('unusable', 6): False,
+    ('unusable', 7): False,
+    ('unusable', 8): False,
+    ('unusable', 9): False,
+    ('unusable', 10): False,
+    ('unusable', 11): False,
+    ('unusable', 12): False,
+    ('unusable', 13): False,
+    ('unusable', 14): False,
+    ('unusable', 15): False,
+    ('unusable', 16): False,
+    ('unusable', 17): True,
+    ('unusable', 18): False,
+    ('unusable', 19): False,
+    ('unusable', 20): False,
+    ('unusable', 21): False,
+    ('unusable', 22): False,
+    ('unusable', 23): False,
+    ('unusable', 24): False,
+    ('unusable', 25): False,
+    ('unusable', 26): False,
+    ('unusable', 27): False,
+    ('unusable', 28): False,
+    ('unusable', 29): False,
+    ('unusable', 30): False,
+    ('unusable', 31): False,
+}
+
+_PRECHECK_NOT_COVERED = object()
+
 QUIET_HEALTH = {'device_storage': 'waiting', 'device_quiet_home': True}
 QUIET_LOW_SPACE_HEALTH = {'device_storage': 'waiting', 'device_quiet_home': True, 'device_storage_reason': 'low_space'}
 WAITING_HEALTH = {'device_storage': 'waiting'}
@@ -295,13 +409,13 @@ CAUSE_TABLE_ROWS = [
     ('15b_ready_without_generation', {'device_storage': 'ready'}, (), False, False, 'waiting',
      None, None, PHONES_UNAVAILABLE_CLI_NEXT,
      ('private_storage_unavailable', None, UNAVAILABLE_CLI_NEXT)),
-    ('16_sqlite_busy_in_observed', READY_HEALTH, (), False, True, 'waiting',
-     None, None, PHONES_UNAVAILABLE_CLI_NEXT, None),
+    ('16_sqlite_busy_in_observed_precheck_not_covered', READY_HEALTH, (), False, True, 'waiting',
+     None, None, PHONES_UNAVAILABLE_CLI_NEXT, _PRECHECK_NOT_COVERED),
 ]
 
 
-def test_recheck_state_word_matches_master_for_all_96_combinations():
-    from vibe.device_storage_state import READY, UNUSABLE, WAITING, recheck_state
+def test_recheck_state_word_and_restart_bit_for_all_96_combinations():
+    from vibe.device_storage_state import READY, UNCLASSIFIED_WAITING, UNUSABLE, WAITING, recheck_state
 
     marker_order = (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY, ADDRESS_CUTOFF)
     starts = {'ready': READY, 'waiting': WAITING, 'unusable': UNUSABLE}
@@ -315,10 +429,19 @@ def test_recheck_state_word_matches_master_for_all_96_combinations():
             return [(k,) for k in self._keys if k in allowed]
 
     assert len(MASTER_RECHECK_STATE_WORDS) == 96
+    assert len(DECISION_RECHECK_RESTART_HELPS) == 96
+    assert set(MASTER_RECHECK_STATE_WORDS) == set(DECISION_RECHECK_RESTART_HELPS)
     for (start_name, mask), expected_word in MASTER_RECHECK_STATE_WORDS.items():
         present = {key for bit, key in enumerate(marker_order) if (mask >> bit) & 1}
         got = recheck_state(starts[start_name], _FakeReg(present))
         assert got.state == expected_word, (start_name, mask, present, got)
+        assert got.restart_helps is DECISION_RECHECK_RESTART_HELPS[(start_name, mask)], (
+            start_name, mask, present, got,
+        )
+    for mask in range(32):
+        present = {key for bit, key in enumerate(marker_order) if (mask >> bit) & 1}
+        got = recheck_state(UNCLASSIFIED_WAITING, _FakeReg(present))
+        assert got.state == 'waiting' and got.restart_helps is False, (mask, present, got)
 
 
 @pytest.mark.no_sqlite_template
@@ -453,6 +576,10 @@ def test_cause_table_contract_across_banner_settings_and_cli(
             assert listed.get('next') == expected_list_next, case_id
 
             # Exercise the real require_ready_storage precheck and assert ONE expected outcome per row.
+            # Rows whose failure happens only inside _observed() use _PRECHECK_NOT_COVERED so they
+            # never assert a vacuous None from an unaffected registry read.
+            if expected_precheck is _PRECHECK_NOT_COVERED:
+                continue
             if expected_precheck is None:
                 assert devices.require_ready_storage(eligible_ctx, 'health') is None, case_id
             else:

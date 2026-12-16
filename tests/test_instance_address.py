@@ -1763,8 +1763,13 @@ def test_c4_a_health_store_that_cannot_be_read_is_not_taken_for_no_pairings(addr
     from vibe import internal_client
     from vibe.device_storage_state import current_state
     with monkeypatch.context() as sampled:
-        sampled.setattr(internal_client, 'health_identity_sync', lambda: {'device_storage': 'ready'})
+        sampled.setattr(
+            internal_client,
+            'health_identity_sync',
+            lambda: {'device_storage': 'ready', 'device_staged_generation': 'a' * 32},
+        )
         assert current_state() == WAITING
+        assert current_state().localized('en')['next'] == 'Restart Avibe once to use phone features.'
         browser = ui_server.app.test_client()
         reply = browser.post('/api/devices/health/clear', base_url=LOCAL, json={}, headers=csrf_headers(browser, LOCAL))
         assert reply.status_code == 503 and 'private_storage_unavailable' in reply.text

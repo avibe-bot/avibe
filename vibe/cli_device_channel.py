@@ -783,8 +783,6 @@ ERROR_NEXT = {
         "the Avibe App, sign in, and open this instance in it; run this command again only after they say they have."
     ),
     "device_storage_waiting": _t("device.storageWaiting", "en") + _AGENT_RESTART_TAIL,
-    # Pre-unification builds sent details={"reason": "quiet"} on device_storage_waiting.
-    "device_storage_waiting:quiet": _t("device.storageWaiting", "en") + _AGENT_RESTART_TAIL,
     "device_storage_waiting:low_space": _t("device.storageLowSpace", "en") + _AGENT_RESTART_TAIL,
     "device_storage_unusable": (
         "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
@@ -851,8 +849,6 @@ UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to upd
 
 #: Agent-facing device-storage texts shared across every `vibe device` command (same source as Settings > Devices).
 DEVICE_STORAGE_WAITING_NEXT = ERROR_NEXT["device_storage_waiting"]
-# Pre-#4903 builds emitted restart_to_link on list_devices; keep mapping it to the unified sentence.
-RESTART_TO_LINK_NEXT = ERROR_NEXT["device_storage_waiting:quiet"]
 DEVICE_STORAGE_UNUSABLE_NEXT = ERROR_NEXT["device_storage_unusable"]
 
 PHONES_UNAVAILABLE_NEXT = (
@@ -1330,7 +1326,7 @@ def present_devices(body: dict) -> dict:
             if text:
                 texts.append(text)
         devices.append({**device, "next": " ".join(texts)} if texts else device)
-    shown = {key: value for key, value in body.items() if key not in {"restart_to_link", "device_storage"}}
+    shown = {key: value for key, value in body.items() if key != "device_storage"}
     shown["devices"] = devices
     storage = body.get("device_storage")
     storage_state = storage.get("state") if isinstance(storage, dict) else None
@@ -1345,9 +1341,6 @@ def present_devices(body: dict) -> dict:
         shown["next"] = storage_next + _AGENT_RESTART_TAIL
     elif storage_state in {"waiting", "unusable"}:
         shown["next"] = PHONES_UNAVAILABLE_NEXT
-    elif body.get("restart_to_link"):
-        # Pre-#4903 builds emitted restart_to_link on list_devices.
-        shown["next"] = RESTART_TO_LINK_NEXT
     elif (body.get("phones") or {}).get("state") == "unavailable":
         shown["next"] = PHONES_UNAVAILABLE_NEXT
     elif not any(device.get("kind") == "iphone" for device in devices):
