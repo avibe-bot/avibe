@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
+import copy
 import json
 import logging
+import os
 import re
 import secrets
 import threading
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic as _monotonic
-from typing import Any, Callable, Iterable, Literal, Mapping, Optional
+from typing import Any, Callable, Final, Iterable, Literal, Mapping, Optional
 
 from core.agent_core.ai.errors import redact_provider_text
 from config.json_time import utc_now_iso as _utc_now_iso
@@ -61,6 +65,7 @@ logger = logging.getLogger(__name__)
 SERVED_HOP_HEADER = "x-avibe-served-hop"
 SERVED_HOP_HEADER_MAX_BYTES = 4096
 PROVENANCE_SETTLEMENT_WAIT_SECONDS = 2.0
+PROVENANCE_WRITE_COALESCE_SECONDS: Final = 15.0
 
 
 class ServedHopHeaderTooLarge(ValueError):
@@ -1210,70 +1215,383 @@ def _degrade_persisted_provenance(record: dict) -> dict:
     return degraded
 
 
-class BoundedProvenanceStore:
-    """Atomic, bounded persistence for exact turn records."""
+def _atexit_flush_provenance_store(
+    store_ref: weakref.ReferenceType[BoundedProvenanceStore],
+) -> None:
+    store = store_ref()
+    if store is None:
+        return
+    try:
+        store.close()
+    except Exception:
+        pass
 
-    def __init__(self, path: Path, *, max_entries: int = 500):
+
+class BoundedProvenanceStore:
+    """Atomic, bounded persistence for exact turn records.
+
+    Maintains an in-memory read cache invalidated by file stat signature when
+    clean, and optionally coalesces disk writes over ``coalesce_seconds`` while
+    serving dirty records immediately from memory.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        max_entries: int = 500,
+        coalesce_seconds: float = 0.0,
+    ):
         self.path = path
         self.max_entries = max_entries
+        self.coalesce_seconds = max(0.0, float(coalesce_seconds))
         self._lock = threading.RLock()
+        self._flush_lock = threading.Lock()
+        self._cache_records: list[dict] | None = None
+        self._cache_by_turn_id: dict[str, dict] = {}
+        self._cache_stat_sig: tuple[int, int, int, int] | None = None
+        self._dirty: bool = False
+        self._mutation_seq: int = 0
+        self._flush_timer: threading.Timer | None = None
+        self._timer_gen: int = 0
+        self._closed: bool = False
+        self._atexit_handler: Callable[[], None] | None = None
+        self._atexit_finalizer: weakref.finalize | None = None
+        if self.coalesce_seconds > 0.0:
+            store_ref = weakref.ref(self)
+
+            def _on_exit() -> None:
+                _atexit_flush_provenance_store(store_ref)
+
+            self._atexit_handler = _on_exit
+            atexit.register(_on_exit)
+            finalizer = weakref.finalize(self, atexit.unregister, _on_exit)
+            finalizer.atexit = False
+            self._atexit_finalizer = finalizer
+
+    def _uses_custom_io(self) -> bool:
+        return (
+            self.path is None
+            or "_read" in self.__dict__
+            or "_write" in self.__dict__
+            or "_read_path" in self.__dict__
+            or "_write_path" in self.__dict__
+            or type(self)._read is not BoundedProvenanceStore._read
+            or type(self)._write is not BoundedProvenanceStore._write
+            or type(self)._read_path is not BoundedProvenanceStore._read_path
+            or type(self)._write_path is not BoundedProvenanceStore._write_path
+        )
+
+    @staticmethod
+    def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    @staticmethod
+    def _read_path_with_stat(
+        path: Path,
+    ) -> tuple[list[dict], tuple[int, int, int, int] | None]:
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                st = os.fstat(handle.fileno())
+                sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+                raw = handle.read()
+        except OSError:
+            return [], None
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return [], sig
+        if not isinstance(payload, list):
+            return [], sig
+        return [
+            _degrade_persisted_provenance(item)
+            for item in payload
+            if isinstance(item, dict)
+        ], sig
 
     @staticmethod
     def _read_path(path: Path) -> list[dict]:
-        if not path.exists():
-            return []
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
-        if not isinstance(payload, list):
-            return []
-        return [_degrade_persisted_provenance(item) for item in payload if isinstance(item, dict)]
+        records, _ = BoundedProvenanceStore._read_path_with_stat(path)
+        return records
 
     def _read(self) -> list[dict]:
         return self._read_path(self.path)
 
     def _write_path(self, path: Path, records: list[dict]) -> None:
-        write_state_document(path, records[-self.max_entries :])
+        trimmed = records[-self.max_entries :] if self.max_entries > 0 else []
+        write_state_document(path, trimmed)
 
     def _write(self, records: list[dict]) -> None:
         self._write_path(self.path, records)
+
+    def _set_cache_locked(
+        self,
+        records: list[dict],
+        stat_sig: tuple[int, int, int, int] | None,
+    ) -> None:
+        by_turn_id: dict[str, dict] = {}
+        for item in records:
+            tid = str(item.get("turn_id") or "")
+            if tid:
+                by_turn_id[tid] = item
+        self._cache_records = records
+        self._cache_by_turn_id = by_turn_id
+        self._cache_stat_sig = stat_sig
+
+    def _ensure_cache_fresh_locked(self) -> list[dict]:
+        if self._dirty and self._cache_records is not None:
+            return self._cache_records
+        current_sig = self._stat_sig(self.path)
+        if self._cache_records is not None and current_sig == self._cache_stat_sig:
+            return self._cache_records
+        records, loaded_sig = self._read_path_with_stat(self.path)
+        self._set_cache_locked(records, loaded_sig)
+        assert self._cache_records is not None
+        return self._cache_records
+
+    def _compute_records_with_put(
+        self,
+        current: list[dict],
+        turn_id: str,
+        stored: dict,
+    ) -> list[dict]:
+        records = [
+            item
+            for item in current
+            if str(item.get("turn_id") or "") != turn_id
+        ]
+        records.append(stored)
+        if self.max_entries <= 0:
+            return []
+        if len(records) > self.max_entries:
+            return records[-self.max_entries :]
+        return records
+
+    def _apply_put_locked(self, turn_id: str, stored: dict) -> None:
+        records = self._ensure_cache_fresh_locked()
+        if turn_id in self._cache_by_turn_id:
+            records = [
+                item
+                for item in records
+                if str(item.get("turn_id") or "") != turn_id
+            ]
+        records.append(stored)
+        if self.max_entries <= 0:
+            records = []
+            self._cache_by_turn_id.clear()
+        else:
+            if len(records) > self.max_entries:
+                evicted = records[: len(records) - self.max_entries]
+                records = records[-self.max_entries :]
+                for old in evicted:
+                    old_tid = str(old.get("turn_id") or "")
+                    if old_tid and self._cache_by_turn_id.get(old_tid) is old:
+                        self._cache_by_turn_id.pop(old_tid, None)
+            self._cache_by_turn_id[turn_id] = stored
+        self._cache_records = records
+
+    def _arm_timer_locked(self) -> None:
+        if self._closed or self.coalesce_seconds <= 0.0 or self._flush_timer is not None:
+            return
+        self._timer_gen += 1
+        gen = self._timer_gen
+        timer = threading.Timer(self.coalesce_seconds, self._scheduled_flush, args=(gen,))
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
+
+    def _scheduled_flush(self, timer_gen: int) -> None:
+        with self._lock:
+            if self._timer_gen != timer_gen:
+                return
+            self._flush_timer = None
+            if not self._dirty:
+                return
+        try:
+            self.flush()
+        except Exception as exc:
+            logger.warning(
+                "Scheduled flush of Model Hub turn provenance failed (%s): %s",
+                self.path,
+                exc,
+            )
+
+    def _unregister_atexit(self) -> None:
+        finalizer = self._atexit_finalizer
+        self._atexit_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
+        handler = self._atexit_handler
+        self._atexit_handler = None
+        if handler is not None:
+            try:
+                atexit.unregister(handler)
+            except Exception:
+                pass
 
     def put(self, record: dict) -> None:
         turn_id = str(record.get("turn_id") or "")
         if not turn_id:
             raise ValueError("turn_id is required")
+        if self._uses_custom_io():
+            with self._lock:
+                records = [
+                    item
+                    for item in self._read()
+                    if str(item.get("turn_id") or "") != turn_id
+                ]
+                records.append(record)
+                self._write(records)
+            return
+
+        stored = _degrade_persisted_provenance(copy.deepcopy(record))
         with self._lock:
-            records = [
-                item
-                for item in self._read()
-                if str(item.get("turn_id") or "") != turn_id
-            ]
-            records.append(record)
-            self._write(records)
+            if self.coalesce_seconds > 0.0 and not self._closed:
+                self._apply_put_locked(turn_id, stored)
+                self._mutation_seq += 1
+                self._dirty = True
+                self._arm_timer_locked()
+                return
+
+        # Immediate durable mode (coalesce_seconds == 0.0) or post-close write.
+        # Lock order is strictly _flush_lock -> _lock.
+        with self._flush_lock:
+            with self._lock:
+                if self.coalesce_seconds > 0.0 and not self._closed:
+                    self._apply_put_locked(turn_id, stored)
+                    self._mutation_seq += 1
+                    self._dirty = True
+                    self._arm_timer_locked()
+                    return
+                current = self._ensure_cache_fresh_locked()
+                next_records = self._compute_records_with_put(current, turn_id, stored)
+                self._write(next_records)
+                self._set_cache_locked(next_records, self._stat_sig(self.path))
+                self._mutation_seq += 1
+                self._dirty = False
+
+    def flush(self) -> bool:
+        """Persist buffered provenance records if dirty.
+
+        Returns ``True`` when a disk write ran, ``False`` when already clean.
+        Lock ordering is strictly ``_flush_lock -> _lock``.
+        """
+        with self._flush_lock:
+            timer_to_cancel: threading.Timer | None = None
+            with self._lock:
+                if not self._dirty or self._cache_records is None:
+                    return False
+                timer_to_cancel = self._flush_timer
+                self._flush_timer = None
+                if timer_to_cancel is not None:
+                    self._timer_gen += 1
+                snapshot = list(self._cache_records)
+                seq = self._mutation_seq
+            if timer_to_cancel is not None:
+                timer_to_cancel.cancel()
+
+            try:
+                self._write(snapshot)
+            except BaseException:
+                with self._lock:
+                    if self._dirty and self.coalesce_seconds > 0.0 and not self._closed:
+                        self._arm_timer_locked()
+                raise
+
+            written_sig = self._stat_sig(self.path)
+            with self._lock:
+                if self._mutation_seq == seq:
+                    self._cache_stat_sig = written_sig
+                    self._dirty = False
+                else:
+                    self._dirty = True
+                    if self.coalesce_seconds > 0.0 and not self._closed:
+                        self._arm_timer_locked()
+            return True
+
+    def drain(self) -> bool:
+        """Cancel any pending flush timer and persist all dirty records."""
+        flushed = False
+        while True:
+            with self._lock:
+                timer = self._flush_timer
+                self._flush_timer = None
+                if timer is not None:
+                    self._timer_gen += 1
+                dirty = self._dirty
+            if timer is not None:
+                timer.cancel()
+            if not dirty:
+                return flushed
+            if self.flush():
+                flushed = True
+            else:
+                return flushed
+
+    def close(self) -> None:
+        """Stop coalescing timers and synchronously flush any buffered records."""
+        with self._lock:
+            self._closed = True
+            timer = self._flush_timer
+            self._flush_timer = None
+            if timer is not None:
+                self._timer_gen += 1
+        if timer is not None:
+            timer.cancel()
+        self._unregister_atexit()
+        try:
+            self.drain()
+        except OSError as exc:
+            logger.warning(
+                "Model Hub turn provenance flush failed at close (%s): %s",
+                self.path,
+                exc,
+            )
 
     def get(self, turn_id: str) -> Optional[dict]:
+        if self._uses_custom_io():
+            with self._lock:
+                return next(
+                    (
+                        dict(item)
+                        for item in reversed(self._read())
+                        if item.get("turn_id") == turn_id
+                    ),
+                    None,
+                )
         with self._lock:
-            return next(
-                (
-                    dict(item)
-                    for item in reversed(self._read())
-                    if item.get("turn_id") == turn_id
-                ),
-                None,
-            )
+            self._ensure_cache_fresh_locked()
+            key = str(turn_id or "")
+            item = self._cache_by_turn_id.get(key) if key else None
+            if item is not None and item.get("turn_id") == turn_id:
+                return copy.deepcopy(item)
+            return None
 
     def latest_for_model(self, backend: str, model_id: str) -> Optional[dict]:
+        if self._uses_custom_io():
+            with self._lock:
+                return next(
+                    (
+                        dict(record)
+                        for record in reversed(self._read())
+                        if record.get("agent") == backend
+                        and record.get("requested_model_id") == model_id
+                    ),
+                    None,
+                )
         with self._lock:
-            return next(
-                (
-                    dict(record)
-                    for record in reversed(self._read())
-                    if record.get("agent") == backend
+            records = self._ensure_cache_fresh_locked()
+            for record in reversed(records):
+                if (
+                    record.get("agent") == backend
                     and record.get("requested_model_id") == model_id
-                ),
-                None,
-            )
+                ):
+                    return copy.deepcopy(record)
+            return None
 
 
 class TurnCorrelationRegistry:

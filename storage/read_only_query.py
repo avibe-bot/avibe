@@ -29,7 +29,9 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # Normalized historical ACL evidence is internal to the authorized audit reader.
 # Configured assistant commands are settings-only, not Agent-visible query data.
 # The retired 0113 table stays private until the next related migration drops it.
-_DENIED_TABLES = frozenset({"configured_assistants", "vault_secrets", "vault_standard_upgrade_staged", "vault_audit_access_snapshots", "remote_account_refs",
+# IM bind codes belong to the Owner's access administration, not query results.
+_DENIED_TABLES = frozenset({"auth_codes", "configured_assistants", "vault_secrets", "vault_standard_upgrade_staged",
+                            "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
                             "restore_points", "context_versions", "restore_point_budget", "context_roots",
@@ -75,7 +77,10 @@ _COLUMNS_HINT = "Read a table's columns with PRAGMA table_info(<table>)."
 # checkpoint memory (``session_digests``: its mind, memo, and now, together in
 # ``text``), otherwise the Session's first input and latest reply. Every
 # lookup is by Session id through an index, so a search over all of them stays a
-# pass over one row per Session.
+# pass over one row per Session. Keep the inner SELECT flattenable (no
+# ``MATERIALIZED`` CTE, ``OFFSET 0``, or window barrier) so callers' predicates
+# such as ``WHERE session_id = ?`` and ``WHERE agent_name = ?`` push down to
+# ``agent_sessions`` before touching ``messages``.
 _GAP = "char(10) || char(10)"
 RECALL_VIEWS = {
     "sessions": (

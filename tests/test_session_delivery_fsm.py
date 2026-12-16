@@ -9413,8 +9413,9 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
 
 
 @pytest.mark.parametrize("finish", ["terminal", "cancel"])
-def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers, browser_wait, finish):
+def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers, browser_wait, monkeypatch, finish):
     from core.caller_context import CallerContext
+    from core.handlers import browser_channel
 
     manager, _other, engine, _writer, _starts = managers
 
@@ -9422,6 +9423,8 @@ def test_browser_hold_adopted_by_agent_initiated_turn_ends_with_holder(managers,
         session_id = "ses_fsm"
         origin_id = "waiting-origin"
         channel, connection = await browser_wait(origin_id)
+        # This test verifies hold adoption/resume, not reply-deadline expiry.
+        monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
         hold_id = connection.hold.id
         origin = CallerContext(session_id, turn_id=origin_id)
         await channel.wait_for_user(origin, hold_id)
@@ -9675,8 +9678,9 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
     asyncio.run(run())
 
 
-def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, browser_wait):
+def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, browser_wait, monkeypatch):
     from core.caller_context import CallerContext
+    from core.handlers import browser_channel
     from core.handlers.browser_channel import BrowserChannel, Connection
 
     manager, restarted, engine, _writer, _starts = managers
@@ -9684,6 +9688,8 @@ def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, brows
     async def run():
         turn_id, _ = await _activate(manager)
         channel, connection = await browser_wait(turn_id)
+        # This test verifies shutdown/restart teardown, not reply-deadline expiry.
+        monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
         hold_id = connection.hold.id
         caller = CallerContext("ses_fsm", turn_id=turn_id)
         await channel.wait_for_user(caller, hold_id)
@@ -9712,6 +9718,7 @@ def test_browser_hold_and_wait_do_not_survive_controller_restart(managers, brows
 @pytest.mark.parametrize("with_reply", [False, True])
 def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, with_reply):
     from core.caller_context import CallerContext
+    from core.handlers import browser_channel
     from modules.agents.vibey.agent import VibeyAgent
 
     manager, _other, engine, _writer, _starts = managers
@@ -9726,6 +9733,9 @@ def test_browser_wait_across_session_reset(managers, browser_wait, monkeypatch, 
 
     async def run():
         channel, connection = await browser_wait("finished-turn", session_id)
+        if with_reply:
+            # The with_reply path verifies reset-and-resume, not reply-deadline expiry.
+            monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 30)
         hold_id = connection.hold.id
         caller = CallerContext(session_id, turn_id="finished-turn")
         await channel.wait_for_user(caller, hold_id)

@@ -49,6 +49,8 @@ _PLUGIN_READY_POLL_SECONDS = 0.05
 _PLUGIN_READY_WAIT_SECONDS = 2.0
 _MIGRATION_WAIT_TIMEOUT_SECONDS = 30.0
 _MIGRATION_POLL_SECONDS = 0.2
+_V2_CATALOG_WARMUP_TIMEOUT_SECONDS = 3.0
+_V2_CATALOG_WARMUP_POLL_SECONDS = 0.25
 _MESSAGE_PAGE_LIMIT = 200
 _MESSAGE_MAX_PAGES = 50
 _ERROR_DETAIL_LIMIT = 240
@@ -1215,6 +1217,30 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             )
         return agents
 
+    async def _fetch_raw_provider_catalog(
+        self,
+        directory: Optional[str],
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        """Read /api/model, /api/provider, /api/integration, polling past cold plugin init.
+
+        Since OpenCode 2.4.0 (#63814), catalog endpoints return [] immediately while
+        a newly started Location's plugins are still initializing asynchronously.
+        """
+        deadline = time.monotonic() + _V2_CATALOG_WARMUP_TIMEOUT_SECONDS
+        while True:
+            model_resp = await self._request_json("GET", "/api/model", directory=directory)
+            prov_resp = await self._request_json("GET", "/api/provider", directory=directory)
+            int_resp = await self._request_json("GET", "/api/integration", directory=directory)
+            raw_models = model_resp.get("data") if isinstance(model_resp, dict) else []
+            raw_providers = prov_resp.get("data") if isinstance(prov_resp, dict) else []
+            raw_integrations = int_resp.get("data") if isinstance(int_resp, dict) else []
+            models_raw = raw_models if isinstance(raw_models, list) else []
+            providers_raw = raw_providers if isinstance(raw_providers, list) else []
+            integrations_raw = raw_integrations if isinstance(raw_integrations, list) else []
+            if providers_raw or models_raw or time.monotonic() >= deadline:
+                return providers_raw, models_raw, integrations_raw
+            await asyncio.sleep(_V2_CATALOG_WARMUP_POLL_SECONDS)
+
     async def _fetch_provider_catalog(
         self,
         directory: Optional[str],
@@ -1222,14 +1248,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         include_integrations: bool = False,
         include_auth_methods: bool = False,
     ) -> Dict[str, Any]:
-        # Fetch /api/model before /api/provider: on a cold OpenCode 2.x server,
-        # /api/provider can return [] until /api/model initializes the directory.
-        model_resp = await self._request_json("GET", "/api/model", directory=directory)
-        prov_resp = await self._request_json("GET", "/api/provider", directory=directory)
-        int_resp = await self._request_json("GET", "/api/integration", directory=directory)
-        providers_raw = prov_resp.get("data") if isinstance(prov_resp, dict) else []
-        models_raw = model_resp.get("data") if isinstance(model_resp, dict) else []
-        integrations_raw = int_resp.get("data") if isinstance(int_resp, dict) else []
+        providers_raw, models_raw, integrations_raw = await self._fetch_raw_provider_catalog(directory)
 
         runtime_ids = set(self._active_model_hub_provider_ids())
         connections_by_integration: Dict[str, Dict[str, Any]] = {}

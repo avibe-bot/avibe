@@ -7711,7 +7711,7 @@ def get_settings(platform: Optional[str] = None, *, user_context: Any = None) ->
     target_platform = platform or _current_platform()
     if target_platform == "discord":
         _migrate_discord_guild_scope_from_config(store)
-    payload = _settings_to_payload(store, platform=target_platform)
+    payload = _settings_to_payload(store, platform=target_platform, user_context=user_context)
     payload["agent_catalog"] = get_vibe_agents(
         include_archived=True,
         user_context=user_context,
@@ -7749,7 +7749,7 @@ def save_settings(payload: dict, *, user_context: Any = None) -> dict:
             guilds, default_enabled = _guild_scope_update_from_settings_payload(store, platform, payload)
             store.set_guilds_for_platform(platform, guilds, default_enabled=default_enabled)
         store.save(user_context=user_context)
-        return _settings_to_payload(store, platform=platform)
+        return _settings_to_payload(store, platform=platform, user_context=user_context)
 
 
 def save_thread_settings(payload: dict, *, user_context: Any = None) -> dict:
@@ -8998,7 +8998,11 @@ def _agent_binding_expectation(settings: ChannelSettings | UserSettings) -> Opti
     return expected_agent_name
 
 
-def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
+def _settings_to_payload(store: SettingsStore, platform: str, *, user_context: Any) -> dict:
+    from collections.abc import Mapping
+
+    from vibe.authorization import AuthorizationContext, context_from_session_payload
+
     payload: dict = {
         "channels": {},
         "threads": {},
@@ -9027,6 +9031,11 @@ def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
     ]
     for user_id, u in store.get_users_for_platform(platform).items():
         payload["users"][user_id] = _user_settings_payload(u, platform)
+    # Match the bind-code routes without defaulting a missing context to local Owner.
+    if isinstance(user_context, Mapping):
+        user_context = context_from_session_payload(user_context)
+    if not isinstance(user_context, AuthorizationContext) or not user_context.can_manage_access_members:
+        return payload
     for bc in store.settings.bind_codes:
         payload["bind_codes"].append(
             {
@@ -10655,6 +10664,67 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         return None
 
 
+def _is_opencode_major_upgrade_request(name: str, upgrade: dict | None) -> bool:
+    return (
+        name == "opencode"
+        and isinstance(upgrade, dict)
+        and isinstance(upgrade.get("from"), str)
+        and isinstance(upgrade.get("to"), str)
+        and upgrade["from"].startswith("1.")
+        and upgrade["to"].startswith("2.")
+    )
+
+
+def _run_opencode_major_upgrade_via_controller(upgrade: dict) -> tuple[dict, bool]:
+    """Coordinate a manual OpenCode 1.x -> 2.x upgrade through the running controller."""
+    from vibe import internal_client, runtime
+
+    lang = _configured_backend_language()
+    try:
+        response = internal_client.run_opencode_major_upgrade_sync(
+            upgrade,
+            timeout=float(_AGENT_INSTALL_TIMEOUT_SECONDS) + 30.0,
+        )
+    except internal_client.InternalServerUnavailable:
+        if not runtime.service_process_running():
+            return install_agent("opencode", upgrade=upgrade), False
+        return {
+            "ok": False,
+            "code": "controller_unavailable",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+    except internal_client.InternalServerTimeout:
+        return {
+            "ok": False,
+            "code": "controller_timeout",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+
+    status_code = response.get("status_code")
+    body = response.get("body") if isinstance(response.get("body"), dict) else {}
+    if status_code == 200 and isinstance(body.get("result"), dict):
+        return body["result"], bool(body.get("refreshed"))
+    if status_code == 409 or body.get("code") == "backend_busy":
+        return {
+            "ok": False,
+            "code": "backend_busy",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeBusy", lang),
+            "output": None,
+        }, False
+    return {
+        "ok": False,
+        "code": str(body.get("code") or body.get("error") or "controller_error"),
+        "message": str(
+            body.get("message")
+            or body.get("error")
+            or backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang)
+        ),
+        "output": None,
+    }, False
+
+
 def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
     """Start backend CLI install/upgrade in a background job.
 
@@ -10694,7 +10764,12 @@ def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
         try:
             refresh_supported = supports_runtime_refresh(name)
             runtime_before = _agent_runtime_fingerprint(name) if refresh_supported else None
-            result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
+            if _is_opencode_major_upgrade_request(name, upgrade):
+                assert isinstance(upgrade, dict)
+                result, coordinated_refresh = _run_opencode_major_upgrade_via_controller(upgrade)
+            else:
+                coordinated_refresh = False
+                result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
             verified = result.get("detection")
             if result.get("ok") and (not isinstance(verified, dict) or verified.get("status") != "ok"
                                      or not verified.get("version") or verified.get("path") != result.get("path")):
@@ -10702,21 +10777,25 @@ def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
                           "message": backend_t("cliHealth.installReadbackFailed", _configured_backend_language())}
             if result.get("ok") and refresh_supported:
                 try:
-                    runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
-                    if runtime_before is None or runtime_before != runtime_after:
-                        result["restart"] = restart_backend(
-                            name,
-                            metadata={"reason": "agent_install_job", "source": "ui_api"},
-                        )
+                    if coordinated_refresh:
+                        result["restart"] = {"ok": True}
+                        record_backend_apply_receipt(name, result["restart"])
                     else:
-                        logger.info(
-                            "Skipping %s backend refresh after install: effective CLI runtime unchanged",
-                            name,
-                        )
-                        result["restart"] = {
-                            "ok": True,
-                            "skipped": True,
-                        }
+                        runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
+                        if runtime_before is None or runtime_before != runtime_after:
+                            result["restart"] = restart_backend(
+                                name,
+                                metadata={"reason": "agent_install_job", "source": "ui_api"},
+                            )
+                        else:
+                            logger.info(
+                                "Skipping %s backend refresh after install: effective CLI runtime unchanged",
+                                name,
+                            )
+                            result["restart"] = {
+                                "ok": True,
+                                "skipped": True,
+                            }
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Backend refresh after %s install job failed: %s",
@@ -11725,7 +11804,7 @@ def _run_install_command(
 
             return {
                 "ok": True,
-                "message": f"{name} {mode}d successfully" if mode == "install" else f"{name} upgraded successfully",
+                "message": f"{name} installed successfully" if mode == "install" else f"{name} upgraded successfully",
                 "path": installed_path,
                 "output": output,
                 "detection": health,

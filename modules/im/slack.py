@@ -2165,7 +2165,7 @@ class SlackBot(BaseIMClient):
                 if handled_bot_mention_in_message_event:
                     logger.debug("Processing message event because Slack Connect bot mention was already detected")
                 elif not is_thread_reply:
-                    logger.debug(f"Ignoring non-mention message in channel: '{route_text}'")
+                    logger.debug("Ignoring non-mention message in channel")
                     return
 
                 # In thread: require a fresh bot mention unless this is a scheduled follow-up thread.
@@ -2174,11 +2174,11 @@ class SlackBot(BaseIMClient):
                     if self.settings_manager:
                         scheduled_thread_active = self.is_scheduled_thread_active(channel_id, thread_ts)
                         if not scheduled_thread_active:
-                            logger.debug(f"Ignoring message in inactive thread {thread_ts}: '{route_text}'")
+                            logger.debug("Ignoring message in inactive thread %s", thread_ts)
                             return
                     else:
                         # Without settings_manager, fall back to ignoring non-mention in threads
-                        logger.debug(f"No settings_manager, ignoring thread message: '{route_text}'")
+                        logger.debug("No settings_manager, ignoring thread message")
                         return
 
             auth = self.check_authorization(
@@ -2356,19 +2356,18 @@ class SlackBot(BaseIMClient):
                     self.sessions.mark_thread_active(event.get("user"), channel_id, thread_id)
                 logger.info(f"Marked thread {thread_id} as active due to @mention")
 
-            logger.info(f"App mention processed: original='{event.get('text')}', cleaned='{route_text}'")
+            # Mention text can include a bind code even when binding is rejected.
+            logger.info("App mention processed")
 
             # Check if this is a command after mention (command already parsed above for auth)
             if parsed_command:
                 command, args = parsed_command
-                logger.info(f"Command detected: '{command}', available: {list(self.on_command_callbacks.keys())}")
-
                 handler = self.on_command_callbacks.get(command)
                 if handler:
                     logger.info(f"Executing command handler for: {command}")
                     await handler(context, args)
                     return
-                logger.warning(f"Command '{command}' not found in callbacks")
+                logger.warning("Unrecognized command in Slack app mention")
 
             # Append shared content to user text (after command parsing)
             agent_text = "" if had_mention_only else raw_text
@@ -2379,7 +2378,6 @@ class SlackBot(BaseIMClient):
                     agent_text = shared_text
 
             # Handle as regular message
-            logger.info(f"Handling as regular message: '{agent_text}'")
             if self.on_message_callback:
                 await self.on_message_callback(context, agent_text)
 

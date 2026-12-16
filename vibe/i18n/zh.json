@@ -1354,6 +1354,8 @@
   "agentInstall": {
     "installFailed": "无法安装 {backend}。",
     "upgradeFailed": "无法升级 {backend}。",
+    "opencodeMajorUpgradeBusy": "OpenCode 正在执行任务，请等待当前任务完成后再升级到 2.x。",
+    "opencodeMajorUpgradeUnavailable": "无法连接正在运行的 Avibe 服务以协调 OpenCode 2.x 升级，请稍后重试。",
     "hint": {
       "npmLeftoverDirectory": "npm 在之前一次中断的更新中留下了临时目录：{path}。删除该目录后重试。",
       "permissionDenied": "安装程序没有 {path} 的写入权限。请确认当前用户可以写入该目录，然后重试。",
