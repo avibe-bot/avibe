@@ -69,15 +69,7 @@ RC_CANDIDATE_SET_PATH = "ios/ci/rc-candidate-set.tsv"
 DORMANT_FEATURE_RC_PATH = "ios/ci/dormant-feature-rc.tsv"
 DEFAULT_MAX_ANCESTOR_AGE_DAYS = 7
 MAX_ANCESTOR_CANDIDATES = 50
-MAX_NEGATIVE_RUNS_SCANNED = 500
-NEGATIVE_RUN_CONCLUSIONS = frozenset({
-    "failure",
-    "timed_out",
-    "action_required",
-    "stale",
-    "startup_failure",
-    "cancelled",
-})
+MAX_NEGATIVE_RUNS_SCANNED = 1000
 COMPARE_MAX_COMMITS = 250
 COMPARE_MAX_FILES = 300
 # Canonical audited Scheme A1 input paths for ios-gate.yml (sorted lexicographically).
@@ -2438,7 +2430,7 @@ def _extract_rc_run_sha(run: dict[str, Any], *, require_success: bool) -> str | 
     if require_success:
         if conclusion != "success":
             return None
-    elif conclusion not in NEGATIVE_RUN_CONCLUSIONS:
+    elif conclusion == "success":
         return None
     title = run.get("display_title")
     if not isinstance(title, str):
@@ -2566,308 +2558,21 @@ def _compare_ancestor_range(
     return intermediate_shas, len(files), total_commits
 
 
-def _prove_ios_ancestor(
+def _verify_exact_rc_runs(
     api: Any,
     *,
+    runs: list[dict[str, Any]],
     repository: str,
     source_sha: str,
-    workflow_runs_path: str,
+    wanted_run_name: str,
     expected_rc_methods: frozenset[str],
     expected_rc_set_sha256: str,
-    max_ancestor_age_days: int,
-    now_utc: datetime,
-) -> IosCandidateProof:
-    """Phase 2 fail-closed ancestor proof: certify ``source_sha`` from the newest clean <=Nd green v2 RC ancestor."""
+    prior_non_green: list[str],
+) -> tuple[IosCandidateProof | None, list[str]]:
+    """Verify exact-SHA ``ios-gate rc <source_sha>`` runs newest-first; return ``(proof, rejection_reasons)``."""
     expected_rc_count = len(expected_rc_methods)
-
-    # Step 1: Query green candidate runs separately (status=success) so cancelled runs cannot evict them.
-    green_by_id: dict[int, dict[str, Any]] = {}
-    for event in sorted(AUTHORIZED_RC_EVENTS):
-        batch, _truncated = _paged_limited(
-            api,
-            workflow_runs_path,
-            query={"event": event, "branch": MASTER_BRANCH, "status": "success"},
-            max_items=MAX_RC_RUNS_SCANNED,
-        )
-        for run in batch:
-            run_id = run.get("id")
-            if type(run_id) is int and run_id >= 1:
-                green_by_id[run_id] = run
-
-    candidate_runs: list[tuple[str, dict[str, Any]]] = []
-    seen_candidate_shas: set[str] = set()
-    for run_id in sorted(green_by_id, reverse=True):
-        run = green_by_id[run_id]
-        cand_sha = _extract_rc_run_sha(run, require_success=True)
-        if cand_sha is None or cand_sha == source_sha or cand_sha in seen_candidate_shas:
-            continue
-        seen_candidate_shas.add(cand_sha)
-        candidate_runs.append((cand_sha, run))
-        if len(candidate_runs) >= MAX_ANCESTOR_CANDIDATES:
-            break
-
-    # Step 2: Query negative-evidence runs separately across all non-green conclusions; fail closed if truncated.
-    window_start = (now_utc - timedelta(days=max_ancestor_age_days + 2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    created_filter = f">={window_start}"
-    non_green_by_sha: dict[str, dict[int, dict[str, Any]]] = {}
-    scanned_negative_ids: set[int] = set()
-    for event in sorted(AUTHORIZED_RC_EVENTS):
-        for bad_conclusion in sorted(NEGATIVE_RUN_CONCLUSIONS):
-            remaining = MAX_NEGATIVE_RUNS_SCANNED - len(scanned_negative_ids)
-            batch, truncated = _paged_limited(
-                api,
-                workflow_runs_path,
-                query={
-                    "event": event,
-                    "branch": MASTER_BRANCH,
-                    "status": bad_conclusion,
-                    "created": created_filter,
-                },
-                max_items=max(1, remaining + 1),
-            )
-            if truncated:
-                raise IosCandidateProofError(
-                    f"Ancestor proof refused: negative-evidence scan truncated at {MAX_NEGATIVE_RUNS_SCANNED} runs "
-                    f"(event={event}, status={bad_conclusion})"
-                )
-            for run in batch:
-                run_sha = _extract_rc_run_sha(run, require_success=False)
-                if run_sha is None:
-                    continue
-                run_id = run["id"]
-                scanned_negative_ids.add(run_id)
-                if len(scanned_negative_ids) > MAX_NEGATIVE_RUNS_SCANNED:
-                    raise IosCandidateProofError(
-                        f"Ancestor proof refused: negative-evidence scan exceeded {MAX_NEGATIVE_RUNS_SCANNED} runs"
-                    )
-                non_green_by_sha.setdefault(run_sha, {})[run_id] = run
-
-    if source_sha in non_green_by_sha:
-        offending = ", ".join(
-            f"run {rid} ({r.get('conclusion')})" for rid, r in sorted(non_green_by_sha[source_sha].items(), reverse=True)
-        )
-        raise IosCandidateProofError(
-            f"No passing trusted iOS RC candidate proof for {source_sha}: "
-            f"source_sha itself has non-green RC run(s) ({offending}); ancestor proof refused."
-        )
-
-    # Step 3: Select the NEWEST strict ancestor candidate on master within the freshness window.
-    selected: tuple[str, dict[str, Any], set[str], int, int] | None = None
-    skip_notes: list[str] = []
-    for cand_sha, run in candidate_runs:
-        run_id = run["id"]
-        try:
-            updated_at = _parse_utc_timestamp(run.get("updated_at"), label=f"ios-gate run {run_id} updated_at")
-        except IosCandidateProofError as exc:
-            skip_notes.append(f"run {run_id} ({cand_sha[:12]}): {exc}")
-            continue
-        if now_utc - updated_at > timedelta(days=max_ancestor_age_days):
-            skip_notes.append(
-                f"run {run_id} ({cand_sha[:12]}): expired (updated_at {updated_at.isoformat()} > {max_ancestor_age_days}d)"
-            )
-            continue
-        compared = _compare_ancestor_range(api, proof_sha=cand_sha, source_sha=source_sha)
-        if compared is None:
-            continue
-        intermediate_shas, compared_files_count, compared_commits_count = compared
-        selected = (cand_sha, run, intermediate_shas, compared_files_count, compared_commits_count)
-        break
-
-    if selected is None:
-        detail = f" (candidates checked: {'; '.join(skip_notes[:3])})" if skip_notes else ""
-        raise IosCandidateProofError(
-            f"No passing trusted iOS RC candidate proof ({IOS_GATE_WORKFLOW_PATH} on {MASTER_BRANCH}, "
-            f"run-name {expected_rc_run_name(source_sha)!r}, {RC_VERDICT_JOB}) found for exact source SHA {source_sha}, "
-            f"and no qualifying <={max_ancestor_age_days}d ancestor RC proof was found{detail}. "
-            f"{IOS_OPTIONAL_PR_WORKFLOW_PATH} and non-iOS master backstops never certify iOS RC candidates."
-        )
-
-    # Step 4: Enforce Gates (c), (b), (a), and (d2) strictly on the selected newest true ancestor (never skip past it).
-    proof_sha, run, intermediate_shas, compared_files_count, compared_commits_count = selected
-    run_id = run["id"]
-    attempt = run["run_attempt"]
-    event = str(run["event"])
-
-    # Gate (c): Zero non-green RC runs in (proof_sha, source_sha].
-    offending_shas = sorted(intermediate_shas & set(non_green_by_sha))
-    if offending_shas:
-        details = "; ".join(
-            f"{sha[:12]}: " + ", ".join(
-                f"run {rid} ({r.get('conclusion')})" for rid, r in sorted(non_green_by_sha[sha].items(), reverse=True)
-            )
-            for sha in offending_shas
-        )
-        raise IosCandidateProofError(
-            f"Ancestor proof refused: non-green iOS RC run(s) exist in ({proof_sha[:12]}, {source_sha[:12]}]: {details}"
-        )
-
-    workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
-    _require_on_master(api, proof_sha, label=f"ancestor proof_sha (run {run_id})")
-    _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
-
-    # Gate (b): Workflow & dormant-feature manifest blob immutability.
-    source_wf_blob, source_wf_payload = _fetch_file_blob(api, path=IOS_GATE_WORKFLOW_PATH, sha=source_sha)
-    proof_wf_blob, _proof_wf_payload = _fetch_file_blob(api, path=IOS_GATE_WORKFLOW_PATH, sha=workflow_sha)
-    if source_wf_blob != proof_wf_blob:
-        raise IosCandidateProofError(
-            f"Ancestor proof refused: {IOS_GATE_WORKFLOW_PATH} blob differs between source_sha {source_sha[:12]} "
-            f"({source_wf_blob[:12]}) and proof workflow_sha {workflow_sha[:12]} ({proof_wf_blob[:12]})"
-        )
-    source_wf_text = _decode_github_file(source_wf_payload, path=IOS_GATE_WORKFLOW_PATH, sha=source_sha)
-    expected_toolchain = _parse_ios_gate_toolchain_pins(source_wf_text, sha=source_sha)
-
-    source_dormant_blob, _ = _fetch_file_blob(api, path=DORMANT_FEATURE_RC_PATH, sha=source_sha)
-    proof_dormant_blob, _ = _fetch_file_blob(api, path=DORMANT_FEATURE_RC_PATH, sha=proof_sha)
-    if source_dormant_blob != proof_dormant_blob:
-        raise IosCandidateProofError(
-            f"Ancestor proof refused: {DORMANT_FEATURE_RC_PATH} blob differs between source_sha {source_sha[:12]} "
-            f"({source_dormant_blob[:12]}) and ancestor proof_sha {proof_sha[:12]} ({proof_dormant_blob[:12]})"
-        )
-
-    # Gate (a) & (d2): Full schema-v2 cryptographic proof verification on proof_sha against source_sha's RC set
-    # plus pinned Xcode/SDK toolchain match and verdict completion freshness.
-    expected_artifact = f"{RC_PROOF_ARTIFACT_PREFIX}{attempt}"
-    artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
-    matching = [
-        art for art in artifacts
-        if art.get("name") == expected_artifact and not art.get("expired", False)
-    ]
-    if len(matching) != 1 or type(matching[0].get("id")) is not int:
-        raise IosCandidateProofError(
-            f"Ancestor proof run {run_id} attempt {attempt} missing or ambiguous {expected_artifact}"
-        )
-    raw_zip = api.get_bytes(f"actions/artifacts/{matching[0]['id']}/zip")
-    proof_payload = _parse_proof_zip(raw_zip)
-    verified = _validate_proof_payload(
-        proof_payload,
-        repository=repository,
-        run_id=run_id,
-        run_attempt=attempt,
-        workflow_sha=workflow_sha,
-        event=event,
-        source_sha=proof_sha,
-        expected_rc_count=expected_rc_count,
-        expected_rc_set_sha256=expected_rc_set_sha256,
-    )
-    if verified.schema_version != 2:
-        raise IosCandidateProofError(
-            f"Ancestor proof refused: run {run_id} uses schema_version={verified.schema_version}; "
-            "schema_version=2 is strictly required for ancestor proofs"
-        )
-    verdict_job_id, toolchain_sdk_build = _verify_v2_run_end_to_end(
-        api,
-        proof_payload=proof_payload,
-        verified=verified,
-        artifacts=artifacts,
-        repository=repository,
-        run_id=run_id,
-        attempt=attempt,
-        workflow_sha=workflow_sha,
-        event=event,
-        source_sha=proof_sha,
-        expected_rc_methods=expected_rc_methods,
-        expected_toolchain=expected_toolchain,
-        verdict_max_age=(now_utc, max_ancestor_age_days),
-    )
-
-    return IosCandidateProof(
-        run_id=verified.run_id,
-        run_attempt=verified.run_attempt,
-        workflow_sha=verified.workflow_sha,
-        source_sha=source_sha,
-        event=verified.event,
-        mode=verified.mode,
-        verdict_job=verified.verdict_job,
-        plan_sha=verified.plan_sha,
-        products_sha=verified.products_sha,
-        products_id=verified.products_id,
-        rc_candidate_count=verified.rc_candidate_count,
-        assigned_count=verified.assigned_count,
-        passed_count=verified.passed_count,
-        rc_set_sha256=verified.rc_set_sha256,
-        verdict_job_id=verdict_job_id,
-        prior_non_green_runs=(),
-        stall_retry=verified.stall_retry,
-        schema_version=verified.schema_version,
-        build_attempt=verified.build_attempt,
-        shard_provenance=verified.shard_provenance,
-        retry_records=verified.retry_records,
-        retried_methods=verified.retried_methods,
-        unattributed_prior_failures=verified.unattributed_prior_failures,
-        recurrence_status=verified.recurrence_status,
-        recurrence_flagged=verified.recurrence_flagged,
-        recurrence_flagged_methods=verified.recurrence_flagged_methods,
-        recurrence_escalate_to=verified.recurrence_escalate_to,
-        recurrence_previous_candidate_sha=verified.recurrence_previous_candidate_sha,
-        recurrence_unknown_reason=verified.recurrence_unknown_reason,
-        proof_sha=proof_sha,
-        proof_mode="ancestor",
-        compared_files_count=compared_files_count,
-        compared_commits_count=compared_commits_count,
-        trigger_list_sha256=trigger_list_sha256(),
-        toolchain_sdk_build=toolchain_sdk_build,
-    )
-
-
-def prove_ios_candidate(
-    api: Any,
-    *,
-    repository: str,
-    source_sha: str,
-    allow_ancestor: bool = True,
-    max_ancestor_age_days: int = DEFAULT_MAX_ANCESTOR_AGE_DAYS,
-    now_utc: datetime | None = None,
-) -> IosCandidateProof:
-    """Verify a passing trusted ``ios-gate.yml`` RC proof for ``source_sha``.
-
-    Always tries an exact-SHA proof first (Phase 1). When ``allow_ancestor=True``
-    and no exact-SHA RC run exists on ``source_sha``, falls back to the fail-closed
-    Phase 2 ancestor resolver (requiring a <=``max_ancestor_age_days`` green schema-v2
-    RC ancestor on ``master`` with zero A1 iOS-gate input path changes, zero non-green
-    intermediate RC runs, identical workflow/dormant blobs, and matching pinned toolchain).
-    """
-    if type(max_ancestor_age_days) is not int or max_ancestor_age_days < 1:
-        raise IosCandidateProofError(f"Invalid max_ancestor_age_days: {max_ancestor_age_days!r}")
-    source_sha = _normalize_sha40(source_sha, label="source")
-    _require_on_master(api, source_sha, label="candidate source_sha")
-    expected_rc_methods, expected_rc_set_sha256 = expected_rc_set_details_from_github(api, source_sha)
-    expected_rc_count = len(expected_rc_methods)
-    wanted_run_name = expected_rc_run_name(source_sha)
-
-    workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
-    candidates: list[dict[str, Any]] = []
-    for event in sorted(AUTHORIZED_RC_EVENTS):
-        runs = _paged(
-            api,
-            workflow_runs_path,
-            query={"event": event, "branch": MASTER_BRANCH, "status": "completed"},
-        )
-        candidates.extend(runs)
-
-    by_id: dict[int, dict[str, Any]] = {}
-    for run in candidates:
-        run_id = run.get("id")
-        if type(run_id) is int and run_id >= 1:
-            by_id[run_id] = run
-    ordered = [by_id[run_id] for run_id in sorted(by_id, reverse=True)][:MAX_RC_RUNS_SCANNED]
-
-    # Earlier non-green RC runs on this exact SHA remain on record (never erased by a later green).
-    prior_non_green: list[str] = []
-    for run in ordered:
-        if (
-            run.get("path") == IOS_GATE_WORKFLOW_PATH
-            and run.get("head_branch") == MASTER_BRANCH
-            and run.get("event") in AUTHORIZED_RC_EVENTS
-            and run.get("display_title") == wanted_run_name
-            and run.get("status") == "completed"
-            and run.get("conclusion") != "success"
-        ):
-            prior_non_green.append(
-                f"run {run['id']} attempt {run.get('run_attempt', '?')} ({run.get('conclusion') or 'unknown'})"
-            )
-
     rejection_reasons: list[str] = []
-    for run in ordered:
+    for run in runs:
         run_id = run["id"]
         attempt = run.get("run_attempt")
         event = run.get("event")
@@ -2985,46 +2690,385 @@ def prove_ios_candidate(
                     source_sha=source_sha,
                     expected_rc_methods=expected_rc_methods,
                 )
-            return IosCandidateProof(
-                run_id=verified.run_id,
-                run_attempt=verified.run_attempt,
-                workflow_sha=verified.workflow_sha,
-                source_sha=verified.source_sha,
-                event=verified.event,
-                mode=verified.mode,
-                verdict_job=verified.verdict_job,
-                plan_sha=verified.plan_sha,
-                products_sha=verified.products_sha,
-                products_id=verified.products_id,
-                rc_candidate_count=verified.rc_candidate_count,
-                assigned_count=verified.assigned_count,
-                passed_count=verified.passed_count,
-                rc_set_sha256=verified.rc_set_sha256,
-                verdict_job_id=verdict_job_id,
-                prior_non_green_runs=tuple(prior_non_green),
-                stall_retry=verified.stall_retry,
-                schema_version=verified.schema_version,
-                build_attempt=verified.build_attempt,
-                shard_provenance=verified.shard_provenance,
-                retry_records=verified.retry_records,
-                retried_methods=verified.retried_methods,
-                unattributed_prior_failures=verified.unattributed_prior_failures,
-                recurrence_status=verified.recurrence_status,
-                recurrence_flagged=verified.recurrence_flagged,
-                recurrence_flagged_methods=verified.recurrence_flagged_methods,
-                recurrence_escalate_to=verified.recurrence_escalate_to,
-                recurrence_previous_candidate_sha=verified.recurrence_previous_candidate_sha,
-                recurrence_unknown_reason=verified.recurrence_unknown_reason,
-                proof_sha=source_sha,
-                proof_mode="exact",
-                compared_files_count=0,
-                compared_commits_count=0,
-                trigger_list_sha256=trigger_list_sha256(),
-                toolchain_sdk_build=toolchain_sdk_build,
+            return (
+                IosCandidateProof(
+                    run_id=verified.run_id,
+                    run_attempt=verified.run_attempt,
+                    workflow_sha=verified.workflow_sha,
+                    source_sha=verified.source_sha,
+                    event=verified.event,
+                    mode=verified.mode,
+                    verdict_job=verified.verdict_job,
+                    plan_sha=verified.plan_sha,
+                    products_sha=verified.products_sha,
+                    products_id=verified.products_id,
+                    rc_candidate_count=verified.rc_candidate_count,
+                    assigned_count=verified.assigned_count,
+                    passed_count=verified.passed_count,
+                    rc_set_sha256=verified.rc_set_sha256,
+                    verdict_job_id=verdict_job_id,
+                    prior_non_green_runs=tuple(prior_non_green),
+                    stall_retry=verified.stall_retry,
+                    schema_version=verified.schema_version,
+                    build_attempt=verified.build_attempt,
+                    shard_provenance=verified.shard_provenance,
+                    retry_records=verified.retry_records,
+                    retried_methods=verified.retried_methods,
+                    unattributed_prior_failures=verified.unattributed_prior_failures,
+                    recurrence_status=verified.recurrence_status,
+                    recurrence_flagged=verified.recurrence_flagged,
+                    recurrence_flagged_methods=verified.recurrence_flagged_methods,
+                    recurrence_escalate_to=verified.recurrence_escalate_to,
+                    recurrence_previous_candidate_sha=verified.recurrence_previous_candidate_sha,
+                    recurrence_unknown_reason=verified.recurrence_unknown_reason,
+                    proof_sha=source_sha,
+                    proof_mode="exact",
+                    compared_files_count=0,
+                    compared_commits_count=0,
+                    trigger_list_sha256=trigger_list_sha256(),
+                    toolchain_sdk_build=toolchain_sdk_build,
+                ),
+                rejection_reasons,
             )
         except Exception as exc:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
             continue
+    return None, rejection_reasons
+
+
+def _prove_ios_ancestor(
+    api: Any,
+    *,
+    repository: str,
+    source_sha: str,
+    workflow_runs_path: str,
+    expected_rc_methods: frozenset[str],
+    expected_rc_set_sha256: str,
+    max_ancestor_age_days: int,
+    now_utc: datetime,
+) -> IosCandidateProof:
+    """Phase 2 fail-closed ancestor proof: certify ``source_sha`` from the newest clean <=Nd green v2 RC ancestor."""
+    expected_rc_count = len(expected_rc_methods)
+    wanted_run_name = expected_rc_run_name(source_sha)
+
+    # Step 1: Query green candidate runs separately (status=success) so cancelled runs cannot evict them.
+    green_by_id: dict[int, dict[str, Any]] = {}
+    for event in sorted(AUTHORIZED_RC_EVENTS):
+        batch, _truncated = _paged_limited(
+            api,
+            workflow_runs_path,
+            query={"event": event, "branch": MASTER_BRANCH, "status": "success"},
+            max_items=MAX_RC_RUNS_SCANNED,
+        )
+        for run in batch:
+            run_id = run.get("id")
+            if type(run_id) is int and run_id >= 1:
+                green_by_id[run_id] = run
+
+    rediscovered_exact_runs: list[dict[str, Any]] = []
+    candidate_runs: list[tuple[str, dict[str, Any]]] = []
+    seen_candidate_shas: set[str] = set()
+    for run_id in sorted(green_by_id, reverse=True):
+        run = green_by_id[run_id]
+        cand_sha = _extract_rc_run_sha(run, require_success=True)
+        if cand_sha is None:
+            continue
+        if cand_sha == source_sha:
+            rediscovered_exact_runs.append(run)
+            continue
+        if cand_sha in seen_candidate_shas or len(candidate_runs) >= MAX_ANCESTOR_CANDIDATES:
+            continue
+        seen_candidate_shas.add(cand_sha)
+        candidate_runs.append((cand_sha, run))
+
+    # Step 2: Query all completed RC runs using only documented GitHub REST 2022-11-28 parameters
+    # (status=completed, no created filter so reruns of older runs are never hidden) up to
+    # MAX_NEGATIVE_RUNS_SCANNED. Classify every conclusion != "success" locally (covering failure,
+    # cancelled, timed_out, action_required, stale, startup_failure, neutral, skipped, or missing).
+    non_green_by_sha: dict[str, dict[int, dict[str, Any]]] = {}
+    total_completed_scanned = 0
+    for event in sorted(AUTHORIZED_RC_EVENTS):
+        remaining = MAX_NEGATIVE_RUNS_SCANNED - total_completed_scanned
+        batch, truncated = _paged_limited(
+            api,
+            workflow_runs_path,
+            query={"event": event, "branch": MASTER_BRANCH, "status": "completed"},
+            max_items=max(1, remaining),
+            page_size=100,
+        )
+        total_completed_scanned += len(batch)
+        if truncated or total_completed_scanned > MAX_NEGATIVE_RUNS_SCANNED:
+            raise IosCandidateProofError(
+                f"Ancestor proof refused: negative-evidence scan truncated at {MAX_NEGATIVE_RUNS_SCANNED} runs "
+                f"(event={event}, status=completed)"
+            )
+        for run in batch:
+            run_sha = _extract_rc_run_sha(run, require_success=False)
+            if run_sha is None:
+                continue
+            non_green_by_sha.setdefault(run_sha, {})[run["id"]] = run
+
+    # Never silently discard an exact-SHA green run evicted past Phase 1's window: verify it first
+    # (returning proof_mode="exact" if valid) and fail closed if it fails verification.
+    if rediscovered_exact_runs:
+        exact_prior_non_green = [
+            f"run {rid} attempt {r.get('run_attempt', '?')} ({r.get('conclusion') or 'unknown'})"
+            for rid, r in sorted(non_green_by_sha.get(source_sha, {}).items(), reverse=True)
+        ]
+        exact_proof, exact_rejections = _verify_exact_rc_runs(
+            api,
+            runs=rediscovered_exact_runs,
+            repository=repository,
+            source_sha=source_sha,
+            wanted_run_name=wanted_run_name,
+            expected_rc_methods=expected_rc_methods,
+            expected_rc_set_sha256=expected_rc_set_sha256,
+            prior_non_green=exact_prior_non_green,
+        )
+        if exact_proof is not None:
+            return exact_proof
+        detail = f" (rejected: {'; '.join(exact_rejections[:3])})" if exact_rejections else ""
+        raise IosCandidateProofError(
+            f"No passing trusted iOS RC candidate proof ({IOS_GATE_WORKFLOW_PATH} on {MASTER_BRANCH}, "
+            f"run-name {wanted_run_name!r}, {RC_VERDICT_JOB}) found for exact source SHA {source_sha}{detail}; "
+            "refusing ancestor fallback because exact-SHA RC run(s) failed verification."
+        )
+
+    if source_sha in non_green_by_sha:
+        offending = ", ".join(
+            f"run {rid} ({r.get('conclusion')})" for rid, r in sorted(non_green_by_sha[source_sha].items(), reverse=True)
+        )
+        raise IosCandidateProofError(
+            f"No passing trusted iOS RC candidate proof for {source_sha}: "
+            f"source_sha itself has non-green RC run(s) ({offending}); ancestor proof refused."
+        )
+
+    # Step 3: Select the NEWEST strict ancestor candidate on master within the freshness window.
+    selected: tuple[str, dict[str, Any], set[str], int, int] | None = None
+    skip_notes: list[str] = []
+    for cand_sha, run in candidate_runs:
+        run_id = run["id"]
+        try:
+            updated_at = _parse_utc_timestamp(run.get("updated_at"), label=f"ios-gate run {run_id} updated_at")
+        except IosCandidateProofError as exc:
+            skip_notes.append(f"run {run_id} ({cand_sha[:12]}): {exc}")
+            continue
+        if now_utc - updated_at > timedelta(days=max_ancestor_age_days):
+            skip_notes.append(
+                f"run {run_id} ({cand_sha[:12]}): expired (updated_at {updated_at.isoformat()} > {max_ancestor_age_days}d)"
+            )
+            continue
+        compared = _compare_ancestor_range(api, proof_sha=cand_sha, source_sha=source_sha)
+        if compared is None:
+            continue
+        intermediate_shas, compared_files_count, compared_commits_count = compared
+        selected = (cand_sha, run, intermediate_shas, compared_files_count, compared_commits_count)
+        break
+
+    if selected is None:
+        detail = f" (candidates checked: {'; '.join(skip_notes[:3])})" if skip_notes else ""
+        raise IosCandidateProofError(
+            f"No passing trusted iOS RC candidate proof ({IOS_GATE_WORKFLOW_PATH} on {MASTER_BRANCH}, "
+            f"run-name {wanted_run_name!r}, {RC_VERDICT_JOB}) found for exact source SHA {source_sha}, "
+            f"and no qualifying <={max_ancestor_age_days}d ancestor RC proof was found{detail}. "
+            f"{IOS_OPTIONAL_PR_WORKFLOW_PATH} and non-iOS master backstops never certify iOS RC candidates."
+        )
+
+    # Step 4: Enforce Gates (c), (b), (a), and (d2) strictly on the selected newest true ancestor (never skip past it).
+    proof_sha, run, intermediate_shas, compared_files_count, compared_commits_count = selected
+    run_id = run["id"]
+    attempt = run["run_attempt"]
+    event = str(run["event"])
+
+    # Gate (c): Zero non-green RC runs in (proof_sha, source_sha].
+    offending_shas = sorted(intermediate_shas & set(non_green_by_sha))
+    if offending_shas:
+        details = "; ".join(
+            f"{sha[:12]}: " + ", ".join(
+                f"run {rid} ({r.get('conclusion')})" for rid, r in sorted(non_green_by_sha[sha].items(), reverse=True)
+            )
+            for sha in offending_shas
+        )
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: non-green iOS RC run(s) exist in ({proof_sha[:12]}, {source_sha[:12]}]: {details}"
+        )
+
+    workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
+    _require_on_master(api, proof_sha, label=f"ancestor proof_sha (run {run_id})")
+    _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
+
+    # Gate (b): Workflow & dormant-feature manifest blob immutability.
+    source_wf_blob, source_wf_payload = _fetch_file_blob(api, path=IOS_GATE_WORKFLOW_PATH, sha=source_sha)
+    proof_wf_blob, _proof_wf_payload = _fetch_file_blob(api, path=IOS_GATE_WORKFLOW_PATH, sha=workflow_sha)
+    if source_wf_blob != proof_wf_blob:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: {IOS_GATE_WORKFLOW_PATH} blob differs between source_sha {source_sha[:12]} "
+            f"({source_wf_blob[:12]}) and proof workflow_sha {workflow_sha[:12]} ({proof_wf_blob[:12]})"
+        )
+    source_wf_text = _decode_github_file(source_wf_payload, path=IOS_GATE_WORKFLOW_PATH, sha=source_sha)
+    expected_toolchain = _parse_ios_gate_toolchain_pins(source_wf_text, sha=source_sha)
+
+    source_dormant_blob, _ = _fetch_file_blob(api, path=DORMANT_FEATURE_RC_PATH, sha=source_sha)
+    proof_dormant_blob, _ = _fetch_file_blob(api, path=DORMANT_FEATURE_RC_PATH, sha=proof_sha)
+    if source_dormant_blob != proof_dormant_blob:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: {DORMANT_FEATURE_RC_PATH} blob differs between source_sha {source_sha[:12]} "
+            f"({source_dormant_blob[:12]}) and ancestor proof_sha {proof_sha[:12]} ({proof_dormant_blob[:12]})"
+        )
+
+    # Gate (a) & (d2): Full schema-v2 cryptographic proof verification on proof_sha against source_sha's RC set
+    # plus pinned Xcode/SDK toolchain match and verdict/build/shard completion freshness.
+    expected_artifact = f"{RC_PROOF_ARTIFACT_PREFIX}{attempt}"
+    artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
+    matching = [
+        art for art in artifacts
+        if art.get("name") == expected_artifact and not art.get("expired", False)
+    ]
+    if len(matching) != 1 or type(matching[0].get("id")) is not int:
+        raise IosCandidateProofError(
+            f"Ancestor proof run {run_id} attempt {attempt} missing or ambiguous {expected_artifact}"
+        )
+    raw_zip = api.get_bytes(f"actions/artifacts/{matching[0]['id']}/zip")
+    proof_payload = _parse_proof_zip(raw_zip)
+    verified = _validate_proof_payload(
+        proof_payload,
+        repository=repository,
+        run_id=run_id,
+        run_attempt=attempt,
+        workflow_sha=workflow_sha,
+        event=event,
+        source_sha=proof_sha,
+        expected_rc_count=expected_rc_count,
+        expected_rc_set_sha256=expected_rc_set_sha256,
+    )
+    if verified.schema_version != 2:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: run {run_id} uses schema_version={verified.schema_version}; "
+            "schema_version=2 is strictly required for ancestor proofs"
+        )
+    verdict_job_id, toolchain_sdk_build = _verify_v2_run_end_to_end(
+        api,
+        proof_payload=proof_payload,
+        verified=verified,
+        artifacts=artifacts,
+        repository=repository,
+        run_id=run_id,
+        attempt=attempt,
+        workflow_sha=workflow_sha,
+        event=event,
+        source_sha=proof_sha,
+        expected_rc_methods=expected_rc_methods,
+        expected_toolchain=expected_toolchain,
+        verdict_max_age=(now_utc, max_ancestor_age_days),
+    )
+
+    return IosCandidateProof(
+        run_id=verified.run_id,
+        run_attempt=verified.run_attempt,
+        workflow_sha=verified.workflow_sha,
+        source_sha=source_sha,
+        event=verified.event,
+        mode=verified.mode,
+        verdict_job=verified.verdict_job,
+        plan_sha=verified.plan_sha,
+        products_sha=verified.products_sha,
+        products_id=verified.products_id,
+        rc_candidate_count=verified.rc_candidate_count,
+        assigned_count=verified.assigned_count,
+        passed_count=verified.passed_count,
+        rc_set_sha256=verified.rc_set_sha256,
+        verdict_job_id=verdict_job_id,
+        prior_non_green_runs=(),
+        stall_retry=verified.stall_retry,
+        schema_version=verified.schema_version,
+        build_attempt=verified.build_attempt,
+        shard_provenance=verified.shard_provenance,
+        retry_records=verified.retry_records,
+        retried_methods=verified.retried_methods,
+        unattributed_prior_failures=verified.unattributed_prior_failures,
+        recurrence_status=verified.recurrence_status,
+        recurrence_flagged=verified.recurrence_flagged,
+        recurrence_flagged_methods=verified.recurrence_flagged_methods,
+        recurrence_escalate_to=verified.recurrence_escalate_to,
+        recurrence_previous_candidate_sha=verified.recurrence_previous_candidate_sha,
+        recurrence_unknown_reason=verified.recurrence_unknown_reason,
+        proof_sha=proof_sha,
+        proof_mode="ancestor",
+        compared_files_count=compared_files_count,
+        compared_commits_count=compared_commits_count,
+        trigger_list_sha256=trigger_list_sha256(),
+        toolchain_sdk_build=toolchain_sdk_build,
+    )
+
+
+def prove_ios_candidate(
+    api: Any,
+    *,
+    repository: str,
+    source_sha: str,
+    allow_ancestor: bool = True,
+    max_ancestor_age_days: int = DEFAULT_MAX_ANCESTOR_AGE_DAYS,
+    now_utc: datetime | None = None,
+) -> IosCandidateProof:
+    """Verify a passing trusted ``ios-gate.yml`` RC proof for ``source_sha``.
+
+    Always tries an exact-SHA proof first (Phase 1). When ``allow_ancestor=True``
+    and no exact-SHA RC run exists on ``source_sha``, falls back to the fail-closed
+    Phase 2 ancestor resolver (requiring a <=``max_ancestor_age_days`` green schema-v2
+    RC ancestor on ``master`` with zero A1 iOS-gate input path changes, zero non-green
+    intermediate RC runs, identical workflow/dormant blobs, and matching pinned toolchain).
+    """
+    if type(max_ancestor_age_days) is not int or max_ancestor_age_days < 1:
+        raise IosCandidateProofError(f"Invalid max_ancestor_age_days: {max_ancestor_age_days!r}")
+    source_sha = _normalize_sha40(source_sha, label="source")
+    _require_on_master(api, source_sha, label="candidate source_sha")
+    expected_rc_methods, expected_rc_set_sha256 = expected_rc_set_details_from_github(api, source_sha)
+    wanted_run_name = expected_rc_run_name(source_sha)
+
+    workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
+    candidates: list[dict[str, Any]] = []
+    for event in sorted(AUTHORIZED_RC_EVENTS):
+        runs = _paged(
+            api,
+            workflow_runs_path,
+            query={"event": event, "branch": MASTER_BRANCH, "status": "completed"},
+        )
+        candidates.extend(runs)
+
+    by_id: dict[int, dict[str, Any]] = {}
+    for run in candidates:
+        run_id = run.get("id")
+        if type(run_id) is int and run_id >= 1:
+            by_id[run_id] = run
+    ordered = [by_id[run_id] for run_id in sorted(by_id, reverse=True)][:MAX_RC_RUNS_SCANNED]
+
+    # Earlier non-green RC runs on this exact SHA remain on record (never erased by a later green).
+    prior_non_green: list[str] = []
+    for run in ordered:
+        if (
+            run.get("path") == IOS_GATE_WORKFLOW_PATH
+            and run.get("head_branch") == MASTER_BRANCH
+            and run.get("event") in AUTHORIZED_RC_EVENTS
+            and run.get("display_title") == wanted_run_name
+            and run.get("status") == "completed"
+            and run.get("conclusion") != "success"
+        ):
+            prior_non_green.append(
+                f"run {run['id']} attempt {run.get('run_attempt', '?')} ({run.get('conclusion') or 'unknown'})"
+            )
+
+    exact_proof, rejection_reasons = _verify_exact_rc_runs(
+        api,
+        runs=ordered,
+        repository=repository,
+        source_sha=source_sha,
+        wanted_run_name=wanted_run_name,
+        expected_rc_methods=expected_rc_methods,
+        expected_rc_set_sha256=expected_rc_set_sha256,
+        prior_non_green=prior_non_green,
+    )
+    if exact_proof is not None:
+        return exact_proof
 
     if allow_ancestor and not rejection_reasons and not prior_non_green:
         effective_now = now_utc if now_utc is not None else datetime.now(timezone.utc)

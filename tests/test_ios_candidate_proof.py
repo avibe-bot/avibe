@@ -1773,6 +1773,7 @@ def _v2_clean_ancestor_run(
     run_id: int = 800,
     proof_sha: str = ANCESTOR_SHA,
     workflow_sha: str = WORKFLOW_SHA,
+    created_at: str = "2026-12-15T11:25:00Z",
     updated_at: str = "2026-12-15T12:00:00Z",
     verdict_completed_at: str | None = "2026-12-15T12:00:00Z",
     shard_toolchains: dict[int, dict[str, Any]] | None = None,
@@ -1794,8 +1795,8 @@ def _v2_clean_ancestor_run(
         path=path,
         display_title=ios_proof.expected_rc_run_name(proof_sha) if display_title is None else display_title,
     )
+    run["created_at"] = created_at
     run["updated_at"] = updated_at
-    run["created_at"] = updated_at
 
     jobs_a1: list[dict[str, Any]] = [
         {
@@ -1937,8 +1938,28 @@ def _v2_clean_ancestor_run(
     return run, artifacts, {(run_id, 1): jobs_a1}, zips
 
 
+# Documented GitHub REST API 2022-11-28 `status` query enum for List workflow runs for a workflow
+# (notably does NOT include `startup_failure`).
+GITHUB_WORKFLOW_RUN_STATUS_ENUM = frozenset({
+    "completed",
+    "action_required",
+    "cancelled",
+    "failure",
+    "neutral",
+    "skipped",
+    "stale",
+    "success",
+    "timed_out",
+    "in_progress",
+    "queued",
+    "requested",
+    "waiting",
+    "pending",
+})
+
+
 class AncestorFakeApi(FakeCandidateApi):
-    """Fake GitHub API supporting status-filtered runs, paginated compare, and ref-scoped blobs."""
+    """Fake GitHub API supporting strict GitHub REST status enum, created filter, paginated compare, and ref-scoped blobs."""
 
     def __init__(
         self,
@@ -2000,12 +2021,27 @@ class AncestorFakeApi(FakeCandidateApi):
             q = query or {}
             event = q.get("event")
             status = q.get("status")
+            created_expr = q.get("created")
+            if status is not None and status not in GITHUB_WORKFLOW_RUN_STATUS_ENUM:
+                raise AssertionError(
+                    f"Undocumented GitHub REST workflow runs status query value: {status!r}"
+                )
+            created_cutoff: datetime | None = None
+            if isinstance(created_expr, str):
+                assert created_expr.startswith(">="), f"Unsupported created filter: {created_expr!r}"
+                created_cutoff = ios_proof._parse_utc_timestamp(created_expr[2:], label="query created")
             page = int(q.get("page", 1))
             per_page = int(q.get("per_page", 50))
             matched = []
             for r in self.ios_runs:
                 if event is not None and r.get("event") != event:
                     continue
+                if created_cutoff is not None:
+                    raw_created = r.get("created_at")
+                    if not isinstance(raw_created, str):
+                        continue
+                    if ios_proof._parse_utc_timestamp(raw_created, label="run created_at") < created_cutoff:
+                        continue
                 if status == "completed" and r.get("status") != "completed":
                     continue
                 elif status is not None and status != "completed" and r.get("conclusion") != status:
@@ -2031,7 +2067,7 @@ def _make_ancestor_api(
     proof_sha = (run_kwargs or {}).get("proof_sha", ANCESTOR_SHA)
     default_commits = [{"sha": MID_SHA}, {"sha": SOURCE_SHA}] if commits is None else commits
     default_files = (
-        [{"filename": "docs/release.md", "status": "modified"}, {"filename": "vibe/backend.py", "status": "modified"}]
+        [{"filename": "docs/non_trigger_example.md", "status": "modified"}, {"filename": "vibe/backend.py", "status": "modified"}]
         if files is None
         else files
     )
@@ -2167,7 +2203,7 @@ def test_threat_8_cancelled_runs_do_not_evict_green_ancestor_and_ahead_commit_is
     ("files", "match"),
     [
         ([{"filename": "ios/Avibe/App.swift", "status": "modified"}], "modifies iOS-gate input path"),
-        ([{"filename": "ui/src/App.tsx", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "ui/src/synthetic_trigger_probe.tsx", "status": "modified"}], "modifies iOS-gate input path"),
         ([{"filename": "Dockerfile", "status": "modified"}], "modifies iOS-gate input path"),
         ([{"filename": "vibe/message_types.json", "status": "modified"}], "modifies iOS-gate input path"),
         ([{"filename": "scripts/ios_candidate_proof.py", "status": "modified"}], "modifies iOS-gate input path"),
@@ -2345,11 +2381,12 @@ def test_threat_5_and_7_workflow_blob_toolchain_and_freshness_gates() -> None:
         ios_proof.prove_ios_candidate(api_no_verdict_ts, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "startup_failure"])
 def test_threat_6_non_green_runs_on_source_or_intermediate_and_truncation_fail_closed(conclusion: str) -> None:
-    # Non-green on source_sha itself -> fails closed immediately!
+    # Non-green on source_sha itself -> fails closed immediately (never queries status=startup_failure)!
     bad_source_run = {
         **_rc_run(850, conclusion=conclusion, display_title=ios_proof.expected_rc_run_name(SOURCE_SHA)),
+        "created_at": "2026-12-16T09:50:00Z",
         "updated_at": "2026-12-16T10:00:00Z",
     }
     api_bad_src = _make_ancestor_api(extra_runs=[bad_source_run])
@@ -2359,11 +2396,85 @@ def test_threat_6_non_green_runs_on_source_or_intermediate_and_truncation_fail_c
     # Non-green on intermediate commit MID_SHA in (ANCESTOR_SHA, SOURCE_SHA] -> fails closed!
     bad_mid_run = {
         **_rc_run(851, conclusion=conclusion, display_title=ios_proof.expected_rc_run_name(MID_SHA)),
+        "created_at": "2026-12-16T09:50:00Z",
         "updated_at": "2026-12-16T10:00:00Z",
     }
     api_bad_mid = _make_ancestor_api(extra_runs=[bad_mid_run])
     with pytest.raises(ios_proof.IosCandidateProofError, match=f"non-green iOS RC run.*{MID_SHA[:12]}"):
         ios_proof.prove_ios_candidate(api_bad_mid, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert all(
+        (q or {}).get("status") != "startup_failure"
+        for p, q in api_bad_mid.recorded_queries
+        if p == "actions/workflows/ios-gate.yml/runs"
+    )
+
+
+def test_evicted_exact_sha_runs_and_older_created_reruns_are_never_bypassed() -> None:
+    # Regression (Codex P1 #1a): An exact-SHA green run with a missing/invalid proof artifact pushed past
+    # Phase 1's 200-run window by 250 cancelled runs MUST fail closed and NEVER fall back to an ancestor!
+    anc_run, anc_arts, anc_jobs, anc_zips = _v2_clean_ancestor_run(run_id=700, proof_sha=ANCESTOR_SHA)
+    broken_exact_run, _exact_arts, exact_jobs, _exact_zips = _v2_clean_ancestor_run(run_id=701, proof_sha=SOURCE_SHA)
+    evicting_cancelled = [
+        {
+            **_rc_run(1000 + i, conclusion="cancelled", display_title=ios_proof.expected_rc_run_name(f"{9000 + i:040x}")),
+            "created_at": "2026-12-16T13:00:00Z",
+            "updated_at": "2026-12-16T13:10:00Z",
+        }
+        for i in range(250)
+    ]
+    compare_pages = {
+        (ANCESTOR_SHA, SOURCE_SHA): {
+            1: {
+                "status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ANCESTOR_SHA},
+                "total_commits": 2, "commits": [{"sha": MID_SHA}, {"sha": SOURCE_SHA}],
+                "files": [{"filename": "docs/non_trigger_example.md", "status": "modified"}],
+            }
+        }
+    }
+    api_broken_evicted = AncestorFakeApi(
+        ios_runs=[*evicting_cancelled, broken_exact_run, anc_run],
+        ios_artifacts={700: anc_arts, 701: []},  # Missing ios-gate-rc-proof-1 on exact-SHA run 701!
+        ios_jobs={**anc_jobs, **exact_jobs},
+        artifact_bytes=dict(anc_zips),
+        compare_pages=compare_pages,
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match="missing ios-gate-rc-proof-1.*refusing ancestor fallback"):
+        ios_proof.prove_ios_candidate(api_broken_evicted, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
+    # Regression (Codex P1 #1b): A VALID exact-SHA green run pushed past Phase 1's 200-run window by 250
+    # cancelled runs is rediscovered in Phase 2 status=success and returns proof_mode="exact"!
+    valid_exact_run, valid_exact_arts, valid_exact_jobs, valid_exact_zips = _v2_clean_ancestor_run(
+        run_id=702, proof_sha=SOURCE_SHA
+    )
+    api_valid_evicted = AncestorFakeApi(
+        ios_runs=[*evicting_cancelled, valid_exact_run, anc_run],
+        ios_artifacts={700: anc_arts, 702: valid_exact_arts},
+        ios_jobs={**anc_jobs, **valid_exact_jobs},
+        artifact_bytes={**anc_zips, **valid_exact_zips},
+        compare_pages=compare_pages,
+    )
+    proof_exact = ios_proof.prove_ios_candidate(api_valid_evicted, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert proof_exact.proof_mode == "exact"
+    assert proof_exact.proof_sha == SOURCE_SHA
+    assert proof_exact.run_id == 702
+
+    # Regression (Codex P1 #2 + GPT P2 #1): A failed RC run created 15 days ago (e.g. rerun failing today)
+    # on an intermediate commit in (proof_sha, source_sha] MUST be caught (no created>=... filter)!
+    old_created_ts = (NOW_UTC - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    today_updated_ts = (NOW_UTC - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_rerun_failed = {
+        **_rc_run(860, attempt=2, conclusion="failure", display_title=ios_proof.expected_rc_run_name(MID_SHA)),
+        "created_at": old_created_ts,
+        "updated_at": today_updated_ts,
+    }
+    api_old_rerun = _make_ancestor_api(extra_runs=[old_rerun_failed])
+    with pytest.raises(ios_proof.IosCandidateProofError, match=f"non-green iOS RC run.*{MID_SHA[:12]}"):
+        ios_proof.prove_ios_candidate(api_old_rerun, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert all(
+        "created" not in (q or {})
+        for p, q in api_old_rerun.recorded_queries
+        if p == "actions/workflows/ios-gate.yml/runs"
+    )
 
 
 def test_threat_6_truncated_negative_scan_and_no_skip_past_invalidated_newest_ancestor() -> None:
