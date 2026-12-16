@@ -27,7 +27,7 @@ function TargetSwitch({ target, readOnly, botLocked }: { target: 'bot' | 'agent'
         <span
           key={each}
           className={clsx(
-            'inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium',
+            'inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-scope-body font-medium',
             target === each ? 'bg-surface text-foreground shadow-elevation-1' : 'text-muted',
             each === 'bot' && botLocked && 'opacity-60',
           )}
@@ -52,15 +52,15 @@ function BotTrigger({ bot, unavailable, readOnly, open }: { bot: BindBot | null;
       {bot ? (
         <>
           <span className={clsx(unavailable && 'opacity-50')}><BotAvatar avatar={bot.avatar} name={bot.name} size={26} /></span>
-          <span className={clsx('truncate text-[13px] font-medium', unavailable ? 'text-muted line-through' : 'text-foreground')}>{bot.name}</span>
+          <span className={clsx('truncate text-scope-row font-medium', unavailable ? 'text-muted line-through' : 'text-foreground')}>{bot.name}</span>
           {unavailable ? (
-            <span className="shrink-0 rounded-full border border-gold/40 bg-gold-soft px-2 py-0.5 text-[11px] font-medium text-gold-ink">已归档</span>
+            <span className="shrink-0 rounded-full border border-gold/40 bg-gold-soft px-2 py-0.5 text-scope-meta font-medium text-gold-ink">已归档</span>
           ) : (
-            <span className="truncate text-[12px] text-muted">{bot.role}</span>
+            <span className="truncate text-scope-body text-muted">{bot.role}</span>
           )}
         </>
       ) : (
-        <span className="text-[13px] text-muted">选一个伙伴</span>
+        <span className="text-scope-row text-muted">选一个伙伴</span>
       )}
       <span className="flex-1" />
       {!readOnly && <ChevronDown size={14} className="shrink-0 text-muted" />}
@@ -71,13 +71,13 @@ function BotTrigger({ bot, unavailable, readOnly, open }: { bot: BindBot | null;
 /** The open Bot list: the user's Bots; an archived one is not offered. */
 function BotMenu({ bots, chosen }: { bots: BindBot[]; chosen?: string | null }) {
   return (
-    <div className="absolute left-0 top-[calc(100%+6px)] z-20 w-full rounded-xl border border-edge bg-popover p-1.5 shadow-elevation-2">
+    <div className="absolute left-0 top-full mt-1.5 z-20 w-full rounded-xl border border-edge bg-popover p-1.5 shadow-elevation-2">
       {bots.map((each) => (
         <div key={each.handle} className={clsx('flex items-center gap-2.5 rounded-lg px-2.5 py-2', chosen === each.handle && 'bg-mint-soft')}>
           <BotAvatar avatar={each.avatar} name={each.name} size={28} inList />
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[13px] font-medium text-foreground">{each.name}</span>
-            <span className="block truncate text-[11px] text-muted">{each.role}</span>
+            <span className="block truncate text-scope-row font-medium text-foreground">{each.name}</span>
+            <span className="block truncate text-scope-meta text-muted">{each.role}</span>
           </span>
           {chosen === each.handle && <Check size={14} className="text-mint-ink" />}
         </div>
@@ -90,8 +90,8 @@ function BotMenu({ bots, chosen }: { bots: BindBot[]; chosen?: string | null }) 
 function AgentTrigger({ agent }: { agent: string }) {
   return (
     <div className="flex h-11 w-full items-center gap-2.5 rounded-lg border border-mint/30 bg-surface px-3">
-      <span className="rounded-md border border-cyan/30 bg-cyan-soft/40 px-1.5 py-0.5 font-mono text-[10px] font-bold text-cyan-ink">VIBEY</span>
-      <span className="text-[13px] font-medium text-foreground">{agent}</span>
+      <span className="rounded-md border border-cyan/30 bg-cyan-soft/40 px-1.5 py-0.5 font-mono text-scope-badge font-bold text-cyan-ink">VIBEY</span>
+      <span className="text-scope-row font-medium text-foreground">{agent}</span>
       <span className="flex-1" />
       <ChevronDown size={14} className="text-muted" />
     </div>
@@ -137,7 +137,7 @@ export function BindPanel({
     : null);
   const phoneRow = (name: string, value: ReactNode, note?: ReactNode) => (
     <div className="py-3">
-      <div className="flex items-center justify-between gap-3"><span className="text-[13px] text-foreground">{name}</span>{value}</div>
+      <div className="flex items-center justify-between gap-3"><span className="text-scope-row text-foreground">{name}</span>{value}</div>
       {note}
     </div>
   );
@@ -149,21 +149,21 @@ export function BindPanel({
           <label className={clsx(label, 'flex items-center gap-1.5')}><BotIcon size={12} />绑定到</label>
           <TargetSwitch target={target} readOnly={readOnly} botLocked={botLocked} />
           {(readOnly || botLocked) && (
-            <span className="inline-flex items-center gap-1 text-[12px] text-muted">{!botLocked && <Lock size={12} />}{botLocked ? "绑定伙伴只有所有者能改" : "只有所有者能改"}</span>
+            <span className="inline-flex items-center gap-1 text-scope-body text-muted">{!botLocked && <Lock size={12} />}{botLocked ? "绑定伙伴只有所有者能改" : "只有所有者能改"}</span>
           )}
         </div>
-        <div className="grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-[minmax(0,40%)_1fr]">
+        <div className="grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-(--im-binding-columns)">
           <div className="relative">
             {isBot ? <BotTrigger bot={bot} unavailable={unavailable} readOnly={readOnly} open={menuOpen} /> : <AgentTrigger agent={agent} />}
             {isBot && menuOpen && <BotMenu bots={bots} chosen={bot?.handle} />}
           </div>
           {isBot && unavailable ? (
-            <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-gold-ink">
+            <p className="flex gap-2 pt-1.5 text-scope-sentence leading-relaxed text-gold-ink">
               <Info size={14} className="mt-0.5 shrink-0" />
               <span>这个伙伴已归档，这里的消息不会送达。{readOnly ? '' : '换一个伙伴，或改回 Agent。'}</span>
             </p>
           ) : isBot && line ? (
-            <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-foreground/80">
+            <p className="flex gap-2 pt-1.5 text-scope-sentence leading-relaxed text-foreground/80">
               <Info size={14} className="mt-0.5 shrink-0 text-gold-ink" />
               <span>{line}</span>
             </p>
@@ -173,22 +173,22 @@ export function BindPanel({
 
       {phone && isBot && (
         <div className="divide-y divide-border/60 border-t border-border/60">
-          {phoneRow('工作目录', <span className="text-[13px] text-muted">跟随伙伴</span>)}
+          {phoneRow('工作目录', <span className="text-scope-row text-muted">跟随伙伴</span>)}
           {room && phoneRow('需要 @提及', <ToggleSwitch enabled={requireMention} disabled={readOnly} onClick={() => {}} />)}
           {room && phoneRow('仅绑定用户', <ToggleSwitch enabled={!!requireBind} disabled={readOnly || member} onClick={() => {}} />,
-            bindTurnedOn && <div className="pt-1 text-[12px] text-mint-ink">绑定伙伴时已打开，可以关</div>)}
+            bindTurnedOn && <div className="pt-1 text-scope-body text-mint-ink">绑定伙伴时已打开，可以关</div>)}
         </div>
       )}
 
       {/* Working directory, then who may talk (groups and topics) */}
       {!(phone && isBot) && <div className={clsx('grid grid-cols-1 gap-3', room ? 'md:grid-cols-3' : 'md:grid-cols-1')}>
-        <div className={clsx('space-y-1', !room && 'md:max-w-[40%]')}>
+        <div className={clsx('space-y-1', !room && 'md:max-w-(--im-binding-route)')}>
           <label className={label}>工作目录</label>
           {isBot ? (
-            <div className="flex h-9 items-center text-[13px] text-muted">跟随伙伴</div>
+            <div className="flex h-9 items-center text-scope-row text-muted">跟随伙伴</div>
           ) : (
             <div className="flex gap-1.5">
-              <Input readOnly value={cwd} className="flex-1 font-mono text-[12px]" />
+              <Input readOnly value={cwd} className="flex-1 font-mono text-scope-body" />
               <span className="shrink-0 rounded-lg border border-edge bg-field px-2 py-2 text-muted"><FolderOpen size={14} /></span>
             </div>
           )}
@@ -204,7 +204,7 @@ export function BindPanel({
             <label className={label}>仅绑定用户</label>
             <div className="flex h-9 items-center gap-2.5">
               <ToggleSwitch enabled={!!requireBind} disabled={readOnly || member} onClick={() => {}} />
-              {bindTurnedOn && <span className="text-[12px] text-mint-ink">绑定伙伴时已打开，可以关</span>}
+              {bindTurnedOn && <span className="text-scope-body text-mint-ink">绑定伙伴时已打开，可以关</span>}
             </div>
           </div>
         )}
@@ -215,8 +215,8 @@ export function BindPanel({
         <div className="space-y-2">
           <div className={label}>显示的消息类型</div>
           <div className="flex gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-mint/40 bg-mint/15 px-3 py-1 text-[12px] font-medium text-mint-ink"><span className="size-1.5 rounded-full bg-mint shadow-glow-dot-mint" />喃喃自语</span>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-field px-3 py-1 text-[12px] font-medium text-muted"><span className="size-1.5 rounded-full bg-muted/50" />工具调用</span>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-mint/40 bg-mint/15 px-3 py-1 text-scope-body font-medium text-mint-ink"><span className="size-1.5 rounded-full bg-mint shadow-glow-dot-mint" />喃喃自语</span>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-edge bg-field px-3 py-1 text-scope-body font-medium text-muted"><span className="size-1.5 rounded-full bg-muted/50" />工具调用</span>
           </div>
         </div>
       )}
@@ -256,16 +256,16 @@ export function GroupCard({ row }: { row: GroupRow }) {
     <div className={clsx('rounded-xl border', expanded ? 'border-mint/30 bg-surface-2/70' : 'border-edge bg-surface shadow-elevation-0')}>
       <div className="flex w-full items-center gap-3.5 px-5 py-3.5">
         <ToggleSwitch enabled={row.enabled} onClick={() => {}} />
-        <span className={clsx('flex size-[34px] shrink-0 items-center justify-center rounded-md border', platformBox[row.platform])}>
+        <span className={clsx('flex size-scope-icon shrink-0 items-center justify-center rounded-md border', platformBox[row.platform])}>
           <PlatformIcon platform={row.platform} size={18} />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block truncate font-mono text-[13px] font-semibold text-foreground">{row.name}</span>
-          <span className="flex items-center gap-1 truncate text-[11px] text-muted">
+          <span className="block truncate font-mono text-scope-row font-semibold text-foreground">{row.name}</span>
+          <span className="flex items-center gap-1 truncate text-scope-meta text-muted">
             {row.enabled && row.meta ? <>{row.meta}<span>· ID: {row.id}</span></> : `ID: ${row.id}`}
           </span>
         </span>
-        <span className={clsx('inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium', row.enabled ? 'border-mint/40 bg-mint-soft text-mint-ink' : 'border-edge bg-field text-muted')}>
+        <span className={clsx('inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-scope-meta font-medium', row.enabled ? 'border-mint/40 bg-mint-soft text-mint-ink' : 'border-edge bg-field text-muted')}>
           <span className={clsx('size-1.5 rounded-full', row.enabled ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted')} />
           {row.enabled ? '已启用' : '已禁用'}
         </span>
@@ -288,25 +288,25 @@ export function GroupsPage({ rows, phone }: { rows: GroupRow[]; phone?: boolean 
     <div className="mx-auto flex max-w-6xl flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-col gap-1.5">
-          <h1 className="text-[28px] font-bold leading-tight tracking-[-0.4px] text-foreground">群组设置</h1>
-          <p className="text-[14px] leading-[1.55] text-muted">启用群组并配置每个群组的路由</p>
+          <h1 className="text-scope-title font-bold leading-tight tracking-scope-title text-foreground">群组设置</h1>
+          <p className="text-scope-lead leading-scope-lead text-muted">启用群组并配置每个群组的路由</p>
         </div>
         {!phone && (
           <div className="flex items-center gap-2">
-            <SearchBox value="" onValueChange={() => {}} placeholder="搜索群组..." className="w-[240px]" />
+            <SearchBox value="" onValueChange={() => {}} placeholder="搜索群组..." className="w-scope-search" />
             <Button type="button" variant="secondary" size="sm"><RefreshCw size={14} />重新扫描</Button>
           </div>
         )}
       </div>
       <div className="flex items-end gap-1 overflow-x-auto border-b border-border">
         {tabs.map(([name, icon, count], index) => (
-          <span key={name} className={clsx('-mb-px flex shrink-0 items-center gap-2 border-b-2 px-3 pb-2.5 pt-2 text-[13px] font-medium', index === 0 ? 'border-mint text-foreground' : 'border-transparent text-muted')}>
+          <span key={name} className={clsx('-mb-px flex shrink-0 items-center gap-2 border-b-2 px-3 pb-2.5 pt-2 text-scope-row font-medium', index === 0 ? 'border-mint text-foreground' : 'border-transparent text-muted')}>
             {icon}<span>{name}</span>
-            <span className={clsx('rounded-full px-1.5 py-0.5 font-mono text-[10px]', index === 0 ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted')}>{count}</span>
+            <span className={clsx('rounded-full px-1.5 py-0.5 font-mono text-scope-badge', index === 0 ? 'bg-mint-soft text-mint-ink' : 'bg-foreground/[0.06] text-muted')}>{count}</span>
           </span>
         ))}
       </div>
-      <div className="text-[13px] text-muted">全部群组 · 4 已启用 · 6 已发现</div>
+      <div className="text-scope-row text-muted">全部群组 · 4 已启用 · 6 已发现</div>
       <div className="space-y-3">{rows.map((row) => <GroupCard key={row.id} row={row} />)}</div>
     </div>
   );
@@ -319,12 +319,12 @@ export function UsersPage({ rows }: { rows: UserRow[] }) {
   return (
     <div className="mx-auto flex max-w-6xl flex-col gap-5">
       <div className="flex flex-col gap-1.5">
-        <h1 className="text-[28px] font-bold leading-tight tracking-[-0.4px] text-foreground">私聊</h1>
-        <p className="text-[14px] leading-[1.55] text-muted">来自各 IM 平台的已绑定用户 · 单独路由 &amp; 管理员权限。</p>
+        <h1 className="text-scope-title font-bold leading-tight tracking-scope-title text-foreground">私聊</h1>
+        <p className="text-scope-lead leading-scope-lead text-muted">来自各 IM 平台的已绑定用户 · 单独路由 &amp; 管理员权限。</p>
       </div>
       <div className="flex items-center gap-2 px-1 py-2">
-        <span className="text-[15px] font-semibold text-foreground">全部用户</span>
-        <span className="rounded-full bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-[11px] font-bold text-muted">{rows.length}</span>
+        <span className="text-scope-heading font-semibold text-foreground">全部用户</span>
+        <span className="rounded-full bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-scope-meta font-bold text-muted">{rows.length}</span>
       </div>
       <div className="space-y-3">
         {rows.map((row) => (
@@ -332,14 +332,14 @@ export function UsersPage({ rows }: { rows: UserRow[] }) {
             <div className="flex items-center gap-3.5 px-5 py-3.5">
               <ToggleSwitch enabled onClick={() => {}} />
               <span className="relative shrink-0">
-                <span className="flex size-[40px] items-center justify-center rounded-full border border-gold/30 bg-gold-soft/40 font-mono text-[13px] font-bold text-gold-ink">{row.initials}</span>
-                <span className="absolute -bottom-1 -right-1 flex size-[20px] items-center justify-center rounded-full border border-edge bg-background"><PlatformIcon platform={row.platform} size={13} /></span>
+                <span className="flex size-scope-avatar items-center justify-center rounded-full border border-gold/30 bg-gold-soft/40 font-mono text-scope-row font-bold text-gold-ink">{row.initials}</span>
+                <span className="absolute -bottom-1 -right-1 flex size-scope-corner items-center justify-center rounded-full border border-edge bg-background"><PlatformIcon platform={row.platform} size={13} /></span>
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px] font-semibold text-foreground">{row.name}</span>
-                <span className="flex items-center gap-1 truncate font-mono text-[11px] text-muted">{row.meta}<span>· {row.id}</span></span>
+                <span className="block truncate text-scope-row font-semibold text-foreground">{row.name}</span>
+                <span className="flex items-center gap-1 truncate font-mono text-scope-meta text-muted">{row.meta}<span>· {row.id}</span></span>
               </span>
-              <span className={clsx('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold', row.admin ? 'border-gold/40 bg-gold-soft text-gold-ink' : 'border-edge bg-field text-muted')}>
+              <span className={clsx('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-scope-meta font-semibold', row.admin ? 'border-gold/40 bg-gold-soft text-gold-ink' : 'border-edge bg-field text-muted')}>
                 {row.admin ? '管理员' : '用户'}
               </span>
               {row.body ? <ChevronUp size={18} className="text-muted" /> : <ChevronDown size={18} className="text-muted" />}
