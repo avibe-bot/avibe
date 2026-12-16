@@ -287,6 +287,22 @@ class SettingsState:
     users: Dict[str, UserSettings] = field(default_factory=dict)
     bind_codes: List[BindCode] = field(default_factory=list)
 
+    def has_enabled_admin(self, platform: Optional[str]) -> bool:
+        prefix = f"{platform}{SCOPED_KEY_SEP}" if platform else ""
+        return any(u.enabled and u.is_admin for key, u in self.users.items() if key.startswith(prefix))
+
+    def validate_bind_code(self, code: str) -> Optional[BindCode]:
+        candidate = str(code or "")
+        matched: Optional[BindCode] = None
+        for bc in self.bind_codes:
+            if hmac.compare_digest(str(bc.code or ""), candidate):
+                matched = matched or bc
+        return matched if matched is not None and _is_bind_code_valid(matched) else None
+
+
+class _BindRefused(Exception):
+    """A competing write won. Roll back without publishing a settings revision."""
+
 
 def lift_legacy_routing_aliases(payload: dict, agent_name: Optional[str]) -> dict:
     """``payload`` with its retired per-backend aliases folded into the canonical keys.
@@ -568,11 +584,11 @@ class SettingsStore:
         self._loaded_state = copy.deepcopy(self.settings)
         self._generation += 1
 
-    def save(self, *, user_context=None) -> None:
+    def save(self, *, user_context=None, new_dm_keys: frozenset[str] = frozenset()) -> None:
         with self._reload_lock:
             try:
                 revision = self._service.save_state(
-                    self.settings, user_context=user_context, baseline=self._loaded_state
+                    self.settings, user_context=user_context, baseline=self._loaded_state, new_dm_keys=new_dm_keys
                 )
             except Exception:
                 # Restore the durable snapshot after a refused transaction before
@@ -585,7 +601,9 @@ class SettingsStore:
             self._loaded_state = copy.deepcopy(self.settings)
             self._generation += 1
 
-    def apply(self, mutate: Callable[[SettingsState], ChannelSettings | None], *, user_context=None) -> None:
+    def apply(
+        self, mutate: Callable[[SettingsState], ChannelSettings | None], *, user_context=None, new_dm_key: str | None = None,
+    ) -> None:
         """Run ``mutate`` on the authoritative settings inside one write transaction.
 
         The mutation may return the newly enabled room to request the Owner's
@@ -597,7 +615,10 @@ class SettingsStore:
         """
         with self._reload_lock:
             try:
-                revision = self._service.save_state(self.settings, user_context=user_context, mutate=mutate)
+                revision = self._service.save_state(
+                    self.settings, user_context=user_context, mutate=mutate,
+                    new_dm_keys=frozenset({new_dm_key}) if new_dm_key else frozenset(),
+                )
             except Exception:
                 self._load_with_revision()
                 raise
@@ -824,10 +845,7 @@ class SettingsStore:
 
     def has_enabled_admin(self, platform: Optional[str] = None) -> bool:
         """Return True if at least one enabled admin exists."""
-        if platform:
-            prefix = f"{platform}{SCOPED_KEY_SEP}"
-            return any(u.enabled and u.is_admin for key, u in self.settings.users.items() if key.startswith(prefix))
-        return any(u.enabled and u.is_admin for u in self.settings.users.values())
+        return self.settings.has_enabled_admin(platform)
 
     def get_admins(self, platform: Optional[str] = None) -> Dict[str, UserSettings]:
         """Return enabled admin users."""
@@ -857,45 +875,35 @@ class SettingsStore:
     def bind_user_with_code(
         self, user_id: str, display_name: str, code: str, dm_chat_id: str = "", platform: Optional[str] = None
     ) -> Tuple[bool, bool]:
-        """Atomically validate code, create user, and consume code.
+        """Consume a live code and bind only its sender under the SQLite writer lock."""
+        key = self._user_key(user_id, platform)
+        is_admin = False
 
-        Returns (success, is_admin).
-        Thread-safe: uses a lock to prevent concurrent bind races.
-        """
-        with self._bind_lock:
-            # Ensure we have the latest data from disk (UI API may have
-            # created bind codes via the same singleton after we last read).
-            self.maybe_reload()
-
-            # Check already bound
-            if self.is_bound_user(user_id, platform=platform):
-                return False, False
-
-            # Validate code
-            bc = self.validate_bind_code(code)
-            if bc is None:
-                return False, False
-
-            # Auto-admin for first user
-            is_admin = not self.has_enabled_admin(platform=platform)
-
-            # Create user
-            user = UserSettings(
-                display_name=display_name,
-                is_admin=is_admin,
-                bound_at=_now_iso(),
-                enabled=True,
-                dm_chat_id=dm_chat_id,
+        def redeem(state: SettingsState) -> None:
+            nonlocal is_admin
+            bc = state.validate_bind_code(code)
+            if bc is None or key in state.users or (
+                not platform and any(k.endswith(f"{SCOPED_KEY_SEP}{user_id}") for k in state.users)
+            ):
+                raise _BindRefused
+            is_admin = not state.has_enabled_admin(platform)
+            state.users[key] = UserSettings(
+                display_name=display_name, is_admin=is_admin, bound_at=_now_iso(), dm_chat_id=dm_chat_id,
             )
-            scoped_user_id = self._user_key(user_id, platform)
-            self.settings.users[scoped_user_id] = user
-
-            # Consume code
-            bc.used_by.append(scoped_user_id)
+            bc.used_by.append(key)
             if bc.type == "one_time":
                 bc.is_active = False
 
-            self.save()
+        with self._bind_lock:
+            # Avoid taking the SQLite writer lock for invalid attempts. This
+            # preflight is not authority: redeem checks again after waiting.
+            self.maybe_reload()
+            if self.is_bound_user(user_id, platform=platform) or self.validate_bind_code(code) is None:
+                return False, False
+            try:
+                self.apply(redeem, new_dm_key=key if platform else None)
+            except _BindRefused:
+                return False, False
             return True, is_admin
 
     def update_user(self, user_id: str, settings: UserSettings, platform: Optional[str] = None) -> None:
@@ -984,14 +992,7 @@ class SettingsStore:
 
     def validate_bind_code(self, code: str) -> Optional[BindCode]:
         """Validate a bind code. Returns the BindCode if valid, None otherwise."""
-        candidate = str(code or "")
-        matched: Optional[BindCode] = None
-        for bc in self.settings.bind_codes:
-            if hmac.compare_digest(str(bc.code or ""), candidate):
-                matched = matched or bc
-        if matched is None or not _is_bind_code_valid(matched):
-            return None
-        return matched
+        return self.settings.validate_bind_code(code)
 
     def use_bind_code(self, code: str, user_id: str) -> bool:
         """Mark a bind code as used by a user. Returns True on success."""

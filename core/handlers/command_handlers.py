@@ -1051,7 +1051,7 @@ class CommandHandlers(BaseHandler):
             display_name = self._resolve_user_display_name(user_info, context.user_id)
 
             # Atomic bind: validate code + create user + consume code in one operation
-            success, is_admin = _bind_user(display_name)
+            success, is_admin = await asyncio.to_thread(_bind_user, display_name)
 
             if not success:
                 # Could be already bound (race) or invalid code

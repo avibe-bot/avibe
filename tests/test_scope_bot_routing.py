@@ -258,13 +258,13 @@ def test_stale_and_im_routing_saves_are_atomic(store):
     assert api.get_settings("telegram")["channels"]["chat"] == original
 
 
-def test_bulk_import_and_bind_code_cannot_install_or_displace_a_bot(store):
+def test_bulk_import_cannot_install_or_displace_a_bot(store):
     route = {"routing": {"bot_handle": "main"}, "require_bind": False}
     imported, _ = parse_settings_payload({"channels": {"C1": route}})
     assert imported.channels["slack::C1"].routing.bot_handle is None
     code = store.create_bind_code()
     assert store.bind_user_with_code("new", "New", code.code, platform="telegram")[0]
-    assert store.get_user("new", platform="telegram").routing.bot_handle is None
+    assert store.get_user("new", platform="telegram").routing.bot_handle == "main"
     for data in (route, {"routing": {}}, {"routing": {"agent_name": "pm"}}):
         for fn, payload in (
             (api.save_settings, {"channels": {"chat": data}}),
