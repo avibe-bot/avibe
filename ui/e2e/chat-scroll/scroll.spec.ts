@@ -589,3 +589,5 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
   // A flick in the first moments never takes the page back to the bottom.
   expect(await fromBottom(page)).toBeGreaterThan(150);
 });
+
+// pixel-rate control (throwaway)
