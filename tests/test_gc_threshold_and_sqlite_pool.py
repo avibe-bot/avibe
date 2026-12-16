@@ -284,7 +284,6 @@ def test_hot_stores_and_services_reuse_cached_engine_without_disposing_it(tmp_pa
         svc1 = SQLiteSessionsService(db_path)
         assert svc1.engine is rw_engine
         assert svc1._probe is None
-        assert svc1._session_lookup_probe is None
         assert svc1.get_agent_session_by_id("ses_missing") is None
         svc1.close()
 

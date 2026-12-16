@@ -4,12 +4,13 @@ import json
 import logging
 import re
 import secrets
+import weakref
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from threading import RLock
 from typing import Any, Mapping
 
-from sqlalchemy import Connection, and_, case, func, literal_column, or_, select, update
+from sqlalchemy import Connection, Engine, and_, case, func, literal_column, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
@@ -344,6 +345,23 @@ RESERVATION_RESERVED = "reserved"
 #: dispatch, so a sweep keyed on this stamp must never be able to see one.
 RESERVED_BY_DEFINITION_METADATA_KEY = "reserved_by_harness_definition"
 
+_bootstrapped_session_engines_lock = RLock()
+_bootstrapped_session_engines: weakref.WeakKeyDictionary[
+    Engine, tuple[Path, int, int, float | None]
+] = weakref.WeakKeyDictionary()
+
+
+def _session_db_bootstrap_identity(db_path: Path) -> tuple[Path, int, int, float | None] | None:
+    """Return ``(resolved_path, st_dev, st_ino, st_birthtime)`` for a non-empty DB file."""
+    try:
+        resolved = Path(db_path).expanduser().resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (resolved, st.st_dev, st.st_ino, getattr(st, "st_birthtime", None))
+
 
 class SQLiteSessionsService:
     def __init__(self, db_path: Path):
@@ -354,56 +372,84 @@ class SQLiteSessionsService:
             if self._owns_engine
             else get_cached_sqlite_engine(db_path)
         )
-        # Preserve explicit-path Session bootstrap on admitted pre-cut schemas.
-        # A sealed schedule's old names must never be recreated; bind the cut
-        # check and any metadata work to the same physical SQLite transaction.
-        from storage.device_migration_target import check_connection_cut
+        bootstrap_identity = (
+            None if self._owns_engine else _session_db_bootstrap_identity(db_path)
+        )
+        already_bootstrapped = False
+        if bootstrap_identity is not None:
+            with _bootstrapped_session_engines_lock:
+                try:
+                    already_bootstrapped = (
+                        _bootstrapped_session_engines.get(self.engine) == bootstrap_identity
+                    )
+                except TypeError:
+                    already_bootstrapped = False
+        if not already_bootstrapped:
+            # Preserve explicit-path Session bootstrap on admitted pre-cut schemas.
+            # A sealed schedule's old names must never be recreated; bind the cut
+            # check and any metadata work to the same physical SQLite transaction.
+            from storage.device_migration_target import check_connection_cut
 
-        try:
-            with self.engine.begin() as conn:
-                with loop_writers.track_autocommit_write(conn):
-                    conn.exec_driver_sql('BEGIN')
-                    if not check_connection_cut(conn.connection.driver_connection, db_path):
-                        metadata.create_all(conn)
-        except BaseException:
-            if self._owns_engine:
-                self.engine.dispose()
-            raise
+            try:
+                with self.engine.begin() as conn:
+                    with loop_writers.track_autocommit_write(conn):
+                        conn.exec_driver_sql('BEGIN')
+                        if not check_connection_cut(conn.connection.driver_connection, db_path):
+                            metadata.create_all(conn)
+            except BaseException:
+                if self._owns_engine:
+                    self.engine.dispose()
+                raise
+            if not self._owns_engine:
+                post_identity = _session_db_bootstrap_identity(db_path)
+                if post_identity is not None and (
+                    bootstrap_identity is None or post_identity == bootstrap_identity
+                ):
+                    with _bootstrapped_session_engines_lock:
+                        try:
+                            _bootstrapped_session_engines[self.engine] = post_identity
+                        except TypeError:
+                            pass
         self._probe_lock = RLock()
         self._probe: SqliteInvalidationProbe | None = None
-        self._session_lookup_probe: SqliteInvalidationProbe | None = None
+        self._external_write_epoch = 0
+        self._bulk_seen_epoch: int | None = None
+        self._lookup_seen_epoch: int | None = None
 
     def close(self) -> None:
         with self._probe_lock:
             probe, self._probe = self._probe, None
-            lookup_probe, self._session_lookup_probe = self._session_lookup_probe, None
+            self._bulk_seen_epoch = None
+            self._lookup_seen_epoch = None
         if probe is not None:
             probe.close()
-        if lookup_probe is not None:
-            lookup_probe.close()
         if self._owns_engine:
             self.engine.dispose()
 
-    def _ensure_probe(self) -> SqliteInvalidationProbe:
-        with self._probe_lock:
-            if self._probe is None:
-                self._probe = SqliteInvalidationProbe(self.engine)
-            return self._probe
+    def _poll_external_write_epoch_locked(self) -> int:
+        if self._probe is None:
+            self._probe = SqliteInvalidationProbe(self.engine)
+            return self._external_write_epoch
+        if self._probe.has_external_write():
+            self._external_write_epoch += 1
+        return self._external_write_epoch
 
     def has_external_write(self) -> bool:
         with self._probe_lock:
-            if self._probe is None:
-                self._probe = SqliteInvalidationProbe(self.engine)
+            epoch = self._poll_external_write_epoch_locked()
+            if self._bulk_seen_epoch is None or self._bulk_seen_epoch != epoch:
+                self._bulk_seen_epoch = epoch
                 return True
-            return self._probe.has_external_write()
+            return False
 
     def has_external_session_lookup_write(self) -> bool:
         """Detect writes for the point-lookup cache without consuming bulk-state invalidation."""
         with self._probe_lock:
-            if self._session_lookup_probe is None:
-                self._session_lookup_probe = SqliteInvalidationProbe(self.engine)
+            epoch = self._poll_external_write_epoch_locked()
+            if self._lookup_seen_epoch is None or self._lookup_seen_epoch != epoch:
+                self._lookup_seen_epoch = epoch
                 return True
-            return self._session_lookup_probe.has_external_write()
+            return False
 
     def get_agent_session_row_id(
         self,
@@ -1744,15 +1790,23 @@ class SQLiteSessionsService:
         return deleted
 
     def load_state(self) -> SessionState:
-        self._ensure_probe()
+        with self._probe_lock:
+            epoch = self._poll_external_write_epoch_locked()
+            probe = self._probe
         with self.engine.connect() as conn:
-            return SessionState(
+            state = SessionState(
                 session_mappings=self._load_session_mappings(conn),
                 active_slack_threads=self._load_active_threads(conn),
                 active_polls=self._load_active_polls(conn),
                 processed_message_ts=self._load_processed_messages(conn),
                 last_activity=self._load_last_activity(conn),
             )
+        with self._probe_lock:
+            if self._probe is probe and (
+                self._bulk_seen_epoch is None or self._bulk_seen_epoch < epoch
+            ):
+                self._bulk_seen_epoch = epoch
+        return state
 
     def processed_message_exists(
         self,
