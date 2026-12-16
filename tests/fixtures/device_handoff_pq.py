@@ -19,6 +19,7 @@ import psutil
 
 from tests.fixtures.control_files import complete, publish
 from tests.fixtures.device_test_helpers import reap_child, reap_psutil_process
+from tests.fixtures.released_health_phone import seed_day
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
 
 _PQ_POLL_TIMEOUT_SECONDS = 40.0
@@ -243,7 +244,7 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
                 "\nwhile not (w/'finish').exists():\n"
                 " if (w/'exercise').exists() and not (w/'exercised').exists():\n"
                 "  from storage.mobile_store import MobileStore\n"
-                "  store=MobileStore(existing_only=True); day='2026-11-17'\n"
+                "  store=MobileStore(existing_only=True); day=sys.argv[4]\n"
                 "  item=store.read(['steps'],day,day,caller='released-P')['metrics']['steps']['items'][0]\n"
                 "  assert item['day']==day and item['received_at']; dev=store.active_device()['id']\n"
                 "  store.set_polling(dev,60); assert store.active_device()['polling_until']; store.clear_polling(dev)\n"
@@ -256,7 +257,8 @@ def run_case(home, tree, root, crash, host, *, before_proof=False):
         from vibe.device_cutover_processes import _PATH_BIRTH_MARGIN
         entry = tree/'vibe/ui_server.py'
         until(lambda: time.time() - entry.stat().st_ctime > _PATH_BIRTH_MARGIN + 2, 'tagged install predates P')
-        p = owned_child(stack, [sys.executable,'-c',code,str(first),str(work),str(tree)], cwd=home, env=released)
+        day = seed_day(home/'instance')
+        p = owned_child(stack, [sys.executable,'-c',code,str(first),str(work),str(tree),day], cwd=home, env=released)
         assert psutil.Process(p.pid).create_time() - entry.stat().st_ctime > _PATH_BIRTH_MARGIN
         def request_ready(client):
             try:

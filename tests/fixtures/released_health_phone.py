@@ -1,12 +1,42 @@
 """Child process of test_device_health_release_compat; run from a disposable home only."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import os
 import sys
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+
+def health_days(now: datetime) -> tuple[str, ...]:
+    """Leave room for midnight between the fixture and the released store's 30-day trim."""
+    today = now.astimezone(ZoneInfo('Asia/Shanghai')).date()
+    return tuple((today - timedelta(days=age)).isoformat() for age in (4, 3, 2))
+
+
+def dated_upload(*, day: str, **kwargs) -> dict:
+    # The selected checkout's helper sets the day and window but hardcodes the
+    # sample and query timestamps. Move those too, before the real writer runs.
+    from tests.test_mobile_health import upload_payload
+
+    payload = upload_payload(day=day, **kwargs)
+    previous = date.fromisoformat(day) - timedelta(days=1)
+    end = f'{day}T07:00:00+08:00'
+    payload['computed_at'] = f'{day}T08:31:00+08:00'
+    for item in payload['items']:
+        item['queried_at'] = f'{day}T08:30:00+08:00'
+        if item['latest_sample_end_at'] is not None:
+            item['latest_sample_end_at'] = end
+        if item['metric'] == 'sleep' and item['value'] is not None:
+            item['value'].update(start_at=f'{previous}T23:00:00+08:00', end_at=end)
+    return payload
+
+
+def seed_day(instance: Path) -> str:
+    """Read the fixture input beside the cached instance, not the migrated output."""
+    return json.loads((instance.parent / 'phone.json').read_text())['days'][0]
 
 
 def main(tree: Path, home: Path, phase: str):
@@ -220,8 +250,9 @@ def main(tree: Path, home: Path, phase: str):
         headers = {'Authorization': 'Bearer ' + phone['credential']}
         manifest = native.put(mobile + 'manifest', json=heart_manifest(initial_names), headers=headers)
         assert manifest.status_code == 200
-        day = '2026-11-18' if auth_seed else '2026-11-17'
-        payload = upload_payload(seq=20, day=day, names=initial_names)
+        days = health_days(datetime.now(timezone.utc))
+        day = days[1] if auth_seed else days[0]
+        payload = dated_upload(seq=20, day=day, names=initial_names)
         history = 'health_history' in manifest.get_json()
         if history:
             payload['stream'] = 'recent'
@@ -238,13 +269,13 @@ def main(tree: Path, home: Path, phase: str):
                                   pairing_code=expansion.get_json()['pairing_code'], request_id=expand['id']))
             assert response.status_code == 200
             additions = [metric for metric in METRICS if metric not in initial_names]
-            extra = upload_payload(seq=21, day=day, names=additions, empty=True)
+            extra = dated_upload(seq=21, day=day, names=additions, empty=True)
             values = {'heart_rate': {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140},
                       'resting_heart_rate': {'bpm': 55}, 'hrv': {'sdnn_ms': 42.5}}
             for item in extra['items']:
                 if item['metric'] in values:
                     item.update(value=values[item['metric']], availability='ok',
-                                latest_sample_end_at='2026-11-18T07:00:00+08:00')
+                                latest_sample_end_at=f'{day}T07:00:00+08:00')
             if history:
                 extra['stream'] = 'recent'
             response = native.put(mobile + 'health/days', headers=headers, json=extra)
@@ -257,7 +288,8 @@ def main(tree: Path, home: Path, phase: str):
                                     headers=csrf_headers(signed, ORIGIN))
             assert expansion.status_code == 200 and expansion.get_json()['expansion']
             phone['pending'] = expand['id']
-        phone.update(request=req['id'], history=history, now=datetime.now(timezone.utc).isoformat())
+        phone.update(request=req['id'], history=history, now=accepted.get_json()['received_at'],
+                     days=[day] if auth_seed else days)
         if phase == 'pair-expired-catalog':
             from sqlalchemy import select
             from core.handlers.mobile_health import current_identity
@@ -297,6 +329,7 @@ def main(tree: Path, home: Path, phase: str):
     elif phase == 'resume-tagged-off':
         assert device_channel_release.SHIPS_V1 is False
     phone = json.loads(identity_path.read_text())
+    first, second, _ = phone['days']
     mobile_store._now = lambda: phone['now']  # identical receipt clock on both copies
     headers = {'Authorization': 'Bearer ' + phone['credential']}
     ensure_sqlite_state()
@@ -317,7 +350,7 @@ def main(tree: Path, home: Path, phase: str):
             store = mobile_store.MobileStore(existing_only=True)
             from vibe import cli, cli_mobile
             result = cli_mobile.execute(cli.build_parser().parse_args(['mobile','health','read','--metric','steps',
-                    '--from','2026-11-17','--to','2026-11-18','--max-age','1h']))
+                    '--from',first,'--to',second,'--max-age','1h']))
             assert result.pop('kind') == 'mobile_health'
         else:
             from core.handlers import devices
@@ -335,7 +368,7 @@ def main(tree: Path, home: Path, phase: str):
             with prepared_health_index(source) as index, devices._live_transaction() as (reg, who, _, _):
                 assert who.subject == owner['owner_subject']
                 assert index(reg, who)
-            result = devices.health_read(devices.invocation(),['steps'],start='2026-11-17',end='2026-11-18',max_age=3600)
+            result = devices.health_read(devices.invocation(),['steps'],start=first,end=second,max_age=3600)
         with store.transaction(read_only=True) as db:
             after = audits(db)
         assert after[:-1] == before and len(after) == len(before)+1
@@ -348,12 +381,12 @@ def main(tree: Path, home: Path, phase: str):
     assert manifest.status_code == 200
     data = manifest.get_json()
     assert 'grant_id' not in data and data['confirmed_metrics'] == ['steps']
-    assert data['health_history']['from'] == ('2026-11-17' if phone['history'] else None)
+    assert data['health_history']['from'] == (first if phone['history'] else None)
     claim = native.post(mobile + 'requests/claim', headers=headers, json={'wait_seconds': 0, 'max': 1})
     assert claim.status_code == 200
     request, = claim.get_json()['requests']
     assert request['id'] == phone['request']
-    payload = upload_payload(seq=21, day='2026-11-18', names=('steps',))
+    payload = dated_upload(seq=21, day=second, names=('steps',))
     payload['items'][0]['value'] = {'count': 42}
     ack = native.put(mobile + 'health/days', headers=headers, json=payload)
     assert ack.status_code == 200 and ack.get_json()['accepted_seq'] == 21
@@ -363,7 +396,7 @@ def main(tree: Path, home: Path, phase: str):
     assert receipt.status_code == 200 and receipt.get_json()['state'] == 'succeeded'
     store = mobile_store.MobileStore(existing_only=True)
     assert current_identity(store)['owner_subject'] == 'owner'
-    read = store.read(['steps'], '2026-11-17', '2026-11-18', caller='compatibility-test')
+    read = store.read(['steps'], first, second, caller='compatibility-test')
     assert [day['value']['count'] for day in read['metrics']['steps']['items']] == [987654321, 42]
     withdrawn = native.delete(mobile + 'health', headers=headers)
     assert withdrawn.status_code == 200 and not store.status()['connected']

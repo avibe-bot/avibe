@@ -1,14 +1,17 @@
 """Released callers remain in their own interpreter across independent service commits."""
 from contextlib import contextmanager, closing, ExitStack
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 import json
 import sqlite3
 import subprocess
 import sys
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from tests.fixtures.device_test_helpers import reap_child
+from tests.fixtures.released_health_phone import dated_upload, health_days
 from tests.test_device_health_release_compat import ROOT, RELEASES, phone_env, run_phone, source
 
 PROBE = ROOT / 'tests/fixtures/released_cutover.py'
@@ -39,6 +42,33 @@ def held(tree, home, role, *extra):
             reap_child(child)  # only this fixture's exact child, no PID inspection
 
 
+@pytest.mark.parametrize('instant,local_day', [
+    ('2026-12-16T15:59:59+00:00', '2026-12-16'),  # Shanghai midnight
+    ('2026-12-16T16:00:00+00:00', '2026-12-17'),
+    ('2026-12-17T16:00:00+00:00', '2026-12-18'),
+    ('2027-12-31T23:59:59+00:00', '2028-01-01'),  # UTC midnight
+    ('2028-01-01T00:00:00+00:00', '2028-01-01'),
+    ('2028-03-03T16:00:00+00:00', '2028-03-04'),  # first day is leap day
+])
+def test_released_health_days_survive_midnight(instant, local_day):
+    now = datetime.fromisoformat(instant)
+    days = health_days(now)
+    today = date.fromisoformat(local_day)
+    assert [(today - date.fromisoformat(day)).days for day in days] == [4, 3, 2]
+    # The old writer may sample its own clock on the other side of midnight.
+    producer_day = (now + timedelta(seconds=1)).astimezone(ZoneInfo('Asia/Shanghai')).date()
+    assert producer_day - timedelta(days=29) < date.fromisoformat(days[0])
+    payload = dated_upload(day=days[1])
+    steps, sleep = payload['items']
+    assert sleep['value']['start_at'] == f'{days[0]}T23:00:00+08:00'
+    assert sleep['value']['end_at'] == f'{days[1]}T07:00:00+08:00'
+    for item in (steps, sleep):
+        assert item['day'] == days[1] and item['timezone'] == 'Asia/Shanghai'
+        assert item['latest_sample_end_at'] == sleep['value']['end_at']
+        assert item['queried_at'] == f'{days[1]}T08:30:00+08:00'
+    assert payload['computed_at'] == f'{days[1]}T08:31:00+08:00'
+
+
 @pytest.mark.parametrize('release', RELEASES)
 def test_released_callers_across_the_two_seals(tmp_path, release, monkeypatch):
     home = tmp_path / 'isolated-home'
@@ -47,6 +77,7 @@ def test_released_callers_across_the_two_seals(tmp_path, release, monkeypatch):
     tree.mkdir()
     source(release, tree)
     run_phone(tree,home,'pair')
+    first, second, third = json.loads((home/'phone.json').read_text())['days']
     def service(stage, *predecessors):
         subprocess.run([*args(ROOT,home,stage), *predecessors], check=True, timeout=90, cwd=home, env=phone_env(home))
 
@@ -137,7 +168,7 @@ def test_released_callers_across_the_two_seals(tmp_path, release, monkeypatch):
                           (waiting[2],)).fetchall() == [waiting]
         days = db.execute('SELECT day,item FROM device_private_health_days ORDER BY day').fetchall()
         assert [(day,json.loads(item)['value']['count']) for day,item in days] == [
-            ('2026-11-17',987654321), ('2026-11-18',987654321), ('2026-11-19',22)]
+            (first,987654321), (second,987654321), (third,22)]
         assert db.execute("SELECT callback_run,callback_session FROM device_private_requests WHERE id=? AND callback_state='claimed'",
                           (actor.removeprefix('mobile:'),)).fetchone() == (run, destination)
         assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (22,)

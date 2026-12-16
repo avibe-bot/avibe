@@ -21,7 +21,7 @@ def checkpoint(name):
 def interrupted_upload(store, home, mode):
     """Real tagged upload transactions, in an isolated child that will not close SQLite."""
     from storage import mobile_store
-    from tests.test_mobile_health import upload_payload
+    _, second, third = json.loads((home/'phone.json').read_text())['days']
     device = store.active_device()
     checkpoint('writer-ready')  # parent may commit main while this old handle survives
     db = sqlite3.connect(store.path.as_uri()+'?mode=rw', uri=True, isolation_level=None)
@@ -30,13 +30,13 @@ def interrupted_upload(store, home, mode):
     db.execute('PRAGMA wal_autocheckpoint=0')
     db.execute('PRAGMA cache_size=2')
     def upload(seq, day):
-        payload = upload_payload(seq=seq, day=day, names=('steps',))
+        payload = dated_upload(seq=seq, day=day, names=('steps',))
         payload['items'][0]['value'] = {'count':seq}
         return store.upload(device, payload, _writer=db)
     base_image = store.path.read_bytes() if mode == 'WAL' else None
     mobile_store._now = lambda: '2026-11-18T10:00:00+00:00'
     db.execute('BEGIN IMMEDIATE')
-    ack = upload(21, '2026-11-18')
+    ack = upload(21, second)
     db.commit()
     (home/'last-ack.json').write_text(json.dumps(ack))
     wal = store.path.with_name(store.path.name+'-wal')
@@ -45,8 +45,8 @@ def interrupted_upload(store, home, mode):
         committed_bytes = wal.stat().st_size
     mobile_store._now = lambda: '2026-11-19T11:00:00+00:00'
     db.execute('BEGIN IMMEDIATE')
-    upload(22, '2026-11-18')  # overwrite an existing day
-    upload(23, '2026-11-19')  # and insert a new one; neither may survive
+    upload(22, second)  # overwrite an existing day
+    upload(23, third)  # and insert a new one; neither may survive
     for _ in range(20):  # spill dirty pages, not merely an unused journal header
         db.execute("INSERT INTO accesses(at,caller,operation,metrics) VALUES('0','spill','test',zeroblob(8192))")
     if mode == 'WAL':
@@ -107,14 +107,14 @@ def exercise(home, role, guard=None):
         from storage import device_cutover as cut
         runtime.acquire_service_instance_lock()
         source = cut.verify_sealed_source(guard=guard)
+        first, second, _ = json.loads((home/'phone.json').read_text())['days']
         ack = json.loads((home/'last-ack.json').read_text())
         assert ack == {'accepted_seq':21, 'received_at':'2026-11-18T10:00:00+00:00'}
         with closing(sqlite3.connect(source.private.as_uri()+'?mode=ro', uri=True)) as db:
             assert db.execute('SELECT device_seq FROM device_private_devices').fetchall() == [(ack['accepted_seq'],)]
             assert db.execute('SELECT metric,synced_at FROM device_private_metric_sync').fetchall() == [('steps',ack['received_at'])]
             days = db.execute('SELECT day,item,received_at FROM device_private_health_days ORDER BY day').fetchall()
-            assert [(d,json.loads(i)['value']) for d,i,_ in days] == [('2026-11-17',{'count':987654321}),
-                                                                       ('2026-11-18',{'count':21})]
+            assert [(d,json.loads(i)['value']) for d,i,_ in days] == [(first,{'count':987654321}), (second,{'count':21})]
             assert days[-1][2] == ack['received_at']
             assert not db.execute("SELECT 1 FROM device_private_accesses WHERE caller='spill'").fetchone()
         return
@@ -130,7 +130,8 @@ def exercise(home, role, guard=None):
             before = db.execute("SELECT count(*) FROM accesses WHERE operation='health.read'").fetchone()[0]
         status = store.status()
         calendar = store.calendar_today().isoformat()
-        result = store.read(['steps'],'2026-11-18','2026-11-18',caller='compatibility-test')
+        day = (home/'v1-day').read_text()
+        result = store.read(['steps'],day,day,caller='compatibility-test')
         assert status['connected'] and result['metrics']['steps']['items'][0]['value'] == {'count':987654321}
         with store.transaction(read_only=True) as db:
             audit = list(map(tuple,db.execute("SELECT at,caller,metrics,from_day,to_day,device_id,grouping FROM accesses "
@@ -140,7 +141,7 @@ def exercise(home, role, guard=None):
         return
 
     if role in ('v1-producer', 'v1-upgrade'):
-        from tests.test_mobile_health import device_for, pair_device, upload_payload
+        from tests.test_mobile_health import device_for, pair_device
         if role == 'v1-producer':
             # This is an upgrade of an installation, not a private file beside
             # a missing registry. Let the actual tagged build create both.
@@ -148,7 +149,9 @@ def exercise(home, role, guard=None):
             ensure_sqlite_state()
             store = mobile_store.MobileStore()
             phone, _ = pair_device(store, names=['steps'])
-            ack = store.upload(device_for(store, phone), upload_payload(seq=14, names=('steps',)))
+            day = health_days(datetime.now(timezone.utc))[1]
+            (home/'v1-day').write_text(day)
+            ack = store.upload(device_for(store, phone), dated_upload(seq=14, day=day, names=('steps',)))
             assert ack['accepted_seq'] == 14
             with closing(sqlite3.connect(store.path)) as db:
                 assert db.execute('PRAGMA user_version').fetchone() == (1,)
@@ -158,7 +161,7 @@ def exercise(home, role, guard=None):
         seal_main(guard, stamp=False)
         with cut.verify_sealed_source(guard=guard).mobile_store().transaction(read_only=True) as db:
             row, = db.execute('SELECT day,item,device_seq FROM health_days JOIN devices ON device_id=id')
-            assert (row[0], json.loads(row[1])['value'], row[2]) == ('2026-11-18', {'count':987654321}, 14)
+            assert (row[0], json.loads(row[1])['value'], row[2]) == ((home/'v1-day').read_text(), {'count':987654321}, 14)
         return
 
     if role.startswith('pair-copy-'):
@@ -255,10 +258,10 @@ def exercise(home, role, guard=None):
                                "WHERE operation_id='sample'").fetchone() == ('claimed',)
         with closing(sqlite3.connect(source.private)) as db:
             assert db.execute('SELECT device_seq FROM device_private_devices WHERE revoked_at IS NULL').fetchone() == (21,)
-        from tests.test_mobile_health import upload_payload
+        _, _, third = json.loads((home/'phone.json').read_text())['days']
         store = source.mobile_store()
         device = store.active_device()
-        payload = upload_payload(seq=22, day='2026-11-19', names=('steps',))
+        payload = dated_upload(seq=22, day=third, names=('steps',))
         payload['items'][0]['value']['count'] = 22
         ack = store.upload(device, payload)
         assert ack['accepted_seq'] == 22
@@ -329,8 +332,9 @@ def exercise(home, role, guard=None):
         # Replace the clock's sleep, not request creation, polling or finalization.
         import time
         mobile_health.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: checkpoint('waiting'))
-        args = cli.build_parser().parse_args(['mobile','health','read','--metric','steps','--from','2026-11-17',
-            '--to','2026-11-19','--refresh','--wait','120','--no-callback'])
+        first, _, third = json.loads((home/'phone.json').read_text())['days']
+        args = cli.build_parser().parse_args(['mobile','health','read','--metric','steps','--from',first,
+            '--to',third,'--refresh','--wait','120','--no-callback'])
         try:
             cli_mobile.execute(args)
         except sqlite3.OperationalError as exc:
@@ -346,7 +350,7 @@ def exercise(home, role, guard=None):
     from storage import system_schedule_service as schedule
     from storage.models import agent_sessions
     from tests.test_instance_device_registry import client, listing, login, sign_out
-    from tests.test_mobile_health import heart_manifest, upload_payload
+    from tests.test_mobile_health import heart_manifest
     from tests.test_remote_access_vibe_cloud import _session_claims
     from tests.ui_server_test_helpers import csrf_headers
     from vibe import remote_access, ui_server
@@ -382,7 +386,8 @@ def exercise(home, role, guard=None):
     assert remote_access.same_browser_session(cfg, replacement, 'owner') is None
     manifest = native.put(base+'manifest', headers=headers, json=heart_manifest(['steps']))
     assert manifest.status_code == 200
-    ack = native.put(base+'health/days', headers=headers, json=upload_payload(seq=21,day='2026-11-18',names=('steps',)))
+    payload = dated_upload(seq=21, day=phone['days'][1], names=('steps',))
+    ack = native.put(base+'health/days', headers=headers, json=payload)
     assert ack.status_code == 200 and ack.get_json()['accepted_seq'] == 21
     (home/'ui-ack.json').write_text(json.dumps(ack.get_json()))
     checkpoint('admitted-ui')  # the candidate and the budgeted CLI are now parked
@@ -471,4 +476,9 @@ def sequential(store, home):
 
 
 if __name__ == '__main__':
+    # -I excludes siblings. Import only the fixture adapter, then let main
+    # select the archived checkout for all product and payload imports.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from released_health_phone import dated_upload, health_days
+    sys.path.pop(0)
     main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3])

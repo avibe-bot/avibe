@@ -1,5 +1,6 @@
 """Only the service sweep can open the bounded offline read window."""
 import json
+import os
 from time import time
 from types import SimpleNamespace
 
@@ -10,9 +11,10 @@ from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage import device_health_owner_checks, device_health_registry, mobile_read_proof
 from storage.db import get_cached_sqlite_engine
+from tests.fixtures.released_health_phone import dated_upload
 from tests.test_device_health_cleanup import install, pair_health_install, phone  # noqa: F401
 from tests.test_device_health_consent import phones  # noqa: F401
-from tests.test_mobile_health import clock, mobile_http, upload_payload  # noqa: F401
+from tests.test_mobile_health import clock, mobile_http  # noqa: F401
 from storage.models import device_health_links
 from vibe import cli, permissions, runtime
 from vibe.account_session_revoke import pairing_epoch
@@ -25,7 +27,8 @@ def sweep():
 
 
 def read():
-    return devices.health_read(devices.invocation(), ['steps'], start='2026-11-18', end='2026-11-18')
+    day = os.environ['TEST_HEALTH_READ_DAY']
+    return devices.health_read(devices.invocation(), ['steps'], start=day, end=day)
 
 
 def readable():
@@ -58,7 +61,10 @@ def paired_service(store, tagged_device_seed, monkeypatch):
     assert adopted['device_id'] == target
     manifest = dict(contract=1, app_version='1', os_version='1', timezone='UTC', capabilities={'health': 'available'})
     grant = devices.report_manifest(token, manifest, open_source=source)['grant_id']
-    body = dict(upload_payload(seq=21, names=['steps']), grant_id=grant, stream='recent')
+    # Keep two distinct days and share the second with the cold reader below.
+    day = released['days'][1]
+    monkeypatch.setenv('TEST_HEALTH_READ_DAY', day)
+    body = dict(dated_upload(seq=21, day=day, names=['steps']), grant_id=grant, stream='recent')
     assert devices.upload_health_days(token, body, open_source=source)['accepted_seq'] == 21
     projection = {'instance': {'id': 'inst_123'}, 'access': {'owner': {'email': 'owner@test.invalid', 'user_id': 'owner'}}}
     monkeypatch.setattr(permissions, '_get_current_permissions', lambda *_: SimpleNamespace(source='live', projection=projection))
@@ -135,13 +141,14 @@ def test_cold_process_reads_service_proof_without_network(paired_service, monkey
 
     monkeypatch.setattr(mobile_read_proof, 'suspend_elapsed', suspend_elapsed)
     sweep()
-    program = """import json, sys
+    program = """import json, os, sys
 from unittest.mock import patch
 from core.handlers import devices
 with patch('socket.socket.connect', side_effect=AssertionError('unexpected network connection')):
     ctx = devices.invocation()
+    day = os.environ['TEST_HEALTH_READ_DAY']
     value = (devices.health_status(ctx) if sys.argv[1] == 'status' else
-             devices.health_read(ctx, ['steps'], start='2026-11-18', end='2026-11-18'))
+             devices.health_read(ctx, ['steps'], start=day, end=day))
     print(json.dumps(value))
 """
     for op in ('status', 'read'):

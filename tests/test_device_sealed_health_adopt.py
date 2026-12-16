@@ -21,7 +21,7 @@ from tests.test_device_channel_service import candidate
 from tests.fixtures.device_legacy_upgrade import upgraded_home
 from tests.test_device_health_cleanup import pair_health_install, phone
 from tests.test_device_health_release_compat import run_phone, source as released_source
-from tests.test_mobile_health import upload_payload
+from tests.fixtures.released_health_phone import dated_upload
 from vibe.authorization import AuthorizationContext
 
 
@@ -45,13 +45,14 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
     producer.mkdir(); home.mkdir(mode=0o700)
     run_phone(released_source('v3.2.9', producer),home,variant)
     old = json.loads((home/'phone.json').read_text()); mid = old['device_id']
+    first, second, _ = old['days']
     monkeypatch.setenv('AVIBE_HOME',str(home/'instance'))
     monkeypatch.delenv('AVIBE_SESSION_ID',raising=False)
     with closing(sqlite3.connect(mobile_store_path().as_uri()+'?mode=ro',uri=True)) as raw:
         assert not raw.execute("SELECT 1 FROM sqlite_schema WHERE name='history_owner'").fetchone()
         before = evidence(raw,mid)
         assert before[0][1:] == (None if variant=='pair-signed-null' else 'owner','["steps"]',20)
-        assert len(before[1])==1 and before[1][0][1]=='2026-11-17' and len(before[2])==1
+        assert len(before[1])==1 and before[1][0][1]==first and len(before[2])==1
     from tests.fixtures.registry_positions import parent_writer_context
     with parent_writer_context(monkeypatch, tmp_path / 'adoption', through_cut=True):
         ensure_sqlite_state()
@@ -92,7 +93,7 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             assert catalog() is None
             prior_audits = audit_count()
             with pytest.raises(MobileError) as refused:
-                health.read(ctx,['steps'],start='2026-11-17',end='2026-11-17',open_source=cut.open_paired_source)
+                health.read(ctx,['steps'],start=first,end=first,open_source=cut.open_paired_source)
             assert (refused.value.status, refused.value.code) == (503, 'instance_eligibility_unavailable')
             assert audit_count() == prior_audits
         with store.transaction(read_only=True) as db:
@@ -136,11 +137,11 @@ def test_signed_first_link_carries_actual_tagged_receipt(tmp_path,monkeypatch,va
             assert db.execute('SELECT count(*) FROM channel_health_proposals WHERE applied=1').fetchone()[0]==1
         def values():
             count=audit_count()
-            result=health.read(ctx,['steps'],start='2026-11-17',end='2026-11-18',open_source=cut.open_paired_source)
+            result=health.read(ctx,['steps'],start=first,end=second,open_source=cut.open_paired_source)
             assert audit_count()==count+1
             return [r['value'] for r in result['metrics']['steps']['items']]
         assert values()==[{'count':987654321},None]
-        payload=upload_payload(seq=21,day='2026-11-18',names=['steps']); payload['items'][0]['value']={'count':42}
+        payload=dated_upload(seq=21,day=second,names=['steps']); payload['items'][0]['value']={'count':42}
         reply = native.put(channel.DAYS_PATH, headers=auth, json=dict(payload,stream='recent',grant_id=gid))
         assert reply.status_code == 200
         ack = reply.json()

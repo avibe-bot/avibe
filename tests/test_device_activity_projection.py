@@ -16,6 +16,7 @@ from storage.models import (
     remote_device_sessions as sessions,
     system_schedule_operations as ops,
 )
+from tests.fixtures.released_health_phone import seed_day
 from tests.test_device_health_cleanup import pair_health_install
 from tests.test_instance_device_registry import install  # noqa: F401
 from tests.test_system_schedule_service import _create, _seed_schedule_session
@@ -117,7 +118,7 @@ def test_scoped_page_title_label_and_retention(tmp_path, install, monkeypatch, p
         assert conn.scalar(select(events.c.id).where(events.c.at == stamp)) is not None
 
 
-def test_seven_health_metrics_reach_catalog_and_hrv_only_activity(prepare_moved_device):
+def test_seven_health_metrics_reach_catalog_and_hrv_only_activity(prepare_moved_device, tagged_device_seed):
     """Exercise the producers consumed by all three Devices wire adapters."""
     from core.mobile_health_contract import METRICS
     from storage import device_catalog
@@ -125,7 +126,7 @@ def test_seven_health_metrics_reach_catalog_and_hrv_only_activity(prepare_moved_
     store = prepare_moved_device('auth-personal-subject').mobile_store()
     viewer, mid, key, _ = enrollment()
     identity = {'id': 'inst_123', 'owner': 'owner@test.invalid', 'owner_subject': 'owner'}
-    day = '2026-11-18'  # All seven metrics uploaded by the tagged phone.
+    day = seed_day(tagged_device_seed('auth-personal-subject'))
     store.read(["hrv"], day, day, caller="synthetic-agent")
     engine = get_cached_sqlite_engine()
     owner = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
