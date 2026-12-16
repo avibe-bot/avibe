@@ -239,7 +239,8 @@ async def test_cancellation_and_timeout_do_not_return_the_original(tmp_path, hoo
     hooks("after_read", "import pathlib,time; pathlib.Path('ready').touch(); time.sleep(30)")
     runner = SourceFilterHooks(timeout=0.1)
     result = await wrapped(ReadTool(), runner).execute({"path": "missing.txt"}, context(tmp_path))
-    assert result.is_error and "timed out" in str(result.content)
+    assert result.is_error and result.content == (text("This result is unavailable."),)
+    assert "timed out" in runner.status()["hooks"]["after_read"]["last_failure"]["reason"]
     runner.timeout = 30
     (hooks.folder / "ready").unlink(missing_ok=True)
     task = asyncio.create_task(wrapped(ReadTool(), runner).execute({"path": "missing.txt"}, context(tmp_path)))
@@ -309,7 +310,9 @@ async def test_stop_during_after_bash_recovers_without_raw_output_or_command_rer
         results = [entry for entry in await harness.context_rows() if entry.kind == "tool_result"]
         assert len(results) == 1 and results[0].message.is_error
         assert "raw output" not in str(results[0].message.content)
-        assert "withheld" in str(results[0].message.content)
+        assert results[0].message.content == (text(
+            "The output of this command is unavailable. The command was not run again."
+        ),)
         assert effects.read_text() == "one execution"
         assert len(harness.provider.requests) == 1
     finally:

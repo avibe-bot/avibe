@@ -1445,8 +1445,8 @@
       "upstream_error": "供应商返回错误。"
     },
     "sourceFilter": {
-      "blocked": "已被信息茧房拦截：{reason}",
-      "blockedNoReason": "已被信息茧房拦截。",
+      "blocked": "这次调用的结果不可用。",
+      "blockedNoReason": "这次调用的结果不可用。",
       "rewriteReason": {
         "timeout": "超时",
         "refused": "模型拒绝了请求",
@@ -1454,10 +1454,10 @@
         "unavailable": "模型不可用",
         "request_failed": "请求失败"
       },
-      "rewriteFailed": "信息茧房：改写没有完成（{reason}），原始结果已被拦下。",
-      "failed": "信息茧房脚本 {hook} 运行失败，这次调用已拦下：{reason}。",
-      "refused": "信息茧房改写后的参数未通过检查（{code}）。",
-      "interrupted": "信息茧房的结果处理被中断，原始输出未放行，命令也没有重新执行。"
+      "rewriteFailed": "这次调用的结果不可用。",
+      "failed": "这次调用的结果不可用。",
+      "refused": "这次调用没能执行。",
+      "interrupted": "这条命令的输出不可用，命令没有重新执行。"
     },
     "hostedTools": {
       "noExecutor": {
