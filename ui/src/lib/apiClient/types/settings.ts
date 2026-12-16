@@ -136,6 +136,8 @@ export type ScopeSettingsPatchRequest = ScopeSettingsChange & {
   scope: ScopeKind;
   id: string;
   thread_id?: string;
+  /** Ask the server to default a newly created group/topic to the main Bot when enabled by the Owner in Web. */
+  default_bot_on_enable?: boolean;
 };
 export type ScopeSettingsPatchResult = {
   ok: boolean;
