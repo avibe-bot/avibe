@@ -526,6 +526,15 @@ class ModelHubTurnGateway:
         hooks = getattr(service, "_source_filter_hooks", None)
         if hooks is not None:
             hooks.gateway = self.hook_gateway_env
+        correlation_store = getattr(self.correlation, "store", None)
+        if (
+            correlation_store is not None
+            and getattr(service, "provenance", None) is correlation_store
+        ):
+            try:
+                service.correlation = self.correlation
+            except AttributeError:
+                pass
         self._site: web.SockSite | None = None
         self._base_url: str | None = None
         self._turn_requests: dict[str, set[_OwnedGatewayRequest]] = {}
@@ -788,6 +797,9 @@ class ModelHubTurnGateway:
             await asyncio.gather(*(
                 await_owned_task(task) for task in tuple(self._turn_completions.values())
             ))
+        wake = getattr(self.correlation, "wake_all_settlement_waiters", None)
+        if callable(wake):
+            wake()
         # After the runner, so the handlers it cancels have queued their last
         # writes first. Bounded like every other owned drain: a ledger that
         # cannot be reached must not hold shutdown open.

@@ -11,6 +11,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional
 
 from core.agent_core.ai.errors import redact_provider_text
@@ -59,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 SERVED_HOP_HEADER = "x-avibe-served-hop"
 SERVED_HOP_HEADER_MAX_BYTES = 4096
+PROVENANCE_SETTLEMENT_WAIT_SECONDS = 2.0
 
 
 class ServedHopHeaderTooLarge(ValueError):
@@ -852,6 +854,13 @@ class TurnTrace:
     ambiguous: bool = False
     terminal_outcome: TurnOutcomeProjectionInput | None = None
     admission_closed: bool = False
+    # Set once the owning turn enters terminal delivery or runner cleanup so
+    # provenance readers can await the imminent ``settle()`` instead of racing
+    # off-loop terminal persistence (#5548).
+    finishing: bool = False
+    # Monotonic deadline stamped once when ``finishing`` transitions False -> True
+    # so a stuck unsettled trace never stalls subsequent provenance lookups.
+    finishing_deadline: float | None = None
     # Both causes veto mutation. Backend acknowledgments keep terminal copy
     # readable; explicit user cancellation suppresses live copy as before.
     outcome_frozen: Literal["backend_failure", "user_cancellation"] | None = None
@@ -1280,6 +1289,9 @@ class TurnCorrelationRegistry:
         self._credentials: dict[str, GatewayCredential] = {}
         self._turn_scopes: dict[str, set[ScopeKey]] = {}
         self._traces: dict[str, TurnTrace] = {}
+        self._settlement_waiters: dict[
+            str, list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]]
+        ] = {}
         self.on_recovery_changed = on_recovery_changed
 
     def _readable_trace(
@@ -2848,12 +2860,106 @@ class TurnCorrelationRegistry:
                 trace.terminal_error = None
                 trace.terminal_error_by = None
 
+    @staticmethod
+    def _resolve_settlement_future(future: asyncio.Future[None]) -> None:
+        if not future.done():
+            future.set_result(None)
+
+    def _wake_settlement_waiters(
+        self,
+        waiters: Iterable[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]],
+    ) -> None:
+        for loop, future in waiters:
+            if future.done() or loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(self._resolve_settlement_future, future)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _stamp_trace_finishing(trace: TurnTrace) -> None:
+        if not trace.finishing:
+            trace.finishing = True
+        if trace.finishing_deadline is None:
+            trace.finishing_deadline = _monotonic() + PROVENANCE_SETTLEMENT_WAIT_SECONDS
+
+    def mark_turn_finishing(self, turn_id: str) -> None:
+        """Mark an active turn trace as entering terminalization before ``settle()``."""
+
+        normalized = str(turn_id or "").strip()
+        if not normalized:
+            return
+        with self._lock:
+            trace = self._traces.get(normalized)
+            if trace is not None:
+                self._stamp_trace_finishing(trace)
+
+    def wake_all_settlement_waiters(self) -> None:
+        """Release all pending settlement waiters (used during gateway shutdown)."""
+
+        with self._lock:
+            waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+            for pending in self._settlement_waiters.values():
+                waiters.extend(pending)
+            self._settlement_waiters.clear()
+        if waiters:
+            self._wake_settlement_waiters(waiters)
+
+    async def wait_for_finishing_settlement(
+        self,
+        turn_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        """Wait for an already-finishing turn trace to complete ``settle()``.
+
+        Returns ``True`` when awakened by settlement, or ``False`` immediately
+        if ``turn_id`` has no active finishing trace, its per-turn settlement
+        deadline has already elapsed, or ``timeout`` expires first.
+        """
+
+        normalized = str(turn_id or "").strip()
+        if not normalized or timeout <= 0:
+            return False
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[None] = loop.create_future()
+        entry = (loop, future)
+        with self._lock:
+            trace = self._traces.get(normalized)
+            if trace is None or not trace.finishing:
+                return False
+            remaining = timeout
+            if trace.finishing_deadline is not None:
+                remaining = min(timeout, trace.finishing_deadline - _monotonic())
+                if remaining <= 0:
+                    return False
+            self._settlement_waiters.setdefault(normalized, []).append(entry)
+        try:
+            await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
+            return True
+        except (TimeoutError, asyncio.TimeoutError):
+            return False
+        finally:
+            with self._lock:
+                waiters = self._settlement_waiters.get(normalized)
+                if waiters is not None:
+                    try:
+                        waiters.remove(entry)
+                    except ValueError:
+                        pass
+                    if not waiters:
+                        self._settlement_waiters.pop(normalized, None)
+
     def close_turn_admission(self, turn_id: str, *, settled_by: Optional[str]) -> None:
         """Latch the FSM boundary without discarding already-owned requests."""
 
         with self._lock:
             trace = self._traces.get(str(turn_id or "").strip())
-            if trace is None or trace.admission_closed:
+            if trace is None:
+                return
+            self._stamp_trace_finishing(trace)
+            if trace.admission_closed:
                 return
             trace.admission_closed = True
             had_recovery = bool(trace.recovery_requests)
@@ -2870,123 +2976,131 @@ class TurnCorrelationRegistry:
         if not normalized_turn_id:
             return
         self.close_turn_admission(normalized_turn_id, settled_by=settled_by)
-        with self._lock:
-            trace = self._traces.pop(normalized_turn_id, None)
-            scope_keys = self._turn_scopes.pop(normalized_turn_id, set())
-            poisoned = False
-            for key in scope_keys:
-                scope = self._scopes.get(key)
-                if scope is None:
-                    continue
-                poisoned = poisoned or scope.untracked_use
-                scope.active_turns.discard(normalized_turn_id)
-                scope.ambiguous_turns.discard(normalized_turn_id)
-                scope.prepared_routes.pop(normalized_turn_id, None)
-                scope.routing_conflicts.discard(normalized_turn_id)
-            if trace is None or trace.ambiguous or poisoned:
-                return
-
-            served = trace.served
-            terminal_error = trace.terminal_error
-            canceled_attempt = None
-            supply_state = None
-            terminal_history_committed = (
-                (
-                    trace.terminal_outcome is not None
-                    and trace.terminal_outcome.outcome != "canceled"
-                )
-                or trace.terminal_error is not None
-                or trace.served is not None
-            )
-            if settled_by in _USER_CANCELLATIONS and not terminal_history_committed:
-                outcome = "canceled"
-                canceled_attempt = (
-                    trace.pending_attempt.payload()
-                    if trace.pending_attempt is not None
-                    else None
-                )
-                served = None
-                terminal_error = None
-            elif settled_by in _USER_CANCELLATIONS:
-                logger.info(
-                    "Ignored stopped settlement after terminal Model Hub history was committed",
-                    extra={"turn_id": normalized_turn_id},
-                )
-                if trace.model_supply_state is not None:
-                    outcome = "no_candidate"
-                    served = None
-                    terminal_error = None
-                    supply_state = trace.model_supply_state
-                elif terminal_error is not None:
-                    outcome = "failed_terminal"
-                    served = None
-                elif served is not None:
-                    outcome = "served"
-                elif trace.failed_attempts:
-                    outcome = "exhausted"
-                else:
-                    return
-            elif trace.model_supply_state is not None:
-                outcome = "no_candidate"
-                served = None
-                terminal_error = None
-                supply_state = trace.model_supply_state
-            elif settled_by in {
-                SETTLED_BY_NO_TERMINAL_RESULT,
-                SETTLED_BY_BACKEND_REFRESH,
-            }:
-                interrupted_attempt = (
-                    trace.pending_attempt.payload()
-                    if trace.pending_attempt is not None
-                    else served
-                )
-                if terminal_error is None and interrupted_attempt is None:
-                    if not trace.failed_attempts:
+        waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
+        try:
+            with self._lock:
+                try:
+                    trace = self._traces.pop(normalized_turn_id, None)
+                    scope_keys = self._turn_scopes.pop(normalized_turn_id, set())
+                    poisoned = False
+                    for key in scope_keys:
+                        scope = self._scopes.get(key)
+                        if scope is None:
+                            continue
+                        poisoned = poisoned or scope.untracked_use
+                        scope.active_turns.discard(normalized_turn_id)
+                        scope.ambiguous_turns.discard(normalized_turn_id)
+                        scope.prepared_routes.pop(normalized_turn_id, None)
+                        scope.routing_conflicts.discard(normalized_turn_id)
+                    if trace is None or trace.ambiguous or poisoned:
                         return
-                    outcome = "exhausted"
-                else:
-                    outcome = "failed_terminal"
-                    served = None
-                    terminal_error = terminal_error or {
-                        **interrupted_attempt,
-                        "reason": "stream_interrupted",
-                        "stream_started": True,
-                    }
-            elif (
-                settled_by == SETTLED_BY_TERMINAL_RESULT
-                and trace.pending_attempt is not None
-                and trace.pending_attempt.channel == "native_cli"
-            ):
-                outcome = "served"
-                served = trace.pending_attempt.payload()
-                terminal_error = None
-            elif terminal_error is not None:
-                outcome = "failed_terminal"
-                served = None
-            elif served is not None:
-                outcome = "served"
-            elif trace.failed_attempts:
-                outcome = "exhausted"
-            else:
-                return
 
-            self.store.put(
-                {
-                    "contract_version": 23,
-                    "turn_id": normalized_turn_id,
-                    "ts": ts or _utc_now_iso(),
-                    "agent": trace.agent,
-                    "requested_model_id": trace.requested_model_id,
-                    "outcome": outcome,
-                    "failed_attempts": list(trace.failed_attempts),
-                    "served": served,
-                    "terminal_error": terminal_error,
-                    "canceled_attempt": canceled_attempt,
-                    "model_supply_state": supply_state,
-                    "blockers": (
-                        list(trace.blockers)
-                        if outcome == "no_candidate"
-                        else []
-                    ),
-                }
-            )
+                    served = trace.served
+                    terminal_error = trace.terminal_error
+                    canceled_attempt = None
+                    supply_state = None
+                    terminal_history_committed = (
+                        (
+                            trace.terminal_outcome is not None
+                            and trace.terminal_outcome.outcome != "canceled"
+                        )
+                        or trace.terminal_error is not None
+                        or trace.served is not None
+                    )
+                    if settled_by in _USER_CANCELLATIONS and not terminal_history_committed:
+                        outcome = "canceled"
+                        canceled_attempt = (
+                            trace.pending_attempt.payload()
+                            if trace.pending_attempt is not None
+                            else None
+                        )
+                        served = None
+                        terminal_error = None
+                    elif settled_by in _USER_CANCELLATIONS:
+                        logger.info(
+                            "Ignored stopped settlement after terminal Model Hub history was committed",
+                            extra={"turn_id": normalized_turn_id},
+                        )
+                        if trace.model_supply_state is not None:
+                            outcome = "no_candidate"
+                            served = None
+                            terminal_error = None
+                            supply_state = trace.model_supply_state
+                        elif terminal_error is not None:
+                            outcome = "failed_terminal"
+                            served = None
+                        elif served is not None:
+                            outcome = "served"
+                        elif trace.failed_attempts:
+                            outcome = "exhausted"
+                        else:
+                            return
+                    elif trace.model_supply_state is not None:
+                        outcome = "no_candidate"
+                        served = None
+                        terminal_error = None
+                        supply_state = trace.model_supply_state
+                    elif settled_by in {
+                        SETTLED_BY_NO_TERMINAL_RESULT,
+                        SETTLED_BY_BACKEND_REFRESH,
+                    }:
+                        interrupted_attempt = (
+                            trace.pending_attempt.payload()
+                            if trace.pending_attempt is not None
+                            else served
+                        )
+                        if terminal_error is None and interrupted_attempt is None:
+                            if not trace.failed_attempts:
+                                return
+                            outcome = "exhausted"
+                        else:
+                            outcome = "failed_terminal"
+                            served = None
+                            terminal_error = terminal_error or {
+                                **interrupted_attempt,
+                                "reason": "stream_interrupted",
+                                "stream_started": True,
+                            }
+                    elif (
+                        settled_by == SETTLED_BY_TERMINAL_RESULT
+                        and trace.pending_attempt is not None
+                        and trace.pending_attempt.channel == "native_cli"
+                    ):
+                        outcome = "served"
+                        served = trace.pending_attempt.payload()
+                        terminal_error = None
+                    elif terminal_error is not None:
+                        outcome = "failed_terminal"
+                        served = None
+                    elif served is not None:
+                        outcome = "served"
+                    elif trace.failed_attempts:
+                        outcome = "exhausted"
+                    else:
+                        return
+
+                    self.store.put(
+                        {
+                            "contract_version": 23,
+                            "turn_id": normalized_turn_id,
+                            "ts": ts or _utc_now_iso(),
+                            "agent": trace.agent,
+                            "requested_model_id": trace.requested_model_id,
+                            "outcome": outcome,
+                            "failed_attempts": list(trace.failed_attempts),
+                            "served": served,
+                            "terminal_error": terminal_error,
+                            "canceled_attempt": canceled_attempt,
+                            "model_supply_state": supply_state,
+                            "blockers": (
+                                list(trace.blockers)
+                                if outcome == "no_candidate"
+                                else []
+                            ),
+                        }
+                    )
+                finally:
+                    waiters = self._settlement_waiters.pop(normalized_turn_id, [])
+        finally:
+            if waiters:
+                self._wake_settlement_waiters(waiters)

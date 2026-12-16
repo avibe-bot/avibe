@@ -1564,6 +1564,35 @@ class SessionTurnManager:
             return token or None
         return None
 
+    def _mark_model_hub_turn_finishing(
+        self,
+        context_or_turn_id: "MessageContext | str | None",
+        *,
+        fallback_turn_id: Optional[str] = None,
+    ) -> None:
+        runtime = getattr(self.controller, "model_hub_runtime", None)
+        mark_finishing = getattr(runtime, "mark_turn_finishing", None)
+        if isinstance(context_or_turn_id, str):
+            turn_id = context_or_turn_id.strip()
+        else:
+            turn_id = str(
+                (getattr(context_or_turn_id, "platform_specific", None) or {}).get(
+                    "turn_token"
+                )
+                or fallback_turn_id
+                or ""
+            ).strip()
+        if not turn_id or not callable(mark_finishing):
+            return
+        try:
+            mark_finishing(turn_id)
+        except Exception:
+            logger.debug(
+                "Model Hub finishing mark failed for turn=%s",
+                turn_id,
+                exc_info=True,
+            )
+
     def _settle_model_hub_turn(
         self,
         context: "MessageContext",
@@ -12654,6 +12683,9 @@ class SessionTurnManager:
                     entry = self.in_flight.get(session_id)
                     if entry is not None and entry.task is asyncio.current_task():
                         entry.finishing = True
+                    self._mark_model_hub_turn_finishing(
+                        context, fallback_turn_id=logical_turn_id
+                    )
                     await self._join_pending_native_start(logical_turn_id)
                     await self._join_terminal_cleanup(logical_turn_id)
                     durable_terminal_result: dict[str, Any] = {}
@@ -14333,6 +14365,7 @@ class SessionTurnManager:
             if current is not None and current.logical_turn_id == logical_turn_id:
                 current.finishing = True
                 current.terminal_is_error = current.terminal_is_error or is_error
+                self._mark_model_hub_turn_finishing(logical_turn_id)
             sink = None
             try:
                 sink = self.get_turn_sink(resolve_turn_sink_key(self.controller, context))
@@ -14412,6 +14445,7 @@ class SessionTurnManager:
             and current.logical_turn_id == logical_turn_id
             and not current.task.done()
         ):
+            self._mark_model_hub_turn_finishing(logical_turn_id)
             try:
                 asyncio.get_running_loop()
             except RuntimeError:

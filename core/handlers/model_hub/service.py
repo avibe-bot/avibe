@@ -240,6 +240,7 @@ from .provenance import (
     ExactHopBlocker,
     HopOrigin,
     ServedHopHeaderTooLarge,
+    TurnCorrelationRegistry,
     TurnOutcomeProjectionInput,
     TurnUpstreamFailure,
     exact_hop_blockers,
@@ -937,6 +938,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         adapter: EngineAdapter,
         events: BoundedEventLog,
         provenance: Optional[BoundedProvenanceStore] = None,
+        correlation: Optional[TurnCorrelationRegistry] = None,
         usage: Optional[BoundedUsageLedger] = None,
         native_oauth_adapter: Optional[NativeOAuthAdapter] = None,
         oauth_flows: Optional[OAuthFlowRegistry] = None,
@@ -978,6 +980,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.provenance = provenance or BoundedProvenanceStore(
             paths.get_state_dir() / "model_hub_turn_provenance.json"
         )
+        self.correlation: Optional[TurnCorrelationRegistry] = correlation
         self.usage = usage or BoundedUsageLedger(
             paths.get_state_dir() / "model_hub_usage.json",
             now=now,
