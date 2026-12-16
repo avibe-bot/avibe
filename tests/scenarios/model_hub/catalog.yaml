@@ -1379,7 +1379,9 @@ scenarios:
     status: covered
     kind: timeout_cancel
     layer: contract
-    test: tests/test_model_hub_retry_lifecycle.py::test_a_silent_engine_stream_is_cancelled_and_retried_at_its_idle_bound
+    test:
+      - tests/test_model_hub_retry_lifecycle.py::test_a_silent_engine_stream_is_cancelled_and_retried_at_its_idle_bound
+      - tests/test_vibey_agent.py::test_vibey_continues_a_silent_gemini_stream_once_after_thinking
   - id: MH-RUNTIME-014
     name: >-
       An engine that no longer runs the config Avibe launched it with (it refuses Avibe's credentials, serves no
