@@ -142,10 +142,10 @@ const designFrames: FrameSpec[] = frames([
       ]} />
     )),
   },
-  // 8b. A DM user who is not an admin, just bound (owner, 12-16 12:01, 「私聊也默认绑伙伴」): routed to the main
-  //     Bot by default; the sentence says what the Bot does for this one person (clause A, for one).
+  // 8b. PROPOSED, not approved: a DM user who is not an admin, just bound, routed to the main Bot by default
+  //     (12-16 12:01). Whoever holds a bind code redeems it, so a narrower default (admins only) is with the owner; the sentence says what the Bot does for this one person (clause A, for one).
   {
-    ...D, name: 'dm-just-bound', title: '私聊 · 刚绑定的一位用户（不是管理员）：默认绑到主伙伴',
+    ...D, status: 'proposed', name: 'dm-just-bound', title: '私聊 · 刚绑定的一位用户（不是管理员）：默认绑到主伙伴（待主人定：也可能只有管理员默认绑伙伴）',
     route: '/settings/platforms/users',
     render: settingsPage('platforms/users', (
       <UsersPage rows={[
