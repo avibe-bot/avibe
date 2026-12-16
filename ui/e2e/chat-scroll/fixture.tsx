@@ -15,11 +15,20 @@
 // take long to render when they land, 1), msg (opens the chat at that message, as
 // a link to it does), failThumb=1 (registers a failing thumbnail override at
 // `/api/media/<token>/thumb` alongside `/api/media/<token>`).
+// harnessTail (the newest N rows are Harness inputs), entry=inbox (start on the Inbox page; the
+// lab chat's card is there, `cardLag` rows behind the newest message), running=1 (a turn is
+// running at the start), liveBootstrap=1 (the bootstrap holds the newest rows of `history` as it is
+// now), showPage=1 (the lab chat's remembered view is its Show Page), unread, aroundDelay.
+// `window.__realRows` (set by an init script before the page loads) replaces the generated
+// conversation with rows read from a real Session's table.
 import '../../design/shell/storage';
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { useNavigate } from 'react-router-dom';
+import { Route, Routes, useNavigate } from 'react-router-dom';
+import { AppShell } from '@/components/AppShell';
+import { ChatPage } from '@/components/workbench/ChatPage';
+import { InboxPage } from '@/components/workbench/InboxPage';
 
 import '../../src/i18n';
 import '../../src/index.css';
@@ -53,8 +62,31 @@ const longReply = params.get('longReply') === '1';
 const shortReplies = params.get('short') === '1';
 const viewerMode = params.get('viewer') === '1';
 const failThumb = params.get('failThumb') === '1';
+const showPageOpen = params.get('showPage') === '1';
+const entryInbox = params.get('entry') === 'inbox';
+const cardLag = Math.max(0, Number(params.get('cardLag') ?? 0));
+const liveBootstrap = params.get('liveBootstrap') === '1';
+const harnessTail = Math.max(0, Number(params.get('harnessTail') ?? 0));
 
-const history = conversation(count).map((message, index, all) => {
+const realRows = (window as unknown as { __realRows?: Array<Record<string, string | null>> }).__realRows;
+const parseJson = (raw: string | null | undefined) => { try { return raw ? JSON.parse(raw) : {}; } catch { return {}; } };
+const history = (realRows ? realRows.map((r) => ({
+  id: r.id, scope_id: r.scope_id, session_id: LAB_SESSION_ID, platform: r.platform, author: r.author, type: r.type, source: r.source,
+  author_id: r.author_id, author_name: r.author_name, native_message_id: r.native_message_id, parent_native_message_id: null,
+  text: r.content_text ?? '', content: parseJson(r.content_json), metadata: parseJson(r.metadata_json),
+  created_at: r.created_at, updated_at: r.updated_at, delivered_at: r.delivered_at, read_at: r.read_at,
+}) as unknown as WorkbenchMessage) : conversation(count)).map((message, index, all) => {
+  if (harnessTail > 0 && index >= all.length - harnessTail) {
+    return {
+      ...message,
+      author: 'harness' as const,
+      type: 'harness',
+      source: 'harness',
+      author_id: null,
+      author_name: 'watch',
+      text: `Watch fired ${index}: nothing new.`,
+    } as WorkbenchMessage;
+  }
   const text = images ? message.text : message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)');
   if (shortReplies) {
     return {
@@ -98,10 +130,10 @@ const secondHistory = conversation(Math.min(count, 120)).map((message, index) =>
     : message.text.replace(/!\[[^\]]*\]\([^)]*\)/g, '(chart)'),
 }));
 const secondTail = secondHistory.slice(-PAGE);
-const latest = history[history.length - 1];
+const latest = (() => { let i = history.length - 1 - cardLag; while (i > 0 && history[i].author !== 'agent') i -= 1; return history[Math.max(0, i)]; })();
 const fixtures = chatFixtures({
   session: { id: LAB_SESSION_ID, title: 'Scroll lab' },
-  extra: inbox ? {
+  extra: (inbox || entryInbox) ? {
     projects: demoProjects,
     inboxSessions: [{
       session_id: LAB_SESSION_ID,
@@ -170,6 +202,8 @@ responses[`/api/show-pages/${SECOND_SESSION_ID}/access`] = secondResponses[`/api
 for (const [k, v] of Object.entries(secondResponses)) {
   if (k.startsWith('/api/media/')) responses[k] = v;
 }
+responses[`/api/show-pages/${LAB_SESSION_ID}/ensure`] = { ok: true, existed: true, visibility: 'private' };
+if (showPageOpen) window.localStorage.setItem('avibe.chat.show-page-sessions.v1', JSON.stringify([LAB_SESSION_ID]));
 designNetwork.setResponses(responses);
 
 // The turn as the server has it: what `/turn-state` and the bootstrap report always agree with the turn
@@ -181,7 +215,7 @@ function setTurnState(running: boolean) {
   responses[`${base}/turn-state`] = state;
   responses[`${base}/bootstrap`] = { ...(responses[`${base}/bootstrap`] as Record<string, unknown>), turn_state: state };
 }
-setTurnState(false);
+setTurnState(params.get('running') === '1');
 /** How often the page has asked for `/turn-state` (each reconciliation asks once). */
 let turnStateReads = 0;
 
@@ -195,8 +229,10 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === `${base}/bootstrap`) {
     const basePayload = responses[`${base}/bootstrap`] as Record<string, unknown>;
+    const liveTail = liveBootstrap ? history.slice(-PAGE) : null;
     return json({
       ...basePayload,
+      ...(liveTail ? { messages: liveTail, next_before_id: history.length > PAGE ? liveTail[0].id : null } : {}),
       unread_count: viewerMode ? 0 : serverUnreadCount,
       first_unread_message_id: viewerMode ? null : serverFirstUnreadId,
     });
@@ -447,10 +483,18 @@ function LiveInboxBridge({ children }: { children: ReactNode }) {
   return <WorkbenchInboxContext.Provider value={value}>{children}</WorkbenchInboxContext.Provider>;
 }
 
-const Phone = chatPhone;
+const InboxPhone = () => (
+  <Routes>
+    <Route element={<AppShell />}>
+      <Route path="/inbox" element={<InboxPage onOpenSearch={() => undefined} />} />
+      <Route path="/chat/:sessionId" element={<ChatPage />} />
+    </Route>
+  </Routes>
+);
+const Phone = entryInbox ? InboxPhone : chatPhone;
 createRoot(document.getElementById('root')!).render(
   <div className="h-dvh">
-    <DesignShell fixtures={fixtures} route={`/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}>
+    <DesignShell fixtures={fixtures} route={entryInbox ? '/inbox' : `/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}>
       <LiveInboxBridge>
         <NavigationBridge />
         <Phone />

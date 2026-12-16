@@ -14,6 +14,7 @@ def _make_db(tmp_path):
     conn = sqlite3.connect(db)
     conn.execute("create table vault_secrets (id text, name text, ciphertext text)")
     conn.execute("insert into vault_secrets values ('1', 'OPENAI_API_KEY', 'ciphered')")
+    conn.execute("create table auth_codes (code text primary key)")
     conn.execute("create table configured_assistants (id text, command text)")
     conn.execute("insert into configured_assistants values ('fixture', 'local-test --private-arg')")
     conn.execute("create table vault_audit (id text, event text)")
@@ -27,6 +28,7 @@ def _make_db(tmp_path):
 
 
 @pytest.mark.parametrize("query", [
+    "select * from auth_codes",
     "select id, command from configured_assistants",
     "select * from vault_secrets",
     "select * from vault_audit_access_snapshots",

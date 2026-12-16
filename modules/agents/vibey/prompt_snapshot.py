@@ -215,6 +215,12 @@ def component_tier(before: Component | None, after: Component | None) -> int:
     if (before is not None and after is not None and component.id in COMPONENT_TIERS
             and before.contract_revision != after.contract_revision):
         return 1
+    # A warm 3.2.13 prefix can still advertise the retired built-in after startup
+    # replaced the live catalog. Refresh before the next request, not at the tier-2 deadline.
+    if before is not None and before.id == "skills-catalog":
+        for row in before.content.splitlines():
+            if row.startswith("- use-source-filter-hooks: ") and (after is None or row not in after.content.splitlines()):
+                return 1
     if component.id in OPTIONAL_MODULES and (before is None or after is None):
         return 2
     return COMPONENT_TIERS.get(component.id, 2)

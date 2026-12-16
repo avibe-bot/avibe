@@ -122,6 +122,7 @@ export type EmailEntryViewProps = {
   onSwitchMode: (mode: EmailMode) => void;
   onForgot: () => void;
   onUseCode: () => void;
+  resuming?: boolean;
   emailFieldRef?: RefObject<HTMLInputElement | null>;
   passwordFieldRef?: RefObject<HTMLInputElement | null>;
 };
@@ -148,6 +149,7 @@ export function EmailEntryView({
   onSwitchMode,
   onForgot,
   onUseCode,
+  resuming = false,
   emailFieldRef,
   passwordFieldRef,
 }: EmailEntryViewProps) {
@@ -171,7 +173,7 @@ export function EmailEntryView({
   };
 
   return (
-    <SignInFrame back={{ disabled: locked, onBack: passwordMode ? () => onSwitchMode('code') : onBack }}>
+    <SignInFrame back={{ disabled: locked, onBack: passwordMode && !resuming ? () => onSwitchMode('code') : onBack }}>
       <div className="flex flex-col items-center pt-8 pb-6">
         <img src={mailMascot} alt="" className="mb-5 size-28 object-contain" />
         <h1 className="text-center text-3xl font-semibold leading-tight">
@@ -245,7 +247,7 @@ export function EmailEntryView({
                   type="button"
                   variant="link"
                   size="compact"
-                  disabled={locked}
+                  disabled={locked || resuming}
                   className="h-auto px-0 text-sm text-muted underline"
                   onClick={onForgot}
                 >
@@ -264,7 +266,7 @@ export function EmailEntryView({
                   spellCheck={false}
                   enterKeyHint="go"
                   value={password}
-                  disabled={locked}
+                  disabled={locked || resuming}
                   aria-invalid={wrong || undefined}
                   aria-describedby="mobile-login-password-feedback"
                   className={cn(
@@ -299,8 +301,8 @@ export function EmailEntryView({
           <div className="flex flex-col gap-3">
             {passwordMode ? (
               <div aria-busy={signingIn}>
-                <Primary type="submit" disabled={locked || password.length === 0 || retryIn > 0}>
-                  {signingIn
+                <Primary type="submit" disabled={locked || (!resuming && (password.length === 0 || retryIn > 0))}>
+                  {resuming ? t('common.retry') : signingIn
                     ? t('mobileApp.password.signingIn')
                     : retryIn > 0
                       ? t('mobileApp.password.retryIn', { count: retryIn })
@@ -322,7 +324,7 @@ export function EmailEntryView({
               type="button"
               variant="link"
               size="compact"
-              disabled={locked}
+              disabled={locked || resuming}
               className={cn(alternative, 'gap-2 self-center')}
               onClick={() => onSwitchMode(passwordMode ? 'code' : 'password')}
             >
@@ -376,6 +378,7 @@ export function EmailEntry({
   onPasswordEdit,
   onForgot,
   onUseCode,
+  onResume,
 }: {
   mode: EmailMode;
   email: string;
@@ -392,11 +395,13 @@ export function EmailEntry({
   onPasswordEdit: () => void;
   onForgot: () => void;
   onUseCode: () => void;
+  onResume?: () => void;
 }) {
   const emailField = useRef<HTMLInputElement>(null);
   const passwordField = useRef<HTMLInputElement>(null);
   const [password, setPassword] = useState('');
   const [shown, setShown] = useState(false);
+  const resuming = onResume !== undefined;
 
   // Entering password mode focuses the field the person needs next.
   useEffect(() => {
@@ -424,6 +429,7 @@ export function EmailEntry({
       cooldown={cooldown}
       errorKey={errorKey}
       retryIn={retryIn}
+      resuming={resuming}
       onBack={onBack}
       onEmailChange={onEmailChange}
       onPasswordChange={(value) => {
@@ -432,7 +438,8 @@ export function EmailEntry({
       }}
       onToggleShown={() => setShown((value) => !value)}
       onSubmit={() => {
-        if (mode === 'password') onSignIn(password);
+        if (onResume) onResume();
+        else if (mode === 'password') onSignIn(password);
         else onSubmit();
       }}
       onSwitchMode={switchMode}
@@ -554,6 +561,7 @@ export function CodeEntry({
   onBack,
   onCodeChange,
   onVerify,
+  onResume,
   onResend,
   verifyLabel,
   invalidText,
@@ -570,6 +578,7 @@ export function CodeEntry({
   onBack?: () => void;
   onCodeChange: (value: string) => void;
   onVerify: () => void;
+  onResume?: () => void;
   /** Absent where one code is all a step may send (a binding's verification). */
   onResend?: () => void;
   /** The primary action where it is not a sign-in (a binding's verification). */
@@ -600,7 +609,7 @@ export function CodeEntry({
             className="mt-1 px-0 text-muted underline"
             onClick={onBack}
           >
-            {t('mobileApp.code.changeEmail')}
+            {t(onResume ? 'mobileApp.twoFactor.differentAccount' : 'mobileApp.code.changeEmail')}
           </Button>
         ) : null}
       </div>
@@ -610,7 +619,7 @@ export function CodeEntry({
           code={code}
           label={t('mobileApp.code.label')}
           invalid={Boolean(invalidText) || errorKey === 'mobileApp.code.invalid'}
-          busy={locked}
+          busy={locked || !!onResume}
           onChange={onCodeChange}
           onFocus={revealCodeActions}
         />
@@ -628,10 +637,10 @@ export function CodeEntry({
         </div>
         <div className="mt-5" aria-busy={busy === 'verify'}>
           <Primary
-            disabled={locked || providerCooldownActive || code.length !== 6}
-            onClick={onVerify}
+            disabled={locked || (!onResume && (providerCooldownActive || code.length !== 6))}
+            onClick={onResume ?? onVerify}
           >
-            {busy === 'verify'
+            {onResume ? t('common.retry') : busy === 'verify'
               ? t('mobileApp.code.verifying')
               : providerCooldownActive
                 ? t('mobileApp.email.sendIn', { count: cooldown })
@@ -646,7 +655,7 @@ export function CodeEntry({
             type="button"
             variant="link"
             size="compact"
-            disabled={locked || cooldown > 0}
+            disabled={locked || !!onResume || cooldown > 0}
             className={alternative}
             onClick={onResend}
           >
@@ -677,6 +686,7 @@ export function SecondFactor({
   onStep,
   onCodeChange,
   onVerify,
+  onResume,
   onPasskey,
   onOpenSecurity,
   onSetupDone,
@@ -692,6 +702,7 @@ export function SecondFactor({
   onStep: (step: SecondFactorStep) => void;
   onCodeChange: (value: string) => void;
   onVerify: () => void;
+  onResume?: () => void;
   onPasskey: () => void;
   onOpenSecurity?: () => void;
   onSetupDone?: () => void;
@@ -699,9 +710,11 @@ export function SecondFactor({
   onDifferentAccount?: () => void;
 }) {
   const { t } = useTranslation();
-  const desktop = useSignInPlatform() === 'desktop';
+  const platform = useSignInPlatform();
+  const desktop = platform === 'desktop';
+  const android = platform === 'android';
   const { codeActionRegion, revealCodeActions } = useCodeActionReveal<HTMLFormElement>();
-  const hasPasskey = session.methods.includes('passkey');
+  const hasPasskey = !android && session.methods.includes('passkey');
   const hasTotp = session.methods.includes('totp');
   const setup = step === 'setup';
   const usePasskeyInstead = { step: 'passkey', label: t('mobileApp.twoFactor.usePasskeyInstead') } as const;
@@ -726,18 +739,18 @@ export function SecondFactor({
   );
   const verify = (ready: boolean) => (
     <div className="mt-5" aria-busy={busy === 'verify'}>
-      <Primary type="submit" disabled={locked || !ready}>
-        {busy === 'verify' ? t('mobileApp.twoFactor.verifying') : t('mobileApp.twoFactor.verify')}
+      <Primary type="submit" disabled={locked || (!onResume && !ready)}>
+        {onResume ? t('common.retry') : busy === 'verify' ? t('mobileApp.twoFactor.verifying') : t('mobileApp.twoFactor.verify')}
       </Primary>
     </div>
   );
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    onVerify();
+    (onResume ?? onVerify)();
   };
 
   return (
-    <SignInFrame>
+    <SignInFrame back={android && onDifferentAccount ? { disabled: locked, onBack: onDifferentAccount } : undefined}>
       <div className="flex flex-col items-center pt-8 pb-6">
         <PageMark>
           <ShieldCheck className="size-7 text-mint-ink" />
@@ -785,7 +798,7 @@ export function SecondFactor({
             hasHint
             label={t('mobileApp.twoFactor.totpLabel')}
             invalid={errorKey === 'mobileApp.twoFactor.codeInvalid'}
-            busy={locked}
+            busy={locked || !!onResume}
             onChange={onCodeChange}
             onFocus={revealCodeActions}
           />
@@ -798,6 +811,9 @@ export function SecondFactor({
       ) : null}
       {step === 'recovery' ? (
         <form onSubmit={submit}>
+          {android && !hasTotp && session.methods.includes('passkey') ? (
+            <p className="mb-4 text-sm leading-6 text-muted">{t('mobileApp.twoFactor.androidPasskeyOnly')}</p>
+          ) : null}
           <div className={cn(raised, 'flex flex-col gap-3')}>
             <Label htmlFor="mobile-recovery-code">{t('mobileApp.twoFactor.recoveryLabel')}</Label>
             <Input
@@ -808,7 +824,7 @@ export function SecondFactor({
               spellCheck={false}
               value={code}
               placeholder={t('mobileApp.twoFactor.recoveryPlaceholder')}
-              disabled={locked}
+              disabled={locked || !!onResume}
               aria-invalid={errorKey === 'mobileApp.twoFactor.recoveryInvalid' || undefined}
               aria-describedby="mobile-login-code-hint mobile-login-code-feedback"
               className="h-14 rounded-2xl px-4 text-base tracking-wide"
@@ -825,20 +841,22 @@ export function SecondFactor({
       {setup ? (
         <>
           <div className={cn(raised, 'text-sm leading-7 text-muted')}>
-            {t('mobileApp.twoFactor.setupBody')}
+            {t(android ? 'mobileApp.twoFactor.androidSetupBody' : 'mobileApp.twoFactor.setupBody')}
           </div>
           <div className="mt-5 flex flex-col gap-3">
-            <Button
-              type="button"
-              variant="brand"
-              size="lg"
-              disabled={locked}
-              className="w-full gap-2 rounded-full"
-              onClick={onOpenSecurity}
-            >
-              <ExternalLink className="size-4" />
-              {t('mobileApp.twoFactor.openSecurity')}
-            </Button>
+            {!android ? (
+              <Button
+                type="button"
+                variant="brand"
+                size="lg"
+                disabled={locked}
+                className="w-full gap-2 rounded-full"
+                onClick={onOpenSecurity}
+              >
+                <ExternalLink className="size-4" />
+                {t('mobileApp.twoFactor.openSecurity')}
+              </Button>
+            ) : null}
             <Button
               type="button"
               variant="outline"
@@ -862,7 +880,7 @@ export function SecondFactor({
               type="button"
               variant="link"
               size="compact"
-              disabled={locked}
+              disabled={locked || !!onResume}
               className={alternative}
               onClick={() => onStep(option.step)}
             >
@@ -914,7 +932,7 @@ export function ForgotPassword({
   onOpenSecurity: () => void;
 }) {
   const { t } = useTranslation();
-  const desktop = useSignInPlatform() === 'desktop';
+  const safari = useSignInPlatform() === 'ios';
   return (
     <SignInFrame back={{ disabled: locked, onBack: onBack }}>
       <div className="flex flex-col items-center pt-8 pb-6">
@@ -955,7 +973,7 @@ export function ForgotPassword({
       <section className={cn(raised, 'mt-4 flex flex-col gap-4')}>
         <div>
           <h2 className="text-base font-semibold">{t('mobileApp.password.newPasswordTitle')}</h2>
-          <p className="mt-2 text-sm leading-6 text-muted">{t(desktop ? 'signIn.desktop.newPasswordBody' : 'mobileApp.password.newPasswordBody')}</p>
+          <p className="mt-2 text-sm leading-6 text-muted">{t(safari ? 'mobileApp.password.newPasswordBody' : 'signIn.desktop.newPasswordBody')}</p>
         </div>
         <Button
           type="button"
@@ -966,7 +984,7 @@ export function ForgotPassword({
           onClick={onOpenSecurity}
         >
           <ExternalLink className="size-4 shrink-0" />
-          {t(desktop ? 'signIn.desktop.openInBrowser' : 'mobileApp.password.openInSafari')}
+          {t(safari ? 'mobileApp.password.openInSafari' : 'signIn.desktop.openInBrowser')}
         </Button>
       </section>
     </SignInFrame>
@@ -984,17 +1002,19 @@ export function WeakPasswordNotice({
   locked,
   onContinue,
   onOpenSecurity,
+  onBack,
 }: {
   email: string;
   reasons: WeakPasswordReason[];
   locked: boolean;
   onContinue: () => void;
   onOpenSecurity: () => void;
+  onBack?: () => void;
 }) {
   const { t } = useTranslation();
-  const desktop = useSignInPlatform() === 'desktop';
+  const safari = useSignInPlatform() === 'ios';
   return (
-    <SignInFrame>
+    <SignInFrame back={onBack ? { disabled: locked, onBack } : undefined}>
       <div className="flex flex-1 flex-col items-center justify-center py-10 text-center">
         <PageMark warn>
           <AlertTriangle className="size-7 text-gold-ink" />
@@ -1020,7 +1040,7 @@ export function WeakPasswordNotice({
             onClick={onOpenSecurity}
           >
             <ExternalLink className="size-4 shrink-0" />
-            {t(desktop ? 'signIn.desktop.changeInBrowser' : 'mobileApp.password.changeInSafari')}
+            {t(safari ? 'mobileApp.password.changeInSafari' : 'signIn.desktop.changeInBrowser')}
           </Button>
         </div>
       </div>

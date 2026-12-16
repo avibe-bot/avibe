@@ -380,10 +380,19 @@ jobs:
         working-directory: ui
         run: |
           npm ci
-          # Overlap single-threaded theme validation (1 vCPU) with serial typechecks
-          # and dev-event-proxy (at most one `tsc` at a time), then give `lint` and
-          # `typecheck:e2e` exclusive access to all 4 vCPUs.
+          # Overlap independent read-only static checks across the 4-vCPU / 16 GB
+          # runner: run `lint` and single-threaded `validate:theme` in background
+          # while serial `tsc` and proxy checks run in foreground (at most one
+          # `tsc` wave / <= 2 `tsc` processes at a time, peak RSS well below 16 GB).
+          lint_log=""
+          theme_log=""
+          trap 'rm -f "$lint_log" "$theme_log"' EXIT
+          lint_log="$(mktemp)"
           theme_log="$(mktemp)"
+          (
+            npm run lint
+          ) >"$lint_log" 2>&1 &
+          lint_pid=$!
           (
             npm run validate:theme
           ) >"$theme_log" 2>&1 &
@@ -396,15 +405,18 @@ jobs:
           if [ "$tc_status" -eq 0 ]; then
             npm run test:dev-event-proxy || tc_status=$?
           fi
+          if [ "$tc_status" -eq 0 ]; then
+            npm run typecheck:e2e || tc_status=$?
+          fi
           theme_status=0
           wait "$theme_pid" || theme_status=$?
+          lint_status=0
+          wait "$lint_pid" || lint_status=$?
           cat "$theme_log"
-          rm -f "$theme_log"
-          if [ "$theme_status" -ne 0 ] || [ "$tc_status" -ne 0 ]; then
+          cat "$lint_log"
+          if [ "$theme_status" -ne 0 ] || [ "$lint_status" -ne 0 ] || [ "$tc_status" -ne 0 ]; then
             exit 1
           fi
-          npm run lint
-          npm run typecheck:e2e
       - name: Validate desktop bootstrap build
         if: needs.changes.outputs.desktop_bootstrap == 'run'
         working-directory: desktop
@@ -1075,6 +1087,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Fetch pinned released caller source (not a candidate rehearsal)
         run: git fetch --no-tags --depth=1 origin ea402b8bc3ab5f7f29cc85b28f22aed17544cc2d
+      # windows-11-arm preinstalls arm64 Python only; cache the clean emulated
+      # x64 3.12 toolcache before pip/uv mutates site-packages so setup-python
+      # hits local cache instead of re-downloading and copying ~5,000 files.
+      - name: Restore Windows Arm x64 Python 3.12 toolcache
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.python_arch == 'x64'
+        id: python_toolcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.*/x64
+            ${{ runner.tool_cache }}/Python/3.12.*/x64.complete
+          key: ${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: python
         with:
@@ -1086,18 +1110,31 @@ jobs:
         with:
           python-version: "3.12"
           architecture: ${{ matrix.python_arch }}
-      - name: Cache locked dependency downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: ${{ env.UV_CACHE_DIR }}
-          key: ${{ runner.os }}-${{ runner.arch }}-lifecycle-uv-0.13.7-py3.12-${{ matrix.python_arch }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
-      - name: Require requested interpreter and install locked test dependencies
+      - name: Require requested interpreter
         shell: bash
         env:
           SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
         run: |
           test -n "$SETUP_PYTHON"
           "$SETUP_PYTHON" -c 'import os, sys, sysconfig; assert sys.version_info[:2] == (3, 12); assert os.name != "nt" or sysconfig.get_platform() == "win-amd64"'
+      - name: Save Windows Arm x64 Python 3.12 toolcache
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && matrix.python_arch == 'x64' && steps.python_toolcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.*/x64
+            ${{ runner.tool_cache }}/Python/3.12.*/x64.complete
+          key: ${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1
+      - name: Cache locked dependency downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ env.UV_CACHE_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-lifecycle-uv-0.13.7-py3.12-${{ matrix.python_arch }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+      - name: Install locked test dependencies
+        shell: bash
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
           "$SETUP_PYTHON" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
           mkdir -p ui/dist
           printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
@@ -1821,6 +1858,19 @@ jobs:
           name: vibe-wheel-linux
           path: dist
 
+      # windows-11-arm preinstalls arm64 Python only; restore/save only the
+      # pristine x64 3.12 toolcache (after interpreter verification and before
+      # pip/uv mutates site-packages).
+      - name: Restore Windows Arm x64 Python 3.12 toolcache
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        id: python_toolcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.*/x64
+            ${{ runner.tool_cache }}/Python/3.12.*/x64.complete
+          key: ${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: python
         with:
@@ -1854,6 +1904,15 @@ jobs:
           }
           Write-Host "Python $build at $env:SETUP_PYTHON"
           "AVIBE_CI_PYTHON=$env:SETUP_PYTHON" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Save Windows Arm x64 Python 3.12 toolcache
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && steps.python_toolcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.*/x64
+            ${{ runner.tool_cache }}/Python/3.12.*/x64.complete
+          key: ${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1
 
       # uv keeps its cache in %LOCALAPPDATA% on Windows; point it at the
       # shared ~/.cache/uv key populated by windows-agent on both x64 and Arm.
@@ -2123,10 +2182,54 @@ jobs:
           New-Item -ItemType Directory -Force ui/dist | Out-Null
           Set-Content -Path ui/dist/index.html -Value '<!doctype html><html><body></body></html>'
 
+      # windows-11-arm preinstalls arm64 Python only; restore/save only the
+      # pristine x64 3.12 toolcache before pip/uv mutates site-packages.
+      - name: Restore Windows Arm x64 Python 3.12 toolcache
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        id: python_toolcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.*/x64
+            ${{ runner.tool_cache }}/Python/3.12.*/x64.complete
+          key: ${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        id: python
         with:
           python-version: "3.12"
           architecture: x64
+
+      - name: Set up Python again if the first attempt installed nothing
+        if: steps.python.outputs.python-path == ''
+        id: python_retry
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Require the requested Python
+        shell: pwsh
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+        run: |
+          if (-not $env:SETUP_PYTHON) {
+            throw "setup-python reported no interpreter in two attempts"
+          }
+          $build = & $env:SETUP_PYTHON -c "import sys, sysconfig; print('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sysconfig.get_platform()))"
+          if ($LASTEXITCODE -ne 0 -or $build -ne "3.12 win-amd64") {
+            throw "This job needs Python 3.12 win-amd64; $env:SETUP_PYTHON is '$build'"
+          }
+          Write-Host "Python $build at $env:SETUP_PYTHON"
+
+      - name: Save Windows Arm x64 Python 3.12 toolcache
+        if: runner.os == 'Windows' && runner.arch == 'ARM64' && steps.python_toolcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.*/x64
+            ${{ runner.tool_cache }}/Python/3.12.*/x64.complete
+          key: ${{ runner.os }}-${{ runner.arch }}-python-toolcache-3.12-x64-v1
 
       - name: Install pinned uv
         run: |

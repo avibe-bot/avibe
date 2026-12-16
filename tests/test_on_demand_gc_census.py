@@ -292,3 +292,96 @@ def test_internal_diagnostics_gc_census_now_endpoint(monkeypatch) -> None:
                 watchdog._census_lock.release()
 
     asyncio.run(run())
+
+
+def test_on_demand_census_under_gc_freeze_attributes_post_freeze_objects_and_reports_sqlite_pools(
+    caplog, monkeypatch, tmp_path
+) -> None:
+    """On-demand census works after gc.freeze(), includes sqlite_pools integers, and stays privacy-safe."""
+    import gc
+
+    from sqlalchemy import create_engine
+
+    from storage import db as sqlite_db
+
+    caplog.set_level(logging.WARNING, logger="core.loop_watchdog")
+    db_path = tmp_path / "private_secret_state.sqlite"
+    engine = create_engine(f"sqlite:///{db_path}", pool_size=2, max_overflow=2)
+    monkeypatch.setattr(sqlite_db, "_cached_engines", {(db_path, False, False, False): engine})
+
+    ctrl = SimpleNamespace()
+    frozen_disp_map: dict[str, object] = {"warm": [0]}
+    frozen_turns_list: list[object] = []
+    ctrl.message_dispatcher = SimpleNamespace(controller=ctrl, items=frozen_disp_map)
+    ctrl.session_turns = SimpleNamespace(controller=ctrl, entries=frozen_turns_list)
+
+    watchdog = EventLoopWatchdog(SimpleNamespace())
+    watchdog._freeze_state = "frozen"
+
+    try:
+        with engine.connect():
+            pass
+
+        gc.collect()
+        gc.freeze()
+        try:
+            post_disp = [10, 20]
+            post_turn = [30, 40]
+            frozen_disp_map["post"] = post_disp
+            frozen_turns_list.append(post_turn)
+
+            result = watchdog.sample_census_now(ctrl, cooldown_seconds=0.0)
+            assert result["ok"] is True
+            report = result["report"]
+            assert report["freeze_state"] == "frozen"
+            assert report["owners"]["dispatcher"] == 1
+            assert report["owners"]["turns"] == 1
+            assert report["covered"] == 2
+            assert report["covered"] <= report["total"]
+            assert report["unattributed"] == report["total"] - report["covered"]
+            assert report["sqlite_pools"] == {
+                "cached_engines": 1,
+                "writable_engines": 1,
+                "readonly_engines": 0,
+                "pool_size": 2,
+                "checkedin": 1,
+                "checkedout": 0,
+                "overflow": 0,
+            }
+
+            census_logs = [
+                record.getMessage()
+                for record in caplog.records
+                if record.name == "core.loop_watchdog" and record.getMessage().startswith("GC census: ")
+            ]
+            assert len(census_logs) == 1
+            logged = json.loads(census_logs[0].removeprefix("GC census: "))
+            assert logged == json.loads(json.dumps(report))
+            serialized = json.dumps(result)
+            for forbidden in ("private_secret_state", str(tmp_path)):
+                assert forbidden not in serialized
+                assert forbidden not in census_logs[0]
+
+            # When _cached_engine_lock is held on another thread, census degrades sqlite_pools to None.
+            locked = threading.Event()
+            release = threading.Event()
+
+            def hold_lock() -> None:
+                with sqlite_db._cached_engine_lock:
+                    locked.set()
+                    release.wait(timeout=5.0)
+
+            holder = threading.Thread(target=hold_lock)
+            holder.start()
+            try:
+                assert locked.wait(timeout=5.0)
+                busy_result = watchdog.sample_census_now(ctrl, cooldown_seconds=0.0)
+                assert busy_result["ok"] is True
+                assert busy_result["report"]["sqlite_pools"] is None
+            finally:
+                release.set()
+                holder.join(timeout=5.0)
+        finally:
+            gc.unfreeze()
+    finally:
+        engine.dispose()

@@ -12,7 +12,7 @@ const notices = bundleNotices({
   uiRoot: fileURLToPath(new URL('.', import.meta.url)),
 });
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   base: './',
   publicDir: false,
   plugins: [react(), notices.vite],
@@ -25,9 +25,11 @@ export default defineConfig({
   },
   build: {
     emptyOutDir: true,
-    outDir: fileURLToPath(new URL('../ios/Avibe/Resources/MobileApp', import.meta.url)),
+    outDir: fileURLToPath(new URL(mode === 'android'
+      ? '../android/app/build/generated/mobileOnboarding/assets/mobile'
+      : '../ios/Avibe/Resources/MobileApp', import.meta.url)),
     rollupOptions: {
       input: fileURLToPath(new URL('./mobile.html', import.meta.url)),
     },
   },
-});
+}));

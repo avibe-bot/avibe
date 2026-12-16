@@ -152,6 +152,7 @@ class Reservation:
     candidate: dict | None = None
     published: dict | None = None
     selection: object | None = None
+    anchor: str | None = None
 
 
 @_optional
@@ -169,7 +170,11 @@ def reserve(config, store=None, observed=None, *, open_source=None):
                                                         c.pairing_epoch == scope[1]))
             if not _text(subject):
                 return None
-            reservation = Reservation(scope, registry.reserve_observation(reg, scope[2], scope[0]))
+            if store is None and open_source is None:
+                ticket, anchor = registry.reserve_release(reg, scope[2], scope[0])
+                reservation = Reservation(scope, ticket, anchor=anchor)
+            else:
+                reservation = Reservation(scope, registry.reserve_observation(reg, scope[2], scope[0]))
         # Commit the ticket before any optional witness, grant or slot work.
         health = current.remote_access.vibe_cloud.instance_kind == 'personal'
         _stage(reservation, subject, store, observed, open_source=open_source, health=health)
@@ -248,6 +253,7 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
     if not reservation:
         return False
     prior = reservation.slot
+    anchor = None if already_observed or open_source is not None else reservation.anchor
     instance, pairing, binding = reservation.scope
     if identity['id'] != instance or not _text(identity.get('owner_subject')):
         return False
@@ -260,7 +266,7 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
         # Commit this fence before trying to publish anything based on it.
         if not already_observed:
             with try_admitted_sqlite_writer() as reg:
-                accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()))
+                accepted = registry.observe(reg, owner, reservation.ticket, int(time.time()), anchor=anchor)
             if not accepted:
                 return False
             if (open_source is not None and config.remote_access.vibe_cloud.instance_kind == 'personal'
@@ -271,7 +277,7 @@ def publish_base(reservation, identity, *, already_observed=False, open_source=N
         if not prior or owner.subject != prior['subject']:
             return False
         with try_admitted_sqlite_writer() as reg:
-            if (not registry.observation_current(reg, owner, reservation.ticket) or
+            if (not registry.observation_current(reg, owner, reservation.ticket, anchor=anchor) or
                     proof._slot() != prior or not base_admits(reg, prior)):
                 return False
             # A new base never renews an old Health verification. Only the

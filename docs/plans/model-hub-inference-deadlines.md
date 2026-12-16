@@ -392,11 +392,13 @@ HTTP status its error handling keys on.
 
 - Through the gateway, Vibey does not bound the wait for response headers.
   Once they arrive, its 600 s bound covers each next chunk as before.
-- The engine read holds the bound for every attempt of a Vibey stream: the
-  120 s idle bound on the measured Sources above, and Vibey's 600 s silence
-  bound on every other stream. Every byte restarts either one, so a model that
-  thinks behind a pinging upstream is never cut, and a silent stream on an
-  unmeasured Source is cut at 600 s and recovered like any other timeout.
+- The engine read uses the 120 s idle bound on the measured Sources above
+  and Vibey's 600 s silence bound otherwise, with one post-output exception:
+  **Vibey Gemini over `openai_chat`** (matching Source and request) keeps
+  600 s through the prelude, then interrupts after 300 s without a byte.
+  Even a comment resets the wait. The Hub does not replay output; the
+  existing same-Turn continuation can resume a thinking-only interruption.
+  A healthy translated stream silent that long would also be cut.
 - A failure that reaches Vibey before any model output, at least 600 s after
   its request was sent, ends the turn: it is neither replayed nor continued.
   Sent again, the request would most likely wait as long again, and Model Hub
@@ -406,8 +408,8 @@ HTTP status its error handling keys on.
 
 - A stuck upstream behind a relay that keeps pinging holds a Vibey turn until
   Stop, as it holds a Claude Code turn. Elapsed time alone is not failure.
-- On an unmeasured Source, after output, the engine read's 600 s bound and
-  Vibey's own coincide, and the engine read usually ends first, so such a stall
+- Where the engine read and Vibey's own 600 s bound coincide, the engine
+  read usually ends first, so such a stall
   reaches Vibey as `interrupted` rather than `stalled`.
 - A persistently silent unmeasured Source still costs about two 600 s attempts
   (Model Hub recovery), as before (Vibey's own stall and one continuation).

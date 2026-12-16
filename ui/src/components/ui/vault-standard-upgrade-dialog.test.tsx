@@ -2,15 +2,18 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import { VaultStandardUpgradeDialog } from './vault-standard-upgrade-dialog';
 import { readDesktopVaultHandoff, readVaultBrowserStep, withoutVaultBrowserStep } from '@/lib/vaultBrowserHandoff';
+
+let activeCatalog: Record<string, unknown> = zh;
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, params?: Record<string, unknown>) => {
       const parts = key.split('.');
-      let cur: unknown = zh;
+      let cur: unknown = activeCatalog;
       for (const part of parts) {
         cur = (cur as Record<string, unknown> | undefined)?.[part];
       }
@@ -21,6 +24,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 afterEach(() => {
+  activeCatalog = zh;
   cleanup();
 });
 
@@ -74,27 +78,51 @@ describe('VaultStandardUpgradeDialog and Desktop ?upgrade handoff', () => {
     expect(screen.getByRole('alert').textContent).toContain('仍为标准档');
   });
 
-  it('surfaces incomplete WAL cleanup warning and invokes retry handler', () => {
-    const onRetryCleanup = vi.fn();
-    const onClose = vi.fn();
-    render(
-      <VaultStandardUpgradeDialog
-        open
-        secretName="BUSY_WAL_SECRET"
-        fieldCount={1}
-        cleanupIncomplete
-        onConfirm={vi.fn()}
-        onRetryCleanup={onRetryCleanup}
-        onClose={onClose}
-      />,
-    );
-    expect(screen.getByRole('alert').textContent).toContain('BUSY_WAL_SECRET');
-    expect(screen.getByRole('alert').textContent).toContain('尚未清理完毕');
-    fireEvent.click(screen.getByRole('button', { name: '重试清理' }));
-    expect(onRetryCleanup).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
+  it.each([
+    {
+      lang: 'zh' as const,
+      catalog: zh,
+      expectedStatus: '已改为保护档。旧的标准档密文在后台清除。',
+      expectedDone: '完成',
+    },
+    {
+      lang: 'en' as const,
+      catalog: en,
+      expectedStatus: 'Moved to Protected. The old Standard ciphertext is being cleared in the background.',
+      expectedDone: 'Done',
+    },
+  ])(
+    'renders calm ordinary-success end state in $lang when background WAL cleanup is pending (single Done button, no Retry or restart copy)',
+    ({ catalog, expectedStatus, expectedDone }) => {
+      activeCatalog = catalog;
+      const onClose = vi.fn();
+      const onConfirm = vi.fn();
+      render(
+        <VaultStandardUpgradeDialog
+          open
+          secretName="AWS_DEPLOY"
+          fieldCount={2}
+          walCleanupPending
+          onConfirm={onConfirm}
+          onClose={onClose}
+        />,
+      );
+
+      const status = screen.getByRole('status');
+      expect(status.textContent).toBe(expectedStatus);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(document.body.textContent ?? '').not.toMatch(/restart|重启|重试清理|Retry cleanup/i);
+
+      const doneButton = screen.getByRole('button', { name: expectedDone });
+      expect(doneButton).toBeTruthy();
+      expect(screen.queryByRole('button', { name: /retry|重试/i })).toBeNull();
+      expect(screen.queryByRole('button', { name: /cancel|取消/i })).toBeNull();
+
+      fireEvent.click(doneButton);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(onConfirm).not.toHaveBeenCalled();
+    },
+  );
 
   it('parses and strips ?upgrade=<name>&from=desktop handoff params cleanly', () => {
     const params = new URLSearchParams('upgrade=AWS_DEPLOY&from=desktop&session=ses_abc123');
@@ -180,13 +208,13 @@ describe('VaultStandardUpgradeDialog and Desktop ?upgrade handoff', () => {
         secretKind="keypair"
         isWallet={false}
         fieldCount={0}
-        cleanupIncomplete
+        walCleanupPending
         onConfirm={vi.fn()}
-        onRetryCleanup={vi.fn()}
         onClose={vi.fn()}
       />,
     );
-    expect(screen.getByRole('alert').textContent).toContain('新建的保护档密钥');
-    expect(screen.getByRole('alert').textContent).not.toContain('新建的保护档钱包');
+    expect(screen.getByRole('status').textContent).toBe(zh.vaults.standardUpgrade.walCleanupPending);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('button', { name: zh.common.done })).toBeTruthy();
   });
 });

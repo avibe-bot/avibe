@@ -1757,6 +1757,11 @@ final class DirectRendezvousWebViewSource {
             // around its listener, by cause.
             let publicFaults = DirectPublicFaults.shared.pending
             let fallbacks = DirectRouteFallbacks.shared.pending
+            // Completed foreground-return visits are best effort and attempted
+            // at most once: atomically claimed before suspension so an
+            // overlapping replacement fetch cannot duplicate them and a failed
+            // or cancelled fetch never reattaches them.
+            let returns = DirectPathUse.shared.takePendingReturns(for: scope)
             let answer = try await DirectRendezvousFetcher.fetch(
                 in: webView,
                 origin: origin,
@@ -1768,7 +1773,8 @@ final class DirectRendezvousWebViewSource {
                 handovers: handovers.json,
                 publicFaults: publicFaults.map(\.json),
                 routeFallbacks: fallbacks.map(\.json),
-                pathGuard: pathGuard.json
+                pathGuard: pathGuard.json,
+                returns: returns
             )
             self?.faultReport.answered(faults)
             SlowStoreRemovals.shared.answered(removals)

@@ -106,13 +106,23 @@ def _counts(controller):
             continue
         mask = 1 << index
         stack = [root]
+        visited: set[int] = set()
         edges = 0
         while stack:
             obj = stack.pop()
             key = id(obj)
-            if key not in tracked or obj is controller or owners.get(key, 0) & mask:
+            if obj is controller or key in visited:
                 continue
-            owners[key] = owners.get(key, 0) | mask
+            in_tracked = key in tracked
+            # After gc.freeze(), startup roots and containers leave gc.get_objects()
+            # while remaining GC-tracked (gc.is_tracked(obj) is True). Traverse them
+            # to attribute post-freeze tracked children without counting frozen
+            # objects in owners/covered or spending budget on untracked primitives.
+            if not in_tracked and not gc.is_tracked(obj):
+                continue
+            visited.add(key)
+            if in_tracked:
+                owners[key] = owners.get(key, 0) | mask
             if (
                 type(obj) is dict
                 or type(obj) is list
@@ -168,9 +178,88 @@ def _counts(controller):
     )
 
 
+def _sqlite_pool_counts() -> dict[str, int] | None:
+    """Return privacy-safe aggregate counters across cached SQLite pools, or None if busy."""
+    db_mod = sys.modules.get("storage.db")
+    if type(db_mod) is not types.ModuleType:
+        return {
+            "cached_engines": 0,
+            "writable_engines": 0,
+            "readonly_engines": 0,
+            "pool_size": 0,
+            "checkedin": 0,
+            "checkedout": 0,
+            "overflow": 0,
+        }
+    ns = vars(db_mod)
+    lock = ns.get("_cached_engine_lock")
+    engines = ns.get("_cached_engines")
+    if lock is None or type(engines) is not dict:
+        return None
+    acquire = getattr(lock, "acquire", None)
+    release = getattr(lock, "release", None)
+    if not callable(acquire) or not callable(release):
+        return None
+    if not acquire(blocking=False):
+        return None
+    try:
+        entries = list(engines.items())
+    finally:
+        release()
+    writable_engines = 0
+    readonly_engines = 0
+    pool_size = 0
+    checkedin = 0
+    checkedout = 0
+    overflow = 0
+    for key, engine in entries:
+        read_only = bool(key[1]) if type(key) is tuple and len(key) >= 2 else False
+        if read_only:
+            readonly_engines += 1
+        else:
+            writable_engines += 1
+        try:
+            pool = getattr(engine, "pool", None)
+            if pool is None:
+                continue
+            size_fn = getattr(pool, "size", None)
+            checkedin_fn = getattr(pool, "checkedin", None)
+            checkedout_fn = getattr(pool, "checkedout", None)
+            overflow_fn = getattr(pool, "overflow", None)
+            if not (
+                callable(size_fn)
+                and callable(checkedin_fn)
+                and callable(checkedout_fn)
+                and callable(overflow_fn)
+            ):
+                continue
+            size_val = int(size_fn())
+            checkedin_val = int(checkedin_fn())
+            checkedout_val = int(checkedout_fn())
+            overflow_val = int(overflow_fn())
+        except Exception:
+            continue
+        pool_size += max(0, size_val)
+        checkedin += max(0, checkedin_val)
+        checkedout += max(0, checkedout_val)
+        # QueuePool.overflow() is negative when below pool_size; clamp per pool so
+        # idle slots on one engine never mask active overflow on another.
+        overflow += max(0, overflow_val)
+    return {
+        "cached_engines": len(entries),
+        "writable_engines": writable_engines,
+        "readonly_engines": readonly_engines,
+        "pool_size": pool_size,
+        "checkedin": checkedin,
+        "checkedout": checkedout,
+        "overflow": overflow,
+    }
+
+
 def sample_controller(controller, **trigger) -> dict[str, object]:
     start = time.perf_counter()
     report = _counts(controller)
+    report["sqlite_pools"] = _sqlite_pool_counts()
     report.update(trigger)
     report["elapsed_ms"] = round((time.perf_counter() - start) * 1000, 1)
     logging.getLogger("core.loop_watchdog").warning("GC census: %s", json.dumps(report, separators=(",", ":")))

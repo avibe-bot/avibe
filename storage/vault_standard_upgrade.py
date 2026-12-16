@@ -184,9 +184,11 @@ def commit_binding_hash(
     owner_session_binding: str,
     rp_id: str,
     origin: str,
+    root_sha256: str | None = None,
+    requires_root_attestation: bool | None = None,
 ) -> str:
     """Compute canonical SHA-256 hex digest binding a single-use commit token to its full security context."""
-    payload = {
+    payload: dict[str, Any] = {
         "v": 1,
         "token": commit_token,
         "secret_id": secret_id,
@@ -197,6 +199,10 @@ def commit_binding_hash(
         "rp_id": rp_id,
         "origin": origin,
     }
+    if root_sha256 is not None:
+        payload["root_sha256"] = root_sha256
+    if requires_root_attestation is not None:
+        payload["requires_root_attestation"] = bool(requires_root_attestation)
     encoded = vault_policy.canonical_json(payload).encode("utf-8")
     return hashlib.sha256(COMMIT_BINDING_DOMAIN + encoded).hexdigest()
 
@@ -458,6 +464,8 @@ def key_commit_binding_hash(
     rp_id: str,
     origin: str,
     secret_state_hash: str | None = None,
+    root_sha256: str | None = None,
+    requires_root_attestation: bool | None = None,
 ) -> str:
     """Compute canonical SHA-256 hex digest binding a signing-key commit token to 3-field CAS & identity."""
     payload: dict[str, Any] = {
@@ -476,5 +484,9 @@ def key_commit_binding_hash(
     }
     if secret_state_hash is not None:
         payload["secret_state_hash"] = secret_state_hash
+    if root_sha256 is not None:
+        payload["root_sha256"] = root_sha256
+    if requires_root_attestation is not None:
+        payload["requires_root_attestation"] = bool(requires_root_attestation)
     encoded = vault_policy.canonical_json(payload).encode("utf-8")
     return hashlib.sha256(KEY_COMMIT_BINDING_DOMAIN + encoded).hexdigest()

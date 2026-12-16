@@ -269,7 +269,7 @@ print(json.dumps({'probe':health.status,'runtime':body['status'],'version':body[
 @pytest.mark.parametrize(
     "backend,target_rel,version",
     [
-        ("opencode", Path(".opencode/bin/opencode"), "1.2.15"),
+        ("opencode", Path(".opencode/bin/opencode"), "opencode v2.5.1"),
         ("claude", Path(".local/bin/claude"), "2.1.34 (Claude Code)"),
     ],
 )

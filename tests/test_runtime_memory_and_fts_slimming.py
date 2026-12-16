@@ -310,6 +310,43 @@ def test_posix_watch_worker_recovery_escalates_past_sigterm_after_supervisor_sig
             supervisor.wait(timeout=10)
 
 
+def _sample_settled_rss_pair(
+    legacy_pid: int,
+    anchor_pid: int,
+    *,
+    min_wait: float = 0.15,
+    poll_interval: float = 0.08,
+    max_wait: float = 1.5,
+) -> tuple[int, int]:
+    """Wait briefly for both processes' RSS to settle, returning median (legacy_rss, anchor_rss)."""
+    time.sleep(min_wait)
+    legacy_proc = psutil.Process(legacy_pid)
+    anchor_proc = psutil.Process(anchor_pid)
+    deadline = time.monotonic() + max_wait
+    samples: list[tuple[int, int]] = []
+    stable_streak = 0
+    prev: tuple[int, int] | None = None
+
+    while True:
+        pair = (legacy_proc.memory_info().rss, anchor_proc.memory_info().rss)
+        samples.append(pair)
+        if prev is not None and pair == prev:
+            stable_streak += 1
+            if stable_streak >= 2:
+                break
+        else:
+            stable_streak = 0
+        prev = pair
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll_interval)
+
+    window = samples[-3:]
+    legacy_rss = sorted(item[0] for item in window)[len(window) // 2]
+    anchor_rss = sorted(item[1] for item in window)[len(window) // 2]
+    return legacy_rss, anchor_rss
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX RSS comparison")
 def test_posix_identity_anchor_reduces_rss_vs_legacy_python_anchor(
     monkeypatch: pytest.MonkeyPatch,
@@ -329,14 +366,16 @@ def test_posix_identity_anchor_reduces_rss_vs_legacy_python_anchor(
     try:
         assert _wait_for_anchor_env(legacy.pid, marker) == {PROCESS_IDENTITY_ENV: marker}
         assert _wait_for_anchor_env(anchor.pid, marker) == {PROCESS_IDENTITY_ENV: marker}
-        time.sleep(0.25)
-        legacy_rss = psutil.Process(legacy.pid).memory_info().rss
-        anchor_rss = psutil.Process(anchor.pid).memory_info().rss
+        legacy_rss, anchor_rss = _sample_settled_rss_pair(legacy.pid, anchor.pid)
+        assert legacy.poll() is None
+        assert anchor.poll() is None
         assert anchor_rss < legacy_rss
         if watch_worker._find_posix_sleep_binary() is not None:
-            # Native sleep (GNU/BSD ~1 MB, Ubuntu 26.04 uutils ~7.5 MB) stays
-            # substantially below a full Python watch_worker process (~20-25 MB).
-            assert anchor_rss < legacy_rss * 0.6
+            # watch_worker.py is stdlib-only (~14-16 MiB RSS on Linux Python 3.12),
+            # while Ubuntu 26.04's uutils sleep measures ~7.5-8.6 MiB (~0.53-0.61x;
+            # GNU/BSD sleep is ~1 MiB). 0.75 still decisively rejects falling back
+            # to a full Python process (~1.0x) without flaking on runner variance.
+            assert anchor_rss < legacy_rss * 0.75
     finally:
         legacy.kill()
         legacy.wait(timeout=5)

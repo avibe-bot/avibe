@@ -282,14 +282,40 @@ class SessionsStore:
 
     def load(self) -> None:
         self._ensure_service()
-        self.state = self._service.load_state()
-        with self._agent_session_lookup_lock:
-            self._agent_session_lookup_cache.clear()
+        service = self._service
+        publish_target = getattr(service, "_bulk_publish_target", None)
+        if callable(publish_target):
+
+            def _publish(loaded_state: SessionState) -> None:
+                if self._service is service:
+                    self.state = loaded_state
+
+            with publish_target(_publish) as target:
+                state = service.load_state()
+            if not target.handled:
+                if self._service is service:
+                    self.state = state
+                published = True
+            else:
+                published = target.published
+        else:
+            self.state = service.load_state()
+            published = True
+        if published:
+            with self._agent_session_lookup_lock:
+                self._agent_session_lookup_cache.clear()
 
     def maybe_reload(self) -> None:
         self._ensure_service()
-        if self._service.has_external_write():
-            self.load()
+        service = self._service
+        if service.has_external_write():
+            try:
+                self.load()
+            except BaseException:
+                mark_stale = getattr(service, "mark_bulk_state_stale", None)
+                if callable(mark_stale):
+                    mark_stale()
+                raise
 
     def migrate_active_polls(self, default_platform: str) -> None:
         """Migrate legacy active_polls that lack ``platform`` or use scoped settings_key.

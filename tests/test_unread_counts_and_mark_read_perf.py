@@ -358,22 +358,15 @@ def test_sessions_mark_read_releases_write_lock_before_post_update_unread_querie
         finally:
             raw.close()
 
-    real_unread_counts = messages_service.unread_counts
-    real_unread_by_session = messages_service.unread_counts_by_session
+    real_unread_summary = messages_service.unread_summary
 
-    def _wrapped_unread_counts(*args, **kwargs):
-        _assert_sqlite_write_lock_free("unread_counts")
-        return real_unread_counts(*args, **kwargs)
-
-    def _wrapped_unread_by_session(*args, **kwargs):
-        if kwargs.get("only_session") is None:
-            _assert_sqlite_write_lock_free("unread_counts_by_session")
-        return real_unread_by_session(*args, **kwargs)
+    def _wrapped_unread_summary(*args, **kwargs):
+        _assert_sqlite_write_lock_free("unread_summary")
+        return real_unread_summary(*args, **kwargs)
 
     published: list[tuple[str, dict]] = []
     reconciled: list[tuple] = []
-    monkeypatch.setattr(messages_service, "unread_counts", _wrapped_unread_counts)
-    monkeypatch.setattr(messages_service, "unread_counts_by_session", _wrapped_unread_by_session)
+    monkeypatch.setattr(messages_service, "unread_summary", _wrapped_unread_summary)
     monkeypatch.setattr(broker, "publish", lambda topic, data: published.append((topic, data)))
     monkeypatch.setattr(
         "core.web_push_notifications.schedule_badge_reconciliation",
@@ -390,7 +383,7 @@ def test_sessions_mark_read_releases_write_lock_before_post_update_unread_querie
     )
     assert resp.status_code == 200
     body = resp.get_json()
-    assert probe_events == ["unread_counts", "unread_counts_by_session"]
+    assert probe_events == ["unread_summary"]
     assert body == {
         "updated": 2,
         "unread_counts": {proj_b["scope_id"]: 1},
@@ -518,14 +511,14 @@ def test_sessions_mark_read_partial_idempotent_muted_and_404_parity(
 
     # 4. Unknown session returns 404 without running post-update aggregate reads.
     post_read_calls = 0
-    real_unread_counts = messages_service.unread_counts
+    real_unread_summary = messages_service.unread_summary
 
-    def _spy_unread_counts(*args, **kwargs):
+    def _spy_unread_summary(*args, **kwargs):
         nonlocal post_read_calls
         post_read_calls += 1
-        return real_unread_counts(*args, **kwargs)
+        return real_unread_summary(*args, **kwargs)
 
-    monkeypatch.setattr(messages_service, "unread_counts", _spy_unread_counts)
+    monkeypatch.setattr(messages_service, "unread_summary", _spy_unread_summary)
     resp = client.post(
         "/api/sessions/nonexistent_session_id/mark-read",
         json={},

@@ -120,6 +120,7 @@ enum MobileBridgeMethod: String, CaseIterable {
     case authVerifyOTP = "auth.verifyOtp"
     case authSignInWithPassword = "auth.signInWithPassword"
     case authVerifySecondFactor = "auth.verifySecondFactor"
+    case authResume = "auth.resume"
     case authVerifyPasskey = "auth.verifyPasskey"
     case authSignInWithProvider = "auth.signInWithProvider"
     /// Passkey sign-in with no email first; not the second-factor `auth.verifyPasskey`.
@@ -158,6 +159,23 @@ struct MobileBridgeRequest {
             method: method,
             params: rawParams as? [String: Any] ?? [:]
         )
+    }
+}
+
+extension MobileBridgeRequest {
+    func signInAttemptID() throws -> UUID? {
+        guard let raw = params["attemptId"] else { return nil }
+        guard let value = raw as? String, let id = UUID(uuidString: value) else {
+            throw MobileAccountError.invalidRequest
+        }
+        return id
+    }
+
+    func signInFormEmail() throws -> String? {
+        let raw = params["email"]
+        if raw is NSNull { return nil }
+        guard let value = raw as? String else { throw MobileAccountError.invalidRequest }
+        return value
     }
 }
 
@@ -228,6 +246,18 @@ enum MobileBridgeConfiguration {
     (() => {
       "use strict";
       if (Object.prototype.hasOwnProperty.call(window, "avibeMobile")) return;
+      // The bundled custom scheme need not expose secure-context APIs.
+      const crypto = window.crypto;
+      if (typeof crypto.randomUUID !== "function") {
+        Object.defineProperty(crypto, "randomUUID", {value: () => {
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          bytes[6] = (bytes[6] & 15) | 64;
+          bytes[8] = (bytes[8] & 63) | 128;
+          const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+          return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        }});
+      }
+      const signInMethods = new Set(["auth.verifyOtp", "auth.signInWithPassword", "auth.verifySecondFactor", "auth.resume"]);
       const call = (method, params = {}) => {
         const handler = window.webkit?.messageHandlers?.avibeMobile;
         if (!handler || typeof handler.postMessage !== "function") {
@@ -236,7 +266,21 @@ enum MobileBridgeConfiguration {
             message: "The mobile account bridge is unavailable."
           });
         }
-        return Promise.resolve(handler.postMessage({method, params})).then((reply) => {
+        const post = Promise.resolve().then(() => handler.postMessage({method, params}));
+        let response = post;
+        if (typeof params.attemptId === "string" && signInMethods.has(method)) {
+          const uncertain = {
+            code: "result_uncertain",
+            message: "The sign-in result could not be confirmed. Check the session again."
+          };
+          // Let the native deadlines settle first. A missing reply still leaves the
+          // same attempt ID available to the form for a read-only retry.
+          response = new Promise((resolve, reject) => {
+            const timer = window.setTimeout(() => reject(uncertain), 60_000);
+            post.then(resolve, () => reject(uncertain)).finally(() => window.clearTimeout(timer));
+          });
+        }
+        return response.then((reply) => {
           if (reply?.ok === true) return reply.result;
           return Promise.reject(reply?.error ?? {
             code: "failed",
@@ -248,7 +292,7 @@ enum MobileBridgeConfiguration {
         configurable: false,
         enumerable: false,
         writable: false,
-        value: Object.freeze({contract: 1, call})
+        value: Object.freeze({contract: 1, authResume: true, call})
       });
     })();
     """
@@ -324,6 +368,7 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                          .authVerifyOTP,
                          .authSignInWithPassword,
                          .authVerifySecondFactor,
+                         .authResume,
                          .authVerifyPasskey,
                          .authSignInWithProvider,
                          .authSignInWithPasskey,
@@ -355,7 +400,8 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     }
                     let state = try await coordinator.verifyOTP(
                         email: email,
-                        code: code
+                        code: code,
+                        attemptID: try request.signInAttemptID()
                     )
                     reply(replyHandler, result: await self.sessionResult(state))
                 case .authSignInWithPassword:
@@ -367,7 +413,8 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     }
                     let result = try await coordinator.signInWithPassword(
                         email: email,
-                        password: password
+                        password: password,
+                        attemptID: try request.signInAttemptID()
                     )
                     reply(replyHandler, result: result.jsonObject)
                 case .authVerifySecondFactor:
@@ -378,11 +425,20 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
                     else {
                         throw MobileAccountError.invalidRequest
                     }
+                    let attemptID = try request.signInAttemptID()
                     let state = try await coordinator.verifySecondFactor(
                         method: method,
-                        code: code
+                        code: code,
+                        attemptID: attemptID,
+                        email: attemptID == nil ? nil : try request.signInFormEmail()
                     )
                     reply(replyHandler, result: await self.sessionResult(state))
+                case .authResume:
+                    guard request.params.count == 2, let id = try request.signInAttemptID() else {
+                        throw MobileAccountError.invalidRequest
+                    }
+                    let result = try await coordinator.resumeSignIn(id: id, email: try request.signInFormEmail())
+                    reply(replyHandler, result: await self.sessionResult(result.state, weakPassword: result.weakPasswordReasons))
                 case .authProviders:
                     guard request.params.isEmpty else {
                         throw MobileAccountError.invalidRequest
@@ -512,8 +568,10 @@ private final class MobileBridgeHandler: NSObject, WKScriptMessageHandlerWithRep
     /// signed-out answer carries `providers` and `passkey`, the ways in avibe.bot offers the App:
     /// read now when that answers within 2 s, otherwise the last ones it advertised; Welcome
     /// shows only those.
-    private func sessionResult(_ state: MobileSessionState) async -> Any {
-        var object = state.jsonObject
+    private func sessionResult(
+        _ state: MobileSessionState, weakPassword: [MobileWeakPasswordReason]? = nil
+    ) async -> Any {
+        var object = MobilePasswordSignInResult(state: state, weakPasswordReasons: weakPassword).jsonObject
         switch state {
         case .signedIn where coordinator.accountWasJustCreated:
             object["new_account"] = true

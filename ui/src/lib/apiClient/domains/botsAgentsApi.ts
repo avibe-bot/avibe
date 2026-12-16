@@ -4,16 +4,13 @@ import type { AgentGraphParams, AgentGraphResult } from '../../agentGraph';
 import { apiFetch } from '../../apiFetch';
 import {
   parseBot,
-  parseBotLimit,
-  parseMainBotUnavailable,
   type Bot,
   type BotEmojiAvatarInput,
-  type BotLimit,
-  type MainBotUnavailableCode,
 } from '../../bots';
 import type { CustomAssistant, TrialProgressEvent, TrialResult } from '../../customAssistants';
 import { mcpPath } from '../../mcpPath';
 import { ApiError, type ApiTransport } from '../transport';
+import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
   McpError,
   McpOAuthMutationResult,
@@ -72,25 +69,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
   };
 
   return {
-    listBots: async (params?: { cache?: boolean }): Promise<{
-      bots: Bot[];
-      limit: BotLimit | null;
-      main_bot_unavailable?: MainBotUnavailableCode | null;
-    }> => {
-      const payload = params?.cache === false
-        ? await botRequest('/api/bots', { method: 'GET' })
-        : await getCachedJson<Record<string, unknown>>('/api/bots', 1500, { handleError: false });
-      if (!payload || payload.ok === false || !Array.isArray(payload.bots)) {
-        const parsed = payload ? selectApiErrorFields(payload, 'Request failed: /api/bots') : null;
-        throw new ApiError(parsed?.fallback ?? 'Request failed: /api/bots', 0, parsed?.code ?? null);
-      }
-      const mainBotUnavailable = parseMainBotUnavailable(payload.main_bot_unavailable);
-      return {
-        bots: (payload.bots as unknown[]).map(parseBot).filter((bot): bot is Bot => bot !== null),
-        limit: parseBotLimit(payload.limit),
-        ...(mainBotUnavailable ? { main_bot_unavailable: mainBotUnavailable } : {}),
-      };
-    },
+    ...createInitialBotsAgentsApi(transport),
     createBot: async (payload: {
       display_name: string;
       handle?: string | null;
@@ -138,20 +117,6 @@ export function createBotsAgentsApi(transport: ApiTransport) {
         signal: options?.signal,
       });
       return { handle: String(body.handle ?? ''), source: String(body.source ?? '') };
-    },
-    listVibeAgents: (params?: {
-      backend?: string;
-      includeDisabled?: boolean;
-      includeArchived?: boolean;
-      cache?: boolean;
-    }): Promise<{ ok: boolean; agents: VibeAgentBrief[]; default_agent_name: string | null }> => {
-      const search = new URLSearchParams();
-      if (params?.backend) search.set('backend', params.backend);
-      if (params?.includeDisabled) search.set('include_disabled', '1');
-      if (params?.includeArchived) search.set('include_archived', '1');
-      const qs = search.toString();
-      const path = qs ? `/api/agents?${qs}` : '/api/agents';
-      return params?.cache === false ? getJson(path) : getCachedJson(path, 5_000);
     },
     getVibeAgentOnboarding: (): Promise<VibeAgentOnboardingResult> =>
       getJson<VibeAgentOnboardingResult>('/api/agent-onboarding'),

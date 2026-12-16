@@ -23,11 +23,10 @@ export interface VaultStandardUpgradeDialogProps {
   tags?: string[];
   step?: 1 | 2;
   needsSetup?: boolean;
-  cleanupIncomplete?: boolean;
+  walCleanupPending?: boolean;
   busy?: boolean;
   error?: string | null;
   onConfirm: () => void;
-  onRetryCleanup?: () => void;
   onClose: () => void;
 }
 
@@ -42,18 +41,17 @@ export function VaultStandardUpgradeDialog({
   tags = [],
   step = 1,
   needsSetup = false,
-  cleanupIncomplete = false,
+  walCleanupPending = false,
   busy = false,
   error = null,
   onConfirm,
-  onRetryCleanup,
   onClose,
 }: VaultStandardUpgradeDialogProps) {
   const { t } = useTranslation();
   if (!open) return null;
 
   const isKeypair = secretKind === 'keypair';
-  const isStep2 = isKeypair && step === 2 && !cleanupIncomplete;
+  const isStep2 = isKeypair && step === 2 && !walCleanupPending;
 
   const subtitle = isKeypair
     ? isWallet
@@ -71,7 +69,11 @@ export function VaultStandardUpgradeDialog({
     <Dialog open onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
       <DialogContent className="max-w-sm">
         <DialogHeader className="flex-row items-center gap-3 space-y-0 text-left">
-          <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-gold-soft text-gold-ink">
+          <div
+            className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${
+              walCleanupPending ? 'bg-mint-soft text-mint-ink' : 'bg-gold-soft text-gold-ink'
+            }`}
+          >
             <Icon className="size-4" />
           </div>
           <div className="min-w-0 flex-1">
@@ -99,26 +101,17 @@ export function VaultStandardUpgradeDialog({
             </div>
           ) : null}
 
-          {isKeypair && !cleanupIncomplete ? (
+          {isKeypair && !walCleanupPending ? (
             <p className="text-xs font-medium text-muted">
               {isStep2 ? t('vaults.standardUpgrade.step2Badge') : t('vaults.standardUpgrade.step1Badge')}
             </p>
           ) : null}
 
-          {cleanupIncomplete ? (
-            <div role="alert" className="rounded-xl border border-gold/35 bg-gold-soft/60 p-3.5 text-xs leading-relaxed text-foreground">
+          {walCleanupPending ? (
+            <div role="status" className="rounded-xl border border-mint/35 bg-mint-soft/50 p-3.5 text-xs leading-relaxed text-foreground">
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-gold-ink" />
-                <p>
-                  {t(
-                    isKeypair
-                      ? isWallet
-                        ? 'vaults.standardUpgrade.cleanupIncompleteWallet'
-                        : 'vaults.standardUpgrade.cleanupIncompleteKey'
-                      : 'vaults.standardUpgrade.cleanupIncomplete',
-                    { name: secretName },
-                  )}
-                </p>
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-mint-ink" />
+                <p>{t('vaults.standardUpgrade.walCleanupPending')}</p>
               </div>
             </div>
           ) : isStep2 ? (
@@ -159,7 +152,7 @@ export function VaultStandardUpgradeDialog({
             </div>
           )}
 
-          {!cleanupIncomplete && !isStep2 && needsSetup ? (
+          {!walCleanupPending && !isStep2 && needsSetup ? (
             <p className="rounded-lg border border-edge bg-field px-3 py-2 text-xs text-muted">
               {t('vaults.standardUpgrade.setupHint')}
             </p>
@@ -173,24 +166,27 @@ export function VaultStandardUpgradeDialog({
         </div>
 
         <DialogFooter className="gap-2 sm:gap-2">
-          <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
-            {cleanupIncomplete ? t('vaults.standardUpgrade.close') : t('vaults.standardUpgrade.cancel')}
-          </Button>
-          {cleanupIncomplete ? (
-            <Button type="button" disabled={busy} onClick={onRetryCleanup} className="gap-1.5">
-              {busy ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
-              {busy ? t('vaults.standardUpgrade.retryingCleanup') : t('vaults.standardUpgrade.retryCleanup')}
-            </Button>
-          ) : isStep2 ? (
-            <Button type="button" disabled={busy} onClick={onConfirm} className="gap-1.5">
-              {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-              {busy ? t('vaults.standardUpgrade.step2Working') : t('vaults.standardUpgrade.step2Confirm')}
+          {walCleanupPending ? (
+            <Button type="button" onClick={onClose}>
+              {t('common.done')}
             </Button>
           ) : (
-            <Button type="button" disabled={busy} onClick={onConfirm} className="gap-1.5">
-              {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-              {busy ? t('vaults.standardUpgrade.working') : t('vaults.standardUpgrade.confirm')}
-            </Button>
+            <>
+              <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
+                {t('vaults.standardUpgrade.cancel')}
+              </Button>
+              {isStep2 ? (
+                <Button type="button" disabled={busy} onClick={onConfirm} className="gap-1.5">
+                  {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
+                  {busy ? t('vaults.standardUpgrade.step2Working') : t('vaults.standardUpgrade.step2Confirm')}
+                </Button>
+              ) : (
+                <Button type="button" disabled={busy} onClick={onConfirm} className="gap-1.5">
+                  {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
+                  {busy ? t('vaults.standardUpgrade.working') : t('vaults.standardUpgrade.confirm')}
+                </Button>
+              )}
+            </>
           )}
         </DialogFooter>
       </DialogContent>

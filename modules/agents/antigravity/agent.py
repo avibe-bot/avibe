@@ -642,7 +642,15 @@ class AntigravityAgent(AcpRuntimeBase):
             existing = self._sessions.get(runtime_key)
             previous_native_id: str | None = None
             if existing is not None:
-                if not existing.retired and existing.client.is_alive and _specs_compatible(existing, spec):
+                # A failed catalog lookup can leave a live process without a model selector.
+                # Refresh it on the next idle admission, never during a running turn.
+                active = existing.active_turn
+                if (
+                    not existing.retired
+                    and existing.client.is_alive
+                    and _specs_compatible(existing, spec)
+                    and ((active is not None and not active.settled) or has_model_config_option(existing.config_options))
+                ):
                     existing.agent_session_id = agent_session_id or existing.agent_session_id
                     existing.session_key = request.session_key
                     existing.last_activity = time.monotonic()
@@ -952,6 +960,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 capability=error.capability,
             )
             return diagnostic, f"❌ {display}", "capability_missing"
+        if isinstance(error, AntigravityModelSelectionError) and error.reason == "model_option_unavailable":
+            return str(error), f"❌ {i18n_t('error.antigravityNoSelectableModels', language)}", error.reason
         if isinstance(error, AcpRpcError) and error.code == ACP_AUTH_REQUIRED:
             if isinstance(error.data, Mapping) and error.data.get("verification_required"):
                 diagnostic = (

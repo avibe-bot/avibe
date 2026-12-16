@@ -55,6 +55,7 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
     )
     controller.vibey_model_supply_task = None
     controller._get_idle_cleanup_timeouts = Mock(return_value=(0, 0))
+    controller._maybe_cleanup_vault_wal = AsyncMock()
     controller.cleanup_task = None
     controller.trace_retention_task = None
     controller._delivery_recovery_complete = asyncio.Event()

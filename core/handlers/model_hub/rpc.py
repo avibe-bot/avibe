@@ -247,7 +247,7 @@ async def dispatch_model_hub_rpc(
             payload.get("model_id"),
         )
     if operation == "get_turn_provenance":
-        return service.get_turn_provenance(payload.get("turn_id"))
+        return await service.get_turn_provenance_async(payload.get("turn_id"))
     if operation == "get_model_provenance":
         return await asyncio.to_thread(service.get_model_provenance, payload.get("backend"), payload.get("model_id"))
     if operation == "oauth_start":

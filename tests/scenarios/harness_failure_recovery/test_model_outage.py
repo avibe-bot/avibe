@@ -76,6 +76,15 @@ class _ScenarioSupervisor(RuntimeWorkSupervisor):
         deadline = self.line.now + timedelta(seconds=delay)
         self.wakes[token] = min(deadline, self.wakes.get(token, deadline))
 
+    def advance_by(self, delta: timedelta) -> None:
+        self.line.now += delta
+        # Fire overdue wakes before a worker can coalesce a new recheck
+        # with a deadline the clock just passed.
+        for token, deadline in list(self.wakes.items()):
+            if deadline <= self.line.now:
+                del self.wakes[token]
+                self._fire_delayed_wake(token)
+
     def advance_to_wake(self):
         if self.wakes:
             token = min(self.wakes, key=self.wakes.__getitem__)
@@ -580,7 +589,7 @@ async def _exercise_outage(
                     run = next(run for run in requests.list_runs() if run.get("prompt") == expected[sender])
                     with sqlite.engine.connect() as conn:
                         assert deliveries.outage_route(conn, deliveries.get_delivery(conn, run["delivery_id"])) == ("codex", line.model_id)
-                    line.now += timedelta(minutes=1)
+                    supervisor.advance_by(timedelta(minutes=1))
                     await line.recover()  # Qualifying success elsewhere; no notice ran during cooling.
                 await until(lambda: all(has_started(caller, prompt) for caller, prompt in expected.items()),
                             "the caller summaries", drive_wakes=caller_cooling)

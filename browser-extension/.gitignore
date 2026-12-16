@@ -2,3 +2,5 @@
 .wxt/
 playwright-report/
 test-results/
+noise/generated/
+noise/target/

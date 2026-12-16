@@ -47,7 +47,9 @@ from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
 from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
+from storage.agent_session_rows import reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
+from storage.workbench_sessions_service import needs_session_agent_activity_touch
 from vibe.message_types import activity_role_for, spec_for
 
 logger = logging.getLogger(__name__)
@@ -317,9 +319,41 @@ def _publish_activity_event(event_row: Optional[dict]) -> None:
         logger.debug("message_mirror: activity tool_call publish failed", exc_info=True)
 
 
+def _apply_live_facts(steps: list[dict], live_facts: dict[str, Any] | None) -> list[dict]:
+    """Overlay transient in-memory execution facts (e.g. ToolStarted) onto projected steps for SSE.
+
+    Never downgrades a step that has already reached a settled or terminal state
+    (``completed``, ``failed``, ``interrupted``) or already carries a persisted start.
+    """
+    if not live_facts or not steps:
+        return steps
+    started_at = live_facts.get("started_at")
+    if not isinstance(started_at, str) or not started_at:
+        return steps
+    overlaid: list[dict] = []
+    for step in steps:
+        if step.get("status") in ("pending", "unknown"):
+            content = dict(step.get("content") or {})
+            activity = dict(content.get("activity") or {})
+            activity["started_at"] = started_at
+            activity["status"] = "running"
+            content["activity"] = activity
+            overlaid.append({
+                **step,
+                "status": "running",
+                "started_at": started_at,
+                "updated_at": started_at,
+                "content": content,
+            })
+        else:
+            overlaid.append(step)
+    return overlaid
+
+
 async def publish_tool_projection(
     context: MessageContext, response_id: str, *, call_id: str | None = None,
-    facts: dict[str, Any] | None = None, publish: bool = True, unhosted_only: bool = False,
+    facts: dict[str, Any] | None = None, live_facts: dict[str, Any] | None = None,
+    publish: bool = True, unhosted_only: bool = False,
 ) -> None:
     """Land compact runtime evidence, then publish canonical steps on the caller loop.
 
@@ -331,24 +365,41 @@ async def publish_tool_projection(
     frozen = _snapshot_context(context)
     spec = frozen.platform_specific or {}
     session_id = spec.get("agent_session_id")
-    if not session_id:
+    if not session_id or (facts is None and not publish):
         return
 
+    def _load_steps(conn) -> list[dict]:
+        steps = tool_activity_service.response_steps(conn, session_id=session_id, response_ids=(response_id,)) if publish else []
+        if call_id is not None:
+            steps = [step for step in steps if step["call_id"] == call_id]
+        if unhosted_only:
+            # Hosted completion has its own awaited ToolActivity emit. A fast
+            # tool may already have committed before its queued start is read;
+            # do not publish a half-decorated card ahead of that finish event.
+            steps = [step for step in steps if not step["content"].get("hosted")]
+        return _apply_live_facts(steps, live_facts)
+
     def work() -> _MirrorCommit:
-        with get_cached_sqlite_engine().begin() as conn:
-            if facts is not None:
+        engine = get_cached_sqlite_engine()
+        if facts is not None:
+            with engine.begin() as conn:
+                # Acquire SQLite's write lock before record_display_facts's read-modify-write
+                # so concurrent producer-side append_tool_result_with_display_facts commits
+                # queue on busy_timeout instead of hitting SQLITE_BUSY_SNAPSHOT.
+                reserve_write_lock(conn)
                 tool_activity_service.record_display_facts(
                     conn, session_id=session_id, response_id=response_id, call_id=call_id, **facts,
                 )
-            steps = tool_activity_service.response_steps(conn, session_id=session_id, response_ids=(response_id,)) if publish else []
-            if call_id is not None:
-                steps = [step for step in steps if step["call_id"] == call_id]
-            if unhosted_only:
-                # Hosted completion has its own awaited ToolActivity emit. A fast
-                # tool may already have committed before its queued start is read;
-                # do not publish a half-decorated card ahead of that finish event.
-                steps = [step for step in steps if not step["content"].get("hosted")]
-            ranked = bool(steps) and workbench_sessions_service.touch_session_agent_activity(conn, session_id)
+                steps = _load_steps(conn)
+                ranked = bool(steps) and workbench_sessions_service.touch_session_agent_activity(conn, session_id)
+        else:
+            with engine.connect() as conn:
+                steps = _load_steps(conn)
+                needs_touch = bool(steps) and needs_session_agent_activity_touch(conn, session_id)
+            ranked = False
+            if needs_touch:
+                with engine.begin() as wconn:
+                    ranked = workbench_sessions_service.touch_session_agent_activity(wconn, session_id)
         enabled = frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
 
         def after_commit() -> None:
@@ -628,6 +679,45 @@ def _persist_agent_message_attempt(
             and (is_tool_call or activity_role_for(message_type, metadata) == "activity")
             and _activity_streaming_enabled()
         )
+        if is_tool_call and context.platform == "avibe" and session_id:
+            projected_id = linked_step(metadata)
+            if projected_id:
+                from storage.compatibility import permits_tool_trace_suppression
+
+                with engine.connect() as conn:
+                    session_row = _session_row(conn, session_id)
+                    if session_row is None:
+                        return
+                    scope_id = session_row["scope_id"]
+                    projected = tool_activity_service.response_steps(
+                        conn, session_id=session_id, response_ids=(metadata[SOURCE_KEY]["response_id"],),
+                    )
+                    projected_step = next((step for step in projected if step["id"] == projected_id), None)
+                    omit_trace = (
+                        projected_step is not None
+                        and projected_step.get("scope_id") == scope_id
+                        and projected_step.get("platform") == context.platform
+                        and permits_tool_trace_suppression(conn)
+                    )
+                    needs_touch = omit_trace and needs_session_agent_activity_touch(conn, session_id)
+                if omit_trace:
+                    if needs_touch:
+                        with engine.begin() as conn:
+                            activity_ranked = workbench_sessions_service.touch_session_agent_activity(
+                                conn, session_id
+                            )
+                    tool_event_row = projected_step
+
+                    def publish_omitted() -> None:
+                        if activity_ranked:
+                            _publish_event(
+                                "session.activity",
+                                {"session_id": session_id, "scope_id": scope_id, "event": "agent_activity"},
+                            )
+                        if stream_activity:
+                            _publish_activity_event(tool_event_row)
+
+                    return _MirrorCommit(None, publish_omitted)
         with engine.begin() as conn:
             if context.platform == "avibe":
                 # Inbox groups by the avibe session's project scope; never invent
@@ -758,6 +848,12 @@ def _persist_agent_message_attempt(
                 identity = _author_identity(context, session_row)
                 metadata = {**identity, **(metadata or {})}
                 if existing_row_id:
+                    # Acquire SQLite's write lock right before _write_committed_row's
+                    # SELECT+UPDATE (after rewrite_agent_media's filesystem I/O) so we
+                    # never hold the write lock across the first file's resolve/stat
+                    # while still serializing metadata_json updates against concurrent
+                    # append_tool_result_with_display_facts and record_tool_started commits.
+                    reserve_write_lock(conn)
                     appended_row = _write_committed_row(
                         conn,
                         existing_row_id,

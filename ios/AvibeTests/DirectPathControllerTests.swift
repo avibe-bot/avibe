@@ -1839,9 +1839,15 @@ final class DirectPathControllerTests: XCTestCase {
 
         harness.enterForeground()
         // A status request on the return is held until the listener is
-        // ready again, or until the re-bind has failed.
+        // ready again (and then, on a warm automatic return, up to the
+        // remaining 1 s hold deadline if direct is not yet ready), or until
+        // the re-bind has failed.
         let replies = harness.requestStatus("instance-1")
         XCTAssertEqual(replies.values, [])
+        try await eventually {
+            harness.controller.listenerState == .ready || !replies.values.isEmpty
+        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(replies)
         try await eventually { replies.values.count == 1 }
 
         // Whether the same port can be re-bound at the first attempt with
@@ -2292,7 +2298,8 @@ final class DirectPathControllerTests: XCTestCase {
         let held = harness.requestStatus("instance-1")
         XCTAssertEqual(held.values, [])
         try await eventually { harness.controller.listenerState == .ready }
-        XCTAssertEqual(held.values.count, 1)
+        try await harness.settleWarmReturnHeldStatusIfWaiting(held)
+        try await eventually { held.values.count == 1 }
         XCTAssertNil(harness.controller.listenerRecovery)
         XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
     }
@@ -2453,6 +2460,10 @@ final class DirectPathControllerTests: XCTestCase {
         XCTAssertEqual(second.values, [])
         XCTAssertEqual(harness.status("instance-1").closure, 0)
 
+        try await eventually {
+            harness.controller.listenerState == .ready || !first.values.isEmpty
+        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(second)
         try await eventually { first.values.count == 1 && second.values.count == 1 }
         try await assertTheReturnPublishedOneClosure(
             heldAnswers: first.values + second.values,
@@ -2483,6 +2494,10 @@ final class DirectPathControllerTests: XCTestCase {
         try await eventually { stream.isCancelled }
         harness.enterForeground()
         let answer = harness.requestStatus("instance-1")
+        try await eventually {
+            harness.controller.listenerState == .ready || !answer.values.isEmpty
+        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(answer)
         try await eventually { answer.values.count == 1 }
 
         try await assertTheReturnPublishedOneClosure(heldAnswers: answer.values, harness: harness)
@@ -2524,6 +2539,10 @@ final class DirectPathControllerTests: XCTestCase {
         harness.enterForeground()
         let first = harness.requestStatus("instance-1")
         XCTAssertEqual(first.values, [])
+        try await eventually {
+            harness.controller.listenerState == .ready || !first.values.isEmpty
+        }
+        try await harness.settleWarmReturnHeldStatusIfWaiting(first)
         try await eventually { first.values.count == 1 }
         try await assertTheReturnPublishedOneClosure(heldAnswers: first.values, harness: harness)
         client.close()
@@ -2746,6 +2765,7 @@ final class DirectPathControllerTests: XCTestCase {
             }
             let held = harness.requestStatus("instance-1")
             try await eventually { harness.controller.listenerState == .ready }
+            try await harness.settleWarmReturnHeldStatusIfWaiting(held)
             // The held answer is settled with the return.
             try await eventually { held.values.count == 1 }
             XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
@@ -3664,6 +3684,8 @@ final class StandInDirectTransport: DirectTransporting, @unchecked Sendable {
     @MainActor private(set) var deselectCount = 0
     @MainActor private(set) var failedTags: [DirectStreamTag] = []
     @MainActor private var reporters: [Int: @MainActor (DirectPathReport) -> Void] = [:]
+    /// Optional hook invoked synchronously inside `select(_:report:)`.
+    @MainActor var onSelect: (@MainActor (DirectTarget, @escaping @MainActor (DirectPathReport) -> Void) -> Void)?
     /// The kind of path the stand-in says its connection runs on.
     @MainActor var currentPath: DirectPathKind?
     /// That path's class and round-trip time, as the transport reads them.
@@ -3701,6 +3723,7 @@ final class StandInDirectTransport: DirectTransporting, @unchecked Sendable {
     ) {
         selections.append(target)
         reporters[target.selection] = report
+        onSelect?(target, report)
     }
 
     /// As the protocol says: stop, and close every stream.
@@ -4126,10 +4149,17 @@ extension DirectPathControllerTests {
         )
 
         try await eventually { harness.controller.listenerState == .ready }
-        XCTAssertEqual(heldStatus.values.count, 1)
-        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertTrue(harness.controller.routeOwner.allowsFailover(one, store: storeID))
+        XCTAssertEqual(
+            try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: returnBaseline),
+            [[true]]
+        )
+        // Warm automatic return detaches `heldStatus` until direct preference
+        // or the remaining 1 s deadline; failover is already restored.
+        try await harness.settleWarmReturnHeldStatusIfWaiting(heldStatus)
+        try await eventually { heldStatus.values.count == 1 }
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: returnBaseline),
             [[true]]
@@ -4154,9 +4184,10 @@ extension DirectPathControllerTests {
         )
 
         try await eventually { harness.controller.listenerState == .ready }
-        XCTAssertEqual(held2.values.count, 1)
-        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        try await harness.settleWarmReturnHeldStatusIfWaiting(held2)
+        try await eventually { held2.values.count == 1 }
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: reopenedBaseline),
             [[true], [false], [true]]
@@ -4645,16 +4676,26 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.probationTime.sleeping, 1)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
-        // Bounce to background and straight back while the re-bind is still in
-        // flight (`rebinds.inFlight == true` branch in `applicationWillEnterForeground`).
+        // Spend 900 ms in return A before bouncing to background while the
+        // re-bind is still in flight (`rebinds.inFlight == true` branch).
+        harness.probationTime.advance(900)
+        XCTAssertEqual(harness.controller.listenerState, .rebinding)
+        XCTAssertEqual(firstHeld.values, [])
+
         let bounceBaseline = try ProxyConfigurationWrites.count()
         harness.enterBackground()
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
 
+        harness.probationTime.advance(50)
         harness.enterForeground()
         let secondHeld = harness.requestStatus("instance-1")
-        for _ in 0..<20 where harness.probationTime.sleeping == 0 && harness.controller.listenerState == .rebinding {
+        let registerDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while harness.probationTime.sleeping == 0 && harness.controller.listenerState == .rebinding {
+            guard ContinuousClock.now < registerDeadline else {
+                XCTFail("Timed out waiting for return B hold timer registration")
+                throw DirectTestTimeout()
+            }
             if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
             await Task.yield()
@@ -4666,11 +4707,29 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
         XCTAssertEqual(try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline), [])
 
+        // Spend 100 ms in return B before the re-bind confirms (1050 ms past
+        // return A's ask, 100 ms into return B's 1000 ms budget).
+        harness.probationTime.advance(100)
+
         try await eventually { harness.controller.listenerState == .ready }
-        XCTAssertEqual(harness.probationTime.sleeping, 0)
-        XCTAssertEqual(firstHeld.values.count, 1)
-        XCTAssertEqual(secondHeld.values.count, 1)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
+        // Return A's carried entry settles immediately at bind rather than
+        // inheriting return B's fresh deadline; return B's entry waits only
+        // for return B's remaining 900 ms.
+        XCTAssertEqual(firstHeld.values.count, 1)
+        XCTAssertEqual(firstHeld.values.first??.preferred, .tunnel)
+        try await eventually { harness.probationTime.sleeping == 1 }
+        XCTAssertEqual(secondHeld.values, [])
+
+        harness.probationTime.advance(899)
+        await Task.yield()
+        XCTAssertEqual(secondHeld.values, [])
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+
+        harness.probationTime.advance(1)
+        try await eventually { secondHeld.values.count == 1 }
+        XCTAssertEqual(firstHeld.values.count, 1)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(
             try ProxyConfigurationWrites.allowFailoverWrites(for: dataStore, since: bounceBaseline),
             [[true]]
@@ -4752,5 +4811,1147 @@ extension DirectPathControllerTests {
         XCTAssertEqual(harness.probationTime.sleeping, 0)
         XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true])
         XCTAssertEqual(harness.controller.loadGate(for: runtime), .open)
+    }
+}
+
+private extension Harness {
+    /// Waits until `held` has either already settled or registered its
+    /// post-bind detached-wait sleeper on `probationTime`, then advances
+    /// `probationTime` if still waiting so the sleeper cannot register late
+    /// against an already-advanced clock.
+    func settleWarmReturnHeldStatusIfWaiting(
+        _ held: Recorder<DirectPathStatus?>,
+        by milliseconds: Int64 = 1_000,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        try await eventually(file: file, line: line) {
+            !held.values.isEmpty || self.probationTime.sleeping > 0
+        }
+        if held.values.isEmpty {
+            probationTime.advance(milliseconds)
+        }
+    }
+
+    /// Returns to the foreground, holds a status request for `instance-1`
+    /// while re-binding, optionally advances `probationTime` while re-binding,
+    /// and waits until re-bind confirms and the detached post-bind status wait
+    /// has armed on `probationTime`.
+    func enterForegroundToDetachedStatusWait(
+        rebindElapsedMs: Int64 = 0,
+        awayMs: Int64 = 0,
+        whileRebinding: (() -> Void)? = nil
+    ) async throws -> (held: Recorder<DirectPathStatus?>, target: DirectTarget) {
+        let held = try await enterForegroundWhileRebinding(
+            beforeReturn: awayMs > 0 ? { self.probationTime.advance(awayMs) } : nil
+        )
+        let selectionsBefore = transport.selections.count
+        if rebindElapsedMs > 0 {
+            XCTAssertEqual(controller.listenerState, .rebinding)
+            probationTime.advance(rebindElapsedMs)
+        }
+        whileRebinding?()
+        try await eventually {
+            self.controller.listenerState == .ready && self.transport.selections.count > selectionsBefore
+        }
+        try await eventually {
+            self.probationTime.sleeping > 0 || !held.values.isEmpty
+        }
+        let target = try XCTUnwrap(transport.selections.last)
+        return (held, target)
+    }
+}
+
+extension DirectPathControllerTests {
+    // MARK: Bounded post-bind wait of held status replies on warm automatic return
+
+    /// On a warm automatic return, held status replies wait past re-bind
+    /// confirmation until direct preference is authorised (both asynchronously
+    /// and synchronously during `select()`), then answer once with `direct`
+    /// and cancel the wake.
+    @MainActor
+    func testWarmAutomaticReturnHoldsStatusUntilDirectPreferenceOrSynchronousSelect() async throws {
+        // Sub-case 1: asynchronous `.usable` during the remaining 1 s window.
+        let listening = try listeningSockets()
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let initialTarget = try XCTUnwrap(harness.transport.selections.last)
+        let port = try harness.listenerPort(since: listening)
+        harness.transport.report(.usable(generation: "g1"), for: initialTarget)
+        let client = LoopbackClient(port: port)
+        defer { client.close() }
+        let stream = try await establishDirect(client, harness: harness)
+
+        harness.enterBackground()
+        try await eventually { stream.isCancelled }
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let (held, reselected) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 200)
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [true], "fail-over must already be restored")
+        XCTAssertEqual(held.values, [], "held status must wait for direct preference after re-bind")
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+        XCTAssertEqual(harness.status("instance-1").closure, 1, "pending closure must already be published")
+
+        harness.probationTime.advance(200)
+        await Task.yield()
+        XCTAssertEqual(held.values, [])
+
+        harness.transport.report(.usable(generation: "g2"), for: reselected)
+        XCTAssertEqual(held.values.count, 1)
+        XCTAssertEqual(held.values.first??.preferred, .direct)
+        XCTAssertEqual(held.values.first??.closure, 1)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
+
+        // Advancing past the original deadline must never answer a second time.
+        harness.probationTime.advance(10_000)
+        await Task.yield()
+        XCTAssertEqual(held.values.count, 1)
+
+        // Sub-case 2: synchronous direct authorization during `select()`.
+        let syncHarness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await syncHarness.signIn()
+        try await syncHarness.select("instance-1")
+        syncHarness.enterBackground()
+        try await eventually { syncHarness.controller.listenerState == .closedForBackground }
+
+        syncHarness.transport.onSelect = { _, report in
+            report(.usable(generation: "g-sync"))
+        }
+        let syncHeld = try await syncHarness.enterForegroundWhileRebinding()
+        try await eventually { syncHarness.controller.listenerState == .ready }
+        XCTAssertEqual(syncHeld.values.count, 1)
+        XCTAssertEqual(syncHeld.values.first??.preferred, .direct)
+        XCTAssertEqual(syncHarness.probationTime.sleeping, 0)
+    }
+
+    /// The post-bind wait uses only the REMAINING time before the original
+    /// foreground hold deadline (no fresh second). If the original hold already
+    /// expired during a hung re-bind (#5458 escape unchanged), `finishResume()`
+    /// settles immediately at bind with no extra wait.
+    @MainActor
+    func testWarmAutomaticReturnReleasesHeldStatusAtRemainingOriginalDeadline() async throws {
+        // Sub-case 1: re-bind consumes 300 ms -> post-bind wait gets 700 ms left.
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let (held, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 300)
+        XCTAssertEqual(held.values, [])
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+
+        // +699 ms (999 ms total since original hold start): still held.
+        harness.probationTime.advance(699)
+        await Task.yield()
+        XCTAssertEqual(held.values, [])
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+
+        // +1 ms (exact 1000 ms original deadline): released once as `.tunnel`.
+        harness.probationTime.advance(1)
+        try await eventually { held.values.count == 1 }
+        XCTAssertEqual(held.values.first??.preferred, .tunnel)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
+
+        harness.probationTime.advance(10_000)
+        await Task.yield()
+        XCTAssertEqual(held.values.count, 1)
+
+        // Sub-case 2: hung re-bind past 1 s (#5458 escape restores failover ON
+        // while keeping status held during `isResuming`; when re-bind later
+        // finishes, status settles immediately at bind with no fresh second).
+        let expired = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await expired.signIn()
+        try await expired.select("instance-1")
+        let lifecycle = try await expired.listener().lifecycle
+        expired.enterBackground()
+        try await eventually { expired.controller.listenerState == .closedForBackground }
+
+        let expiredHeld = try await expired.enterForegroundWhileRebinding()
+        if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+        if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+        expired.probationTime.advance(1_000)
+        let escapeDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while expired.currentRoutes.map(\.allowFailover) != [true] {
+            guard ContinuousClock.now < escapeDeadline else {
+                XCTFail("Timed out waiting for #5458 foreground hold escape")
+                throw DirectTestTimeout()
+            }
+            if case .binding(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+            if case .verifying(_, true) = lifecycle.phase { _ = lifecycle.beginClose() }
+            await Task.yield()
+        }
+        // #5458 escape: failover restored, status STILL held while re-binding.
+        XCTAssertEqual(expired.currentRoutes.map(\.allowFailover), [true])
+        XCTAssertEqual(expired.controller.listenerState, .rebinding)
+        XCTAssertEqual(expiredHeld.values, [])
+        XCTAssertEqual(expired.probationTime.sleeping, 0)
+
+        // Once re-bind confirms, status settles immediately (no fresh second).
+        try await eventually { expired.controller.listenerState == .ready }
+        XCTAssertEqual(expiredHeld.values.count, 1)
+        XCTAssertEqual(expiredHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(expired.probationTime.sleeping, 0)
+
+        // Sub-case 3: pre-bind cross-return isolation (return A asks at 0 ms,
+        // bounces to background at 900 ms before bind, return B asks at 950 ms,
+        // bind confirms at 1050 ms): return A's carried entry settles at bind
+        // and never inherits return B's deadline; return B waits its 900 ms.
+        let crossReturn = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await crossReturn.signIn()
+        try await crossReturn.select("instance-1")
+        let crossLifecycle = try await crossReturn.listener().lifecycle
+        crossReturn.enterBackground()
+        try await eventually { crossReturn.controller.listenerState == .closedForBackground }
+
+        let returnAHeld = try await crossReturn.enterForegroundWhileRebinding()
+        crossReturn.probationTime.advance(900)
+        XCTAssertEqual(crossReturn.controller.listenerState, .rebinding)
+        XCTAssertEqual(returnAHeld.values, [])
+
+        crossReturn.enterBackground()
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 0)
+        crossReturn.probationTime.advance(50)
+
+        crossReturn.enterForeground()
+        let returnBHeld = crossReturn.requestStatus("instance-1")
+        let registerDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while crossReturn.probationTime.sleeping == 0 && crossReturn.controller.listenerState == .rebinding {
+            guard ContinuousClock.now < registerDeadline else {
+                XCTFail("Timed out waiting for return B hold timer registration")
+                throw DirectTestTimeout()
+            }
+            if case .binding(_, true) = crossLifecycle.phase { _ = crossLifecycle.beginClose() }
+            if case .verifying(_, true) = crossLifecycle.phase { _ = crossLifecycle.beginClose() }
+            await Task.yield()
+        }
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 1)
+        XCTAssertEqual(crossReturn.controller.listenerState, .rebinding)
+        crossReturn.probationTime.advance(100)
+
+        try await eventually { crossReturn.controller.listenerState == .ready }
+        XCTAssertEqual(returnAHeld.values.count, 1)
+        XCTAssertEqual(returnAHeld.values.first??.preferred, .tunnel)
+        try await eventually { crossReturn.probationTime.sleeping == 1 }
+        XCTAssertEqual(returnBHeld.values, [])
+
+        crossReturn.probationTime.advance(899)
+        await Task.yield()
+        XCTAssertEqual(returnBHeld.values, [])
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 1)
+
+        crossReturn.probationTime.advance(1)
+        try await eventually { returnBHeld.values.count == 1 }
+        XCTAssertEqual(returnAHeld.values.count, 1)
+        XCTAssertEqual(crossReturn.probationTime.sleeping, 0)
+    }
+
+    /// Negative transport, probation, path-loss, verifying, synchronous
+    /// negative, and listener-failure events each release the detached status
+    /// batch immediately and exactly once as `.tunnel`.
+    @MainActor
+    func testNegativeProbationAndLossReportsReleaseDetachedHeldStatusOnce() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            retrySeconds: [600],
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+
+        // 1. `.answeredWithoutLink`
+        let unlinked = try Harness(timing: timing, test: self)
+        try await unlinked.signIn()
+        try await unlinked.select("instance-1")
+        unlinked.enterBackground()
+        try await eventually { unlinked.controller.listenerState == .closedForBackground }
+        let (unlinkedHeld, unlinkedTarget) = try await unlinked.enterForegroundToDetachedStatusWait()
+        unlinked.transport.report(.answeredWithoutLink, for: unlinkedTarget)
+        XCTAssertEqual(unlinkedHeld.values.count, 1)
+        XCTAssertEqual(unlinkedHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(unlinked.probationTime.sleeping, 0)
+        unlinked.transport.report(.lost(.connectionEnded), for: unlinkedTarget)
+        unlinked.probationTime.advance(10_000)
+        await Task.yield()
+        XCTAssertEqual(unlinkedHeld.values.count, 1)
+
+        // 2. Probation holds `.usable` (level 1 = 30 s) -> releases immediately.
+        let clock = DirectProbationTestClock()
+        let probationKey = DirectProbationDefaultsStore.entry(accountID: "account-1", host: one)
+        let probated = try Harness(
+            timing: timing,
+            probation: [probationKey: DirectProbationRecord(level: 1, lastEarlyWallMs: clock.clock.wall())],
+            probationTime: clock,
+            test: self
+        )
+        try await probated.signIn()
+        try await probated.select("instance-1")
+        probated.enterBackground()
+        try await eventually { probated.controller.listenerState == .closedForBackground }
+        let (probatedHeld, probatedTarget) = try await probated.enterForegroundToDetachedStatusWait()
+        probated.transport.report(.usable(generation: "g-prob"), for: probatedTarget)
+        XCTAssertEqual(probatedHeld.values.count, 1)
+        XCTAssertEqual(probatedHeld.values.first??.preferred, .tunnel)
+        // Only probation wake + probe remain; detached status wake is gone.
+        try await eventually { probated.probationTime.sleeping == 2 }
+        probated.probationTime.advance(30_000)
+        try await eventually { probated.status("instance-1").preferred == .direct }
+        XCTAssertEqual(probatedHeld.values.count, 1, "probation adoption must not answer a second time")
+
+        // 3. `.lost(.connectionEnded)` and `.verifying`
+        for report in [DirectPathReport.lost(.connectionEnded), .verifying] {
+            let lossHarness = try Harness(timing: timing, test: self)
+            try await lossHarness.signIn()
+            try await lossHarness.select("instance-1")
+            lossHarness.enterBackground()
+            try await eventually { lossHarness.controller.listenerState == .closedForBackground }
+            let (lossHeld, lossTarget) = try await lossHarness.enterForegroundToDetachedStatusWait()
+            lossHarness.transport.report(report, for: lossTarget)
+            XCTAssertEqual(lossHeld.values.count, 1)
+            XCTAssertEqual(lossHeld.values.first??.preferred, .tunnel)
+            XCTAssertEqual(lossHarness.probationTime.sleeping, 0)
+            lossHarness.probationTime.advance(10_000)
+            await Task.yield()
+            XCTAssertEqual(lossHeld.values.count, 1)
+        }
+
+        // 4. Synchronous `.answeredWithoutLink` inside `select()`.
+        let syncNeg = try Harness(timing: timing, test: self)
+        try await syncNeg.signIn()
+        try await syncNeg.select("instance-1")
+        syncNeg.enterBackground()
+        try await eventually { syncNeg.controller.listenerState == .closedForBackground }
+        syncNeg.transport.onSelect = { _, report in
+            report(.answeredWithoutLink)
+        }
+        let syncNegHeld = try await syncNeg.enterForegroundWhileRebinding()
+        try await eventually { syncNeg.controller.listenerState == .ready }
+        XCTAssertEqual(syncNegHeld.values.count, 1)
+        XCTAssertEqual(syncNegHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(syncNeg.probationTime.sleeping, 0)
+
+        // 5. Listener socket failure during the post-bind wait.
+        let failedListener = try Harness(timing: timing, test: self)
+        try await failedListener.signIn()
+        try await failedListener.select("instance-1")
+        failedListener.enterBackground()
+        try await eventually { failedListener.controller.listenerState == .closedForBackground }
+        let (failHeld, _) = try await failedListener.enterForegroundToDetachedStatusWait()
+        let listener = try failedListener.listener()
+        let lifecycle = await listener.lifecycle
+        if case .serving(let generation) = lifecycle.phase {
+            XCTAssertTrue(lifecycle.socketFailed(generation, DirectListenerFailureCause(.socket, code: ENETDOWN)))
+        } else {
+            XCTFail("Expected serving listener during post-bind wait")
+        }
+        failedListener.controller.listenerDidFail(listener)
+        XCTAssertEqual(failHeld.values.count, 1)
+        XCTAssertEqual(failHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(failedListener.probationTime.sleeping, 0)
+    }
+
+    /// Leaving for the background during the post-bind status wait cancels the
+    /// wake immediately, settles the detached batch as `nil` (`.stale`), and
+    /// leaves the next return unaffected.
+    @MainActor
+    func testBackgroundBounceDuringPostBindStatusWaitCancelsWakeAndSettlesNil() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let (firstHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 200)
+        XCTAssertEqual(firstHeld.values, [])
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+
+        // Bounce to background during the wait.
+        harness.enterBackground()
+        XCTAssertEqual(harness.probationTime.sleeping, 0, "background must cancel the post-bind wake")
+        XCTAssertEqual(firstHeld.values, [nil])
+        XCTAssertEqual(harness.currentRoutes.map(\.allowFailover), [false])
+
+        harness.probationTime.advance(10_000)
+        await Task.yield()
+        XCTAssertEqual(firstHeld.values, [nil])
+
+        // Subsequent return starts fresh and settles cleanly on preference.
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let (secondHeld, secondTarget) = try await harness.enterForegroundToDetachedStatusWait()
+        XCTAssertEqual(secondHeld.values, [])
+        harness.transport.report(.usable(generation: "g-after-bounce"), for: secondTarget)
+        XCTAssertEqual(secondHeld.values.count, 1)
+        XCTAssertEqual(secondHeld.values.first??.preferred, .direct)
+        XCTAssertEqual(firstHeld.values, [nil])
+    }
+
+    /// Stopping the runtime, rotating the account/store, or opening a different
+    /// runtime during the post-bind wait cancels the wake and settles `nil`.
+    /// Non-selected host status reads settle immediately at bind while the
+    /// selected host waits.
+    @MainActor
+    func testAccountStoreOrRuntimeChangeDuringPostBindStatusWaitSettlesNil() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+
+        // 1. `runtimeDidStop()`
+        let stopHarness = try Harness(timing: timing, test: self)
+        try await stopHarness.signIn()
+        try await stopHarness.select("instance-1")
+        stopHarness.enterBackground()
+        try await eventually { stopHarness.controller.listenerState == .closedForBackground }
+        let (stopHeld, _) = try await stopHarness.enterForegroundToDetachedStatusWait()
+        stopHarness.controller.runtimeDidStop()
+        XCTAssertEqual(stopHeld.values, [nil])
+        XCTAssertEqual(stopHarness.probationTime.sleeping, 0)
+
+        // 2. Account / store rotation (`websiteDataStore.rotate()`)
+        let storeHarness = try Harness(timing: timing, test: self)
+        try await storeHarness.signIn()
+        try await storeHarness.select("instance-1")
+        storeHarness.enterBackground()
+        try await eventually { storeHarness.controller.listenerState == .closedForBackground }
+        let (storeHeld, _) = try await storeHarness.enterForegroundToDetachedStatusWait()
+        await storeHarness.websiteDataStore.rotate()
+        XCTAssertEqual(storeHeld.values, [nil])
+        XCTAssertEqual(storeHarness.probationTime.sleeping, 0)
+
+        // 3. Selection change (`runtimeDidOpen` for another runtime)
+        let switchHarness = try Harness(timing: timing, test: self)
+        try await switchHarness.signIn()
+        try await switchHarness.select("instance-1")
+        switchHarness.enterBackground()
+        try await eventually { switchHarness.controller.listenerState == .closedForBackground }
+        let (switchHeld, _) = try await switchHarness.enterForegroundToDetachedStatusWait()
+        _ = try switchHarness.coordinator.selectInstance(id: "instance-2")
+        let secondRuntime = try XCTUnwrap(switchHarness.lastOpened)
+        switchHarness.controller.runtimeDidOpen(secondRuntime)
+        XCTAssertEqual(switchHeld.values, [nil])
+        XCTAssertEqual(switchHarness.probationTime.sleeping, 0)
+
+        // 4. Non-selected host entry answers immediately at bind while selected
+        // host entry waits in the detached batch.
+        let mixedHarness = try Harness(timing: timing, test: self)
+        try await mixedHarness.signIn()
+        try await mixedHarness.select("instance-1")
+        mixedHarness.enterBackground()
+        try await eventually { mixedHarness.controller.listenerState == .closedForBackground }
+        var otherHostHeld: Recorder<DirectPathStatus?>?
+        let (selectedHeld, selectedTarget) = try await mixedHarness.enterForegroundToDetachedStatusWait {
+            otherHostHeld = mixedHarness.requestStatus("instance-2")
+        }
+        XCTAssertEqual(otherHostHeld?.values.count, 1, "non-selected host must answer at bind")
+        XCTAssertEqual(otherHostHeld?.values.first??.preferred, .tunnel)
+        XCTAssertEqual(selectedHeld.values, [], "selected host stays in detached wait")
+        XCTAssertEqual(mixedHarness.probationTime.sleeping, 1)
+        mixedHarness.transport.report(.usable(generation: "g-mixed"), for: selectedTarget)
+        XCTAssertEqual(selectedHeld.values.count, 1)
+        XCTAssertEqual(selectedHeld.values.first??.preferred, .direct)
+        XCTAssertEqual(otherHostHeld?.values.count, 1)
+    }
+
+    /// New `status()` reads arriving after `finishResume()` never join the
+    /// detached batch: they answer immediately while the detached batch stays
+    /// held until direct preference or deadline.
+    @MainActor
+    func testNewStatusReadDuringPostBindWaitAnswersImmediatelyWithoutJoiningBatch() async throws {
+        let harness = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let (detachedHeld, target) = try await harness.enterForegroundToDetachedStatusWait()
+        XCTAssertEqual(detachedHeld.values, [])
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+
+        // New status read during the post-bind wait answers synchronously.
+        let freshRead = harness.requestStatus("instance-1")
+        XCTAssertEqual(freshRead.values.count, 1)
+        XCTAssertEqual(freshRead.values.first??.preferred, .tunnel)
+        XCTAssertEqual(detachedHeld.values, [], "detached batch stays held")
+
+        harness.transport.report(.usable(generation: "g-fresh"), for: target)
+        XCTAssertEqual(detachedHeld.values.count, 1)
+        XCTAssertEqual(detachedHeld.values.first??.preferred, .direct)
+        XCTAssertEqual(freshRead.values.count, 1)
+        XCTAssertEqual(harness.probationTime.sleeping, 0)
+    }
+
+    /// Strict hosts, cold starts / no-listener returns, and returns with no
+    /// target selected settle immediately at bind and never enter the
+    /// post-bind status wait.
+    @MainActor
+    func testStrictColdAndNoTargetReturnsDoNotWaitPastRebind() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+
+        // 1. Strict host on warm return.
+        let strict = try Harness(timing: timing, test: self)
+        try await strict.signIn()
+        let strictURL = try XCTUnwrap(URL(string: "https://\(one)"))
+        strict.controller.setDirectOnly(true, forInstanceURL: strictURL)
+        try await strict.select("instance-1")
+        strict.enterBackground()
+        try await eventually { strict.controller.listenerState == .closedForBackground }
+
+        let strictHeld = try await strict.enterForegroundWhileRebinding()
+        try await eventually { strict.controller.listenerState == .ready }
+        XCTAssertEqual(strictHeld.values.count, 1)
+        XCTAssertEqual(strictHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(strict.probationTime.sleeping, 0)
+        XCTAssertEqual(strict.currentRoutes.map(\.allowFailover), [false])
+
+        // 2. Cold start & no-listener return.
+        let cold = try Harness(timing: timing, test: self)
+        try await cold.signIn()
+        XCTAssertEqual(cold.requestStatus("instance-1").values.count, 1)
+        cold.enterBackground()
+        cold.enterForeground()
+        XCTAssertEqual(cold.requestStatus("instance-1").values.count, 1)
+        XCTAssertEqual(cold.probationTime.sleeping, 0)
+
+        // 3. No target selected (runtime stopped before return).
+        let noTarget = try Harness(timing: timing, test: self)
+        try await noTarget.signIn()
+        try await noTarget.select("instance-1")
+        noTarget.controller.runtimeDidStop()
+        noTarget.enterBackground()
+        try await eventually { noTarget.controller.listenerState == .closedForBackground }
+        let noTargetHeld = try await noTarget.enterForegroundWhileRebinding()
+        try await eventually { noTarget.controller.listenerState == .ready }
+        XCTAssertEqual(noTargetHeld.values.count, 1)
+        XCTAssertEqual(noTargetHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(noTarget.probationTime.sleeping, 0)
+    }
+
+    /// Bind failures settle held status immediately as today, preserving the
+    /// foreign-port guard and arming no post-bind wait.
+    @MainActor
+    func testFailedBindSettlesHeldStatusImmediatelyAndKeepsForeignPortGuard() async throws {
+        // 1. Non-foreign failure.
+        let failed = try Harness(
+            timing: DirectPathTiming(
+                listenerWaitSeconds: 30,
+                rebindSeconds: 10,
+                foregroundSeconds: 600,
+                retrySeconds: [600],
+                backgroundRouteSettleSeconds: 0,
+                foregroundFailoverHoldSeconds: 1
+            ),
+            test: self
+        )
+        try await failed.signIn()
+        try await failed.select("instance-1")
+        failed.enterBackground()
+        try await eventually { failed.controller.listenerState == .closedForBackground }
+        let (_, failedHeld) = try await failed.enterForegroundFailingItsBind(
+            binding: DirectListenerFailureCause(.waiting, code: ENETDOWN),
+            ready: DirectListenerFailureCause(.socket, code: ENETDOWN)
+        )
+        try await eventually { failedHeld.values.count == 1 }
+        XCTAssertEqual(failedHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(failed.probationTime.sleeping, 0)
+
+        // 2. Foreign-port squatter failure: closure withheld and gate `.fault`.
+        let listening = try listeningSockets()
+        let foreign = try Harness(timing: .recovering, test: self)
+        try await foreign.signIn()
+        try await foreign.select("instance-1")
+        let runtime = try XCTUnwrap(foreign.lastOpened)
+        let target = try XCTUnwrap(foreign.transport.selections.last)
+        let port = try foreign.listenerPort(since: listening)
+        foreign.transport.report(.usable(generation: "g1"), for: target)
+        let relayed = LoopbackClient(port: port)
+        defer { relayed.close() }
+        let stream = try await establishDirect(relayed, harness: foreign)
+
+        foreign.enterBackground()
+        try await eventually { stream.isCancelled }
+        relayed.close()
+        try await eventually { await !LoopbackClient.canConnect(to: port) }
+        let squatter = try ControlListener(
+            family: AF_INET,
+            address: "127.0.0.1",
+            port: port.rawValue,
+            reuseAddress: true
+        )
+        defer { squatter.close() }
+
+        foreign.enterForeground()
+        let foreignHeld = foreign.requestStatus("instance-1")
+        try await eventually { foreignHeld.values.count == 1 }
+        XCTAssertEqual(foreignHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(foreignHeld.values.first??.closure, 0, "foreign-port guard must keep closure withheld")
+        XCTAssertEqual(foreign.controller.loadGate(for: runtime), .fault)
+        XCTAssertEqual(foreign.probationTime.sleeping, 0)
+    }
+
+    /// Re-entrant controller calls made from inside a held status reply
+    /// closure (`.lost`, `runtimeDidStop`, `accountWillChange`, background,
+    /// `status`, `.usable`) can never cause any entry in the detached batch to
+    /// be answered more than once.
+    @MainActor
+    func testDetachedHeldStatusBatchIsAnsweredExactlyOnceUnderReentrancy() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+
+        // Sub-case 1: re-entrancy during `.preference` release.
+        let prefHarness = try Harness(timing: timing, test: self)
+        try await prefHarness.signIn()
+        try await prefHarness.select("instance-1")
+        prefHarness.enterBackground()
+        try await eventually { prefHarness.controller.listenerState == .closedForBackground }
+
+        var firstPrefAnswers: [DirectPathStatus?] = []
+        var secondPrefAnswers: [DirectPathStatus?] = []
+        var reentrantRead: DirectPathStatus??
+        let (prefLeadHeld, prefTarget) = try await prefHarness.enterForegroundToDetachedStatusWait {
+            prefHarness.controller.status(for: prefHarness.origin("instance-1")) { status in
+                firstPrefAnswers.append(status)
+                // Re-enter every release & invalidation path synchronously.
+                prefHarness.controller.status(for: prefHarness.origin("instance-1")) { reentrantRead = $0 }
+                if let currentTarget = prefHarness.transport.selections.last {
+                    prefHarness.transport.report(.lost(.connectionEnded), for: currentTarget)
+                }
+                prefHarness.controller.runtimeDidStop()
+                prefHarness.controller.accountWillChange()
+                prefHarness.enterBackground()
+            }
+            prefHarness.controller.status(for: prefHarness.origin("instance-1")) { status in
+                secondPrefAnswers.append(status)
+            }
+        }
+        prefHarness.transport.report(.usable(generation: "g-reent"), for: prefTarget)
+        XCTAssertEqual(prefLeadHeld.values.count, 1)
+        XCTAssertEqual(prefLeadHeld.values.first??.preferred, .direct)
+        XCTAssertEqual(firstPrefAnswers.count, 1)
+        XCTAssertEqual(firstPrefAnswers.first??.preferred, .direct)
+        // Entry 2 ran after entry 1 stopped the runtime, so it gets `nil` once.
+        XCTAssertEqual(secondPrefAnswers, [nil])
+        XCTAssertNotNil(reentrantRead)
+        XCTAssertEqual(prefHarness.probationTime.sleeping, 0)
+        prefHarness.probationTime.advance(10_000)
+        await Task.yield()
+        XCTAssertEqual(prefLeadHeld.values.count, 1)
+        XCTAssertEqual(firstPrefAnswers.count, 1)
+        XCTAssertEqual(secondPrefAnswers.count, 1)
+
+        // Sub-case 2: re-entrancy during `.deadline` release.
+        let deadlineHarness = try Harness(timing: timing, test: self)
+        try await deadlineHarness.signIn()
+        try await deadlineHarness.select("instance-1")
+        deadlineHarness.enterBackground()
+        try await eventually { deadlineHarness.controller.listenerState == .closedForBackground }
+
+        var firstDeadlineAnswers: [DirectPathStatus?] = []
+        var secondDeadlineAnswers: [DirectPathStatus?] = []
+        let (deadlineLeadHeld, deadlineTarget) = try await deadlineHarness.enterForegroundToDetachedStatusWait {
+            deadlineHarness.controller.status(for: deadlineHarness.origin("instance-1")) { status in
+                firstDeadlineAnswers.append(status)
+                if let currentTarget = deadlineHarness.transport.selections.last {
+                    deadlineHarness.transport.report(.usable(generation: "g-late"), for: currentTarget)
+                }
+                deadlineHarness.enterBackground()
+            }
+            deadlineHarness.controller.status(for: deadlineHarness.origin("instance-1")) { status in
+                secondDeadlineAnswers.append(status)
+            }
+        }
+        XCTAssertEqual(deadlineHarness.probationTime.sleeping, 1)
+        deadlineHarness.probationTime.advance(1_000)
+        try await eventually { firstDeadlineAnswers.count == 1 }
+        deadlineHarness.transport.report(.usable(generation: "g-after"), for: deadlineTarget)
+        XCTAssertEqual(deadlineLeadHeld.values.count, 1)
+        XCTAssertEqual(deadlineLeadHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(firstDeadlineAnswers.count, 1)
+        XCTAssertEqual(firstDeadlineAnswers.first??.preferred, .tunnel)
+        XCTAssertEqual(secondDeadlineAnswers, [nil])
+        XCTAssertEqual(deadlineHarness.probationTime.sleeping, 0)
+
+        // Sub-case 3: re-entrancy during `.negative` release.
+        let negHarness = try Harness(timing: timing, test: self)
+        try await negHarness.signIn()
+        try await negHarness.select("instance-1")
+        negHarness.enterBackground()
+        try await eventually { negHarness.controller.listenerState == .closedForBackground }
+
+        var firstNegAnswers: [DirectPathStatus?] = []
+        var secondNegAnswers: [DirectPathStatus?] = []
+        let (negLeadHeld, negTarget) = try await negHarness.enterForegroundToDetachedStatusWait {
+            negHarness.controller.status(for: negHarness.origin("instance-1")) { status in
+                firstNegAnswers.append(status)
+                if let currentTarget = negHarness.transport.selections.last {
+                    negHarness.transport.report(.usable(generation: "g-neg-reent"), for: currentTarget)
+                }
+                negHarness.controller.runtimeDidStop()
+            }
+            negHarness.controller.status(for: negHarness.origin("instance-1")) { status in
+                secondNegAnswers.append(status)
+            }
+        }
+        negHarness.transport.report(.answeredWithoutLink, for: negTarget)
+        XCTAssertEqual(negLeadHeld.values.count, 1)
+        XCTAssertEqual(negLeadHeld.values.first??.preferred, .tunnel)
+        XCTAssertEqual(firstNegAnswers.count, 1)
+        XCTAssertEqual(firstNegAnswers.first??.preferred, .tunnel)
+        XCTAssertEqual(secondNegAnswers, [nil])
+        XCTAssertEqual(negHarness.probationTime.sleeping, 0)
+        negHarness.probationTime.advance(10_000)
+        await Task.yield()
+        XCTAssertEqual(negLeadHeld.values.count, 1)
+        XCTAssertEqual(firstNegAnswers.count, 1)
+        XCTAssertEqual(secondNegAnswers.count, 1)
+    }
+}
+
+private extension Harness {
+    /// Claims and decodes the completed foreground-return JSON records
+    /// currently queued in `pathUse` for `host` under this harness's account
+    /// store.
+    func pendingReturnObjects(for host: String) throws -> [[String: Any]] {
+        let scope = DirectPathUse.Scope(store: websiteDataStore.identifier, host: host)
+        return try pathUse.takePendingReturns(for: scope).map { row in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
+        }
+    }
+
+    /// Drains any completed return records queued from setup or fast-bind
+    /// retry cycles before inspecting the currently open measured visit.
+    func clearPendingReturns(for host: String) {
+        let scope = DirectPathUse.Scope(store: websiteDataStore.identifier, host: host)
+        _ = pathUse.takePendingReturns(for: scope)
+    }
+
+    /// Waits on the `@MainActor` serial executor until the `Task { @MainActor in }`
+    /// enqueued by `plan.connectionSettled` has run.
+    func drainReturnSettlement() async {
+        await Task { @MainActor in }.value
+    }
+}
+
+extension DirectPathControllerTests {
+    // MARK: Foreground return records
+
+    /// A warm automatic return records monotonic timings (`age_s`, `bg`,
+    /// `off_ms`, `bind_ms`, `on_ms`, `select_ms`, `usable_ms`, `pref_ms`,
+    /// `release_ms`, `reason`, `old_public`, `connect_ms`, `backend`,
+    /// `first_ms`, `end_ms`, `result`), is never queued while the visit is
+    /// still open, and distinguishes `bg = off | kept | reopened`.
+    @MainActor
+    func testForegroundReturnRecordsTimingsReasonHandoverAndDirectConnectOnlyAfterVisitEnds() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let scope = DirectPathUse.Scope(store: harness.websiteDataStore.identifier, host: one)
+        let authority = try XCTUnwrap(DirectAuthority(host: one))
+
+        // Stay 1: bg == "off", 42 s away (re-applied on any fast-bind retry).
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let (held, target) = try await harness.enterForegroundToDetachedStatusWait(
+            rebindElapsedMs: 45,
+            awayMs: 42_000
+        )
+        // Isolate the measured open visit from any fast-bind retry cycles.
+        harness.clearPendingReturns(for: one)
+        // Still open: nothing queued for rendezvous yet.
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+
+        // First CONNECT at +52 ms settles on public origin.
+        harness.probationTime.advance(7)
+        let publicPlan = try XCTUnwrap(harness.controller.plan(for: authority))
+        publicPlan.connectionSettled?(.publicOrigin)
+        await harness.drainReturnSettlement()
+
+        // Direct becomes usable + authorised at +355 ms, releasing held status.
+        harness.probationTime.advance(303)
+        harness.transport.report(.usable(generation: "g-rec-1"), for: target)
+        XCTAssertEqual(held.values.count, 1)
+        XCTAssertEqual(held.values.first??.preferred, .direct)
+
+        // Quiet handover runs with 0 public relays -> old_public == 0.
+        let handoverDone = Recorder<DirectHandoverOutcome>()
+        harness.controller.handover(for: harness.origin("instance-1"), other: .sole) {
+            handoverDone.record($0)
+        }
+        try await eventually { handoverDone.values.count == 1 }
+
+        // Second CONNECT at +360 ms settles on direct -> first_ms == 360.
+        harness.probationTime.advance(5)
+        let directPlan = try XCTUnwrap(harness.controller.plan(for: authority))
+        directPlan.connectionSettled?(.direct)
+        await harness.drainReturnSettlement()
+
+        // Still open before background -> still not queued.
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+
+        // End visit 1 at +1_000 ms total.
+        harness.probationTime.advance(640)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let records1 = try harness.pendingReturnObjects(for: one)
+        XCTAssertEqual(records1.count, 1)
+        let rec1 = try XCTUnwrap(records1.first)
+        XCTAssertEqual(rec1["client"] as? String, "ios")
+        XCTAssertGreaterThanOrEqual(rec1["age_s"] as? Int ?? -1, 42)
+        XCTAssertEqual(rec1["bg"] as? String, "off")
+        XCTAssertEqual(rec1["off_ms"] as? Int, 0)
+        XCTAssertEqual(rec1["bind_ms"] as? Int, 45)
+        XCTAssertEqual(rec1["on_ms"] as? Int, 45)
+        XCTAssertEqual(rec1["select_ms"] as? Int, 45)
+        XCTAssertEqual(rec1["usable_ms"] as? Int, 355)
+        XCTAssertEqual(rec1["pref_ms"] as? Int, 355)
+        XCTAssertEqual(rec1["release_ms"] as? Int, 355)
+        XCTAssertEqual(rec1["reason"] as? String, "pref")
+        XCTAssertEqual(rec1["old_public"] as? Int, 0)
+        XCTAssertEqual(rec1["connect_ms"] as? Int, 52)
+        XCTAssertEqual(rec1["backend"] as? String, "public")
+        XCTAssertEqual(rec1["first_ms"] as? Int, 360)
+        XCTAssertEqual(rec1["end_ms"] as? Int, 1_000)
+        XCTAssertEqual(rec1["result"] as? String, "direct")
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+
+        // Stay 2: background App request reopens failover -> bg == "reopened".
+        harness.controller.beginAppRequest()()
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let rec2 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec2["bg"] as? String, "reopened")
+        XCTAssertEqual(rec2["result"] as? String, "idle")
+        harness.clearPendingReturns(for: one)
+
+        // Stay 3: App request in flight when entering background -> bg == "kept".
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        let endAppRequest = harness.controller.beginAppRequest()
+        harness.enterBackground()
+        endAppRequest()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        harness.clearPendingReturns(for: one)
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let rec4 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec4["bg"] as? String, "kept")
+    }
+
+    /// Replanned fenced CONNECTs preserve the original acceptance timestamp
+    /// and identity across replacement plans even when a later CONNECT settles
+    /// first, and an accepted CONNECT that never settles before background
+    /// records `result = "other_only"` with `backend = "none"` (not `"idle"`).
+    @MainActor
+    func testForegroundReturnRecordsOutOfOrderConnectSettlementsAndOtherOnlyResult() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let authority = try XCTUnwrap(DirectAuthority(host: one))
+
+        // Sub-case 1: C1 accepted at +20 ms, C2 accepted at +80 ms and settles
+        // first (.publicOrigin at +90 ms), then C1 is fenced and replanned at
+        // +300 ms (same connectID) and settles (.direct at +310 ms).
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.clearPendingReturns(for: one)
+
+        let firstConnectID = UUID()
+        let secondConnectID = UUID()
+        harness.probationTime.advance(20)
+        _ = try XCTUnwrap(harness.controller.plan(for: authority, connectID: firstConnectID))
+        harness.probationTime.advance(60)
+        let secondPlan = try XCTUnwrap(harness.controller.plan(for: authority, connectID: secondConnectID))
+
+        // C2 settles first as public at +90 ms.
+        harness.probationTime.advance(10)
+        secondPlan.connectionSettled?(.publicOrigin)
+        await harness.drainReturnSettlement()
+
+        // C1 is fenced and replanned at +300 ms under the same connectID, then
+        // settles on direct at +310 ms.
+        harness.probationTime.advance(210)
+        let firstReplan = try XCTUnwrap(harness.controller.plan(for: authority, connectID: firstConnectID))
+        harness.probationTime.advance(10)
+        firstReplan.connectionSettled?(.direct)
+        await harness.drainReturnSettlement()
+
+        harness.probationTime.advance(40)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let rec1 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec1["connect_ms"] as? Int, 20, "replan preserves earliest accepted CONNECT timestamp")
+        XCTAssertEqual(rec1["backend"] as? String, "direct", "backend reflects C1, not earlier-settling C2")
+        XCTAssertEqual(rec1["first_ms"] as? Int, 310)
+        XCTAssertEqual(rec1["result"] as? String, "direct")
+        harness.clearPendingReturns(for: one)
+
+        // Sub-case 2: CONNECT accepted at +35 ms, then backgrounded before
+        // settlement -> result == "other_only", backend == "none" (not "idle").
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.probationTime.advance(35)
+        _ = try XCTUnwrap(harness.controller.plan(for: authority))
+        harness.probationTime.advance(65)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let rec2 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec2["connect_ms"] as? Int, 35)
+        XCTAssertEqual(rec2["backend"] as? String, "none")
+        XCTAssertEqual(rec2["first_ms"] as? Int, -1)
+        XCTAssertEqual(rec2["result"] as? String, "other_only")
+        harness.clearPendingReturns(for: one)
+
+        // Sub-case 3: public-only settled CONNECT -> result == "other_only".
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.probationTime.advance(40)
+        let pubOnly = try XCTUnwrap(harness.controller.plan(for: authority))
+        pubOnly.connectionSettled?(.publicOrigin)
+        await harness.drainReturnSettlement()
+        harness.probationTime.advance(100)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let rec3 = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(rec3["connect_ms"] as? Int, 40)
+        XCTAssertEqual(rec3["backend"] as? String, "public")
+        XCTAssertEqual(rec3["first_ms"] as? Int, -1)
+        XCTAssertEqual(rec3["result"] as? String, "other_only")
+    }
+
+    /// Idle returns emit `result = "idle"`, visits ended by `runtimeDidStop()`
+    /// before any CONNECT emit `result = "unknown"`, and account/store change
+    /// drops both the active visit and all pending return records.
+    @MainActor
+    func testForegroundReturnRecordsIdleAndUnknownEndingsAndDropsOnAccountChange() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let scope = DirectPathUse.Scope(store: harness.websiteDataStore.identifier, host: one)
+
+        // 1. Idle return (no CONNECT, no held status).
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        harness.enterForeground()
+        try await eventually { harness.controller.listenerState == .ready }
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(250)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+
+        let idleRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(idleRec["connect_ms"] as? Int, -1)
+        XCTAssertEqual(idleRec["backend"] as? String, "none")
+        XCTAssertEqual(idleRec["first_ms"] as? Int, -1)
+        XCTAssertEqual(idleRec["release_ms"] as? Int, -1)
+        XCTAssertEqual(idleRec["reason"] as? String, "none")
+        XCTAssertEqual(idleRec["end_ms"] as? Int, 250)
+        XCTAssertEqual(idleRec["result"] as? String, "idle")
+
+        // 2. Visit ended by `runtimeDidStop()` during post-bind wait ->
+        // `result == "unknown"` and `reason == "stale"`.
+        let (stopHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 100)
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(50)
+        harness.controller.runtimeDidStop()
+        XCTAssertEqual(stopHeld.values, [nil])
+
+        let recordsAfterStop = try harness.pendingReturnObjects(for: one)
+        XCTAssertEqual(recordsAfterStop.count, 1)
+        let stopRec = try XCTUnwrap(recordsAfterStop.first)
+        XCTAssertEqual(stopRec["reason"] as? String, "stale")
+        XCTAssertEqual(stopRec["release_ms"] as? Int, 150)
+        XCTAssertEqual(stopRec["end_ms"] as? Int, 150)
+        XCTAssertEqual(stopRec["result"] as? String, "unknown")
+
+        // 3. Account change drops both queued records and any active visit.
+        try await harness.select("instance-1")
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        _ = try await harness.enterForegroundToDetachedStatusWait()
+        await harness.websiteDataStore.rotate()
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: scope), [])
+        let newScope = DirectPathUse.Scope(store: harness.websiteDataStore.identifier, host: one)
+        XCTAssertEqual(harness.pathUse.takePendingReturns(for: newScope), [])
+    }
+
+    /// The controller records the matching `reason` and `release_ms` on return
+    /// records across `bind`, `negative`, `deadline`, and `stale` releases.
+    @MainActor
+    func testForegroundReturnRecordsReleaseReasonsAcrossBindNegativeDeadlineAndStale() async throws {
+        let timing = DirectPathTiming(
+            listenerWaitSeconds: 30,
+            rebindSeconds: 10,
+            foregroundSeconds: 600,
+            backgroundRouteSettleSeconds: 0,
+            foregroundFailoverHoldSeconds: 1
+        )
+        let harness = try Harness(timing: timing, test: self)
+        try await harness.signIn()
+        try await harness.select("instance-1")
+
+        // 1. `negative` (`.answeredWithoutLink`)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let (negHeld, negTarget) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 100)
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(80)
+        harness.transport.report(.answeredWithoutLink, for: negTarget)
+        XCTAssertEqual(negHeld.values.count, 1)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let negRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(negRec["reason"] as? String, "negative")
+        XCTAssertEqual(negRec["release_ms"] as? Int, 180)
+        harness.clearPendingReturns(for: one)
+
+        // 2. `deadline` (remaining 1 s elapsed)
+        let (deadHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 250)
+        harness.clearPendingReturns(for: one)
+        XCTAssertEqual(harness.probationTime.sleeping, 1)
+        harness.probationTime.advance(750)
+        try await eventually { deadHeld.values.count == 1 }
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let deadRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(deadRec["reason"] as? String, "deadline")
+        XCTAssertEqual(deadRec["release_ms"] as? Int, 1_000)
+        harness.clearPendingReturns(for: one)
+
+        // 3. `stale` (background bounce during post-bind wait)
+        let (staleHeld, _) = try await harness.enterForegroundToDetachedStatusWait(rebindElapsedMs: 120)
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(30)
+        harness.enterBackground()
+        XCTAssertEqual(staleHeld.values, [nil])
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let staleRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(staleRec["reason"] as? String, "stale")
+        XCTAssertEqual(staleRec["release_ms"] as? Int, 150)
+        harness.clearPendingReturns(for: one)
+
+        // 4. `bind` (strict host settles immediately at re-bind)
+        let strictURL = try XCTUnwrap(URL(string: "https://\(one)"))
+        harness.controller.setDirectOnly(true, forInstanceURL: strictURL)
+        let strictHeld = try await harness.enterForegroundWhileRebinding()
+        harness.clearPendingReturns(for: one)
+        harness.probationTime.advance(60)
+        try await eventually { harness.controller.listenerState == .ready }
+        XCTAssertEqual(strictHeld.values.count, 1)
+        harness.enterBackground()
+        try await eventually { harness.controller.listenerState == .closedForBackground }
+        let bindRec = try XCTUnwrap(try harness.pendingReturnObjects(for: one).last)
+        XCTAssertEqual(bindRec["reason"] as? String, "bind")
+        XCTAssertEqual(bindRec["release_ms"] as? Int, 60)
+        XCTAssertEqual(bindRec["on_ms"] as? Int, -1, "strict host never writes failover ON")
     }
 }
