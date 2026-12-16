@@ -455,3 +455,149 @@ async def test_hosted_images_use_the_exact_canonical_registration_without_a_trac
             assert all("media_url" not in image for image in step["content"]["hosted"]["images"])
     finally:
         event.remove(engine, "before_cursor_execute", capture)
+
+
+async def test_open_turn_pending_call_falls_back_started_at_in_tool_calls_and_activity_with_zero_writes(
+    engine, session, tmp_path
+):
+    """Open-turn pending calls expose response ``created_at`` as ``started_at`` in ``tool_calls``
+    and Activity detail with zero DB writes, while keeping raw projection evidence and
+    never fabricating ``started_at`` on terminal/settled/unknown calls."""
+    from core.agent_core.messages import (
+        AssistantMessage,
+        HostedAction,
+        HostedNative,
+        HostedRecord,
+        HostedSummary,
+        HostedToolBlock,
+    )
+    from storage import message_deliveries
+    from tests.agent_core.fakes import ORIGIN
+    from tests.test_vibey_agent import _turn
+
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    request = harness.request("work")
+    harness.controller._native_start(request.context)
+    turn_id = _turn(request.context)
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(
+        SESSION, request.context.platform_specific["delivery_id"], UserMessage((text("work"),)),
+    )
+    msg = AssistantMessage(
+        content=(
+            HostedToolBlock(
+                id="host_pending",
+                tool="web_search",
+                action=HostedAction(type="search", queries=("avibe",)),
+                record=HostedRecord(status="pending"),
+                native=HostedNative(source_id="src_testsrc1", payload=({"type": "web_search_call", "status": "in_progress"},)),
+            ),
+            ToolCallBlock("call_pending", "echo", {"n": 1}),
+            ToolCallBlock("call_running", "echo", {"n": 2}),
+            ToolCallBlock("call_done_no_start", "echo", {"n": 3}),
+        ),
+        origin=ORIGIN,
+        stop_reason="tool_use",
+        hosted_summary=HostedSummary(),
+    )
+    response = await store.append_response(SESSION, msg, final=False, metadata=_mark(), turn_id=turn_id)
+    recorded_start = "2026-12-16T01:02:03.456789Z"
+    with engine.begin() as conn:
+        tool_activity_service.record_display_facts(
+            conn, session_id=SESSION, response_id=response.row_id,
+            call_id="call_running", started_at=recorded_start,
+        )
+    await store.append_tool_result(
+        SESSION, ToolResultMessage("call_done_no_start", "echo", (text("ok"),)), details={},
+    )
+    db_path = Path(engine.url.database)
+
+    with engine.connect() as conn:
+        response_created_at = conn.execute(
+            select(messages.c.created_at).where(messages.c.id == response.row_id)
+        ).scalar_one()
+        assert response_created_at
+        changes_before = conn.connection.driver_connection.total_changes
+
+        # Raw projection stays pure evidence: pending call has started_at=None.
+        raw_steps = {
+            step["call_id"]: step
+            for step in tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=(response.row_id,))
+        }
+        assert raw_steps["call_pending"]["status"] == "pending"
+        assert raw_steps["call_pending"]["started_at"] is None
+        assert raw_steps["host_pending"]["status"] == "pending"
+        assert raw_steps["host_pending"]["started_at"] is None
+
+        # Activity API detail (GET /api/sessions/<id>/activity?group_id=) applies fallback on open Turn.
+        groups = agent_activity_service.list_turn_groups(conn, session_id=SESSION)["groups"]
+        assert len(groups) == 1 and groups[0]["open"] is True
+        detail = agent_activity_service.get_turn_group(conn, session_id=SESSION, group_id=groups[0]["id"])
+        assert detail is not None
+        by_id = {row["id"]: row for row in detail["rows"]}
+        assert by_id[f"tool:{response.row_id}:call_pending"]["status"] == "pending"
+        assert by_id[f"tool:{response.row_id}:call_pending"]["started_at"] == response_created_at
+        assert by_id[f"tool:{response.row_id}:host_pending"]["status"] == "pending"
+        assert by_id[f"tool:{response.row_id}:host_pending"]["started_at"] == response_created_at
+        assert by_id[f"tool:{response.row_id}:call_running"]["status"] == "running"
+        assert by_id[f"tool:{response.row_id}:call_running"]["started_at"] == recorded_start
+        assert by_id[f"tool:{response.row_id}:call_done_no_start"]["status"] == "completed"
+        assert by_id[f"tool:{response.row_id}:call_done_no_start"]["started_at"] is None
+
+        assert conn.connection.driver_connection.total_changes == changes_before
+
+    # SQL tool_calls view applies the exact same fallback on open Turn.
+    open_query = run_read_only_query(
+        "select call_id, status, started_at from tool_calls where session_id = 'ses_vibey' order by order_index",
+        db_path=db_path, page_request=None,
+    )
+    assert open_query.rows == [
+        {"call_id": "host_pending", "status": "pending", "started_at": response_created_at},
+        {"call_id": "call_pending", "status": "pending", "started_at": response_created_at},
+        {"call_id": "call_running", "status": "running", "started_at": recorded_start},
+        {"call_id": "call_done_no_start", "status": "completed", "started_at": None},
+    ]
+
+    # Once the Turn terminates without results, pending calls become interrupted with started_at=None.
+    with engine.begin() as conn:
+        message_deliveries.terminalize_turn(
+            conn, turn_id, outcome="canceled", settled_by="test_stop", evidence_kind="test",
+        )
+
+    terminal_query = run_read_only_query(
+        "select call_id, status, started_at from tool_calls where session_id = 'ses_vibey' order by order_index",
+        db_path=db_path, page_request=None,
+    )
+    assert terminal_query.rows == [
+        {"call_id": "host_pending", "status": "interrupted", "started_at": None},
+        {"call_id": "call_pending", "status": "interrupted", "started_at": None},
+        {"call_id": "call_running", "status": "interrupted", "started_at": recorded_start},
+        {"call_id": "call_done_no_start", "status": "completed", "started_at": None},
+    ]
+    with engine.connect() as conn:
+        groups = agent_activity_service.list_turn_groups(conn, session_id=SESSION)["groups"]
+        detail = agent_activity_service.get_turn_group(conn, session_id=SESSION, group_id=groups[0]["id"])
+        assert detail is not None and detail["open"] is False
+        by_id = {row["id"]: row for row in detail["rows"]}
+        assert by_id[f"tool:{response.row_id}:host_pending"]["status"] == "interrupted"
+        assert by_id[f"tool:{response.row_id}:host_pending"]["started_at"] is None
+        assert by_id[f"tool:{response.row_id}:call_pending"]["status"] == "interrupted"
+        assert by_id[f"tool:{response.row_id}:call_pending"]["started_at"] is None
+        assert by_id[f"tool:{response.row_id}:call_running"]["status"] == "interrupted"
+        assert by_id[f"tool:{response.row_id}:call_running"]["started_at"] == recorded_start
+        assert by_id[f"tool:{response.row_id}:call_done_no_start"]["status"] == "completed"
+        assert by_id[f"tool:{response.row_id}:call_done_no_start"]["started_at"] is None
+
+
+def test_data_query_help_explains_tool_calls_pending_and_started_at_fallback(capsys):
+    from vibe.cli import build_parser
+
+    parser = build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["data", "query", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "tool_calls:" in help_text
+    assert "pending" in help_text
+    assert "created_at" in help_text
+    assert "started_at" in help_text
