@@ -116,8 +116,7 @@ def _fast_summary_calls(model_msg: dict[str, Any]) -> list[tuple[int, str, bool]
                 return None
             if "signature" in block and (type(block["signature"]) is not str or not block["signature"]):
                 return None
-            if name != "reply":
-                calls.append((index, call_id, False))
+            calls.append((index, call_id, False))
         elif kind == "thinking":
             if not (block.keys() <= _THINKING_SIMPLE_KEYS) or type(block.get("text")) is not str:
                 return None
@@ -142,7 +141,7 @@ def project_response_summary(
     """Lightweight summary projection for ``list_turn_groups`` (no tool_result or formatting).
 
     Emits the exact same step identities, response anchors, timestamps, and order
-    keys as ``project_response`` filtered by ``name != "reply"``, while skipping
+    keys as ``project_response``, while skipping
     tool-result settlement, formatter rendering, and media resolution that
     group summaries never consume.
     """
@@ -176,12 +175,11 @@ def project_response_summary(
         deferred: dict[str, HostedToolBlock] | None = None
         for index, block in enumerate(message.content):
             if isinstance(block, ToolCallBlock):
-                if block.name != "reply":
-                    calls.append((index, block.id, False))
+                calls.append((index, block.id, False))
             elif isinstance(block, HostedToolBlock):
                 if deferred is None:
                     deferred = pending_hosted(message)
-                if block.id not in deferred and block.tool != "reply":
+                if block.id not in deferred:
                     calls.append((index, block.id, True))
 
     if not calls:
@@ -273,6 +271,39 @@ def response_clock(row_id: str, created_at: str) -> int:
         return int(stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).timestamp() * 1_000_000)
     except (TypeError, ValueError):
         return 0
+
+
+def is_open_turn(turn: Mapping[str, Any] | None) -> bool:
+    """Whether ``turn`` is a live, non-terminal durable Turn."""
+    state = turn.get("state") if isinstance(turn, Mapping) else None
+    return bool(state) and state != "terminal"
+
+
+def apply_open_call_start_fallback(
+    step: Mapping[str, Any],
+    *,
+    open_turn: bool,
+) -> dict[str, Any]:
+    """Fall back ``started_at`` to ``created_at`` for an open call in an open Turn.
+
+    ``project_response()`` stays pure raw evidence (no fabricated timestamps); read-only
+    diagnostic and Activity surfaces apply this zero-write fallback so a mid-command call
+    whose ``ToolStarted`` did not write SQLite still exposes when the call was issued
+    without altering ``status`` (``pending``) or fabricating timestamps on terminal,
+    settled, or unknown calls.
+    """
+    if not open_turn or step.get("status") != "pending" or step.get("started_at") is not None:
+        return dict(step)
+    fallback = step.get("created_at")
+    if not fallback:
+        return dict(step)
+    updated = {**step, "started_at": fallback}
+    content = step.get("content")
+    if isinstance(content, Mapping):
+        activity = content.get("activity")
+        if isinstance(activity, Mapping):
+            updated["content"] = {**content, "activity": {**activity, "started_at": fallback}}
+    return updated
 
 
 def project_response(

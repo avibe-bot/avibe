@@ -451,7 +451,6 @@ class Agent:
         # The images the run's committed tool results generated, which its final delivers: a reply even without text
         # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
         self._generated_images: list[HostedImage] = []
-        self._reply_sent_turn: Optional[str] = None
         # The C-9 cache clock deliberately keys the served provider/model boundary;
         # canonical rows also retain Source identity, but it is not a separate clock.
         self._last_model_at: dict[tuple[str, str], float] = {}
@@ -621,7 +620,6 @@ class Agent:
         *,
         turn_id: str,
         turn_inputs: Iterable[int] | None = None,
-        reply_sent: bool = False,
         pending_inputs: Iterable[AgentInput] = (),
     ) -> AsyncIterator[AgentEvent]:
         """Continue from the committed transcript without consuming another input row.
@@ -632,14 +630,12 @@ class Agent:
         pins only that Turn's inputs. Within the same Turn, newly admitted inputs
         extend the existing pins rather than replacing them. ``pending_inputs`` restores
         accepted but unconsumed steers behind the next response, not into its request.
-        ``reply_sent`` restores a confirmed tool reply of this exact Turn, even if
-        compaction has removed its tool result from the runtime context.
         """
         input = deepcopy(input)
         resume_turn_inputs = None if turn_inputs is None else set(turn_inputs)
         return self._pump(
             turn_id,
-            lambda emit: self._drive(emit, input, consume=False, reply_sent=reply_sent),
+            lambda emit: self._drive(emit, input, consume=False),
             preserve_turn_inputs=True,
             resume_turn_inputs=resume_turn_inputs,
             pending_inputs=deepcopy(tuple(pending_inputs)),
@@ -822,11 +818,8 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
-        reply_sent: bool = False,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
-        if reply_sent:
-            self._reply_sent_turn = self._ctx.turn_id
         loaded = False
         try:
             try:
@@ -1521,12 +1514,12 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    delivered_by_tool = bool(self._generated_images) or self._reply_sent_turn == self._ctx.turn_id
-                    replied = has_reply(message, generated_images=delivered_by_tool)
-                    normal_unanswered_stop = message.stop_reason == "stop" and not delivered_by_tool
+                    generated_images = bool(self._generated_images)
+                    replied = has_reply(message, generated_images=generated_images)
+                    normal_unanswered_stop = message.stop_reason == "stop" and not generated_images
                     # A tool_use stop with only thinking or whitespace has no call to execute.
                     blank_stop = (
-                        not delivered_by_tool and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
+                        not generated_images and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
                     )
                     response, final = await self._commit_model_message(
                         message,
@@ -1587,6 +1580,7 @@ class Agent:
                     emit,
                     skip=_SKIPPED if skip or end else None,
                     skip_calls=skip_calls,
+                    persist_tool_start=recovery_message.stop_reason in ("error", "aborted"),
                 )
                 if end or step_end:
                     self._open = False
@@ -1668,7 +1662,12 @@ class Agent:
                 continue
 
             terminate, step_end = await self._calls(
-                message.tool_calls, response, tools, emit, skip=_SKIPPED if skip or end else None
+                message.tool_calls,
+                response,
+                tools,
+                emit,
+                skip=_SKIPPED if skip or end else None,
+                persist_tool_start=message.stop_reason in ("error", "aborted"),
             )
             end = end or step_end
             if end:
@@ -1734,6 +1733,7 @@ class Agent:
         *,
         skip: Optional[str] = None,
         skip_calls: Optional[Mapping[str, str]] = None,
+        persist_tool_start: bool = False,
     ) -> tuple[bool, bool]:
         """A response's calls, group after group (C-3 sections 2 and 3): whether a result terminates the run, and
         whether a hook ended it. ``skip`` settles every call with that text instead, one at a time, running none;
@@ -1755,14 +1755,34 @@ class Agent:
                 gated.append((call, result, not ended))
                 end = end or ended
             running: dict[int, asyncio.Task[ToolResult]] = {}
+            started_times: dict[int, tuple[float, str]] = {}
             try:
                 for index, (call, result, _) in enumerate(gated):
                     if call.id not in (skip_calls or {}):
+                        started_mono = time.monotonic()
+                        started_iso = datetime.now(timezone.utc).isoformat()
+                        started_times[index] = (started_mono, started_iso)
+                        started_at_committed = False
+                        if persist_tool_start and result is None and response.row_id:
+                            record_started = getattr(self.store, "record_tool_started", None)
+                            if callable(record_started):
+                                started_at_committed = bool(
+                                    await self._scope.call(
+                                        lambda rs=record_started, cid=call.id, iso=started_iso: rs(
+                                            self.session_id,
+                                            response_id=response.row_id,
+                                            call_id=cid,
+                                            started_at=iso,
+                                        ),
+                                    )
+                                )
                         await emit(
                             ToolStarted,
                             tool_call_id=call.id,
                             name=call.name,
                             preview=json.dumps(call.arguments, ensure_ascii=False)[:500],
+                            started_at=started_iso,
+                            started_at_committed=started_at_committed,
                         )
                     if result is None:
                         instance = CallInstance(response.session_id, response.row_id, response.context_seq, call.id)
@@ -1785,6 +1805,8 @@ class Agent:
                         result,
                         emit,
                         emit_finished=call.id not in (skip_calls or {}),
+                        response_id=response.row_id,
+                        started=started_times.get(index),
                     )
                     terminate = terminate or result.terminate
             finally:
@@ -1812,19 +1834,43 @@ class Agent:
         emit: Callable[..., Awaitable[None]],
         *,
         emit_finished: bool = True,
+        response_id: Optional[str] = None,
+        started: Optional[tuple[float, str]] = None,
     ) -> None:
         message = ToolResultMessage(call.id, call.name, result.content, result.is_error, hosted=result.hosted)
         validate_message_append(self._rows, session_id=self.session_id, kind="tool_result", message=message)
         await self._save_state()
-        row = await self._scope.call(
-            lambda: self.store.append_tool_result(self.session_id, deepcopy(message), details=deepcopy(result.details)),
-            interruptible=False,
-        )
+        display_facts: Optional[dict[str, Any]] = None
+        if emit_finished and response_id and started is not None:
+            started_mono, started_iso = started
+            ended_iso = datetime.now(timezone.utc).isoformat()
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            display_facts = {
+                "started_at": started_iso,
+                "ended_at": ended_iso,
+                "duration_ms": duration_ms,
+            }
+        commit_with_facts = getattr(self.store, "append_tool_result_with_display_facts", None)
+        if callable(commit_with_facts) and display_facts is not None:
+            row = await self._scope.call(
+                lambda: commit_with_facts(
+                    self.session_id,
+                    deepcopy(message),
+                    details=deepcopy(result.details),
+                    response_id=response_id,
+                    display_facts=display_facts,
+                ),
+                interruptible=False,
+            )
+            facts_committed = True
+        else:
+            row = await self._scope.call(
+                lambda: self.store.append_tool_result(self.session_id, deepcopy(message), details=deepcopy(result.details)),
+                interruptible=False,
+            )
+            facts_committed = False
         self._rows.append(row)
         # The committed result, which a settlement race may have taken from another writer, not this execution's.
-        if (isinstance(row.message, ToolResultMessage) and row.message.tool_name == "reply"
-                and not row.message.is_error and row.payload.get("details", {}).get("reply_sent") is True):
-            self._reply_sent_turn = self._ctx.turn_id
         committed = row.message.hosted if isinstance(row.message, ToolResultMessage) else None
         if (committed is not None and isinstance(committed.record, HostedRecord)
                 and committed.record.status == "completed" and call.name == "image_generate"):
@@ -1837,6 +1883,7 @@ class Agent:
                 event_id=row.row_id,
                 is_error=result.is_error,
                 watch_id=result.details.get("watch_id"),
+                display_facts_committed=facts_committed,
             )
 
     async def _execute(

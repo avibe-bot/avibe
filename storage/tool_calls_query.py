@@ -8,7 +8,14 @@ from __future__ import annotations
 
 import json
 
-from core.tool_activity import capability, linked_step, object_value, project_response
+from core.tool_activity import (
+    apply_open_call_start_fallback,
+    capability,
+    is_open_turn,
+    linked_step,
+    object_value,
+    project_response,
+)
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.payload_blobs import hydrate_tool_result_from_blob
 
@@ -92,7 +99,13 @@ TOOL_CALLS_VIEW = tool_calls_view()
 
 
 def sql_response_steps(row, results, turn):
-    return json.dumps(project_response(object_value(row), json.loads(results or "[]"), object_value(turn)), ensure_ascii=False)
+    turn_obj = object_value(turn)
+    open_turn = is_open_turn(turn_obj)
+    steps = project_response(object_value(row), json.loads(results or "[]"), turn_obj)
+    return json.dumps(
+        [apply_open_call_start_fallback(step, open_turn=open_turn) for step in steps],
+        ensure_ascii=False,
+    )
 
 
 def sql_trace_owned(response_id, content, metadata, context_seq, trace_metadata):

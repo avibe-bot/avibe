@@ -308,7 +308,9 @@ def test_cleanup_lookup_distinguishes_bind_failure_from_database_failure(phones,
                 return sql, tuple(object() if arg == grant else arg for arg in params)
             return 'SELECT id FROM missing_fixture_table', ()
         return sql, params
-    event.listen(engine, 'before_cursor_execute', fault_lookup, retval=True)
+    from sqlalchemy import Engine
+
+    event.listen(Engine, 'before_cursor_execute', fault_lookup, retval=True)
     try:
         def sign_out():
             device_registry.sign_out(phone.viewer[0], 'owner', owner=True, caller=None, device_id=phone.device,
@@ -319,7 +321,7 @@ def test_cleanup_lookup_distinguishes_bind_failure_from_database_failure(phones,
         else:
             sign_out()
     finally:
-        event.remove(engine, 'before_cursor_execute', fault_lookup)
+        event.remove(Engine, 'before_cursor_execute', fault_lookup)
     assert hits == [True]
     with engine.connect() as reg:
         if fault == 'database':  # Sign-out was not acknowledged; the whole writer rolled back.

@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Optional
 from config.v2_config import TelegramConfig
 from modules.agents.catalog import display_name_for_backend
 from core import chat_discovery
-from core.message_context import resolve_context_scope_settings_key, resolve_context_thread_id
+from core.message_context import bound_bot_handle, resolve_context_scope_settings_key, resolve_context_thread_id
 from vibe.i18n import get_supported_languages, t as i18n_t
 from vibe.proxy import resolve_proxy
 from modules.agents.native_sessions import AgentNativeSessionService, NativeResumeSession
@@ -446,16 +446,16 @@ class TelegramBot(BaseIMClient):
         if context is None:
             return
 
-        raw_text = message.get("text") or message.get("caption") or ""
+        raw_text, entities = self._text_and_entities(message)
         text = self._normalize_command_text(raw_text)
         if self._is_command_for_other_bot(text):
             return
 
-        explicitly_addressed = self._is_explicitly_addressed(message, text)
+        explicitly_addressed = self._is_explicitly_addressed(message, text, entities)
 
         effective_require_mention = self._effective_require_mention(context)
 
-        text = self._strip_leading_bot_mention(message, text)
+        text = self._strip_leading_bot_mention(text, entities)
 
         if await self._consume_cwd_prompt(context, text):
             return
@@ -533,6 +533,10 @@ class TelegramBot(BaseIMClient):
         text: str,
     ) -> MessageContext:
         if not self._should_auto_create_topic(context, message, text):
+            return context
+        # A General-topic Bot binding must not be lost by moving the post
+        # to a new topic that inherits an Agent from the parent channel.
+        if await asyncio.to_thread(bound_bot_handle, context, self.settings_manager):
             return context
 
         try:
@@ -886,7 +890,27 @@ class TelegramBot(BaseIMClient):
         bot_username = str((self._bot_user or {}).get("username") or "")
         return bool(bot_username) and username.lower() != bot_username.lower()
 
-    def _strip_leading_bot_mention(self, message: dict[str, Any], text: str) -> str:
+    @staticmethod
+    def _text_and_entities(message: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        if message.get("text"):
+            return message["text"], message.get("entities") or []
+
+        caption = message.get("caption") or ""
+        if not message.get("caption_entities"):
+            return caption, []
+        # Telegram counts UTF-16 units in the raw caption; mention checks slice stripped Python text.
+        leading = len(caption) - len(caption.lstrip())
+        encoded = caption.encode("utf-16-le")
+        mentions = []
+        for entity in message.get("caption_entities") or []:
+            if entity.get("type") == "mention":
+                start = int(entity.get("offset", 0)) * 2
+                offset = len(encoded[:start].decode("utf-16-le", errors="replace")) - leading
+                # Telegram @usernames are ASCII, so their lengths need no conversion.
+                mentions.append({**entity, "offset": offset})
+        return caption.strip(), mentions
+
+    def _strip_leading_bot_mention(self, text: str, entities: list[dict[str, Any]]) -> str:
         stripped = (text or "").strip()
         if not stripped or stripped.startswith("/"):
             return stripped
@@ -895,7 +919,6 @@ class TelegramBot(BaseIMClient):
         if not username:
             return stripped
 
-        entities = message.get("entities") or []
         candidate = stripped
         for entity in entities:
             if entity.get("type") != "mention":
@@ -967,7 +990,9 @@ class TelegramBot(BaseIMClient):
         await self._controller.command_handler.handle_set_cwd(context, stripped)
         return True
 
-    def _is_explicitly_addressed(self, message: dict[str, Any], text: str) -> bool:
+    def _is_explicitly_addressed(
+        self, message: dict[str, Any], text: str, entities: list[dict[str, Any]]
+    ) -> bool:
         if text.startswith("/"):
             head = text.split(maxsplit=1)[0]
             _, username = self._split_command_target(head)
@@ -982,7 +1007,6 @@ class TelegramBot(BaseIMClient):
         username = str((self._bot_user or {}).get("username") or "")
         if not username:
             return False
-        entities = message.get("entities") or []
         for entity in entities:
             if entity.get("type") != "mention":
                 continue

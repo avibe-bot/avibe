@@ -3263,6 +3263,18 @@ def test_bind_agent_session_by_id_holds_a_switched_session_for_the_new_backend(t
         accept(vibey)
         assert state(vibey) == ("vibey", vibey, None)
 
+        # Return without ever starting Codex. Vibey binds the same id as before,
+        # which must not be mistaken for a late bind from the abandoned route.
+        for backend in ("codex", "vibey"):
+            with service.engine.begin() as conn:
+                workbench_sessions_service.update_session(
+                    conn, vibey, agent_backend=backend, agent_name=backend, runtime_idle_through_turn=""
+                )
+        service.bind_agent_session_by_id(session_id=vibey, native_session_id=vibey, vibe_agent_backend="vibey")
+        assert state(vibey)[:2] == ("vibey", vibey)
+        accept(vibey)
+        assert state(vibey)[2] is None
+
         # Accept-then-bind (Claude reports acceptance before its init binds the id).
         claude = switched("slack_claude", "codex", "claude")
         accept(claude)

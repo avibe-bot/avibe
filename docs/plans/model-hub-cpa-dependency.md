@@ -61,23 +61,36 @@ fixed, and every supported archive records its published byte size, archive
 SHA-256, and extracted binary SHA-256. The verified upstream bytes are published
 under an Avibe-owned release tag before the manifest pin lands. For patched
 dependencies, the assets are built from the reviewed source and patches before
-publication. A scheduled guard verifies that release and preserves a
-manifest-keyed backup that can restore missing assets without overwriting a
-mismatched asset.
+publication. For bundled-pin adoption (without dynamic-channel promotion),
+qualify the candidate record with
+`.github/workflows/model-hub-engine-bundled-qualification.yml` (deterministic
+six-platform rebuild, six native `platform-smoke` checks, hosted-tool wire
+comparison against `master`'s pin, and the loopback native Responses suite);
+bundled-pin rehearsals are structurally ineligible for dynamic-channel
+promotion (`model-hub-engine-qualification.yml` remains mandatory for
+`patches/model-hub-engine-channel.json`). A scheduled guard verifies that
+release and preserves a manifest-keyed backup that can restore missing assets
+without overwriting a mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.20-5`: `avibe-bot/CLIProxyAPI`
-`v8.1.20` at `5c828a66b8884c9c8bd64fe6fcaf0abee1e6b468` (upstream `v8.1.20`
-plus the Content Profile fork commits, scoped aggregate tool-replay fix,
-negotiated native Responses WebSocket support (default off in Avibe), and
-Antigravity CLI client identity fix), built with Go 1.26.10 for macOS, Linux
+The packaged target is `model-hub-engine-v8.1.28-3`: `avibe-bot/CLIProxyAPI`
+`v8.1.28` (`avibe/v8.1.28-fixes`) at `e1f7a89e9e7a28df4001ef2a2cd56dc1f73c1ae2`
+(12 commits on top of `-2` `f980f54fa`: upstream `v8.1.21..v8.1.28` plus the
+carried-forward fork commits, `perf(kvstore)` safe periodic defaults/corrupt-db
+recovery/zero-write no-ops, Antigravity native web-search routing and fallback
+fixes with caller thinking preservation, keeping search-only tools alone under
+the AGY content profile without AGY builtin function injection, and shared
+stream logging attempt/header fixes), built with Go 1.26.10 for macOS, Linux
 and Windows on x64 and arm64. The packaged manifest is an exact copy of the
-[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.20-5/model-hub-engine-manifest.json).
-The seven-patch build series reuses the first six patches of the previous pins
-(five from `patches/model-hub-cpa-v8.1.2/` and the OAuth callback forwarder
-from `patches/model-hub-cpa-v8.1.12/`) and the ported Claude retry-header patch
-under `patches/model-hub-cpa-v8.1.20/claude-retry-headers-on-error-responses.patch`;
-the Gemini Antigravity tool schema, CLI/AGY content-profile, and negotiated
-native Responses changes live in the fork source. Reverting the pin and its
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-3/model-hub-engine-manifest.json).
+The seven-patch build series reuses five unchanged overlays from earlier pins
+(four from `patches/model-hub-cpa-v8.1.2/` and the Claude retry-header patch
+from `patches/model-hub-cpa-v8.1.20/`) together with two minimally ported
+overlays under `patches/model-hub-cpa-v8.1.28/`
+(`oauth-callback-forwarder-loopback.patch` and
+`codex-compat-upstream-item-ids.patch`); the Gemini Antigravity tool schema,
+CLI/AGY content-profile and search-only tool boundary, negotiated native
+Responses, kvstore hardening, Antigravity stream logging, and Antigravity
+native web search fixes live in the fork source. Reverting the pin and its
 frozen contract restores the previous engine target in subsequent Avibe builds;
 it does not alter already published releases.
 

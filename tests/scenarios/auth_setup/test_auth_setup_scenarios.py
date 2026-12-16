@@ -786,6 +786,7 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
     with invocation_authority(cli._cli_invocation_authority()):
         ctx = devices.invocation()
         assert ctx.authority.is_remote and ctx.authority.subject == subject and ctx.session_id == session_id
+        day = old['days'][0]
         if instance_kind == 'organization':
             for operation, args in [(devices.health_status, ()), (devices.health_read, (['steps'],))]:
                 with pytest.raises(MobileError) as refused:
@@ -795,15 +796,15 @@ def test_mobile_health_fake_device_connect_read_and_revoke_closed_loop(
         else:
             assert devices.health_status(ctx)['read_allowed']
             metrics = devices.health_read(ctx, ['steps', 'sleep', 'heart_rate', 'resting_heart_rate', 'hrv'],
-                                          start='2026-11-18', end='2026-11-18')['metrics']
+                                          start=day, end=day)['metrics']
             assert metrics['steps']['items'][0]['value'] == {'count': 987654321}
             assert metrics['sleep']['items'][0]['value']['in_bed_minutes'] is None
             assert metrics['heart_rate']['items'][0]['value'] == {'min_bpm': 50, 'average_bpm': 72.5, 'max_bpm': 140}
             assert metrics['resting_heart_rate']['items'][0]['value'] == {'bpm': 55}
             assert metrics['hrv']['items'][0]['value'] == {'sdnn_ms': 42.5} and not metrics['hrv']['confirmation_required']
         assert devices.erase_health(ctx) == {'purged': True}
-    from tests.test_mobile_health import upload_payload
-    stale_upload = dict(upload_payload(seq=22, day='2026-11-18', names=['steps']),
+    from tests.fixtures.device_storage.released_health_days import dated_upload
+    stale_upload = dict(dated_upload(seq=22, day=day, names=['steps']),
                         grant_id=manifest.get('grant_id', '0' * 32), stream='recent')
     with pytest.raises(MobileError) as retired:
         devices.upload_health_days(token, stale_upload, open_source=open_paired_source)
@@ -5454,8 +5455,8 @@ def test_api_key_setup_does_not_schedule_a_model(
             "openai_chat": "/v1/chat/completions",
         }
         listing_path = "/v1beta/models" if protocol == "google" else "/v1/models"
-        # A Gemini Source keeps the names Google lists; any other Google Source the bare ids.
-        listed_id = "models/relay-model" if vendor == "gemini" else "relay-model"
+        # The Google REST collection is not part of a routing id, regardless of vendor.
+        listed_id = "relay-model"
 
         async def upstream(request):
             body = await request.json() if request.method == "POST" else None

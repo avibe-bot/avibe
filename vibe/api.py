@@ -47,7 +47,7 @@ from config.v2_settings import (
     ChannelSettings,
     GuildSettings,
     UserSettings,
-    RoutingSettings,
+    SettingsState,
     _UNSET_AGENT_BINDING,
     LEGACY_ROUTING_ALIASES,
     normalize_show_message_types,
@@ -3013,7 +3013,7 @@ def _vault_engine():
     # route is the first to initialize SQLite on an upgraded install with legacy
     # sessions, ``ensure_sqlite_state`` requires a platform and would otherwise raise.
     ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-    return get_cached_sqlite_engine(paths.get_sqlite_state_path())
+    return get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
 
 
 @lru_cache(maxsize=16)
@@ -4639,7 +4639,7 @@ def run_pending_vault_wal_cleanup(engine=None) -> dict:
     if engine is None:
         if not paths.get_sqlite_state_path().is_file():
             return {"pending": False}
-        engine = get_cached_sqlite_engine()
+        engine = get_cached_sqlite_engine(synchronous_full=True)
     with engine.connect() as conn:
         owed = vault_service.read_wal_cleanup_owed(conn)
     if not owed:
@@ -7797,11 +7797,13 @@ def save_thread_settings(payload: dict, *, user_context: Any = None) -> dict:
             ),
         )
         store.update_thread(channel_id, thread_id, settings, platform=platform, user_context=user_context)
+        saved = _scope_settings_payload(settings, platform)
+        _annotate_scope_bots(store, [saved])
         return {
             "ok": True,
             "channel_id": channel_id,
             "thread_id": thread_id,
-            "settings": _scope_settings_payload(settings, platform),
+            "settings": saved,
         }
 
 
@@ -7848,7 +7850,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
     """
     from vibe.authorization import require_instance_role
 
-    require_instance_role(user_context, "member")
+    context = require_instance_role(user_context, "member")
     platform = str(payload.get("platform") or _current_platform())
     kind = payload.get("scope")
     native_id = str(payload.get("id") or "").strip()
@@ -7870,6 +7872,15 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
         if problem:
             raise ScopeSettingsRequestError("invalid_changes", f"{name} {problem}")
     expected_agent_name = payload.get("expected_agent_name", scope_settings.MISSING)
+    expected_bot_handle = payload.get("expected_bot_handle")
+    if expected_bot_handle is not None and not isinstance(expected_bot_handle, str):
+        raise ScopeSettingsRequestError("invalid_changes", "expected_bot_handle")
+    routing = changes.get("routing", {})
+    if routing.get("bot_handle") is not None:
+        from config.platform_registry import im_platform_ids
+
+        if platform not in im_platform_ids():
+            raise ScopeSettingsRequestError("invalid_scope", "platform")
     if "routing" in changes and (
         expected_agent_name is scope_settings.MISSING
         or (expected_agent_name is not None and not isinstance(expected_agent_name, str))
@@ -7894,15 +7905,22 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 thread_id=thread_id,
                 changes=changes,
                 expected_agent_name=expected_agent_name,
+                expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
+                default_bot_on_enable=(
+                    payload.get("default_bot_on_enable") is True and user_context is not None and context.is_instance_owner
+                ),
                 user_context=user_context,
             )
+        except scope_settings.InvalidBotRouteError as exc:
+            raise ScopeSettingsRequestError("invalid_changes", str(exc)) from exc
         except scope_settings.ScopeNotFoundError as exc:
             raise ScopeSettingsRequestError("user_not_found", "User not found", status=404) from exc
         if kind == "user":
             settings_payload = _user_settings_payload(saved, platform)
         else:
             settings_payload = _scope_settings_payload(saved, platform)
+        _annotate_scope_bots(store, [settings_payload])
     result = {"ok": True, "platform": platform, "scope": kind, "id": native_id, "settings": settings_payload}
     if kind == "thread":
         result["thread_id"] = thread_id
@@ -8966,6 +8984,20 @@ def _current_platform() -> str:
     return load_config().platform
 
 
+def _annotate_scope_bots(store: SettingsStore, rows) -> None:
+    # Bot removal does not bump the settings revision. Resolve availability
+    # once per response, never from a cached SettingsState.
+    bound = [row for row in rows if row["routing"].get("bot_handle") is not None]
+    if not bound:
+        return
+    from storage.settings_service import available_scope_bots
+
+    with store._service.engine.connect() as conn:
+        available = available_scope_bots(conn)
+    for row in bound:
+        row["bot_available"] = row["routing"]["bot_handle"] in available
+
+
 def _scope_settings_payload(settings: ChannelSettings, platform: str) -> dict:
     return {
         "enabled": settings.enabled,
@@ -8975,6 +9007,7 @@ def _scope_settings_payload(settings: ChannelSettings, platform: str) -> dict:
         "require_bind": settings.require_bind,
         "routing": routing_to_dict(settings.routing),
         "expected_agent_name": _agent_binding_expectation(settings),
+        "expected_bot_handle": settings.routing.bot_handle,
     }
 
 
@@ -8988,6 +9021,7 @@ def _user_settings_payload(settings: UserSettings, platform: str) -> dict:
         "custom_cwd": settings.custom_cwd,
         "routing": routing_to_dict(settings.routing),
         "expected_agent_name": _agent_binding_expectation(settings),
+        "expected_bot_handle": settings.routing.bot_handle,
     }
 
 
@@ -9031,6 +9065,10 @@ def _settings_to_payload(store: SettingsStore, platform: str, *, user_context: A
     ]
     for user_id, u in store.get_users_for_platform(platform).items():
         payload["users"][user_id] = _user_settings_payload(u, platform)
+    _annotate_scope_bots(store, [
+        *payload["channels"].values(), *payload["users"].values(),
+        *(row for topics in payload["threads"].values() for row in topics.values()),
+    ])
     # Match the bind-code routes without defaulting a missing context to local Owner.
     if isinstance(user_context, Mapping):
         user_context = context_from_session_payload(user_context)
@@ -10664,6 +10702,71 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         return None
 
 
+def _is_opencode_major_upgrade_request(name: str, upgrade: dict | None) -> bool:
+    return (
+        name == "opencode"
+        and isinstance(upgrade, dict)
+        and isinstance(upgrade.get("from"), str)
+        and isinstance(upgrade.get("to"), str)
+        and upgrade["from"].startswith("1.")
+        and upgrade["to"].startswith("2.")
+    )
+
+
+def _run_opencode_major_upgrade_via_controller(upgrade: dict) -> tuple[dict, bool]:
+    """Coordinate a manual OpenCode 1.x -> 2.x upgrade through the running controller."""
+    from vibe import internal_client, runtime
+
+    lang = _configured_backend_language()
+    try:
+        response = internal_client.run_opencode_major_upgrade_sync(
+            upgrade,
+            timeout=float(_AGENT_INSTALL_POLL_TIMEOUT_SECONDS),
+        )
+    except internal_client.InternalServerUnavailable:
+        if not runtime.service_process_running():
+            return install_agent("opencode", upgrade=upgrade), False
+        return {
+            "ok": False,
+            "code": "controller_unavailable",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+    except internal_client.InternalServerTimeout:
+        return {
+            "ok": False,
+            "code": "controller_timeout",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+
+    status_code = response.get("status_code")
+    body = response.get("body") if isinstance(response.get("body"), dict) else {}
+    if status_code == 200 and isinstance(body.get("result"), dict):
+        return body["result"], bool(body.get("refreshed"))
+    if status_code == 409 or body.get("code") == "backend_busy":
+        return {
+            "ok": False,
+            "code": "backend_busy",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeBusy", lang),
+            "output": None,
+        }, False
+    error_code = str(body.get("code") or body.get("error") or "controller_error")
+    raw_detail = body.get("message") or body.get("error") or error_code
+    logger.warning(
+        "OpenCode major upgrade controller call failed: status=%s code=%s detail=%s",
+        status_code,
+        error_code,
+        raw_detail,
+    )
+    return {
+        "ok": False,
+        "code": error_code,
+        "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+        "output": None,
+    }, False
+
+
 def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
     """Start backend CLI install/upgrade in a background job.
 
@@ -10703,7 +10806,12 @@ def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
         try:
             refresh_supported = supports_runtime_refresh(name)
             runtime_before = _agent_runtime_fingerprint(name) if refresh_supported else None
-            result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
+            if _is_opencode_major_upgrade_request(name, upgrade):
+                assert isinstance(upgrade, dict)
+                result, coordinated_refresh = _run_opencode_major_upgrade_via_controller(upgrade)
+            else:
+                coordinated_refresh = False
+                result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
             verified = result.get("detection")
             if result.get("ok") and (not isinstance(verified, dict) or verified.get("status") != "ok"
                                      or not verified.get("version") or verified.get("path") != result.get("path")):
@@ -10711,21 +10819,25 @@ def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
                           "message": backend_t("cliHealth.installReadbackFailed", _configured_backend_language())}
             if result.get("ok") and refresh_supported:
                 try:
-                    runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
-                    if runtime_before is None or runtime_before != runtime_after:
-                        result["restart"] = restart_backend(
-                            name,
-                            metadata={"reason": "agent_install_job", "source": "ui_api"},
-                        )
+                    if coordinated_refresh:
+                        result["restart"] = {"ok": True}
+                        record_backend_apply_receipt(name, result["restart"])
                     else:
-                        logger.info(
-                            "Skipping %s backend refresh after install: effective CLI runtime unchanged",
-                            name,
-                        )
-                        result["restart"] = {
-                            "ok": True,
-                            "skipped": True,
-                        }
+                        runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
+                        if runtime_before is None or runtime_before != runtime_after:
+                            result["restart"] = restart_backend(
+                                name,
+                                metadata={"reason": "agent_install_job", "source": "ui_api"},
+                            )
+                        else:
+                            logger.info(
+                                "Skipping %s backend refresh after install: effective CLI runtime unchanged",
+                                name,
+                            )
+                            result["restart"] = {
+                                "ok": True,
+                                "skipped": True,
+                            }
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Backend refresh after %s install job failed: %s",
@@ -11734,7 +11846,7 @@ def _run_install_command(
 
             return {
                 "ok": True,
-                "message": f"{name} {mode}d successfully" if mode == "install" else f"{name} upgraded successfully",
+                "message": f"{name} installed successfully" if mode == "install" else f"{name} upgraded successfully",
                 "path": installed_path,
                 "output": output,
                 "detection": health,
@@ -18992,6 +19104,7 @@ def get_users(platform: Optional[str] = None) -> dict:
     users = {}
     for user_id, u in store.get_users_for_platform(platform).items():
         users[user_id] = _user_settings_payload(u, platform)
+    _annotate_scope_bots(store, users.values())
     return {"ok": True, "users": users}
 
 
@@ -18999,7 +19112,7 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
     """Save user settings (bulk update from UI)."""
     from vibe.authorization import require_instance_role
 
-    require_instance_role(user_context, "member")
+    authority = require_instance_role(user_context, "member")
     # Keep unvalidated request candidates out of the process-wide cache.
     with contextlib.closing(SettingsStore()) as store:
         platform = payload.get("platform") or _current_platform()
@@ -19016,8 +19129,11 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
                 bound_at=up.get("bound_at", existing.bound_at if existing else ""),
                 enabled=up.get("enabled", existing.enabled if existing else True),
                 show_message_types=scope_settings.normalize_scope_message_types(up.get("show_message_types"), platform),
-                custom_cwd=up.get("custom_cwd"),
-                routing=_parse_routing(scope_settings.normalize_scope_routing(up.get("routing") or {})),
+                custom_cwd=up.get("custom_cwd", existing.custom_cwd if existing else None),
+                routing=(
+                    existing.routing if existing and "routing" not in up
+                    else _parse_routing(scope_settings.normalize_scope_routing(up.get("routing") or {}))
+                ),
                 dm_chat_id=existing.dm_chat_id if existing else "",
                 pending_bind_menu_hint=existing.pending_bind_menu_hint if existing else False,
                 _agent_name_at_load=up.get("expected_agent_name", _UNSET_AGENT_BINDING),
@@ -19026,10 +19142,14 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
         # Merge instead of replace: update existing users and add new ones,
         # but preserve users not included in the payload (e.g. concurrently bound)
         current_users = store.get_users_for_platform(platform)
-        for uid, user_settings in users.items():
-            current_users[uid] = user_settings
+        added = users.keys() - current_users.keys()
+        current_users.update(users)
         store.set_users_for_platform(platform, current_users)
-        store.save(user_context=user_context)
+        if added and user_context is not None and authority.can_manage_access_members:
+            keys = frozenset(store._user_key(uid, platform) for uid in added)
+            store.save(user_context=user_context, new_dm_keys=keys)
+        else:
+            store.save(user_context=user_context)
         return get_users(platform)
 
 
@@ -19044,14 +19164,14 @@ def toggle_admin(user_id: str, is_admin: bool, platform: Optional[str] = None) -
     return {"ok": True}
 
 
-def remove_user(user_id: str, platform: Optional[str] = None) -> dict:
+def remove_user(user_id: str, platform: Optional[str] = None, *, user_context: Any = None) -> dict:
     """Remove a bound user."""
     store = SettingsStore.get_instance()
     platform = platform or _current_platform()
     user = store.get_user(user_id, platform=platform)
     if user is None:
         return {"ok": False, "error": "User not found"}
-    store.remove_user(user_id, platform=platform)
+    store.remove_user(user_id, platform=platform, user_context=user_context)
     return {"ok": True}
 
 
@@ -19132,43 +19252,26 @@ def auto_bind_wechat_user(user_id: str) -> dict:
     from config.v2_settings import _now_iso
 
     store = SettingsStore.get_instance()
-    platform = "wechat"
+    key = store._user_key(user_id, "wechat")
+    # Loading config can acquire its own lock. Do it before the SQLite write;
+    # a hint re-arm does not need a configured Agent directory.
+    default_cwd = None if store.is_bound_user(user_id, "wechat") else load_config().runtime.default_cwd or None
+    already_bound = is_admin = False
 
-    if store.is_bound_user(user_id, platform=platform):
-        existing = store.get_user(user_id, platform=platform)
-        if existing is None:
-            logger.warning("WeChat user %s is marked bound but missing settings", user_id)
-        else:
-            existing.pending_bind_menu_hint = True
-            store.update_user(user_id, existing, platform=platform)
-            store.save()
-            logger.info("Re-armed WeChat bind menu hint for already-bound user %s", user_id)
-        return {
-            "ok": True,
-            "already_bound": True,
-            "is_admin": bool(getattr(existing, "is_admin", False)),
-            "pending_bind_menu_hint": bool(getattr(existing, "pending_bind_menu_hint", True)),
-        }
+    def bind(state: SettingsState) -> None:
+        nonlocal already_bound, is_admin
+        user = state.users.get(key)
+        already_bound = user is not None
+        if user is None:
+            user = state.users[key] = UserSettings(
+                display_name=user_id, is_admin=not state.has_enabled_admin("wechat"),
+                bound_at=_now_iso(), custom_cwd=default_cwd,
+            )
+        is_admin = user.is_admin
+        user.pending_bind_menu_hint = True
 
-    config = load_config()
-    is_admin = not store.has_enabled_admin(platform=platform)
-    user = UserSettings(
-        display_name=user_id,
-        is_admin=is_admin,
-        bound_at=_now_iso(),
-        enabled=True,
-        custom_cwd=config.runtime.default_cwd or None,
-        routing=RoutingSettings(),
-        pending_bind_menu_hint=True,
-    )
-
-    current_users = store.get_users_for_platform(platform)
-    current_users[user_id] = user
-    store.set_users_for_platform(platform, current_users)
-    store.save()
-
-    logger.info("Auto-bound WeChat user %s (admin=%s)", user_id, is_admin)
-    return {"ok": True, "already_bound": False, "is_admin": is_admin, "pending_bind_menu_hint": True}
+    store.apply(bind, new_dm_key=key)
+    return {"ok": True, "already_bound": already_bound, "is_admin": is_admin, "pending_bind_menu_hint": True}
 
 
 # ---------------------------------------------------------------------------

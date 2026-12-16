@@ -38,7 +38,6 @@ from storage.agent_session_rows import (
     MAIN_SESSION_METADATA_KEY,
     MAIN_SESSION_METADATA_VALUE,
     BACKEND_HANDOFF_METADATA_KEY,
-    TERMINAL_SWITCH_BACKEND,
     insert_superseded_native_snapshot,
     SESSION_PROJECT_BASE_METADATA_KEY,
     SESSION_SPEED_FAST,
@@ -50,6 +49,7 @@ from storage.agent_session_rows import (
     is_bot_session,
     is_reserved_bot_session,
     new_session_id,
+    pending_backend_handoff,
     session_speed,
     normalize_workdir,
     normalize_session_project_base,
@@ -1291,9 +1291,8 @@ class ReservedSessionError(PermissionError):
 class SessionBackendLockedError(Exception):
     """Raised when a caller tries to change a session's backend while that is not
     allowed: its turn is running (the in-flight turn will bind its native on the
-    current route any moment), it is a pending fork, it is a bound Vibey session
-    (Vibey is where a bound session can switch to but never away from), or a bound
-    session would be cleared to a blank backend. A bound session on another backend
+    current route any moment), it is a pending fork, or a bound session would be
+    cleared to a blank backend. A bound session changing backend
     switches by replacing its native conversation (``update_session``). Changing the
     agent WITHIN the same backend stays allowed."""
 
@@ -1505,8 +1504,7 @@ def update_session(
     # kept as an inert superseded snapshot, the active row's native is cleared,
     # and a ``backend_handoff`` marker makes the new backend's first turn carry a
     # handoff. Same Avibe session id, so the transcript, deliveries, callbacks,
-    # Watches, Tasks and URL all stay. Two bound cases stay locked: a Vibey
-    # session never leaves Vibey, and a bound row cannot be cleared to a blank
+    # Watches, Tasks and URL all stay. A bound row cannot be cleared to a blank
     # (default) backend. A RUNNING turn locks every backend change — the first turn is
     # already executing on the current route and will bind its native shortly,
     # so a mid-turn switch would either be silently overwritten by the bind-time
@@ -1538,7 +1536,7 @@ def update_session(
         # backend-only edit would leave the old Agent sending it to the old backend.
         raise ValueError("A backend switch must select an Agent on the new backend")
     if backend_changes and (
-        (bound_switch and (current_backend == TERMINAL_SWITCH_BACKEND or not str(agent_backend or "")))
+        (bound_switch and not str(agent_backend or ""))
         or (bound_switch and conn.execute(_open_turn_for_session(session_id)).first() is not None)
         or (
             bound_switch
@@ -1589,6 +1587,12 @@ def update_session(
         # (or pin the picker to the fork's backend) on the next turn.
         existing_metadata.pop("fork_source_native_session_id", None)
         existing_metadata.pop("fork_source_backend", None)
+    # Switching straight back before the other backend binds still needs a fresh
+    # marker: Vibey must bind the very Session id the outbound marker rejects.
+    if bound_switch or (
+        backend_changes and agent_backend == "vibey"
+        and (pending_backend_handoff(existing_metadata) or {}).get("from_native") == session_id
+    ):
         existing_metadata[BACKEND_HANDOFF_METADATA_KEY] = {
             "id": uuid.uuid4().hex,
             "from_backend": current_backend,
@@ -2562,6 +2566,58 @@ def _epoch_seconds(value: Any) -> Any:
     return cast(func.strftime("%s", value), Integer)
 
 
+def _agent_activity_touch_where(session_id: str, now: str) -> tuple[Any, ...]:
+    stored_epoch = _epoch_seconds(agent_sessions.c.last_active_at)
+    return (
+        agent_sessions.c.id == session_id,
+        # Archive is terminal, and this is the one session write with no entry
+        # point to guard: ``touch_session``'s callers reject an archived target
+        # up front (``ui_server`` and ``show_session_events`` both consult
+        # ``is_session_archived``) because a *user* action arrives at a request
+        # boundary. Agent output does not — ``archive_session`` commits the
+        # archive first and cancels the in-flight turn best-effort afterwards,
+        # so a turn keeps emitting into a row that is already archived. The
+        # predicate belongs in the UPDATE for the same reason it does at the
+        # PATCH above: a read-then-write check reserves nothing, and an archive
+        # committing in that window is exactly the case being guarded.
+        agent_sessions.c.status != "archived",
+        # A parsed comparison rather than a text one because the column holds
+        # more than one ISO shape: second-granularity ``…Z`` from
+        # ``_utc_now_iso`` here and in ``agent_session_rows`` alongside
+        # ``…+00:00`` rows from ``sessions_service``'s ``isoformat()``, which
+        # compare wrongly as text at the same instant. ``strftime('%s')``
+        # yields NULL for a NULL or undatable stamp, and that arm has to bump —
+        # a row we cannot date is a row whose rank would otherwise freeze
+        # forever.
+        or_(
+            stored_epoch.is_(None),
+            _epoch_seconds(now) - stored_epoch >= AGENT_ACTIVITY_RANK_INTERVAL_SECONDS,
+        ),
+    )
+
+
+def needs_session_agent_activity_touch(conn: Connection, session_id: str) -> bool:
+    """Read-only check matching :func:`touch_session_agent_activity`'s write predicate.
+
+    Lets read-only projection and mirror fast paths avoid opening a write
+    transaction when the 60s throttle or archive guard would turn the UPDATE
+    into a 0-row no-op. Callers that receive ``True`` still invoke
+    :func:`touch_session_agent_activity` in a write transaction so the write
+    remains atomic against concurrent archives and touches.
+    """
+
+    now = _utc_now_iso()
+    return (
+        conn.execute(
+            select(literal(1))
+            .select_from(agent_sessions)
+            .where(*_agent_activity_touch_where(session_id, now))
+            .limit(1)
+        ).scalar_one_or_none()
+        is not None
+    )
+
+
 def touch_session_agent_activity(conn: Connection, session_id: str) -> bool:
     """Rank a session as recently active because its own agent produced output.
 
@@ -2588,35 +2644,9 @@ def touch_session_agent_activity(conn: Connection, session_id: str) -> bool:
     """
 
     now = _utc_now_iso()
-    stored_epoch = _epoch_seconds(agent_sessions.c.last_active_at)
     result = conn.execute(
         update(agent_sessions)
-        .where(
-            agent_sessions.c.id == session_id,
-            # Archive is terminal, and this is the one session write with no entry
-            # point to guard: ``touch_session``'s callers reject an archived target
-            # up front (``ui_server`` and ``show_session_events`` both consult
-            # ``is_session_archived``) because a *user* action arrives at a request
-            # boundary. Agent output does not — ``archive_session`` commits the
-            # archive first and cancels the in-flight turn best-effort afterwards,
-            # so a turn keeps emitting into a row that is already archived. The
-            # predicate belongs in the UPDATE for the same reason it does at the
-            # PATCH above: a read-then-write check reserves nothing, and an archive
-            # committing in that window is exactly the case being guarded.
-            agent_sessions.c.status != "archived",
-            # A parsed comparison rather than a text one because the column holds
-            # more than one ISO shape: second-granularity ``…Z`` from
-            # ``_utc_now_iso`` here and in ``agent_session_rows`` alongside
-            # ``…+00:00`` rows from ``sessions_service``'s ``isoformat()``, which
-            # compare wrongly as text at the same instant. ``strftime('%s')``
-            # yields NULL for a NULL or undatable stamp, and that arm has to bump —
-            # a row we cannot date is a row whose rank would otherwise freeze
-            # forever.
-            or_(
-                stored_epoch.is_(None),
-                _epoch_seconds(now) - stored_epoch >= AGENT_ACTIVITY_RANK_INTERVAL_SECONDS,
-            ),
-        )
+        .where(*_agent_activity_touch_where(session_id, now))
         .values(last_active_at=now, updated_at=now)
     )
     return result.rowcount == 1

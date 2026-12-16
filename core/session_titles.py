@@ -33,7 +33,7 @@ def _session_titles_engine(db_path: Path | None = None) -> Iterator[Engine]:
     """Reuse the process-local pooled engine unless this thread holds the migration lock."""
     owns_engine = is_migration_lock_held_by_current_thread(db_path)
     engine = (
-        create_sqlite_engine(db_path)
+        create_sqlite_engine(db_path, synchronous_full=True)
         if owns_engine
         else get_cached_sqlite_engine(db_path)
     )

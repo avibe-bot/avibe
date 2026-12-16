@@ -752,7 +752,7 @@ def test_chat_discovery_engine_scope_reuses_symlinked_cached_engine_under_ships_
 
     try:
         rw_engine = sqlite_db.get_cached_sqlite_engine()
-        expected_key = (link_db.expanduser().absolute(), False, True, False)
+        expected_key = (link_db.expanduser().absolute(), False, True, False, False)
         assert list(sqlite_db._cached_engines.keys()) == [expected_key]
         assert sqlite_db._cached_bindings[expected_key].original == link_db.expanduser().absolute()
 

@@ -44,9 +44,9 @@ def test_real_file_store_generation_never_returns_values_to_service(monkeypatch,
     monkeypatch.setattr(api, "_avault_store_args", lambda: ["--store", "file"])
     monkeypatch.setattr(api, "release_vault_agent_scopes", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kwargs: None)
-    engine = db.create_sqlite_engine(tmp_path / "service.sqlite")
+    engine = db.create_sqlite_engine(tmp_path / "service.sqlite", synchronous_full=True)
     metadata.create_all(engine)
-    monkeypatch.setattr(db, "get_cached_sqlite_engine", lambda: engine)
+    monkeypatch.setattr(db, "get_cached_sqlite_engine", lambda *_a, **_kw: engine)
     sentinel = "known-nonsecret-fixture-never-in-service-output"
     try:
         # Existing plaintext-input seal is used solely to establish a known,

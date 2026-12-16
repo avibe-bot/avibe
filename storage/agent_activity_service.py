@@ -53,6 +53,7 @@ from core.backend_failure import is_backend_failure_notification
 from core.tool_activity import (
     ACTIVITY_FIELDS,
     SOURCE_KEY,
+    apply_open_call_start_fallback,
     linked_step,
     object_value,
     project_response_summary,
@@ -1232,28 +1233,31 @@ def _make_group(
     }
     if include_rows:
         group["rows"] = [
-            {
-                "id": item["id"],
-                "kind": item["row_kind"],
-                "text": item.get("text") or "",
-                "created_at": item["created_at"],
-                # Migrated event ids are hashes; only storage has the original clock.
-                "order_micros": item["sort"],
-                **{key: item[key] for key in ACTIVITY_FIELDS if key in item},
-                # Omitted entirely when there is nothing to carry, so an ordinary
-                # row keeps the wire shape it always had.
-                **(
-                    {"citations": item["citations"]}
-                    if isinstance(item.get("citations"), list) and item["citations"]
-                    else {}
-                ),
-                **(
-                    {"references": item["references"]}
-                    if isinstance(item.get("references"), list) and item["references"]
-                    else {}
-                ),
-                **({"hosted": item["hosted"]} if isinstance(item.get("hosted"), dict) else {}),
-            }
+            apply_open_call_start_fallback(
+                {
+                    "id": item["id"],
+                    "kind": item["row_kind"],
+                    "text": item.get("text") or "",
+                    "created_at": item["created_at"],
+                    # Migrated event ids are hashes; only storage has the original clock.
+                    "order_micros": item["sort"],
+                    **{key: item[key] for key in ACTIVITY_FIELDS if key in item},
+                    # Omitted entirely when there is nothing to carry, so an ordinary
+                    # row keeps the wire shape it always had.
+                    **(
+                        {"citations": item["citations"]}
+                        if isinstance(item.get("citations"), list) and item["citations"]
+                        else {}
+                    ),
+                    **(
+                        {"references": item["references"]}
+                        if isinstance(item.get("references"), list) and item["references"]
+                        else {}
+                    ),
+                    **({"hosted": item["hosted"]} if isinstance(item.get("hosted"), dict) else {}),
+                },
+                open_turn=open_turn and bool(item.get("turn_id")),
+            )
             for item in pending
         ]
     return group

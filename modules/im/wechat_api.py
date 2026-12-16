@@ -18,6 +18,8 @@ from urllib.parse import quote, urljoin
 
 import aiohttp
 
+from .base import SendRejected
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -168,7 +170,8 @@ async def _api_fetch(
                 len(raw_text),
             )
             if not resp.ok:
-                raise RuntimeError(f"{endpoint} HTTP {resp.status}")
+                error = SendRejected if 400 <= resp.status < 500 else RuntimeError
+                raise error(f"{endpoint} HTTP {resp.status}")
             return json.loads(raw_text)
 
 

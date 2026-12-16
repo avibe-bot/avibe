@@ -348,7 +348,7 @@ def _sqlite_engine_scope() -> Iterator[Any]:
     )
 
     owns_engine = is_migration_lock_held_by_current_thread()
-    engine = create_sqlite_engine() if owns_engine else get_cached_sqlite_engine()
+    engine = create_sqlite_engine(synchronous_full=True) if owns_engine else get_cached_sqlite_engine()
     try:
         yield engine
     finally:
@@ -1097,7 +1097,7 @@ class Controller:
             "setup": inbound(self.command_handler.handle_setup),
             "settings": inbound(self.settings_handler.handle_settings),
             "agent": inbound(self.settings_handler.handle_routing),
-            "stop": inbound(self.command_handler.handle_stop),
+            "stop": inbound(self.command_handler.handle_im_stop),
             "bind": inbound(self.command_handler.handle_bind),
         }
 
@@ -2361,6 +2361,12 @@ class Controller:
             settings_key = self._get_settings_key(context)
             settings_manager = self.get_settings_manager_for_context(context)
             routing = settings_manager.get_channel_routing(settings_key)
+            if getattr(routing, "bot_handle", None) and not target and not override_agent_id and not override_agent_name:
+                from config.v2_settings import BotRoute
+                from core.message_context import implicit_scheduled_agent
+
+                if (context.platform_specific or {}).get("turn_source") != "scheduled" or implicit_scheduled_agent(context):
+                    raise BotRoute(BotRoute.agent_required)
         agent_name = override_agent_name or (target.get("agent_name") if target else None) or (
             routing.agent_name if routing else None
         )
@@ -3959,6 +3965,11 @@ class Controller:
                 remove_credential_addresses_from_selections, addresses
             )
 
+        async def rename_selections(renames: Mapping[str, str]) -> int:
+            from storage.model_selection_addresses import rename_model_selections
+
+            return await asyncio.to_thread(rename_model_selections, renames)
+
         self.model_hub_service = create_default_service(
             adapter=self.model_hub_engine_adapter,
             requested_model_override=default_vibe_agent_model,
@@ -3970,6 +3981,7 @@ class Controller:
             cli_presence_refresh=refresh_cli_presence,
             backend_catalog_changed=self._model_hub_catalog_changed,
             repair_model_selections=repair_model_selections,
+            rename_model_selections=rename_selections,
         )
         set_remote_catalog_refresh_completed(
             self._model_hub_snapshot_refresh_completed
@@ -3977,6 +3989,10 @@ class Controller:
         # A models.dev copy is another snapshot input: rows written before one
         # was cached take their limits from it (backfill_models_dev_limits).
         set_models_dev_copy_arrived(self._model_hub_snapshot_refresh_completed)
+        try:
+            asyncio.run(self.model_hub_service.repair_google_model_prefixes())
+        except Exception:
+            logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
         try:
             asyncio.run(
                 self.model_hub_service.reconcile_builtin_models(notify=False)

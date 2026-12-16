@@ -49,7 +49,7 @@ Initial simple values:
 `GET /api/settings/experimental/source-filter` and successful `PUT` return
 one flat object. In addition to `ok`, `contract_version`, `enabled`, `scope`,
 `session_ids`, `selected_sessions`, `selected_count`, `eligible_count`, `dir`
-and `hooks` (unchanged), the response includes:
+and `hooks`, the response includes:
 
 ```json
 {
@@ -59,6 +59,15 @@ and `hooks` (unchanged), the response includes:
   "x_search_supported": true
 }
 ```
+
+`hooks[name]` always includes `found`, `last_failure` and `last_block`.
+`last_block` is null when the script is missing or has not blocked since startup.
+Otherwise it is `{tool, at, reason}` for the most recent validated `block` from
+that hook across sessions. `tool` is `web_search`, `web_fetch`, `read`, `bash`
+or `powershell`; `at` uses the same UTC seconds format as `last_failure.at`.
+`reason` is plain text, trimmed and limited to 300 characters, or `""` if omitted.
+A new block replaces even a previous nonempty reason. A pass or failure does not
+clear the block. This owner-only status lives in memory, not the rewrite log.
 
 `simple_ready` describes the saved fields independently of mode, switch and
 scope. PUT takes a nonempty subset of `enabled`, `scope`, `session_ids`, `mode`

@@ -4039,11 +4039,10 @@ def _agent_write_guard_ids(
 
 
 def _resolve_scope_routing_target(session_key: str) -> _ScopeRoutingTarget:
+    from config.v2_settings import BotRoute
     from core.scheduled_tasks import parse_scope_id, parse_session_key
-    from sqlalchemy import select
     from storage.db import create_sqlite_engine
-    from storage.models import agents, scope_settings
-    from storage.settings_service import make_scope_id
+    from storage.settings_service import scope_agent_for_background_run
 
     if not session_key:
         return _ScopeRoutingTarget(None, None)
@@ -4054,24 +4053,13 @@ def _resolve_scope_routing_target(session_key: str) -> _ScopeRoutingTarget:
             parsed = parse_session_key(session_key)
         except ValueError:
             return _ScopeRoutingTarget(None, None)
-    scope_id = make_scope_id(parsed.platform, parsed.scope_type, parsed.scope_id)
     _ensure_cli_sqlite_state()
     engine = create_sqlite_engine(paths.get_sqlite_state_path(), read_only=True)
     try:
         with engine.connect() as conn:
-            row = conn.execute(
-                select(scope_settings.c.agent_name, agents.c.id.label("agent_id"))
-                .select_from(
-                    scope_settings.outerjoin(agents, agents.c.name == scope_settings.c.agent_name)
-                )
-                .where(scope_settings.c.scope_id == scope_id)
-                .limit(1)
-            ).first()
-            if row is None:
-                return _ScopeRoutingTarget(None, None)
-            agent_name = str(row.agent_name).strip() if row.agent_name else None
-            agent_id = str(row.agent_id).strip() if row.agent_id else None
-            return _ScopeRoutingTarget(agent_name, agent_id)
+            return _ScopeRoutingTarget(*scope_agent_for_background_run(conn, parsed))
+    except BotRoute as exc:
+        raise TaskCliError(str(exc), code="room_bound_to_bot") from exc
     finally:
         engine.dispose()
 
@@ -4196,7 +4184,7 @@ def _resolve_agent_for_session_reservation(
 ) -> Optional[VibeAgent]:
     resolved_agent_name = agent_name
     scope_target = _ScopeRoutingTarget(None, None)
-    if not resolved_agent_name:
+    if not resolved_agent_name and not agent_id:
         scope_target = _resolve_scope_routing_target(deliver_key)
         resolved_agent_name = scope_target.agent_name
 
@@ -6023,7 +6011,11 @@ def _open_vault_engine(*, read_only: bool = False):
     from storage.db import create_sqlite_engine
 
     _ensure_cli_sqlite_state()
-    return create_sqlite_engine(paths.get_sqlite_state_path(), read_only=read_only)
+    return create_sqlite_engine(
+        paths.get_sqlite_state_path(),
+        read_only=read_only,
+        synchronous_full=not read_only,
+    )
 
 
 def _vault_caller_metadata() -> dict[str, str]:
@@ -17565,22 +17557,22 @@ def build_parser():
     data_query_parser = data_subparsers.add_parser(
         "query",
         help="Run one read-only SQL query",
-        description="Run one guarded read-only SQL query against the local SQLite state database.",
+        description="Run one guarded read-only SQL query against local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    what each Session is about and where it stands: a Vibey Session's latest checkpoint memory\n"
-            "    (mind, memo, now; text holds all three), else its first input and latest reply\n"
+            "    Session summary: latest Vibey checkpoint (mind, memo, now; text holds all three), else first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
             "  transcript(session_id, at, role, kind, text, turn_id, message_id)   role: user, agent, harness\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
-            "  cache_requests: Vibey cache classification, TTL writes and current-list valuation (Member access).\n"
-            "  tool_calls: Vibey calls + legacy traces; identity and status (Member access).\n"
-            "excerpt(text, 'term'[, width]) shows the text around a match; REGEXP takes a Python pattern.\n"
+            "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
+            "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
+            "    started_at falls back to row created_at until the result commits.\n"
+            "excerpt(text, 'term'[, width]) shows text around a match; REGEXP takes a Python pattern.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover the schema before guessing names:\n"
+            "Discover schema before guessing:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
             f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
             "Tasks and Watches are rows of run_definitions."
@@ -17595,7 +17587,7 @@ def build_parser():
         "--format",
         choices=("json", "text"),
         default="json",
-        help="json (default) prints the JSON envelope; text prints each row as a record with values verbatim.",
+        help="json (default) prints JSON envelope; text prints each row verbatim.",
     )
     data_query_parser.add_argument(
         "--max-chars",

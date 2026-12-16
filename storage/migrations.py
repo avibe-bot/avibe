@@ -865,10 +865,17 @@ def _open_existing_for_write(
     path: Path, binding: RegistryBinding | None, *, allow_create: bool = False
 ) -> sqlite3.Connection:
     if binding is not None:
-        return binding.open_writer(sqlite3.connect, allow_create=allow_create)
-    if allow_create:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(path)
+        conn = binding.open_writer(sqlite3.connect, allow_create=allow_create)
+    else:
+        if allow_create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA synchronous = FULL")
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def _configure_fresh_empty_database(
@@ -1370,7 +1377,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
 
 def _run_remove_legacy_default_agent_migration(db_path: Path) -> None:
     revision_module = import_module("storage.alembic.versions.20260530_0008_remove_legacy_default_agent")
-    engine = create_sqlite_engine(db_path)
+    engine = create_sqlite_engine(db_path, synchronous_full=True)
     try:
         with engine.begin() as conn:
             original_op = revision_module.op
@@ -1386,7 +1393,7 @@ def _run_remove_legacy_default_agent_migration(db_path: Path) -> None:
 def _run_post_stamp_data_migrations(db_path: Path) -> None:
     from storage.importer import _run_sqlite_data_migrations
 
-    engine = create_sqlite_engine(db_path)
+    engine = create_sqlite_engine(db_path, synchronous_full=True)
     try:
         with engine.begin() as conn:
             _run_sqlite_data_migrations(conn)

@@ -17,7 +17,15 @@ import pytest
 import yaml
 
 from ios.scripts import method_gate as gate
-from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
+from ios.scripts.method_gate_plan import (
+    DATA,
+    Policy,
+    RC_BUCKETS,
+    SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS,
+    TARGETS,
+    UNREVIEWED_DEFAULT_TENTHS,
+    rows,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RC_SET_SHA256 = '786f772ae615919ee228d74a21e5422a13b7296d4c7e02c461bf84f070c66bfc'
@@ -209,12 +217,327 @@ def test_ios_ci_timing_weights_stay_aligned_across_manifests_and_balance_rc_shar
     assert mismatches == {}
 
     p = Policy.load()
+    assert p.rc_set_sha256() == RC_SET_SHA256
+    assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     assert all(m in p.tenths and p.tenths[m] >= 0 for m in p.rc_methods)
     rc = p.select(current_catalog(p), [], 'workflow_dispatch', 'rc')
     assert max(rc['estimated_tenths']) - min(rc['estimated_tenths']) <= 2
     shard_of = {m: idx for idx, shard in enumerate(rc['shards']) for m in shard}
     top4 = sorted(p.rc_methods, key=lambda m: (-p.tenths[m], m))[:4]
     assert len({shard_of[m] for m in top4}) == 4
+    fixture_shards = {shard_of[m] for m in p.rc_methods if m.startswith(UI + '/')}
+    assert len(fixture_shards) == 1
+
+
+def _synthetic_policy(entries: list[tuple[str, int]]) -> Policy:
+    categories = {m: 'GATING' for m, _ in entries}
+    tenths = {m: w for m, w in entries}
+    rc_buckets = {m: 'BOUNDARY_CONFIRMED' for m, _ in entries}
+    return Policy(categories=categories, tenths=tenths, owners={}, rc_buckets=rc_buckets)
+
+
+def test_unreviewed_methods_use_per_class_median_fallback_and_clamp_deterministically():
+    # Odd-count class (median = 300), even-count class (floor average of 100 and 101 = 100),
+    # all-zero class (clamped to max(1, 0) = 1), and unknown class (default 10).
+    entries = [
+        (f'{APP}/HeavyTests/testA', 100),
+        (f'{APP}/HeavyTests/testB', 300),
+        (f'{APP}/HeavyTests/testC', 900),
+        (f'{APP}/EvenTests/testA', 100),
+        (f'{APP}/EvenTests/testB', 101),
+        (f'{APP}/ZeroTests/testA', 0),
+        (f'{APP}/ZeroTests/testB', 0),
+        (f'{UI}/FixtureTests/testOnly', 20),
+    ]
+    p = _synthetic_policy(entries)
+    medians = p._class_median_tenths()
+    assert medians[(APP, 'HeavyTests')] == 300
+    assert medians[(APP, 'EvenTests')] == 100
+    assert medians[(APP, 'ZeroTests')] == 0
+
+    new_heavy = f'{APP}/HeavyTests/testUnreviewedHeavy'
+    new_even = f'{APP}/EvenTests/testUnreviewedEven'
+    new_zero = f'{APP}/ZeroTests/testUnreviewedZero'
+    new_unknown = f'{APP}/BrandNewTests/testUnreviewedBrandNew'
+    assert p._method_tenths(new_heavy, medians) == 300
+    assert p._method_tenths(new_even, medians) == 100
+    assert p._method_tenths(new_zero, medians) == 1
+    assert p._method_tenths(new_unknown, medians) == UNREVIEWED_DEFAULT_TENTHS
+
+    catalog = {
+        APP: [m for m, _ in entries if m.startswith(APP + '/')] + [new_heavy, new_even, new_zero, new_unknown],
+        UI: [m for m, _ in entries if m.startswith(UI + '/')],
+    }
+    res = p.select(catalog, [], 'workflow_dispatch', 'rc')
+    assert set(res['unreviewed_gating']) == {new_heavy, new_even, new_zero, new_unknown}
+    # Total estimated load reflects class-median weights rather than flat 1.0s (10 tenths) defaults.
+    expected_method_sum = (100 + 300 + 900 + 100 + 101 + 1 + 1 + 20) + (300 + 100 + 1 + UNREVIEWED_DEFAULT_TENTHS)
+    # Single UI method (20 + 600 = 620) exceeds fair share ((1934 + 600) // 4 = 633)? 620 <= 633 -> includes +600.
+    assert sum(res['estimated_tenths']) == expected_method_sum + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+
+
+def test_secondary_target_colocation_overhead_toy_safety_oversized_split_and_determinism():
+    # 1. Small 2-method secondary target fitting fair share: co-located on 1 shard with +600 launch overhead.
+    primary_entries = [(f'{APP}/MainTests/testP{i:02d}', 300) for i in range(12)]
+    secondary_small = [
+        (f'{UI}/SheetTests/testS1', 200),
+        (f'{UI}/SheetTests/testS2', 50),
+    ]
+    p_small = _synthetic_policy(primary_entries + secondary_small)
+    cat_small = {
+        APP: [m for m, _ in primary_entries],
+        UI: [m for m, _ in secondary_small],
+    }
+    res_small = p_small.select(cat_small, [], 'workflow_dispatch', 'rc')
+    shard_of = {m: idx for idx, s in enumerate(res_small['shards']) for m in s}
+    assert shard_of[secondary_small[0][0]] == shard_of[secondary_small[1][0]]
+    assert sum(res_small['estimated_tenths']) == (
+        12 * 300 + 250 + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+    )
+    # Deterministic regardless of input catalog order.
+    cat_reversed = {APP: list(reversed(cat_small[APP])), UI: list(reversed(cat_small[UI]))}
+    assert p_small.select(cat_reversed, [], 'workflow_dispatch', 'rc') == res_small
+
+    # 2. Single-method secondary target fitting fair share: still receives +600 launch overhead.
+    secondary_one = [(f'{UI}/SheetTests/testSingle', 200)]
+    p_one = _synthetic_policy(primary_entries + secondary_one)
+    res_one = p_one.select(
+        {APP: [m for m, _ in primary_entries], UI: [secondary_one[0][0]]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    assert sum(res_one['estimated_tenths']) == (
+        12 * 300 + 200 + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+    )
+
+    # 3. Toy 4-method catalog (2 primary + 2 secondary): must NOT co-locate into <4 units or raise Empty XCTest shard.
+    p_toy = _synthetic_policy([(A, 60), (B, 50), (C, 40), (D, 30)])
+    res_toy = p_toy.select(BASE, [], 'workflow_dispatch', 'rc')
+    assert res_toy['shards'] == [[A], [B], [C], [D]]
+    assert res_toy['estimated_tenths'] == [60, 50, 40, 30]
+
+    # 4. Oversized secondary target exceeding fair share: splits across multiple shards automatically.
+    secondary_huge = [(f'{UI}/HeavyUITests/testH{i:02d}', 500) for i in range(6)]  # 3000 + 600 = 3600 > fair share
+    p_huge = _synthetic_policy(primary_entries + secondary_huge)
+    res_huge = p_huge.select(
+        {APP: [m for m, _ in primary_entries], UI: [m for m, _ in secondary_huge]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    huge_ui_shards = {idx for idx, s in enumerate(res_huge['shards']) if any(m.startswith(UI + '/') for m in s)}
+    assert len(huge_ui_shards) >= 2
+    assert sum(res_huge['estimated_tenths']) == 12 * 300 + 6 * 500
+
+    # 5. P3 guard: secondary target holding >1 of the top-4 slowest individual methods must NOT be co-located,
+    # even when it fits fair share (14 x 300 primary + 350, 340 secondary -> top 4 land on 4 distinct shards).
+    primary_14 = [(f'{APP}/MainTests/testP{i:02d}', 300) for i in range(14)]
+    secondary_top2 = [
+        (f'{UI}/HeavySheetTests/testSlowA', 350),
+        (f'{UI}/HeavySheetTests/testSlowB', 340),
+    ]
+    p_top2 = _synthetic_policy(primary_14 + secondary_top2)
+    res_top2 = p_top2.select(
+        {APP: [m for m, _ in primary_14], UI: [m for m, _ in secondary_top2]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    shard_of_top2 = {m: idx for idx, s in enumerate(res_top2['shards']) for m in s}
+    top4_methods = sorted(p_top2.rc_methods, key=lambda m: (-p_top2.tenths[m], m))[:4]
+    assert len({shard_of_top2[m] for m in top4_methods}) == 4
+    assert shard_of_top2[secondary_top2[0][0]] != shard_of_top2[secondary_top2[1][0]]
+
+    # 6. Invalid planner_version values (including bool) fail closed.
+    for bad_version in (0, 3, 99, True, False, '2', None):
+        with pytest.raises(ValueError, match='Unsupported iOS gate planner_version'):
+            p_small.select(cat_small, [], 'workflow_dispatch', 'rc', planner_version=bad_version)
+
+
+def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_shas(tmp_path, monkeypatch):
+    """Cross-SHA trusted verdict reads candidate PLANNER_VERSION statically from Git without executing candidate code."""
+    repo = tmp_path / 'cross-sha-repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', repo], check=True)
+    git_cfg = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+
+    def commit_tree(label: str, files: dict[str, bytes | None]) -> str:
+        for rel, content in files.items():
+            dst = repo / rel
+            if content is None:
+                if dst.exists():
+                    dst.unlink()
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
+        subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '--allow-empty', '-qm', label], check=True)
+        return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+
+    legacy_planner_src = b'"""Legacy v1 planner without PLANNER_VERSION."""\nSHARDS = {"rc": 4}\n'
+    swift_files = {
+        'ios/Avibe/DeviceLink.swift': (ROOT / 'ios/Avibe/DeviceLink.swift').read_bytes(),
+        'ios/Avibe/TurnActivityCoordinator.swift': (ROOT / 'ios/Avibe/TurnActivityCoordinator.swift').read_bytes(),
+    }
+    current_ci = {
+        f'ios/ci/{name}': (DATA / name).read_bytes()
+        for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
+    }
+    legacy_sha = commit_tree(
+        'pre-5673-v1',
+        {**current_ci, **swift_files, 'ios/scripts/method_gate_plan.py': legacy_planner_src},
+    )
+    current_planner_src = (ROOT / 'ios/scripts/method_gate_plan.py').read_bytes()
+    rebalanced_sha = commit_tree(
+        'post-5673-v2',
+        {**current_ci, **swift_files, 'ios/scripts/method_gate_plan.py': current_planner_src},
+    )
+    trusted_tip_sha = commit_tree('trusted-master-tip', {'README.marker': b'tip\n'})
+
+    # Negative-control candidate commits for static AST planner_version parsing.
+    bad_commits = {
+        'missing-module': commit_tree('missing-module', {'ios/scripts/method_gate_plan.py': None}),
+        'syntax-error': commit_tree('syntax-error', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = (\n'}),
+        'unsupported-int': commit_tree('unsupported-int', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 99\n'}),
+        'bool-literal': commit_tree('bool-literal', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = True\n'}),
+        'non-literal-expr': commit_tree('non-literal-expr', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 1 + 1\n'}),
+        'duplicate-assign': commit_tree(
+            'duplicate-assign',
+            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\nPLANNER_VERSION = 2\n'},
+        ),
+        'conditional-assign': commit_tree(
+            'conditional-assign',
+            {'ios/scripts/method_gate_plan.py': b'if True:\n    PLANNER_VERSION = 2\n'},
+        ),
+        'walrus-only': commit_tree(
+            'walrus-only',
+            {'ios/scripts/method_gate_plan.py': b'ALSO = (PLANNER_VERSION := 2)\n'},
+        ),
+        'walrus-rebind': commit_tree(
+            'walrus-rebind',
+            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\nALSO = (PLANNER_VERSION := 1)\n'},
+        ),
+        'from-import': commit_tree(
+            'from-import',
+            {'ios/scripts/method_gate_plan.py': b'from foo import PLANNER_VERSION\n'},
+        ),
+        'import-as': commit_tree(
+            'import-as',
+            {'ios/scripts/method_gate_plan.py': b'import foo as PLANNER_VERSION\n'},
+        ),
+        'def-rebind': commit_tree(
+            'def-rebind',
+            {'ios/scripts/method_gate_plan.py': b'def PLANNER_VERSION():\n    return 2\n'},
+        ),
+        'del-binding': commit_tree(
+            'del-binding',
+            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\ndel PLANNER_VERSION\n'},
+        ),
+    }
+
+    subprocess.run(['git', '-C', repo, 'checkout', '-q', trusted_tip_sha], check=True)
+    monkeypatch.chdir(repo)
+
+    assert gate.load_candidate_planner_version(legacy_sha, trusted_tip_sha, checkout_role='trusted') == 1
+    assert gate.load_candidate_planner_version(rebalanced_sha, trusted_tip_sha, checkout_role='trusted') == 2
+
+    for case_name, bad_sha in bad_commits.items():
+        with pytest.raises(ValueError, match='PLANNER_VERSION|planner module|syntax'):
+            gate.load_candidate_planner_version(bad_sha, trusted_tip_sha, checkout_role='trusted')
+
+    def write_plan_file(case_name: str, *, source_sha: str, assignment: dict, catalog: dict) -> Path:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        ident = dict(
+            repository='toy/test',
+            workflow_path='.github/workflows/ios-gate.yml',
+            workflow_ref='refs/heads/master',
+            workflow_sha=trusted_tip_sha,
+            source_sha=source_sha,
+            run='77',
+            attempt='1',
+            event='workflow_dispatch',
+            mode='rc',
+        )
+        tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
+        plan = dict(
+            version=2, identity=ident, toolchain=tools, products='a' * 64,
+            specs={t: t + '.xctestrun' for t in TARGETS}, catalogs=catalog,
+            assignment=assignment, node_fixture=None,
+        )
+        plan_file = case_dir / 'gate-input/plan.json'
+        plan_file.parent.mkdir()
+        write(plan_file, plan)
+        for key, value in {
+            'SOURCE_SHA': source_sha,
+            'WORKFLOW_SHA': trusted_tip_sha,
+            'WORKFLOW_REF': 'refs/heads/master',
+            'WORKFLOW_PATH': '.github/workflows/ios-gate.yml',
+            'GITHUB_REPOSITORY': 'toy/test',
+            'GITHUB_RUN_ID': '77',
+            'GITHUB_RUN_ATTEMPT': '1',
+            'BUILD_ATTEMPT': '1',
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'IOS_GATE_MODE': 'rc',
+            'PLAN_SHA': sha(plan_file),
+        }.items():
+            monkeypatch.setenv(key, value)
+        return plan_file
+
+    # 1. Pre-#5673 source_sha: trusted verdict reproduces v1 bit-for-bit, rejects v2 or tampered assignment.
+    legacy_policy, _ = gate.load_candidate_policy(
+        legacy_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-legacy',
+    )
+    legacy_cat = current_catalog(legacy_policy)
+    legacy_v1 = legacy_policy.select(legacy_cat, [], 'workflow_dispatch', 'rc', planner_version=1)
+    legacy_v2 = legacy_policy.select(legacy_cat, [], 'workflow_dispatch', 'rc', planner_version=2)
+    assert legacy_v1 != legacy_v2
+    legacy_ui_shards_v1 = {
+        idx for idx, s in enumerate(legacy_v1['shards']) if any(m.startswith(UI + '/') for m in s)
+    }
+    assert len(legacy_ui_shards_v1) == 2
+
+    loaded_v1 = gate.load_plan(
+        write_plan_file('legacy-ok', source_sha=legacy_sha, assignment=legacy_v1, catalog=legacy_cat),
+        mac=False,
+        checkout_role='trusted',
+    )
+    assert loaded_v1['assignment'] == legacy_v1
+
+    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+        gate.load_plan(
+            write_plan_file('legacy-wrong-v2', source_sha=legacy_sha, assignment=legacy_v2, catalog=legacy_cat),
+            mac=False,
+            checkout_role='trusted',
+        )
+
+    tampered_v1 = {**legacy_v1, 'shards': [list(s) for s in legacy_v1['shards']]}
+    tampered_v1['shards'][0][0], tampered_v1['shards'][1][0] = tampered_v1['shards'][1][0], tampered_v1['shards'][0][0]
+    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+        gate.load_plan(
+            write_plan_file('legacy-tampered', source_sha=legacy_sha, assignment=tampered_v1, catalog=legacy_cat),
+            mac=False,
+            checkout_role='trusted',
+        )
+
+    # 2. Post-#5673 source_sha: trusted verdict requires v2 and rejects v1.
+    new_policy, _ = gate.load_candidate_policy(
+        rebalanced_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-new',
+    )
+    new_cat = current_catalog(new_policy)
+    new_v2 = new_policy.select(new_cat, [], 'workflow_dispatch', 'rc', planner_version=2)
+    new_v1 = new_policy.select(new_cat, [], 'workflow_dispatch', 'rc', planner_version=1)
+    assert new_v2 != new_v1
+    assert new_v2['estimated_tenths'] == [2841, 2841, 2841, 2841]
+
+    loaded_v2 = gate.load_plan(
+        write_plan_file('rebalanced-ok', source_sha=rebalanced_sha, assignment=new_v2, catalog=new_cat),
+        mac=False,
+        checkout_role='trusted',
+    )
+    assert loaded_v2['assignment'] == new_v2
+
+    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+        gate.load_plan(
+            write_plan_file('rebalanced-wrong-v1', source_sha=rebalanced_sha, assignment=new_v1, catalog=new_cat),
+            mac=False,
+            checkout_role='trusted',
+        )
 
 
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):
@@ -1012,6 +1335,9 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
             f'enum DeviceChannelRelease {{\n    static let shipsV1 = {"true" if flag_enabled else "false"}\n}}\n',
             encoding='utf-8',
         )
+        planner_path = repo / 'ios/scripts/method_gate_plan.py'
+        planner_path.parent.mkdir(parents=True, exist_ok=True)
+        planner_path.write_text('PLANNER_VERSION = 2\n', encoding='utf-8')
         subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
         subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '-qm', label], check=True)
         return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()

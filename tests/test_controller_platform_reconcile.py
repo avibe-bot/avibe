@@ -156,7 +156,7 @@ def _handler(**overrides):
         "handle_set_cwd",
         "handle_resume",
         "handle_setup",
-        "handle_stop",
+        "handle_im_stop",
         "handle_bind",
         "handle_change_cwd_submission",
         "handle_settings",

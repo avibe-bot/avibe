@@ -456,6 +456,66 @@ def test_cached_writers_keep_selected_alias(tmp_path, monkeypatch, entry, releas
         factory.dispose_cached_sqlite_engines(alias)
 
 
+@pytest.mark.parametrize(
+    ('first_full', 'second_full'),
+    [(False, True), (True, False)],
+    ids=['normal_then_full', 'full_then_normal'],
+)
+def test_cached_writers_share_binding_across_durability_tiers(
+    tmp_path, monkeypatch, first_full, second_full, released_device_data,
+):
+    from config import paths
+    from core import device_channel_release
+    from storage import db as factory
+
+    home_a = tmp_path / 'home_a'
+    home_b = tmp_path / 'home_b'
+    home_a.mkdir()
+    home_b.mkdir()
+    registry = home_a / 'registry.sqlite'
+    released_device_data(registry)
+    migrations.run_migrations(registry)
+    foreign = home_b / 'foreign.sqlite'
+    released_device_data(foreign)
+    migrations.run_migrations(foreign)
+
+    alias = tmp_path / 'selected.sqlite'
+    alias.symlink_to(registry)
+    monkeypatch.setattr(paths, 'get_sqlite_state_path', lambda: alias)
+    monkeypatch.setattr(device_channel_release, 'SHIPS_V1', True)
+    factory.dispose_cached_sqlite_engines()
+    try:
+        # Opening both durability tiers on the same alias reuses one RegistryBinding while isolating pools.
+        first_engine = factory.get_cached_sqlite_engine(synchronous_full=first_full)
+        second_engine = factory.get_cached_sqlite_engine(synchronous_full=second_full)
+        assert first_engine is not second_engine
+        key_first = (alias.expanduser().absolute(), False, True, False, first_full)
+        key_second = (alias.expanduser().absolute(), False, True, False, second_full)
+        assert factory._cached_bindings[key_first] is factory._cached_bindings[key_second]
+    finally:
+        factory.dispose_cached_sqlite_engines(registry)
+    assert factory._cached_engines == {}
+    assert factory._cached_bindings == {}
+
+    # Swapping the alias to another valid database before opening the other tier must raise.
+    try:
+        first_engine = factory.get_cached_sqlite_engine(synchronous_full=first_full)
+        with first_engine.connect() as conn:
+            assert conn.exec_driver_sql('PRAGMA synchronous').scalar_one() == (2 if first_full else 1)
+
+        alias.unlink()
+        alias.symlink_to(foreign)
+
+        with pytest.raises(migrations.IncompatibleDatabaseRevisionError, match='changed since selection'):
+            factory.get_cached_sqlite_engine(synchronous_full=second_full)
+        key_second = (alias.expanduser().absolute(), False, True, False, second_full)
+        assert key_second not in factory._cached_engines
+        assert key_second not in factory._cached_bindings
+    finally:
+        factory.dispose_cached_sqlite_engines(registry)
+        factory.dispose_cached_sqlite_engines(alias)
+
+
 @pytest.mark.parametrize('read_only', [False, True])
 def test_new_connection_on_cached_engine_rechecks_in_place_partial_evidence(tmp_path, monkeypatch, read_only, original_cut_graph):
     from sqlalchemy import event

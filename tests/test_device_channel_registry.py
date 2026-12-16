@@ -343,7 +343,7 @@ def test_withdrawal_does_not_restart_the_issuance_window(engine):
 def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships, operation):
     """Positive SQL grammar: fail closed on new syntax in these pre-existing transactions."""
     import re
-    from sqlalchemy import event
+    from sqlalchemy import Engine, event
     from core import device_channel_release
     from storage import device_registry
 
@@ -356,7 +356,7 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
         if 'device_channel_' in sql.lower():
             statements.append(' '.join(sql.lower().split()))
 
-    event.listen(engine, 'before_cursor_execute', capture)
+    event.listen(Engine, 'before_cursor_execute', capture)
     try:
         if operation == 'list':
             device_registry.list_devices('binding', 'subject', owner=True, caller='signed', now=111)
@@ -368,7 +368,7 @@ def test_existing_registry_paths_use_only_legacy_sql(engine, monkeypatch, ships,
         else:
             device_registry.retire_binding('binding', now=111)
     finally:
-        event.remove(engine, 'before_cursor_execute', capture)
+        event.remove(Engine, 'before_cursor_execute', capture)
     if not ships:
         assert statements == []
         return

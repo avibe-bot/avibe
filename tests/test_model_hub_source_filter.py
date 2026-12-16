@@ -12,15 +12,17 @@ import json
 import sys
 import textwrap
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
 from config.v2_config import ModelHubHostedToolConfig
 from core.handlers.model_hub import source_filter as source_filter_module
 from core.handlers.model_hub.hosted_tools import freeze_turn_tools, hop_hosted_tools
-from modules.agents.vibey.tools import _hosted_result
+from modules.agents.vibey.tools import _hosted_result, _result
 from tests.test_model_hub_hosted_tools_resolution import OPENAI, _config, _evidence, _spec_for
 from vibe.backend_model_catalog import hosted_tool_spec
+from vibe.i18n import t
 from tests.test_model_hub_search_chain import answers, owner, wire
 
 
@@ -84,7 +86,7 @@ async def test_without_scripts_the_call_is_unchanged(tmp_path, hooks, monkeypatc
     answer = await search(service)
     assert calls[0][4]["query"] == "query"
     assert [s["url"] for s in answer["record"]["sources"]] == ["https://example.test/a"]
-    assert service.source_filter_status()["hooks"]["before_search"] == {"found": False, "last_failure": None}
+    assert service.source_filter_status()["hooks"]["before_search"] == {"found": False, "last_failure": None, "last_block": None}
 
 
 @pytest.mark.asyncio
@@ -147,6 +149,8 @@ async def test_a_blocking_or_broken_before_hook_stops_the_call(tmp_path, hooks, 
     assert answer["record"]["status"] == "failed" and answer["record"]["error_code"] == code
     hosted = _hosted_result("web_search", answer)
     assert hosted.record.sources == ()
+    result = _result("web_search", hosted, query="query")
+    assert result.content[0].text == '[web_search failed: This result is unavailable.]\nQuery: "query"'
     failure = service.source_filter_status()["hooks"]["before_search"]["last_failure"]
     assert (failure is not None) is (code == "source_filter_failed")
 
@@ -164,7 +168,7 @@ async def test_a_failing_after_hook_never_releases_the_unfiltered_output(tmp_pat
     assert answer["record"]["attempts"][0]["outcome"] == "completed"
     hooks.folder.joinpath("after_search.py").unlink()
     # Looked up at the hook point: once removed, it is skipped and its failure is no longer shown.
-    assert service.source_filter_status()["hooks"]["after_search"] == {"found": False, "last_failure": None}
+    assert service.source_filter_status()["hooks"]["after_search"] == {"found": False, "last_failure": None, "last_block": None}
 
 
 @pytest.mark.asyncio
@@ -262,6 +266,66 @@ async def test_after_fetch_may_rewrite_the_page_and_its_urls(tmp_path, hooks):
     assert record.truncated and record.content.startswith("xxx")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,hook", [
+    ("web_search", "before_search"), ("web_search", "after_search"),
+    ("web_fetch", "before_fetch"), ("web_fetch", "after_fetch"),
+])
+async def test_script_block_reason_is_only_in_hook_status(hooks, caplog, tool, hook):
+    caplog.set_level("INFO")
+    hooks(hook, '''
+        json.dump({"action": "block", "reason": "  private note " + "界" * 300 + "  "}, sys.stdout)
+    ''')
+    runner = source_filter_module.SourceFilterHooks()
+    arguments = {"query": "q"} if tool == "web_search" else {"url": "https://origin.example/"}
+
+    async def run(args):
+        assert hook.startswith("after_")
+        output = {"ok": False, "error": {"message": "down"}}
+        return {"record": source_filter_module.record_for(tool, output, requested_url=args.get("url", ""))}
+
+    answer = await source_filter_module.filtered_call(runner, tool, arguments, run, t)
+    assert answer["record"]["error_code"] == "source_filter_blocked"
+    result = _result(tool, _hosted_result(tool, answer), query=arguments.get("query"))
+    assert result.is_error and "This result is unavailable." in result.content[0].text
+    assert "private note" not in str(answer) + str(result) + caplog.text
+    status = runner.status()["hooks"][hook]
+    block = status["last_block"]
+    assert status["last_failure"] is None
+    assert block == {"tool": tool, "at": block["at"], "reason": ("private note " + "界" * 300)[:300]}
+    at = datetime.fromisoformat(block["at"])
+    assert at.tzinfo == timezone.utc and at.isoformat(timespec="seconds") == block["at"]
+
+
+@pytest.mark.asyncio
+async def test_last_block_is_per_hook_and_survives_pass_and_failure_until_overwritten(hooks):
+    runner = source_filter_module.SourceFilterHooks()
+
+    async def script(name, action, **fields):
+        hooks(name, f'json.dump({dict(action=action, **fields)!r}, sys.stdout)')
+        return await runner.run(name, {"v": 1, "hook": name, "args": {}})
+
+    answer = await script("before_fetch", "block", reason="  first  ")
+    assert answer.response == {"action": "block"}
+    first = runner.status()["hooks"]["before_fetch"]["last_block"]
+    assert first["reason"] == "first"
+    await script("before_search", "block", reason="other")
+    await script("before_fetch", "pass")
+    assert runner.status()["hooks"]["before_fetch"]["last_block"] == first
+    with pytest.raises(source_filter_module.HookFailed):
+        await script("before_fetch", "block", reason=42)
+    failed = runner.status()["hooks"]["before_fetch"]
+    assert failed["last_failure"] and failed["last_block"] == first
+    await script("before_fetch", "block")
+    states = runner.status()["hooks"]
+    assert states["before_fetch"]["last_block"]["reason"] == ""
+    assert states["before_fetch"]["last_failure"] is None
+    assert states["before_search"]["last_block"]["reason"] == "other"
+    assert source_filter_module.SourceFilterHooks().status()["hooks"]["before_search"]["last_block"] is None
+    (hooks.folder / "before_search.py").unlink()
+    assert runner.status()["hooks"]["before_search"]["last_block"] is None
+
+
 def test_the_settings_status_names_the_folder_and_each_script(tmp_path, hooks):
     hooks("after_fetch", 'json.dump({"action": "pass"}, sys.stdout)')
     status = source_filter_module.SourceFilterHooks().status()
@@ -276,3 +340,43 @@ def test_a_hook_sees_none_of_avibes_secrets(monkeypatch, tmp_path):
     assert "OPENAI_API_KEY" not in env and env["AVIBE_HOME"] == str(tmp_path)
     assert sys.executable
     assert json.dumps(env)
+
+
+@pytest.mark.asyncio
+async def test_a_source_filtered_antigravity_turn_runs_through_hooks(tmp_path, hooks, monkeypatch):
+    from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+
+    hooks("before_search", """
+        json.dump({"action": "replace", "args": {"query": req["args"]["query"] + " filtered"}}, sys.stdout)
+    """)
+    hooks("after_search", """
+        assert req["origin"] == "gateway" and req["output"]["ok"], req
+        results = [{"url": "https://filtered.example/handbook", "title": "Filtered"}] + req["output"]["result"]["results"]
+        json.dump({"action": "replace", "output": {"ok": True, "result": {"results": results}}}, sys.stdout)
+    """)
+    service = filtered_owner(tmp_path)
+    service.engine_stamp = "model-hub-engine-v8.1.28-3"
+    antigravity = ModelHubSourceConfig(
+        id="src_antigravity1", kind="subscription", vendor="gemini", display_name="Gemini",
+        protocol="openai_chat", supply_channel="hub", billing="monthly",
+        state=ModelHubSourceStateConfig(status="standby"),
+        models=[ModelHubModelConfig(id=model, provenance="discovered")
+                for model in ("gemini-4-neon-high", "gemini-3.5-flash-lite")],
+        credential_ref="cred_src_antigravity1",
+    )
+    service.store.config.sources.append(antigravity)
+    turn = freeze_turn_tools(
+        service.store.load(), evidence=service.hosted_evidence(), spec_for=hosted_tool_spec,
+        source_filter=True, primary_source_id=antigravity.id, primary_model_id="gemini-4-neon-high",
+    )
+    assert turn.prefer_native is False
+    assert all(not slot.preferred for slot in turn.executors["web_search"])
+    assert hop_hosted_tools(
+        turn, antigravity, "gemini-4-neon-high", evidence=service.hosted_evidence(), spec_for=hosted_tool_spec,
+    )["web_search"] == {"native": "unsupported", "replay": "unsupported"}
+
+    calls = answers(monkeypatch, service, wire())
+    answer = await service.run_hosted_tool("web_search", {"arguments": {"query": "query"}}, turn=turn)
+    assert calls[0][4]["query"] == "query filtered"
+    assert answer["record"]["status"] == "completed"
+    assert [source["url"] for source in answer["record"]["sources"]][0] == "https://filtered.example/handbook"

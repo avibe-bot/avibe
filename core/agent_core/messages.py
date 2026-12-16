@@ -956,16 +956,15 @@ def text(value: str) -> TextBlock:
     return TextBlock(text=value)
 
 
-def has_reply(message: AssistantMessage, *, generated_images: bool = False, reply_sent: bool = False) -> bool:
-    """Whether a Turn has replied: non-blank response text, or a normal stop after a tool delivered a reply or
-    generated images that will be delivered with the final. Neither tool effect excuses a failed stop.
+def has_reply(message: AssistantMessage, *, generated_images: bool = False) -> bool:
+    """Whether a Turn has replied: non-blank text or a normal stop with generated images.
 
     The loop decides for each response; the store's row type and live settlement take the same decision.
     Only the Turn knows its tool results; without those, the response stands for itself.
     """
     if any(isinstance(block, TextBlock) and block.text and block.text.strip() for block in message.content):
         return True
-    return message.stop_reason == "stop" and (generated_images or reply_sent)
+    return message.stop_reason == "stop" and generated_images
 
 
 # --- persisted form ---------------------------------------------------------

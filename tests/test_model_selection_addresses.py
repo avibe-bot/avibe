@@ -23,13 +23,16 @@ from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.model_selection_addresses import (
     remove_credential_addresses_from_selections,
+    rename_model_selections,
 )
 from storage.models import (
+    agent_runs,
     agent_sessions,
     agents,
     run_definitions,
     scope_settings,
     scopes,
+    skill_usage_daily,
 )
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
 from storage.settings_revision import read_runtime_settings_revision
@@ -131,6 +134,44 @@ def _add_definition(
             updated_at=NOW,
         )
     )
+
+
+def test_exact_rename_moves_future_selections_not_history_or_other_models(engine) -> None:
+    old, bare = "models/gemini-4-neon", "gemini-4-neon"
+    keys = ("model", "model_override", "opencode_model", "claude_model", "codex_model")
+    with engine.begin() as connection:
+        _add_agent(connection, "agent-1", old)
+        _add_session(connection, "session-1", old)
+        _add_session(connection, "session-2", "models/relay")
+        _add_scope(connection, "scope-1", model=old, routing={key: old for key in keys})
+        _add_definition(connection, "definition-1", snapshot={"model": old, "effort": "high"})
+        connection.execute(insert(agent_runs).values(
+            id="run-1", run_type="agent", status="completed", model=old,
+            created_at=NOW, updated_at=NOW, metadata_json="{}",
+        ))
+        observed = "2026-01-01T00:00:00.000000Z"
+        connection.execute(insert(skill_usage_daily).values(
+            day=NOW[:10], skill_key="a" * 64, skill_name="fixture", source_kind="builtin",
+            model=old, avibe_version="1", catalog_offer_count=1, first_observed_at=observed, last_observed_at=observed,
+        ))
+        before = read_runtime_settings_revision(connection)
+
+    assert rename_model_selections({old: bare}, engine=engine) == 9
+    with engine.connect() as connection:
+        after = read_runtime_settings_revision(connection)
+        assert after != before
+        assert connection.scalar(select(agents.c.model)) == bare
+        assert set(connection.scalars(select(agent_sessions.c.model))) == {bare, "models/relay"}
+        scope = connection.execute(select(scope_settings.c.model, scope_settings.c.settings_json)).one()
+        assert scope.model == bare
+        assert json.loads(scope.settings_json)["routing"] == {key: bare for key in keys}
+        metadata = json.loads(connection.scalar(select(run_definitions.c.metadata_json)))
+        assert metadata[SESSION_SETTINGS_SNAPSHOT_KEY] == {"model": bare, "effort": "high"}
+        assert connection.scalar(select(agent_runs.c.model)) == old
+        assert connection.scalar(select(skill_usage_daily.c.model)) == old
+    assert rename_model_selections({old: bare}, engine=engine) == 0
+    with engine.connect() as connection:
+        assert read_runtime_settings_revision(connection) == after
 
 
 def test_every_selection_a_turn_resolves_loses_the_address(engine) -> None:

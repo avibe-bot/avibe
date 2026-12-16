@@ -39,7 +39,7 @@ class LiveActivityService:
             self.engine = engine
             self._owns_engine = False
         elif is_migration_lock_held_by_current_thread():
-            self.engine = create_sqlite_engine()
+            self.engine = create_sqlite_engine(synchronous_full=True)
             self._owns_engine = True
         else:
             self.engine = get_cached_sqlite_engine()

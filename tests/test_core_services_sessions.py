@@ -824,8 +824,8 @@ def test_update_session_bound_backend_switch_replaces_native(isolated_state):
     """A bound session switches backend by replacing its native conversation
     (docs/plans/2026-10-22-session-backend-switch.md): the Avibe session id stays,
     the old binding is kept as an archived superseded snapshot, the row's native is
-    cleared, and a handoff marker names what was replaced. Vibey is terminal: a
-    bound Vibey session never leaves it. A bound row cannot clear to the default."""
+    cleared, and a handoff marker names what was replaced. A bound row cannot
+    clear to the default."""
 
     from sqlalchemy import select
 
@@ -939,13 +939,18 @@ def test_update_session_bound_backend_switch_replaces_native(isolated_state):
         # (The seeded Turn names no real Delivery; drop it before the commit.)
         conn.execute(session_turns.delete().where(session_turns.c.id == "turn-open"))
         _bind_native(conn, sid, sid)
-        # A bound Vibey session stays on Vibey; Agents within Vibey stay switchable.
-        with pytest.raises(sessions_service.SessionBackendLockedError):
-            sessions_service.update_session(
-                conn, sid, agent_backend="claude", agent_name="claude", runtime_idle_through_turn="turn-open"
-            )
         sessions_service.update_session(conn, sid, agent_backend="vibey", agent_name="vibey-helper")
         assert sessions_service.get_session(conn, sid)["native_session_id"] == sid
+        # Leaving Vibey and returning both replace the binding and owe the same handoff.
+        for source, native, target in (("vibey", sid, "codex"), ("codex", "new-thread", "vibey")):
+            moved = sessions_service.update_session(
+                conn, sid, agent_backend=target, agent_name=target, runtime_idle_through_turn=""
+            )
+            assert moved["id"] == sid and moved["agent_backend"] == target and not moved["native_session_id"]
+            marker = moved["metadata"]["backend_handoff"]
+            assert (marker["from_backend"], marker["from_native"], marker["to_backend"]) == (source, native, target)
+            _bind_native(conn, sid, sid if target == "vibey" else "new-thread")
+            assert accept_backend_handoff(conn, sid, marker["id"])
 
 
 def test_update_session_running_turn_locks_backend(isolated_state):
