@@ -28,9 +28,9 @@ from vibe import api, cli, internal_client
 def engine(tmp_path, monkeypatch):
     from storage import db
 
-    value = create_sqlite_engine(tmp_path / "service.sqlite")
+    value = create_sqlite_engine(tmp_path / "service.sqlite", synchronous_full=True)
     metadata.create_all(value)
-    monkeypatch.setattr(db, "get_cached_sqlite_engine", lambda: value)
+    monkeypatch.setattr(db, "get_cached_sqlite_engine", lambda *_a, **_kw: value)
     monkeypatch.setattr(api, "release_vault_agent_scopes", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kw: None)
     yield value

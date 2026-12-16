@@ -3008,7 +3008,11 @@ def _sync_one_organization(
     skipped = 0
     ack_errors = 0
     changed_resource_kinds: set[str] = set()
-    engine = get_cached_sqlite_engine()
+    has_vault_secret_intent = any(
+        isinstance(item, Mapping) and str(item.get("resource_kind") or "").strip().lower() == "vault_secret"
+        for item in intents
+    )
+    engine = get_cached_sqlite_engine(synchronous_full=True) if has_vault_secret_intent else get_cached_sqlite_engine()
     for raw_intent in intents:
         try:
             resource_kind, resource_id, revision, access_level, group_ids = _validated_intent_fields(raw_intent)

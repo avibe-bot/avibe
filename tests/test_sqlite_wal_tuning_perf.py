@@ -1,24 +1,31 @@
-"""Contracts for writable SQLite WAL synchronous=FULL and wal_autocheckpoint=4096 tuning."""
+"""Contracts for graded SQLite WAL durability (NORMAL main, FULL vault/migrations) and wal_autocheckpoint=4096."""
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import struct
+import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import event
 
+from core import device_channel_release
+from core.control_requests import new_request
 from storage import db as sqlite_db
 from storage import loop_writers
 from storage.migrations import run_migrations
+from vibe import api, cli
 
 
-def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_4096(
+def test_writable_wal_engine_sets_synchronous_normal_and_wal_autocheckpoint_4096(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """Writable WAL engines keep synchronous=FULL (2) and set wal_autocheckpoint=4096 on new and existing DBs."""
+    """Default writable WAL engines set synchronous=NORMAL (1) and wal_autocheckpoint=4096 on new and existing DBs."""
     assert sqlite_db.SQLITE_WAL_AUTOCHECKPOINT_PAGES == 4096
 
     db_path = tmp_path / "wal_tuned.sqlite"
@@ -29,7 +36,7 @@ def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_
     monkeypatch.setattr(loop_writers, "_loop_thread", None)
     loop_writers.bind_loop_thread()
 
-    # 1. Brand-new database transitions into WAL, keeps synchronous=FULL (2), and raises wal_autocheckpoint.
+    # 1. Brand-new database transitions into WAL, sets synchronous=NORMAL (1), and raises wal_autocheckpoint.
     first_traced_sql: list[str] = []
     first = sqlite_db.create_sqlite_engine(db_path, read_only=False)
 
@@ -41,7 +48,7 @@ def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_
         with first.connect() as conn:
             first_connect_sql = list(first_traced_sql)
             assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
             assert (
                 conn.exec_driver_sql("PRAGMA journal_size_limit").scalar_one()
@@ -51,7 +58,7 @@ def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_
     finally:
         first.dispose()
 
-    assert not any("synchronous" in stmt.lower() for stmt in first_connect_sql), first_connect_sql
+    assert any("pragma synchronous = normal" in stmt.lower() for stmt in first_connect_sql), first_connect_sql
 
     def _pragma_writes() -> int:
         return sum(
@@ -62,8 +69,7 @@ def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_
 
     assert _pragma_writes() == 1
 
-    # 2. Already-WAL database applies wal_autocheckpoint=4096 with zero additional tracked connect writes
-    #    and never lowers PRAGMA synchronous.
+    # 2. Already-WAL database applies synchronous=NORMAL and wal_autocheckpoint=4096 with zero additional tracked writes.
     second_traced_sql: list[str] = []
     second = sqlite_db.create_sqlite_engine(db_path, read_only=False)
 
@@ -75,13 +81,266 @@ def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_
         with second.connect() as conn:
             second_connect_sql = list(second_traced_sql)
             assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
     finally:
         second.dispose()
 
-    assert not any("synchronous" in stmt.lower() for stmt in second_connect_sql), second_connect_sql
+    assert any("pragma synchronous = normal" in stmt.lower() for stmt in second_connect_sql), second_connect_sql
     assert _pragma_writes() == 1
+
+
+def test_synchronous_full_wal_engine_explicitly_sets_synchronous_full_and_wal_autocheckpoint_4096(
+    tmp_path: Path,
+) -> None:
+    """synchronous_full=True explicitly executes PRAGMA synchronous = FULL (2) instead of relying on defaults."""
+    db_path = tmp_path / "wal_full.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    traced_sql: list[str] = []
+    engine = sqlite_db.create_sqlite_engine(db_path, read_only=False, synchronous_full=True)
+
+    @event.listens_for(engine, "connect", insert=True)
+    def _trace(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(traced_sql.append)
+
+    try:
+        assert engine.pool.size() == sqlite_db.SQLITE_FULL_SYNC_POOL_SIZE == 2
+        with engine.connect() as conn:
+            connect_sql = list(traced_sql)
+            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+            assert (
+                conn.exec_driver_sql("PRAGMA journal_size_limit").scalar_one()
+                == sqlite_db.SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+            )
+    finally:
+        engine.dispose()
+
+    assert any("pragma synchronous = full" in stmt.lower() for stmt in connect_sql), connect_sql
+
+
+def test_cached_normal_and_full_pools_are_isolated_counted_and_disposed_together(
+    tmp_path: Path,
+) -> None:
+    """NORMAL and FULL cached engines never share a pool, are counted accurately, and dispose cleanly together."""
+    db_path = tmp_path / "isolated_pools.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    try:
+        normal_engine = sqlite_db.get_cached_sqlite_engine(db_path)
+        full_engine = sqlite_db.get_cached_sqlite_engine(db_path, synchronous_full=True)
+
+        assert normal_engine is not full_engine
+        assert normal_engine is sqlite_db.get_cached_sqlite_engine(db_path, synchronous_full=False)
+        assert full_engine is sqlite_db.get_cached_sqlite_engine(db_path, synchronous_full=True)
+        assert normal_engine.pool.size() == sqlite_db.SQLITE_POOL_SIZE == 4
+        assert full_engine.pool.size() == sqlite_db.SQLITE_FULL_SYNC_POOL_SIZE == 2
+
+        with normal_engine.connect() as normal_conn, full_engine.connect() as full_conn:
+            assert normal_conn.connection.driver_connection is not full_conn.connection.driver_connection
+            assert normal_conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+            assert full_conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert normal_conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+            assert full_conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+
+            active = sqlite_db.sqlite_pool_stats()
+            assert active == {
+                "cached_engines": 2,
+                "writable_engines": 2,
+                "readonly_engines": 0,
+                "pool_size": 6,
+                "checkedin": 0,
+                "checkedout": 2,
+                "overflow": 0,
+            }
+
+        idle = sqlite_db.sqlite_pool_stats()
+        assert idle == {
+            "cached_engines": 2,
+            "writable_engines": 2,
+            "readonly_engines": 0,
+            "pool_size": 6,
+            "checkedin": 2,
+            "checkedout": 0,
+            "overflow": 0,
+        }
+
+        with sqlite_db.sqlite_engine_scope(db_path, synchronous_full=True) as scoped_full:
+            assert scoped_full is full_engine
+        with sqlite_db.sqlite_engine_scope(db_path) as scoped_normal:
+            assert scoped_normal is normal_engine
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    assert sqlite_db.sqlite_pool_stats()["cached_engines"] == 0
+
+
+def test_readonly_with_synchronous_full_raises_value_error(tmp_path: Path) -> None:
+    """Read-only SQLite engines reject synchronous_full=True across all factory helpers."""
+    db_path = tmp_path / "readonly_full.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    try:
+        with pytest.raises(ValueError, match="Read-only SQLite engines cannot set synchronous_full=True"):
+            sqlite_db.create_sqlite_engine(db_path, read_only=True, synchronous_full=True)
+        with pytest.raises(ValueError, match="Read-only SQLite engines cannot set synchronous_full=True"):
+            sqlite_db.get_cached_sqlite_engine(db_path, read_only=True, synchronous_full=True)
+        with pytest.raises(ValueError, match="Read-only SQLite engines cannot set synchronous_full=True"):
+            with sqlite_db.sqlite_engine_scope(db_path, read_only=True, synchronous_full=True):
+                pass
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+
+def test_vault_entry_points_use_explicit_synchronous_full(tmp_path: Path, monkeypatch) -> None:
+    """Vault HTTP, WAL cleanup, CLI, generation, and control-request entry points all use synchronous=FULL."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "vibe.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    monkeypatch.setattr("config.paths.get_state_dir", lambda: state_dir)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+    monkeypatch.setattr(cli, "_ensure_cli_sqlite_state", lambda: None)
+
+    try:
+        normal_engine = sqlite_db.get_cached_sqlite_engine(db_path)
+        vault_engine = api._vault_engine()
+        assert vault_engine is not normal_engine
+        with normal_engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+        with vault_engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+
+        # CLI writable Vault engine is FULL; read-only Vault engine opens cleanly with query_only=1.
+        cli_rw = cli._open_vault_engine(read_only=False)
+        try:
+            with cli_rw.connect() as conn:
+                assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+                assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+        finally:
+            cli_rw.dispose()
+
+        cli_ro = cli._open_vault_engine(read_only=True)
+        try:
+            with cli_ro.connect() as conn:
+                assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+        finally:
+            cli_ro.dispose()
+
+        # run_pending_vault_wal_cleanup requests synchronous_full=True when engine is omitted.
+        cleanup_calls: list[dict[str, object]] = []
+        real_get_cached = sqlite_db.get_cached_sqlite_engine
+
+        def _spy_get_cached(*args, **kwargs):
+            cleanup_calls.append({"args": args, "kwargs": kwargs})
+            return real_get_cached(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite_db, "get_cached_sqlite_engine", _spy_get_cached)
+        assert api.run_pending_vault_wal_cleanup() == {"pending": False}
+        assert cleanup_calls == [{"args": (), "kwargs": {"synchronous_full": True}}]
+
+        # core/handlers/vault_generation._generate requests synchronous_full=True.
+        from core.handlers import vault_generation as gen_handler
+
+        gen_calls: list[dict[str, object]] = []
+
+        def _stop_on_gen_engine(*args, **kwargs):
+            gen_calls.append({"args": args, "kwargs": kwargs})
+            raise RuntimeError("sentinel-stop-after-engine")
+
+        monkeypatch.setattr(sqlite_db, "get_cached_sqlite_engine", _stop_on_gen_engine)
+        monkeypatch.setattr(cli, "_cli_invocation_authority", lambda _env: SimpleNamespace())
+        monkeypatch.setattr(cli, "_require_command_path_admission", lambda _path: None)
+        gen_req = new_request(
+            "vault.generate",
+            {"name": "API_TOKEN", "recipe": {"type": "password"}},
+        )
+        gen_resp = gen_handler._generate(gen_req)
+        assert gen_resp["execution"] == "not_executed"
+        assert gen_calls == [{"args": (), "kwargs": {"synchronous_full": True}}]
+
+        # core/handlers/vault_requests.handle_vault_control_request requests synchronous_full=True
+        # for both vault.fetch and vault.fetch.await.
+        from core.handlers import vault_requests as req_handler
+
+        fetch_calls: list[dict[str, object]] = []
+
+        def _stop_on_fetch_engine(*args, **kwargs):
+            fetch_calls.append({"args": args, "kwargs": kwargs})
+            raise RuntimeError("sentinel-stop-after-engine")
+
+        monkeypatch.setattr(sqlite_db, "get_cached_sqlite_engine", _stop_on_fetch_engine)
+
+        async def _run_sync(fn):
+            return fn()
+
+        fetch_req = new_request(
+            "vault.fetch",
+            {"auth": "API_TOKEN", "url": "https://example.com", "caller_pid": 1234},
+        )
+        asyncio.run(req_handler.handle_vault_control_request(fetch_req, run_sync=_run_sync))
+        assert fetch_calls == [{"args": (), "kwargs": {"synchronous_full": True}}]
+
+        fetch_calls.clear()
+        await_req = new_request(
+            "vault.fetch.await",
+            {"request_id": "vreq_123", "timeout": 1.0},
+        )
+        asyncio.run(req_handler.handle_vault_control_request(await_req, run_sync=_run_sync))
+        assert fetch_calls == [{"args": (), "kwargs": {"synchronous_full": True}}]
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
+
+@pytest.mark.parametrize("ships_v1", [False, True], ids=["unbound", "bound"])
+@pytest.mark.parametrize("admitted_via_full", [False, True], ids=["normal_first", "vault_full_first"])
+def test_try_admitted_sqlite_writer_supports_normal_and_full_admission_and_uses_full_sync(
+    tmp_path: Path,
+    monkeypatch,
+    ships_v1: bool,
+    admitted_via_full: bool,
+) -> None:
+    """try_admitted_sqlite_writer works whether NORMAL or FULL admitted the DB first and enforces FULL sync."""
+    db_path = tmp_path / "admitted.sqlite"
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", ships_v1)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    try:
+        # Before any engine admits the DB in this process, try_admitted_sqlite_writer refuses.
+        with pytest.raises(RuntimeError, match="not yet admitted"):
+            with sqlite_db.try_admitted_sqlite_writer():
+                pass
+
+        admitted = sqlite_db.get_cached_sqlite_engine(db_path, synchronous_full=admitted_via_full)
+        with admitted.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == (2 if admitted_via_full else 1)
+
+        with sqlite_db.try_admitted_sqlite_writer() as writer_conn:
+            assert writer_conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert writer_conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
+
+def test_prepared_home_writer_enforces_synchronous_full(tmp_path: Path, monkeypatch) -> None:
+    """prepared_home_writer explicitly enforces PRAGMA synchronous = FULL (2)."""
+    db_path = tmp_path / "home.sqlite"
+    run_migrations(db_path)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+
+    with sqlite_db.prepared_home_writer(tmp_path, time.monotonic() + 10.0) as conn:
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+        assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
 
 
 def test_readonly_engine_skips_write_side_wal_tuning_pragmas_and_keeps_query_only(
@@ -172,17 +431,18 @@ def test_explicit_caller_wal_autocheckpoint_zero_override_is_preserved(tmp_path:
         engine.dispose()
 
 
-def test_wal_full_durability_survives_checkpoint_and_engine_reopen(tmp_path: Path) -> None:
-    """Committed rows under synchronous=FULL and wal_autocheckpoint=4096 survive checkpoint and reopen."""
-    db_path = tmp_path / "durability.sqlite"
+@pytest.mark.parametrize("synchronous_full", [False, True], ids=["normal", "full"])
+def test_wal_durability_survives_checkpoint_and_engine_reopen(tmp_path: Path, synchronous_full: bool) -> None:
+    """Committed rows under both NORMAL and FULL WAL engines survive checkpoint and reopen cleanly."""
+    db_path = tmp_path / f"durability_{'full' if synchronous_full else 'normal'}.sqlite"
     wal_path = Path(f"{db_path}-wal")
     run_migrations(db_path)
     sqlite_db.dispose_cached_sqlite_engines(db_path)
 
-    engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=False)
+    engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=False, synchronous_full=synchronous_full)
     try:
         with engine.begin() as conn:
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == (2 if synchronous_full else 1)
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
             conn.exec_driver_sql("CREATE TABLE durable_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             for idx in range(64):
@@ -249,13 +509,13 @@ def test_higher_wal_autocheckpoint_reduces_auto_checkpoint_cycles_on_hot_updates
         baseline_checkpoints = _read_wal_checkpoint_seq(baseline_wal) - baseline_seq_start
         assert conn.execute("SELECT seq FROM hot WHERE id = 1").fetchone() == (tx_count,)
 
-    # Tuned production engine: synchronous=FULL, wal_autocheckpoint=4096.
-    tuned_db = tmp_path / "tuned_full_4096.sqlite"
+    # Tuned production engine: synchronous=NORMAL, wal_autocheckpoint=4096.
+    tuned_db = tmp_path / "tuned_normal_4096.sqlite"
     tuned_wal = Path(f"{tuned_db}-wal")
     engine = sqlite_db.create_sqlite_engine(tuned_db, read_only=False)
     try:
         with engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
             conn.exec_driver_sql("CREATE TABLE hot (id INTEGER PRIMARY KEY, seq INTEGER, payload TEXT)")
             conn.exec_driver_sql("INSERT INTO hot (id, seq, payload) VALUES (1, 0, ?)", (payload,))

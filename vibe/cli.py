@@ -6023,7 +6023,11 @@ def _open_vault_engine(*, read_only: bool = False):
     from storage.db import create_sqlite_engine
 
     _ensure_cli_sqlite_state()
-    return create_sqlite_engine(paths.get_sqlite_state_path(), read_only=read_only)
+    return create_sqlite_engine(
+        paths.get_sqlite_state_path(),
+        read_only=read_only,
+        synchronous_full=not read_only,
+    )
 
 
 def _vault_caller_metadata() -> dict[str, str]:

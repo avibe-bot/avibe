@@ -1370,7 +1370,7 @@ def _stamp_existing_initial_schema(db_path: Path, cfg: Config) -> None:
 
 def _run_remove_legacy_default_agent_migration(db_path: Path) -> None:
     revision_module = import_module("storage.alembic.versions.20260530_0008_remove_legacy_default_agent")
-    engine = create_sqlite_engine(db_path)
+    engine = create_sqlite_engine(db_path, synchronous_full=True)
     try:
         with engine.begin() as conn:
             original_op = revision_module.op
@@ -1386,7 +1386,7 @@ def _run_remove_legacy_default_agent_migration(db_path: Path) -> None:
 def _run_post_stamp_data_migrations(db_path: Path) -> None:
     from storage.importer import _run_sqlite_data_migrations
 
-    engine = create_sqlite_engine(db_path)
+    engine = create_sqlite_engine(db_path, synchronous_full=True)
     try:
         with engine.begin() as conn:
             _run_sqlite_data_migrations(conn)

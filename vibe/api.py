@@ -3013,7 +3013,7 @@ def _vault_engine():
     # route is the first to initialize SQLite on an upgraded install with legacy
     # sessions, ``ensure_sqlite_state`` requires a platform and would otherwise raise.
     ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-    return get_cached_sqlite_engine(paths.get_sqlite_state_path())
+    return get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
 
 
 @lru_cache(maxsize=16)
@@ -4639,7 +4639,7 @@ def run_pending_vault_wal_cleanup(engine=None) -> dict:
     if engine is None:
         if not paths.get_sqlite_state_path().is_file():
             return {"pending": False}
-        engine = get_cached_sqlite_engine()
+        engine = get_cached_sqlite_engine(synchronous_full=True)
     with engine.connect() as conn:
         owed = vault_service.read_wal_cleanup_owed(conn)
     if not owed:
