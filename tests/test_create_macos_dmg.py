@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -14,22 +15,24 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "desktop" / "scripts" / "create-macos-dmg.sh"
 
 
-def _setup_fixture(tmp_path: Path, verify_outcomes: list[tuple[int, str]]) -> tuple[Path, Path, Path, Path, Path]:
+def _setup_fixture(
+    tmp_path: Path,
+    verify_outcomes: list[tuple[int, str]],
+    *,
+    output_name: str = "Avibe.dmg",
+) -> tuple[Path, Path, Path, Path, Path]:
     app = tmp_path / "Avibe.app"
     (app / "Contents" / "MacOS").mkdir(parents=True)
     (app / "Contents" / "Helpers").mkdir(parents=True)
     (app / "Contents" / "Helpers" / "cua-driver").write_bytes(b"helper")
-    output = tmp_path / "out" / "Avibe.dmg"
+    output = tmp_path / "out" / output_name
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     verify_log = tmp_path / "verify-calls.log"
     sleep_log = tmp_path / "sleep-calls.log"
-    state_file = tmp_path / "verify-outcomes.txt"
-    state_file.write_text(
-        "\n".join(f"{rc}|{msg}" for rc, msg in verify_outcomes) + "\n",
-        encoding="utf-8",
-    )
+    state_file = tmp_path / "verify-outcomes.json"
+    state_file.write_text(json.dumps(verify_outcomes), encoding="utf-8")
 
     codesign = bin_dir / "codesign"
     codesign.write_text(
@@ -45,6 +48,7 @@ def _setup_fixture(tmp_path: Path, verify_outcomes: list[tuple[int, str]]) -> tu
     hdiutil = bin_dir / "hdiutil"
     hdiutil.write_text(
         f"#!{sys.executable}\n"
+        "import json\n"
         "from pathlib import Path\n"
         "import sys\n"
         "subcmd = sys.argv[1]\n"
@@ -56,13 +60,13 @@ def _setup_fixture(tmp_path: Path, verify_outcomes: list[tuple[int, str]]) -> tu
         f"    state_path = Path({str(state_file)!r})\n"
         "    with log_path.open('a', encoding='utf-8') as f:\n"
         "        f.write(sys.argv[2] + '\\n')\n"
-        "    lines = [line for line in state_path.read_text(encoding='utf-8').splitlines() if line]\n"
-        "    rc_str, msg = lines[0].split('|', 1)\n"
-        "    state_path.write_text('\\n'.join(lines[1:]) + ('\\n' if len(lines) > 1 else ''), encoding='utf-8')\n"
+        "    outcomes = json.loads(state_path.read_text(encoding='utf-8'))\n"
+        "    rc, msg = outcomes.pop(0)\n"
+        "    state_path.write_text(json.dumps(outcomes), encoding='utf-8')\n"
         "    if msg:\n"
-        "        stream = sys.stdout if int(rc_str) == 0 else sys.stderr\n"
+        "        stream = sys.stdout if rc == 0 else sys.stderr\n"
         "        print(msg, file=stream)\n"
-        "    sys.exit(int(rc_str))\n"
+        "    sys.exit(rc)\n"
         "sys.exit(2)\n",
         encoding="utf-8",
     )
@@ -101,7 +105,8 @@ def _run_dmg_script(
 def test_hdiutil_verify_retries_resource_temporarily_unavailable_then_succeeds(tmp_path: Path) -> None:
     transient = (
         'hdiutil: verify: unable to recognize "Avibe.dmg" as a disk image. '
-        "(Resource temporarily unavailable)"
+        "(Resource temporarily unavailable)\n"
+        "hdiutil: verify failed - Resource temporarily unavailable"
     )
     app, output, bin_dir, verify_log, sleep_log = _setup_fixture(
         tmp_path,
@@ -154,8 +159,52 @@ def test_hdiutil_verify_fails_immediately_on_non_transient_error(
         assert error_text in result.stderr
 
 
+@pytest.mark.parametrize(
+    "mixed_output",
+    [
+        "note: transient Resource busy seen earlier\nhdiutil: verify failed - checksum failed",
+        "hdiutil: verify failed - Resource busy\nhdiutil: verify failed - checksum failed",
+    ],
+)
+def test_hdiutil_verify_fails_immediately_on_mixed_transient_and_hard_error(
+    tmp_path: Path, mixed_output: str
+) -> None:
+    app, output, bin_dir, verify_log, sleep_log = _setup_fixture(
+        tmp_path,
+        [(37, mixed_output), (0, "should never be reached")],
+    )
+    result = _run_dmg_script(app, output, bin_dir, tmp_path)
+
+    assert result.returncode == 37
+    assert verify_log.read_text(encoding="utf-8").splitlines() == [str(output)]
+    assert not sleep_log.exists()
+    assert "checksum failed" in result.stderr
+
+
+def test_hdiutil_verify_fails_immediately_when_filename_contains_resource_busy(tmp_path: Path) -> None:
+    hard_output = (
+        'hdiutil: verify: unable to recognize ".../Resource busy.dmg" as a disk image.\n'
+        "hdiutil: verify failed - not recognized"
+    )
+    app, output, bin_dir, verify_log, sleep_log = _setup_fixture(
+        tmp_path,
+        [(1, hard_output), (0, "should never be reached")],
+        output_name="Resource busy.dmg",
+    )
+    result = _run_dmg_script(app, output, bin_dir, tmp_path)
+
+    assert result.returncode == 1
+    assert verify_log.read_text(encoding="utf-8").splitlines() == [str(output)]
+    assert not sleep_log.exists()
+    assert "not recognized" in result.stderr
+
+
 def test_hdiutil_verify_fails_after_three_persistent_transient_failures(tmp_path: Path) -> None:
-    transient = "hdiutil: verify failed - Resource temporarily unavailable"
+    transient = (
+        'hdiutil: verify: unable to recognize "Avibe.dmg" as a disk image. '
+        "(Resource temporarily unavailable)\n"
+        "hdiutil: verify failed - Resource temporarily unavailable"
+    )
     app, output, bin_dir, verify_log, sleep_log = _setup_fixture(
         tmp_path,
         [(1, transient), (1, transient), (1, transient)],

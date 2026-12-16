@@ -96,9 +96,10 @@ done
 
 # `hdiutil verify` can contend transiently with Spotlight or disk-image attach
 # teardown immediately after `hdiutil create` finishes ("Resource temporarily
-# unavailable" or "Resource busy"). Retry only those transient contention errors
-# up to 3 attempts; fail immediately on any non-transient error (such as checksum
-# or image corruption) so verification is never masked or skipped.
+# unavailable" or "Resource busy"). Retry only when `hdiutil: verify failed - `
+# diagnostic lines report strictly those transient contention errors (up to 3
+# attempts); fail immediately on any hard or mixed error so verification is
+# never masked or skipped.
 attempt=1
 while :; do
   if verify_out=$(hdiutil verify "$output" 2>&1); then
@@ -112,8 +113,26 @@ while :; do
   if [ -n "$verify_out" ]; then
     printf '%s\n' "$verify_out" >&2
   fi
-  case "$verify_out" in
-    *"Resource temporarily unavailable"*|*"Resource busy"*)
+  verify_kind=$(
+    printf '%s\n' "$verify_out" | awk '
+      { sub(/\r$/, "") }
+      /^hdiutil: verify failed - / {
+        reason = substr($0, 26)
+        if (reason == "Resource temporarily unavailable" || reason == "Resource busy") {
+          transient = 1
+        } else {
+          hard = 1
+        }
+      }
+      END {
+        if (transient && !hard) {
+          print "transient"
+        }
+      }
+    '
+  )
+  case "$verify_kind" in
+    transient)
       if [ "$attempt" -ge 3 ]; then
         echo "hdiutil verify failed transiently after $attempt attempts" >&2
         exit "$verify_rc"
