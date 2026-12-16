@@ -7,9 +7,16 @@
     <application
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/app_icon"
+        android:roundIcon="@mipmap/app_icon"
         android:label="@string/app_name"
         android:theme="@style/AvibeTheme"
         android:usesCleartextTraffic="false">
+        <activity
+            android:name=".CompatibilityActivity"
+            android:exported="false"
+            android:process=":account_webview"
+            android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

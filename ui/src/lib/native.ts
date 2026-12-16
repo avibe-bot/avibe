@@ -165,6 +165,8 @@ declare global {
   interface Window {
     /** Defined at document start by an Avibe native shell for a trusted main frame. */
     readonly avibeNative?: AvibeNative;
+    /** The Android compatibility recorder, installed on a committed Workbench document. */
+    readonly avibeAndroidVoice?: AvibeNative;
     /** Installed only on a confirmed device channel v1 primary Workbench with deviceHealthApproval === 1. */
     readonly avibeDevice?: AvibeDevicePageApi;
   }
@@ -193,7 +195,35 @@ function bridge(): AvibeNative | null {
 }
 
 export function isAndroidNativeShell(): boolean {
-  return bridge()?.platform === 'android';
+  return bridge()?.platform === 'android' || androidCompatibilityVoice() !== null;
+}
+
+export function isAndroidCompatibility(): boolean {
+  return typeof navigator !== 'undefined' && /\bAvibeAndroidCompat\/1\b/.test(navigator.userAgent);
+}
+
+export const ANDROID_COMPAT_BRIDGE_READY = 'avibe:android-compat-bridge-ready';
+
+function androidCompatibilityVoice(): AvibeNative | null {
+  if (!isAndroidCompatibility() || typeof window === 'undefined') return null;
+  const native = window.avibeAndroidVoice;
+  return native?.contract === 1 && native.platform === 'android' &&
+    typeof native.call === 'function' && typeof native.on === 'function' &&
+    native.capabilities?.voiceCapture === 1 ? native : null;
+}
+
+function voiceBridge(): AvibeNative | null {
+  return bridge() ?? androidCompatibilityVoice();
+}
+
+async function callNativeVoice<T>(
+  capability: 'voice' | 'voiceCapture',
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T | null> {
+  const native = voiceBridge();
+  if (!native || (native.capabilities[capability] ?? 0) < 1) return null;
+  return native.call<T>(method, params);
 }
 
 export function isNativeShell(): boolean {
@@ -695,7 +725,7 @@ export async function setNativeOuterScrollLocked(locked: boolean): Promise<boole
 
 export async function nativeVoicePermission(): Promise<NativeVoicePermission | null> {
   try {
-    const result = await callNative<{ state: NativeVoicePermission }>(
+    const result = await callNativeVoice<{ state: NativeVoicePermission }>(
       'voice',
       'voice.permission',
     );
@@ -707,13 +737,13 @@ export async function nativeVoicePermission(): Promise<NativeVoicePermission | n
 
 /** The App records a hold's take itself (ios/Avibe/NativeHoldCapture.swift): 16 kHz mono PCM. */
 export function hasNativeVoiceCapture(): boolean {
-  return hasNativeCapability('voiceCapture');
+  return (voiceBridge()?.capabilities.voiceCapture ?? 0) >= 1;
 }
 
 /** Gets the App's audio session ready for a take, without starting the microphone. */
 export async function nativeVoiceCapturePrepare(): Promise<boolean> {
   try {
-    await callNative('voiceCapture', 'voice.capturePrepare');
+    await callNativeVoice('voiceCapture', 'voice.capturePrepare');
     return true;
   } catch {
     return false;
@@ -738,14 +768,14 @@ export type NativeVoiceCaptureEvent = {
 
 /** Starts the App's microphone for `take`; rejects with the bridge's error when it does not. */
 export async function nativeVoiceCaptureStart(take: string): Promise<NativeVoiceCaptureStarted> {
-  const started = await callNative<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', { take });
+  const started = await callNativeVoice<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', { take });
   if (!started) throw { code: 'unavailable', message: 'The App cannot record.' } satisfies NativeBridgeError;
   return started;
 }
 
 export async function nativeVoiceCaptureStop(take: string): Promise<void> {
   try {
-    await callNative('voiceCapture', 'voice.captureStop', { take });
+    await callNativeVoice('voiceCapture', 'voice.captureStop', { take });
   } catch {
     // The App ends the take on its own when the page goes.
   }
@@ -765,7 +795,7 @@ export async function nativeVoiceCaptureKeepAwake(enabled: boolean): Promise<boo
 
 /** Listens to the App's capture events; null without a native shell. */
 export function onNativeVoiceCapture(handler: (event: NativeVoiceCaptureEvent) => void): (() => void) | null {
-  const native = bridge();
+  const native = voiceBridge();
   if (!native) return null;
   return native.on('voice.capture', (payload) => {
     if (!payload || typeof payload !== 'object') return;

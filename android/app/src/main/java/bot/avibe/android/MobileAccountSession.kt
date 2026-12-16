@@ -3,6 +3,7 @@ package bot.avibe.android
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import org.json.JSONArray
@@ -12,14 +13,22 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 
-internal data class InstanceSelection(val accountId: String, val id: String, val origin: WebOrigin, val name: String)
+internal data class InstanceSelection(
+    val accountId: String,
+    val id: String,
+    val origin: WebOrigin,
+    val name: String,
+    val accountInitial: String?,
+)
 
 /** Account operations share a queue across Activity recreation. Only a fresh discovery can open an instance. */
-internal class MobileAccountSession(context: Context) {
-    private val preferences = context.getSharedPreferences("mobile_account", Context.MODE_PRIVATE)
+internal class MobileAccountSession(context: Context, private val isolatedProcess: Boolean) {
+    private val preferences = if (isolatedProcess) CompatibilityWebView.preferences(context)
+        else context.getSharedPreferences("mobile_account", Context.MODE_PRIVATE)
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var profileName = preferences.getString("profile", null) ?: newProfileName()
+    @Volatile private var profileName = if (isolatedProcess) CompatibilityWebView.generation
+        else preferences.getString("profile", null) ?: newProfileName()
     private data class Attempt(
         val id: String,
         val profile: String,
@@ -33,23 +42,27 @@ internal class MobileAccountSession(context: Context) {
     private var challengeEmail: String? = null
 
     init {
-        check(preferences.edit().putString("profile", profileName).commit())
-        val store = ProfileStore.getInstance()
-        for (old in store.allProfileNames) {
-            if (old.startsWith(PROFILE_PREFIX) && old != profileName) runCatching { store.deleteProfile(old) }
+        if (!isolatedProcess) {
+            check(preferences.edit().putString("profile", profileName).commit())
+            val store = ProfileStore.getInstance()
+            for (old in store.allProfileNames) {
+                if (old.startsWith(PROFILE_PREFIX) && old != profileName) runCatching { store.deleteProfile(old) }
+            }
         }
     }
 
     fun confirmsAccount(id: String): Boolean = preferences.getString("account", null) == id
 
-    fun profile(): Profile = ProfileStore.getInstance().getOrCreateProfile(profileName)
+    fun instanceProfileName(): String? = if (isolatedProcess) null else profile().name
+
+    private fun profile(): Profile = ProfileStore.getInstance().getOrCreateProfile(profileName)
 
     fun submit(method: String, params: JSONObject, restore: Boolean, complete: (Result<Answer>) -> Unit) {
         val submittedProfile = profileName
         executor.execute {
             val answer = runCatching {
-                if (profileName != submittedProfile) throw AccountError("stale_session")
-                val task = java.util.concurrent.FutureTask { profile().cookieManager }
+                if (profileName != submittedProfile || (isolatedProcess && CompatibilityWebView.retired)) throw AccountError("stale_session")
+                val task = java.util.concurrent.FutureTask { if (isolatedProcess) CookieManager.getInstance() else profile().cookieManager }
                 main.post(task)
                 val transport = MobileAccountTransport(task.get(5, java.util.concurrent.TimeUnit.SECONDS), BuildConfig.LOCAL_FIXTURE)
                 perform(transport, method, params, restore)
@@ -241,17 +254,25 @@ internal class MobileAccountSession(context: Context) {
         attempt = null
         challengeEmail = null
         val old = profileName
-        val next = newProfileName()
+        val next = if (isolatedProcess) CompatibilityWebView.newGeneration() else newProfileName()
         check(preferences.edit().remove("account").putString("profile", next).commit())
         profileName = next
-        main.post { runCatching { ProfileStore.getInstance().deleteProfile(old) } }
+        if (isolatedProcess) CompatibilityWebView.retire() else {
+            main.post { runCatching { ProfileStore.getInstance().deleteProfile(old) } }
+        }
         return JSONObject().put("status", "signedOut")
     }
 
     private fun selection(session: JSONObject, id: String?): InstanceSelection? {
-        val account = session.optJSONObject("account")?.getString("id") ?: return null
+        val account = session.optJSONObject("account") ?: return null
         val item = instances(session).singleOrNull { it.getString("id") == id && it.getBoolean("available") } ?: return null
-        return WebOrigin.fromUrl(item.getString("url"))?.let { InstanceSelection(account, item.getString("id"), it, item.getString("name")) }
+        val email = (account.opt("email") as? String)?.trim().orEmpty()
+        val initial = email.takeIf { it.isNotEmpty() }?.let {
+            String(Character.toChars(it.codePointAt(0))).uppercase()
+        }
+        return WebOrigin.fromUrl(item.getString("url"))?.let {
+            InstanceSelection(account.getString("id"), item.getString("id"), it, item.getString("name"), initial)
+        }
     }
 
     private fun instances(session: JSONObject): List<JSONObject> = session.optJSONArray("instances")?.let {
@@ -283,7 +304,8 @@ internal class MobileAccountSession(context: Context) {
         private const val PROFILE_PREFIX = "avibe-account-"
         private val ATTEMPT_ID = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
         private var session: MobileAccountSession? = null
-        fun get(context: Context): MobileAccountSession = session ?: MobileAccountSession(context.applicationContext)
+        fun get(context: Context, isolatedProcess: Boolean): MobileAccountSession =
+            session ?: MobileAccountSession(context.applicationContext, isolatedProcess)
             .also { session = it }
     }
 }

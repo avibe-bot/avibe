@@ -8,6 +8,7 @@ import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { useWorkbenchInbox } from '../../../context/WorkbenchInboxContext';
 import { botSessionPath, type Bot } from '@/lib/bots';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { isAndroidCompatibility } from '@/lib/native';
 import { BotAvatar } from '../../ui/bot-avatar';
 import { Button } from '../../ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog';
@@ -69,7 +70,11 @@ export function BotConversationTitle({ bot }: { bot: Bot }) {
         </span>
       </button>
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="gap-2 max-md:px-3 max-md:pt-3" aria-describedby={undefined} closeLabel={t('common.close')}>
+        <DialogContent
+          className={clsx('gap-2 max-md:px-3 max-md:pt-3', isAndroidCompatibility() && 'android-compat-bot-sheet')}
+          aria-describedby={undefined}
+          closeLabel={t('common.close')}
+        >
           <BotSwitchList current={bot.handle} onDone={() => setOpen(false)} />
         </DialogContent>
       </Dialog>
