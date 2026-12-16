@@ -19,6 +19,7 @@ from config.v2_config import (
     KEYLESS_EXA_SOURCE_ID,
     ModelHubAgentSupplyConfig,
     ModelHubConfig,
+    ModelHubExecutorSettings,
     ModelHubHostedToolConfig,
     ModelHubModelConfig,
     ModelHubSourceConfig,
@@ -33,6 +34,7 @@ from core.handlers.model_hub.hosted_tools import (
     freeze_turn_tools,
     hop_hosted_tools,
     hosted_tool_facts,
+    hosted_tools_status,
     listed_executor_model,
 )
 from vibe.backend_model_catalog import executor_wire_protocol, hosted_tool_spec
@@ -179,6 +181,79 @@ def test_prefer_native_tries_the_turns_own_google_search_executor_before_the_sav
     )
     off_slots = [slot for slot in off.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID]
     assert [(slot.source_id, slot.preferred) for slot in off_slots] == [(XAI, False), (ANTIGRAVITY, False)]
+
+
+@pytest.mark.parametrize(
+    ("engine", "has_antigravity"),
+    [("model-hub-engine-v8.1.28-3", True), ("model-hub-engine-v8.1.28-2", False)],
+    ids=["engine-3", "engine-2"],
+)
+def test_other_source_turn_keeps_saved_order_and_appends_antigravity_last(tmp_path, engine, has_antigravity):
+    anthropic = _source(
+        "src_anth00001", kind="subscription", vendor="anthropic", protocol="anthropic",
+        models=("claude-opus-5-5", "claude-haiku-4-5"),
+    )
+    gemini_key = _source(
+        "src_gemkey0001", kind="api_key", vendor="gemini", protocol="google",
+        models=("gemini-4-neon-high", "gemini-3.5-flash-lite"),
+    )
+    config = _config_with([anthropic, _antigravity(), gemini_key, _xai()])
+    config.hosted_tools["web_search"] = replace(
+        config.hosted_tools["web_search"], executor_order=(XAI, "src_gemkey0001"),
+    )
+    evidence = HostedEvidence(CapabilityEvidenceStore(tmp_path / "evidence.json"), engine, "avibe")
+    turn = freeze_turn_tools(
+        config, evidence=evidence, spec_for=hosted_tool_spec,
+        primary_source_id=anthropic.id, primary_model_id="claude-opus-5-5",
+    )
+    slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID]
+    expected = [(XAI, "grok-4.20-0309-non-reasoning"), ("src_gemkey0001", "gemini-3.5-flash-lite")]
+    if has_antigravity:
+        expected.append((ANTIGRAVITY, "gemini-3.5-flash-lite"))
+    assert [(slot.source_id, slot.model_id) for slot in slots] == expected
+    assert all(not slot.preferred for slot in slots)
+
+
+def test_turning_off_the_antigravity_tools_row_disables_own_source_preference(tmp_path):
+    """The Tools row's off switch disables this executor: it is not preferred and the existing model-executor
+    convention keeps it at the end of the frozen chain disabled, where SearchChain skips it as disabled."""
+    evidence = _evidence(tmp_path)
+    config = _config()
+    config.hosted_tools["web_search"] = replace(
+        config.hosted_tools["web_search"], executors={ANTIGRAVITY: ModelHubExecutorSettings(enabled=False)},
+    )
+    turn = freeze_turn_tools(
+        config, evidence=evidence, spec_for=hosted_tool_spec,
+        primary_source_id=ANTIGRAVITY, primary_model_id="gemini-4-neon-high",
+    )
+    assert all(not slot.preferred for slot in turn.executors["web_search"])
+    slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID]
+    assert [(slot.source_id, slot.enabled) for slot in slots] == [(XAI, True), (ANTIGRAVITY, False)]
+
+
+def test_engine_2_tools_page_has_no_antigravity_executor_row(tmp_path):
+    evidence = HostedEvidence(
+        CapabilityEvidenceStore(tmp_path / "evidence.json"), "model-hub-engine-v8.1.28-2", "avibe",
+    )
+    status = hosted_tools_status(
+        _config(), evidence=evidence, spec_for=hosted_tool_spec, image_price=lambda *_args: None,
+    )
+    web = next(tool for tool in status["tools"] if tool["name"] == "web_search")
+    assert ANTIGRAVITY not in web["effective_order"]
+    assert all(candidate["source_id"] != ANTIGRAVITY for candidate in web["executor_candidates"])
+
+
+def test_engine_3_tools_page_lists_antigravity_last_and_enabled(tmp_path):
+    evidence = _evidence(tmp_path)
+    status = hosted_tools_status(
+        _config(), evidence=evidence, spec_for=hosted_tool_spec, image_price=lambda *_args: None,
+    )
+    web = next(tool for tool in status["tools"] if tool["name"] == "web_search")
+    effective = [source_id for source_id in web["effective_order"] if source_id != KEYLESS_EXA_SOURCE_ID]
+    assert effective[-1] == ANTIGRAVITY
+    row = next(candidate for candidate in web["executor_candidates"] if candidate["source_id"] == ANTIGRAVITY)
+    assert row["model_id"] == "gemini-3.5-flash-lite"
+    assert row["settings"]["enabled"] is True
 
 
 def test_a_source_filtered_turn_keeps_only_the_function_and_its_saved_order(tmp_path):
