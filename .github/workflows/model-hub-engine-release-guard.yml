@@ -34,14 +34,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-patched-source:
-    name: Build patched source assets
+  build-patched-source-target:
+    name: Build patched source (${{ matrix.platform }})
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        platform:
+          - darwin-arm64
+          - darwin-x64
+          - linux-amd64
+          - linux-arm64
+          - windows-amd64
+          - windows-arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve manifest Go toolchain
         id: go_pin
@@ -67,10 +80,54 @@ jobs:
           go-version: ${{ steps.go_pin.outputs.go_version }}
           cache: false
 
-      - name: Build and verify patched source assets
+      - name: Build and verify patched source target
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
+          set -euo pipefail
           python3 scripts/model_hub_engine_release_guard.py fetch-source \
+            --target "$TARGET_PLATFORM" \
+            --output-dir "$RUNNER_TEMP/model-hub-engine-patched-target"
+
+      - name: Upload patched source target
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: model-hub-engine-patched-target-${{ github.sha }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/model-hub-engine-patched-target
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  build-patched-source:
+    name: Build patched source assets
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build-patched-source-target]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download patched source targets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: model-hub-engine-patched-target-${{ github.sha }}-*
+          path: ${{ runner.temp }}/model-hub-engine-patched-targets
+          merge-multiple: true
+
+      - name: Assemble and verify patched source assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/model_hub_engine_release_guard.py assemble-source \
+            --input-dir "$RUNNER_TEMP/model-hub-engine-patched-targets" \
             --output-dir "$RUNNER_TEMP/model-hub-engine-patched"
+          python3 scripts/model_hub_engine_release_guard.py verify \
+            --asset-dir "$RUNNER_TEMP/model-hub-engine-patched"
 
       - name: Upload patched source assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

@@ -146,7 +146,7 @@ def _run_workflow_go_pin_step(tmp_path: Path, build: dict | None) -> tuple[subpr
             encoding="utf-8"
         )
     )
-    steps = workflow["jobs"]["build-patched-source"]["steps"]
+    steps = workflow["jobs"]["build-patched-source-target"]["steps"]
     producer = next(step for step in steps if step.get("id") == "go_pin")["run"]
     staged = tmp_path / "workflow"
     (staged / "scripts").mkdir(parents=True)
@@ -183,7 +183,7 @@ def test_publication_workflow_produces_bare_go_semver_for_setup_go(tmp_path: Pat
             encoding="utf-8"
         )
     )
-    steps = workflow["jobs"]["build-patched-source"]["steps"]
+    steps = workflow["jobs"]["build-patched-source-target"]["steps"]
     resolve_index = next(index for index, step in enumerate(steps) if step.get("id") == "go_pin")
     resolve = steps[resolve_index]
     setup_index = next(
@@ -263,6 +263,147 @@ def test_fetch_source_verifies_upstream_bytes_and_builds_publishable_release(
 
     assert spec.upstream_release_tag == "v7.2.149"
     guard.verify_release_assets(manifest_path, tmp_path / "publish")
+
+
+def test_fetch_source_single_target_verifies_target_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, _owned, built = _manifest(tmp_path)
+    seen_targets: list[str | None] = []
+
+    def build_target_source(manifest: Path, output: Path, *, target: str | None = None) -> Path:
+        seen_targets.append(target)
+        output.mkdir(parents=True, exist_ok=True)
+        spec = guard.load_release_spec(manifest)
+        archive_spec = spec.archive_for(str(target))
+        assert archive_spec is not None
+        archive = built[archive_spec.name]
+        (output / archive_spec.name).write_bytes(archive)
+        (output / f"{archive_spec.name}.sha256").write_text(
+            f"{hashlib.sha256(archive).hexdigest()}  {archive_spec.name}\n",
+            encoding="utf-8",
+        )
+        return output / archive_spec.name
+
+    monkeypatch.setattr(build_model_hub_engine, "build_source_release", build_target_source)
+
+    target_dir = tmp_path / "single-target"
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "fetch-source", "--target", "linux-amd64", "--output-dir", str(target_dir),
+    ]) == 0
+    assert seen_targets == ["linux-amd64"]
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["target"] == "linux-amd64" and out["asset_count"] == 2
+    guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
+    # Unknown target fails closed before invoking builder.
+    seen_targets.clear()
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "fetch-source", "--target", "freebsd-amd64", "--output-dir", str(tmp_path / "bad-target"),
+    ]) == 1
+    assert seen_targets == []
+    assert "unsupported Model Hub engine target" in capsys.readouterr().err
+
+    # Extra file, tampered archive, or tampered sidecar fails closed.
+    (target_dir / "unexpected.txt").write_text("extra", encoding="utf-8")
+    with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*unexpected.txt"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+    (target_dir / "unexpected.txt").unlink()
+
+    archive_file = next(target_dir.glob("*.tar.gz"))
+    original_archive = archive_file.read_bytes()
+    archive_file.write_bytes(original_archive[:-1] + bytes([original_archive[-1] ^ 0xFF]))
+    with pytest.raises(guard.ReleaseGuardError, match="archive checksum mismatch"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+    archive_file.write_bytes(original_archive)
+
+    sidecar_file = next(target_dir.glob("*.sha256"))
+    sidecar_file.write_text("0" * 64 + f"  {archive_file.name}\n", encoding="utf-8")
+    with pytest.raises(guard.ReleaseGuardError, match="sidecar mismatch"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
+
+def test_assemble_source_verifies_all_thirteen_assets_and_rejects_tampering(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, _owned, built = _manifest(tmp_path)
+    spec = guard.load_release_spec(manifest_path)
+
+    def make_inputs(dest: Path) -> Path:
+        dest.mkdir()
+        for archive in spec.archives:
+            data = built[archive.name]
+            (dest / archive.name).write_bytes(data)
+            (dest / f"{archive.name}.sha256").write_text(
+                f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n",
+                encoding="utf-8",
+            )
+        return dest
+
+    merged = make_inputs(tmp_path / "merged-ok")
+    assembled = tmp_path / "assembled-ok"
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "assemble-source", "--input-dir", str(merged), "--output-dir", str(assembled),
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["asset_count"] == 13
+    assert (assembled / "model-hub-engine-manifest.json").read_bytes() == manifest_path.read_bytes()
+    guard.verify_release_assets(manifest_path, assembled)
+
+    # Missing target fails closed and leaves output directory uncreated.
+    missing_dir = make_inputs(tmp_path / "merged-missing")
+    missing_archive = spec.archives[0].name
+    (missing_dir / missing_archive).unlink()
+    missing_out = tmp_path / "out-missing"
+    with pytest.raises(guard.ReleaseGuardError, match=f"missing=.*{missing_archive}"):
+        guard.assemble_source_assets(manifest_path, missing_dir, missing_out)
+    assert not missing_out.exists()
+
+    # Extra/unexpected file (including a pre-populated manifest) fails closed.
+    extra_dir = make_inputs(tmp_path / "merged-extra")
+    (extra_dir / "model-hub-engine-manifest.json").write_bytes(manifest_path.read_bytes())
+    with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*model-hub-engine-manifest.json"):
+        guard.assemble_source_assets(manifest_path, extra_dir, tmp_path / "out-extra")
+
+    # Subdirectory fails closed as unsafe entry.
+    subdir_in = make_inputs(tmp_path / "merged-subdir")
+    (subdir_in / "nested").mkdir()
+    with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
+        guard.assemble_source_assets(manifest_path, subdir_in, tmp_path / "out-subdir")
+
+    # Tampered archive digest fails closed and leaves output uncreated.
+    tampered_dir = make_inputs(tmp_path / "merged-tampered")
+    target_path = tampered_dir / spec.archives[0].name
+    original = target_path.read_bytes()
+    target_path.write_bytes(original[:-1] + bytes([original[-1] ^ 0x01]))
+    tampered_out = tmp_path / "out-tampered"
+    with pytest.raises(guard.ReleaseGuardError, match="archive checksum mismatch"):
+        guard.assemble_source_assets(manifest_path, tampered_dir, tampered_out)
+    assert not tampered_out.exists()
+
+    # Non-empty output directory fails closed.
+    nonempty_out = tmp_path / "out-nonempty"
+    nonempty_out.mkdir()
+    (nonempty_out / "stale.txt").write_text("stale", encoding="utf-8")
+    with pytest.raises(guard.ReleaseGuardError, match="fresh empty directory"):
+        guard.assemble_source_assets(manifest_path, merged, nonempty_out)
+
+    # Symlink entry in input fails closed (POSIX).
+    if os.name != "nt":
+        symlink_dir = make_inputs(tmp_path / "merged-symlink")
+        sym_archive = symlink_dir / spec.archives[0].name
+        real_copy = tmp_path / "elsewhere.tar.gz"
+        real_copy.write_bytes(sym_archive.read_bytes())
+        sym_archive.unlink()
+        sym_archive.symlink_to(real_copy)
+        with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
+            guard.assemble_source_assets(manifest_path, symlink_dir, tmp_path / "out-symlink")
 
 
 @pytest.mark.parametrize(
@@ -825,6 +966,29 @@ def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_throug
     guard_run = "\n".join(step.get("run", "") for step in job["steps"])
 
     assert "schedule" in workflow[True] and len(workflow[True]["schedule"]) == 2
+    # Six-way parallel clean-from-source build feeds assembly before publication.
+    build_target = workflow["jobs"]["build-patched-source-target"]
+    build_assemble = workflow["jobs"]["build-patched-source"]
+    assert build_target["if"] == "github.event_name == 'workflow_dispatch'"
+    assert build_target["permissions"] == {"contents": "read"}
+    assert build_target["strategy"]["fail-fast"] is True
+    assert set(build_target["strategy"]["matrix"]["platform"]) == set(guard.EXPECTED_PLATFORMS)
+    target_go = next(step for step in build_target["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@"))
+    assert target_go["with"]["cache"] is False
+    target_run = "\n".join(step.get("run", "") for step in build_target["steps"])
+    assert 'fetch-source \\\n' in target_run and '--target "$TARGET_PLATFORM"' in target_run
+    target_upload = next(step for step in build_target["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert target_upload["with"]["retention-days"] == 1 and target_upload["with"]["compression-level"] == 0
+
+    assert build_assemble["if"] == "github.event_name == 'workflow_dispatch'"
+    assert build_assemble["needs"] == ["build-patched-source-target"]
+    assert build_assemble["permissions"] == {"contents": "read"}
+    assemble_download = next(step for step in build_assemble["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@"))
+    assert assemble_download["with"]["merge-multiple"] is True
+    assert assemble_download["with"]["pattern"] == "model-hub-engine-patched-target-${{ github.sha }}-*"
+    assemble_run = "\n".join(step.get("run", "") for step in build_assemble["steps"])
+    assert "assemble-source" in assemble_run and "verify" in assemble_run
+    assert workflow["jobs"]["publish-patched-source"]["needs"] == "build-patched-source"
     # The publication path is unchanged, and the guard still follows it on a dispatch.
     assert plan["needs"] == ["publish-patched-source"]
     assert "needs.publish-patched-source.result == 'success'" in plan["if"]
