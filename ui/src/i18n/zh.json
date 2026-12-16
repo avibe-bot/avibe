@@ -3872,6 +3872,8 @@
         "copyFolder": "复制目录路径",
         "lastFailed": "上次运行失败",
         "failure": "{{time}} · 那次调用已拦下",
+        "latestBlock": "最近一次拦下 {{time}} · {{tool}}",
+        "latestBlockWithReason": "最近一次拦下 {{time}} · {{tool}}：{{reason}}",
         "badgeAll": "已开启 · 所有会话",
         "badgeEmpty": "已开启 · 未选会话",
         "badgeZeroActive": "已开启 · 0 个生效",

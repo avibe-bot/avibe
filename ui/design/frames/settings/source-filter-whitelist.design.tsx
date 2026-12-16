@@ -24,24 +24,25 @@ const DIR = '/Users/demo/.avibe/hooks/source_filter';
 const at = (minutesAgo: number) => new Date(DESIGN_NOW - minutesAgo * 60_000).toISOString();
 
 const HOOKS_ON: SourceFilterStatus['hooks'] = {
-  before_search: { found: true, last_failure: null },
-  after_search: { found: true, last_failure: null },
-  before_fetch: { found: false, last_failure: null },
-  after_read: { found: true, last_failure: null },
-  after_bash: { found: false, last_failure: null },
+  before_search: { found: true, last_failure: null, last_block: null },
+  after_search: { found: true, last_failure: null, last_block: null },
+  before_fetch: { found: false, last_failure: null, last_block: null },
+  after_read: { found: true, last_failure: null, last_block: null },
+  after_bash: { found: false, last_failure: null, last_block: null },
   after_fetch: {
     found: true,
     last_failure: { at: at(28), reason: 'it timed out after 600 s' },
+    last_block: null,
   },
 };
 
 const HOOKS_OFF: SourceFilterStatus['hooks'] = {
-  before_search: { found: false, last_failure: null },
-  after_search: { found: false, last_failure: null },
-  before_fetch: { found: false, last_failure: null },
-  after_fetch: { found: false, last_failure: null },
-  after_read: { found: false, last_failure: null },
-  after_bash: { found: false, last_failure: null },
+  before_search: { found: false, last_failure: null, last_block: null },
+  after_search: { found: false, last_failure: null, last_block: null },
+  before_fetch: { found: false, last_failure: null, last_block: null },
+  after_fetch: { found: false, last_failure: null, last_block: null },
+  after_read: { found: false, last_failure: null, last_block: null },
+  after_bash: { found: false, last_failure: null, last_block: null },
 };
 
 // Clean synthetic sessions covering:

@@ -32,12 +32,12 @@ vi.mock('@/lib/utils', async (importOriginal) => ({
 }));
 
 const HOOKS: SourceFilterStatus['hooks'] = {
-  before_search: { found: true, last_failure: null },
-  after_search: { found: false, last_failure: null },
-  before_fetch: { found: false, last_failure: null },
-  after_fetch: { found: false, last_failure: null },
-  after_read: { found: false, last_failure: null },
-  after_bash: { found: false, last_failure: null },
+  before_search: { found: true, last_failure: null, last_block: null },
+  after_search: { found: false, last_failure: null, last_block: null },
+  before_fetch: { found: false, last_failure: null, last_block: null },
+  after_fetch: { found: false, last_failure: null, last_block: null },
+  after_read: { found: false, last_failure: null, last_block: null },
+  after_bash: { found: false, last_failure: null, last_block: null },
 };
 
 const VIBEY_CATALOG = {
