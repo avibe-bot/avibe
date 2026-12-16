@@ -1096,20 +1096,20 @@ def dump_slow_wait_simulator_log(notes: list[str]) -> None:
 
 
 CI_SCREENTIME_AGENT_LABEL = 'com.apple.ScreenTimeSettingsAgent'
-CI_SCREENTIME_SERVICE_TARGET = f'system/{CI_SCREENTIME_AGENT_LABEL}'
+CI_SCREENTIME_SERVICE_TARGET = f'user/foreground/{CI_SCREENTIME_AGENT_LABEL}'
+CI_SCREENTIME_LEGACY_SERVICE_TARGET = f'system/{CI_SCREENTIME_AGENT_LABEL}'
 CI_SCREENTIME_CMD_TIMEOUT_S = 15
-CI_SCREENTIME_SUMMARY_TIMEOUT_S = 20
-CI_SCREENTIME_SUMMARY_LOG_MAX_BYTES = 256 * 1024
-CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT = 5
+CI_SCREENTIME_POLL_ATTEMPTS = 4
+CI_SCREENTIME_POLL_INTERVAL_S = 0.5
+CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT = 3
 CI_SCREENTIME_SUMMARY_SAMPLE_CHARS = 240
 CI_SCREENTIME_DETAIL_CHARS = 200
-CI_SCREENTIME_SUMMARY_PREDICATE = (
-    'process == "ScreenTimeSettingsAgent" OR eventMessage CONTAINS "webBrowserSettings"'
+CI_SCREENTIME_LOG_SCAN_MAX_BYTES = 32 * 1024 * 1024
+CI_SCREENTIME_CONN_FAILURE_MARKERS = (
+    'ScreenTimeWebBrowserSettings initialization failed',
+    'ScreenTimeWebBrowserSettings: Failed to establish a connection',
 )
-_CI_SCREENTIME_COMPACT_ENTRY_RE = re.compile(
-    r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?'
-    r'\s+\S+\s+([^\s\[:]+)'
-)
+CI_SCREENTIME_FETCHED_MIGRATED_MARKER = '[webBrowserSettings] Fetched settings:'
 
 
 def _sanitize_ci_screentime_text(raw: bytes | str | None, *, limit: int) -> str:
@@ -1145,6 +1145,13 @@ def _run_ci_screentime_cmd(cmd: list[str], *, timeout: float) -> dict[str, objec
         return {'rc': None, 'detail': detail, 'timed_out': False}
 
 
+def _needs_legacy_screentime_target_fallback(step: dict[str, object]) -> bool:
+    rc = step.get('rc')
+    if not isinstance(rc, int) or rc == 0:
+        return False
+    return 'no such process' not in str(step.get('detail', '')).lower()
+
+
 def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
     """Best-effort bounded neutralization of unmigrated ScreenTimeSettingsAgent in CI simulators.
 
@@ -1155,20 +1162,49 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
     if os.environ.get('GITHUB_ACTIONS') != 'true' or not sim_id:
         return {'skipped': True, 'gone': False, 'steps': {}}
     try:
-        steps_spec = (
-            ('before', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]),
-            ('disable', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_SERVICE_TARGET]),
-            ('bootout', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_SERVICE_TARGET]),
-            ('remove', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'remove', CI_SCREENTIME_AGENT_LABEL]),
-            ('after', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]),
-        )
+        list_cmd = ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]
         results: dict[str, dict[str, object]] = {}
-        for name, cmd in steps_spec:
-            results[name] = _run_ci_screentime_cmd(cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
+        step_order: list[str] = []
+
+        def run_step(name: str, cmd: list[str]) -> dict[str, object]:
+            step_order.append(name)
+            res = _run_ci_screentime_cmd(cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
+            results[name] = res
+            return res
+
+        run_step('before', list_cmd)
+        disable_res = run_step(
+            'disable',
+            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_SERVICE_TARGET],
+        )
+        if _needs_legacy_screentime_target_fallback(disable_res):
+            run_step(
+                'disable_fallback',
+                ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_LEGACY_SERVICE_TARGET],
+            )
+        bootout_res = run_step(
+            'bootout',
+            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_SERVICE_TARGET],
+        )
+        if _needs_legacy_screentime_target_fallback(bootout_res):
+            run_step(
+                'bootout_fallback',
+                ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_LEGACY_SERVICE_TARGET],
+            )
+        run_step('remove', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'remove', CI_SCREENTIME_AGENT_LABEL])
+
+        after_res = run_step('after', list_cmd)
+        polls = 0
+        while after_res['rc'] == 0 and polls < CI_SCREENTIME_POLL_ATTEMPTS:
+            time.sleep(CI_SCREENTIME_POLL_INTERVAL_S)
+            polls += 1
+            after_res = _run_ci_screentime_cmd(list_cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
+            results['after'] = after_res
+
         after_rc = results['after']['rc']
         gone = isinstance(after_rc, int) and after_rc != 0
-        parts = [f'gone={str(gone).lower()}']
-        for name, _ in steps_spec:
+        parts = [f'gone={str(gone).lower()}', f'polls={polls}']
+        for name in step_order:
             step = results[name]
             rc = step['rc']
             rc_str = 'timeout' if step['timed_out'] else ('err' if rc is None else str(rc))
@@ -1180,6 +1216,7 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
             'simulator_id': sim_id,
             'label': CI_SCREENTIME_AGENT_LABEL,
             'gone': gone,
+            'polls': polls,
             'steps': results,
         }
     except Exception as exc:
@@ -1188,118 +1225,53 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
         return {'skipped': False, 'simulator_id': sim_id, 'label': CI_SCREENTIME_AGENT_LABEL, 'gone': False, 'steps': {}}
 
 
-def _read_bounded_command_output(
-    cmd: list[str],
-    *,
-    timeout: float,
-    max_bytes: int,
-) -> tuple[int | None, bytes, bytes, int, bool, str | None]:
-    """Run ``cmd`` with a wall-clock timeout and bounded stdout capture."""
-    if timeout <= 0:
-        return None, b'', b'', 0, True, f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except Exception as exc:
-        return None, b'', b'', 0, False, _sanitize_ci_screentime_text(
-            f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS,
-        )
-    deadline = time.monotonic() + timeout
-    out_buf = bytearray()
-    err_buf = bytearray()
-    dropped_bytes = 0
-    timed_out = False
-    try:
-        streams = [stream for stream in (proc.stdout, proc.stderr) if stream is not None]
-        with selectors.DefaultSelector() as sel:
-            for stream in streams:
-                sel.register(stream, selectors.EVENT_READ)
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                events = sel.select(timeout=min(remaining, 0.2))
-                if not events:
-                    continue
-                for key, _ in events:
-                    chunk = os.read(key.fd, 16384)
-                    if not chunk:
-                        sel.unregister(key.fileobj)
-                        key.fileobj.close()
-                        continue
-                    if key.fileobj is proc.stdout:
-                        if len(out_buf) < max_bytes:
-                            take = max_bytes - len(out_buf)
-                            out_buf.extend(chunk[:take])
-                            if len(chunk) > take:
-                                dropped_bytes += len(chunk) - take
-                        else:
-                            dropped_bytes += len(chunk)
-                    elif len(err_buf) < 4096:
-                        err_buf.extend(chunk[:4096 - len(err_buf)])
-        if timed_out:
-            proc.kill()
-            proc.wait()
-            return None, bytes(out_buf), bytes(err_buf), dropped_bytes, True, f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
-        remaining = max(0.0, deadline - time.monotonic())
+def _scan_ci_screentime_logs(log_paths: list[Path] | tuple[Path, ...]) -> tuple[int, int, list[str]]:
+    """Scan local shard xcodebuild logs for ScreenTimeWebBrowserSettings connection failures and migrated fetches."""
+    connection_failures = 0
+    fetched_migrated = 0
+    migrated_samples: list[str] = []
+    failure_samples: list[str] = []
+    for log_path in log_paths:
         try:
-            returncode = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            return None, bytes(out_buf), bytes(err_buf), dropped_bytes, True, f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
-        return returncode, bytes(out_buf), bytes(err_buf), dropped_bytes, False, None
-    except Exception as exc:
-        return None, bytes(out_buf), bytes(err_buf), dropped_bytes, False, _sanitize_ci_screentime_text(
-            f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS,
-        )
-    finally:
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None and not stream.closed:
-                stream.close()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+            path = Path(log_path)
+            if not path.is_file():
+                continue
+            bytes_read = 0
+            with path.open('r', encoding='utf-8', errors='replace') as stream:
+                for line in stream:
+                    bytes_read += len(line)
+                    if bytes_read > CI_SCREENTIME_LOG_SCAN_MAX_BYTES:
+                        break
+                    is_migrated = CI_SCREENTIME_FETCHED_MIGRATED_MARKER in line
+                    is_failure = any(marker in line for marker in CI_SCREENTIME_CONN_FAILURE_MARKERS)
+                    if is_migrated:
+                        fetched_migrated += 1
+                        if len(migrated_samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
+                            migrated_samples.append(
+                                _sanitize_ci_screentime_text(line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS),
+                            )
+                    if is_failure:
+                        connection_failures += 1
+                        if len(failure_samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
+                            failure_samples.append(
+                                _sanitize_ci_screentime_text(line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS),
+                            )
+        except OSError:
+            continue
+    samples: list[str] = list(migrated_samples)
+    for sample in failure_samples:
+        if len(samples) >= CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
+            break
+        if sample not in samples:
+            samples.append(sample)
+    return connection_failures, fetched_migrated, samples
 
 
-def _summarize_ci_screentime_log(text: str) -> tuple[int, int, list[str]]:
-    """Count ScreenTimeSettingsAgent and webBrowserSettings lines in compact `log show` output."""
-    agent_lines = 0
-    wbs_lines = 0
-    samples: list[str] = []
-    in_entries = False
-    entry_counted_wbs = False
-    for raw_line in text.splitlines():
-        if _SIMLOG_TIMESTAMP_RE.match(raw_line):
-            in_entries = True
-            entry_match = _CI_SCREENTIME_COMPACT_ENTRY_RE.match(raw_line)
-            proc_name = entry_match.group(1) if entry_match else ''
-            is_agent = proc_name == 'ScreenTimeSettingsAgent'
-            has_wbs = 'webBrowserSettings' in raw_line
-            entry_counted_wbs = has_wbs
-            if is_agent:
-                agent_lines += 1
-            if has_wbs:
-                wbs_lines += 1
-            if is_agent or has_wbs:
-                sample = _sanitize_ci_screentime_text(raw_line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS)
-                if len(samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
-                    samples.append(sample)
-                elif has_wbs and not any('webBrowserSettings' in s for s in samples):
-                    samples[-1] = sample
-        elif in_entries and not entry_counted_wbs and 'webBrowserSettings' in raw_line:
-            wbs_lines += 1
-            entry_counted_wbs = True
-            sample = _sanitize_ci_screentime_text(raw_line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS)
-            if len(samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
-                samples.append(sample)
-            elif not any('webBrowserSettings' in s for s in samples):
-                samples[-1] = sample
-    return agent_lines, wbs_lines, samples
-
-
-def log_ci_screentime_summary(simulator_id: str) -> None:
-    """Best-effort bounded post-shard ScreenTimeSettingsAgent presence and simulator log summary.
+def log_ci_screentime_summary(
+    simulator_id: str,
+    log_paths: list[Path] | tuple[Path, ...] = (),
+) -> None:
+    """Best-effort bounded post-shard ScreenTimeSettingsAgent presence and local shard log summary.
 
     Runs once at the end of ``collect()`` only when ``GITHUB_ACTIONS == 'true'`` and
     ``simulator_id`` is non-empty. Never raises and never mutates receipt, evidence, or verdict.
@@ -1308,11 +1280,9 @@ def log_ci_screentime_summary(simulator_id: str) -> None:
     if os.environ.get('GITHUB_ACTIONS') != 'true' or not sim_id:
         return
     try:
-        deadline = time.monotonic() + CI_SCREENTIME_SUMMARY_TIMEOUT_S
-        list_timeout = min(CI_SCREENTIME_CMD_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
         list_res = _run_ci_screentime_cmd(
             ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL],
-            timeout=list_timeout,
+            timeout=CI_SCREENTIME_CMD_TIMEOUT_S,
         )
         list_rc = list_res['rc']
         if isinstance(list_rc, int):
@@ -1320,43 +1290,10 @@ def log_ci_screentime_summary(simulator_id: str) -> None:
         else:
             agent_present = 'unknown'
 
-        remaining = deadline - time.monotonic()
-        log_cmd = [
-            'xcrun', 'simctl', 'spawn', sim_id,
-            'log', 'show', '--last', '25m',
-            '--predicate', CI_SCREENTIME_SUMMARY_PREDICATE,
-            '--style', 'compact',
-        ]
-        rc, out_bytes, err_bytes, dropped_bytes, timed_out, err_note = _read_bounded_command_output(
-            log_cmd,
-            timeout=remaining,
-            max_bytes=CI_SCREENTIME_SUMMARY_LOG_MAX_BYTES,
-        )
-        if timed_out or rc is None:
-            reason = err_note or f'timeout({CI_SCREENTIME_SUMMARY_TIMEOUT_S}s)'
-            print(
-                f'[ci-screentime] post-shard agent_present={agent_present} '
-                f'agent_log_lines=unknown webBrowserSettings_lines=unknown log_show_error={reason}',
-                flush=True,
-            )
-            return
-        if rc != 0:
-            err_detail = _sanitize_ci_screentime_text(err_bytes, limit=CI_SCREENTIME_DETAIL_CHARS)
-            suffix = f'({err_detail})' if err_detail else ''
-            print(
-                f'[ci-screentime] post-shard agent_present={agent_present} '
-                f'agent_log_lines=unknown webBrowserSettings_lines=unknown log_show_error=exit:{rc}{suffix}',
-                flush=True,
-            )
-            return
-
-        agent_lines, wbs_lines, samples = _summarize_ci_screentime_log(
-            out_bytes.decode('utf-8', errors='replace'),
-        )
-        trunc_flag = ' truncated=true' if dropped_bytes > 0 else ''
+        connection_failures, fetched_migrated, samples = _scan_ci_screentime_logs(log_paths)
         print(
             f'[ci-screentime] post-shard agent_present={agent_present} '
-            f'agent_log_lines={agent_lines} webBrowserSettings_lines={wbs_lines}{trunc_flag}',
+            f'connection_failures={connection_failures} fetched_migrated={fetched_migrated}',
             flush=True,
         )
         for idx, sample in enumerate(samples, 1):
@@ -1511,98 +1448,102 @@ def collect(temp, index):
     raw.mkdir()
     executions = {}
     dumped_slow_wait_log = False
-    with prepared_node_fixture(temp, plan, index):
-        for target, methods in target_methods(plan, index).items():
-            # A preceding XCTest run can shut the simulator down. Preparation and
-            # grants/install on fixture-owned devices remain in run_methods.
-            subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
-            if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
-            result = raw / f'{target}.xcresult'
-            log_path = raw / f'{target}.log'
-            inject_drill_failure = (
-                is_drill
-                and current_attempt == '1'
-                and index == drill_retry_shard
-                and target == 'AvibeTests'
-            )
-            if inject_drill_failure:
-                os.environ[DRILL_RUNNER_ENV_KEY] = DRILL_ENV_VALUE
-            try:
-                proc = transport.run_methods(
-                    products, target, {'runfile': plan['specs'][target]}, methods, result, log_path, temp,
+    collected_log_paths: list[Path] = []
+    try:
+        with prepared_node_fixture(temp, plan, index):
+            for target, methods in target_methods(plan, index).items():
+                # A preceding XCTest run can shut the simulator down. Preparation and
+                # grants/install on fixture-owned devices remain in run_methods.
+                subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
+                if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+                    disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
+                result = raw / f'{target}.xcresult'
+                log_path = raw / f'{target}.log'
+                collected_log_paths.append(log_path)
+                inject_drill_failure = (
+                    is_drill
+                    and current_attempt == '1'
+                    and index == drill_retry_shard
+                    and target == 'AvibeTests'
                 )
-            finally:
-                os.environ.pop(DRILL_ENV_KEY, None)
-                os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
-
-            notes = surface_gate_notices(log_path, target)
-            if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
-                dump_slow_wait_simulator_log(notes)
-                dumped_slow_wait_log = True
-            report_path = exported / f'{target}.json'
-            first_report = transport.read_result(result)
-            transport.save(report_path, first_report)  # Raw xcresulttool tree, not a worker's boolean.
-            entry: dict = {'exit': proc.returncode, 'report': transport.digest(report_path)}
-            if is_rc_like and proc.returncode == 65:
-                log_copy = exported / f'{target}.log'
-                shutil.copyfile(log_path, log_copy)
-                entry['log'] = transport.digest(log_copy)
-                timing_path = exported / f'{target}-timing.json'
+                if inject_drill_failure:
+                    os.environ[DRILL_RUNNER_ENV_KEY] = DRILL_ENV_VALUE
                 try:
-                    timing_doc = extract_xcresult_case_timings(result, target)
-                except Exception as exc:
-                    timing_doc = {
-                        'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
-                        'clock': XCRESULT_CLOCK_NAME,
-                        'target': target,
-                        'failed_cases': {},
-                        'extraction_error': str(exc),
-                    }
-                transport.save(timing_path, timing_doc)
-                entry['timing'] = transport.digest(timing_path)
-
-                # Immediately re-run each cleanly failed method at most once inside this shard.
-                # Passing methods are never re-run; crashes/driver errors/skips refuse retry and fail closed.
-                try:
-                    failed_methods, _timings = _extract_first_pass_retry_plan(
-                        first_report, log_copy, timing_doc, target, methods,
+                    proc = transport.run_methods(
+                        products, target, {'runfile': plan['specs'][target]}, methods, result, log_path, temp,
                     )
-                except ValueError:
-                    failed_methods = []
-                if failed_methods:
-                    retries: list[dict] = []
-                    for r_idx, method in enumerate(failed_methods):
-                        subprocess.run(
-                            ['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'],
-                            check=True,
-                        )
-                        r_result = raw / f'{target}-retry-{r_idx}.xcresult'
-                        r_log_raw = raw / f'{target}-retry-{r_idx}.log'
-                        os.environ.pop(DRILL_ENV_KEY, None)
-                        os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
-                        r_proc = transport.run_methods(
-                            products, target, {'runfile': plan['specs'][target]}, [method], r_result, r_log_raw, temp,
-                        )
-                        r_report_name = f'{target}-retry-{r_idx}.json'
-                        r_log_name = f'{target}-retry-{r_idx}.log'
-                        r_report_path = exported / r_report_name
-                        r_log_copy = exported / r_log_name
-                        transport.save(r_report_path, transport.read_result(r_result))
-                        shutil.copyfile(r_log_raw, r_log_copy)
-                        retries.append({
-                            'method': method,
-                            'exit': r_proc.returncode,
-                            'report': transport.digest(r_report_path),
-                            'log': transport.digest(r_log_copy),
-                            'report_file': r_report_name,
-                            'log_file': r_log_name,
-                        })
-                    entry['retries'] = retries
-            executions[target] = entry
+                finally:
+                    os.environ.pop(DRILL_ENV_KEY, None)
+                    os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
 
-    if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-        log_ci_screentime_summary(os.environ['SIMULATOR_ID'])
+                notes = surface_gate_notices(log_path, target)
+                if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
+                    dump_slow_wait_simulator_log(notes)
+                    dumped_slow_wait_log = True
+                report_path = exported / f'{target}.json'
+                first_report = transport.read_result(result)
+                transport.save(report_path, first_report)  # Raw xcresulttool tree, not a worker's boolean.
+                entry: dict = {'exit': proc.returncode, 'report': transport.digest(report_path)}
+                if is_rc_like and proc.returncode == 65:
+                    log_copy = exported / f'{target}.log'
+                    shutil.copyfile(log_path, log_copy)
+                    entry['log'] = transport.digest(log_copy)
+                    timing_path = exported / f'{target}-timing.json'
+                    try:
+                        timing_doc = extract_xcresult_case_timings(result, target)
+                    except Exception as exc:
+                        timing_doc = {
+                            'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
+                            'clock': XCRESULT_CLOCK_NAME,
+                            'target': target,
+                            'failed_cases': {},
+                            'extraction_error': str(exc),
+                        }
+                    transport.save(timing_path, timing_doc)
+                    entry['timing'] = transport.digest(timing_path)
+
+                    # Immediately re-run each cleanly failed method at most once inside this shard.
+                    # Passing methods are never re-run; crashes/driver errors/skips refuse retry and fail closed.
+                    try:
+                        failed_methods, _timings = _extract_first_pass_retry_plan(
+                            first_report, log_copy, timing_doc, target, methods,
+                        )
+                    except ValueError:
+                        failed_methods = []
+                    if failed_methods:
+                        retries: list[dict] = []
+                        for r_idx, method in enumerate(failed_methods):
+                            subprocess.run(
+                                ['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'],
+                                check=True,
+                            )
+                            r_result = raw / f'{target}-retry-{r_idx}.xcresult'
+                            r_log_raw = raw / f'{target}-retry-{r_idx}.log'
+                            collected_log_paths.append(r_log_raw)
+                            os.environ.pop(DRILL_ENV_KEY, None)
+                            os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+                            r_proc = transport.run_methods(
+                                products, target, {'runfile': plan['specs'][target]}, [method], r_result, r_log_raw, temp,
+                            )
+                            r_report_name = f'{target}-retry-{r_idx}.json'
+                            r_log_name = f'{target}-retry-{r_idx}.log'
+                            r_report_path = exported / r_report_name
+                            r_log_copy = exported / r_log_name
+                            transport.save(r_report_path, transport.read_result(r_result))
+                            shutil.copyfile(r_log_raw, r_log_copy)
+                            retries.append({
+                                'method': method,
+                                'exit': r_proc.returncode,
+                                'report': transport.digest(r_report_path),
+                                'log': transport.digest(r_log_copy),
+                                'report_file': r_report_name,
+                                'log_file': r_log_name,
+                            })
+                        entry['retries'] = retries
+                executions[target] = entry
+    finally:
+        if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+            log_ci_screentime_summary(os.environ['SIMULATOR_ID'], collected_log_paths)
 
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
     try:
