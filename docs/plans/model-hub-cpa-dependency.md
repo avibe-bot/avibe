@@ -61,9 +61,16 @@ fixed, and every supported archive records its published byte size, archive
 SHA-256, and extracted binary SHA-256. The verified upstream bytes are published
 under an Avibe-owned release tag before the manifest pin lands. For patched
 dependencies, the assets are built from the reviewed source and patches before
-publication. A scheduled guard verifies that release and preserves a
-manifest-keyed backup that can restore missing assets without overwriting a
-mismatched asset.
+publication. For bundled-pin adoption (without dynamic-channel promotion),
+qualify the candidate record with
+`.github/workflows/model-hub-engine-bundled-qualification.yml` (deterministic
+six-platform rebuild, six native `platform-smoke` checks, hosted-tool wire
+comparison against `master`'s pin, and the loopback native Responses suite);
+bundled-pin rehearsals are structurally ineligible for dynamic-channel
+promotion (`model-hub-engine-qualification.yml` remains mandatory for
+`patches/model-hub-engine-channel.json`). A scheduled guard verifies that
+release and preserves a manifest-keyed backup that can restore missing assets
+without overwriting a mismatched asset.
 
 The packaged target is `model-hub-engine-v8.1.28-2`: `avibe-bot/CLIProxyAPI`
 `v8.1.28` at `f980f54fa1da9be349bbd2cf5e84b5fed6c37637` (upstream
