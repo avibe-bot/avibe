@@ -2088,15 +2088,22 @@ def _read_exact_at(fd: int, offset: int, size: int) -> bytes:
     return b"".join(chunks)
 
 
+@dataclass(frozen=True)
+class _BboltMeta:
+    page_size: int
+    total_pgid: int
+    txid: int
+
+
 def _parse_bbolt_meta_page(
     page_bytes: bytes,
     *,
     expected_pgid: int,
     page_offset: int,
     file_size: int,
-) -> tuple[bool, int | None]:
+) -> tuple[_BboltMeta | None, int | None]:
     if len(page_bytes) < _BBOLT_META_READ_SIZE:
-        return False, None
+        return None, None
     pgid, flags, _count, _overflow = _BBOLT_PAGE_HEADER_STRUCT.unpack_from(page_bytes, 0)
     (
         magic,
@@ -2107,7 +2114,7 @@ def _parse_bbolt_meta_page(
         _root_seq,
         _freelist_pgid,
         total_pgid,
-        _txid,
+        txid,
         checksum,
     ) = _BBOLT_META_STRUCT.unpack_from(page_bytes, _BBOLT_PAGE_HEADER_STRUCT.size)
     candidate_page_size = page_size if _is_valid_bbolt_page_size(page_size) else None
@@ -2120,9 +2127,10 @@ def _parse_bbolt_meta_page(
         and (expected_pgid == 0 or page_offset == page_size)
         and _fnv1a64(page_bytes[16:72]) == checksum
         and file_size >= 2 * page_size
-        and total_pgid * page_size <= file_size
     )
-    return is_valid, candidate_page_size
+    if not is_valid:
+        return None, candidate_page_size
+    return _BboltMeta(page_size=page_size, total_pgid=total_pgid, txid=txid), candidate_page_size
 
 
 def _has_valid_bbolt_meta(fd: int, file_size: int) -> bool:
@@ -2131,34 +2139,52 @@ def _has_valid_bbolt_meta(fd: int, file_size: int) -> bool:
     if file_size < _BBOLT_META_READ_SIZE:
         return False
     meta0_bytes = _read_exact_at(fd, 0, _BBOLT_META_READ_SIZE)
-    meta0_valid, meta0_page_size = _parse_bbolt_meta_page(
+    meta0, meta0_page_size = _parse_bbolt_meta_page(
         meta0_bytes,
         expected_pgid=0,
         page_offset=0,
         file_size=file_size,
     )
-    if meta0_valid:
-        return True
 
-    candidate_offsets: list[int] = []
-    if meta0_page_size is not None:
-        candidate_offsets.append(meta0_page_size)
-    for page_size in _BBOLT_STANDARD_PAGE_SIZES:
-        if page_size not in candidate_offsets:
-            candidate_offsets.append(page_size)
-    for offset in candidate_offsets:
-        if offset + _BBOLT_META_READ_SIZE > file_size:
-            continue
-        meta1_bytes = _read_exact_at(fd, offset, _BBOLT_META_READ_SIZE)
-        meta1_valid, _ = _parse_bbolt_meta_page(
+    meta1: _BboltMeta | None = None
+    if meta0 is not None:
+        meta1_bytes = _read_exact_at(fd, meta0.page_size, _BBOLT_META_READ_SIZE)
+        meta1, _ = _parse_bbolt_meta_page(
             meta1_bytes,
             expected_pgid=1,
-            page_offset=offset,
+            page_offset=meta0.page_size,
             file_size=file_size,
         )
-        if meta1_valid:
-            return True
-    return False
+    else:
+        candidate_offsets: list[int] = []
+        if meta0_page_size is not None:
+            candidate_offsets.append(meta0_page_size)
+        for page_size in _BBOLT_STANDARD_PAGE_SIZES:
+            if page_size not in candidate_offsets:
+                candidate_offsets.append(page_size)
+        for offset in candidate_offsets:
+            if offset + _BBOLT_META_READ_SIZE > file_size:
+                continue
+            meta1_bytes = _read_exact_at(fd, offset, _BBOLT_META_READ_SIZE)
+            meta1, _ = _parse_bbolt_meta_page(
+                meta1_bytes,
+                expected_pgid=1,
+                page_offset=offset,
+                file_size=file_size,
+            )
+            if meta1 is not None:
+                break
+
+    if meta0 is not None and meta1 is not None:
+        active = meta1 if meta1.txid > meta0.txid else meta0
+    elif meta0 is not None:
+        active = meta0
+    elif meta1 is not None:
+        active = meta1
+    else:
+        return False
+
+    return active.total_pgid >= 2 and active.total_pgid * active.page_size <= file_size
 
 
 def _oauth_account_label(payload: dict[str, Any]) -> str | None:

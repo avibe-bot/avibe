@@ -42,6 +42,7 @@ def _pack_meta_page(
     flags: int = _BBOLT_META_FLAG,
     magic: int = _BBOLT_MAGIC,
     version: int = _BBOLT_VERSION,
+    freelist_pgid: int = 2,
     total_pgid: int = 4,
     txid: int = 1,
     corrupt_checksum: bool = False,
@@ -55,7 +56,7 @@ def _pack_meta_page(
         0,
         3,
         0,
-        2,
+        freelist_pgid,
         total_pgid,
         txid,
     )
@@ -173,7 +174,7 @@ def test_render_engine_config_omits_server_section_below_8_1_2_or_unparseable(
 
 
 @pytest.mark.parametrize("page_size", [4096, 16384])
-@pytest.mark.parametrize("mode", ["both_valid", "only_meta0_valid", "only_meta1_valid"])
+@pytest.mark.parametrize("mode", ["both_valid", "only_meta0_valid", "only_meta1_valid", "no_freelist_sync"])
 def test_quarantine_leaves_valid_bbolt_kv_db_untouched(
     tmp_path: Path,
     page_size: int,
@@ -188,8 +189,15 @@ def test_quarantine_leaves_valid_bbolt_kv_db_untouched(
         raw = _build_bbolt_bytes(page_size)
     elif mode == "only_meta0_valid":
         raw = _build_bbolt_bytes(page_size, meta1=zero_page)
-    else:
+    elif mode == "only_meta1_valid":
         raw = _build_bbolt_bytes(page_size, meta0=zero_page)
+    else:
+        # bbolt writes pgidNoFreelist (0xFFFFFFFFFFFFFFFF) when NoFreelistSync=true (periodic mode).
+        raw = _build_bbolt_bytes(
+            page_size,
+            meta0=_pack_meta_page(pgid=0, page_size=page_size, freelist_pgid=0xFFFFFFFFFFFFFFFF, total_pgid=4, txid=5),
+            meta1=_pack_meta_page(pgid=1, page_size=page_size, freelist_pgid=0xFFFFFFFFFFFFFFFF, total_pgid=4, txid=4),
+        )
     _write_private_file(kv_path, raw)
 
     assert store.quarantine_corrupt_kv_store() is None
@@ -245,6 +253,33 @@ def test_quarantine_skips_missing_and_empty_kv_db(tmp_path: Path) -> None:
                 4096,
                 meta0=_pack_meta_page(pgid=0, page_size=4096, total_pgid=10),
                 meta1=_pack_meta_page(pgid=1, page_size=4096, total_pgid=10),
+                total_pages=4,
+            ),
+        ),
+        (
+            "active_meta1_higher_txid_truncated_while_meta0_fits",
+            _build_bbolt_bytes(
+                16384,
+                meta0=_pack_meta_page(pgid=0, page_size=16384, total_pgid=4, txid=5),
+                meta1=_pack_meta_page(pgid=1, page_size=16384, total_pgid=12, txid=6),
+                total_pages=4,
+            ),
+        ),
+        (
+            "active_meta0_higher_txid_truncated_while_meta1_fits",
+            _build_bbolt_bytes(
+                16384,
+                meta0=_pack_meta_page(pgid=0, page_size=16384, total_pgid=12, txid=7),
+                meta1=_pack_meta_page(pgid=1, page_size=16384, total_pgid=4, txid=6),
+                total_pages=4,
+            ),
+        ),
+        (
+            "active_total_pgid_below_two",
+            _build_bbolt_bytes(
+                4096,
+                meta0=_pack_meta_page(pgid=0, page_size=4096, total_pgid=1, txid=3),
+                meta1=_pack_meta_page(pgid=1, page_size=4096, total_pgid=4, txid=2),
                 total_pages=4,
             ),
         ),
