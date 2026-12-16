@@ -7711,7 +7711,7 @@ def get_settings(platform: Optional[str] = None, *, user_context: Any = None) ->
     target_platform = platform or _current_platform()
     if target_platform == "discord":
         _migrate_discord_guild_scope_from_config(store)
-    payload = _settings_to_payload(store, platform=target_platform)
+    payload = _settings_to_payload(store, platform=target_platform, user_context=user_context)
     payload["agent_catalog"] = get_vibe_agents(
         include_archived=True,
         user_context=user_context,
@@ -7749,7 +7749,7 @@ def save_settings(payload: dict, *, user_context: Any = None) -> dict:
             guilds, default_enabled = _guild_scope_update_from_settings_payload(store, platform, payload)
             store.set_guilds_for_platform(platform, guilds, default_enabled=default_enabled)
         store.save(user_context=user_context)
-        return _settings_to_payload(store, platform=platform)
+        return _settings_to_payload(store, platform=platform, user_context=user_context)
 
 
 def save_thread_settings(payload: dict, *, user_context: Any = None) -> dict:
@@ -8998,7 +8998,11 @@ def _agent_binding_expectation(settings: ChannelSettings | UserSettings) -> Opti
     return expected_agent_name
 
 
-def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
+def _settings_to_payload(store: SettingsStore, platform: str, *, user_context: Any) -> dict:
+    from collections.abc import Mapping
+
+    from vibe.authorization import AuthorizationContext, context_from_session_payload
+
     payload: dict = {
         "channels": {},
         "threads": {},
@@ -9027,6 +9031,11 @@ def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
     ]
     for user_id, u in store.get_users_for_platform(platform).items():
         payload["users"][user_id] = _user_settings_payload(u, platform)
+    # Match the bind-code routes without defaulting a missing context to local Owner.
+    if isinstance(user_context, Mapping):
+        user_context = context_from_session_payload(user_context)
+    if not isinstance(user_context, AuthorizationContext) or not user_context.can_manage_access_members:
+        return payload
     for bc in store.settings.bind_codes:
         payload["bind_codes"].append(
             {
