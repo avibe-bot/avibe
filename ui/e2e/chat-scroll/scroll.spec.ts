@@ -565,9 +565,13 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
     requestAnimationFrame(step);
   });
   await page.waitForTimeout(300);
+  // The reader's row, and how far they have scrolled by then; the recording starts without picking another.
   await page.evaluate(() => window.__scrollLab.pinRef(0.4));
-  const reference = await page.evaluate(() => window.__scrollLab.refTop());
-  await record(page);
+  const { reference, movedBefore } = await page.evaluate(() => ({
+    reference: window.__scrollLab.refTop(),
+    movedBefore: (window as unknown as { fling: { moved: number } }).fling.moved,
+  }));
+  await page.evaluate(() => window.__scrollLab.start());
   // The chips' list arrives in the middle of the movement.
   await page.evaluate(() => window.__scrollLab.releaseSummary());
   await page.waitForTimeout(600);
@@ -587,7 +591,7 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
   expect(restoreWrites(writes.filter((write) => Math.abs(write.to - write.from) > 2)).length).toBeGreaterThan(0);
   // And the reader is where they were: the row they looked at moved by their own scroll and no more.
   const after = await page.evaluate(() => window.__scrollLab.refTop());
-  expect(Math.abs(after! - reference!)).toBeLessThanOrEqual(1 + moved);
+  expect(Math.abs(after! - reference! - (moved - movedBefore))).toBeLessThanOrEqual(1);
   // A flick in the first moments never takes the page back to the bottom.
   expect(await fromBottom(page)).toBeGreaterThan(150);
 });

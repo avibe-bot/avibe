@@ -145,6 +145,18 @@ function transcriptOwnsUpwardInput(target: EventTarget, root: HTMLElement): bool
   return true;
 }
 
+/** The held chips with the latest version of every group still listed (a chip already drawn shows its
+ *  steps and state at once); groups the held copy does not know yet stay out. */
+function mergeChips<T extends { beforeAnchor: Map<string, ActivityGroup[]>; afterAnchor: Map<string, ActivityGroup[]>; topGroups: ActivityGroup[] }>(held: T, latest: T): T {
+  const byId = new Map<string, ActivityGroup>();
+  for (const group of latest.topGroups) byId.set(group.id, group);
+  for (const groups of latest.beforeAnchor.values()) for (const group of groups) byId.set(group.id, group);
+  for (const groups of latest.afterAnchor.values()) for (const group of groups) byId.set(group.id, group);
+  const swap = (group: ActivityGroup) => byId.get(group.id) ?? group;
+  const swapAll = (map: Map<string, ActivityGroup[]>) => new Map([...map].map(([anchor, groups]) => [anchor, groups.map(swap)] as const));
+  return { ...held, beforeAnchor: swapAll(held.beforeAnchor), afterAnchor: swapAll(held.afterAnchor), topGroups: held.topGroups.map(swap) };
+}
+
 const NO_AGENTS: VibeAgentBrief[] = [];
 const NO_IDS: ReadonlySet<string> = new Set();
 
@@ -614,9 +626,11 @@ export const Transcript = memo(function Transcript({
   // sit above what the reader looks at. A chip that arrives while the platform is still carrying the
   // reader (momentum after a flick, the top bounce) moves their rows by its height, and the write that
   // holds their place is taken back by iOS while it scrolls (see ``isAtRest``): the page jumps, once
-  // for every group that lands. So chips that are NEW wait for rest, as an older page does, and are
-  // drawn together with the one write at rest that always holds. A reader following the tail, or at
-  // rest, gets them at once; what a chip already drawn shows (its steps, its state) is never held.
+  // for every group that lands. So from the first scroll the page did not write itself, while the
+  // reader is not following the tail, the chips as drawn are held: groups that are new wait for rest,
+  // as an older page does, and are drawn together with the one write at rest that always holds. What
+  // a chip already drawn shows (its steps, its state) is current at once. A reader following the tail,
+  // or at rest, is never held, and nothing is held in the common case: no extra commit.
   const chipsBefore = activityProp?.beforeAnchor;
   const chipsAfter = activityProp?.afterAnchor;
   const chipsTop = activityProp?.topGroups;
@@ -625,32 +639,21 @@ export const Transcript = memo(function Transcript({
     const ids: string[] = chipsTop.map((group) => group.id);
     for (const groups of chipsBefore.values()) for (const group of groups) ids.push(group.id);
     for (const groups of chipsAfter.values()) for (const group of groups) ids.push(group.id);
-    return { beforeAnchor: chipsBefore, afterAnchor: chipsAfter, topGroups: chipsTop, ids: ids.sort().join('|') };
-  }, [chipsBefore, chipsAfter, chipsTop]);
-  const [shownChips, setShownChips] = useState(settledChips);
-  const chipsLatestRef = useRef(settledChips);
-  const chipsSessionRef = useRef(session.id);
-  const chipsWaitingRef = useRef(false);
-  const restRef = useRef<{ atRest: () => boolean; whenSettled: () => Promise<void> } | null>(null);
-  // The same chips as drawn (their content, which changes as steps load) come from the props at once;
-  // new or removed ones come from the held copy, which the effect below brings up to date.
-  const chips = settledChips && shownChips && settledChips.ids === shownChips.ids ? settledChips : shownChips;
+    return { session: session.id, beforeAnchor: chipsBefore, afterAnchor: chipsAfter, topGroups: chipsTop, ids: ids.sort().join('|') };
+  }, [chipsBefore, chipsAfter, chipsTop, session.id]);
+  type SettledChips = NonNullable<typeof settledChips>;
+  const [heldChips, setHeldChips] = useState<SettledChips | null>(null);
+  const drawnChipsRef = useRef<SettledChips | null>(settledChips);
+  // The platform is carrying the reader: from the first scroll the page did not write itself, until rest.
+  const carriedRef = useRef(false);
+  const chips = useMemo(
+    () => (heldChips && settledChips && heldChips.session === settledChips.session && heldChips.ids !== settledChips.ids
+      ? mergeChips(heldChips, settledChips)
+      : settledChips),
+    [heldChips, settledChips],
+  );
   useLayoutEffect(() => {
-    chipsLatestRef.current = settledChips;
-    if (chips === settledChips) return;
-    const rest = restRef.current;
-    const otherSession = chipsSessionRef.current !== session.id;
-    chipsSessionRef.current = session.id;
-    if (otherSession || !settledChips || !shownChips || pinnedRef.current || !rest || rest.atRest()) {
-      setShownChips(settledChips);
-      return;
-    }
-    if (chipsWaitingRef.current) return;
-    chipsWaitingRef.current = true;
-    void rest.whenSettled().then(() => {
-      chipsWaitingRef.current = false;
-      setShownChips(chipsLatestRef.current);
-    });
+    drawnChipsRef.current = chips;
   });
   const activity = useMemo(
     () => (activityProp && chips ? { ...activityProp, beforeAnchor: chips.beforeAnchor, afterAnchor: chips.afterAnchor, topGroups: chips.topGroups } : activityProp),
@@ -1021,9 +1024,16 @@ export const Transcript = memo(function Transcript({
     settleWaitersRef.current.add(finish);
     check();
   }), [isAtRest]);
-  useLayoutEffect(() => {
-    restRef.current = { atRest: isAtRest, whenSettled };
-  }, [isAtRest, whenSettled]);
+  // The platform is carrying the reader: hold the chips as drawn until rest (see above).
+  const carryReader = useCallback(() => {
+    if (carriedRef.current) return;
+    carriedRef.current = true;
+    setHeldChips(drawnChipsRef.current);
+    void whenSettled().then(() => {
+      carriedRef.current = false;
+      setHeldChips(null);
+    });
+  }, [whenSettled]);
 
   // A small downward clamp (e.g. a 1–4 px WebKit aspect-ratio re-measure on
   // ChatImage.onLoad, or sub-pixel DPR rounding) followed by content growth
@@ -1093,7 +1103,7 @@ export const Transcript = memo(function Transcript({
         } else {
           const from = el.scrollTop;
           el.scrollTop = el.scrollHeight;
-          noteOpenWrite('restore-pin', el, from, el.scrollTop, !isAtRest());
+          noteOpenWrite('restore-pin', el, from, el.scrollTop, touchesRef.current > 0 || carriedRef.current);
           lastWriteAtRef.current = performance.now();
           pendingWriteScrollEndRef.current = true;
         }
@@ -1116,7 +1126,7 @@ export const Transcript = memo(function Transcript({
       if (fromScroll ? Math.abs(delta) <= 1 : Math.abs(delta) < 0.5) return;
       const before = el.scrollTop;
       el.scrollTop += delta;
-      noteOpenWrite('anchor-hold', el, before, el.scrollTop, !isAtRest());
+      noteOpenWrite('anchor-hold', el, before, el.scrollTop, touchesRef.current > 0 || carriedRef.current);
       const applied = el.scrollTop - before;
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
@@ -1294,6 +1304,7 @@ export const Transcript = memo(function Transcript({
       // A finger on the screen takes over from any rubber band, and from the
       // glide to the latest message.
       if (event.type === 'touchstart') {
+        if (!pinnedRef.current) carryReader();
         bottomBounceRef.current = false;
         lastInputAtRef.current = performance.now();
         stopGlideToLatest();
@@ -1318,7 +1329,7 @@ export const Transcript = memo(function Transcript({
       window.removeEventListener('blur', drop);
       window.removeEventListener('contextmenu', drop, true);
     };
-  }, [notePersonInput, stopGlideToLatest]);
+  }, [carryReader, notePersonInput, pinnedRef, stopGlideToLatest]);
   // Unmounting releases every wait: the page's own guards discard what it read.
   useEffect(() => {
     const waiters = settleWaitersRef.current;
@@ -1388,6 +1399,8 @@ export const Transcript = memo(function Transcript({
     const shrinkClamp = pinnedRef.current && isShrinkClamp(drop, preDistance);
     const person = personDriving();
     if (person && !ownWrite && !shrinkClamp) personScrollAtRef.current = now;
+    // A scroll the page did not write, with the reader off the tail: the platform carries them.
+    if (!ownWrite && !shrinkClamp && !pinnedRef.current) carryReader();
     if (!ownWrite && !shrinkClamp) {
       scrollingRef.current = true;
       pendingWriteScrollEndRef.current = false;
@@ -1491,6 +1504,7 @@ export const Transcript = memo(function Transcript({
     if (!el || !pinnedRef.current || el.scrollHeight <= el.clientHeight + 1) return;
     setFollowingTail(false, 'person-upward-input');
     captureAnchor();
+    carryReader();
   };
   // What the reader opens (a Harness group, an activity chip) grows from where
   // they touched it: the row they touched holds still through the commit their
