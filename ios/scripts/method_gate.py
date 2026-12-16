@@ -21,6 +21,7 @@ import re
 import secrets
 import selectors
 import shutil
+import stat
 import subprocess
 import tarfile
 import time
@@ -1099,50 +1100,95 @@ CI_SCREENTIME_AGENT_LABEL = 'com.apple.ScreenTimeSettingsAgent'
 CI_SCREENTIME_SERVICE_TARGET = f'user/foreground/{CI_SCREENTIME_AGENT_LABEL}'
 CI_SCREENTIME_LEGACY_SERVICE_TARGET = f'system/{CI_SCREENTIME_AGENT_LABEL}'
 CI_SCREENTIME_CMD_TIMEOUT_S = 15
+CI_SCREENTIME_CMD_MAX_BYTES = 16 * 1024
 CI_SCREENTIME_POLL_ATTEMPTS = 4
 CI_SCREENTIME_POLL_INTERVAL_S = 0.5
-CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT = 3
-CI_SCREENTIME_SUMMARY_SAMPLE_CHARS = 240
 CI_SCREENTIME_DETAIL_CHARS = 200
 CI_SCREENTIME_LOG_SCAN_MAX_BYTES = 32 * 1024 * 1024
 CI_SCREENTIME_CONN_FAILURE_MARKERS = (
     'ScreenTimeWebBrowserSettings initialization failed',
     'ScreenTimeWebBrowserSettings: Failed to establish a connection',
 )
-CI_SCREENTIME_FETCHED_MIGRATED_MARKER = '[webBrowserSettings] Fetched settings:'
 
 
 def _sanitize_ci_screentime_text(raw: bytes | str | None, *, limit: int) -> str:
     if raw is None:
         return ''
     text = raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else str(raw)
-    cleaned = _CONTROL_CHARS_RE.sub(' ', text)
-    return ' '.join(cleaned.split())[:limit]
+    cleaned = ' '.join(_CONTROL_CHARS_RE.sub(' ', text).split())
+    while '::' in cleaned:
+        cleaned = cleaned.replace('::', ': :')
+    while '##[' in cleaned:
+        cleaned = cleaned.replace('##[', '# #[')
+    return cleaned[:limit]
+
+
+def _safe_ci_screentime_print(line: str) -> None:
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
 
 
 def _run_ci_screentime_cmd(cmd: list[str], *, timeout: float) -> dict[str, object]:
     if timeout <= 0:
         return {'rc': None, 'detail': 'timeout(0.0s)', 'timed_out': True}
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-        )
-        out = _sanitize_ci_screentime_text(proc.stdout, limit=CI_SCREENTIME_DETAIL_CHARS)
-        err = _sanitize_ci_screentime_text(proc.stderr, limit=CI_SCREENTIME_DETAIL_CHARS)
-        detail = ' | '.join(part for part in (out, err) if part)[:CI_SCREENTIME_DETAIL_CHARS]
-        return {'rc': proc.returncode, 'detail': detail, 'timed_out': False}
-    except subprocess.TimeoutExpired as exc:
-        out = _sanitize_ci_screentime_text(getattr(exc, 'output', None), limit=CI_SCREENTIME_DETAIL_CHARS)
-        err = _sanitize_ci_screentime_text(getattr(exc, 'stderr', None), limit=CI_SCREENTIME_DETAIL_CHARS)
-        extra = ' | '.join(part for part in (out, err) if part)
-        detail = f'timeout({timeout}s)' + (f': {extra}' if extra else '')
-        return {'rc': None, 'detail': detail[:CI_SCREENTIME_DETAIL_CHARS], 'timed_out': True}
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except Exception as exc:
         detail = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
         return {'rc': None, 'detail': detail, 'timed_out': False}
+
+    deadline = time.monotonic() + timeout
+    out_buf = bytearray()
+    timed_out = False
+    try:
+        if proc.stdout is not None:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    events = sel.select(timeout=min(remaining, 0.2))
+                    if not events:
+                        continue
+                    for key, _ in events:
+                        chunk = os.read(key.fd, 4096)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            key.fileobj.close()
+                            continue
+                        if len(out_buf) < CI_SCREENTIME_CMD_MAX_BYTES:
+                            take = CI_SCREENTIME_CMD_MAX_BYTES - len(out_buf)
+                            out_buf.extend(chunk[:take])
+        if timed_out:
+            proc.kill()
+            proc.wait()
+            extra = _sanitize_ci_screentime_text(bytes(out_buf), limit=CI_SCREENTIME_DETAIL_CHARS)
+            detail = f'timeout({timeout}s)' + (f': {extra}' if extra else '')
+            return {'rc': None, 'detail': detail[:CI_SCREENTIME_DETAIL_CHARS], 'timed_out': True}
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            extra = _sanitize_ci_screentime_text(bytes(out_buf), limit=CI_SCREENTIME_DETAIL_CHARS)
+            detail = f'timeout({timeout}s)' + (f': {extra}' if extra else '')
+            return {'rc': None, 'detail': detail[:CI_SCREENTIME_DETAIL_CHARS], 'timed_out': True}
+        detail = _sanitize_ci_screentime_text(bytes(out_buf), limit=CI_SCREENTIME_DETAIL_CHARS)
+        return {'rc': rc, 'detail': detail, 'timed_out': False}
+    except Exception as exc:
+        detail = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
+        return {'rc': None, 'detail': detail, 'timed_out': False}
+    finally:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def _needs_legacy_screentime_target_fallback(step: dict[str, object]) -> bool:
@@ -1150,6 +1196,17 @@ def _needs_legacy_screentime_target_fallback(step: dict[str, object]) -> bool:
     if not isinstance(rc, int) or rc == 0:
         return False
     return 'no such process' not in str(step.get('detail', '')).lower()
+
+
+def _classify_screentime_list_result(res: dict[str, object]) -> str:
+    rc = res.get('rc')
+    if not isinstance(rc, int):
+        return 'unknown'
+    if rc == 0:
+        return 'present'
+    if rc == 113 or 'could not find service' in str(res.get('detail', '')).lower():
+        return 'absent'
+    return 'unknown'
 
 
 def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
@@ -1194,82 +1251,158 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
         run_step('remove', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'remove', CI_SCREENTIME_AGENT_LABEL])
 
         after_res = run_step('after', list_cmd)
+        after_state = _classify_screentime_list_result(after_res)
         polls = 0
-        while after_res['rc'] == 0 and polls < CI_SCREENTIME_POLL_ATTEMPTS:
+        while after_state == 'present' and polls < CI_SCREENTIME_POLL_ATTEMPTS:
             time.sleep(CI_SCREENTIME_POLL_INTERVAL_S)
             polls += 1
             after_res = _run_ci_screentime_cmd(list_cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
             results['after'] = after_res
+            after_state = _classify_screentime_list_result(after_res)
 
-        after_rc = results['after']['rc']
-        gone = isinstance(after_rc, int) and after_rc != 0
-        parts = [f'gone={str(gone).lower()}', f'polls={polls}']
+        gone = after_state == 'absent'
+        parts = [f'gone={str(gone).lower()}', f'after_state={after_state}', f'polls={polls}']
         for name in step_order:
             step = results[name]
             rc = step['rc']
             rc_str = 'timeout' if step['timed_out'] else ('err' if rc is None else str(rc))
             detail = str(step['detail'] or '')
             parts.append(f'{name}=rc:{rc_str}({detail})' if detail else f'{name}=rc:{rc_str}')
-        print(f'[ci-screentime] neutralize {" ".join(parts)}', flush=True)
+        _safe_ci_screentime_print(f'[ci-screentime] neutralize {" ".join(parts)}')
         return {
             'skipped': False,
             'simulator_id': sim_id,
             'label': CI_SCREENTIME_AGENT_LABEL,
             'gone': gone,
+            'after_state': after_state,
             'polls': polls,
             'steps': results,
         }
     except Exception as exc:
         reason = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
-        print(f'[ci-screentime] neutralize skipped: {reason}', flush=True)
-        return {'skipped': False, 'simulator_id': sim_id, 'label': CI_SCREENTIME_AGENT_LABEL, 'gone': False, 'steps': {}}
+        _safe_ci_screentime_print(f'[ci-screentime] neutralize skipped: {reason}')
+        return {
+            'skipped': False,
+            'simulator_id': sim_id,
+            'label': CI_SCREENTIME_AGENT_LABEL,
+            'gone': False,
+            'after_state': 'unknown',
+            'steps': {},
+        }
 
 
-def _scan_ci_screentime_logs(log_paths: list[Path] | tuple[Path, ...]) -> tuple[int, int, list[str]]:
-    """Scan local shard xcodebuild logs for ScreenTimeWebBrowserSettings connection failures and migrated fetches."""
+def _open_ci_screentime_dir_fd(directory: Path) -> int | None:
+    try:
+        return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+
+
+def _scan_ci_screentime_logs(
+    raw_dir: Path | None,
+    log_paths: list[Path] | tuple[Path, ...],
+    *,
+    max_bytes: int = CI_SCREENTIME_LOG_SCAN_MAX_BYTES,
+) -> tuple[int, int]:
+    """Scan local shard xcodebuild logs within a strict shard-wide binary byte budget."""
     connection_failures = 0
     fetched_migrated = 0
-    migrated_samples: list[str] = []
-    failure_samples: list[str] = []
-    for log_path in log_paths:
-        try:
+    remaining = max(0, max_bytes)
+    if remaining == 0 or not log_paths:
+        return 0, 0
+
+    def _count_line(raw_line: bytes) -> None:
+        nonlocal connection_failures, fetched_migrated
+        line = raw_line.decode('utf-8', errors='replace')
+        if any(marker in line for marker in CI_SCREENTIME_CONN_FAILURE_MARKERS):
+            connection_failures += 1
+        if (
+            'webBrowserSettings' in line
+            and 'Fetched settings:' in line
+            and 'migrationState=migrated' in line
+        ):
+            fetched_migrated += 1
+
+    shared_dir_fd: int | None = None
+    if raw_dir is not None:
+        shared_dir_fd = _open_ci_screentime_dir_fd(raw_dir)
+        if shared_dir_fd is None:
+            return 0, 0
+
+    try:
+        for log_path in log_paths:
+            if remaining <= 0:
+                break
             path = Path(log_path)
-            if not path.is_file():
+            name = path.name
+            if not name or name in ('.', '..') or '/' in name or '\\' in name:
                 continue
-            bytes_read = 0
-            with path.open('r', encoding='utf-8', errors='replace') as stream:
-                for line in stream:
-                    bytes_read += len(line)
-                    if bytes_read > CI_SCREENTIME_LOG_SCAN_MAX_BYTES:
+            local_dir_fd: int | None = None
+            fd: int | None = None
+            try:
+                if raw_dir is not None:
+                    if path.parent not in (raw_dir, Path('.')):
+                        continue
+                    dir_fd = shared_dir_fd
+                else:
+                    local_dir_fd = _open_ci_screentime_dir_fd(path.parent)
+                    if local_dir_fd is None:
+                        continue
+                    dir_fd = local_dir_fd
+                fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=dir_fd,
+                )
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                pending = bytearray()
+                while remaining > 0:
+                    chunk = os.read(fd, min(65536, remaining))
+                    if not chunk:
                         break
-                    is_migrated = CI_SCREENTIME_FETCHED_MIGRATED_MARKER in line
-                    is_failure = any(marker in line for marker in CI_SCREENTIME_CONN_FAILURE_MARKERS)
-                    if is_migrated:
-                        fetched_migrated += 1
-                        if len(migrated_samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
-                            migrated_samples.append(
-                                _sanitize_ci_screentime_text(line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS),
-                            )
-                    if is_failure:
-                        connection_failures += 1
-                        if len(failure_samples) < CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
-                            failure_samples.append(
-                                _sanitize_ci_screentime_text(line, limit=CI_SCREENTIME_SUMMARY_SAMPLE_CHARS),
-                            )
-        except OSError:
-            continue
-    samples: list[str] = list(migrated_samples)
-    for sample in failure_samples:
-        if len(samples) >= CI_SCREENTIME_SUMMARY_SAMPLE_LIMIT:
-            break
-        if sample not in samples:
-            samples.append(sample)
-    return connection_failures, fetched_migrated, samples
+                    remaining -= len(chunk)
+                    if b'\n' not in chunk:
+                        pending.extend(chunk)
+                        continue
+                    parts = chunk.split(b'\n')
+                    pending.extend(parts[0])
+                    _count_line(bytes(pending))
+                    pending.clear()
+                    for middle in parts[1:-1]:
+                        _count_line(middle)
+                    pending.extend(parts[-1])
+                if pending:
+                    _count_line(bytes(pending))
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if local_dir_fd is not None:
+                    try:
+                        os.close(local_dir_fd)
+                    except OSError:
+                        pass
+    finally:
+        if shared_dir_fd is not None:
+            try:
+                os.close(shared_dir_fd)
+            except OSError:
+                pass
+
+    return connection_failures, fetched_migrated
 
 
 def log_ci_screentime_summary(
     simulator_id: str,
     log_paths: list[Path] | tuple[Path, ...] = (),
+    *,
+    raw_dir: Path | None = None,
+    max_bytes: int = CI_SCREENTIME_LOG_SCAN_MAX_BYTES,
 ) -> None:
     """Best-effort bounded post-shard ScreenTimeSettingsAgent presence and local shard log summary.
 
@@ -1284,23 +1417,27 @@ def log_ci_screentime_summary(
             ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL],
             timeout=CI_SCREENTIME_CMD_TIMEOUT_S,
         )
-        list_rc = list_res['rc']
-        if isinstance(list_rc, int):
-            agent_present = 'true' if list_rc == 0 else 'false'
+        list_state = _classify_screentime_list_result(list_res)
+        if list_state == 'present':
+            agent_present = 'true'
+        elif list_state == 'absent':
+            agent_present = 'false'
         else:
             agent_present = 'unknown'
 
-        connection_failures, fetched_migrated, samples = _scan_ci_screentime_logs(log_paths)
-        print(
-            f'[ci-screentime] post-shard agent_present={agent_present} '
-            f'connection_failures={connection_failures} fetched_migrated={fetched_migrated}',
-            flush=True,
+        connection_failures, fetched_migrated = _scan_ci_screentime_logs(
+            raw_dir,
+            log_paths,
+            max_bytes=max_bytes,
         )
-        for idx, sample in enumerate(samples, 1):
-            print(f'[ci-screentime] sample {idx}/{len(samples)}: {sample}', flush=True)
+        _safe_ci_screentime_print(
+            f'[ci-screentime] post-shard agent_present={agent_present} '
+            f'local_log_connection_failures={connection_failures} '
+            f'local_log_fetched_migrated={fetched_migrated}'
+        )
     except Exception as exc:
         reason = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
-        print(f'[ci-screentime] post-shard skipped: {reason}', flush=True)
+        _safe_ci_screentime_print(f'[ci-screentime] post-shard skipped: {reason}')
 
 
 def validate_retry_log_clean(log_lines: list[str], target: str) -> None:
@@ -1517,6 +1654,8 @@ def collect(temp, index):
                                 ['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'],
                                 check=True,
                             )
+                            if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+                                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
                             r_result = raw / f'{target}-retry-{r_idx}.xcresult'
                             r_log_raw = raw / f'{target}-retry-{r_idx}.log'
                             collected_log_paths.append(r_log_raw)
@@ -1543,7 +1682,7 @@ def collect(temp, index):
                 executions[target] = entry
     finally:
         if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-            log_ci_screentime_summary(os.environ['SIMULATOR_ID'], collected_log_paths)
+            log_ci_screentime_summary(os.environ['SIMULATOR_ID'], collected_log_paths, raw_dir=raw)
 
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
     try:

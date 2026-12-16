@@ -4536,36 +4536,59 @@ def test_optional_pr_workflow_cross_attempt_failed_jobs_rerun_and_negative_contr
         gate.shard_node_mode(toy, 0)
 
 
+def _spawn_stub_popen(real_popen, rc: int, output: str = '', *, delay_s: float = 0.0, **kwargs):
+    script = (
+        f'import sys, time; '
+        f'time.sleep({delay_s!r}) if {delay_s!r} else None; '
+        f'sys.stdout.write({output!r}); sys.stdout.flush(); sys.exit({rc!r})'
+    )
+    return real_popen(
+        [sys.executable, '-c', script],
+        stdout=kwargs.get('stdout'),
+        stderr=kwargs.get('stderr'),
+    )
+
+
 def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and_is_fail_safe(
     monkeypatch, capsys,
 ):
+    # Direct sanitization guard: embedded ::, ::::, ##[, ###[, control chars are neutralized everywhere.
+    sanitized = gate._sanitize_ci_screentime_text(
+        '##[warning]a ##[error]b ::error::c ::::d ###[e\r\n\x00\x1b[31m',
+        limit=200,
+    )
+    assert '::' not in sanitized
+    assert '##[' not in sanitized
+    assert not re.search(r'[\x00-\x1f\x7f-\x9f]', sanitized)
+
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
     sleeps: list[float] = []
     monkeypatch.setattr(gate.time, 'sleep', sleeps.append)
+    real_popen = subprocess.Popen
 
-    # 1. Happy path: user/foreground target succeeds with immediate teardown -> no legacy fallback, 0 polls.
+    # 1. Happy path: user/foreground target succeeds, immediate rc=113 -> no legacy fallback, 0 polls,
+    #    and embedded workflow commands (:: and ##[) are neutralized everywhere on the stdout line.
     seen: list[tuple[list[str], dict[str, object]]] = []
 
-    def stub_run_gone(cmd, **kwargs):
+    def stub_popen_gone(cmd, **kwargs):
         seen.append((list(cmd), dict(kwargs)))
         verb = cmd[5]
         if verb == 'list' and len(seen) == 1:
-            return subprocess.CompletedProcess(
-                cmd, 0,
-                stdout=b'{\n\t"Label" = "\x1b[31mcom.apple.ScreenTimeSettingsAgent\x00";\n}\n::error::injected\n',
-                stderr=b'',
+            return _spawn_stub_popen(
+                real_popen, 0,
+                '{\n\t"Label" = "\x1b[31mcom.apple.ScreenTimeSettingsAgent\x00";\n}\n'
+                '##[warning]w ##[error]e ::error::injected :::: ###[x\n',
+                **kwargs,
             )
-        if verb == 'disable':
-            return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
-        if verb == 'bootout':
-            return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
+        if verb in ('disable', 'bootout'):
+            return _spawn_stub_popen(real_popen, 0, '', **kwargs)
         if verb == 'remove':
-            return subprocess.CompletedProcess(cmd, 3, stdout=b'', stderr=b'No such process\r\n')
-        return subprocess.CompletedProcess(
-            cmd, 113, stdout=b'', stderr=b'Could not find service "com.apple.ScreenTimeSettingsAgent"\n',
+            return _spawn_stub_popen(real_popen, 3, 'No such process\r\n', **kwargs)
+        return _spawn_stub_popen(
+            real_popen, 113, 'Could not find service "com.apple.ScreenTimeSettingsAgent"\n', **kwargs,
         )
 
-    monkeypatch.setattr(subprocess, 'run', stub_run_gone)
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_gone)
     res = gate.disable_ci_screentime_agent('SIM-42')
 
     expected_cmds = [
@@ -4577,12 +4600,12 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
     ]
     assert [cmd for cmd, _ in seen] == expected_cmds
     for _, kw in seen:
-        assert kw['timeout'] == gate.CI_SCREENTIME_CMD_TIMEOUT_S == 15
         assert kw['stdout'] is subprocess.PIPE
-        assert kw['stderr'] is subprocess.PIPE
+        assert kw['stderr'] is subprocess.STDOUT
     assert sleeps == []
     assert res['skipped'] is False
     assert res['gone'] is True
+    assert res['after_state'] == 'absent'
     assert res['polls'] == 0
     assert res['steps']['before']['rc'] == 0
     assert res['steps']['remove']['rc'] == 3
@@ -4593,60 +4616,76 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
     out_lines = capsys.readouterr().out.splitlines()
     assert len(out_lines) == 1
     line = out_lines[0]
-    assert line.startswith('[ci-screentime] neutralize gone=true polls=0 ')
+    assert line.startswith('[ci-screentime] neutralize gone=true after_state=absent polls=0 ')
     assert 'before=rc:0(' in line and 'disable=rc:0' in line and 'bootout=rc:0' in line
     assert 'remove=rc:3(No such process)' in line and 'after=rc:113(' in line
+    assert '::' not in line
+    assert '##[' not in line
     assert not re.search(r'[\x00-\x1f\x7f-\x9f]', line)
-    assert not line.lstrip().startswith('::')
 
-    # 2. Async teardown polling: after returns rc=0 twice, then rc=113 on poll 2 -> sleeps 2x0.5s, gone=True.
+    # 2. Async teardown polling: after returns rc=0 twice, then "Could not find service" (rc=3) on poll 2 -> gone=True.
     sleeps.clear()
-    after_calls = 0
+    list_calls = 0
 
-    def stub_run_delayed_teardown(cmd, **kw):
-        nonlocal after_calls
+    def stub_popen_delayed(cmd, **kw):
+        nonlocal list_calls
         if cmd[5] == 'list':
-            after_calls += 1
-            # Call 1 is 'before', calls 2-3 are immediate 'after' + poll 1 (still rc=0), call 4 (poll 2) -> rc=113.
-            rc = 0 if after_calls <= 3 else 113
-            return subprocess.CompletedProcess(cmd, rc, stdout=b'', stderr=b'')
-        return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
+            list_calls += 1
+            if list_calls <= 3:
+                return _spawn_stub_popen(real_popen, 0, 'running\n', **kw)
+            return _spawn_stub_popen(real_popen, 3, 'Could not find service\n', **kw)
+        return _spawn_stub_popen(real_popen, 0, '', **kw)
 
-    monkeypatch.setattr(subprocess, 'run', stub_run_delayed_teardown)
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_delayed)
     res_delayed = gate.disable_ci_screentime_agent('SIM-42')
     assert res_delayed['gone'] is True
+    assert res_delayed['after_state'] == 'absent'
     assert res_delayed['polls'] == 2
     assert sleeps == [0.5, 0.5]
-    assert 'gone=true polls=2 ' in capsys.readouterr().out
+    assert 'gone=true after_state=absent polls=2 ' in capsys.readouterr().out
 
-    # 3. Still loaded after all 4 polls (2.0s max) -> polls=4, gone=False.
+    # 3. Still loaded after all 4 polls -> after_state=present, polls=4, gone=False.
     sleeps.clear()
-    monkeypatch.setattr(
-        subprocess, 'run',
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'loaded\n', stderr=b''),
-    )
+    monkeypatch.setattr(subprocess, 'Popen', lambda cmd, **kw: _spawn_stub_popen(real_popen, 0, 'loaded\n', **kw))
     res_present = gate.disable_ci_screentime_agent('SIM-42')
     assert res_present['gone'] is False
+    assert res_present['after_state'] == 'present'
     assert res_present['polls'] == 4
     assert sleeps == [0.5, 0.5, 0.5, 0.5]
-    assert 'gone=false polls=4 ' in capsys.readouterr().out
+    assert 'gone=false after_state=present polls=4 ' in capsys.readouterr().out
 
-    # 4. Legacy system/ fallback runs ONLY when user/foreground fails with non-zero and NOT "No such process".
+    # 4. Generic non-zero launchctl list (rc=1 "Invalid device") is 'unknown' -> gone=False, NO polling.
+    sleeps.clear()
+
+    def stub_popen_unavailable(cmd, **kw):
+        if cmd[5] == 'list':
+            return _spawn_stub_popen(real_popen, 1, 'Invalid device: unavailable\n', **kw)
+        return _spawn_stub_popen(real_popen, 0, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_unavailable)
+    res_unknown = gate.disable_ci_screentime_agent('SIM-42')
+    assert res_unknown['gone'] is False
+    assert res_unknown['after_state'] == 'unknown'
+    assert res_unknown['polls'] == 0
+    assert sleeps == []
+    assert 'gone=false after_state=unknown polls=0 ' in capsys.readouterr().out
+
+    # 5. Legacy system/ fallback runs ONLY when user/foreground fails with non-zero and NOT "No such process".
     sleeps.clear()
     fallback_cmds: list[list[str]] = []
 
-    def stub_run_fallback(cmd, **kw):
+    def stub_popen_fallback(cmd, **kw):
         fallback_cmds.append(list(cmd))
         verb, target = cmd[5], cmd[6]
         if verb == 'disable' and target.startswith('user/foreground/'):
-            return subprocess.CompletedProcess(cmd, 64, stdout=b'', stderr=b'Unrecognized target specifier\n')
+            return _spawn_stub_popen(real_popen, 64, 'Unrecognized target specifier\n', **kw)
         if verb == 'bootout' and target.startswith('user/foreground/'):
-            return subprocess.CompletedProcess(cmd, 3, stdout=b'', stderr=b'Boot-out failed: 3: No such process\n')
+            return _spawn_stub_popen(real_popen, 3, 'Boot-out failed: 3: No such process\n', **kw)
         if verb == 'list' and len(fallback_cmds) > 1:
-            return subprocess.CompletedProcess(cmd, 113, stdout=b'', stderr=b'')
-        return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
+            return _spawn_stub_popen(real_popen, 113, '', **kw)
+        return _spawn_stub_popen(real_popen, 0, '', **kw)
 
-    monkeypatch.setattr(subprocess, 'run', stub_run_fallback)
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_fallback)
     res_fb = gate.disable_ci_screentime_agent('SIM-42')
     assert res_fb['gone'] is True
     assert fallback_cmds == [
@@ -4660,31 +4699,42 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
     assert 'disable_fallback=rc:0' in capsys.readouterr().out
     assert 'bootout_fallback' not in res_fb['steps']
 
-    # 5. Timeout and exec errors never raise, never trigger fallback/polling, and never falsely report gone=True.
+    # 6. Bounded subprocess PIPE capture (128 KiB stdout > 16 KiB cap) + timeout + exec error fail-safety.
+    monkeypatch.setattr(subprocess, 'Popen', real_popen)
+    noisy_res = gate._run_ci_screentime_cmd(
+        [sys.executable, '-c', 'import sys; sys.stdout.write("Z" * (128 * 1024)); sys.stdout.flush()'],
+        timeout=5,
+    )
+    assert noisy_res['rc'] == 0
+    assert noisy_res['timed_out'] is False
+    assert len(str(noisy_res['detail'])) == gate.CI_SCREENTIME_DETAIL_CHARS
+
     sleeps.clear()
     call_idx = 0
+    monkeypatch.setattr(gate, 'CI_SCREENTIME_CMD_TIMEOUT_S', 0.25)
 
-    def failing_run(cmd, **kw):
+    def failing_popen(cmd, **kw):
         nonlocal call_idx
         call_idx += 1
         if call_idx == 2:
-            raise subprocess.TimeoutExpired(cmd, kw['timeout'], output=b'hanging\n', stderr=b'')
+            return _spawn_stub_popen(real_popen, 0, 'hanging\n', delay_s=5.0, **kw)
         if call_idx == 3:
-            return subprocess.CompletedProcess(cmd, 3, stdout=b'', stderr=b'No such process\n')
+            return _spawn_stub_popen(real_popen, 3, 'No such process\n', **kw)
         if call_idx == 5:
             raise FileNotFoundError('xcrun missing')
-        return subprocess.CompletedProcess(cmd, 1, stdout=b'', stderr=b'failed\n')
+        return _spawn_stub_popen(real_popen, 1, 'failed\n', **kw)
 
-    monkeypatch.setattr(subprocess, 'run', failing_run)
+    monkeypatch.setattr(subprocess, 'Popen', failing_popen)
     res_err = gate.disable_ci_screentime_agent('SIM-42')
     assert res_err['gone'] is False
+    assert res_err['after_state'] == 'unknown'
     assert res_err['polls'] == 0
     assert sleeps == []
     assert res_err['steps']['disable']['timed_out'] is True
     assert 'disable_fallback' not in res_err['steps']
     assert res_err['steps']['after']['rc'] is None
     err_out = capsys.readouterr().out
-    assert '[ci-screentime] neutralize gone=false polls=0 ' in err_out
+    assert '[ci-screentime] neutralize gone=false after_state=unknown polls=0 ' in err_out
     assert 'disable=rc:timeout(' in err_out
     assert 'after=rc:err(FileNotFoundError: xcrun missing)' in err_out
 
@@ -4719,106 +4769,161 @@ def test_ci_screentime_helpers_noop_outside_github_actions_or_without_simulator_
     assert capsys.readouterr().out == ''
 
 
-def test_log_ci_screentime_summary_scans_local_logs_without_log_show_and_is_fail_safe(
+def test_log_ci_screentime_summary_bounded_safe_scan_classification_and_zero_replay(
     tmp_path, monkeypatch, capsys,
 ):
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
-    seen_run: list[tuple[list[str], dict[str, object]]] = []
+    real_popen = subprocess.Popen
+    raw_dir = tmp_path / 'gate-xcresults'
+    raw_dir.mkdir()
 
-    def forbid_popen(*args, **kwargs):
-        raise AssertionError(f'log_ci_screentime_summary must not spawn log show via Popen: {args!r}')
-
-    monkeypatch.setattr(subprocess, 'Popen', forbid_popen)
-
-    # 1. Clean logs + missing file + directory path -> agent_present=false, zero counts, no samples.
-    clean_log = tmp_path / 'AvibeTests.log'
-    clean_log.write_text('Test Case passed cleanly\n', encoding='utf-8')
-    dir_path = tmp_path / 'not-a-file'
-    dir_path.mkdir()
-    missing_log = tmp_path / 'missing.log'
-    monkeypatch.setattr(
-        subprocess, 'run',
-        lambda cmd, **kw: (seen_run.append((list(cmd), dict(kw))), subprocess.CompletedProcess(cmd, 113, stdout=b'', stderr=b''))[1],
-    )
-    gate.log_ci_screentime_summary('SIM-99', [clean_log, dir_path, missing_log])
-    assert [cmd for cmd, _ in seen_run] == [
-        ['xcrun', 'simctl', 'spawn', 'SIM-99', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
-    ]
-    assert seen_run[0][1]['timeout'] == gate.CI_SCREENTIME_CMD_TIMEOUT_S == 15
-    assert capsys.readouterr().out.splitlines() == [
-        '[ci-screentime] post-shard agent_present=false connection_failures=0 fetched_migrated=0',
-    ]
-
-    # 2. First-pass + retry logs: counts both connection failure markers and fetched_migrated,
-    #    caps samples at 3 (<=240 chars, sanitized), preferring fetched_migrated lines first.
-    long_tail = 'x' * 300
-    first_log = tmp_path / 'pass1.log'
+    # 1. Classification: rc=113 -> false; rc=0 -> true; rc=1 ("Invalid device") -> unknown;
+    #    FileNotFoundError -> unknown; NO log show subprocess and ZERO raw log sample lines replayed.
+    seen_cmds: list[list[str]] = []
+    first_log = raw_dir / 'pass1.log'
     first_log.write_text(
         'ordinary line\n'
-        '[xpc] ScreenTimeWebBrowserSettings: Failed to establish a connection: invalid\n'
-        f'[webBrowserSettings] \x1b[31mScreenTimeWebBrowserSettings initialization failed\x00: connectionFailure {long_tail}\n'
-        '[xpc] ScreenTimeWebBrowserSettings: Failed to establish a connection ::error::not-a-command\n'
-        '[webBrowserSettings] ScreenTimeWebBrowserSettings initialization failed: retry-4\n',
+        '[xpc] ScreenTimeWebBrowserSettings: Failed to establish a connection ##[error]evil ::error::evil\n'
+        '[webBrowserSettings] ScreenTimeWebBrowserSettings initialization failed: connectionFailure\n'
+        '[com.apple.ScreenTimeSettingsFoundation:webBrowserSettings] Fetched settings: <obj> migrationState=migrated\n'
+        '[webBrowserSettings] Fetched settings: <obj> migrationState=migrated\n'
+        '[com.apple.ScreenTimeSettingsFoundation:webBrowserSettings] Fetched settings: <obj> migrationState=unmigrated\n'
+        '[webBrowserSettings] Fetched settings: <obj> (no migration state)\n'
+        'Fetched settings: migrationState=migrated (missing category)\n',
         encoding='utf-8',
     )
-    retry_log = tmp_path / 'retry0.log'
-    retry_log.write_text(
-        'ScreenTimeSettingsAgent[1875]: [webBrowserSettings] Fetched settings: migrationState=migrated #1\n'
-        'ScreenTimeSettingsAgent[1875]: [webBrowserSettings] Fetched settings: migrationState=migrated #2\n',
-        encoding='utf-8',
-    )
+
     monkeypatch.setattr(
-        subprocess, 'run',
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=b'running\n', stderr=b''),
+        subprocess, 'Popen',
+        lambda cmd, **kw: (seen_cmds.append(list(cmd)), _spawn_stub_popen(real_popen, 113, '', **kw))[1],
     )
-    gate.log_ci_screentime_summary('SIM-99', [first_log, retry_log])
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == '[ci-screentime] post-shard agent_present=true connection_failures=4 fetched_migrated=2'
-    sample_lines = lines[1:]
-    assert len(sample_lines) == 3
-    # Both fetched_migrated lines appear first, followed by 1 connection failure sample.
-    assert '[webBrowserSettings] Fetched settings:' in sample_lines[0]
-    assert '[webBrowserSettings] Fetched settings:' in sample_lines[1]
-    assert 'ScreenTimeWebBrowserSettings' in sample_lines[2]
-    for sample in sample_lines:
-        assert sample.startswith('[ci-screentime] sample ')
-        payload = sample.split(': ', 1)[1]
-        assert len(payload) <= 240
-        assert not re.search(r'[\x00-\x1f\x7f-\x9f]', sample)
-        assert not sample.lstrip().startswith('::')
-
-    # 3. Only connection failures (0 fetched_migrated): up to 3 sanitized samples, long line capped at 240 chars.
-    monkeypatch.setattr(
-        subprocess, 'run',
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 113, stdout=b'', stderr=b''),
-    )
-    gate.log_ci_screentime_summary('SIM-99', [first_log])
-    fail_only_lines = capsys.readouterr().out.splitlines()
-    assert fail_only_lines[0] == '[ci-screentime] post-shard agent_present=false connection_failures=4 fetched_migrated=0'
-    assert len(fail_only_lines[1:]) == 3
-    assert len(fail_only_lines[2].split(': ', 1)[1]) == 240
-
-    # 4. launchctl timeout or OSError reports agent_present=unknown and still counts local logs without raising.
-    def raise_timeout(cmd, **kw):
-        raise subprocess.TimeoutExpired(cmd, kw['timeout'])
-
-    monkeypatch.setattr(subprocess, 'run', raise_timeout)
-    gate.log_ci_screentime_summary('SIM-99', [first_log])
-    assert capsys.readouterr().out.splitlines()[0] == (
-        '[ci-screentime] post-shard agent_present=unknown connection_failures=4 fetched_migrated=0'
-    )
-
-    def raise_oserror(cmd, **kw):
-        raise FileNotFoundError('xcrun missing')
-
-    monkeypatch.setattr(subprocess, 'run', raise_oserror)
-    gate.log_ci_screentime_summary('SIM-99', [clean_log])
-    assert capsys.readouterr().out.splitlines() == [
-        '[ci-screentime] post-shard agent_present=unknown connection_failures=0 fetched_migrated=0',
+    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
+    assert seen_cmds == [
+        ['xcrun', 'simctl', 'spawn', 'SIM-99', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
+    ]
+    out_lines = capsys.readouterr().out.splitlines()
+    assert out_lines == [
+        '[ci-screentime] post-shard agent_present=false '
+        'local_log_connection_failures=2 local_log_fetched_migrated=2',
     ]
 
+    # rc=1 generic error -> agent_present=unknown (NOT false).
+    monkeypatch.setattr(
+        subprocess, 'Popen',
+        lambda cmd, **kw: _spawn_stub_popen(real_popen, 1, 'Invalid device: unavailable\n', **kw),
+    )
+    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
+    assert capsys.readouterr().out.splitlines() == [
+        '[ci-screentime] post-shard agent_present=unknown '
+        'local_log_connection_failures=2 local_log_fetched_migrated=2',
+    ]
 
-def test_collect_invokes_ci_screentime_helpers_in_order_and_preserves_receipt_and_verdict(
+    # rc=0 -> agent_present=true.
+    monkeypatch.setattr(
+        subprocess, 'Popen',
+        lambda cmd, **kw: _spawn_stub_popen(real_popen, 0, 'loaded\n', **kw),
+    )
+    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
+    assert capsys.readouterr().out.splitlines() == [
+        '[ci-screentime] post-shard agent_present=true '
+        'local_log_connection_failures=2 local_log_fetched_migrated=2',
+    ]
+
+    # FileNotFoundError -> agent_present=unknown, never raises.
+    monkeypatch.setattr(
+        subprocess, 'Popen',
+        lambda cmd, **kw: (_ for _ in ()).throw(FileNotFoundError('xcrun missing')),
+    )
+    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
+    assert capsys.readouterr().out.splitlines() == [
+        '[ci-screentime] post-shard agent_present=unknown '
+        'local_log_connection_failures=2 local_log_fetched_migrated=2',
+    ]
+
+    # 2. Strict shard-wide binary byte budget: max_bytes=80 on a 16 KiB unterminated line reads <= 80 bytes total
+    #    and never counts markers past byte 80 or in subsequent files.
+    huge_unterminated = raw_dir / 'huge.log'
+    huge_unterminated.write_bytes(
+        b'A' * 80 + b'ScreenTimeWebBrowserSettings initialization failed' + b'B' * 16384
+    )
+    second_log = raw_dir / 'second.log'
+    second_log.write_bytes(b'ScreenTimeWebBrowserSettings initialization failed\n')
+    bytes_read_total = 0
+    real_os_read = os.read
+
+    def counting_read(fd, n):
+        nonlocal bytes_read_total
+        data = real_os_read(fd, n)
+        bytes_read_total += len(data)
+        return data
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'read', counting_read)
+        assert gate._scan_ci_screentime_logs(raw_dir, [huge_unterminated, second_log], max_bytes=80) == (0, 0)
+    assert bytes_read_total == 80
+
+    # Shared budget across 2 files: file A uses 56 bytes (1 hit), file B can read at most 24 bytes (marker past byte 24 skipped).
+    short_a = raw_dir / 'short_a.log'
+    short_a.write_bytes(b'ScreenTimeWebBrowserSettings initialization failed\n' + b'x' * 5)  # 56 bytes
+    short_b = raw_dir / 'short_b.log'
+    short_b.write_bytes(b'y' * 30 + b'ScreenTimeWebBrowserSettings initialization failed\n')
+    bytes_read_total = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'read', counting_read)
+        assert gate._scan_ci_screentime_logs(raw_dir, [short_a, short_b], max_bytes=80) == (1, 0)
+    assert bytes_read_total == 80
+
+    # 3. Symlink, FIFO, directory, missing file, and outside-raw_dir paths are all skipped cleanly without blocking.
+    outside_secret = tmp_path / 'outside-secret.log'
+    outside_secret.write_text('ScreenTimeWebBrowserSettings initialization failed\n', encoding='utf-8')
+    symlink_log = raw_dir / 'symlink.log'
+    symlink_log.symlink_to(outside_secret)
+    fifo_log = raw_dir / 'fifo.log'
+    os.mkfifo(fifo_log)
+    dir_entry = raw_dir / 'subdir.log'
+    dir_entry.mkdir()
+    missing_log = raw_dir / 'missing.log'
+    assert gate._scan_ci_screentime_logs(
+        raw_dir,
+        [symlink_log, fifo_log, dir_entry, missing_log, outside_secret],
+    ) == (0, 0)
+
+
+def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, monkeypatch):
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        subprocess, 'Popen',
+        lambda cmd, **kw: _spawn_stub_popen(real_popen, 113, '', **kw),
+    )
+
+    def broken_print(*args, **kwargs):
+        raise BrokenPipeError('stdout closed')
+
+    with monkeypatch.context() as mp:
+        mp.setattr('builtins.print', broken_print)
+        res = gate.disable_ci_screentime_agent('SIM-42')
+        assert res['gone'] is True
+        gate.log_ci_screentime_summary('SIM-42', [])
+
+    # Inside collect(), a BrokenPipeError inside finally -> log_ci_screentime_summary must NEVER mask
+    # a ValueError raised by prepared_node_fixture.
+    from contextlib import contextmanager
+
+    worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
+
+    @contextmanager
+    def failing_node_fixture(*args, **kwargs):
+        raise ValueError('node fixture mismatch')
+        yield
+
+    monkeypatch.setattr(gate, 'prepared_node_fixture', failing_node_fixture)
+    monkeypatch.setattr('builtins.print', broken_print)
+    with pytest.raises(ValueError, match='node fixture mismatch'):
+        gate.collect(worker, 0)
+
+
+def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_preserves_receipt_and_verdict(
     toy, monkeypatch, capsys,
 ):
     # 1. Baseline non-CI collect produces receipt & GITHUB_OUTPUT without invoking ScreenTime helpers.
@@ -4837,7 +4942,7 @@ def test_collect_invokes_ci_screentime_helpers_in_order_and_preserves_receipt_an
     capsys.readouterr()
 
     # 2. CI collect on a 2-target shard invokes disable_ci_screentime_agent right after each bootstatus
-    #    and log_ci_screentime_summary once in finally with both target log paths.
+    #    and log_ci_screentime_summary once in finally with raw_dir and both target log paths.
     with monkeypatch.context() as mp:
         worker_multi, _ = _stage_collect_shard_0(toy, mp, log_text='')
         plan_file = worker_multi / 'gate-input/plan.json'
@@ -4851,7 +4956,7 @@ def test_collect_invokes_ci_screentime_helpers_in_order_and_preserves_receipt_an
             APP: json.loads((toy / f'gate-evidence/0/{APP}.json').read_bytes()),
             UI: json.loads((toy / f'gate-evidence/1/{UI}.json').read_bytes()),
         }
-        timeline: list[tuple[str, object]] = []
+        timeline: list[tuple] = []
         prev_run = subprocess.run
 
         def tracking_run(cmd, **kw):
@@ -4875,7 +4980,9 @@ def test_collect_invokes_ci_screentime_helpers_in_order_and_preserves_receipt_an
         )
         mp.setattr(
             gate, 'log_ci_screentime_summary',
-            lambda sim_id, log_paths=(): timeline.append(('summary', sim_id, [Path(p).name for p in log_paths])),
+            lambda sim_id, log_paths=(), *, raw_dir=None: timeline.append(
+                ('summary', sim_id, [Path(p).name for p in log_paths], raw_dir == worker_multi / 'gate-xcresults'),
+            ),
         )
         gate.collect(worker_multi, 0)
         assert timeline == [
@@ -4885,51 +4992,89 @@ def test_collect_invokes_ci_screentime_helpers_in_order_and_preserves_receipt_an
             ('bootstatus', 'toy-device'),
             ('disable', 'toy-device'),
             ('run_methods', UI),
-            ('summary', 'toy-device', [f'{APP}.log', f'{UI}.log']),
+            ('summary', 'toy-device', [f'{APP}.log', f'{UI}.log'], True),
         ]
 
-    # 3. Even if a target raises mid-loop, finally still runs log_ci_screentime_summary with logs collected so far.
+    # 3. Isolated retry bootstatus also invokes disable_ci_screentime_agent and includes retry log in summary.
     with monkeypatch.context() as mp:
-        worker_fail, _ = _stage_collect_shard_0(toy, mp, log_text='')
-        summary_calls: list[tuple[str, list[str]]] = []
+        worker_retry, _ = _stage_collect_shard_0(toy, mp, log_text='')
+        retry_timeline: list[tuple] = []
+        prev_run_r = subprocess.run
+        call_count = 0
+        _t, cls_a, meth_a = A.split('/')
+
+        def retry_tracking_run(cmd, **kw):
+            if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+                retry_timeline.append(('bootstatus', cmd[3]))
+            return prev_run_r(cmd, **kw)
+
+        def retry_run_methods(root, t, row, methods, result, log, temp):
+            nonlocal call_count
+            call_count += 1
+            retry_timeline.append(('run_methods', t, list(methods)))
+            result.mkdir()
+            if call_count == 1:
+                write(result / 'simulated-tree', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': t, 'children': [
+                    {'nodeType': 'Test Case', 'nodeIdentifier': f'{cls_a}/{meth_a}()', 'result': 'Failed'},
+                ]}]})
+                log.write_text(_clean_fail_log([(A, 'Failed', 'transient failure')]), encoding='utf-8')
+                return subprocess.CompletedProcess([], 65)
+            write(result / 'simulated-tree', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': t, 'children': [
+                {'nodeType': 'Test Case', 'nodeIdentifier': f'{cls_a}/{meth_a}()', 'result': 'Passed'},
+            ]}]})
+            log.write_text('passed cleanly\n', encoding='utf-8')
+            return subprocess.CompletedProcess([], 0)
+
         mp.setenv('GITHUB_ACTIONS', 'true')
-        mp.setattr(gate, 'disable_ci_screentime_agent', lambda sim_id: {'skipped': False, 'gone': True, 'steps': {}})
+        mp.setattr(subprocess, 'run', retry_tracking_run)
+        mp.setattr(gate.transport, 'run_methods', retry_run_methods)
+        mp.setattr(
+            gate, 'extract_xcresult_case_timings',
+            lambda res, t: _timing_doc_for_method(A, first_failure_message='transient failure'),
+        )
+        mp.setattr(
+            gate, 'disable_ci_screentime_agent',
+            lambda sim_id: (retry_timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
+        )
         mp.setattr(
             gate, 'log_ci_screentime_summary',
-            lambda sim_id, log_paths=(): summary_calls.append((sim_id, [Path(p).name for p in log_paths])),
+            lambda sim_id, log_paths=(), *, raw_dir=None: retry_timeline.append(
+                ('summary', sim_id, [Path(p).name for p in log_paths]),
+            ),
         )
-        mp.setattr(
-            gate.transport, 'run_methods',
-            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('boom')),
-        )
-        with pytest.raises(RuntimeError, match='boom'):
-            gate.collect(worker_fail, 0)
-        assert summary_calls == [('toy-device', [f'{APP}.log'])]
+        gate.collect(worker_retry, 0)
+        assert retry_timeline == [
+            ('bootstatus', 'toy-device'),
+            ('disable', 'toy-device'),
+            ('run_methods', APP, [A]),
+            ('bootstatus', 'toy-device'),
+            ('disable', 'toy-device'),
+            ('run_methods', APP, [A]),
+            ('summary', 'toy-device', [f'{APP}.log', f'{APP}-retry-0.log']),
+        ]
 
-    # 4. Full CI collect with real helpers (stubbing only subprocess.run and forbidding Popen) preserves exact receipt,
-    #    evidence directory, GITHUB_OUTPUT, and trusted verdict.
+    # 4. Full CI collect with real helpers preserves exact receipt, evidence directory, GITHUB_OUTPUT, and verdict.
     worker_ci, verifier = _stage_collect_shard_0(toy, monkeypatch, log_text=log_sample)
     ci_gh_out = worker_ci / 'gh-out'
     monkeypatch.setenv('GITHUB_OUTPUT', str(ci_gh_out))
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
-    prev_run_ci = subprocess.run
+    real_popen = subprocess.Popen
 
-    def ci_stub_run(cmd, **kw):
-        if cmd[:4] == ['xcrun', 'simctl', 'spawn', 'toy-device'] and cmd[4] == 'launchctl':
-            rc = 113 if cmd[5] == 'list' else 0
-            return subprocess.CompletedProcess(cmd, rc, stdout=b'', stderr=b'')
-        return prev_run_ci(cmd, **kw)
+    def ci_stub_popen(cmd, **kw):
+        assert cmd[:5] == ['xcrun', 'simctl', 'spawn', 'toy-device', 'launchctl']
+        rc = 113 if cmd[5] == 'list' else 0
+        return _spawn_stub_popen(real_popen, rc, '', **kw)
 
-    monkeypatch.setattr(subprocess, 'run', ci_stub_run)
-    monkeypatch.setattr(
-        subprocess, 'Popen',
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError(f'Unexpected Popen: {a!r}')),
-    )
+    monkeypatch.setattr(subprocess, 'Popen', ci_stub_popen)
     capsys.readouterr()
     gate.collect(worker_ci, 0)
     ci_out = capsys.readouterr().out
-    assert '[ci-screentime] neutralize gone=true polls=0 ' in ci_out
-    assert '[ci-screentime] post-shard agent_present=false connection_failures=2 fetched_migrated=0' in ci_out
+    assert '[ci-screentime] neutralize gone=true after_state=absent polls=0 ' in ci_out
+    assert (
+        '[ci-screentime] post-shard agent_present=false '
+        'local_log_connection_failures=2 local_log_fetched_migrated=0'
+    ) in ci_out
+    assert '[ci-screentime] sample' not in ci_out
     assert (worker_ci / 'gate-evidence/0/receipt.json').read_bytes() == baseline_receipt
     assert {p.name for p in (worker_ci / 'gate-evidence/0').iterdir()} == baseline_evidence_files
     assert ci_gh_out.read_text(encoding='utf-8') == baseline_gh_text
