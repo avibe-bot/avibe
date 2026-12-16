@@ -29,6 +29,14 @@ const rest: GroupRow[] = [
 const groups = (meta: ReactNode, body: ReactNode, phone = false) =>
   settingsPage('platforms/groups', <GroupsPage phone={phone} rows={[{ id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta, body }, ...rest]} />);
 
+/** release-notes, just switched on by the owner, open below its switch. */
+const justEnabled = (body: ReactNode) =>
+  settingsPage('platforms/groups', <GroupsPage rows={[
+    { id: 'C07RELEASE', name: 'release-notes', platform: 'slack', enabled: true, meta: botMeta(orange), body },
+    ...rest.slice(0, 3),
+    { id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta: 'vibey' },
+  ]} />);
+
 const route = '/settings/platforms/groups';
 const fixtures = settingsFixtures();
 const D = { width: 1440, height: 1000, route, fixtures, status: 'approved' as const };
@@ -48,6 +56,17 @@ const designFrames: FrameSpec[] = frames([
   { ...D, name: 'groups-bot-s', title: '群组 · 已绑定伙伴 · 提示句：短', render: withBot('s') },
   { ...D, name: 'groups-bot-m', title: '群组 · 已绑定伙伴 · 提示句：中', render: withBot('m') },
   { ...D, name: 'groups-bot-m-open', title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：提示句跟着变', render: withBot('m', false) },
+  // 2b. The owner's default (12-16 12:00, 「新群默认绑伙伴」): a group the owner enables in Web settings is bound to
+  //     the main Bot, with 仅绑定用户 on in the same write. Nothing marks it as a default: the choice says it.
+  //     A group enabled any other way keeps today's default Agent; groups already enabled are untouched.
+  {
+    ...D, name: 'groups-just-enabled', title: '群组 · 所有者刚启用一个群：默认绑到主伙伴，「仅绑定用户」同时打开',
+    render: justEnabled(<BindPanel target="bot" bot={orange} requireBind bindTurnedOn length="m" />),
+  },
+  {
+    ...D, name: 'groups-just-enabled-member', title: '群组 · 同一个刚启用的群，成员（非所有者）看到的：整块锁住',
+    render: justEnabled(<BindPanel target="bot" bot={orange} member requireBind length="m" />),
+  },
   // 3. The Agent side: as today, the choice moved to the top.
   {
     ...D, name: 'groups-agent', title: '群组 · 绑定到 Agent：和今天一样，只是「绑定到」放在最上面',
