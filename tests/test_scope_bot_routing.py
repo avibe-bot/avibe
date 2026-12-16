@@ -203,6 +203,45 @@ def test_task_watch_creation_and_runtime_require_agent_for_bot_room(store, tmp_p
     assert resolve_session_id_target(topic).agent_name == "pm"
 
 
+def test_reservation_preserves_matching_topic_but_not_an_unrelated_delivery_room(store, tmp_path):
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore, resolve_session_id_target
+
+    patch(CHANNEL, enabled=True, routing={"agent_name": "pm"})
+    patch(TOPIC, agent="pm", routing={"bot_handle": "main"})
+    service = ScheduledTaskService(controller=SimpleNamespace(), store=ScheduledTaskStore(tmp_path / "tasks.json"),
+                                   request_store=TaskExecutionStore(tmp_path / "requests"))
+    placement = {"session_scope_id": "telegram::channel::chat"}
+    with pytest.raises(LookupError, match="room is bound to a Bot; name an Agent"):
+        service._reserve_runtime_session(deliver_key="telegram::channel::chat::thread::7", metadata=placement)
+    patch({**CHANNEL, "id": "other"}, routing={"bot_handle": "main"})
+    pinned = service._reserve_runtime_session(deliver_key="telegram::channel::other::thread::7", metadata=placement)
+    assert resolve_session_id_target(pinned).agent_name == "pm"
+
+
+def test_create_once_bot_route_keeps_lost_session_on_unresolved_retry_path(store, tmp_path):
+    """HFR-055: neither legacy nor current placement may reset to the default Agent."""
+    from core.scheduled_tasks import ScheduledTask, ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+    from core.scheduled_tasks_models import UnresolvableSessionTarget
+
+    patch(CHANNEL, enabled=True, routing={"bot_handle": "main"})
+    agents = VibeAgentStore()
+    agents.set_default_agent_name("pm")
+    agents.close()
+    service = ScheduledTaskService(controller=SimpleNamespace(), store=ScheduledTaskStore(tmp_path / "tasks.json"),
+                                   request_store=TaskExecutionStore(tmp_path / "requests"))
+    task = ScheduledTask(id="old", name=None, prompt="hi", schedule_type="cron", session_policy="create_once",
+                         session_key="telegram::channel::chat", session_id="seslost")
+    with store._service.engine.connect() as conn:
+        before = set(conn.scalars(select(agent_sessions.c.id)))
+    assert service._rebind_create_once_session(task, None) is None
+    task.deliver_key = task.session_key
+    error = UnresolvableSessionTarget("deleted", session_id="seslost", reason="missing")
+    result = service._recover_pinned_session_binding(task, error)
+    assert result.action == "failing" and not result.new_session_id
+    with store._service.engine.connect() as conn:
+        assert set(conn.scalars(select(agent_sessions.c.id))) == before
+
+
 def test_stale_and_im_routing_saves_are_atomic(store):
     im = SettingsManager(platform="telegram")
     with pytest.raises(InstanceAuthorizationError):
