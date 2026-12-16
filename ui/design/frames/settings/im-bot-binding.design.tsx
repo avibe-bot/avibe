@@ -11,7 +11,8 @@ import { TelegramTopicList } from '@/components/steps/TelegramTopicList';
 import { UserList } from '@/components/steps/UserList';
 
 import { frames, type FrameSpec } from '../../frame';
-import { BindPanel, botMeta, dmSentence, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
+import { BindPanel, BotMeta, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
+import { dmSentence } from '../../kit/im-bot-binding-copy';
 import { bindCodesApi, scopeSettingsApi, settingsFixtures, settingsPage, usersApi } from './fixtures';
 
 const orange: BindBot = { handle: 'main', name: '阿橙', role: '你的第一个伙伴', avatar: { kind: 'emoji', emoji: '🍊', hue: 30 } };
@@ -24,7 +25,7 @@ const bots = [orange, pm, cso, research];
 const rest: GroupRow[] = [
   { id: 'C05AIHANDS', name: 'ai-hands', platform: 'discord', enabled: true, meta: 'claude/claude-opus-5-5' },
   { id: 'C01GENERAL', name: 'general', platform: 'slack', enabled: true, meta: '默认 · vibey' },
-  { id: '-1002233445566', name: '产品讨论组', platform: 'telegram', enabled: true, meta: botMeta(pm) },
+  { id: '-1002233445566', name: '产品讨论组', platform: 'telegram', enabled: true, meta: <BotMeta bot={pm} /> },
   { id: 'C03DEVBOTS', name: 'dev-bots', platform: 'discord', enabled: false },
 ];
 
@@ -34,14 +35,14 @@ const groups = (meta: ReactNode, body: ReactNode, phone = false) =>
 /** release-notes, just switched on by the owner, open below its switch. */
 const justEnabled = (body: ReactNode) =>
   settingsPage('platforms/groups', <GroupsPage rows={[
-    { id: 'C07RELEASE', name: 'release-notes', platform: 'slack', enabled: true, meta: botMeta(orange), body },
+    { id: 'C07RELEASE', name: 'release-notes', platform: 'slack', enabled: true, meta: <BotMeta bot={orange} />, body },
     ...rest.slice(0, 3),
     { id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta: 'vibey' },
   ]} />);
 
 /** The bind-code card's description: the shipped first half, then the fact in one of three lengths. */
 const bindCodeLead = '生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。';
-export const bindCodeLines = {
+const bindCodeLines = {
   s: '用这个码绑定的人，私聊会进阿橙的对话。',
   m: '用这个码绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
   l: '谁拿到这个码都能用它绑定；绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
@@ -52,7 +53,7 @@ const fixtures = settingsFixtures();
 const D = { width: 1440, height: 1000, route, fixtures, status: 'approved' as const };
 
 const withBot = (length: 's' | 'm', requireBind = true) =>
-  groups(botMeta(orange), <BindPanel target="bot" bot={orange} requireBind={requireBind} bindTurnedOn={requireBind} length={length} />);
+  groups(<BotMeta bot={orange} />, <BindPanel target="bot" bot={orange} requireBind={requireBind} bindTurnedOn={requireBind} length={length} />);
 
 const conflictKey = 'channelList.routeChangedElsewhere';
 
@@ -85,13 +86,13 @@ const designFrames: FrameSpec[] = frames([
   // 4. The Bot was archived after the binding: never shown as an Agent; the room's messages are not delivered.
   {
     ...D, name: 'groups-unavailable', title: '群组 · 绑定的伙伴已归档：说清楚，消息不送达，不悄悄改成 Agent',
-    render: groups(botMeta(ledger, true), <BindPanel target="bot" bot={ledger} unavailable requireBind />),
+    render: groups(<BotMeta bot={ledger} unavailable />, <BindPanel target="bot" bot={ledger} unavailable requireBind />),
   },
   // 5. A member who is not the owner: a room bound to a Bot is locked whole (even back to an Agent); an Agent
   //    room stays as editable as today, with only the 伙伴 side locked.
   {
     ...D, name: 'groups-member', title: '群组 · 成员（非所有者）· 已绑伙伴的群：整块锁住，一句原因',
-    render: groups(botMeta(orange), <BindPanel target="bot" bot={orange} member requireBind length="m" />),
+    render: groups(<BotMeta bot={orange} />, <BindPanel target="bot" bot={orange} member requireBind length="m" />),
   },
   {
     ...D, name: 'groups-member-agent', title: '群组 · 成员（非所有者）· 绑 Agent 的群：和今天一样能改，只有「伙伴」锁住',
@@ -104,7 +105,7 @@ const designFrames: FrameSpec[] = frames([
       copy: { [conflictKey]: { zh: '这个群的设置已在别处变更，已重新加载，请再选一次。', en: 'This group was changed elsewhere. Reloaded; choose again.' } },
       toasts: [{ key: conflictKey as never, type: 'error' }],
     }),
-    render: groups(botMeta(pm), <BindPanel target="bot" bot={pm} requireBind length="m" />),
+    render: groups(<BotMeta bot={pm} />, <BindPanel target="bot" bot={pm} requireBind length="m" />),
   },
   // 7. A Telegram topic: the same choice in the topic's editor.
   {
@@ -144,7 +145,7 @@ const designFrames: FrameSpec[] = frames([
     render: settingsPage('platforms/users', (
       <UsersPage rows={[
         {
-          id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: botMeta(orange),
+          id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: <BotMeta bot={orange} />,
           body: <BindPanel target="bot" bot={orange} room={false} sentence={dmSentence('Alex Liu', '阿橙', true)} />,
         },
         { id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: 'reviewer/claude-opus-5-5 · 高' },
@@ -160,7 +161,7 @@ const designFrames: FrameSpec[] = frames([
     render: settingsPage('platforms/users', (
       <UsersPage rows={[
         {
-          id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: botMeta(orange),
+          id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: <BotMeta bot={orange} />,
           body: <BindPanel target="bot" bot={orange} room={false} sentence={dmSentence('Marc Lin', '阿橙', false)} />,
         },
         { id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: 'vibey' },
@@ -183,7 +184,7 @@ const designFrames: FrameSpec[] = frames([
   // 9. Phone: the same panel stacked.
   {
     ...D, width: 390, height: 960, name: 'phone-groups-bot', title: '手机 · 群组 · 已绑定伙伴',
-    render: groups(botMeta(orange), <BindPanel phone target="bot" bot={orange} requireBind bindTurnedOn length="m" />, true),
+    render: groups(<BotMeta bot={orange} />, <BindPanel phone target="bot" bot={orange} requireBind bindTurnedOn length="m" />, true),
   },
 ]);
 

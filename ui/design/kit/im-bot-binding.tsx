@@ -13,6 +13,8 @@ import { SearchBox } from '@/components/ui/search-box';
 import { PlatformIcon } from '@/components/visual';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 
+import { bindSentence, CLAUSE_A } from './im-bot-binding-copy';
+
 export type BindBot = { handle: string; name: string; role: string; avatar: BotAvatarSpec | null };
 
 const label = 'text-xs font-medium uppercase text-muted';
@@ -36,29 +38,6 @@ function TargetSwitch({ target, readOnly, botLocked }: { target: 'bot' | 'agent'
       ))}
     </div>
   );
-}
-
-/** The owner's choice (12-16, 「IM 选 A」): what the Bot does for the other people in a room. */
-export const CLAUSE_A = '对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。';
-
-/** A bound DM user's sentence: one person, so whether that person counts as you, without a pronoun. */
-export function dmSentence(user: string, bot: string, admin: boolean) {
-  return admin
-    ? `${user} 的私聊会进${bot}的同一个对话；这位管理员会被当作你本人。`
-    : `${user} 的私聊会进${bot}的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。`;
-}
-
-/** The sentence at the binding, true under the room's own switches: who reaches the Bot, then who counts as you. */
-export function bindSentence(o: { length: 's' | 'm'; bot: string; place?: string; bind: boolean; mention: boolean }) {
-  const { length, bot, place = '这个群', bind, mention } = o;
-  if (length === 's') {
-    const who = bind ? '绑定用户' : '任何人';
-    return mention ? `${who} @ ${bot}的话都进它的同一个对话；管理员被当作你。` : `${who}的话都进${bot}的同一个对话；管理员被当作你。`;
-  }
-  const who = bind ? `绑定用户在${place}里` : `${place}里任何人`;
-  return mention
-    ? `${who} @ ${bot}的话，都进它的同一个对话；标为管理员的用户会被当作你本人。`
-    : `${who}说的话，都进${bot}的同一个对话；标为管理员的用户会被当作你本人。`;
 }
 
 /** The closed Bot picker: the chosen Bot's face, name and role, or the prompt to choose one. */
@@ -246,12 +225,14 @@ export function BindPanel({
 }
 
 /** A room's line in the collapsed card: its route, then its ID. */
-export const botMeta = (bot: BindBot, unavailable?: boolean) => (
-  <span className="inline-flex items-center gap-1.5">
-    <BotAvatar avatar={bot.avatar} name={bot.name} size={14} />
-    <span className={clsx(unavailable && 'text-gold-ink')}>{bot.name}{unavailable ? '（已归档）' : ''}</span>
-  </span>
-);
+export function BotMeta({ bot, unavailable }: { bot: BindBot; unavailable?: boolean }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <BotAvatar avatar={bot.avatar} name={bot.name} size={14} />
+      <span className={clsx(unavailable && 'text-gold-ink')}>{bot.name}{unavailable ? '（已归档）' : ''}</span>
+    </span>
+  );
+}
 
 export type GroupRow = {
   id: string;
