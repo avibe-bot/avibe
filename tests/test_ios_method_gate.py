@@ -4563,7 +4563,7 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
 
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
     sleeps: list[float] = []
-    monkeypatch.setattr(gate.time, 'sleep', sleeps.append)
+    monkeypatch.setattr(gate, '_ci_screentime_sleep', sleeps.append)
     real_popen = subprocess.Popen
 
     # 1. Happy path: user/foreground target succeeds, immediate rc=113 -> no legacy fallback, 0 polls,
@@ -4892,23 +4892,59 @@ def test_log_ci_screentime_summary_bounded_safe_scan_classification_and_zero_rep
 def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, monkeypatch):
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
     real_popen = subprocess.Popen
+
+    # 1. Real os.pipe() with closed read end before disable_ci_screentime_agent + log_ci_screentime_summary:
+    #    unbuffered os.write leaves zero bytes in Python's buffered sys.stdout so the child exits 0 on success
+    #    and 1 on a real failure (never exit 120 from interpreter shutdown flush).
+    for fail_after, expected_rc in ((False, 0), (True, 1)):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        child_script = (
+            'import subprocess, sys\n'
+            'from ios.scripts import method_gate as gate\n'
+            'real_popen = subprocess.Popen\n'
+            'subprocess.Popen = lambda cmd, **kw: real_popen('
+            '[sys.executable, "-c", "import sys; sys.exit(113)"],'
+            ' stdout=kw.get("stdout"), stderr=kw.get("stderr"))\n'
+            'res = gate.disable_ci_screentime_agent("SIM-PIPE")\n'
+            'assert res["gone"] is True\n'
+            'gate.log_ci_screentime_summary("SIM-PIPE", [])\n'
+            + ('raise SystemExit(1)\n' if fail_after else '')
+        )
+        child_env = {**os.environ, 'GITHUB_ACTIONS': 'true', 'PYTHONPATH': str(ROOT)}
+        try:
+            proc = subprocess.run(
+                [sys.executable, '-c', child_script],
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                env=child_env,
+                timeout=15,
+            )
+        finally:
+            os.close(write_fd)
+        assert proc.returncode == expected_rc, proc.stderr.decode('utf-8', errors='replace')
+        assert b'BrokenPipeError' not in proc.stderr
+        assert b'Exception ignored' not in proc.stderr
+
+    # 2. Closed io.StringIO assigned to sys.stdout (and sys.stdout=None) never raises or masks
+    #    a ValueError from prepared_node_fixture inside collect()'s finally:.
+    from contextlib import contextmanager
+    import io
+
     monkeypatch.setattr(
         subprocess, 'Popen',
         lambda cmd, **kw: _spawn_stub_popen(real_popen, 113, '', **kw),
     )
-
-    def broken_print(*args, **kwargs):
-        raise BrokenPipeError('stdout closed')
-
+    closed_out = io.StringIO()
+    closed_out.close()
     with monkeypatch.context() as mp:
-        mp.setattr('builtins.print', broken_print)
+        mp.setattr(sys, 'stdout', closed_out)
         res = gate.disable_ci_screentime_agent('SIM-42')
         assert res['gone'] is True
         gate.log_ci_screentime_summary('SIM-42', [])
-
-    # Inside collect(), a BrokenPipeError inside finally -> log_ci_screentime_summary must NEVER mask
-    # a ValueError raised by prepared_node_fixture.
-    from contextlib import contextmanager
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, 'stdout', None)
+        gate._safe_ci_screentime_print('[ci-screentime] noop')
 
     worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
 
@@ -4918,7 +4954,7 @@ def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, mon
         yield
 
     monkeypatch.setattr(gate, 'prepared_node_fixture', failing_node_fixture)
-    monkeypatch.setattr('builtins.print', broken_print)
+    monkeypatch.setattr(sys, 'stdout', closed_out)
     with pytest.raises(ValueError, match='node fixture mismatch'):
         gate.collect(worker, 0)
 

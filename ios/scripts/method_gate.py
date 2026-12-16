@@ -23,6 +23,7 @@ import selectors
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import time
 
@@ -1124,10 +1125,32 @@ def _sanitize_ci_screentime_text(raw: bytes | str | None, *, limit: int) -> str:
 
 
 def _safe_ci_screentime_print(line: str) -> None:
+    stream = sys.stdout
+    if stream is None:
+        return
     try:
-        print(line, flush=True)
-    except OSError:
-        pass
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None:
+        view = memoryview((line + '\n').encode('utf-8', errors='replace'))
+        try:
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    return
+                view = view[written:]
+        except (OSError, ValueError):
+            return
+        return
+    try:
+        stream.write(line + '\n')
+        stream.flush()
+    except (AttributeError, OSError, ValueError):
+        return
+
+
+_ci_screentime_sleep = time.sleep
 
 
 def _run_ci_screentime_cmd(cmd: list[str], *, timeout: float) -> dict[str, object]:
@@ -1254,7 +1277,7 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
         after_state = _classify_screentime_list_result(after_res)
         polls = 0
         while after_state == 'present' and polls < CI_SCREENTIME_POLL_ATTEMPTS:
-            time.sleep(CI_SCREENTIME_POLL_INTERVAL_S)
+            _ci_screentime_sleep(CI_SCREENTIME_POLL_INTERVAL_S)
             polls += 1
             after_res = _run_ci_screentime_cmd(list_cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
             results['after'] = after_res
