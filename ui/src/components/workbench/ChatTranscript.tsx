@@ -324,7 +324,7 @@ export const Transcript = memo(function Transcript({
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
   skeleton = false,
-  activity,
+  activity: activityProp,
   footer,
   externalScrollRef,
   find,
@@ -610,6 +610,46 @@ export const Transcript = memo(function Transcript({
   // once, since it is the Turn's end. A failure notice whose Retry was admitted
   // no longer ends it: the retried work is the response now, and Vibey's
   // in-place retry adds no row after the notice.
+  // The settled-turn chips (the Activity summary is a read of its own, so they land after the rows)
+  // sit above what the reader looks at. A chip that arrives while the platform is still carrying the
+  // reader (momentum after a flick, the top bounce) moves their rows by its height, and the write that
+  // holds their place is taken back by iOS while it scrolls (see ``isAtRest``): the page jumps, once
+  // for every group that lands. So they wait for rest, as an older page does, and are drawn together
+  // with the one write at rest that always holds. A reader following the tail, or at rest, gets them
+  // at once.
+  const settledChips = activityProp
+    ? { beforeAnchor: activityProp.beforeAnchor, afterAnchor: activityProp.afterAnchor, topGroups: activityProp.topGroups }
+    : null;
+  const [shownChips, setShownChips] = useState(settledChips);
+  const chipsLatestRef = useRef(settledChips);
+  chipsLatestRef.current = settledChips;
+  const chipsSessionRef = useRef(session.id);
+  const chipsWaitingRef = useRef(false);
+  const restRef = useRef<{ atRest: () => boolean; whenSettled: () => Promise<void> } | null>(null);
+  useLayoutEffect(() => {
+    const next = settledChips;
+    const same = next === shownChips
+      || (next !== null && shownChips !== null && next.beforeAnchor === shownChips.beforeAnchor
+        && next.afterAnchor === shownChips.afterAnchor && next.topGroups === shownChips.topGroups);
+    if (same) return;
+    const rest = restRef.current;
+    const otherSession = chipsSessionRef.current !== session.id;
+    chipsSessionRef.current = session.id;
+    if (otherSession || !next || !shownChips || pinnedRef.current || !rest || rest.atRest()) {
+      setShownChips(next);
+      return;
+    }
+    if (chipsWaitingRef.current) return;
+    chipsWaitingRef.current = true;
+    void rest.whenSettled().then(() => {
+      chipsWaitingRef.current = false;
+      setShownChips(chipsLatestRef.current);
+    });
+  });
+  const activity = useMemo(
+    () => (activityProp && shownChips ? { ...activityProp, ...shownChips } : activityProp),
+    [activityProp, shownChips],
+  );
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const lastIsAgentTerminal =
     !!lastMessage && isTerminalAgentMessage(lastMessage) && !isRetriedFailureNotice(lastMessage);
@@ -975,6 +1015,9 @@ export const Transcript = memo(function Transcript({
     settleWaitersRef.current.add(finish);
     check();
   }), [isAtRest]);
+  useLayoutEffect(() => {
+    restRef.current = { atRest: isAtRest, whenSettled };
+  }, [isAtRest, whenSettled]);
 
   // A small downward clamp (e.g. a 1–4 px WebKit aspect-ratio re-measure on
   // ChatImage.onLoad, or sub-pixel DPR rounding) followed by content growth
