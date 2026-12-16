@@ -14,9 +14,9 @@ import { agentDisplayLabel } from '../../lib/agentBackends';
 import { botRole } from '../../lib/bots';
 import type { ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
 
-// ui/design: settings/im-bot-binding (approved 2026-12-16). Shared between
-// groups (channels), Telegram topics, and bound DM users: `绑定到 伙伴 | Agent`
-// comes first because it decides which other fields apply.
+// ui/design: settings/im-bot-binding/groups-bot-m, settings/im-bot-binding/dm-bot.
+// Shared between groups (channels), Telegram topics, and bound DM users:
+// `绑定到 伙伴 | Agent` comes first because it decides which other fields apply.
 
 export interface RoutingConfigValue {
   custom_cwd: string;
