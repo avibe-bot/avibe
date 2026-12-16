@@ -842,13 +842,16 @@ class ModelHubRuntimeRouter:
             service = create_default_service()
         self.service = service
         self.turn_gateway = turn_gateway
+        gateway_correlation = getattr(turn_gateway, "correlation", None)
+        gateway_store = getattr(gateway_correlation, "store", None)
         if (
-            turn_gateway is not None
+            gateway_correlation is not None
+            and gateway_store is not None
             and getattr(service, "correlation", None) is None
-            and getattr(service, "provenance", None) is turn_gateway.correlation.store
+            and getattr(service, "provenance", None) is gateway_store
         ):
             try:
-                service.correlation = turn_gateway.correlation
+                service.correlation = gateway_correlation
             except AttributeError:
                 pass
         self.overlay_path = overlay_path or paths.get_runtime_dir() / "model-hub" / "opencode-overlay.json"
@@ -1249,8 +1252,10 @@ class ModelHubRuntimeRouter:
         )
 
     def mark_turn_finishing(self, turn_id: str) -> None:
-        if self.turn_gateway is not None:
-            self.turn_gateway.correlation.mark_turn_finishing(turn_id)
+        correlation = getattr(self.turn_gateway, "correlation", None)
+        mark = getattr(correlation, "mark_turn_finishing", None)
+        if callable(mark):
+            mark(turn_id)
 
     def settle_turn(
         self,
