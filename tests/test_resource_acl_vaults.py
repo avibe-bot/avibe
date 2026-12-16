@@ -642,7 +642,7 @@ def test_narrowed_vault_policy_revokes_active_grants(
         request = vault_service.create_access_request(conn, "NARROWED_KEY", user_context=owner)
         grant = _grant_from_request(conn, request, user_context=owner)
 
-    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: vault)
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_a, **_kw: vault)
     monkeypatch.setattr(
         remote_access,
         "publish_resource_index",
@@ -696,7 +696,7 @@ def test_narrowed_vault_release_failure_stays_pending_until_retry_succeeds(vault
         "access_level": "private",
         "group_ids": [],
     }
-    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: vault)
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda *_a, **_kw: vault)
     monkeypatch.setattr(
         remote_access,
         "publish_resource_index",

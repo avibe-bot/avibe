@@ -529,7 +529,7 @@ async def handle_vault_control_request(
         nonlocal dispatched
         if request.expired:
             return failure("deadline_expired", "Control request expired before execution")
-        engine = get_cached_sqlite_engine()
+        engine = get_cached_sqlite_engine(synchronous_full=True)
         dispatched = True
         return _fetch(args, engine)
 
@@ -541,7 +541,7 @@ async def handle_vault_control_request(
             # One worker owns all reservation/egress/finalization steps even if
             # the requesting socket disappears. No cancellation can replay it.
             return await step(fetch)
-        engine = await step(get_cached_sqlite_engine)
+        engine = await step(lambda: get_cached_sqlite_engine(synchronous_full=True))
         return await _wait_for_approval(args, engine, step, request=request, cancelled=cancellation)
     except Exception as exc:
         if dispatched:

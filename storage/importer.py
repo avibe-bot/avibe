@@ -343,7 +343,7 @@ def repair_sqlite_state(
                 backup_attempt = begin_sqlite_backup_validation(target_db)
             except OSError:
                 logger.warning("Could not track SQLite backup validation; retaining backups", exc_info=True)
-        engine = create_sqlite_engine(target_db)
+        engine = create_sqlite_engine(target_db, synchronous_full=True)
         report: MigrationImportReport | None = None
         try:
             backup_path: Path | None = None

@@ -3008,7 +3008,9 @@ def _sync_one_organization(
     skipped = 0
     ack_errors = 0
     changed_resource_kinds: set[str] = set()
-    engine = get_cached_sqlite_engine()
+    # Every applied ACL revision is ACKed to the control plane right after commit,
+    # so keep all organization ACL sync writes (Vault, Agent, Skill) on FULL.
+    engine = get_cached_sqlite_engine(synchronous_full=True)
     for raw_intent in intents:
         try:
             resource_kind, resource_id, revision, access_level, group_ids = _validated_intent_fields(raw_intent)
