@@ -565,8 +565,10 @@ test('settled-turn chips that arrive while the reader is still moving wait for r
     requestAnimationFrame(step);
   });
   await page.waitForTimeout(300);
-  // The reader's row, and how far they have scrolled by then; the recording starts without picking another.
-  await page.evaluate(() => window.__scrollLab.pinRef(0.4));
+  // The reader's row (the first that starts on screen: a chip landing below it is not above the reader, and
+  // moves what is under it by its height by design), and how far they have scrolled by then; the recording
+  // starts without picking another.
+  await page.evaluate(() => window.__scrollLab.pinRef(0));
   const { reference, movedBefore } = await page.evaluate(() => ({
     reference: window.__scrollLab.refTop(),
     movedBefore: (window as unknown as { fling: { moved: number } }).fling.moved,
