@@ -107,6 +107,10 @@ async def test_after_actions_preserve_execution_facts(tmp_path, hooks, name, act
     else:
         assert "original" not in str(result.content)
         assert result.is_error is (action != "replace")
+    if action == "block":
+        block = runner.status()["hooks"][hook]["last_block"]
+        assert block["tool"] == name and block["reason"] == "my policy"
+        assert result.content == (text("This result is unavailable."),) and "my policy" not in str(result)
     if action in {"invalid", "shape", "crash", "respond"}:
         assert runner.status()["hooks"][hook]["last_failure"]
 
