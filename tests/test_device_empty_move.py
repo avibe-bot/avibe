@@ -869,13 +869,17 @@ def test_copied_home_resumes_its_cut(tmp_path, monkeypatch, tagged_device_seed, 
     import subprocess
     import sys
     from pathlib import Path
+    from tests.fixtures.device_storage.released_health_days import seed_day
     from tests.test_device_health_release_compat import phone_env
 
     original, restored = tmp_path / 'original', tmp_path / 'restored'
     original.mkdir(mode=0o700)
     home = original / 'instance'
+    day = ''
     if kind == 'populated':
-        shutil.copytree(tagged_device_seed('pair'), home)
+        seed = tagged_device_seed('pair')
+        day = seed_day(seed)
+        shutil.copytree(seed, home)
     else:
         monkeypatch.setenv('AVIBE_HOME', str(home))
         V2Config.default().save()
@@ -889,7 +893,7 @@ from config.v2_config import V2Config
 from storage import device_cutover as cut
 from storage.importer import ensure_sqlite_state
 from vibe import device_cutover_handoff as handoff, runtime
-edge, kind, operation = sys.argv[1:]
+edge, kind, operation, day = sys.argv[1:]
 handoff.processes.psutil.pids = lambda: [os.getpid()]
 worker_lines = []
 if operation == 'move' and edge != 'paired':
@@ -962,13 +966,13 @@ try:
         if kind == 'empty': assert src.existing_store() is None
         else:
             with src.mobile_store().transaction(read_only=True) as db:
-                assert db.execute("SELECT item FROM health_days WHERE day='2026-11-17' AND metric='steps'").fetchone()
+                assert db.execute("SELECT item FROM health_days WHERE day=? AND metric='steps'", (day,)).fetchone()
 finally:
     if runtime.current_process_owns_service_instance():
         runtime.release_service_instance_lock()
 '''
     def start(root, operation):
-        return subprocess.run([sys.executable, '-B', '-c', code, edge, kind, operation],
+        return subprocess.run([sys.executable, '-B', '-c', code, edge, kind, operation, day],
                               env=phone_env(root), cwd=Path(__file__).resolve().parents[1], timeout=90).returncode
     assert start(original, 'move') == (0 if edge == 'paired' else 73)
     if edge == 'in-seal':  # power loss inside the seal's own transaction: SQLite must settle the leftover
