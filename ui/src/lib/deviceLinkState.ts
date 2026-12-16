@@ -330,11 +330,11 @@ export function observeBrowserVersionRestartHint(
   const store = currentProbeStore();
   const isObj = typeof body === 'object' && body !== null;
   if (isObj && store.appliedBrowserVersionPayloads.has(body)) return;
+  if (isObj) store.appliedBrowserVersionPayloads.add(body);
   if (seq !== undefined) {
     if (seq < store.browserVersionAppliedSeq) return;
     store.browserVersionAppliedSeq = seq;
   }
-  if (isObj) store.appliedBrowserVersionPayloads.add(body);
   if (options?.dropCache) store.browserVersionCacheDropper?.();
   options?.onApplied?.();
 
@@ -365,6 +365,7 @@ export async function refreshBrowserRestartHintFromVersion(
   onApplied?: () => void,
 ): Promise<void> {
   if (hasNativeDeviceLinkV1()) return;
+  clearBrowserHintRetry(currentProbeStore());
   const seq = beginBrowserVersionRead();
   const payload = await fetchBrowserVersionPayload(signal);
   if (signal?.aborted) return;

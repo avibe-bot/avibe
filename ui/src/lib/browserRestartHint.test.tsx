@@ -770,4 +770,113 @@ describe('browser tab restart notice from existing /api/version reads', () => {
     await flushTimersAndMicrotasks(60_000);
     expect(versionCalls()).toHaveLength(4);
   });
+
+  it('resets the not-known retry episode on controller-leg connect after an earlier schedule was spent, then clears on channel up', async () => {
+    const sources: FakeEventSource[] = [];
+    createWorkbenchEventSource.mockImplementation(() => {
+      const es = new FakeEventSource();
+      sources.push(es);
+      return es as unknown as EventSource;
+    });
+    const deleteReadCacheKey = vi.fn();
+    const transport = {
+      deleteReadCacheKey,
+      clearReadCacheMatching: vi.fn(),
+      clearSessionReadCache: vi.fn(),
+      getJson: vi.fn(),
+    } as unknown as ApiTransport;
+
+    const queue: Record<string, unknown>[] = [
+      // First episode: 3 re-reads all return (0, no hint) -> schedule spent, notice stays lit.
+      { current: '3.2.12', device_channel: 0 },
+      { current: '3.2.12', device_channel: 0 },
+      { current: '3.2.12', device_channel: 0 },
+      // Second episode (controller reconnect): initial refresh lands in start window (0, no hint),
+      // then first re-read at 2 s gets channel up (device_channel: 1) -> clears notice!
+      { current: '3.2.12', device_channel: 0 },
+      { current: '3.2.12', device_channel: 1 },
+    ];
+    let idx = 0;
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === '/api/version') return jsonResponse(queue[Math.min(idx++, queue.length - 1)]);
+      return jsonResponse({ ok: true });
+    });
+
+    const controller = createWorkbenchEventsController({
+      transport,
+      clearSessionDraftCaches: vi.fn(),
+      syncSessionDrafts: vi.fn(),
+    });
+    const disconnect = controller.connectWorkbenchEvents({});
+    sources[0].emit('connected', { sub_id: 1, interval_ms: 15_000 });
+    sources[0].emit('workbench.events.bridge.status', { type: 'workbench.events.bridge.status', data: { connected: true } });
+
+    // Lit notice spends all 3 re-reads during a long migration (stays lit).
+    setDeviceChannelRestartHint(RESTART_HINT);
+    observeBrowserVersionRestartHint({ current: '3.2.12', device_channel: 0 }, beginBrowserVersionRead());
+    await flushTimersAndMicrotasks(BACKOFF_DELAYS_MS[0] + BACKOFF_DELAYS_MS[1] + BACKOFF_DELAYS_MS[2]);
+    expect(versionCalls()).toHaveLength(3);
+    expect(getDeviceChannelRestartHint()).toEqual(RESTART_HINT);
+
+    // Controller disconnects during restart, then reconnects -> starts a NEW not-known episode.
+    sources[0].emit('workbench.events.bridge.status', { type: 'workbench.events.bridge.status', data: { connected: false } });
+    sources[0].emit('workbench.events.bridge.status', { type: 'workbench.events.bridge.status', data: { connected: true } });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    // Read #4 (controller-connect refresh): (0, no hint) -> stays lit and arms fresh retry #1 at 2 s.
+    expect(versionCalls()).toHaveLength(4);
+    expect(getDeviceChannelRestartHint()).toEqual(RESTART_HINT);
+
+    // Read #5 (first re-read of the new episode, at 2 s): device_channel: 1 -> clears notice and stops.
+    await flushTimersAndMicrotasks(BACKOFF_DELAYS_MS[0]);
+    expect(versionCalls()).toHaveLength(5);
+    expect(getDeviceChannelRestartHint()).toBeNull();
+
+    // Disconnect stream so the SSE heartbeat watchdog does not reconnect during the 60 s idle check;
+    // any still-armed backoff retry timer in deviceLinkState would still fire here.
+    disconnect();
+    await flushTimersAndMicrotasks(60_000);
+    expect(versionCalls()).toHaveLength(5);
+  });
+
+  it('rejects a shared stale cached promise joined by a newer caller (A=1 cached, B=2 uncached, C=3 joins A) so state stays B', async () => {
+    let api!: ReturnType<typeof useApi>;
+    function CaptureApi() {
+      const value = useApi();
+      React.useEffect(() => { api = value; }, [value]);
+      return null;
+    }
+
+    let resolveCachedA!: (res: Response) => void;
+    let callNum = 0;
+    apiFetch.mockImplementation((path: string) => {
+      if (path !== '/api/version') return Promise.resolve(jsonResponse({ ok: true }));
+      callNum += 1;
+      if (callNum === 1) {
+        return new Promise<Response>((resolve) => { resolveCachedA = resolve; });
+      }
+      return Promise.resolve(jsonResponse({ current: '3.2.12', device_channel: 1 }));
+    });
+
+    setDeviceChannelRestartHint(RESTART_HINT);
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+
+    // Caller A (seq=1, cached) starts network fetch #1 (will resolve late with stale hint).
+    const readA = api.getVersion();
+    // Caller B (seq=2, uncached) starts network fetch #2 (resolves immediately with device_channel: 1).
+    const readB = api.getVersion({ cache: false, background: true });
+    // Caller C (seq=3, cached) joins A's still-in-flight cached promise before B settles and drops the cache.
+    const readC = api.getVersion();
+    expect(versionCalls()).toHaveLength(2);
+
+    // B settles first: applies device_channel: 1 (clears notice) and drops cache.
+    await readB;
+    expect(getDeviceChannelRestartHint()).toBeNull();
+
+    // Now A's promise resolves with the stale hint: A (seq=1 < 2) rejects and records the object in the
+    // seen set BEFORE the sequence check, so C (seq=3, same object) also ignores it -> state stays B (cleared).
+    resolveCachedA(jsonResponse({ current: '3.2.12', device_channel: 0, hint: RESTART_HINT }));
+    const [payloadA, payloadC] = await Promise.all([readA, readC]);
+    expect(payloadC).toBe(payloadA);
+    expect(getDeviceChannelRestartHint()).toBeNull();
+  });
 });
