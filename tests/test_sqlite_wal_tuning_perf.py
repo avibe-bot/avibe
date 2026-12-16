@@ -409,6 +409,154 @@ def test_non_wal_fallback_never_sets_synchronous_normal_or_wal_autocheckpoint(
     finally:
         engine.dispose()
 
+    # With synchronous_full=True, PRAGMA synchronous = FULL is still executed explicitly even in DELETE mode.
+    full_traced_sql: list[str] = []
+    full_engine = sqlite_db.create_sqlite_engine(db_path, read_only=False, synchronous_full=True)
+
+    @event.listens_for(full_engine, "connect", insert=True)
+    def _trace_full(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(full_traced_sql.append)
+
+    try:
+        with full_engine.connect() as conn:
+            connect_sql = list(full_traced_sql)
+            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "delete"
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 1000
+    finally:
+        full_engine.dispose()
+
+    assert any("pragma synchronous = full" in stmt.lower() for stmt in connect_sql), connect_sql
+
+
+def test_raw_migration_open_existing_for_write_explicitly_sets_synchronous_full(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """storage.migrations._open_existing_for_write explicitly executes PRAGMA synchronous = FULL (unbound & bound)."""
+    from storage import migrations
+    from storage.registry_binding import RegistryBinding
+
+    db_path = tmp_path / "raw_mig.sqlite"
+    run_migrations(db_path)
+
+    traced_unbound: list[str] = []
+    traced_bound: list[str] = []
+    real_connect = sqlite3.connect
+
+    def _traced_connect(target_log: list[str]):
+        def _connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(target_log.append)
+            return conn
+        return _connect
+
+    monkeypatch.setattr(migrations.sqlite3, "connect", _traced_connect(traced_unbound))
+    with closing(migrations._open_existing_for_write(db_path, None)) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone() == (2,)
+    assert any("pragma synchronous = full" in stmt.lower() for stmt in traced_unbound), traced_unbound
+
+    binding = RegistryBinding(db_path)
+    monkeypatch.setattr(migrations.sqlite3, "connect", _traced_connect(traced_bound))
+    with closing(migrations._open_existing_for_write(db_path, binding)) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone() == (2,)
+    assert any("pragma synchronous = full" in stmt.lower() for stmt in traced_bound), traced_bound
+
+
+def test_scheduled_vault_sweeps_use_synchronous_full(tmp_path: Path, monkeypatch) -> None:
+    """Vault-only background sweeps in core.scheduled_tasks request synchronous_full=True."""
+    from core import scheduled_tasks
+
+    db_path = tmp_path / "vault_sweep.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    monkeypatch.setattr(scheduled_tasks.paths, "get_sqlite_state_path", lambda: db_path)
+    real_get_cached = sqlite_db.get_cached_sqlite_engine
+    observed_calls: list[dict[str, object]] = []
+
+    def _spy(*args, **kwargs):
+        observed_calls.append({"args": args, "kwargs": kwargs})
+        return real_get_cached(*args, **kwargs)
+
+    monkeypatch.setattr(scheduled_tasks, "get_cached_sqlite_engine", _spy)
+
+    try:
+        svc = object.__new__(scheduled_tasks.ScheduledTaskService)
+        svc._schedule_runtime_work_wake = lambda *_a, **_kw: None
+        svc._owns_service_instance = lambda: True
+
+        async def _run_sync(fn, *args):
+            return fn(*args)
+
+        svc._run_runtime_sync = _run_sync
+
+        svc._scan_vault_callback_work(limit=8, occupied=frozenset(), cursor=None)
+        asyncio.run(svc._drain_vault_callbacks())
+        assert svc._process_vault_callback_sync({"id": "vreq_missing"}) == "skipped"
+
+        assert len(observed_calls) == 3
+        assert all(call["kwargs"] == {"synchronous_full": True} for call in observed_calls), observed_calls
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
+
+def test_migration_lock_private_writers_and_json_import_use_synchronous_full(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Private migration-lock writers (settings/sessions/scope) and JSON import saves all commit on FULL (2)."""
+    import json
+
+    from storage.importer import ensure_sqlite_state
+    from storage.lock import MigrationFileLock, migration_lock_path_for
+    from storage.sessions_service import SQLiteSessionsService
+    from storage.settings_service import SQLiteSettingsService
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "vibe.sqlite"
+    # Seed minimal legacy JSON files so ensure_sqlite_state runs _write_parsed_state.
+    (state_dir / "settings.json").write_text(json.dumps({"channels": {}}), encoding="utf-8")
+    (state_dir / "sessions.json").write_text(json.dumps({"session_mappings": {}}), encoding="utf-8")
+
+    observed_sync_levels: list[tuple[str, int]] = []
+    real_settings_save = SQLiteSettingsService.save_state
+    real_sessions_save = SQLiteSessionsService.save_state
+
+    def _spy_settings_save(self, *args, **kwargs):
+        with self.engine.connect() as conn:
+            observed_sync_levels.append(("settings", int(conn.exec_driver_sql("PRAGMA synchronous").scalar_one())))
+        return real_settings_save(self, *args, **kwargs)
+
+    def _spy_sessions_save(self, *args, **kwargs):
+        with self.engine.connect() as conn:
+            observed_sync_levels.append(("sessions", int(conn.exec_driver_sql("PRAGMA synchronous").scalar_one())))
+        return real_sessions_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(SQLiteSettingsService, "save_state", _spy_settings_save)
+    monkeypatch.setattr(SQLiteSessionsService, "save_state", _spy_sessions_save)
+    sqlite_db.dispose_cached_sqlite_engines()
+
+    try:
+        report = ensure_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform="slack")
+        assert report.imported is True
+        assert observed_sync_levels == [("settings", 2), ("sessions", 2)]
+
+        # Under an active migration lock, sqlite_engine_scope also opens private writable engines on FULL (2).
+        with MigrationFileLock(migration_lock_path_for(db_path), timeout_seconds=5.0):
+            with sqlite_db.sqlite_engine_scope(db_path) as scoped_rw:
+                with scoped_rw.connect() as conn:
+                    assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            with sqlite_db.sqlite_engine_scope(db_path, read_only=True) as scoped_ro:
+                with scoped_ro.connect() as conn:
+                    assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+            with pytest.raises(ValueError, match="Read-only SQLite engines cannot set synchronous_full=True"):
+                with sqlite_db.sqlite_engine_scope(db_path, read_only=True, synchronous_full=True):
+                    pass
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines()
+
 
 def test_explicit_caller_wal_autocheckpoint_zero_override_is_preserved(tmp_path: Path) -> None:
     """Callers can still override PRAGMA wal_autocheckpoint = 0 on a connection for snapshot/backup flows."""

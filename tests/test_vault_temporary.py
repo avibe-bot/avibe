@@ -28,7 +28,7 @@ def vault(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_vault_engine", lambda: engine)
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **_: None)
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda **_: None)
-    monkeypatch.setattr(scheduled_tasks, "get_cached_sqlite_engine", lambda *_: engine)
+    monkeypatch.setattr(scheduled_tasks, "get_cached_sqlite_engine", lambda *_a, **_kw: engine)
     monkeypatch.setattr(scheduled_tasks.paths, "get_sqlite_state_path", lambda: path)
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_requester")
     yield engine
@@ -398,7 +398,7 @@ def test_restart_sweeps_only_overdue_rows_and_sweep_failure_does_not_block_callb
     secret = _request_and_save(vault)
     expiry = datetime.fromisoformat(secret["expires_at"])
     restarted = create_sqlite_engine(Path(vault.url.database))
-    monkeypatch.setattr(scheduled_tasks, "get_cached_sqlite_engine", lambda *_: restarted)
+    monkeypatch.setattr(scheduled_tasks, "get_cached_sqlite_engine", lambda *_a, **_kw: restarted)
     try:
         _clock(monkeypatch, expiry - timedelta(seconds=1))
         _startup_scan()

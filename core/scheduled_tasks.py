@@ -4783,8 +4783,8 @@ class ScheduledTaskService:
         from storage import vault_service
 
         # Runs every tick, so use the process-local cached engine (never dispose it) rather than
-        # allocating a fresh engine per sweep.
-        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        # allocating a fresh engine per sweep. Vault-only sweeps stay on FULL durability.
+        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
 
         def load_pending() -> list[dict[str, Any]]:
             self._sweep_temporary_vault_secrets(engine)
@@ -4827,7 +4827,7 @@ class ScheduledTaskService:
     ) -> tuple[list[RuntimeWorkItem], bool]:
         from storage import vault_service
 
-        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
         # The existing runtime-work supervisor scans on startup and on its
         # reconciliation tick, off the controller loop. Keep failures isolated
         # from request expiry and callback recovery.
@@ -4886,7 +4886,7 @@ class ScheduledTaskService:
         request_id = str(row.get("id") or "")
         if not request_id:
             return "skipped"
-        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
         try:
             # Decide on the CURRENT row, never the scan snapshot: a waiter may have armed,
             # completed, or died since the scan, and only this decision can see that.

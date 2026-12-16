@@ -865,10 +865,17 @@ def _open_existing_for_write(
     path: Path, binding: RegistryBinding | None, *, allow_create: bool = False
 ) -> sqlite3.Connection:
     if binding is not None:
-        return binding.open_writer(sqlite3.connect, allow_create=allow_create)
-    if allow_create:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(path)
+        conn = binding.open_writer(sqlite3.connect, allow_create=allow_create)
+    else:
+        if allow_create:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA synchronous = FULL")
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def _configure_fresh_empty_database(

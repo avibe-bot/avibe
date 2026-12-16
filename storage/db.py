@@ -238,14 +238,15 @@ def _create_sqlite_engine(
                     if set_mode_row is not None and set_mode_row[0] is not None
                     else ""
                 )
+            if synchronous_full:
+                # Vault, migration, import, and repair paths explicitly enforce FULL (2)
+                # regardless of journal mode rather than relying on build defaults.
+                cursor.execute("PRAGMA synchronous = FULL")
+            elif journal_mode == "wal":
+                # General WAL runtime writes use NORMAL (1) so routine commits skip
+                # per-commit fsync while remaining crash-safe; non-WAL DBs stay FULL.
+                cursor.execute("PRAGMA synchronous = NORMAL")
             if journal_mode == "wal":
-                # Graded WAL durability: explicit FULL (2) for Vault/migrations/imports,
-                # NORMAL (1) for general runtime writes. Non-WAL DBs stay at SQLite FULL.
-                cursor.execute(
-                    "PRAGMA synchronous = FULL"
-                    if synchronous_full
-                    else "PRAGMA synchronous = NORMAL"
-                )
                 cursor.execute(f"PRAGMA wal_autocheckpoint = {SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
             cursor.execute(f"PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         cursor.execute("PRAGMA foreign_keys = ON")
@@ -360,7 +361,14 @@ def get_cached_sqlite_engine(
         engine = _cached_engines.get(key)
         if engine is None:
             if bound:
-                binding = RegistryBinding(original)
+                other_key = (original, False, True, False, not synchronous_full)
+                binding = _cached_bindings.get(other_key)
+                if binding is not None:
+                    # Share one checked RegistryBinding across NORMAL and FULL writer
+                    # pools so an alias/inode swap raises instead of splitting databases.
+                    binding.check()
+                else:
+                    binding = RegistryBinding(original)
                 engine = _create_sqlite_engine(
                     original,
                     read_only=False,
@@ -390,12 +398,15 @@ def sqlite_engine_scope(
     Outside a migration lock, yields ``get_cached_sqlite_engine(...)`` without
     disposing the shared pool on exit. While the calling thread holds the
     migration lock for ``db_path``, yields a private ``create_sqlite_engine(...)``
-    and disposes it in ``finally`` so bootstrap/repair flows leave no cached
-    handles or ``RegistryBinding`` behind.
+    (with ``synchronous_full=not read_only`` so migration/import writes stay on
+    ``FULL``) and disposes it in ``finally`` so bootstrap/repair flows leave no
+    cached handles or ``RegistryBinding`` behind.
     """
+    if read_only and synchronous_full:
+        raise ValueError("Read-only SQLite engines cannot set synchronous_full=True")
     owns_engine = is_migration_lock_held_by_current_thread(db_path)
     engine = (
-        create_sqlite_engine(db_path, read_only=read_only, synchronous_full=synchronous_full)
+        create_sqlite_engine(db_path, read_only=read_only, synchronous_full=not read_only)
         if owns_engine
         else get_cached_sqlite_engine(db_path, read_only=read_only, synchronous_full=synchronous_full)
     )
