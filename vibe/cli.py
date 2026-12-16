@@ -17569,22 +17569,22 @@ def build_parser():
     data_query_parser = data_subparsers.add_parser(
         "query",
         help="Run one read-only SQL query",
-        description="Run one guarded read-only SQL query against the local SQLite state database.",
+        description="Run one guarded read-only SQL query against local SQLite state.",
         epilog=(
             "History and diagnostics (raw tables stay queryable):\n"
             "  digests(session_id, title, agent_name, last_active_at, parent_session_id, digest_at, mind, memo, now, text)\n"
-            "    what each Session is about and where it stands: a Vibey Session's latest checkpoint memory\n"
-            "    (mind, memo, now; text holds all three), else its first input and latest reply\n"
+            "    Session summary: latest Vibey checkpoint (mind, memo, now; text holds all three), else first input and latest reply\n"
             "  sessions(session_id, title, agent_name, backend, model, status, workdir, created_at, last_active_at, parent_session_id)\n"
             "  transcript(session_id, at, role, kind, text, turn_id, message_id)   role: user, agent, harness\n"
             "  turns(session_id, turn_id, started_at, ended_at, outcome, input, reply)\n"
-            "  cache_requests: Vibey cache classification, TTL writes and current-list valuation (Member access).\n"
-            "  tool_calls: Vibey calls + legacy traces; identity and status (Member access).\n"
-            "excerpt(text, 'term'[, width]) shows the text around a match; REGEXP takes a Python pattern.\n"
+            "  cache_requests: Vibey cache classification, TTL writes, current-list valuation (Member).\n"
+            "  tool_calls: Vibey calls + legacy traces (Member). Open turn: pending = queued or running;\n"
+            "    started_at falls back to row created_at until the result commits.\n"
+            "excerpt(text, 'term'[, width]) shows text around a match; REGEXP takes a Python pattern.\n"
             "  vibe data query --sql \"select session_id, title, excerpt(text, 'tax') from digests where text like '%tax%' order by last_active_at desc\" --format text\n"
             "  vibe data query --sql \"select session_id, at, excerpt(text, 'watch list') from transcript where text like '%watch list%' order by at desc\" --format text\n"
             "  vibe data query --sql \"select started_at, input, reply from turns where session_id = 'ses...' order by started_at\" --format text\n"
-            "Discover the schema before guessing names:\n"
+            "Discover schema before guessing:\n"
             "  vibe data query --sql \"select group_concat(name, ', ') as tables from pragma_table_list where schema = 'main'\"\n"
             f"Only schema PRAGMAs run: {', '.join(sorted(SCHEMA_PRAGMAS))}. "
             "Tasks and Watches are rows of run_definitions."
@@ -17599,7 +17599,7 @@ def build_parser():
         "--format",
         choices=("json", "text"),
         default="json",
-        help="json (default) prints the JSON envelope; text prints each row as a record with values verbatim.",
+        help="json (default) prints JSON envelope; text prints each row verbatim.",
     )
     data_query_parser.add_argument(
         "--max-chars",
