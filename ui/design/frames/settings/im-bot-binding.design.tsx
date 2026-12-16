@@ -9,7 +9,7 @@ import type { ReactNode } from 'react';
 import { TelegramTopicList } from '@/components/steps/TelegramTopicList';
 
 import { frames, type FrameSpec } from '../../frame';
-import { BindPanel, botMeta, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
+import { BindPanel, botMeta, dmSentence, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const orange: BindBot = { handle: 'main', name: '阿橙', role: '你的第一个伙伴', avatar: { kind: 'emoji', emoji: '🍊', hue: 30 } };
@@ -28,6 +28,14 @@ const rest: GroupRow[] = [
 
 const groups = (meta: ReactNode, body: ReactNode, phone = false) =>
   settingsPage('platforms/groups', <GroupsPage phone={phone} rows={[{ id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta, body }, ...rest]} />);
+
+/** release-notes, just switched on by the owner, open below its switch. */
+const justEnabled = (body: ReactNode) =>
+  settingsPage('platforms/groups', <GroupsPage rows={[
+    { id: 'C07RELEASE', name: 'release-notes', platform: 'slack', enabled: true, meta: botMeta(orange), body },
+    ...rest.slice(0, 3),
+    { id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta: 'vibey' },
+  ]} />);
 
 const route = '/settings/platforms/groups';
 const fixtures = settingsFixtures();
@@ -48,6 +56,17 @@ const designFrames: FrameSpec[] = frames([
   { ...D, name: 'groups-bot-s', title: '群组 · 已绑定伙伴 · 提示句：短', render: withBot('s') },
   { ...D, name: 'groups-bot-m', title: '群组 · 已绑定伙伴 · 提示句：中', render: withBot('m') },
   { ...D, name: 'groups-bot-m-open', title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：提示句跟着变', render: withBot('m', false) },
+  // 2b. The owner's default (12-16 12:00, 「新群默认绑伙伴」): a group the owner enables in Web settings is bound to
+  //     the main Bot, with 仅绑定用户 on in the same write. Nothing marks it as a default: the choice says it.
+  //     A group enabled any other way keeps today's default Agent; groups already enabled are untouched.
+  {
+    ...D, name: 'groups-just-enabled', title: '群组 · 所有者刚启用一个群：默认绑到主伙伴，「仅绑定用户」同时打开',
+    render: justEnabled(<BindPanel target="bot" bot={orange} requireBind bindTurnedOn length="m" />),
+  },
+  {
+    ...D, name: 'groups-just-enabled-member', title: '群组 · 同一个刚启用的群，成员（非所有者）看到的：整块锁住',
+    render: justEnabled(<BindPanel target="bot" bot={orange} member requireBind length="m" />),
+  },
   // 3. The Agent side: as today, the choice moved to the top.
   {
     ...D, name: 'groups-agent', title: '群组 · 绑定到 Agent：和今天一样，只是「绑定到」放在最上面',
@@ -116,9 +135,25 @@ const designFrames: FrameSpec[] = frames([
       <UsersPage rows={[
         {
           id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: botMeta(orange),
-          body: <BindPanel target="bot" bot={orange} room={false} sentence="Alex Liu 的私聊会进阿橙的同一个对话；他标为管理员，会被当作你本人。" />,
+          body: <BindPanel target="bot" bot={orange} room={false} sentence={dmSentence('Alex Liu', '阿橙', true)} />,
         },
         { id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: 'reviewer/claude-opus-5-5 · 高' },
+        { id: '319204857761', name: 'Sara Chen', initials: 'SC', platform: 'discord', meta: 'opencode/openai/gpt-5.6-sol' },
+      ]} />
+    )),
+  },
+  // 8b. A DM user who is not an admin, just bound (owner, 12-16 12:01, 「私聊也默认绑伙伴」): routed to the main
+  //     Bot by default; the sentence says what the Bot does for this one person (clause A, for one).
+  {
+    ...D, name: 'dm-just-bound', title: '私聊 · 刚绑定的一位用户（不是管理员）：默认绑到主伙伴',
+    route: '/settings/platforms/users',
+    render: settingsPage('platforms/users', (
+      <UsersPage rows={[
+        {
+          id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: botMeta(orange),
+          body: <BindPanel target="bot" bot={orange} room={false} sentence={dmSentence('Marc Lin', '阿橙', false)} />,
+        },
+        { id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: 'vibey' },
         { id: '319204857761', name: 'Sara Chen', initials: 'SC', platform: 'discord', meta: 'opencode/openai/gpt-5.6-sol' },
       ]} />
     )),

@@ -41,6 +41,13 @@ function TargetSwitch({ target, readOnly, botLocked }: { target: 'bot' | 'agent'
 /** The owner's choice (12-16, 「IM 选 A」): what the Bot does for the other people in a room. */
 export const CLAUSE_A = '对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。';
 
+/** A bound DM user's sentence: one person, so whether that person counts as you, without a pronoun. */
+export function dmSentence(user: string, bot: string, admin: boolean) {
+  return admin
+    ? `${user} 的私聊会进${bot}的同一个对话；这位管理员会被当作你本人。`
+    : `${user} 的私聊会进${bot}的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。`;
+}
+
 /** The sentence at the binding, true under the room's own switches: who reaches the Bot, then who counts as you. */
 export function bindSentence(o: { length: 's' | 'm'; bot: string; place?: string; bind: boolean; mention: boolean }) {
   const { length, bot, place = '这个群', bind, mention } = o;
