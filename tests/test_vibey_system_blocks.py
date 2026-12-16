@@ -128,7 +128,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 @pytest.mark.parametrize("case,digest", [
     ("web", "2b804921134bc818a550a72579a0bc26ae1c4fd559f66fe684125c7ae2515b5d"),
     # Permanent Bot Sessions now include the room-addressed reply tool and its prompt rule.
-    ("main", "59f26bc05dae6a03d38447c389475aa33e6739fe8c57d987969cf60ac7f9ed30"),
+    ("main", "a0b219813b4ad769e0d3b51f512762864b8f5369e197cc475300d1b153d0925f"),
     ("truncated", "b8c868d2a6518dd1804da36e082f951b46cdc80c7b25580e208c095bd7777045"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
