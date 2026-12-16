@@ -136,6 +136,7 @@ def _reserve_delivery(
     text: str,
     priority: str = "p1",
     state: str = "reserved",
+    native_message_id: str | None = None,
 ) -> dict:
     with engine.begin() as conn:
         delivery_id = delivery_store.new_delivery_id()
@@ -153,6 +154,7 @@ def _reserve_delivery(
                 source="user",
                 message_type="user",
                 text=text,
+                native_message_id=native_message_id,
             ),
             dispatch_text=text,
             history_event={"kind": "reserve", "priority": priority, "state": state},
@@ -2280,5 +2282,216 @@ def test_wake_launch_sqlite_error_preserves_committed_turn_receipt_and_schedules
     assert admit_res.turn_id != retired_turn_id
     assert ("queue.updated", {"session_id": session_id}) not in published
     assert (RuntimeWorkLane.SESSION_DELIVERIES, 1.0) in scheduled_rechecks
+
+
+@pytest.mark.parametrize("mode", ["p3", "p1"])
+def test_wake_starting_older_separate_segment_never_fabricates_turn_id_on_reload_failure(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """When post-compensation wake launches an older separate FIFO segment (T_old) leaving
+    the new Delivery still queued, a transient failure on the final reload must NOT fabricate
+    a claimed receipt carrying T_old: return queued with turn_id=None and emit queue.updated."""
+    from sqlalchemy.exc import OperationalError
+
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_older_seg_reload_fail_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    older_head = _reserve_delivery(
+        engine,
+        session_id=session_id,
+        scope_id=None,
+        text="older separate segment",
+        priority="p3",
+        state="queued",
+        native_message_id="nat_older_head_1",
+    )
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+    current_identity = [identity]
+    ctrl.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda *_args, **_kwargs: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    def _fail_reload(*_args, **_kwargs):
+        raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(manager, "_committed_delivery_result", _fail_reload)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+    paused_once = False
+
+    def _paused_claim(*args, **kwargs):
+        nonlocal paused_once
+        result = real_claim(*args, **kwargs)
+        if not paused_once:
+            paused_once = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        req = DeliveryRequest(
+            session_id=session_id,
+            priority=mode,
+            content=f"newer {mode} input",
+            native_message_id=f"nat_newer_{mode}",
+        )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        assert registry.retire_if_current(identity, lambda: True) is True
+        current_identity[0] = None
+        release.set()
+        return await asyncio.wait_for(admit_task, timeout=2.0)
+
+    loop_writers._totals.clear()
+    admit_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, (
+        f"Unexpected loop writes during older-segment wake reload failure ({mode}): {loop_writers._totals}"
+    )
+    assert len(started_turns) == 1
+    older_turn_id = started_turns[0]
+    assert admit_res.delivery_id != older_head["id"]
+    assert admit_res.state == "queued"
+    assert admit_res.turn_id is None
+    assert admit_res.turn_id != older_turn_id
+    assert admit_res.queue_update_published is True
+    assert published.count(("queue.updated", {"session_id": session_id})) == 1
+    with engine.connect() as conn:
+        older_row = delivery_store.get_delivery(conn, str(older_head["id"]))
+        newer_row = delivery_store.get_delivery(conn, str(admit_res.delivery_id))
+    assert older_row is not None and older_row["state"] == "claimed" and older_row["turn_id"] == older_turn_id
+    assert newer_row is not None and newer_row["state"] == "queued" and newer_row["turn_id"] is None
+
+
+@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+def test_failed_compensation_recovery_reload_error_preserves_launched_turn_receipt(
+    isolated_admit_census,
+    monkeypatch,
+    mode: str,
+) -> None:
+    """After failed compensation followed by successful off-loop idle recovery, a transient
+    store error on the post-launch reload must NOT escape after the Turn already launched:
+    return the durable claimed + turn_id receipt cleanly with zero controller-loop writes."""
+    from sqlalchemy.exc import OperationalError
+
+    tmp_path, engine = isolated_admit_census
+    session_id = f"ses_rec_reload_fail_{mode}"
+    _seed_session(engine, session_id, backend="codex", workdir=str(tmp_path))
+
+    ctrl = _minimal_controller()
+    manager, registry, identity = _make_manager(ctrl, backend="codex", with_activation=True)
+    assert registry is not None and identity is not None
+    current_identity = [identity]
+    ctrl.agent_service.runtime_activation_identity_for_session_binding = (
+        lambda *_args, **_kwargs: RuntimeActivationResolution(
+            authoritative=True,
+            identity=current_identity[0],
+        )
+    )
+
+    started_turns: list[str] = []
+
+    async def _fake_start(turn_id: str, *, context=None, **_kwargs) -> bool:
+        started_turns.append(turn_id)
+        return True
+
+    monkeypatch.setattr(manager, "_start_persisted_turn", _fake_start)
+
+    def _fail_compensation_write(*_args, **_kwargs):
+        raise OperationalError("UPDATE", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(manager, "_write_terminal_snapshot", _fail_compensation_write)
+
+    def _fail_reload(*_args, **_kwargs):
+        raise OperationalError("SELECT", {}, Exception("database is locked"))
+
+    monkeypatch.setattr(manager, "_committed_delivery_result", _fail_reload)
+
+    published: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        "core.inbox_events.bus.publish",
+        lambda name, payload: published.append((name, dict(payload or {}))),
+    )
+
+    queued_id: str | None = None
+    if mode == "promote_fifo":
+        queued_row = _reserve_delivery(
+            engine,
+            session_id=session_id,
+            scope_id=None,
+            text="queued for rec reload fail",
+            priority="p3",
+            state="queued",
+        )
+        queued_id = str(queued_row["id"])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = manager._claim_start_batch
+
+    def _paused_claim(*args, **kwargs):
+        result = real_claim(*args, **kwargs)
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
+
+    async def _exercise():
+        if mode == "p1":
+            req = DeliveryRequest(session_id=session_id, priority="p1", content="rec reload fail p1")
+        elif mode == "p3":
+            req = DeliveryRequest(session_id=session_id, priority="p3", content="rec reload fail p3")
+        else:
+            req = DeliveryRequest(
+                session_id=session_id,
+                priority="p1",
+                content=None,
+                expected_delivery_id=queued_id,
+            )
+        admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
+        await asyncio.to_thread(entered.wait, 2.0)
+        assert registry.retire_if_current(identity, lambda: True) is True
+        current_identity[0] = None
+        release.set()
+        return await asyncio.wait_for(admit_task, timeout=2.0)
+
+    loop_writers._totals.clear()
+    admit_res = asyncio.run(_exercise())
+
+    assert loop_writers._totals == {}, (
+        f"Unexpected loop writes during post-recovery reload error ({mode}): {loop_writers._totals}"
+    )
+    assert len(started_turns) == 1
+    assert admit_res.state == "claimed"
+    assert admit_res.turn_id == started_turns[0]
+    assert ("queue.updated", {"session_id": session_id}) not in published
 
 

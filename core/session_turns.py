@@ -674,6 +674,15 @@ class _StartCompensationOutcome:
 _NO_START_COMPENSATION = _StartCompensationOutcome()
 
 
+@dataclass(frozen=True)
+class _WakeDeliveryOutcome:
+    turn_id: str | None = None
+    claimed_delivery_ids: frozenset[str] = field(default_factory=frozenset)
+
+
+_NO_WAKE_OUTCOME = _WakeDeliveryOutcome()
+
+
 def _delivery_still_claimed_for_turn(
     delivery: dict[str, Any] | None,
     turn_id: str | None,
@@ -2492,10 +2501,11 @@ class SessionTurnManager:
         shutdown_fenced: bool = False,
         expected_head_id: str | None = None,
         expected_head_version: int | None = None,
-    ) -> str | None:
+    ) -> _WakeDeliveryOutcome:
         """Best-effort off-loop wake for a freshly requeued FIFO head after idle-cleanup retirement.
 
-        Returns the launched Turn ID when a fresh Turn started, or None otherwise.
+        Returns ``_WakeDeliveryOutcome`` with the launched Turn ID and exact set of
+        claimed Delivery IDs when a fresh Turn started, or ``_NO_WAKE_OUTCOME`` otherwise.
         Never blocks the controller loop on SQLite I/O and never lets transient
         SQLite/store errors from the optional wake discard the caller's already-durable
         compensated Delivery receipt.
@@ -2504,16 +2514,17 @@ class SessionTurnManager:
 
         await self._join_session_native_start(session_id)
         if self._defer_for_pending_terminal(session_id):
-            return None
+            return _NO_WAKE_OUTCOME
         if shutdown_fenced or getattr(self, "_shutting_down", False):
-            return None
+            return _NO_WAKE_OUTCOME
         if backend in self._draining_backends:
             self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
-            return None
+            return _NO_WAKE_OUTCOME
         if session_id in self._resetting_conversations:
-            return None
+            return _NO_WAKE_OUTCOME
 
         wake_turn_id: str | None = None
+        wake_claimed_ids: frozenset[str] = frozenset()
         wake_comp_failed = False
         wake_store_failed = False
         cancelled = False
@@ -2532,16 +2543,16 @@ class SessionTurnManager:
             inflight_map[session_id] = inflight
             try:
                 if self._defer_for_pending_terminal(session_id):
-                    return None
+                    return _NO_WAKE_OUTCOME
                 if backend in self._draining_backends:
                     self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
-                    return None
+                    return _NO_WAKE_OUTCOME
                 if (
                     session_id in self._resetting_conversations
                     or getattr(self, "_shutting_down", False)
                     or inflight.shutdown_fenced
                 ):
-                    return None
+                    return _NO_WAKE_OUTCOME
                 try:
                     start_owner, activation_registry = await self._resolve_off_loop_start_owner(
                         session_id,
@@ -2562,16 +2573,16 @@ class SessionTurnManager:
                         for drain_backend in {backend, effective_backend}:
                             if drain_backend in self._draining_backends:
                                 self._deferred_restart_sessions.setdefault(drain_backend, set()).add(session_id)
-                        return None
+                        return _NO_WAKE_OUTCOME
                     if (
                         not start_owner.admitted
                         or session_id in self._resetting_conversations
                         or getattr(self, "_shutting_down", False)
                         or inflight.shutdown_fenced
                     ):
-                        return None
+                        return _NO_WAKE_OUTCOME
 
-                    def _wake_tx() -> tuple[str | None, bool]:
+                    def _wake_tx() -> tuple[str | None, frozenset[str], bool]:
                         owner = start_owner
                         if (
                             session_id in self._resetting_conversations
@@ -2585,7 +2596,7 @@ class SessionTurnManager:
                                 and not activation_registry.is_current(owner.identity)
                             )
                         ):
-                            return None, False
+                            return None, frozenset(), False
                         with self._sqlite_engine().connect() as conn:
                             head = (
                                 delivery_store.claimable_fifo_head(conn, session_id)
@@ -2594,13 +2605,14 @@ class SessionTurnManager:
                             )
                             claimable = head is not None and not delivery_store.requires_explicit_start_retry(head)
                         if not claimable:
-                            return None, False
+                            return None, frozenset(), False
                         tx_turn_id: str | None = None
+                        tx_claimed_ids: frozenset[str] = frozenset()
                         with self._sqlite_engine().begin() as conn:
                             reserve_write_lock(conn)
                             locked_head = delivery_store.claimable_fifo_head(conn, session_id)
                             if locked_head is None or delivery_store.requires_explicit_start_retry(locked_head):
-                                return None, False
+                                return None, frozenset(), False
                             tx_turn_id = self._claim_fifo_batch_in_transaction(
                                 conn,
                                 owner=owner,
@@ -2609,6 +2621,11 @@ class SessionTurnManager:
                                 expected_head_id=expected_head_id,
                                 expected_head_version=expected_head_version,
                             )
+                            if tx_turn_id:
+                                tx_claimed_ids = frozenset(
+                                    str(row["id"])
+                                    for row in delivery_store.initial_deliveries_for_turn(conn, tx_turn_id)
+                                )
                         if tx_turn_id:
                             fenced_during_commit, _ = self._admission_fence_state(
                                 session_id,
@@ -2619,15 +2636,15 @@ class SessionTurnManager:
                             )
                             if fenced_during_commit or backend in self._draining_backends:
                                 if self._compensate_retired_start_claim(tx_turn_id):
-                                    return None, False
-                                return tx_turn_id, True
-                        return tx_turn_id, False
+                                    return None, frozenset(), False
+                                return tx_turn_id, tx_claimed_ids, True
+                        return tx_turn_id, tx_claimed_ids, False
 
                     step, cancelled = await land_step(self._run_off_loop(_wake_tx))
                     if cancelled and (step.cancelled() or step.exception() is not None):
                         answer_caught_cancellation(step)
                     try:
-                        wake_turn_id, wake_comp_failed = step.result()
+                        wake_turn_id, wake_claimed_ids, wake_comp_failed = step.result()
                     except Exception:
                         logger.warning(
                             "Optional post-compensation wake transaction failed for Session=%s; "
@@ -2636,6 +2653,7 @@ class SessionTurnManager:
                             exc_info=True,
                         )
                         wake_turn_id = None
+                        wake_claimed_ids = frozenset()
                         wake_comp_failed = False
                         wake_store_failed = True
                     if wake_turn_id and not wake_comp_failed:
@@ -2664,6 +2682,7 @@ class SessionTurnManager:
                                 comp_ok = False
                             if comp_ok:
                                 wake_turn_id = None
+                                wake_claimed_ids = frozenset()
                             else:
                                 wake_comp_failed = True
             finally:
@@ -2685,9 +2704,9 @@ class SessionTurnManager:
                 or shutdown_fenced
             ):
                 self._schedule_delivery_recovery_recheck()
-            return None
+            return _NO_WAKE_OUTCOME
         if not wake_turn_id:
-            return None
+            return _NO_WAKE_OUTCOME
         try:
             started = await self._start_persisted_turn(wake_turn_id, read_owner_off_loop=True)
         except Exception:
@@ -2706,10 +2725,13 @@ class SessionTurnManager:
                 or shutdown_fenced
             ):
                 self._schedule_delivery_recovery_recheck()
-            return None
+            return _NO_WAKE_OUTCOME
         if started:
-            return wake_turn_id
-        return None
+            return _WakeDeliveryOutcome(
+                turn_id=wake_turn_id,
+                claimed_delivery_ids=wake_claimed_ids,
+            )
+        return _NO_WAKE_OUTCOME
 
     async def _recover_uncompensated_retired_generation_start(
         self,
@@ -2765,13 +2787,12 @@ class SessionTurnManager:
         if inflight.shutdown_fenced or getattr(self, "_shutting_down", False):
             return False
         if owner is None:
-            return bool(
-                await self._wake_retired_generation_delivery_off_loop(
-                    session_id,
-                    backend,
-                    shutdown_fenced=inflight.shutdown_fenced,
-                )
+            wake_outcome = await self._wake_retired_generation_delivery_off_loop(
+                session_id,
+                backend,
+                shutdown_fenced=inflight.shutdown_fenced,
             )
+            return bool(wake_outcome.turn_id)
         if owner["state"] == "starting":
             try:
                 return await self._start_persisted_turn(str(owner["id"]), read_owner_off_loop=True)
@@ -4516,14 +4537,13 @@ class SessionTurnManager:
                 backend,
                 inflight,
             ):
-                return await self._run_off_loop(
-                    partial(
-                        self._committed_delivery_result,
-                        str(delivery["id"]),
-                        attempted_turn_id=turn_id if not retry_denial else None,
-                        reason=retry_denial,
-                    )
+                live_result = await self._reload_committed_delivery_result_off_loop(
+                    str(delivery["id"]),
+                    attempted_turn_id=turn_id if not retry_denial else None,
+                    reason=retry_denial,
                 )
+                if live_result is not None:
+                    return live_result
             return DeliveryResult(
                 str(delivery["id"]),
                 str(delivery.get("message_id") or "") or None,
@@ -4537,7 +4557,7 @@ class SessionTurnManager:
                 and comp_outcome.retired_generation_only
                 and not request.admission_only
             ):
-                woke_turn_id = await self._wake_retired_generation_delivery_off_loop(
+                wake_outcome = await self._wake_retired_generation_delivery_off_loop(
                     request.session_id,
                     backend,
                     shutdown_fenced=inflight.shutdown_fenced,
@@ -4546,21 +4566,19 @@ class SessionTurnManager:
                     str(delivery["id"]),
                     reason=retry_denial,
                 )
-                if woke_turn_id:
-                    if live_result is not None:
-                        return live_result
-                    return DeliveryResult(
-                        str(delivery["id"]),
-                        str(delivery.get("message_id") or "") or None,
-                        str(delivery["state"]) if retry_denial else "claimed",
-                        None if retry_denial else woke_turn_id,
-                        reason=retry_denial,
-                    )
                 if live_result is not None:
                     if live_result.state in ENQUEUED_SUBMISSION_STATES:
                         self._publish_queue_update(request.session_id)
                         return replace(live_result, queue_update_published=True)
                     return live_result
+                if wake_outcome.turn_id and str(delivery["id"]) in wake_outcome.claimed_delivery_ids:
+                    return DeliveryResult(
+                        str(delivery["id"]),
+                        str(delivery.get("message_id") or "") or None,
+                        str(delivery["state"]) if retry_denial else "claimed",
+                        None if retry_denial else wake_outcome.turn_id,
+                        reason=retry_denial,
+                    )
             self._publish_queue_update(request.session_id)
             if cancelled:
                 rearm_caught_cancellation()
@@ -4576,9 +4594,18 @@ class SessionTurnManager:
             rearm_caught_cancellation()
         if turn_id:
             await self._start_persisted_turn(turn_id, context=start_context)
-            return self._committed_delivery_result(
+            live_result = await self._reload_committed_delivery_result_off_loop(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id if not retry_denial else None,
+                reason=retry_denial,
+            )
+            if live_result is not None:
+                return live_result
+            return DeliveryResult(
+                str(delivery["id"]),
+                str(delivery.get("message_id") or "") or None,
+                str(delivery["state"]),
+                delivery_turn_id,
                 reason=retry_denial,
             )
         return DeliveryResult(
@@ -4935,13 +4962,12 @@ class SessionTurnManager:
                 backend,
                 inflight,
             ):
-                return await self._run_off_loop(
-                    partial(
-                        self._committed_delivery_result,
-                        str(delivery["id"]),
-                        attempted_turn_id=turn_id,
-                    )
+                live_result = await self._reload_committed_delivery_result_off_loop(
+                    str(delivery["id"]),
+                    attempted_turn_id=turn_id,
                 )
+                if live_result is not None:
+                    return live_result
             return DeliveryResult(
                 str(delivery["id"]),
                 str(delivery.get("message_id") or "") or None,
@@ -4950,7 +4976,7 @@ class SessionTurnManager:
             )
         if comp_outcome.compensated:
             if not cancelled and comp_outcome.retired_generation_only:
-                woke_turn_id = await self._wake_retired_generation_delivery_off_loop(
+                wake_outcome = await self._wake_retired_generation_delivery_off_loop(
                     request.session_id,
                     backend,
                     shutdown_fenced=inflight.shutdown_fenced,
@@ -4958,20 +4984,18 @@ class SessionTurnManager:
                 live_result = await self._reload_committed_delivery_result_off_loop(
                     str(delivery["id"]),
                 )
-                if woke_turn_id:
-                    if live_result is not None:
-                        return live_result
-                    return DeliveryResult(
-                        str(delivery["id"]),
-                        str(delivery.get("message_id") or "") or None,
-                        "claimed",
-                        woke_turn_id,
-                    )
                 if live_result is not None:
                     if live_result.state in ENQUEUED_SUBMISSION_STATES:
                         self._publish_queue_update(request.session_id)
                         return replace(live_result, queue_update_published=True)
                     return live_result
+                if wake_outcome.turn_id and str(delivery["id"]) in wake_outcome.claimed_delivery_ids:
+                    return DeliveryResult(
+                        str(delivery["id"]),
+                        str(delivery.get("message_id") or "") or None,
+                        "claimed",
+                        wake_outcome.turn_id,
+                    )
             self._publish_queue_update(request.session_id)
             if cancelled:
                 rearm_caught_cancellation()
@@ -4986,9 +5010,17 @@ class SessionTurnManager:
             rearm_caught_cancellation()
         if delivery["state"] == "claimed" and turn_id:
             await self._start_persisted_turn(turn_id, context=context)
-            return self._committed_delivery_result(
+            live_result = await self._reload_committed_delivery_result_off_loop(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id,
+            )
+            if live_result is not None:
+                return live_result
+            return DeliveryResult(
+                str(delivery["id"]),
+                str(delivery.get("message_id") or "") or None,
+                str(delivery["state"]),
+                turn_id,
             )
         elif delivery["state"] == "steering" and turn_id and attempt_id and native_id:
             return await self._dispatch_steer_batch(
@@ -5450,13 +5482,12 @@ class SessionTurnManager:
                 backend,
                 inflight,
             ):
-                return await self._run_off_loop(
-                    partial(
-                        self._committed_delivery_result,
-                        delivery_id,
-                        attempted_turn_id=turn_id,
-                    )
+                live_result = await self._reload_committed_delivery_result_off_loop(
+                    delivery_id,
+                    attempted_turn_id=turn_id,
                 )
+                if live_result is not None:
+                    return live_result
             return DeliveryResult(
                 delivery_id,
                 str(leader.get("message_id") or "") or None,
@@ -5469,7 +5500,7 @@ class SessionTurnManager:
                 and comp_outcome.retired_generation_only
                 and comp_outcome.reloaded_head_version is not None
             ):
-                woke_turn_id = await self._wake_retired_generation_delivery_off_loop(
+                wake_outcome = await self._wake_retired_generation_delivery_off_loop(
                     session_id,
                     backend,
                     shutdown_fenced=inflight.shutdown_fenced,
@@ -5479,12 +5510,14 @@ class SessionTurnManager:
                 live_result = await self._reload_committed_delivery_result_off_loop(
                     delivery_id,
                 )
-                if woke_turn_id:
-                    if live_result is not None:
-                        return live_result
-                    return DeliveryResult(delivery_id, None, "claimed", woke_turn_id)
                 if live_result is not None and live_result.state != "queued":
                     return live_result
+                if (
+                    live_result is None
+                    and wake_outcome.turn_id
+                    and delivery_id in wake_outcome.claimed_delivery_ids
+                ):
+                    return DeliveryResult(delivery_id, None, "claimed", wake_outcome.turn_id)
             self._publish_queue_update(session_id)
             if cancelled:
                 rearm_caught_cancellation()
@@ -5507,9 +5540,17 @@ class SessionTurnManager:
         leader = claimed_rows[0]
         if leader["state"] == "claimed" and turn_id:
             await self._start_persisted_turn(turn_id)
-            return self._committed_delivery_result(
+            live_result = await self._reload_committed_delivery_result_off_loop(
                 delivery_id,
                 attempted_turn_id=turn_id,
+            )
+            if live_result is not None:
+                return live_result
+            return DeliveryResult(
+                delivery_id,
+                str(leader.get("message_id") or "") or None,
+                str(leader["state"]),
+                turn_id,
             )
         elif leader["state"] == "steering" and turn_id and attempt_id and native_id:
             return await self._dispatch_steer_batch(
