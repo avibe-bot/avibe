@@ -627,24 +627,29 @@ export const Transcript = memo(function Transcript({
     for (const groups of chipsAfter.values()) for (const group of groups) ids.push(group.id);
     return { beforeAnchor: chipsBefore, afterAnchor: chipsAfter, topGroups: chipsTop, ids: ids.sort().join('|') };
   }, [chipsBefore, chipsAfter, chipsTop]);
-  const shownChipsRef = useRef(settledChips);
+  const [shownChips, setShownChips] = useState(settledChips);
+  const chipsLatestRef = useRef(settledChips);
   const chipsSessionRef = useRef(session.id);
   const chipsWaitingRef = useRef(false);
   const restRef = useRef<{ atRest: () => boolean; whenSettled: () => Promise<void> } | null>(null);
-  const [, wakeChips] = useState(0);
-  const shownChips = shownChipsRef.current;
-  const holdChips = settledChips !== null && shownChips !== null && settledChips.ids !== shownChips.ids
-    && chipsSessionRef.current === session.id && !pinnedRef.current
-    && restRef.current !== null && !restRef.current.atRest();
-  const chips = holdChips ? shownChips : settledChips;
+  // The same chips as drawn (their content, which changes as steps load) come from the props at once;
+  // new or removed ones come from the held copy, which the effect below brings up to date.
+  const chips = settledChips && shownChips && settledChips.ids === shownChips.ids ? settledChips : shownChips;
   useLayoutEffect(() => {
-    shownChipsRef.current = chips;
+    chipsLatestRef.current = settledChips;
+    if (chips === settledChips) return;
+    const rest = restRef.current;
+    const otherSession = chipsSessionRef.current !== session.id;
     chipsSessionRef.current = session.id;
-    if (chips === settledChips || chipsWaitingRef.current || !restRef.current) return;
+    if (otherSession || !settledChips || !shownChips || pinnedRef.current || !rest || rest.atRest()) {
+      setShownChips(settledChips);
+      return;
+    }
+    if (chipsWaitingRef.current) return;
     chipsWaitingRef.current = true;
-    void restRef.current.whenSettled().then(() => {
+    void rest.whenSettled().then(() => {
       chipsWaitingRef.current = false;
-      wakeChips((n) => n + 1);
+      setShownChips(chipsLatestRef.current);
     });
   });
   const activity = useMemo(
