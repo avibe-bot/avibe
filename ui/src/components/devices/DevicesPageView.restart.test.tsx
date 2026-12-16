@@ -18,7 +18,7 @@ afterEach(cleanup);
 
 describe('DevicesPageView · restart once to link a phone', () => {
   it('shows the sentence first, above the code and the steps, in zh and en, only when the instance says so', async () => {
-    for (const [lang, sentence] of [['zh', '重启一次 Avibe，就能连接手机了。'], ['en', 'Restart Avibe once, then you can link a phone.']] as const) {
+    for (const [lang, sentence] of [['zh', '重启一次 Avibe，手机功能就能用了。'], ['en', 'Restart Avibe once to use phone features.']] as const) {
       await i18n.changeLanguage(lang);
       const { unmount } = render(<DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart />);
       const line = screen.getByText(sentence);
@@ -37,7 +37,7 @@ describe('DevicesPageView · restart once to link a phone', () => {
 
   it('says it only on the iPhone steps: an Android phone or another computer links no device', async () => {
     await i18n.changeLanguage('en');
-    const sentence = 'Restart Avibe once, then you can link a phone.';
+    const sentence = 'Restart Avibe once to use phone features.';
     for (const add of ['android', 'computer'] as const) {
       render(<DevicesPageView reach={on} devices={[macbook]} deviceChannelRestart add={add} />);
       expect(screen.queryByText(sentence)).toBeNull();

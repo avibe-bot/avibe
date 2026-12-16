@@ -322,7 +322,7 @@ def test_device_commands_on_waiting_unusable_and_unreachable_homes(tmp_path, mon
 
             listed = vibe_device("vibe device list")
             assert listed["ok"] is True and [d["kind"] for d in listed["devices"]] == ["host"]
-            assert listed["next"] == cli_device.DEVICE_STORAGE_WAITING_NEXT
+            assert "next" not in listed
 
             status = vibe_device("vibe device health status")
             assert (status["ok"], status["read_allowed"], status["sync_state"], status["diagnostic"]) == (
@@ -386,16 +386,16 @@ def test_device_commands_on_waiting_unusable_and_unreachable_homes(tmp_path, mon
 
     expected_storage, expected_code, expected_reason, expected_next = {
         "waiting": (
-            DeviceStorageState("waiting", quiet=False),
+            DeviceStorageState("waiting", quiet=False, restart_helps=True),
             "device_storage_waiting",
             None,
             cli_device.DEVICE_STORAGE_WAITING_NEXT,
         ),
         "waiting-quiet": (
-            DeviceStorageState("waiting", quiet=True),
+            DeviceStorageState("waiting", quiet=True, restart_helps=True),
             "device_storage_waiting",
-            "quiet",
-            cli_device.RESTART_TO_LINK_NEXT,
+            None,
+            cli_device.DEVICE_STORAGE_WAITING_NEXT,
         ),
         "unusable": (
             DeviceStorageState("unusable", quiet=False),

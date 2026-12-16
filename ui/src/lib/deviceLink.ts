@@ -15,6 +15,7 @@ import {
   subscribeDeviceChannelRestartHint,
   subscribeDeviceChannelVersion,
   subscribeLinkedDeviceId,
+  type DeviceChannelRestartHint,
   type DeviceChannelVersionStatus,
   type DeviceLinkRequestFn,
   type VersionProbeResult,
@@ -45,6 +46,7 @@ export {
   subscribeDeviceChannelRestartHint,
   subscribeDeviceChannelVersion,
   subscribeLinkedDeviceId,
+  type DeviceChannelRestartHint,
   type DeviceChannelVersionStatus,
   type DeviceLinkRequestFn,
   type VersionProbeResult,
@@ -187,14 +189,19 @@ export function isEligiblePrimaryWorkbenchPath(): boolean {
 }
 
 /**
- * Only the instance's own restart sentence (a quiet unmoved home) is a reason to say anything: a bare
- * `device_channel: 0`, which a starting home or one with device data that waits also answers, is not.
+ * Only the instance's own restart sentence is a reason to say anything: a bare `device_channel: 0`,
+ * which a starting/migrating home or a non-restart wait also answers, is not.
  */
-function carriesRestartSentence(body: Record<string, unknown>): boolean {
+function extractRestartSentence(body: Record<string, unknown>): DeviceChannelRestartHint | null {
   const hint = body.hint;
-  return isPlainObject(hint)
+  if (
+    isPlainObject(hint)
     && typeof hint.en === 'string' && hint.en.length > 0
-    && typeof hint.zh === 'string' && hint.zh.length > 0;
+    && typeof hint.zh === 'string' && hint.zh.length > 0
+  ) {
+    return { en: hint.en, zh: hint.zh };
+  }
+  return null;
 }
 
 /**
@@ -232,14 +239,14 @@ export async function probeDeviceChannelVersion(
         return { kind: 'indeterminate', retryAfterMs: null };
       }
       if (Object.prototype.hasOwnProperty.call(body, 'device_channel')) {
-        return body.device_channel === 1
-          ? { kind: 'v1' }
-          : {
-            kind: 'indeterminate',
-            retryAfterMs: null,
-            switched: true,
-            ...(carriesRestartSentence(body) ? { restartHint: true } : {}),
-          };
+        if (body.device_channel === 1) return { kind: 'v1' };
+        const restartHint = extractRestartSentence(body);
+        return {
+          kind: 'indeterminate',
+          retryAfterMs: null,
+          switched: true,
+          ...(restartHint ? { restartHint } : {}),
+        };
       }
       if (typeof body.current === 'string' && body.current.length > 0) {
         return { kind: 'legacy' };
@@ -323,14 +330,14 @@ function runSharedVersionProbe(
     }
     store.inFlight = null;
     store.inFlightController = null;
-    store.hintSeen = result.kind === 'indeterminate' && result.restartHint === true;
-    // An answered `device_channel: 0` without the sentence (a home that is starting after the restart) ends the
+    store.hintSeen = result.kind === 'indeterminate' ? (result.restartHint ?? null) : null;
+    // An answered `device_channel: 0` without a sentence (a home that is starting after the restart) ends the
     // notice; a dropped connection or a non-200 answer says nothing about the home and leaves it as it is.
-    if (result.kind === 'indeterminate' && result.switched && !result.restartHint) setRestartHint(store, false);
+    if (result.kind === 'indeterminate' && result.switched && !result.restartHint) setRestartHint(store, null);
     if (result.kind === 'v1') {
       const becameV1 = !store.v1Pinned;
       store.v1Pinned = true;
-      setRestartHint(store, false);
+      setRestartHint(store, null);
       store.retryNotBefore = 0;
       store.autoRetryCount = 0;
       clearStoreRetryTimer(store);
@@ -1013,7 +1020,7 @@ export function startDeviceLinkSession(options: DeviceLinkSessionOptions): () =>
             // Through all three back-offs, on an answer that carried the sentence: say it once, in the notice bar.
             const exhausted = state.autoRetryCount >= BACKOFF_DELAYS_MS.length;
             scheduleFailureBackoff(probe.retryAfterMs, false, allowAutoTimer, true);
-            if (exhausted && probeStore.hintSeen) setRestartHint(probeStore, true);
+            if (exhausted && probeStore.hintSeen) setRestartHint(probeStore, probeStore.hintSeen);
             return;
           }
           state.autoRetryCount = 0;

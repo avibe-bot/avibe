@@ -84,13 +84,14 @@ import {
 } from '../routePages';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
+import { appLanguageFor } from '../i18n/options';
 import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 
 const MACOS_SESSION_NOTICE_REFRESH_MS = 30_000;
 const MACOS_SESSION_NOTICE_HEIGHT_VAR = '--macos-stale-login-session-notice-h';
 
 const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const api = useApi();
   const [state, setState] = useState<MacOSLoginSessionStatus['state'] | null>(null);
 
@@ -114,25 +115,25 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
     };
   }, [api]);
 
-  // The phone link has failed through every back-off on a quiet unmoved home (the instance said so itself).
+  // The phone link has failed through every back-off on an answer carrying the instance's restart sentence.
   const restartHint = useDeviceChannelRestartHint();
   // An ended session breaks everything the service starts; outside the desktop session only the
   // Keychain is out of reach, so that one is a warning. The restart sentence is a warning too.
   // Any other state shows nothing.
   const stale = state === 'stale_login_session';
-  const copy = stale
-    ? 'errors.stale_login_session'
+  const message = stale
+    ? t('errors.stale_login_session')
     : state === 'outside_gui_session'
-      ? 'errors.outside_gui_session'
+      ? t('errors.outside_gui_session')
       : restartHint
-        ? 'errors.restart_to_link_phone'
+        ? restartHint[appLanguageFor(i18n.resolvedLanguage ?? i18n.language)]
         : null;
   const noticeRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     const notice = noticeRef.current;
     const main = notice?.closest('main');
-    if (!overlay || !copy || !notice || !main) return undefined;
+    if (!overlay || !message || !notice || !main) return undefined;
 
     const updateHeight = () => {
       main.style.setProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR, `${notice.getBoundingClientRect().height}px`);
@@ -144,9 +145,9 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       observer?.disconnect();
       main.style.removeProperty(MACOS_SESSION_NOTICE_HEIGHT_VAR);
     };
-  }, [overlay, copy]);
+  }, [overlay, message]);
 
-  if (!copy) return null;
+  if (!message) return null;
   return (
     <div
       ref={noticeRef}
@@ -158,7 +159,7 @@ const MacOSLoginSessionNotice: React.FC<{ overlay?: boolean }> = ({ overlay = fa
       )}
     >
       <AlertTriangle className={clsx('mt-0.5 size-4 shrink-0', !stale && 'text-gold-ink')} />
-      <span>{t(copy)}</span>
+      <span>{message}</span>
     </div>
   );
 };

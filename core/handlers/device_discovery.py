@@ -89,10 +89,7 @@ def list_devices(ctx):
     from vibe.device_storage_state import current_state
     storage = current_state()
     if storage.state != 'ready':
-        answer = storage.localized('en')
-        if storage.quiet:
-            answer['quiet'] = True
-        return {'devices': [_host()], 'device_storage': answer}
+        return {'devices': [_host()], 'device_storage': storage.localized('en')}
     if active:
         try:
             phones = _linked_phones(ctx, auth)

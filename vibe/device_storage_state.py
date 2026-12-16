@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 State = Literal['ready', 'waiting', 'unusable']
+WaitReason = Literal['low_space']
 UNUSABLE_KEY = 'device.storage.unusable.v1'
 BASELINE_KEY = 'device.storage.verified.v1'
 RESTAGE_KEY = 'device.storage.restage.v1'
@@ -14,16 +15,29 @@ RESTAGE_KEY = 'device.storage.restage.v1'
 class DeviceStorageState:
     state: State
     quiet: bool = False
+    restart_helps: bool = False
+    wait_reason: WaitReason | None = None
+
+    def waiting_message_key(self) -> str | None:
+        """Single predicate for every waiting surface (banner, Settings, CLI): None means say nothing."""
+        if self.state != 'waiting' or not self.restart_helps:
+            return None
+        from vibe.binding_admission import reset_in_progress
+        if reset_in_progress():
+            return None
+        return 'device.storageLowSpace' if self.wait_reason == 'low_space' else 'device.storageWaiting'
 
     def localized(self, language: str) -> dict[str, str]:
         from vibe.i18n import t
 
         result = {'state': self.state}
-        from vibe.binding_admission import reset_in_progress
-        if self.state != 'ready' and not reset_in_progress():
-            key = ('device.storageUnusable' if self.state == 'unusable' else
-                   'device.restartToLink' if self.quiet else 'device.storageWaiting')
-            result['next'] = t(key, language)
+        if self.state == 'waiting':
+            if key := self.waiting_message_key():
+                result['next'] = t(key, language)
+        elif self.state == 'unusable':
+            from vibe.binding_admission import reset_in_progress
+            if not reset_in_progress():
+                result['next'] = t('device.storageUnusable', language)
         return result
 
     @classmethod
@@ -33,9 +47,12 @@ class DeviceStorageState:
                 return UNUSABLE
             if health.get('device_storage') == 'ready' and health.get('device_staged_generation'):
                 return READY
-            if health.get('device_storage') == 'waiting' and health.get('device_quiet_home') is True:
-                return QUIET
-        return WAITING
+            if health.get('device_storage') == 'waiting':
+                quiet = health.get('device_quiet_home') is True
+                if health.get('device_storage_reason') == 'low_space':
+                    return QUIET_LOW_SPACE if quiet else LOW_SPACE
+                return QUIET if quiet else WAITING
+        return UNCLASSIFIED_WAITING
 
 
 def recheck_state(state, reg):
@@ -48,10 +65,11 @@ def recheck_state(state, reg):
     execute = getattr(reg, 'exec_driver_sql', None) or reg.execute
     keys = {key for key, in execute('SELECT key FROM state_meta WHERE key IN (?,?,?,?,?)',
                                     (RESTAGE_KEY, UNUSABLE_KEY, INTENT, CLEANUP_ONLY, ADDRESS_CUTOFF))}
-    if RESTAGE_KEY in keys and not (state == UNUSABLE and UNUSABLE_KEY in keys):
+    blocking = keys & {UNUSABLE_KEY, INTENT, CLEANUP_ONLY}
+    if RESTAGE_KEY in keys and not blocking:
         return WAITING
     if state == READY and keys:
-        return WAITING
+        return WAITING if not blocking else UNCLASSIFIED_WAITING
     return state
 
 
@@ -68,7 +86,7 @@ def _observed(health):
                                          uri=True, timeout=0)) as db:
                 return recheck_state(state, db)
         except (OSError, sqlite3.Error):
-            return WAITING
+            return UNCLASSIFIED_WAITING
     return state
 
 
@@ -85,6 +103,9 @@ async def current_state_async() -> DeviceStorageState:
 
 
 READY = DeviceStorageState('ready')
-WAITING = DeviceStorageState('waiting')
-QUIET = DeviceStorageState('waiting', quiet=True)
+WAITING = DeviceStorageState('waiting', restart_helps=True)
+QUIET = DeviceStorageState('waiting', quiet=True, restart_helps=True)
+LOW_SPACE = DeviceStorageState('waiting', restart_helps=True, wait_reason='low_space')
+QUIET_LOW_SPACE = DeviceStorageState('waiting', quiet=True, restart_helps=True, wait_reason='low_space')
+UNCLASSIFIED_WAITING = DeviceStorageState('waiting')
 UNUSABLE = DeviceStorageState('unusable')

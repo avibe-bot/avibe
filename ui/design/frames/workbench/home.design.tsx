@@ -94,12 +94,34 @@ const designFrames = frames([
   },
   {
     name: 'phone-restart-to-link',
-    title: '工作台 · 手机 · 手机连接在三次退避后仍失败，而且实例自己说了「重启一次」：通知条里一句话',
+    title: '工作台 · 手机 · 手机连接在三次退避后仍失败，而且实例返回重启提示：通知条原样显示',
     width: 390,
     height: 844,
     status: 'shipped',
     route: '/',
-    fixtures: { ...fixtures, deviceChannelRestartHint: true },
+    fixtures: {
+      ...fixtures,
+      deviceChannelRestartHint: {
+        en: 'Restart Avibe once to use phone features.',
+        zh: '重启一次 Avibe，手机功能就能用了。',
+      },
+    },
+    render: home,
+  },
+  {
+    name: 'phone-restart-low-space',
+    title: '工作台 · 手机 · 磁盘空间不足导致手机功能暂不可用：通知条原样显示',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/',
+    fixtures: {
+      ...fixtures,
+      deviceChannelRestartHint: {
+        en: 'Not enough disk space for phone features. Free up space, then restart Avibe once.',
+        zh: '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。',
+      },
+    },
     render: home,
   },
   {
