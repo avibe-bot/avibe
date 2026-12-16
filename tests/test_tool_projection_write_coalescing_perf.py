@@ -527,7 +527,7 @@ async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and
     harness.controller.im_client.formatter = AvibeFormatter()
     await harness.agent.handle_message(harness.request("seed"))
 
-    # 1. Non-hosted direct ToolFinished fallback
+    # 1. Non-hosted direct ToolFinished fallback (with prior ToolStarted -> preserves started_at!)
     non_hosted_call = ToolCallBlock("direct_nh", "echo", {"x": 1})
     nh_resp = await harness.agent.store._store.append_response(
         SESSION, assistant("", calls=(non_hosted_call,)), final=False, metadata=_mark(),
@@ -539,6 +539,10 @@ async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and
     run.tool_calls[non_hosted_call.id] = non_hosted_call
     run.tool_responses[non_hosted_call.id] = nh_resp.row_id
 
+    started_nh = "2026-12-16T03:00:00+00:00"
+    await harness.agent._on_event(
+        run, ToolStarted("t1", 0, non_hosted_call.id, "echo", '{"x": 1}', started_at=started_nh),
+    )
     published.clear()
     with _WriteCounter(engine) as nh_counter:
         await harness.agent._on_event(run, ToolFinished("t1", 1, non_hosted_call.id, nh_entry.row_id, False))
@@ -548,11 +552,14 @@ async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and
     with engine.connect() as conn:
         [step] = tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=(nh_resp.row_id,))
         assert step["status"] == "completed"
+        assert step["started_at"] == started_nh
         assert step["ended_at"] is not None
+        assert step["duration_ms"] is not None and step["duration_ms"] >= 0
     live_nh = [p for t, p in published if t == "message.new" and p.get("id") == step["id"]]
     assert live_nh and live_nh[-1]["content"]["activity"]["status"] == "completed"
+    assert live_nh[-1]["content"]["activity"]["started_at"] == started_nh
 
-    # 2. Hosted direct ToolFinished fallback with HostedResult (merges ended_at + source_names/states into 1 commit)
+    # 2. Hosted direct ToolFinished fallback with HostedResult (merges started_at + ended_at + source_names/states into 1 commit)
     hosted_call = ToolCallBlock("direct_h", "x_search", {"query": "avibe"})
     h_resp = await harness.agent.store._store.append_response(
         SESSION, assistant("", calls=(hosted_call,)), final=False, metadata=_mark(),
@@ -575,15 +582,21 @@ async def test_direct_tool_finished_fallback_coalesces_writes_for_non_hosted_and
     run.tool_calls[hosted_call.id] = hosted_call
     run.tool_responses[hosted_call.id] = h_resp.row_id
 
+    started_h = "2026-12-16T03:01:00+00:00"
+    await harness.agent._on_event(
+        run, ToolStarted("t1", 2, hosted_call.id, "x_search", '{"query": "avibe"}', started_at=started_h),
+    )
     with _WriteCounter(engine) as h_counter:
-        await harness.agent._on_event(run, ToolFinished("t1", 2, hosted_call.id, h_entry.row_id, False))
+        await harness.agent._on_event(run, ToolFinished("t1", 3, hosted_call.id, h_entry.row_id, False))
 
     assert h_counter.commits == 1
     assert h_counter.update_messages_metadata == 1
     with engine.connect() as conn:
         [h_step] = tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=(h_resp.row_id,))
         assert h_step["status"] == "completed"
+        assert h_step["started_at"] == started_h
         assert h_step["ended_at"] is not None
+        assert h_step["duration_ms"] is not None and h_step["duration_ms"] >= 0
 
     # 3. Hosted-named call without HostedResult (early exit in _emit_proxy_hosted still persists fallback facts)
     hosted_err_call = ToolCallBlock("direct_herr", "x_search", {"query": "fail"})
@@ -729,3 +742,80 @@ async def test_cancelled_tool_before_commit_projects_interrupted_on_terminal_tur
         assert step["status"] == "interrupted"
         assert step["started_at"] is None
         assert step["ended_at"] is None
+
+
+async def test_publish_tool_projection_facts_reserves_write_lock_before_read_and_survives_concurrent_writer(
+    shared_engine, session, tmp_path, published, monkeypatch
+):
+    """``publish_tool_projection(facts=...)`` acquires SQLite's write lock up front
+    (``BEGIN IMMEDIATE``) before ``record_display_facts`` reads ``messages.metadata_json``,
+    so concurrent ``append_tool_result_with_display_facts`` writes serialize cleanly via
+    ``busy_timeout`` without ``SQLITE_BUSY_SNAPSHOT`` or clobbered sibling facts."""
+    engine = shared_engine
+    monkeypatch.setattr("core.message_mirror._activity_streaming_enabled", lambda: True)
+    store = await _init_store(engine)
+    calls = (
+        ToolCallBlock("hosted_call", "x_search", {"query": "q"}),
+        ToolCallBlock("sibling_call", "echo", {"v": 1}),
+    )
+    response = await store.append_response(
+        SESSION, assistant("", calls=calls), final=False, metadata=_mark(),
+    )
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    request = harness.request("concurrent metadata writes")
+
+    # 1. Verify BEGIN IMMEDIATE runs BEFORE record_display_facts's SELECT metadata_json.
+    statements: list[str] = []
+
+    def capture(_conn, _cursor, statement: str, _parameters, _context, _many) -> None:
+        statements.append(" ".join(statement.lstrip().split()).upper())
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        await harness.controller.message_dispatcher.publish_tool_projection(
+            request.context,
+            response.row_id,
+            call_id="hosted_call",
+            facts={"source_names": {"src_1": "Grok"}},
+            publish=False,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    begin_imm_idx = next((i for i, s in enumerate(statements) if s == "BEGIN IMMEDIATE"), None)
+    select_meta_idx = next(
+        (i for i, s in enumerate(statements) if s.startswith("SELECT MESSAGES.METADATA_JSON")), None
+    )
+    assert begin_imm_idx is not None, f"expected BEGIN IMMEDIATE before metadata read, got: {statements}"
+    assert select_meta_idx is not None and begin_imm_idx < select_meta_idx, statements
+
+    # 2. Exercise concurrent producer-side append_tool_result_with_display_facts alongside
+    #    publish_tool_projection(facts=...) on the same response row across multiple iterations.
+    await asyncio.gather(
+        store.append_tool_result_with_display_facts(
+            SESSION,
+            ToolResultMessage("sibling_call", "echo", (text("ok"),)),
+            details={},
+            response_id=response.row_id,
+            display_facts={
+                "started_at": "2026-12-16T04:00:00+00:00",
+                "ended_at": "2026-12-16T04:00:01+00:00",
+                "duration_ms": 1000,
+            },
+        ),
+        harness.controller.message_dispatcher.publish_tool_projection(
+            request.context,
+            response.row_id,
+            call_id="hosted_call",
+            facts={"source_names": {"src_1": "Grok"}, "source_states": {"src_1": {"enabled": True}}},
+            publish=False,
+        ),
+    )
+
+    with engine.connect() as conn:
+        raw_meta = conn.execute(select(messages.c.metadata_json).where(messages.c.id == response.row_id)).scalar()
+        cap_calls = json.loads(raw_meta)["tool_projection"]["calls"]
+        assert cap_calls["sibling_call"]["started_at"] == "2026-12-16T04:00:00+00:00"
+        assert cap_calls["sibling_call"]["duration_ms"] == 1000
+        assert cap_calls["hosted_call"]["source_names"] == {"src_1": "Grok"}
+        assert cap_calls["hosted_call"]["source_states"] == {"src_1": {"enabled": True}}

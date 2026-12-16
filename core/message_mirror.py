@@ -47,6 +47,7 @@ from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
 from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
+from storage.agent_session_rows import reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
 from vibe.message_types import activity_role_for, spec_for
@@ -382,6 +383,10 @@ async def publish_tool_projection(
         engine = get_cached_sqlite_engine()
         if facts is not None:
             with engine.begin() as conn:
+                # Acquire SQLite's write lock before record_display_facts's read-modify-write
+                # so concurrent producer-side append_tool_result_with_display_facts commits
+                # queue on busy_timeout instead of hitting SQLITE_BUSY_SNAPSHOT.
+                reserve_write_lock(conn)
                 tool_activity_service.record_display_facts(
                     conn, session_id=session_id, response_id=response_id, call_id=call_id, **facts,
                 )

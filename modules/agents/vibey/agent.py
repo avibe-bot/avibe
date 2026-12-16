@@ -255,8 +255,8 @@ class _Run:
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
-    # When each tool call started (monotonic), for a proxied hosted call's duration.
-    tool_started: dict[str, float] = field(default_factory=dict)
+    # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
+    tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
     # Images the run's hosted calls generated, as (path, label), attached to its final reply.
     hosted_images: list[tuple[str, str]] = field(default_factory=list)
 
@@ -1572,8 +1572,8 @@ class VibeyAgent(BaseAgent):
         elif isinstance(event, ToolStarted):
             if event.name == "reply":
                 return
-            run.tool_started[event.tool_call_id] = time.monotonic()
             started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
+            run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)
             await self._emit_tool_started(run, event)
             response_id = run.tool_responses.get(event.tool_call_id)
             if response_id:
@@ -1586,7 +1586,8 @@ class VibeyAgent(BaseAgent):
             if call is not None and call.name == "reply":
                 return
             started = run.tool_started.pop(event.tool_call_id, None)
-            duration = int((time.monotonic() - started) * 1000) if started is not None else None
+            started_mono, started_iso = started if started is not None else (None, None)
+            duration = int((time.monotonic() - started_mono) * 1000) if started_mono is not None else None
             response_id = run.tool_responses.get(event.tool_call_id)
             is_hosted = call is not None and call.name in HOSTED_RESULT_TOOLS
             if event.display_facts_committed:
@@ -1597,7 +1598,12 @@ class VibeyAgent(BaseAgent):
                         run.request.context, response_id, call_id=event.tool_call_id,
                     )
             else:
-                fallback_facts = {"duration_ms": duration, "ended_at": datetime.now(timezone.utc).isoformat()}
+                fallback_facts: dict[str, Any] = {
+                    "duration_ms": duration,
+                    "ended_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if started_iso is not None:
+                    fallback_facts["started_at"] = started_iso
                 if is_hosted:
                     await self._emit_proxy_hosted(run, event, duration=duration, extra_facts=fallback_facts)
                 elif response_id:
