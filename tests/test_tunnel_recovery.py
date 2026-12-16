@@ -1019,31 +1019,37 @@ def test_ra_tq_037_performance_retry_streak_cap_expiry_and_success(monkeypatch):
 
 
 @pytest.fixture
-def after_tail_improvement(monkeypatch):
+def after_tail_improvement(monkeypatch, tmp_path, request):
+    real_set = remote_access._set_recovery_state
+    config, *_ = _setup_recovery(monkeypatch, tmp_path, _quality(80))
+    monkeypatch.setattr(remote_access, "_set_recovery_state", real_set)
     epoch = now = 2_000_000_000.0
     monkeypatch.setattr(remote_access.time, "time", lambda: now)
+    monkeypatch.setattr(remote_access.time, "monotonic", lambda: now)
     monkeypatch.setattr(remote_access, "status", lambda config=None: {"running": True})
     started = []
     monkeypatch.setattr(remote_access.threading.Thread, "start", lambda thread: started.append(thread))
-    remote_access._finish_recovery(
-        trigger="tail_latency", result="improved", manual=False, previous_median=None, result_median=None,
-        previous_protocol="quic", result_protocol="http2", previous_p95=900, previous_p99=1800,
-        result_p95=380, result_p99=620,
+    baseline = getattr(request, "param", _request_path(200, 900, 1800, slow_rate=0.04))
+    monkeypatch.setattr(
+        remote_access, "_run_tail_protocol_recovery",
+        lambda *a, **kw: ("improved", "http2", _request_path(150, 380, 620)),
     )
+    remote_access._run_route_optimization(config, "tail_latency", {"protocol": "quic", "request_path": baseline})
+    assert remote_access._recovery_payload()["last_result"] == "improved"
 
     def retry(seconds, path, *, trigger="tail_latency", connections=4):
         nonlocal now
         now = epoch + seconds
         remote_access._normalize_recovery_schedule(legacy=False, now=now)
         evidence = {"protocol": "http2", "ha_connections": connections, "request_path": path}
-        return remote_access.optimize_route(trigger=trigger, automatic_snapshot=evidence)
+        return remote_access.optimize_route(config, trigger=trigger, automatic_snapshot=evidence)
 
-    return retry, started
+    return retry, started, config
 
 
 def test_ra_tq_037_improved_tail_does_not_switch_back_on_the_same_wobble(after_tail_improvement):
-    retry, started = after_tail_improvement
-    wobble = _request_path(200, 930, 1850)
+    retry, started, _ = after_tail_improvement
+    wobble = _request_path(200, 900, 1800, slow_rate=0.04)
     for elapsed in (240, 480, 539):
         result = retry(elapsed, wobble)
         assert not result["ok"]
@@ -1058,11 +1064,49 @@ def test_ra_tq_037_improved_tail_does_not_switch_back_on_the_same_wobble(after_t
     ("tail_latency", 4, _request_path(350, 1800, 2200)),
     ("tail_latency", 4, _request_path(250, 900, 3200)),
     ("tail_latency", 4, _request_path(250, 900, 1800, failure_rate=0.15)),
+    ("tail_latency", 4, _request_path(200, 930, 1850, slow_rate=0.04)),
+    ("tail_latency", 4, _request_path(1100, 1100, 1100, slow_rate=0.90)),
+    ("tail_latency", 4, _request_path(200, 900, 1800, slow_rate=0.05)),
     ("availability", 0, None),
 ])
 def test_ra_tq_037_real_degradation_can_switch_after_tail_improvement(after_tail_improvement, trigger, connections, path):
-    retry, started = after_tail_improvement
-    assert retry(180, path, trigger=trigger, connections=connections)["optimization_started"]
+    retry, started, _ = after_tail_improvement
+    assert retry(180, path, trigger=trigger, connections=connections)["ok"]
+    assert len(started) == 1
+
+
+@pytest.mark.parametrize(("after_tail_improvement", "path"), [
+    (_request_path(250, 3150, 3500, slow_rate=0.12), _request_path(250, 3500, 3500, slow_rate=0.09, failure_rate=0.09)),
+    (_request_path(3400, 3500, 3500, slow_rate=1), _request_path(3400, 3400, 3400, slow_rate=1)),
+    (_request_path(250, 1200, 2400, slow_rate=0.08), _request_path(250, 1200, 3500, slow_rate=0.08)),
+    ({**_request_path(200, 900, 1800), "latency_ms": {}}, _request_path(200, 900, 1800)),
+], indirect=["after_tail_improvement"])
+def test_ra_tq_037_no_hold_near_probe_timeout_or_without_baseline(after_tail_improvement, path):
+    retry, started, _ = after_tail_improvement
+    assert retry(180, path)["ok"]
+    assert len(started) == 1
+
+
+@pytest.mark.parametrize("change", ["pid", "edge_bind_address", "edge_ip_version", "restart", "re-pair"])
+def test_ra_tq_039_tail_hold_is_local_to_the_live_connector_and_binding(after_tail_improvement, change):
+    retry, started, config = after_tail_improvement
+    path = _request_path(200, 900, 1800, slow_rate=0.04)
+    assert retry(180, path)["error"] == "route_optimization_auto_wait"
+    if change == "restart":
+        assert remote_access.start_tunnel_quality_monitor()
+        assert remote_access._recovery_payload()["last_result"] == "improved"
+        started.clear()  # Monitor thread, not an optimization.
+    elif change == "re-pair":
+        config.remote_access.vibe_cloud.session_secret = "different-pairing"
+    else:
+        state = remote_access._read_state()
+        if change == "pid":
+            state["active"]["pid"] = 333
+        else:
+            state[change] = "192.0.2.10" if change == "edge_bind_address" else "6"
+        runtime.write_json(remote_access._state_path(), state)
+    remote_access._observe_quality_context("http2")
+    assert retry(195, path)["ok"]
     assert len(started) == 1
 
 

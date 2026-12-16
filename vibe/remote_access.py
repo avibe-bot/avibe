@@ -3727,28 +3727,35 @@ def _fresh_active_comparison_snapshot(
     return snapshot
 
 
-def _tail_retry_at(snapshot: dict[str, Any], now: float) -> float | None:
-    """Hold comparable automatic trials, not failure retries or manual requests."""
-    recovery = _recovery_payload()
-    last = _parse_timestamp(recovery.get("last_attempt_at"))
+def _tail_retry_at(config: V2Config, snapshot: dict[str, Any], now: float) -> float | None:
+    """Only damp a repeat of the pre-switch wobble on the same live path."""
+    with _RECOVERY_LOCK:
+        hold = _QUALITY_EVALUATOR.tail_cooldown
+        protocol = _RECOVERY_STATE.get("result_protocol")
+        last = _parse_timestamp(_RECOVERY_STATE.get("last_attempt_at"))
     if (
-        recovery.get("last_trigger") != "tail_latency"
-        or recovery.get("last_result") != "improved"
-        or recovery.get("result_protocol") != snapshot.get("protocol")
-        or last is None
-        or not 0 <= now - last < TAIL_RECOVERY_COOLDOWN_SECONDS
-        or tunnel_quality.route_unavailable(snapshot)
+        hold is None or time.monotonic() >= hold.deadline
+        or last is None or not 0 <= now - last < TAIL_RECOVERY_COOLDOWN_SECONDS
+        or protocol != snapshot.get("protocol") or tunnel_quality.route_unavailable(snapshot)
+        or hold.binding != _pairing_identity_fingerprint(_pairing_identity_from_cloud(config.remote_access.vibe_cloud))
     ):
         return None
     path = snapshot.get("request_path") or {}
-    if float(path.get("failure_rate") or 0) >= 0.10:
+    if path.get("failure_rate") != 0:
         return None
-    # Reverse request_path_is_better's material gains against the pre-switch
-    # window. Comparing to the brief good trial would let the same wobble through.
-    for metric, ratio in (("p95", 0.80), ("p99", 0.60)):
-        before = recovery.get(f"previous_{metric}_ms")
+    # Never require a percentage increase beyond the probe timeout. Only
+    # complete, non-worse measurements below the timeout justify waiting.
+    for metric in ("p95", "p99"):
+        before = _request_path_metric(hold.previous_path, metric)
         current = _request_path_metric(path, metric)
-        if isinstance(before, (int, float)) and before > 0 and current is not None and current * ratio >= before:
+        if before is None or current is None or not 0 < current <= before:
+            return None
+        if current >= tunnel_quality.RECOVERY_RESPONSE_TIMEOUT_MS:
+            return None
+    for bucket in ("over_500_ms", "over_1000_ms", "over_2000_ms"):
+        before = (hold.previous_path.get("slow_request_rate") or {}).get(bucket)
+        current = (path.get("slow_request_rate") or {}).get(bucket)
+        if before is None or current is None or not 0 <= current <= before <= 1:
             return None
     return last + TAIL_RECOVERY_COOLDOWN_SECONDS
 
@@ -3794,8 +3801,8 @@ def optimize_route(
             previous = _fresh_active_comparison_snapshot(current, trigger=trigger, now=now) if manual else automatic_snapshot
             if previous is None:
                 return _optimization_refused(current, "route_optimization_evidence_unavailable", now)
-            if trigger == "tail_latency":
-                retry_at = _tail_retry_at(previous, now)
+            if trigger == "tail_latency" and config is not None:
+                retry_at = _tail_retry_at(config, previous, now)
                 if retry_at is not None:
                     return _optimization_refused(
                         current, "route_optimization_auto_wait", now, retry_at=tunnel_quality.utc_timestamp(retry_at),
@@ -4237,11 +4244,13 @@ def _finish_recovery(
     previous_p99: float | None = None,
     result_p99: float | None = None,
     manual: bool | None = None,
+    tail_cooldown: tunnel_quality.TailCooldown | None = None,
 ) -> None:
     now = time.time()
     _QUALITY_EVALUATOR.reset_healthy_samples()
-    _observe_quality_context(result_protocol if result == "improved" else None, owned=True)
+    observed = _observe_quality_context(result_protocol if result == "improved" else None, owned=True)
     with _RECOVERY_LOCK:
+        _QUALITY_EVALUATOR.tail_cooldown = tail_cooldown if observed and _QUALITY_CONTEXT else None
         same_episode = (trigger == "availability") == (_RECOVERY_STATE.get("last_trigger") == "availability")
         previous_count = int(_RECOVERY_STATE.get("attempt_count_window") or 0) if same_episode else 0
         attempt_count = 0 if result == "improved" else previous_count + 1
@@ -4348,6 +4357,11 @@ def _run_route_optimization(
                 result_p95=_request_path_metric(result_path, "p95"),
                 previous_p99=previous_p99,
                 result_p99=_request_path_metric(result_path, "p99"),
+                tail_cooldown=tunnel_quality.TailCooldown(
+                    binding=_pairing_identity_fingerprint(_pairing_identity_from_cloud(cloud)),
+                    deadline=time.monotonic() + TAIL_RECOVERY_COOLDOWN_SECONDS,
+                    previous_path=previous_path,
+                ) if result == "improved" and previous_path else None,
             )
             return
         with _connector_lifecycle(), _CONNECTOR_LOCK:
