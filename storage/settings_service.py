@@ -181,13 +181,22 @@ def scope_agent_for_background_run(conn: Connection, target) -> tuple[str | None
     return None, None
 
 
-def available_scope_bots(conn: Connection) -> set[str]:
+def available_scope_bots(conn: Connection, *, builtin_only: bool = False) -> set[str]:
     from core.bots import BOT_BACKEND, is_valid_handle, list_bots_in
 
     return {
         bot.handle for bot in list_bots_in(conn)
         if bot.agent.enabled and bot.agent.backend == BOT_BACKEND and is_valid_handle(bot.handle)
+        and (not builtin_only or bot.builtin)
     }
+
+
+def available_main_bot_handle(conn: Connection) -> str | None:
+    """Optional creation default only. Never create or repair a Bot from a settings write."""
+    try:
+        return next(iter(available_scope_bots(conn, builtin_only=True)), None)
+    except Exception:
+        return None
 
 
 def _check_bot_bindings(
@@ -302,6 +311,7 @@ class SQLiteSettingsService:
         user_context: Any = None,
         baseline: SettingsState | None = None,
         mutate: Callable[[SettingsState], None] | None = None,
+        new_dm_keys: frozenset[str] = frozenset(),
     ) -> str:
         """Persist ``state``, or apply ``mutate`` to the state held under the write lock.
 
@@ -333,13 +343,29 @@ class SQLiteSettingsService:
                 state = _merge_settings_changes(current, draft, baseline)
             # IM, bind codes and import have ambient local authority for other
             # settings, but never supply the Web caller's explicit identity.
-            _check_bot_bindings(
-                conn, current, state,
-                explicit_owner=user_context is not None and context.can_manage_access_members,
-                snapshot=mutate is None,
-            )
+            explicit_owner = user_context is not None and context.can_manage_access_members
+            _check_bot_bindings(conn, current, state, explicit_owner=explicit_owner, snapshot=mutate is None)
             if not context.can_manage_access_members:
                 _require_preserved_access_policy(current, state)
+            # Check all caller-supplied routes first, even on creation. Only the
+            # server may supply the default, and only for these exact inserts.
+            if new_dm_keys and (mutate is not None or explicit_owner):
+                from config.platform_registry import im_platform_ids
+
+                if mutate is None:
+                    # A Web add prepared before another writer created the user
+                    # must not overwrite that winner's membership or Agent route.
+                    for key in new_dm_keys & current.users.keys():
+                        platform, uid = _split_scoped_key(key)
+                        raise StaleScopeAgentBindingError(scope_id=make_scope_id(platform or "unknown", "user", uid))
+                inserts = (new_dm_keys & state.users.keys()) - current.users.keys()
+                handle = available_main_bot_handle(conn) if inserts else None
+                if handle:
+                    for key in inserts:
+                        if _split_scoped_key(key)[0] in im_platform_ids():
+                            state.users[key] = replace(
+                                state.users[key], custom_cwd=None, routing=RoutingSettings(bot_handle=handle),
+                            )
             now = _utc_now_iso()
             # Per-row reconcile (NOT a delete-everything rewrite): upsert each
             # managed scope's settings, then delete only the managed rows that

@@ -57,7 +57,7 @@ settings pages no longer use them.
 ## Bot routes
 
 `routing.bot_handle` selects a Bot instead of a room Agent. `PATCH` with
-an explicit instance Owner is the only way to set or change it. Send the
+an explicit instance Owner is the only way to choose or change it. Send the
 stored `expected_bot_handle` alongside `expected_agent_name`; an absent Bot
 token means no Bot. A new topic uses the parent's expectations. Selecting a
 Bot clears Agent overrides and cwd and sets `require_bind` on the channel or
@@ -67,6 +67,13 @@ handle remains reserved as the destination, not an invitation to use the
 instance default. Compatibility snapshots cannot change a Bot route.
 Dedicated deletion of a bound scope requires an explicit Owner, as does
 masking or exposing an inherited Bot by adding or deleting a topic override.
+
+A new DM user defaults to the main Bot at code redemption, confirmed WeChat
+QR binding, or Owner addition. A live code lets its holder reach that Bot;
+redemption and QR binding make the account an IM admin if the platform has
+no enabled admin. The default applies only on insert under the writer lock.
+If the main Bot is unavailable, the ordinary Agent route remains. Imports,
+restores, edits and re-enabling an account do not apply the default.
 
 ## Web pages
 
