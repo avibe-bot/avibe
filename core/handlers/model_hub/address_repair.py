@@ -1,4 +1,7 @@
-"""Take a credential's address out of ids a release before this one stored.
+"""Repair legacy model ids across all the joins in Model Hub config.
+
+Google's REST collection is proven by protocol; a credential address needs
+proof from the engine.
 
 The engine reaches one credential through the model field of one outbound
 request and through no other field, so a call spells its target
@@ -29,8 +32,9 @@ Pure: the caller owns resolving credentials and persisting the result.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 from .identifiers import (
@@ -50,11 +54,11 @@ def payload_carries_credential_address(payload: Mapping[str, Any]) -> bool:
     return any(_ADDRESSED_ID.match(value) for value in _stored_model_ids(payload))
 
 
-def _stored_model_ids(payload: Mapping[str, Any]) -> Iterator[str]:
-    """Every id a repair would rewrite, in one place so neither can drift."""
+def _stored_model_ids(payload: Mapping[str, Any], source_ids: set[str] | None = None) -> Iterator[str]:
+    """Inventory, shared ids, and hops, optionally restricted to the named Sources."""
 
     for source in payload.get("sources") or []:
-        if not isinstance(source, dict):
+        if not isinstance(source, dict) or (source_ids is not None and source.get("id") not in source_ids):
             continue
         for model in source.get("models") or []:
             if isinstance(model, dict) and isinstance(model.get("id"), str):
@@ -80,7 +84,8 @@ def _stored_model_ids(payload: Mapping[str, Any]) -> Iterator[str]:
                 continue
             for hop in route.get("hops") or []:
                 if isinstance(hop, dict) and isinstance(hop.get("model_id"), str):
-                    yield hop["model_id"]
+                    if source_ids is None or hop.get("source_id") in source_ids:
+                        yield hop["model_id"]
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,7 @@ class AddressRepair:
     hops: int = 0
     routes: int = 0
     menu_entries: int = 0
+    image_default: bool = False
     # The backends whose menu, routes, or hops moved. A running backend holds
     # the catalog it was started with, so the caller has to know which ones now
     # disagree with disk — reconciling the engine says nothing about them.
@@ -99,7 +105,67 @@ class AddressRepair:
 
     @property
     def changed(self) -> bool:
-        return bool(self.models or self.hops or self.routes or self.menu_entries)
+        return bool(self.models or self.hops or self.routes or self.menu_entries or self.image_default)
+
+
+def _google_id(value: str) -> str:
+    return value.removeprefix("models/") or value
+
+
+def _google_sources(payload: Mapping[str, Any]) -> set[str]:
+    return {source["id"] for source in payload.get("sources", []) if source.get("protocol") == "google"}
+
+
+def payload_carries_google_model_prefix(payload: Mapping[str, Any]) -> bool:
+    """Gate the repair on a Google Source and a possible legacy spelling."""
+    google = _google_sources(payload)
+    if not google:
+        return False
+    image = payload.get("hosted_tools", {}).get("image_generate", {}).get("default_model", {})
+    if image.get("source_id") in google and _google_id(image["model_id"]) != image["model_id"]:
+        return True
+    return any(_google_id(value) != value for value in _stored_model_ids(payload, google))
+
+
+def repair_google_model_prefixes(payload: Mapping[str, Any]) -> tuple[AddressRepair, dict[str, str]]:
+    """Return a repaired config and the exact shared ids SQLite may also rename.
+
+    A refreshed Source may already list the bare name. A Google hop also
+    proves a target absent from inventory. Neither proves ownership of a
+    shared spelling that another protocol actually lists.
+    """
+    google = _google_sources(payload)
+    if not google:
+        return AddressRepair(dict(payload)), {}
+    bare: set[str] = set()
+    protected: set[str] = set()
+    for source in payload["sources"]:
+        for model in source.get("models", []):
+            if source["id"] in google:
+                bare.add(_google_id(model["id"]))
+            elif model["id"].startswith("models/"):
+                protected.add(model["id"])
+    for agent in payload.get("agents", {}).values():
+        for route in agent.get("routes", {}).values():
+            for hop in route.get("hops", []):
+                if hop["source_id"] in google:
+                    bare.add(_google_id(hop["model_id"]))
+    renames = {
+        value: identity
+        for value in _stored_model_ids(payload, google)
+        if (identity := _google_id(value)) != value and identity in bare and value not in protected
+    }
+    repair = _repair_model_ids(payload, {key: _google_id for key in google}, lambda value: renames.get(value, value))
+
+    # ModelHubHostedToolConfig.default_image is persisted as default_model.
+    tools = payload.get("hosted_tools", {})
+    tool = tools.get("image_generate", {})
+    image = tool.get("default_model", {})
+    if image.get("source_id") in google and (identity := _google_id(image["model_id"])) != image["model_id"]:
+        updated = {**tool, "default_model": {**image, "model_id": identity}}
+        repair.payload["hosted_tools"] = {**tools, "image_generate": updated}
+        repair = replace(repair, image_default=True)
+    return repair, renames
 
 
 def repair_credential_addresses(
@@ -124,17 +190,31 @@ def repair_credential_addresses(
     if not known:
         return AddressRepair(dict(payload))
 
+    return _repair_model_ids(
+        payload,
+        {key: partial(model_id_without_credential_address, prefix=prefix) for key, prefix in addresses.items()},
+        partial(model_id_without_credential_addresses, addresses=known),
+    )
+
+
+_Rename = Callable[[str], str]
+
+
+def _repair_model_ids(
+    payload: Mapping[str, Any], source_renames: Mapping[str, _Rename], rename: _Rename,
+) -> AddressRepair:
+    """Apply source-qualified and shared renames with the same collision rules."""
     healed: dict[str, Any] = dict(payload)
     models_moved = 0
     if isinstance(payload.get("sources"), list):
         healed_sources: list[Any] = []
         for source in payload["sources"]:
-            prefix = addresses.get(source.get("id")) if isinstance(source, dict) else None
+            source_rename = source_renames.get(source.get("id")) if isinstance(source, dict) else None
             models = source.get("models") if isinstance(source, dict) else None
-            if prefix is None or not isinstance(models, list):
+            if source_rename is None or not isinstance(models, list):
                 healed_sources.append(source)
                 continue
-            healed_models, moved = _healed_rows(models, frozenset({prefix}))
+            healed_models, moved = _healed_rows(models, source_rename)
             models_moved += moved
             healed_sources.append({**source, "models": healed_models})
         healed["sources"] = healed_sources
@@ -156,24 +236,22 @@ def repair_credential_addresses(
         before = hops_moved + routes_moved + menu_entries_moved
         healed_agent = dict(agent)
 
-        # A menu id, a route key, a hidden-model entry and a checked entry each
-        # record no Source. They do not have to: an address names exactly one
-        # credential, and a credential binds to exactly one Source.
+        # Menu ids, route keys, hidden and checked entries record no Source.
         models = agent.get("models")
         if isinstance(models, list):
-            healed_models, moved = _healed_rows(models, known)
+            healed_models, moved = _healed_rows(models, rename)
             menu_entries_moved += moved
             healed_agent["models"] = healed_models
 
         removed = agent.get("removed_model_ids")
         if isinstance(removed, list):
-            healed_removed, moved = _healed_ids(removed, known)
+            healed_removed, moved = _healed_ids(removed, rename)
             menu_entries_moved += moved
             healed_agent["removed_model_ids"] = healed_removed
 
         menu = agent.get("menu")
         if isinstance(menu, dict) and isinstance(menu.get("checked"), list):
-            healed_checked, moved = _healed_ids(menu["checked"], known)
+            healed_checked, moved = _healed_ids(menu["checked"], rename)
             menu_entries_moved += moved
             healed_agent["menu"] = {**menu, "checked": healed_checked}
 
@@ -186,14 +264,10 @@ def repair_credential_addresses(
             for requested, route in routes.items():
                 healed_route = route
                 if isinstance(route, dict) and isinstance(route.get("hops"), list):
-                    healed_hops, moved = _healed_hops(route["hops"], addresses)
+                    healed_hops, moved = _healed_hops(route["hops"], source_renames)
                     hops_moved += moved
                     healed_route = {**route, "hops": healed_hops}
-                identity = (
-                    model_id_without_credential_addresses(requested, known)
-                    if isinstance(requested, str)
-                    else requested
-                )
+                identity = rename(requested) if isinstance(requested, str) else requested
                 bare = identity == requested
                 if identity != requested:
                     routes_moved += 1
@@ -238,49 +312,40 @@ def repair_credential_addresses(
 
 def _healed_rows(
     rows: list[Any],
-    addresses: frozenset[str],
+    rename: _Rename,
 ) -> tuple[list[Any], int]:
-    """Rename each row's id, dropping one that lands on a name already held.
+    """Prefer active rows over tombstones, then bare rows, then the first.
 
-    The row already spelling the bare name wins over one repaired onto it: it
-    is the row the product has been listing and metering, and the repaired one
-    names no model it does not already name. Among two repaired rows meeting on
-    one name, the first wins, which is the policy discovery itself applies.
+    Keep the winning row's original position and metadata.
     """
-
-    held = {
-        row["id"]
-        for row in rows
-        if isinstance(row, dict)
-        and isinstance(row.get("id"), str)
-        and model_id_without_credential_addresses(row["id"], addresses) == row["id"]
-    }
-    healed: list[Any] = []
-    moved: set[str] = set()
+    winners: dict[str, tuple[bool, bool, int]] = {}
+    dropped: set[int] = set()
+    healed = []
     count = 0
-    for row in rows:
+    for index, row in enumerate(rows):
         row_id = row.get("id") if isinstance(row, dict) else None
         if not isinstance(row_id, str):
             healed.append(row)
             continue
-        identity = model_id_without_credential_addresses(row_id, addresses)
-        if identity == row_id:
-            healed.append(row)
-            continue
-        count += 1
-        if identity in held or identity in moved:
-            continue
-        moved.add(identity)
-        healed.append({**row, "id": identity})
-    return healed, count
+        identity = rename(row_id)
+        moved = identity != row_id
+        count += moved
+        priority = (bool(row.get("retired")), moved, index)
+        if identity in winners:
+            priority, loser = sorted((priority, winners[identity]))
+            dropped.add(loser[2])
+        winners[identity] = priority
+        healed.append({**row, "id": identity} if moved else row)
+    return [row for i, row in enumerate(healed) if i not in dropped], count
 
 
 def _healed_ids(
     values: list[Any],
-    addresses: frozenset[str],
+    rename: _Rename,
 ) -> tuple[list[Any], int]:
-    """Rename each id in a flat list, keeping the first of any pair that meets."""
+    """Keep a bare id at its existing position when two entries meet."""
 
+    held = {value for value in values if isinstance(value, str) and rename(value) == value}
     healed: list[Any] = []
     seen: set[str] = set()
     count = 0
@@ -288,9 +353,11 @@ def _healed_ids(
         if not isinstance(value, str):
             healed.append(value)
             continue
-        identity = model_id_without_credential_addresses(value, addresses)
+        identity = rename(value)
         if identity != value:
             count += 1
+            if identity in held:
+                continue
         if identity in seen:
             continue
         seen.add(identity)
@@ -300,9 +367,9 @@ def _healed_ids(
 
 def _healed_hops(
     hops: list[Any],
-    addresses: Mapping[str, str],
+    source_renames: Mapping[str, _Rename],
 ) -> tuple[list[Any], int]:
-    """Rename each hop against the address of the Source that hop names."""
+    """Rename each hop against the Source that hop names."""
 
     healed: list[Any] = []
     seen: set[tuple[str, str]] = set()
@@ -313,11 +380,11 @@ def _healed_hops(
             continue
         source_id = hop.get("source_id")
         model_id = hop.get("model_id")
-        prefix = addresses.get(source_id) if isinstance(source_id, str) else None
-        if prefix is None or not isinstance(model_id, str):
+        rename = source_renames.get(source_id) if isinstance(source_id, str) else None
+        if rename is None or not isinstance(model_id, str):
             healed.append(hop)
             continue
-        identity = model_id_without_credential_address(model_id, prefix)
+        identity = rename(model_id)
         if identity != model_id:
             count += 1
         pair = (source_id, identity)

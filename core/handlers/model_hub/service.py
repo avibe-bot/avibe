@@ -112,7 +112,9 @@ from .adapter import (
 )
 from .address_repair import (
     payload_carries_credential_address,
+    payload_carries_google_model_prefix,
     repair_credential_addresses,
+    repair_google_model_prefixes,
 )
 from .async_owner import await_owned_task, run_owned_in_thread
 from .catalog_admission import (
@@ -968,6 +970,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         repair_model_selections: Optional[
             Callable[[frozenset[str]], Awaitable[int]]
         ] = None,
+        rename_model_selections: Optional[Callable[[Mapping[str, str]], Awaitable[int]]] = None,
         now: Callable[[], datetime] = _utc_now,
         recovery: RecoveryPolicy | None = None,
         price_table: Callable[[], PriceTable] | None = None,
@@ -1044,6 +1047,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.cli_presence_refresh = cli_presence_refresh
         self.backend_catalog_changed = backend_catalog_changed
         self.repair_model_selections = repair_model_selections
+        self.rename_model_selections = rename_model_selections
+        self._google_ids_checked: ModelHubConfig | None = None
         self.now = now
         self.recovery = recovery or RecoveryPolicy(now=lambda: self.now())
         self.native_source_ready: Callable[[BackendName, ModelHubSourceConfig], bool] = (
@@ -1635,10 +1640,54 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             repair.menu_entries,
             selections,
         )
+        await self._refresh_repaired_catalogs(repair.backends)
+
+    async def repair_google_model_prefixes(self, *, startup: bool = False) -> None:
+        """Move old Google resource names and their selections before the engine sees them."""
+        async with self._mutation_lock:
+            config = self.store.load()
+            # The store shares immutable snapshots until a save or external
+            # reload. Don't serialize and walk the catalog again on every turn.
+            if config is self._google_ids_checked:
+                return
+            if not any(source.protocol == "google" for source in config.sources):
+                self._google_ids_checked = config
+                return
+            payload = config.to_payload()
+            if not payload_carries_google_model_prefix(payload):
+                self._google_ids_checked = config
+                return
+            try:
+                repair, renames = repair_google_model_prefixes(payload)
+                if not repair.changed:
+                    self._google_ids_checked = config
+                    return
+                if not self._reconcile_store_writable():
+                    return
+                updated = ModelHubConfig.from_payload(repair.payload)
+                # As for credential addresses, keep the config witness until
+                # the owner of SQLite selections has committed the exact map.
+                if renames:
+                    if self.rename_model_selections is None:
+                        return
+                    await self.rename_model_selections(renames)
+                if startup:
+                    # No running consumers yet. Leave projection to first demand.
+                    await self._save_config(updated)
+                    self._engine_synced = False
+                else:
+                    await self._commit_synced(config, updated)
+            except Exception:
+                logger.warning("model hub: could not repair Google model ids", exc_info=True)
+                return
+        if not startup:
+            await self._refresh_repaired_catalogs(repair.backends)
+
+    async def _refresh_repaired_catalogs(self, backends: tuple[str, ...]) -> None:
         # A running backend answers from the catalog it was started with, so
         # reconciling the engine leaves it offering the ids that were just
         # renamed. Same follow-up any other catalog mutation makes.
-        for backend in repair.backends:
+        for backend in backends:
             try:
                 await self._refresh_backend_catalog(cast(BackendName, backend))
             except Exception:
@@ -1814,6 +1863,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         try:
             await self._ensure_runtime_dependency()
             await self._repair_credential_addresses()
+            await self.repair_google_model_prefixes()
             if already_synced:
                 self._engine_preparation_failed = False
                 return
@@ -9847,6 +9897,7 @@ def create_default_service(
     repair_model_selections: Optional[
         Callable[[frozenset[str]], Awaitable[int]]
     ] = None,
+    rename_model_selections: Optional[Callable[[Mapping[str, str]], Awaitable[int]]] = None,
 ) -> ModelHubService:
     if adapter is None:
         from vibe.model_hub_runtime import get_model_hub_engine_adapter
@@ -9907,4 +9958,5 @@ def create_default_service(
         cli_presence_refresh=cli_presence_refresh,
         backend_catalog_changed=backend_catalog_changed,
         repair_model_selections=repair_model_selections,
+        rename_model_selections=rename_model_selections,
     )

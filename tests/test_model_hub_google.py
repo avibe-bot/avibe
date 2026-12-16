@@ -481,23 +481,22 @@ async def test_google_observation_uses_paginated_credential_witness_without_infe
         else:
             assert observed.outcome == ObservationOutcome.OBSERVED
             assert [model.id for model in observed.models] == ["gemini-first", "gemini-second"]
-        models = await probe_models(vendor="custom", protocol="google", base_url=base, secret="synthetic-key")
-        assert [model.id for model in models] == ["gemini-first", "gemini-second"]
-        # A Gemini Source keeps the names Google lists, as its OpenAI-compatible listing always named them, so a
-        # Source moved to this protocol keeps every saved route and session.
-        models = await probe_models(vendor="gemini", protocol="google", base_url=base, secret="synthetic-key")
-        assert [model.id for model in models] == ["models/gemini-first", "models/gemini-second"]
+        for vendor in ("custom", "gemini"):
+            models = await probe_models(vendor=vendor, protocol="google", base_url=base, secret="synthetic-key")
+            assert [model.id for model in models] == ["gemini-first", "gemini-second"]
     assert all(method == "GET" for method, *_ in requests)
     assert all(query.keys() <= {"pageToken"} for _, _, query, _ in requests)
 
 
+@pytest.mark.parametrize("vendor", ["custom", "gemini"])
 @pytest.mark.parametrize("bad_page", [
+    b'{"models":[{"name":"models/"}]}',
     b'{}', b'{"models":[null]}', b'{"models":[{"name":"gemini-invalid"}]}',
     b'{"models":[{"name":"models/good","name":null}]}',
     b'{"models":[],"nextPageToken":42}',
     b'{"models":[],"nextPageToken":"repeat"}',
 ])
-async def test_google_discovery_never_publishes_partial_or_repeated_inventory(bad_page):
+async def test_google_discovery_never_publishes_partial_or_repeated_inventory(bad_page, vendor):
     """A bad continuation must not replace saved inventory with its first page."""
     calls = 0
 
@@ -510,7 +509,7 @@ async def test_google_discovery_never_publishes_partial_or_repeated_inventory(ba
 
     async with _server(handle) as root:
         with pytest.raises(EngineClientError):
-            await probe_models(vendor="custom", protocol="google", base_url=root, secret="synthetic-key")
+            await probe_models(vendor=vendor, protocol="google", base_url=root, secret="synthetic-key")
     assert calls == 2
 
 
