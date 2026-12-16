@@ -6066,9 +6066,12 @@ def test_manual_provider_connection_reaches_controller_confirmed_readiness(monke
             assert state["application"] == "applied" and state["ready"]
 
         async def apply(h):
+            from vibe import opencode_config
+
             renew.assert_awaited_once_with("opencode", False)
             assert len(callbacks) == 1
-            assert await api._read_opencode_config_api_key("test-provider") is None
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("test-provider")).get("apiKey") is None
 
         try:
             await runner.run(ScenarioStep("start", start), ScenarioStep("submit", submit), ScenarioStep("apply", apply))
@@ -8163,13 +8166,16 @@ def test_opencode_v2_oauth_attempt_completion_cancellation_and_readback(monkeypa
             assert not completed_calls
 
         async def complete_and_readback(h):
+            from vibe import opencode_config
+
             res = await auth.submit_web_code(h.web_flow.flow_id, "v2-consent-code")
             assert res["ok"] is True
             await h.web_flow.waiter_task
             assert h.web_flow.state == "success"
             assert completed_calls == [("test-provider", "att_v2_1", {"code": "v2-consent-code"})]
             renew.assert_awaited_once_with("opencode", False)
-            assert await api._read_opencode_config_api_key("test-provider") is None
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("test-provider")).get("apiKey") is None
 
             conn_state = await api.get_backend_connection("opencode")
             assert conn_state["auth"] == "subscription"
@@ -8391,11 +8397,13 @@ def test_opencode_v2_oauth_prompt_answers_and_scoped_offline_provider_auth(tmp_p
             assert failed["ok"] is False
             with sqlite3.connect(db_path) as con:
                 assert con.execute("SELECT active FROM credential WHERE id='cred_gh_944'").fetchone() == (1,)
-            assert await api._read_opencode_config_api_key("github-copilot") is None
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("github-copilot")).get("apiKey") is None
 
             retry = await api.save_opencode_provider_auth_async("github-copilot", replacement)
             assert retry["ok"] is True
-            assert await api._read_opencode_config_api_key("github-copilot") == replacement["api_key"]
+            providers_cfg = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers_cfg.get("github-copilot")).get("apiKey") == replacement["api_key"]
             with sqlite3.connect(db_path) as con:
                 assert con.execute("SELECT id FROM credential WHERE id='cred_gh_944'").fetchone() is None
         finally:

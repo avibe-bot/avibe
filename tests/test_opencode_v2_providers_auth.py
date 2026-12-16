@@ -1126,7 +1126,7 @@ async def test_v2_cleanup_error_after_commit_preserves_newer_edit(monkeypatch, t
     url = "https://relay.example/v1"
 
     async def lose_receipt(pid):
-        assert await api._read_opencode_config_api_key(pid) == "replacement"
+        assert opencode_config.opencode_provider_settings(opencode_config.load_first_opencode_user_config().providers.get(pid)).get("apiKey") == "replacement"
         opencode_config.upsert_opencode_provider_api_key("other", "intervening")
         raise OSError("lost receipt")
 
@@ -1139,8 +1139,9 @@ async def test_v2_cleanup_error_after_commit_preserves_newer_edit(monkeypatch, t
     result = await api.save_opencode_provider_auth_async("openai", {"api_key": "replacement", "base_url": url})
     assert result["ok"] is False
     assert "saved" in result["message"]
-    assert await api._read_opencode_config_api_key("other") == "intervening"
-    assert await api._read_opencode_config_api_key("openai") == "replacement"
+    saved_providers = opencode_config.load_first_opencode_user_config().providers
+    assert opencode_config.opencode_provider_settings(saved_providers.get("other")).get("apiKey") == "intervening"
+    assert opencode_config.opencode_provider_settings(saved_providers.get("openai")).get("apiKey") == "replacement"
     lease.return_value.release.assert_awaited_once()
 
 
@@ -1477,7 +1478,7 @@ async def test_alias_disconnect_removes_only_alias_config_and_preserves_canonica
 
     res = await api.delete_opencode_provider_auth_async("openai-alias")
     assert res["ok"] is True
-    assert await api._read_opencode_config_api_key("openai-alias") is None
+    assert opencode_config.opencode_provider_settings(opencode_config.load_first_opencode_user_config().providers.get("openai-alias")).get("apiKey") is None
     assert any(
         r["active"] and r["integration_id"] == "openai"
         for r in read_v2_credential_metadata_sync(db_path=db_path, strict=True)
