@@ -5,7 +5,10 @@ from __future__ import annotations
 import gc
 import os
 import sqlite3
+import threading
+import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -14,6 +17,7 @@ from sqlalchemy import event
 
 from config.v2_sessions import ActivePollInfo, SessionState, SessionsStore
 from core import device_channel_release
+from modules.sessions_facade import SessionsFacade
 from storage import db as sqlite_db
 from storage import device_migration_target
 from storage.lock import MigrationFileLock, migration_lock_path_for
@@ -404,3 +408,186 @@ def test_sessions_service_bootstrap_memo_invalidates_on_engine_disposal_inode_ch
         assert cut_calls == after_recover
     finally:
         sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+
+def test_overlapping_out_of_order_reloads_preserve_newer_state_and_thread_activation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older overlapping reload finishing last must not overwrite newer published state or swallow activation."""
+    store_dir = tmp_path / "overlap_reloads"
+    store_dir.mkdir()
+    sessions_path = store_dir / "sessions.json"
+    db_path = store_dir / "vibe.sqlite"
+
+    probe_opens = 0
+    orig_probe_init = sqlite_db.SqliteInvalidationProbe.__init__
+
+    def _counting_probe_init(self, *args, **kwargs):
+        nonlocal probe_opens
+        probe_opens += 1
+        return orig_probe_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_db.SqliteInvalidationProbe, "__init__", _counting_probe_init)
+
+    with closing(SessionsStore(sessions_path)) as store, closing(SQLiteSessionsService(db_path)) as writer:
+        facade = SessionsFacade(store)
+        assert facade.is_thread_active_for_user("scheduled", "C1", "t1") is False
+        assert probe_opens == 1
+
+        service = store._service
+        real_read = service._load_active_threads
+        real_poll = service.has_external_write
+        a_read, a_go, b_cold, b_next, b_polled, b_go = (threading.Event() for _ in range(6))
+
+        def _pause_older_read(conn):
+            result = real_read(conn)
+            if not a_read.is_set():
+                a_read.set()
+                assert a_go.wait(8)
+            return result
+
+        def _pause_newer_poll():
+            changed = real_poll()
+            if not changed and a_read.is_set() and not b_cold.is_set():
+                b_cold.set()
+                assert b_next.wait(8)
+            if changed and a_read.is_set() and not b_polled.is_set():
+                b_polled.set()
+                assert b_go.wait(8)
+            return changed
+
+        monkeypatch.setattr(service, "_load_active_threads", _pause_older_read)
+        monkeypatch.setattr(service, "has_external_write", _pause_newer_poll)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                # 1. External write triggers older reload A, which pauses after reading pre-activation threads.
+                writer.upsert_processed_message("C2", "xx", "one")
+                older_future = pool.submit(facade.is_thread_active_for_user, "scheduled", "C0", "t0")
+                assert a_read.wait(8)
+
+                # 2. Newer check B first sees no new write, then sees write #2 and pauses before load().
+                newer_future = pool.submit(facade.is_thread_active_for_user, "scheduled", "C2", "t2")
+                assert b_cold.wait(8)
+                writer.upsert_processed_message("C3", "yy", "two")
+                b_next.set()
+                assert b_polled.wait(8)
+
+                # 3. Scheduled thread activates between B's poll and B's load(); B loads and publishes t1.
+                facade.mark_thread_active("scheduled", "C1", "t1")
+                b_go.set()
+                assert newer_future.result(timeout=8) is False
+                assert "t1" in store.state.active_slack_threads["scheduled"]["C1"]
+
+                # 4. Older reload A finishes last; generation guard must reject stale state overwrite.
+                a_go.set()
+                assert older_future.result(timeout=8) is False
+
+                assert "t1" in store.state.active_slack_threads.get("scheduled", {}).get("C1", {})
+                assert facade.is_thread_active_for_user("scheduled", "C1", "t1") is True
+                assert facade.is_thread_active_for_user("scheduled", "C1", "t1") is True
+
+                # Single probe and independent lookup consumer semantics stay intact for store._service.
+                assert probe_opens == 1
+                assert service.has_external_session_lookup_write() is True
+                assert service.has_external_session_lookup_write() is False
+                assert probe_opens == 1
+                assert "t1" in writer.load_state().active_slack_threads["scheduled"]["C1"]
+            finally:
+                a_go.set()
+                b_next.set()
+                b_go.set()
+
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+
+def test_write_during_load_state_and_failed_maybe_reload_preserve_bulk_invalidation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Commits during a SQLite read, failed maybe_reload(), and direct out-of-order load_state() preserve invariants."""
+    store_dir = tmp_path / "mid_read_and_failure"
+    store_dir.mkdir()
+    sessions_path = store_dir / "sessions.json"
+    db_path = store_dir / "vibe.sqlite"
+
+    with closing(SessionsStore(sessions_path)) as store, closing(SQLiteSessionsService(db_path)) as writer:
+        facade = SessionsFacade(store)
+        service = store._service
+        assert service.has_external_session_lookup_write() is True
+        assert service.has_external_session_lookup_write() is False
+
+        # Case A: Commit happens AFTER pre_read_epoch is sampled and while SQLite snapshot is open,
+        # AND lookup consumer polls the shared probe during the read. Bulk cursor must acknowledge
+        # only pre_read_epoch so the next maybe_reload() still observes the mid-read commit.
+        writer.upsert_processed_message("C2", "xx", "trigger")
+        real_load_threads = service._load_active_threads
+        injected = False
+
+        def _commit_and_poll_lookup_mid_read(conn):
+            nonlocal injected
+            result = real_load_threads(conn)
+            if not injected:
+                injected = True
+                writer.mark_thread_active("scheduled", "C1", "t-mid-read", time.time())
+                assert service.has_external_session_lookup_write() is True
+                assert service.has_external_session_lookup_write() is False
+            return result
+
+        with monkeypatch.context() as m:
+            m.setattr(service, "_load_active_threads", _commit_and_poll_lookup_mid_read)
+            store.maybe_reload()
+
+        assert "t-mid-read" not in store.state.active_slack_threads.get("scheduled", {}).get("C1", {})
+        assert facade.is_thread_active_for_user("scheduled", "C1", "t-mid-read") is True
+
+        # Case B: A failed maybe_reload() after has_external_write() returned True must leave
+        # bulk state invalid so the next maybe_reload() retries and observes the write.
+        writer.mark_thread_active("scheduled", "C1", "t-after-fail", time.time())
+
+        def _boom(_conn):
+            raise RuntimeError("transient reload error")
+
+        with monkeypatch.context() as m:
+            m.setattr(service, "_load_active_threads", _boom)
+            with pytest.raises(RuntimeError, match="transient reload error"):
+                store.maybe_reload()
+
+        assert facade.is_thread_active_for_user("scheduled", "C1", "t-after-fail") is True
+
+    # Case C: Direct overlapping SQLiteSessionsService.load_state() calls finishing out of order
+    # must not let the older load regress _bulk_seen_epoch behind the newer load.
+    with closing(SQLiteSessionsService(db_path)) as reader, closing(SQLiteSessionsService(db_path)) as ext_writer:
+        reader.load_state()
+        assert reader.has_external_write() is False
+
+        ext_writer.mark_thread_active("scheduled", "C1", "t-direct-1", time.time())
+        real_direct_read = reader._load_active_threads
+        older_started, older_release = threading.Event(), threading.Event()
+
+        def _pause_direct_older(conn):
+            result = real_direct_read(conn)
+            if not older_started.is_set():
+                older_started.set()
+                assert older_release.wait(8)
+            return result
+
+        with monkeypatch.context() as m, ThreadPoolExecutor(max_workers=2) as pool:
+            m.setattr(reader, "_load_active_threads", _pause_direct_older)
+            try:
+                older = pool.submit(reader.load_state)
+                assert older_started.wait(8)
+
+                ext_writer.mark_thread_active("scheduled", "C1", "t-direct-2", time.time())
+                newer_state = reader.load_state()
+                assert "t-direct-2" in newer_state.active_slack_threads["scheduled"]["C1"]
+
+                older_release.set()
+                older_state = older.result(timeout=8)
+                assert "t-direct-2" not in older_state.active_slack_threads.get("scheduled", {}).get("C1", {})
+                assert reader.has_external_write() is False
+            finally:
+                older_release.set()
+
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
