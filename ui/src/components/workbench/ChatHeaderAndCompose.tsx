@@ -176,15 +176,14 @@ export const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agent
   // still move to another backend: the server replaces the conversation and
   // hands the next turn a handoff (docs/plans/2026-10-22-session-backend-switch.md).
   // It stays on its backend while a turn is RUNNING (the in-flight turn binds
-  // its native on the current route any moment), as a pending fork, and for
-  // good once it has a Vibey conversation: Vibey is where a session can move
-  // to, never from. A bound session also has no "default" choice, which would
-  // clear it to a blank backend. A locked session with a KNOWN backend keeps
-  // the picker open for same-backend agent/model changes; locked with a BLANK
-  // backend (the global-default route mid-turn) has no valid choice at all —
-  // every concrete pick would 409 — so the picker disables until the turn
-  // settles. Idle blank-backend rows with a native (legacy, pre-backfill) stay
-  // enabled: the server allows their one-time "initial pin".
+  // its native on the current route any moment) or as a pending fork. A bound
+  // session also has no "default" choice, which would clear it to a blank
+  // backend. A locked session with a KNOWN backend keeps the picker open for
+  // same-backend agent/model changes; locked with a BLANK backend (the
+  // global-default route mid-turn) has no valid choice at all — every concrete
+  // pick would 409 — so the picker disables until the turn settles. Idle
+  // blank-backend rows with a native (legacy, pre-backfill) stay enabled: the
+  // server allows their one-time "initial pin".
   const concreteBackend = session.agent_backend?.trim() || null;
   // A fast turn's response confirms or contradicts the fast tier on its hop, so
   // the picker reads that answer again when one ends: the mark follows what ran.
@@ -201,8 +200,7 @@ export const ChatRoutePicker: React.FC<ChatRoutePickerProps> = ({ session, agent
     typeof session.metadata?.fork_source_backend === 'string'
       ? session.metadata.fork_source_backend.trim() || null
       : null;
-  const backendLocked =
-    (nativeBound && concreteBackend === 'vibey') || working || Boolean(pendingForkBackend);
+  const backendLocked = working || Boolean(pendingForkBackend);
   const pinnedBackend = lockAgent
     ? concreteBackend
     : pendingForkBackend ?? (backendLocked ? concreteBackend : null);

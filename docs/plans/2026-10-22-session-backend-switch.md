@@ -13,10 +13,8 @@ The main reason to lift it is to let people move existing sessions onto Vibey.
 
 ## Goal
 
-- A bound session on Claude Code, Codex, or OpenCode can switch to any enabled
-  Agent, including Vibey and the other native backends.
-- A bound Vibey session stays on the Vibey backend. Agents within the Vibey
-  backend remain switchable, as before.
+- An ordinary bound session can switch to any selectable Agent, including
+  from Vibey to another backend. Permanent Bot sessions stay on their Agent.
 - The Avibe session id, transcript, deliveries, Harness callbacks, Watches,
   Tasks, and the Workbench URL do not change. Only the backend-native context
   underneath is replaced.
@@ -31,7 +29,6 @@ context-pressure triggers or automatic policy.
 
 A cross-backend change on a session with a bound native is accepted only when:
 
-- the current backend is not `vibey`;
 - no durable Turn of the session is unsettled, the row is not `running`, and it
   is not a pending fork. The Turn row is written by the controller under the
   same SQLite write lock before anything is dispatched, so it is the reservation
@@ -49,10 +46,11 @@ A cross-backend change on a session with a bound native is accepted only when:
   next turn ahead of `agent_backend`, so a backend-only edit is refused (`400`).
 
 Refusals stay retryable `409`s: `backend_locked` (running or unsettled Turn,
-pending fork, bound Vibey) and `backend_busy` (background backend work,
+pending fork, clearing a bound backend) and `backend_busy` (background backend work,
 controller unreachable).
 
-Unbound sessions keep today's behavior.
+Returning to Vibey before the other backend binds refreshes the marker:
+Vibey binds the same Session id that the old marker would refuse.
 
 ## Design
 
@@ -146,7 +144,8 @@ with the refused retry.
 
 - The handoff is lossy: tool calls, file reads, and reasoning of the old backend
   are not carried. The workspace on disk is shared, and the full transcript is
-  queryable.
+  queryable. Vibey reads its existing context under the same Session id on
+  return. The handoff can overlap that context or omit intervening messages.
 - An idle runtime left on the old backend is reclaimed by that backend's idle
   eviction. It is idle by the switch rule and cannot rebind the row.
 - Legacy non-durable turns do not record a native-start receipt; on that path
@@ -157,7 +156,7 @@ with the refused retry.
 ## Todo
 
 - [x] Plan
-- [x] Storage: shared snapshot insert, bound-switch branch, Vibey lock
+- [x] Storage: shared snapshot insert, bound-switch branch
 - [x] Stale bind guard
 - [x] Handoff builder and `AgentInputMetadata.handoff`
 - [x] Dispatch: release, inject, tag; receipt clears the marker

@@ -4404,7 +4404,7 @@
     "session_agent_unavailable": "源会话的 Agent 已不可用。请选择一个已启用的 Agent 来复刻此会话。",
     "session_send_forbidden": "你没有权限在这个会话里发送消息。",
     "session_archived": "该会话已归档，无法修改它的展示页面。",
-    "backend_locked": "这个会话现在不能切换到该后端：正在运行的回合需要先结束，Vibey 会话只能留在 Vibey。",
+    "backend_locked": "这个会话现在不能切换到该后端：正在运行的回合需要先结束。",
     "backend_busy": "这个会话在当前后端上还有后台任务在运行，等它结束后再切换。",
     "controller_unavailable": "暂时连不上 Avibe 服务，请稍后再试。",
     "continue_agent_unavailable": "Vibey 现在用不了，这个会话暂时没法切换过去。",

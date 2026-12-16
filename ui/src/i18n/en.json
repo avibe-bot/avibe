@@ -4404,7 +4404,7 @@
     "session_agent_unavailable": "The source session's Agent is no longer available. Choose an enabled Agent to fork this session.",
     "session_send_forbidden": "You don't have permission to send in this session.",
     "session_archived": "This session is archived, so its Show Page can't be changed.",
-    "backend_locked": "This session can't change to that backend now. A running turn has to finish first, and a Vibey session stays on Vibey.",
+    "backend_locked": "This session can't change to that backend now. A running turn has to finish first.",
     "backend_busy": "This session still has background work running on its current backend. Switch after it finishes.",
     "controller_unavailable": "Avibe's service isn't reachable right now. Try again in a moment.",
     "continue_agent_unavailable": "Vibey isn't available right now, so this session can't switch to it.",
