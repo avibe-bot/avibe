@@ -2,7 +2,7 @@
 name: use-avibe
 slug: use-avibe
 description: Safely inspect and modify local Avibe configuration, routing, runtime settings, watches, scheduled tasks, Avibe Cloud remote access, and operational state. Also use it to report an Avibe bug, send product feedback, or file a feature request from the current conversation.
-version: 0.9.9
+version: 0.9.10
 ---
 
 # Use Avibe
@@ -12,7 +12,7 @@ Use this skill when the user asks you to configure, repair, explain, or operate 
 Typical requests include:
 
 - enable a Slack, Discord, Telegram, Lark/Feishu, or WeChat scope
-- route one channel or DM user to OpenCode, Claude, Codex, or Antigravity
+- route one channel, topic, or DM user to a Bot, or to OpenCode, Claude, Codex, or Antigravity
 - set a working directory for a channel or DM user
 - choose a backend model, subagent, or reasoning level
 - show or hide intermediate message types
