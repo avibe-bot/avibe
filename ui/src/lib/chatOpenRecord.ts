@@ -80,6 +80,8 @@ type Active = {
   resizes: Resize[];
   overflow: { writes: number; flags: number; resizes: number };
   inputs: number;
+  /** Writes that held or restored the position while the platform was moving the transcript. */
+  movingWrites: number;
   deliberate: boolean;
   lastEventAt: number;
   quietTimer: number;
@@ -128,6 +130,7 @@ export function beginOpenRecord(sessionId: string, measure: () => OpenMeasure | 
     resizes: [],
     overflow: { writes: 0, flags: 0, resizes: 0 },
     inputs: 0,
+    movingWrites: 0,
     deliberate: false,
     lastEventAt: now(),
     quietTimer: 0,
@@ -146,9 +149,11 @@ export function endOpenRecord(): void {
   active = null;
 }
 
-export function noteOpenWrite(site: OpenWriteSite, el: HTMLElement, from: number, to: number): void {
+/** ``moving``: the platform was moving the transcript when the page wrote (a write iOS takes back). */
+export function noteOpenWrite(site: OpenWriteSite, el: HTMLElement, from: number, to: number, moving = false): void {
   const a = active;
   if (!a) return;
+  if (moving && Math.abs(to - from) >= 1) a.movingWrites += 1;
   push(a.writes, OPEN_RECORD_CAPS.writes, { t: ms(a), site, from: int(from), to: int(to), sh: int(el.scrollHeight), ch: int(el.clientHeight) }, 'writes', a);
   bump(a);
 }
@@ -194,7 +199,8 @@ function settle(a: Active) {
   endOpenRecord();
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
   const m = a.measure();
-  if (!isOpenAnomaly(a, m) || !m) return;
+  // A write made while the transcript moved is reported on its own: iOS takes such a write back.
+  if (!m || !(isOpenAnomaly(a, m) || a.movingWrites > 0)) return;
   const at = now();
   if (sends >= MAX_SENDS_PER_PAGE || at - lastSentAt < MIN_SEND_GAP_MS) return;
   lastSentAt = at;
@@ -219,6 +225,7 @@ function settle(a: Active) {
       flags: a.flags,
       resizes: a.resizes,
       overflow: a.overflow,
+      movingWrites: a.movingWrites,
     }),
     keepalive: true,
   }).catch(() => {

@@ -145,7 +145,6 @@ function transcriptOwnsUpwardInput(target: EventTarget, root: HTMLElement): bool
   return true;
 }
 
-// (control run: untouched logic)
 const NO_AGENTS: VibeAgentBrief[] = [];
 const NO_IDS: ReadonlySet<string> = new Set();
 
@@ -1045,7 +1044,7 @@ export const Transcript = memo(function Transcript({
         } else {
           const from = el.scrollTop;
           el.scrollTop = el.scrollHeight;
-          noteOpenWrite('restore-pin', el, from, el.scrollTop);
+          noteOpenWrite('restore-pin', el, from, el.scrollTop, touchesRef.current > 0);
           lastWriteAtRef.current = performance.now();
           pendingWriteScrollEndRef.current = true;
         }
@@ -1068,7 +1067,7 @@ export const Transcript = memo(function Transcript({
       if (fromScroll ? Math.abs(delta) <= 1 : Math.abs(delta) < 0.5) return;
       const before = el.scrollTop;
       el.scrollTop += delta;
-      noteOpenWrite('anchor-hold', el, before, el.scrollTop);
+      noteOpenWrite('anchor-hold', el, before, el.scrollTop, touchesRef.current > 0);
       const applied = el.scrollTop - before;
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;
