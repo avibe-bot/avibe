@@ -16,7 +16,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from core.handlers.model_hub import provenance as provenance_mod
 from core.handlers.model_hub.provenance import (
+    PROVENANCE_SETTLEMENT_WAIT_SECONDS,
     BoundedProvenanceStore,
     TurnCorrelationRegistry,
 )
@@ -493,5 +495,146 @@ def test_runtime_gateway_and_service_wire_correlation_end_to_end(tmp_path) -> No
         assert time.monotonic() - started < 1.0
         assert closed_exc.value.status == 409
         assert gateway.correlation._settlement_waiters == {}
+
+    asyncio.run(run())
+
+
+def test_single_off_loop_store_read_on_all_paths() -> None:
+    """Every provenance lookup executes exactly one provenance.get off the controller event loop."""
+
+    async def run() -> None:
+        loop_thread = threading.current_thread()
+        service, registry, _records = _in_memory_service(
+            {
+                "turn_direct": ("claude", "direct"),
+                "turn_running": ("claude", None),
+                "turn_settled": ("claude", None),
+                "turn_finishing": ("claude", None),
+            }
+        )
+        _record_served_hub_trace(registry, "turn_running", scope="proc_run")
+        _record_served_hub_trace(registry, "turn_settled", scope="proc_settled")
+        registry.settle(
+            "turn_settled",
+            settled_by=SETTLED_BY_TERMINAL_RESULT,
+            ts="2026-12-16T00:00:00Z",
+        )
+        _record_served_hub_trace(registry, "turn_finishing", scope="proc_fin")
+        registry.mark_turn_finishing("turn_finishing")
+
+        get_threads: list[threading.Thread] = []
+        known_threads: list[threading.Thread] = []
+        original_get = service.provenance.get
+        original_known = service._known_turn
+
+        def counted_get(tid: str):
+            get_threads.append(threading.current_thread())
+            return original_get(tid)
+
+        def counted_known(tid: str):
+            known_threads.append(threading.current_thread())
+            return original_known(tid)
+
+        service.provenance.get = counted_get  # type: ignore[method-assign]
+        service._known_turn = counted_known  # type: ignore[method-assign]
+
+        # 1. Unknown turn: 1 off-loop provenance.get + 1 off-loop _known_turn.
+        with pytest.raises(ModelHubError) as exc_unknown:
+            await service.get_turn_provenance_async("turn_unknown", settlement_wait_seconds=5.0)
+        assert exc_unknown.value.status == 404
+        assert len(get_threads) == 1 and get_threads[0] is not loop_thread
+        assert len(known_threads) == 1 and known_threads[0] is not loop_thread
+
+        # 2. Direct turn: 1 off-loop provenance.get + 1 off-loop _known_turn.
+        get_threads.clear()
+        known_threads.clear()
+        with pytest.raises(ModelHubError) as exc_direct:
+            await service.get_turn_provenance_async("turn_direct", settlement_wait_seconds=5.0)
+        assert exc_direct.value.status == 409
+        assert exc_direct.value.detail == "models.provenance.direct_mode"
+        assert len(get_threads) == 1 and get_threads[0] is not loop_thread
+        assert len(known_threads) == 1 and known_threads[0] is not loop_thread
+
+        # 3. Mid-stream running turn (finishing=False): 1 off-loop provenance.get + 1 off-loop _known_turn.
+        get_threads.clear()
+        known_threads.clear()
+        with pytest.raises(ModelHubError) as exc_running:
+            await service.get_turn_provenance_async("turn_running", settlement_wait_seconds=5.0)
+        assert exc_running.value.status == 409
+        assert len(get_threads) == 1 and get_threads[0] is not loop_thread
+        assert len(known_threads) == 1 and known_threads[0] is not loop_thread
+
+        # 4. Already-settled turn: 1 off-loop provenance.get, 0 _known_turn.
+        get_threads.clear()
+        known_threads.clear()
+        settled = await service.get_turn_provenance_async("turn_settled", settlement_wait_seconds=5.0)
+        assert settled["outcome"] == "served"
+        assert len(get_threads) == 1 and get_threads[0] is not loop_thread
+        assert known_threads == []
+
+        # 5. Finishing turn: 0 reads while waiting, then 1 off-loop provenance.get after settle().
+        get_threads.clear()
+        known_threads.clear()
+        reader = asyncio.create_task(
+            service.get_turn_provenance_async("turn_finishing", settlement_wait_seconds=5.0)
+        )
+        await asyncio.sleep(0)
+        assert not reader.done()
+        assert get_threads == []
+        registry.settle(
+            "turn_finishing",
+            settled_by=SETTLED_BY_TERMINAL_RESULT,
+            ts="2026-12-16T00:00:00Z",
+        )
+        record = await reader
+        assert record["outcome"] == "served"
+        assert len(get_threads) == 1 and get_threads[0] is not loop_thread
+        assert known_threads == []
+
+    asyncio.run(run())
+
+
+def test_stuck_finishing_trace_deadline_is_stamped_once_and_never_stalls_future_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unsettled finishing trace stamps one monotonic deadline; expired lookups return 409 in 0 ms."""
+
+    now = [100.0]
+    monkeypatch.setattr(provenance_mod, "_monotonic", lambda: now[0])
+
+    async def run() -> None:
+        turn_id = "turn_stuck_finishing"
+        service, registry, _records = _in_memory_service({turn_id: ("claude", None)})
+        _record_served_hub_trace(registry, turn_id, scope="proc_stuck")
+
+        registry.mark_turn_finishing(turn_id)
+        expected_deadline = 100.0 + PROVENANCE_SETTLEMENT_WAIT_SECONDS
+        assert registry._traces[turn_id].finishing is True
+        assert registry._traces[turn_id].finishing_deadline == expected_deadline
+
+        # Repeat finishing / admission-close marks never extend the stamped deadline.
+        now[0] = 100.5
+        registry.mark_turn_finishing(turn_id)
+        registry.close_turn_admission(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT)
+        assert registry._traces[turn_id].finishing_deadline == expected_deadline
+
+        # A shorter caller timeout times out without clearing the turn's deadline.
+        with pytest.raises(ModelHubError) as short_exc:
+            await service.get_turn_provenance_async(turn_id, settlement_wait_seconds=0.02)
+        assert short_exc.value.status == 409
+        assert registry._traces[turn_id].finishing_deadline == expected_deadline
+        assert registry._settlement_waiters == {}
+
+        # Once the per-turn deadline elapses, subsequent reads return 409 immediately in 0 ms.
+        now[0] = expected_deadline + 0.01
+        for _ in range(3):
+            started = time.monotonic()
+            with pytest.raises(ModelHubError) as expired_exc:
+                await service.get_turn_provenance_async(turn_id, settlement_wait_seconds=5.0)
+            assert time.monotonic() - started < 0.25
+            assert expired_exc.value.code == "provenance_unavailable"
+            assert expired_exc.value.status == 409
+            assert expired_exc.value.detail == "models.provenance.attribution_ambiguous"
+            assert registry._settlement_waiters == {}
 
     asyncio.run(run())

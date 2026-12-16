@@ -58,6 +58,7 @@ from .migration import (
     MigrationReauthorizationRequiredError,
 )
 from .migration_journal import TakeoverStateError
+from .provenance import PROVENANCE_SETTLEMENT_WAIT_SECONDS
 from .quota import QuotaSourceRef, SubscriptionQuotaError
 from .request import ModelHubRequest
 from .resolver import (
@@ -75,7 +76,6 @@ from .usage import ServiceCatalogEntry, SourceIdentity
 
 # Keep the service logger name so log-level filters and caplog assertions stay identical.
 logger = logging.getLogger("core.handlers.model_hub.service")
-PROVENANCE_SETTLEMENT_WAIT_SECONDS: Final[float] = 2.0
 
 
 def _service():
@@ -1841,9 +1841,6 @@ class _ModelHubUsageAndProbeMixin:
         normalized = str(turn_id or "").strip()
         if not normalized:
             raise ModelHubError("turn_not_found", status=404)
-        record = self.provenance.get(normalized)
-        if record is not None:
-            return record
         correlation = self._turn_correlation()
         waiter = getattr(correlation, "wait_for_finishing_settlement", None)
         if callable(waiter):
@@ -1853,7 +1850,7 @@ class _ModelHubUsageAndProbeMixin:
                 else settlement_wait_seconds
             )
             await waiter(normalized, timeout=timeout)
-        return self.get_turn_provenance(normalized)
+        return await asyncio.to_thread(self.get_turn_provenance, normalized)
 
     def get_model_provenance(self, backend: str, model_id: object) -> dict | None:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or normalized_model_id(model_id) != model_id:

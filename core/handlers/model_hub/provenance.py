@@ -11,6 +11,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional
 
 from core.agent_core.ai.errors import redact_provider_text
@@ -59,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 SERVED_HOP_HEADER = "x-avibe-served-hop"
 SERVED_HOP_HEADER_MAX_BYTES = 4096
+PROVENANCE_SETTLEMENT_WAIT_SECONDS = 2.0
 
 
 class ServedHopHeaderTooLarge(ValueError):
@@ -856,6 +858,9 @@ class TurnTrace:
     # provenance readers can await the imminent ``settle()`` instead of racing
     # off-loop terminal persistence (#5548).
     finishing: bool = False
+    # Monotonic deadline stamped once when ``finishing`` transitions False -> True
+    # so a stuck unsettled trace never stalls subsequent provenance lookups.
+    finishing_deadline: float | None = None
     # Both causes veto mutation. Backend acknowledgments keep terminal copy
     # readable; explicit user cancellation suppresses live copy as before.
     outcome_frozen: Literal["backend_failure", "user_cancellation"] | None = None
@@ -2872,6 +2877,13 @@ class TurnCorrelationRegistry:
             except RuntimeError:
                 pass
 
+    @staticmethod
+    def _stamp_trace_finishing(trace: TurnTrace) -> None:
+        if not trace.finishing:
+            trace.finishing = True
+        if trace.finishing_deadline is None:
+            trace.finishing_deadline = _monotonic() + PROVENANCE_SETTLEMENT_WAIT_SECONDS
+
     def mark_turn_finishing(self, turn_id: str) -> None:
         """Mark an active turn trace as entering terminalization before ``settle()``."""
 
@@ -2881,7 +2893,7 @@ class TurnCorrelationRegistry:
         with self._lock:
             trace = self._traces.get(normalized)
             if trace is not None:
-                trace.finishing = True
+                self._stamp_trace_finishing(trace)
 
     def wake_all_settlement_waiters(self) -> None:
         """Release all pending settlement waiters (used during gateway shutdown)."""
@@ -2903,7 +2915,8 @@ class TurnCorrelationRegistry:
         """Wait for an already-finishing turn trace to complete ``settle()``.
 
         Returns ``True`` when awakened by settlement, or ``False`` immediately
-        if ``turn_id`` has no active finishing trace or if ``timeout`` expires.
+        if ``turn_id`` has no active finishing trace, its per-turn settlement
+        deadline has already elapsed, or ``timeout`` expires first.
         """
 
         normalized = str(turn_id or "").strip()
@@ -2916,9 +2929,14 @@ class TurnCorrelationRegistry:
             trace = self._traces.get(normalized)
             if trace is None or not trace.finishing:
                 return False
+            remaining = timeout
+            if trace.finishing_deadline is not None:
+                remaining = min(timeout, trace.finishing_deadline - _monotonic())
+                if remaining <= 0:
+                    return False
             self._settlement_waiters.setdefault(normalized, []).append(entry)
         try:
-            await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+            await asyncio.wait_for(asyncio.shield(future), timeout=remaining)
             return True
         except (TimeoutError, asyncio.TimeoutError):
             return False
@@ -2940,7 +2958,7 @@ class TurnCorrelationRegistry:
             trace = self._traces.get(str(turn_id or "").strip())
             if trace is None:
                 return
-            trace.finishing = True
+            self._stamp_trace_finishing(trace)
             if trace.admission_closed:
                 return
             trace.admission_closed = True
