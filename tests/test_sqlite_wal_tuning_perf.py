@@ -1,4 +1,4 @@
-"""Contracts for writable SQLite WAL synchronous=NORMAL and wal_autocheckpoint=4096 tuning."""
+"""Contracts for writable SQLite WAL synchronous=FULL and wal_autocheckpoint=4096 tuning."""
 
 from __future__ import annotations
 
@@ -14,12 +14,11 @@ from storage import loop_writers
 from storage.migrations import run_migrations
 
 
-def test_writable_wal_engine_sets_synchronous_normal_and_wal_autocheckpoint_4096(
+def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_4096(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """Writable WAL engines configure synchronous=NORMAL (1) and wal_autocheckpoint=4096 on new and existing DBs."""
-    assert sqlite_db.SQLITE_SYNCHRONOUS_PRAGMA == "NORMAL"
+    """Writable WAL engines keep synchronous=FULL (2) and set wal_autocheckpoint=4096 on new and existing DBs."""
     assert sqlite_db.SQLITE_WAL_AUTOCHECKPOINT_PAGES == 4096
 
     db_path = tmp_path / "wal_tuned.sqlite"
@@ -30,12 +29,19 @@ def test_writable_wal_engine_sets_synchronous_normal_and_wal_autocheckpoint_4096
     monkeypatch.setattr(loop_writers, "_loop_thread", None)
     loop_writers.bind_loop_thread()
 
-    # 1. Brand-new database transitions into WAL and applies the WAL-only tuning pragmas.
+    # 1. Brand-new database transitions into WAL, keeps synchronous=FULL (2), and raises wal_autocheckpoint.
+    first_traced_sql: list[str] = []
     first = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+
+    @event.listens_for(first, "connect", insert=True)
+    def _trace_first(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(first_traced_sql.append)
+
     try:
         with first.connect() as conn:
+            first_connect_sql = list(first_traced_sql)
             assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
             assert (
                 conn.exec_driver_sql("PRAGMA journal_size_limit").scalar_one()
@@ -44,6 +50,8 @@ def test_writable_wal_engine_sets_synchronous_normal_and_wal_autocheckpoint_4096
             )
     finally:
         first.dispose()
+
+    assert not any("synchronous" in stmt.lower() for stmt in first_connect_sql), first_connect_sql
 
     def _pragma_writes() -> int:
         return sum(
@@ -54,16 +62,25 @@ def test_writable_wal_engine_sets_synchronous_normal_and_wal_autocheckpoint_4096
 
     assert _pragma_writes() == 1
 
-    # 2. Already-WAL database applies the same pragmas with zero additional tracked connect writes.
+    # 2. Already-WAL database applies wal_autocheckpoint=4096 with zero additional tracked connect writes
+    #    and never lowers PRAGMA synchronous.
+    second_traced_sql: list[str] = []
     second = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+
+    @event.listens_for(second, "connect", insert=True)
+    def _trace_second(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(second_traced_sql.append)
+
     try:
         with second.connect() as conn:
+            second_connect_sql = list(second_traced_sql)
             assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
     finally:
         second.dispose()
 
+    assert not any("synchronous" in stmt.lower() for stmt in second_connect_sql), second_connect_sql
     assert _pragma_writes() == 1
 
 
@@ -155,8 +172,8 @@ def test_explicit_caller_wal_autocheckpoint_zero_override_is_preserved(tmp_path:
         engine.dispose()
 
 
-def test_wal_normal_durability_survives_checkpoint_and_engine_reopen(tmp_path: Path) -> None:
-    """Committed rows under synchronous=NORMAL survive checkpoint_sqlite_wal, engine disposal, and fresh reopen."""
+def test_wal_full_durability_survives_checkpoint_and_engine_reopen(tmp_path: Path) -> None:
+    """Committed rows under synchronous=FULL and wal_autocheckpoint=4096 survive checkpoint and reopen."""
     db_path = tmp_path / "durability.sqlite"
     wal_path = Path(f"{db_path}-wal")
     run_migrations(db_path)
@@ -165,7 +182,7 @@ def test_wal_normal_durability_survives_checkpoint_and_engine_reopen(tmp_path: P
     engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=False)
     try:
         with engine.begin() as conn:
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
             conn.exec_driver_sql("CREATE TABLE durable_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             for idx in range(64):
@@ -232,13 +249,13 @@ def test_higher_wal_autocheckpoint_reduces_auto_checkpoint_cycles_on_hot_updates
         baseline_checkpoints = _read_wal_checkpoint_seq(baseline_wal) - baseline_seq_start
         assert conn.execute("SELECT seq FROM hot WHERE id = 1").fetchone() == (tx_count,)
 
-    # Tuned production engine: synchronous=NORMAL, wal_autocheckpoint=4096.
-    tuned_db = tmp_path / "tuned_normal_4096.sqlite"
+    # Tuned production engine: synchronous=FULL, wal_autocheckpoint=4096.
+    tuned_db = tmp_path / "tuned_full_4096.sqlite"
     tuned_wal = Path(f"{tuned_db}-wal")
     engine = sqlite_db.create_sqlite_engine(tuned_db, read_only=False)
     try:
         with engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 1
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
             assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
             conn.exec_driver_sql("CREATE TABLE hot (id INTEGER PRIMARY KEY, seq INTEGER, payload TEXT)")
             conn.exec_driver_sql("INSERT INTO hot (id, seq, payload) VALUES (1, 0, ?)", (payload,))
