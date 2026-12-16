@@ -11734,7 +11734,7 @@ def _run_install_command(
 
             return {
                 "ok": True,
-                "message": f"{name} {mode}d successfully" if mode == "install" else f"{name} upgraded successfully",
+                "message": f"{name} installed successfully" if mode == "install" else f"{name} upgraded successfully",
                 "path": installed_path,
                 "output": output,
                 "detection": health,
