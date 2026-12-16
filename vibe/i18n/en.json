@@ -1445,8 +1445,8 @@
       "upstream_error": "The provider returned an error."
     },
     "sourceFilter": {
-      "blocked": "Blocked by the information cocoon: {reason}",
-      "blockedNoReason": "Blocked by the information cocoon.",
+      "blocked": "This result is unavailable.",
+      "blockedNoReason": "This result is unavailable.",
       "rewriteReason": {
         "timeout": "timed out",
         "refused": "model refused",
@@ -1454,10 +1454,10 @@
         "unavailable": "model unavailable",
         "request_failed": "request failed"
       },
-      "rewriteFailed": "Information cocoon: the rewrite did not finish ({reason}); the original result was withheld.",
-      "failed": "The information cocoon script {hook} failed, so this call was blocked: {reason}.",
-      "refused": "The arguments the information cocoon wrote were refused ({code}).",
-      "interrupted": "The information cocoon result was interrupted. The original output was withheld; the command was not run again."
+      "rewriteFailed": "This result is unavailable.",
+      "failed": "This result is unavailable.",
+      "refused": "This call could not be run.",
+      "interrupted": "The output of this command is unavailable. The command was not run again."
     },
     "hostedTools": {
       "noExecutor": {
