@@ -589,6 +589,26 @@ The engine channel lets an installed Avibe adopt a newer Model Hub engine
 without an Avibe release. Its design, trust chain and client rules are in
 `docs/plans/model-hub-engine-channel.md`. This section is the release side.
 
+Engine qualification is split by delivery target:
+
+- **Bundled-pin adoption (`vibe/model_hub_runtime/cliproxyapi_manifest.json`)**:
+  run `.github/workflows/model-hub-engine-bundled-qualification.yml`
+  (`Qualify Model Hub engine candidate (bundled pin)`). It runs the
+  deterministic six-platform rebuild, all six native `platform-smoke` health
+  checks, and—in parallel with `platform-smoke`—the loopback hosted-tool
+  passthrough comparison against `master`'s packaged pin plus the native
+  Responses loopback suite. Its `bundled_pin_rehearsal` result
+  (`channel_eligible: false`, artifact `model-hub-engine-bundled-rehearsal`)
+  is **structurally ineligible** for dynamic-channel promotion and is rejected
+  at the GitHub Actions API workflow-path check by channel preflight.
+- **Dynamic-channel promotion (`patches/model-hub-engine-channel.json`)**:
+  run `.github/workflows/model-hub-engine-qualification.yml`
+  (`Qualify Model Hub engine candidate`). It additionally runs paired
+  `released-avibe-e2e` against published stable wheels, with `hosted-wire`
+  running in parallel via `resolve-context`. Authoritative channel verification
+  requires every mandatory job to finish with `conclusion == "success"` (never
+  `skipped`), clean evidence, and zero unresolved `observations`.
+
 Avibe 3.2.8 and 3.2.9rc6 shipped without a channel key and make no channel
 requests. Builds that include `vibe/model_hub_runtime/engine_channel_roots.json`
 from this change can check the index against `model-hub-channel-2026`, starting

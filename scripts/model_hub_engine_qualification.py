@@ -53,10 +53,13 @@ MANIFEST_FILE = "model-hub-engine-manifest.json"
 PACKAGED_MANIFEST = "vibe/model_hub_runtime/cliproxyapi_manifest.json"
 WHEEL_SERVICE_ENTRY = "vibe/service_main.py"
 QUALIFICATION_WORKFLOW_PATH = ".github/workflows/model-hub-engine-qualification.yml"
+BUNDLED_QUALIFICATION_WORKFLOW_PATH = ".github/workflows/model-hub-engine-bundled-qualification.yml"
 MIRROR_RELEASE_ROOT = "https://dl.avibe.bot/releases"
 UNTRUSTED_REHEARSAL_ARTIFACT = "model-hub-engine-untrusted-rehearsal"
 UNTRUSTED_ASSETS_ARTIFACT = "model-hub-engine-untrusted-assets"
 TRUSTED_ASSETS_ARTIFACT = "model-hub-engine-trusted-assets"
+BUNDLED_REHEARSAL_ARTIFACT = "model-hub-engine-bundled-rehearsal"
+BUNDLED_ASSETS_ARTIFACT = "model-hub-engine-bundled-assets"
 AVIBE_ROLES = ("minimum", "current_stable")
 E2E_SELECTION = ["-m", "e2e_model_hub", "tests/e2e"]
 #: What a released-Avibe run records about itself.
@@ -64,11 +67,14 @@ E2E_PROVENANCE_FIELDS = ("tests_commit", "tests_sha256", "dependencies_sha256", 
 RELEASED_E2E_ACTION = ".github/actions/model-hub-released-e2e/action.yml"
 ORIGINS_MODULE = "scripts/model_hub_engine_qualification_origins.py"
 EVIDENCE_ARTIFACT_PREFIX = "untrusted-rehearsal-evidence-"
+BUNDLED_EVIDENCE_ARTIFACT_PREFIX = "bundled-evidence-"
 MAX_EVIDENCE_ARTIFACTS = 64
 MAX_EVIDENCE_REPORTS = 256
 MAX_EVIDENCE_REPORT_BYTES = 512 * 1024
 RESULT_NAME = "untrusted_rehearsal"
+BUNDLED_RESULT_NAME = "bundled_pin_rehearsal"
 EVIDENCE_CLASSES = frozenset({"build", "platform_smoke", "hosted_wire", "released_avibe_e2e", "backward_state", "lifecycle"})
+BUNDLED_EVIDENCE_CLASSES = frozenset({"build", "platform_smoke", "hosted_wire", "native_responses"})
 
 
 HARNESS_FILES = (
@@ -839,6 +845,147 @@ def evidence_problems(
     return problems
 
 
+def bundled_evidence_problems(
+    candidate: Candidate,
+    evidence: Sequence[Any],
+    *,
+    baselines: Mapping[str, str],
+    min_native_responses_tests: int = 9,
+) -> list[str]:
+    """Validate bundled-pin rehearsal evidence; never eligible for dynamic-channel promotion."""
+
+    by_class: dict[str, list[dict[str, Any]]] = {}
+    problems: list[str] = []
+    for item in evidence:
+        if not isinstance(item, dict):
+            problems.append("evidence: a document is not an object")
+            continue
+        kind = item.get("class")
+        if not isinstance(kind, str) or kind not in BUNDLED_EVIDENCE_CLASSES:
+            problems.append("evidence: an unrecognized document class was reported")
+            continue
+        by_class.setdefault(kind, []).append(item)
+
+    def bound(item: Mapping[str, Any]) -> bool:
+        return item.get("manifest_sha256") == candidate.manifest_sha256
+
+    builds = by_class.get("build", [])
+    if len(builds) != 1 or not bound(builds[0]) or builds[0].get("reproduced") is not True or (
+        builds[0].get("assets") != candidate.identity()["assets"]
+    ):
+        problems.append("build: no report reproduced the reviewed manifest and its six assets")
+
+    smoke_items = by_class.get("platform_smoke", [])
+    smokes = {item.get("platform"): item for item in smoke_items}
+    if len(smoke_items) != len(smokes):
+        problems.append("platform_smoke: duplicate platform reports were recorded")
+    for archive in candidate.spec.archives:
+        item = smokes.get(archive.platform)
+        if (
+            item is None
+            or not bound(item)
+            or item.get("archive_sha256") != archive.sha256
+            or item.get("binary_sha256") != archive.binary_sha256
+            or item.get("reported_version") != candidate.spec.version
+            or item.get("health") != "ok"
+        ):
+            problems.append(
+                f"platform_smoke: {archive.platform} did not report a passing health check from the reviewed archive"
+            )
+
+    compared: dict[str, str] = {}
+    for tag, digest in baselines.items():
+        if tag == candidate.asset_release_tag:
+            if digest != candidate.manifest_sha256:
+                problems.append(
+                    f"hosted_wire: baseline {tag} has different manifest bytes than candidate "
+                    f"({digest} != {candidate.manifest_sha256})"
+                )
+            continue
+        compared[tag] = digest
+    wire_items = by_class.get("hosted_wire", [])
+    wires = {item.get("baseline_tag"): item for item in wire_items}
+    if len(wire_items) != len(wires):
+        problems.append("hosted_wire: duplicate baseline reports were recorded")
+    for tag, digest in sorted(compared.items()):
+        wire = wires.get(tag)
+        if wire is None or not bound(wire) or wire.get("baseline_manifest_sha256") != digest or not wire.get("cases"):
+            problems.append(f"hosted_wire: no comparison report for {tag}")
+        elif wire.get("differences") and tag not in candidate.hosted_wire_changes:
+            problems.append(f"hosted_wire: the passthrough differs from {tag} and the record gives no reviewed reason")
+
+    native_reports = by_class.get("native_responses", [])
+    native = native_reports[0] if len(native_reports) == 1 else None
+    junit = native.get("junit") if isinstance(native, dict) else None
+    if (
+        native is None
+        or not bound(native)
+        or not isinstance(junit, dict)
+        or type(junit.get("tests")) is not int
+        or junit["tests"] < min_native_responses_tests
+        or junit.get("failed") != 0
+        or junit.get("skipped") != 0
+    ):
+        problems.append(
+            f"native_responses: no clean loopback report with at least {min_native_responses_tests} passing cases"
+        )
+    return problems
+
+
+def build_bundled_rehearsal(
+    candidate: Candidate,
+    evidence: Sequence[Any],
+    *,
+    baselines: Mapping[str, str],
+    run_id: int,
+    run_attempt: int,
+    head_sha: str,
+    min_native_responses_tests: int = 9,
+) -> dict[str, Any]:
+    """Assemble a bundled-pin rehearsal record; structurally ineligible for dynamic-channel promotion."""
+
+    observations = bundled_evidence_problems(
+        candidate,
+        evidence,
+        baselines=baselines,
+        min_native_responses_tests=min_native_responses_tests,
+    )
+    return {
+        "schema_version": 1,
+        "result": BUNDLED_RESULT_NAME,
+        "scope": "bundled_pin",
+        "channel_eligible": False,
+        "repository": REPOSITORY,
+        "workflow_path": BUNDLED_QUALIFICATION_WORKFLOW_PATH,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "head_sha": head_sha,
+        "candidate": candidate.identity(),
+        "baselines": dict(sorted(baselines.items())),
+        "evidence": list(evidence),
+        "observations": observations,
+    }
+
+
+def required_rehearsal_job_names(
+    *,
+    avibe_roles: Sequence[str] = AVIBE_ROLES,
+    include_resolve_context: bool = True,
+) -> frozenset[str]:
+    """Exact GitHub Actions job names that must succeed for a channel-eligible rehearsal."""
+
+    names = {
+        "build",
+        *(f"platform-smoke ({platform})" for platform in EXPECTED_PLATFORMS),
+        "hosted-wire",
+        *(f"released-avibe-e2e ({role})" for role in avibe_roles),
+        RESULT_NAME,
+    }
+    if include_resolve_context:
+        names.add("resolve-context")
+    return frozenset(names)
+
+
 def build_untrusted_rehearsal(
     candidate: Candidate,
     evidence: Sequence[Any],
@@ -872,7 +1019,8 @@ def build_untrusted_rehearsal(
     }
 
 def run_identity_problems(result: Mapping[str, Any], *, api: Callable[[str], Any],
-                          reviewed_revision: str | None = None) -> list[str]:
+                          reviewed_revision: str | None = None,
+                          avibe_roles: Sequence[str] = AVIBE_ROLES) -> list[str]:
     """Check the rehearsal's run identity without treating job output as proof."""
 
     run_id, attempt = result.get("run_id"), result.get("run_attempt")
@@ -919,12 +1067,29 @@ def run_identity_problems(result: Mapping[str, Any], *, api: Callable[[str], Any
     if not isinstance(jobs, list) or not isinstance(listing.get("total_count"), int) or listing["total_count"] != len(jobs):
         problems.append("the rehearsal's jobs cannot be read completely")
     else:
+        seen_jobs: dict[str, list[Any]] = {}
         for job in jobs:
             if not isinstance(job, dict) or not isinstance(job.get("name"), str):
                 problems.append("the rehearsal has an unreadable job result")
                 continue
-            if job.get("status") not in {None, "completed"}:
-                problems.append(f"job {job['name']!r} is not complete")
+            name = job["name"]
+            if job.get("status") != "completed":
+                problems.append(f"job {name!r} is not complete")
+            conclusion = job.get("conclusion")
+            seen_jobs.setdefault(name, []).append(conclusion)
+            if reviewed_revision is not None and conclusion != "success":
+                problems.append(f"job {name!r} did not succeed: {conclusion!r}")
+        if reviewed_revision is not None:
+            expected_jobs = required_rehearsal_job_names(
+                avibe_roles=avibe_roles,
+                include_resolve_context=reviewed_revision not in FROZEN_HARNESS_FILES,
+            )
+            for required in sorted(expected_jobs):
+                conclusions = seen_jobs.get(required)
+                if not conclusions:
+                    problems.append(f"mandatory job {required!r} is missing from the rehearsal attempt")
+                elif len(conclusions) != 1:
+                    problems.append(f"mandatory job {required!r} appeared more than once")
     return problems
 
 
@@ -968,6 +1133,13 @@ def verify_untrusted_rehearsal(
                 problems.append("the rehearsal contains a non-object report")
             elif "manifest_sha256" in item and item.get("manifest_sha256") != candidate.manifest_sha256:
                 problems.append("the rehearsal contains a report for different candidate bytes")
+    if reviewed_revision is not None:
+        if result.get("observations") != []:
+            problems.append("the rehearsal recorded unresolved observations")
+        if isinstance(evidence, list):
+            ev_problems = evidence_problems(candidate, evidence, baselines=baselines, avibe=avibe)
+            if ev_problems:
+                problems.append("the rehearsal evidence is incomplete or failing: " + "; ".join(ev_problems))
     if problems:
         raise QualificationError("the untrusted rehearsal cannot be used: " + "; ".join(problems))
 
@@ -1030,6 +1202,16 @@ def build_evidence(candidate_dir: Path, asset_dir: Path) -> dict[str, Any]:
         "manifest_sha256": candidate.manifest_sha256,
         "assets": candidate.identity()["assets"],
         "reproduced": True,
+    }
+
+
+def native_responses_evidence(candidate: Candidate, junit: Path, *, min_tests: int = 9) -> dict[str, Any]:
+    summary = require_junit_all_passed(junit, min_tests=min_tests)
+    return {
+        "class": "native_responses",
+        "manifest_sha256": candidate.manifest_sha256,
+        "junit": summary,
+        "min_tests": min_tests,
     }
 
 
@@ -1255,7 +1437,7 @@ def _load_released(path: Path) -> ReleasedAvibe:
         raise QualificationError(f"{path.name} is not a released Avibe record") from exc
 
 
-def collect_evidence(directory: Path) -> list[dict[str, Any]]:
+def collect_evidence(directory: Path, *, prefix: str = EVIDENCE_ARTIFACT_PREFIX) -> list[dict[str, Any]]:
     """Read bounded JSON reports as untrusted data, never as executable input.
 
     Artifact and producer names are not authentication. The trusted workflow
@@ -1271,7 +1453,7 @@ def collect_evidence(directory: Path) -> list[dict[str, Any]]:
         raise QualificationError("the rehearsal contains too many evidence artifacts")
     evidence: list[dict[str, Any]] = []
     for entry in entries:
-        if entry.is_symlink() or not entry.is_dir() or not entry.name.startswith(EVIDENCE_ARTIFACT_PREFIX):
+        if entry.is_symlink() or not entry.is_dir() or not entry.name.startswith(prefix):
             raise QualificationError(f"{entry.name} is not an untrusted rehearsal evidence artifact")
         files = sorted(entry.iterdir())
         if len(files) > MAX_EVIDENCE_REPORTS:
@@ -1481,6 +1663,26 @@ def _build_parser() -> argparse.ArgumentParser:
     rehearsal_result.add_argument("--head-sha", required=True)
     rehearsal_result.add_argument("--output", type=Path, required=True)
 
+    native_resp = command(
+        "evidence-native-responses",
+        "Require every native Responses loopback case to pass and record candidate-bound evidence.",
+    )
+    native_resp.add_argument("--junit", type=Path, required=True)
+    native_resp.add_argument("--min-tests", type=int, default=9)
+    native_resp.add_argument("--output", type=Path, required=True)
+
+    bundled_result = command(
+        "assemble-bundled-rehearsal",
+        "Assemble and verify a bundled-pin rehearsal record (not eligible for dynamic-channel promotion).",
+    )
+    bundled_result.add_argument("--evidence-dir", type=Path, required=True)
+    bundled_result.add_argument("--baselines", type=Path, required=True)
+    bundled_result.add_argument("--run-id", type=int, required=True)
+    bundled_result.add_argument("--run-attempt", type=int, required=True)
+    bundled_result.add_argument("--head-sha", required=True)
+    bundled_result.add_argument("--min-native-responses-tests", type=int, default=9)
+    bundled_result.add_argument("--output", type=Path, required=True)
+
     verify = command("verify-untrusted-rehearsal", "Check trusted run identity and bytes without authorizing promotion.")
     verify.add_argument("--baselines", type=Path, required=True, help="JSON object: release tag to manifest SHA-256")
     verify.add_argument("--rehearsal", type=Path, required=True)
@@ -1574,6 +1776,28 @@ def main(argv: list[str] | None = None) -> int:
             }
         elif args.command == "evidence-smoke":
             result = platform_smoke_evidence(args.candidate_dir, args.asset_dir, args.work_dir)
+        elif args.command == "evidence-native-responses":
+            result = native_responses_evidence(candidate, args.junit, min_tests=args.min_tests)
+        elif args.command == "assemble-bundled-rehearsal":
+            baselines = _read_json(args.baselines)
+            if not isinstance(baselines, dict) or not all(
+                isinstance(tag, str) and isinstance(digest, str) for tag, digest in baselines.items()
+            ):
+                raise QualificationError("baselines maps a release tag to a manifest SHA-256")
+            result = build_bundled_rehearsal(
+                candidate,
+                collect_evidence(args.evidence_dir, prefix=BUNDLED_EVIDENCE_ARTIFACT_PREFIX),
+                baselines=baselines,
+                run_id=args.run_id,
+                run_attempt=args.run_attempt,
+                head_sha=args.head_sha,
+                min_native_responses_tests=args.min_native_responses_tests,
+            )
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            if result["observations"]:
+                raise QualificationError("bundled-pin rehearsal failed: " + "; ".join(result["observations"]))
+            return 0
         elif args.command == "released-avibe":
             api = _api(token)
             version = candidate.min_avibe_version if args.role == "minimum" else current_stable_avibe(api)
