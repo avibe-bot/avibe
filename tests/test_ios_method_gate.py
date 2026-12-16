@@ -17,7 +17,15 @@ import pytest
 import yaml
 
 from ios.scripts import method_gate as gate
-from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
+from ios.scripts.method_gate_plan import (
+    DATA,
+    Policy,
+    RC_BUCKETS,
+    SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS,
+    TARGETS,
+    UNREVIEWED_DEFAULT_TENTHS,
+    rows,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RC_SET_SHA256 = '786f772ae615919ee228d74a21e5422a13b7296d4c7e02c461bf84f070c66bfc'
@@ -209,12 +217,114 @@ def test_ios_ci_timing_weights_stay_aligned_across_manifests_and_balance_rc_shar
     assert mismatches == {}
 
     p = Policy.load()
+    assert p.rc_set_sha256() == RC_SET_SHA256
+    assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     assert all(m in p.tenths and p.tenths[m] >= 0 for m in p.rc_methods)
     rc = p.select(current_catalog(p), [], 'workflow_dispatch', 'rc')
     assert max(rc['estimated_tenths']) - min(rc['estimated_tenths']) <= 2
     shard_of = {m: idx for idx, shard in enumerate(rc['shards']) for m in shard}
     top4 = sorted(p.rc_methods, key=lambda m: (-p.tenths[m], m))[:4]
     assert len({shard_of[m] for m in top4}) == 4
+    fixture_shards = {shard_of[m] for m in p.rc_methods if m.startswith(UI + '/')}
+    assert len(fixture_shards) == 1
+
+
+def _synthetic_policy(entries: list[tuple[str, int]]) -> Policy:
+    categories = {m: 'GATING' for m, _ in entries}
+    tenths = {m: w for m, w in entries}
+    rc_buckets = {m: 'BOUNDARY_CONFIRMED' for m, _ in entries}
+    return Policy(categories=categories, tenths=tenths, owners={}, rc_buckets=rc_buckets)
+
+
+def test_unreviewed_methods_use_per_class_median_fallback_and_clamp_deterministically():
+    # Odd-count class (median = 300), even-count class (floor average of 100 and 101 = 100),
+    # all-zero class (clamped to max(1, 0) = 1), and unknown class (default 10).
+    entries = [
+        (f'{APP}/HeavyTests/testA', 100),
+        (f'{APP}/HeavyTests/testB', 300),
+        (f'{APP}/HeavyTests/testC', 900),
+        (f'{APP}/EvenTests/testA', 100),
+        (f'{APP}/EvenTests/testB', 101),
+        (f'{APP}/ZeroTests/testA', 0),
+        (f'{APP}/ZeroTests/testB', 0),
+        (f'{UI}/FixtureTests/testOnly', 20),
+    ]
+    p = _synthetic_policy(entries)
+    medians = p._class_median_tenths()
+    assert medians[(APP, 'HeavyTests')] == 300
+    assert medians[(APP, 'EvenTests')] == 100
+    assert medians[(APP, 'ZeroTests')] == 0
+
+    new_heavy = f'{APP}/HeavyTests/testUnreviewedHeavy'
+    new_even = f'{APP}/EvenTests/testUnreviewedEven'
+    new_zero = f'{APP}/ZeroTests/testUnreviewedZero'
+    new_unknown = f'{APP}/BrandNewTests/testUnreviewedBrandNew'
+    assert p._method_tenths(new_heavy, medians) == 300
+    assert p._method_tenths(new_even, medians) == 100
+    assert p._method_tenths(new_zero, medians) == 1
+    assert p._method_tenths(new_unknown, medians) == UNREVIEWED_DEFAULT_TENTHS
+
+    catalog = {
+        APP: [m for m, _ in entries if m.startswith(APP + '/')] + [new_heavy, new_even, new_zero, new_unknown],
+        UI: [m for m, _ in entries if m.startswith(UI + '/')],
+    }
+    res = p.select(catalog, [], 'workflow_dispatch', 'rc')
+    assert set(res['unreviewed_gating']) == {new_heavy, new_even, new_zero, new_unknown}
+    # Total estimated load reflects class-median weights rather than flat 1.0s (10 tenths) defaults.
+    expected_method_sum = (100 + 300 + 900 + 100 + 101 + 1 + 1 + 20) + (300 + 100 + 1 + UNREVIEWED_DEFAULT_TENTHS)
+    # Single UI method (20 + 600 = 620) exceeds fair share ((1934 + 600) // 4 = 633)? 620 <= 633 -> includes +600.
+    assert sum(res['estimated_tenths']) == expected_method_sum + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+
+
+def test_secondary_target_colocation_overhead_toy_safety_oversized_split_and_determinism():
+    # 1. Small 2-method secondary target fitting fair share: co-located on 1 shard with +600 launch overhead.
+    primary_entries = [(f'{APP}/MainTests/testP{i:02d}', 300) for i in range(12)]
+    secondary_small = [
+        (f'{UI}/SheetTests/testS1', 200),
+        (f'{UI}/SheetTests/testS2', 50),
+    ]
+    p_small = _synthetic_policy(primary_entries + secondary_small)
+    cat_small = {
+        APP: [m for m, _ in primary_entries],
+        UI: [m for m, _ in secondary_small],
+    }
+    res_small = p_small.select(cat_small, [], 'workflow_dispatch', 'rc')
+    shard_of = {m: idx for idx, s in enumerate(res_small['shards']) for m in s}
+    assert shard_of[secondary_small[0][0]] == shard_of[secondary_small[1][0]]
+    assert sum(res_small['estimated_tenths']) == (
+        12 * 300 + 250 + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+    )
+    # Deterministic regardless of input catalog order.
+    cat_reversed = {APP: list(reversed(cat_small[APP])), UI: list(reversed(cat_small[UI]))}
+    assert p_small.select(cat_reversed, [], 'workflow_dispatch', 'rc') == res_small
+
+    # 2. Single-method secondary target fitting fair share: still receives +600 launch overhead.
+    secondary_one = [(f'{UI}/SheetTests/testSingle', 200)]
+    p_one = _synthetic_policy(primary_entries + secondary_one)
+    res_one = p_one.select(
+        {APP: [m for m, _ in primary_entries], UI: [secondary_one[0][0]]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    assert sum(res_one['estimated_tenths']) == (
+        12 * 300 + 200 + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+    )
+
+    # 3. Toy 4-method catalog (2 primary + 2 secondary): must NOT co-locate into <4 units or raise Empty XCTest shard.
+    p_toy = _synthetic_policy([(A, 60), (B, 50), (C, 40), (D, 30)])
+    res_toy = p_toy.select(BASE, [], 'workflow_dispatch', 'rc')
+    assert res_toy['shards'] == [[A], [B], [C], [D]]
+    assert res_toy['estimated_tenths'] == [60, 50, 40, 30]
+
+    # 4. Oversized secondary target exceeding fair share: splits across multiple shards automatically.
+    secondary_huge = [(f'{UI}/HeavyUITests/testH{i:02d}', 500) for i in range(6)]  # 3000 + 600 = 3600 > fair share
+    p_huge = _synthetic_policy(primary_entries + secondary_huge)
+    res_huge = p_huge.select(
+        {APP: [m for m, _ in primary_entries], UI: [m for m, _ in secondary_huge]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    huge_ui_shards = {idx for idx, s in enumerate(res_huge['shards']) if any(m.startswith(UI + '/') for m in s)}
+    assert len(huge_ui_shards) >= 2
+    assert sum(res_huge['estimated_tenths']) == 12 * 300 + 6 * 500
 
 
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):

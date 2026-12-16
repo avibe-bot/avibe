@@ -14,6 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGETS = tuple(native.SCHEMES)
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 SHARDS = {'rc': 4, 'rc-drill': 4, 'optional-pr': 4}
+UNREVIEWED_DEFAULT_TENTHS = 10
+SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS = 600
 RC_BUCKETS = frozenset({'MAIN_PATH', 'BOUNDARY_CONFIRMED', 'BOUNDARY_PRESUMED'})
 RC_EXCLUDED_BUCKETS = frozenset({'RETAIN_NOT_AUTOMATIC', 'REMAINING_NIGHTLY_ONLY'})
 ALL_RC_BUCKETS = RC_BUCKETS | RC_EXCLUDED_BUCKETS
@@ -966,6 +968,31 @@ class Policy:
             )
         return defined_by_target
 
+    def _class_median_tenths(self) -> dict[tuple[str, str], int]:
+        """Deterministic integer median ``tenths`` per ``(target, class)`` across reviewed methods."""
+        by_class: dict[tuple[str, str], list[int]] = {}
+        for method, weight in self.tenths.items():
+            target, cls, _ = method.split('/')
+            by_class.setdefault((target, cls), []).append(weight)
+        medians: dict[tuple[str, str], int] = {}
+        for key, values in by_class.items():
+            ordered = sorted(values)
+            mid = len(ordered) // 2
+            medians[key] = (
+                ordered[mid]
+                if len(ordered) % 2 == 1
+                else (ordered[mid - 1] + ordered[mid]) // 2
+            )
+        return medians
+
+    def _method_tenths(self, method: str, class_medians: dict[tuple[str, str], int]) -> int:
+        if method in self.tenths:
+            return self.tenths[method]
+        target, cls, _ = method.split('/')
+        if (target, cls) in class_medians:
+            return max(1, class_medians[(target, cls)])
+        return UNREVIEWED_DEFAULT_TENTHS
+
     def select(self, catalogs, pr_required, event, scope):
         if scope not in SHARDS:
             raise ValueError(f'Unknown iOS gate scope: {scope!r}')
@@ -991,14 +1018,72 @@ class Policy:
         unknown = enabled - self.categories.keys() - self.owners.keys()
         selected = self.rc_methods | unknown
         non_rc_active = enabled - selected - groups['external']
+
+        num_shards = SHARDS[scope]
+        class_medians = self._class_median_tenths()
+        raw_weights = {m: self._method_tenths(m, class_medians) for m in selected}
+        load_weights = {m: max(1, w) for m, w in raw_weights.items()}
+        total_method_tenths = sum(load_weights.values())
+
+        # Co-locate small secondary targets (e.g. AvibeSheetFixtureTests) onto one shard
+        # with an explicit target-launch overhead so other shards skip an extra xcodebuild
+        # + simulator install invocation. Automatically falls back to individual packing when
+        # co-locating would leave fewer units than shards or exceed one shard's fair share.
+        primary_target = TARGETS[0]
+        secondary_by_target: dict[str, list[str]] = {}
+        for target in TARGETS:
+            if target == primary_target:
+                continue
+            target_methods = sorted(
+                (m for m in selected if m.startswith(target + '/')),
+                key=lambda m: (-raw_weights[m], m),
+            )
+            if target_methods:
+                secondary_by_target[target] = target_methods
+
+        overhead_targets: set[str] = set()
+        remaining_units = len(selected)
+        total_overhead = 0
+        for target, target_methods in secondary_by_target.items():
+            target_load = sum(load_weights[m] for m in target_methods)
+            units_if_grouped = remaining_units - len(target_methods) + 1
+            fair_share = (
+                total_method_tenths + total_overhead + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+            ) // num_shards
+            if (
+                units_if_grouped >= num_shards
+                and (SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS + target_load) <= fair_share
+            ):
+                overhead_targets.add(target)
+                remaining_units = units_if_grouped
+                total_overhead += SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+
+        # Place the num_shards slowest individual methods on distinct shards first so a
+        # secondary-target launch-overhead bundle never forces two top methods together.
+        top_methods = set(sorted(selected, key=lambda m: (-raw_weights[m], m))[:num_shards])
+        units: list[tuple[int, int, int, str, list[str]]] = []
+        grouped_methods: set[str] = set()
+        for target in sorted(overhead_targets):
+            target_methods = secondary_by_target[target]
+            grouped_methods.update(target_methods)
+            unit_load = SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS + sum(load_weights[m] for m in target_methods)
+            raw_sum = sum(raw_weights[m] for m in target_methods)
+            rank = 0 if top_methods.intersection(target_methods) else 1
+            units.append((rank, unit_load, raw_sum, target_methods[0], target_methods))
+        for method in sorted(selected - grouped_methods):
+            rank = 0 if method in top_methods else 1
+            units.append((rank, load_weights[method], raw_weights[method], method, [method]))
+
         # Longest estimated duration first. Break ties by number of methods so
         # the many 0.0s samples do not all incur XCTest overhead on one worker.
-        shards = [[] for _ in range(SHARDS[scope])]
-        loads = [0] * len(shards)
-        for method in sorted(selected, key=lambda m: (-self.tenths.get(m, 10), m)):
-            index = min(range(len(shards)), key=lambda i: (loads[i], len(shards[i]), i))
-            shards[index].append(method)
-            loads[index] += max(1, self.tenths.get(method, 10))
+        shards = [[] for _ in range(num_shards)]
+        loads = [0] * num_shards
+        for _rank, unit_load, _raw_sum, _key, unit_methods in sorted(
+            units, key=lambda u: (u[0], -u[1], -u[2], u[3]),
+        ):
+            index = min(range(num_shards), key=lambda i: (loads[i], len(shards[i]), i))
+            shards[index].extend(unit_methods)
+            loads[index] += unit_load
         if not all(shards):
             raise ValueError('Empty XCTest shard')
         return {
