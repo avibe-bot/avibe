@@ -21,11 +21,21 @@ import pytest
 from storage.lock import (
     MigrationFileLock,
     MigrationLockTimeout,
+    _refused_holder_pid,
     _try_lock,
     migration_lock_path_for,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize('content', [b'1' * 65536, b'12\xff', b'012', b'4294967296'],
+                         ids=['huge', 'binary', 'leading_zero', 'overflow'])
+def test_refused_descriptor_never_reports_a_malformed_pid(tmp_path, content):
+    path = tmp_path / 'migration.lock'
+    path.write_bytes(content)
+    with path.open('a+', encoding='utf-8') as handle:
+        assert _refused_holder_pid(handle) is None
 
 
 def _free_for_another_thread(lock_path: Path) -> bool:

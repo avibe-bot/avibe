@@ -419,9 +419,8 @@ def _main_lock(main, deadline):
             if remaining <= 0:
                 raise
             waited = True
+            # Try once more even after a clipped sleep: the holder may have just released.
             time.sleep(min(.05, remaining))
-            if time.monotonic() >= stop:
-                raise
     try:
         yield waited
     finally:

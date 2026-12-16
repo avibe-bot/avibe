@@ -128,7 +128,9 @@ def test_first_start_after_upgrade_with_queued_page(tmp_path, monkeypatch):
     assert page.exitcode == 0
 
 
-@pytest.mark.parametrize('remaining, release, tries', [(10., True, 2), (10., False, 40), (7.52, False, 1), (7., False, 1)])
+@pytest.mark.parametrize('remaining, release, tries', [
+    (10., True, 2), (10., False, 41), (7.52, True, 2), (7.52, False, 2), (7., False, 1),
+])
 def test_main_lock_wait_preserves_cut_budget(fresh_paired_home, monkeypatch, remaining, release, tries):
     registry = paths.get_sqlite_state_path()
     # A separate descriptor outside the thread-reentrant registry owns the real OS lock.
@@ -153,15 +155,52 @@ def test_main_lock_wait_preserves_cut_budget(fresh_paired_home, monkeypatch, rem
     monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: clock, sleep=advance))
     monkeypatch.setattr(handoff, '_parent', lambda deadline: parents.append(clock) or (os.getpid(), 'owner'))
     monkeypatch.setattr(lock, '_try_lock', observe)
+    window = min(2., max(0., remaining - 7.5))
+    expected_end = 100 + (min(.05, window) if release else window)
     try:
         if release:
             assert handoff._attempt(registry, clock + remaining, False) == handoff.READY
-            assert parents[:2] == [100., 100.05]
+            assert parents[:2] == pytest.approx([100., expected_end])
         else:
             with pytest.raises(lock.MigrationLockTimeout):
                 handoff._attempt(registry, clock + remaining, False)
         assert len(attempts) == tries
-        assert clock == pytest.approx(100 + min(2., max(0., remaining - 7.5)) if not release else 100.05)
+        assert attempts[-1] == clock == pytest.approx(expected_end)
+    finally:
+        if not holder.closed:
+            lock._release_file_lock(holder)
+
+
+@pytest.mark.parametrize('changed', ['service', 'registry', 'home'])
+def test_waited_acquisition_revalidates_before_open(fresh_paired_home, monkeypatch, changed):
+    from storage.registry_binding import IncompatibleDatabaseRevisionError
+
+    registry = paths.get_sqlite_state_path()
+    holder = lock._acquire_file_lock(lock.migration_lock_path_for(registry), None)
+
+    def release(seconds):
+        assert not holder.closed
+        if changed == 'registry':
+            registry.rename(registry.with_suffix('.original'))
+            registry.touch()
+        elif changed == 'home':
+            os.link(registry, registry.with_suffix('.alias'))  # Same binding, no longer uniquely owned.
+        lock._release_file_lock(holder)
+
+    def parent(deadline):
+        return (os.getpid(), 'successor' if changed == 'service' and holder.closed else 'original')
+
+    try:
+        monkeypatch.setattr(handoff, 'time', SimpleNamespace(monotonic=lambda: 100., sleep=release))
+        monkeypatch.setattr(handoff, '_parent', parent)
+        monkeypatch.setattr(sqlite3, 'connect', lambda *a, **kw: pytest.fail('opened before revalidation'))
+        if changed == 'home':
+            assert handoff._attempt(registry, 110., False) == handoff.UNUSABLE
+        else:
+            error = handoff.admission.CutoverBusy if changed == 'service' else IncompatibleDatabaseRevisionError
+            with pytest.raises(error):
+                handoff._attempt(registry, 110., False)
+        assert holder.closed
     finally:
         if not holder.closed:
             lock._release_file_lock(holder)
