@@ -7,7 +7,9 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -347,7 +349,7 @@ open class MainActivity : Activity() {
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
         val compatibilityChrome = selected != null && (isolatedProcess || !webFeatures.documentStart)
         val loading = if (compatibilityChrome) WorkbenchLoading(this) else null
-        val avatar = if (compatibilityChrome) compatibilityAvatar() else null
+        val avatar = if (compatibilityChrome) compatibilityAvatar(selected?.accountInitial) else null
         val accountBar = selected?.takeUnless { compatibilityChrome }?.let {
             LinearLayout(this).apply {
                 addView(button(R.string.account) { showAccountFromRuntime("sheet-account") })
@@ -414,15 +416,35 @@ open class MainActivity : Activity() {
         browser.load(route)
     }
 
-    private fun compatibilityAvatar() = ImageButton(this).apply {
-        setImageResource(R.drawable.account_avatar)
-        visibility = View.GONE
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(0xFFF0F2F6.toInt())
+    private fun compatibilityAvatar(initial: String?): View {
+        val avatar = if (initial == null) {
+            ImageButton(this).apply { setImageResource(R.drawable.account_avatar) }
+        } else {
+            Button(this).apply {
+                text = initial
+                gravity = Gravity.CENTER
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(0xFF007F9A.toInt())
+                setPadding(0, 0, 0, 0)
+            }
         }
-        contentDescription = getString(R.string.account)
-        setOnClickListener { showAccountFromRuntime("sheet-account") }
+        return avatar.apply {
+            visibility = View.GONE
+            stateListAnimator = null
+            val circle = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                if (initial == null) {
+                    setColor(0xFFF0F2F6.toInt())
+                } else {
+                    setColor(0xFFE4F2F6.toInt())
+                    setStroke(dp(1), 0xFF99D3E0.toInt())
+                }
+            }
+            background = InsetDrawable(circle, dp(8))
+            contentDescription = getString(R.string.account)
+            setOnClickListener { showAccountFromRuntime("sheet-account") }
+        }
     }
 
     private fun showFailure(message: Int) {

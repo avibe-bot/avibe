@@ -13,7 +13,13 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
 
-internal data class InstanceSelection(val accountId: String, val id: String, val origin: WebOrigin, val name: String)
+internal data class InstanceSelection(
+    val accountId: String,
+    val id: String,
+    val origin: WebOrigin,
+    val name: String,
+    val accountInitial: String?,
+)
 
 /** Account operations share a queue across Activity recreation. Only a fresh discovery can open an instance. */
 internal class MobileAccountSession(context: Context, private val isolatedProcess: Boolean) {
@@ -258,9 +264,15 @@ internal class MobileAccountSession(context: Context, private val isolatedProces
     }
 
     private fun selection(session: JSONObject, id: String?): InstanceSelection? {
-        val account = session.optJSONObject("account")?.getString("id") ?: return null
+        val account = session.optJSONObject("account") ?: return null
         val item = instances(session).singleOrNull { it.getString("id") == id && it.getBoolean("available") } ?: return null
-        return WebOrigin.fromUrl(item.getString("url"))?.let { InstanceSelection(account, item.getString("id"), it, item.getString("name")) }
+        val email = (account.opt("email") as? String)?.trim().orEmpty()
+        val initial = email.takeIf { it.isNotEmpty() }?.let {
+            String(Character.toChars(it.codePointAt(0))).uppercase()
+        }
+        return WebOrigin.fromUrl(item.getString("url"))?.let {
+            InstanceSelection(account.getString("id"), item.getString("id"), it, item.getString("name"), initial)
+        }
     }
 
     private fun instances(session: JSONObject): List<JSONObject> = session.optJSONArray("instances")?.let {
