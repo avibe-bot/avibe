@@ -2555,8 +2555,8 @@ _LEDGER_EXECUTOR: Optional[_AbandonableWriter] = None
 # magnitude under it, so nothing but a disk that has stopped answering gets here.
 _DURABILITY_WAIT_SECONDS: Final = 2.0
 # A leading-edge in-memory window lets readers see calls immediately while one
-# durable full-file rewrite serves the calls collected for up to five seconds.
-_USAGE_WRITE_COALESCE_SECONDS: Final = 5.0
+# durable full-file rewrite serves the calls collected for up to thirty seconds.
+_USAGE_WRITE_COALESCE_SECONDS: Final = 30.0
 # How long a price table the writer read decides context tiers before a flush reads
 # it again. A read parses the whole models.dev copy, megabytes, so it happens on the
 # writer's thread rather than once per call; the override file is hand-edited, and
@@ -2998,7 +2998,7 @@ class UsageWriter:
             self._drainers -= 1
 
     async def _flush_pending(self) -> None:
-        """Persist each leading-edge buffer after at most five seconds.
+        """Persist each leading-edge buffer after at most thirty seconds.
 
         Acceptance is synchronous and readers project the buffer immediately. The
         timer only delays the durable full-file rewrite; ``drain`` wakes it for
