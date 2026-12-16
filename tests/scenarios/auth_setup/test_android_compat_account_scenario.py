@@ -49,10 +49,12 @@ def evaluate(page, expression):
     return reply["result"]["result"].get("value")
 
 
-def press(page, label):
+def press(page, label, *, prefix=False):
+    quoted = json.dumps(label)
+    match = f".startsWith({quoted})" if prefix else f" === {quoted}"
     wait_for(lambda: evaluate(page, f"""(() => {{
         const button = [...document.querySelectorAll('button')].find(
-            item => item.textContent.trim() === {json.dumps(label)} || item.getAttribute('aria-label') === {json.dumps(label)}
+            item => item.textContent.trim(){match} || item.getAttribute('aria-label') === {quoted}
         );
         if (!button || button.disabled) return false;
         button.click();
@@ -73,7 +75,8 @@ def fill(page, selector, value):
 @pytest.mark.skipif(os.environ.get("AVIBE_ANDROID_COMPAT_SCENARIO") != "1", reason="needs the isolated API 35 fixture")
 def test_android_compat_account_retires_storage_after_failed_sign_out():
     """AUTH-SETUP-949: retire account A locally and restore only B after a cold launch."""
-    assert adb("emu", "avd", "name").splitlines()[0] == "avibe_api35_aosp_arm64"
+    # Read the guest boot property so pytest can keep its isolated HOME.
+    assert adb("shell", "getprop", "ro.boot.qemu.avd_name") == "avibe_api35_aosp_arm64"
     assert adb("shell", "getprop", "ro.build.version.sdk") == "35"
     assert "Active default network: none" in adb("shell", "dumpsys", "connectivity")
     assert adb("shell", "pm", "path", PACKAGE).startswith("package:")
@@ -114,7 +117,7 @@ def test_android_compat_account_retires_storage_after_failed_sign_out():
             press(page, "Sign in with password")
             fill(page, "#mobile-login-password", "fixture-password")
             press(page, "Sign in")
-            press(page, "Personal workstation")
+            press(page, "Personal workstation", prefix=True)
             return wait_for(lambda: target(WORKBENCH), "same Workbench origin")
 
         def principal(page):
@@ -131,7 +134,7 @@ def test_android_compat_account_retires_storage_after_failed_sign_out():
                 if not xml:
                     return False
                 for node in ElementTree.fromstring(xml).iter("node"):
-                    if node.get("class") == "android.widget.Button" and node.get("text") == "Account":
+                    if node.get("package") == PACKAGE and node.get("content-desc") == "Account" and node.get("clickable") == "true":
                         x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
                         adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
                         return True
@@ -148,8 +151,9 @@ def test_android_compat_account_retires_storage_after_failed_sign_out():
             assert principal(first) == "account-normal"
             fill(first, "textarea", "Isolated account A message")
             press(first, "Send")
-            wait_for(lambda: evaluate(first, "document.body.innerText.includes('Isolated fixture reply')"), "account A reply")
+            wait_for(lambda: evaluate(first, "document.body?.innerText.includes('Isolated fixture reply')"), "account A reply")
             assert evaluate(first, "localStorage.setItem('fixture-draft-owner', 'A'); localStorage.getItem('fixture-draft-owner')") == "A"
+            press(first, "Back")
             wait_for(open_account_avatar, "native account avatar")
             page = wait_for(lambda: target(ACCOUNT), "native account sheet")
             signed_out_before = observed()["signedOutReads"]
@@ -157,7 +161,7 @@ def test_android_compat_account_retires_storage_after_failed_sign_out():
             fresh = wait_for(lambda: (pid if (pid := process()) and pid != old else None), "fresh account process")
             forward(fresh)
             page = wait_for(lambda: target(ACCOUNT), "signed-out account page")
-            wait_for(lambda: evaluate(page, "document.body.innerText.includes('Continue with email')"), "welcome after sign-out")
+            wait_for(lambda: evaluate(page, "document.body?.innerText.includes('Continue with email')"), "welcome after sign-out")
             assert target(WORKBENCH) is None
             after = observed()
             assert after["failedSignOutsWithSession"] == before["failedSignOutsWithSession"] + 1
