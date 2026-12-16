@@ -1,6 +1,6 @@
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useBotOrderHold, useBots } from '@/context/BotsContext';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Bot as BotIcon, Check, ChevronDown, FolderOpen, HelpCircle, Info, Loader2, Lock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -112,13 +112,19 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   const storedBotHandle = value.routing.bot_handle ?? null;
   const [choosingBot, setChoosingBot] = useState(false);
   const [botMenuOpen, setBotMenuOpen] = useState(false);
+  const lockReasonId = useId();
+  const botRadioRef = useRef<HTMLButtonElement | null>(null);
+  const agentRadioRef = useRef<HTMLButtonElement | null>(null);
 
-  const activeChoosingBot = isOwner && storedBotHandle === null && choosingBot;
-  const isBot = storedBotHandle !== null || activeChoosingBot;
+  const hasStoredBot = storedBotHandle !== null;
+  const activeChoosingBot = isOwner && !hasStoredBot && choosingBot;
+  // Selecting "伙伴" opens the Bot picker without hiding the Agent fields until
+  // a Bot is actually chosen and stored.
+  const showBotPicker = hasStoredBot || activeChoosingBot;
   // Non-owners cannot bind, rebind, or unbind a Bot: a Bot-bound room is locked
   // whole, while an Agent room stays editable with only the Bot side locked.
-  const readOnly = !isOwner && storedBotHandle !== null;
-  const botLocked = !isOwner && storedBotHandle === null;
+  const readOnly = !isOwner && hasStoredBot;
+  const botLocked = !isOwner && !hasStoredBot;
   const effectiveBotMenuOpen = !readOnly && botMenuOpen;
   useBotOrderHold(effectiveBotMenuOpen);
 
@@ -141,7 +147,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
     if (readOnly) return;
     if (target === 'bot') {
       if (botLocked) return;
-      if (storedBotHandle !== null) {
+      if (hasStoredBot) {
         setBotMenuOpen(true);
         return;
       }
@@ -152,20 +158,35 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
     }
     setBotMenuOpen(false);
     setChoosingBot(false);
-    if (storedBotHandle !== null) {
+    if (hasStoredBot) {
       onChange({ routing: { ...value.routing, bot_handle: null } });
     }
+  };
+
+  const handleTargetRadioKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, current: 'bot' | 'agent') => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'ArrowUp' && event.key !== 'ArrowDown') {
+      return;
+    }
+    event.preventDefault();
+    if (readOnly) return;
+    const next: 'bot' | 'agent' = current === 'bot' ? 'agent' : 'bot';
+    if (next === 'bot' && botLocked) return;
+    (next === 'bot' ? botRadioRef.current : agentRadioRef.current)?.focus();
+    handleSelectTarget(next);
   };
 
   const handleSelectBot = (handle: string) => {
     setBotMenuOpen(false);
     setChoosingBot(false);
     if (handle === storedBotHandle) return;
-    onChange({ routing: botOnlyRouting(handle) });
+    onChange({
+      routing: botOnlyRouting(handle),
+      ...(value.bot_available === false ? { bot_available: undefined } : {}),
+    });
   };
 
   const botSentence = (() => {
-    if (!isBot || !storedBotHandle || isBotUnavailable) return null;
+    if (!hasStoredBot || isBotUnavailable) return null;
     if (effectiveScopeKind === 'user') {
       return t(
         dmUser?.isAdmin ? 'channelList.botSentenceDmAdmin' : 'channelList.botSentenceDmMember',
@@ -180,10 +201,10 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   })();
 
   const showBindTurnedOnNote =
-    bindTurnedOn && isBot && !isBotUnavailable && !readOnly && canManageAccessMembers && effectiveRequireBind;
+    bindTurnedOn && hasStoredBot && !isBotUnavailable && !readOnly && canManageAccessMembers && effectiveRequireBind;
 
   const fieldLabelClass = 'text-xs font-medium uppercase text-muted';
-  const responsiveRowLabelClass = isBot
+  const responsiveRowLabelClass = hasStoredBot
     ? 'text-[13px] text-foreground md:text-xs md:font-medium md:uppercase md:text-muted'
     : fieldLabelClass;
 
@@ -199,24 +220,28 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
           <div
             role="radiogroup"
             aria-label={t('channelList.bindTo')}
+            aria-describedby={readOnly || botLocked ? lockReasonId : undefined}
             className={clsx(
               'inline-flex rounded-lg border border-edge bg-field p-0.5',
               readOnly && 'opacity-60',
             )}
           >
             {(['bot', 'agent'] as const).map((each) => {
-              const selected = (isBot ? 'bot' : 'agent') === each;
+              const selected = (showBotPicker ? 'bot' : 'agent') === each;
               const disabled = readOnly || (each === 'bot' && botLocked);
               return (
                 <button
                   key={each}
+                  ref={each === 'bot' ? botRadioRef : agentRadioRef}
                   type="button"
                   role="radio"
                   aria-checked={selected}
+                  tabIndex={disabled ? -1 : selected ? 0 : -1}
                   disabled={disabled}
                   onClick={() => handleSelectTarget(each)}
+                  onKeyDown={(event) => handleTargetRadioKeyDown(event, each)}
                   className={clsx(
-                    'inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-[12px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring md:py-1',
                     selected ? 'bg-surface text-foreground shadow-elevation-1' : 'text-muted hover:text-foreground',
                     disabled && 'cursor-default hover:text-muted',
                     each === 'bot' && botLocked && 'opacity-60',
@@ -229,7 +254,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
             })}
           </div>
           {(readOnly || botLocked) && (
-            <span className="inline-flex items-center gap-1 text-[12px] text-muted">
+            <span id={lockReasonId} className="inline-flex items-center gap-1 text-[12px] text-muted">
               {!botLocked && <Lock size={12} />}
               {botLocked ? t('channelList.botTargetOwnerOnly') : t('channelList.botLockedOwnerOnly')}
             </span>
@@ -238,18 +263,21 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
 
         <div className="grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-[minmax(0,40%)_1fr]">
           <div>
-            {isBot ? (
+            {showBotPicker ? (
               <Popover
                 open={effectiveBotMenuOpen}
                 onOpenChange={(next) => {
-                  if (!readOnly) setBotMenuOpen(next);
+                  if (readOnly) return;
+                  setBotMenuOpen(next);
+                  if (!next && !hasStoredBot) {
+                    setChoosingBot(false);
+                  }
                 }}
               >
                 <PopoverTrigger asChild>
                   <button
                     type="button"
                     disabled={readOnly}
-                    aria-haspopup="listbox"
                     aria-expanded={effectiveBotMenuOpen}
                     className={clsx(
                       'flex h-11 w-full items-center gap-2.5 rounded-lg border px-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
@@ -301,7 +329,9 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                 >
                   <div role="listbox" aria-label={t('channelList.bindTargetBot')} className="max-h-72 space-y-0.5 overflow-y-auto">
                     {bots.length === 0 ? (
-                      <div className="px-2.5 py-2 text-[12px] text-muted">{t('channelList.botEmptyList')}</div>
+                      <div className="px-2.5 py-2 text-[12px] text-muted">
+                        {botsListed ? t('channelList.botEmptyList') : t('common.loading')}
+                      </div>
                     ) : (
                       bots.map((each) => {
                         const name = botDisplayName(each);
@@ -397,12 +427,12 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
             )}
           </div>
 
-          {isBot && isBotUnavailable ? (
+          {hasStoredBot && isBotUnavailable ? (
             <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-gold-ink">
               <Info size={14} className="mt-0.5 shrink-0" />
               <span>{t(readOnly ? 'channelList.botArchivedNotice' : 'channelList.botArchivedNoticeOwner')}</span>
             </p>
-          ) : isBot && botSentence ? (
+          ) : hasStoredBot && botSentence ? (
             <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-foreground/80">
               <Info size={14} className="mt-0.5 shrink-0 text-gold-ink" />
               <span>{botSentence}</span>
@@ -416,7 +446,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
              row matching the phone frame without duplicating controls. */}
       <div
         className={clsx(
-          isBot
+          hasStoredBot
             ? clsx(
                 'divide-y divide-border/60 border-t border-border/60 md:grid md:gap-3 md:divide-y-0 md:border-t-0',
                 showRequireMention ? 'md:grid-cols-3' : 'md:grid-cols-1',
@@ -426,12 +456,12 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
       >
         <div
           className={clsx(
-            isBot ? 'flex items-center justify-between gap-3 py-3 md:block md:space-y-1 md:py-0' : 'space-y-1',
+            hasStoredBot ? 'flex items-center justify-between gap-3 py-3 md:block md:space-y-1 md:py-0' : 'space-y-1',
             !showRequireMention && 'md:max-w-[40%]',
           )}
         >
           <label className={responsiveRowLabelClass}>{t('channelList.workingDirectory')}</label>
-          {isBot ? (
+          {hasStoredBot ? (
             <div className="text-[13px] text-muted md:flex md:h-9 md:items-center">
               {t('channelList.followsBot')}
             </div>
@@ -461,11 +491,11 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
         {showRequireMention && (
           <div
             className={clsx(
-              isBot ? 'flex items-center justify-between gap-3 py-3 md:block md:space-y-1 md:py-0' : 'space-y-1',
+              hasStoredBot ? 'flex items-center justify-between gap-3 py-3 md:block md:space-y-1 md:py-0' : 'space-y-1',
             )}
           >
             <label className={responsiveRowLabelClass}>{t('channelList.requireMention')}</label>
-            <div className={clsx(isBot ? 'flex items-center md:h-9' : 'flex h-9 items-center')}>
+            <div className={clsx(hasStoredBot ? 'flex items-center md:h-9' : 'flex h-9 items-center')}>
               <ToggleSwitch
                 enabled={effectiveRequireMention}
                 disabled={readOnly}
@@ -480,10 +510,10 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
             reach this scope. Does NOT inherit the platform default at runtime —
             unset means off. */}
         {showRequireMention && (
-          <div className={clsx(isBot ? 'py-3 md:space-y-1 md:py-0' : 'space-y-1')}>
+          <div className={clsx(hasStoredBot ? 'py-3 md:space-y-1 md:py-0' : 'space-y-1')}>
             <div
               className={clsx(
-                isBot
+                hasStoredBot
                   ? 'flex flex-wrap items-center justify-between gap-x-3 gap-y-1 md:flex-col md:items-start md:gap-1'
                   : 'space-y-1',
               )}
@@ -491,7 +521,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
               <label className={responsiveRowLabelClass}>{t('channelList.requireBind')}</label>
               <div
                 className={clsx(
-                  isBot ? 'contents md:flex md:h-9 md:items-center md:gap-2.5' : 'flex h-9 items-center gap-2.5',
+                  hasStoredBot ? 'contents md:flex md:h-9 md:items-center md:gap-2.5' : 'flex h-9 items-center gap-2.5',
                 )}
               >
                 <ToggleSwitch
@@ -512,7 +542,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
       </div>
 
       {/* 3. Show message types chips: Agent-only (stored value untouched on Bot routes). */}
-      {!isBot && (
+      {!hasStoredBot && (
         <div className="space-y-2">
           <div className="flex items-center gap-1 text-xs font-medium uppercase text-muted">
             {t('channelList.showMessageTypes')}

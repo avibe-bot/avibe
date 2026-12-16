@@ -202,14 +202,13 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     expect(screen.getByDisplayValue('/Users/demo/project')).toBeTruthy();
     expect(screen.getByText('显示的消息类型')).toBeTruthy();
 
-    // Click 伙伴: switches into "nothing chosen" state and opens the list without saving.
+    // Click 伙伴: opens the Bot picker without saving and WITHOUT hiding the Agent fields yet.
     await userEvent.click(screen.getByRole('radio', { name: '伙伴' }));
     expect(onChange).not.toHaveBeenCalled();
     expect(screen.getByText('选一个伙伴')).toBeTruthy();
-    expect(screen.getByText('跟随伙伴')).toBeTruthy();
-    expect(screen.queryByDisplayValue('/Users/demo/project')).toBeNull();
+    expect(screen.getByDisplayValue('/Users/demo/project')).toBeTruthy();
+    expect(screen.getByText('显示的消息类型')).toBeTruthy();
     expect(screen.queryByTestId('agent-route-picker')).toBeNull();
-    expect(screen.queryByText('显示的消息类型')).toBeNull();
 
     // Active Bots are listed (archived Bots are absent from the roster).
     const listbox = screen.getByRole('listbox');
@@ -217,10 +216,12 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     expect(within(listbox).getByRole('option', { name: /产品经理/ })).toBeTruthy();
     expect(within(listbox).queryByRole('option', { name: /ledger/ })).toBeNull();
 
-    // Clicking Agent cancels the unsaved draft with no onChange call.
-    await userEvent.click(screen.getByRole('radio', { name: 'Agent' }));
+    // Dismissing the popover via Esc with nothing stored returns to the Agent side with no onChange.
+    await userEvent.keyboard('{Escape}');
     expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('radio', { name: 'Agent' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getByTestId('agent-route-picker')).toBeTruthy();
+    expect(screen.getByDisplayValue('/Users/demo/project')).toBeTruthy();
 
     // Re-open 伙伴 and choose 产品经理 -> emits bot_handle with cleared Agent fields only.
     await userEvent.click(screen.getByRole('radio', { name: '伙伴' }));
@@ -238,6 +239,68 @@ describe('RoutingConfigPanel Bot binding selector', () => {
         bot_handle: 'pm',
       },
     });
+  });
+
+  it('shows loading instead of "No Bots" while the Bot roster has not loaded yet, and supports radiogroup arrow keys + aria-describedby lock reason', async () => {
+    const { rerender } = render(
+      wrap(
+        <RoutingConfigPanel
+          value={baseValue()}
+          onChange={vi.fn()}
+          onBrowseDirectory={vi.fn()}
+          globalConfig={{}}
+          showRequireMention
+          inheritsFromKey="slack"
+        />,
+        { bots: [], listed: false },
+      ),
+    );
+
+    const agentRadio = screen.getByRole('radio', { name: 'Agent' });
+    const botRadio = screen.getByRole('radio', { name: '伙伴' });
+    expect(agentRadio.tabIndex).toBe(0);
+    expect(botRadio.tabIndex).toBe(-1);
+
+    // Arrow key moves focus and opens the Bot picker.
+    agentRadio.focus();
+    await userEvent.keyboard('{ArrowLeft}');
+    expect(screen.getByText('加载中...')).toBeTruthy();
+    expect(screen.queryByText('暂无可用伙伴')).toBeNull();
+
+    // Once listed with no Bots, shows the empty message.
+    rerender(
+      wrap(
+        <RoutingConfigPanel
+          value={baseValue()}
+          onChange={vi.fn()}
+          onBrowseDirectory={vi.fn()}
+          globalConfig={{}}
+          showRequireMention
+          inheritsFromKey="slack"
+        />,
+        { bots: [], listed: true },
+      ),
+    );
+    expect(screen.getByText('暂无可用伙伴')).toBeTruthy();
+
+    // Member lock reason is linked via aria-describedby on the radiogroup.
+    rerender(
+      wrap(
+        <RoutingConfigPanel
+          value={baseValue()}
+          onChange={vi.fn()}
+          onBrowseDirectory={vi.fn()}
+          globalConfig={{}}
+          showRequireMention
+          inheritsFromKey="slack"
+        />,
+        { role: 'member' },
+      ),
+    );
+    const radiogroup = screen.getByRole('radiogroup', { name: '绑定到' });
+    const describedById = radiogroup.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    expect(document.getElementById(describedById!)?.textContent).toContain('绑定伙伴只有所有者能改');
   });
 
   it.each([
@@ -403,11 +466,11 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       ),
     );
     expect(screen.getByText('Bind to')).toBeTruthy();
-    expect(screen.getByText('Follows Bot')).toBeTruthy();
-    expect(screen.getByText('Turned on when bound to a Bot; you can turn it off')).toBeTruthy();
+    expect(screen.getByText('Follows the Bot')).toBeTruthy();
+    expect(screen.getByText('Turned on when you bind a Bot; you can turn it off')).toBeTruthy();
     expect(
       screen.getByText(
-        'Messages from bound users who @mention 阿橙 in this group go to its same conversation; users marked as admins are treated as you. For others, it helps, but will not use your credentials for them or share what you said elsewhere.',
+        "Messages from bound users who @mention 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else it will help, but it won't use your credentials for them or repeat what you said elsewhere.",
       ),
     ).toBeTruthy();
   });
@@ -663,11 +726,11 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     expect(stored.show_message_types).toEqual(['assistant', 'toolcall']);
   });
 
-  it('shows archived Bot meta on collapsed channel row and never falls back to Agent summary', async () => {
+  it('shows archived Bot meta on collapsed channel row, never falls back to Agent summary, and clears stale archived badge immediately when replaced', async () => {
     api.getConfig.mockResolvedValue({
       platform: 'slack',
       platforms: { enabled: ['slack'] },
-      slack: { bot_token: 'xoxb-test' },
+      slack: { bot_token: 'xoxb-test', require_mention: true },
     });
     api.slackChannels.mockResolvedValue({ ok: true, channels: [{ id: 'C9', name: 'archived-room' }] });
     api.getSettings.mockResolvedValue({
@@ -687,9 +750,44 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
       },
     });
 
+    // Keep PATCH pending so we observe the optimistic state before the save returns.
+    let resolvePatch!: (value: unknown) => void;
+    api.patchScopeSettings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolvePatch = resolve;
+      }),
+    );
+
     render(wrap(<ChannelList isPage />));
     expect(await screen.findByText('ledger（已归档）')).toBeTruthy();
     expect(screen.queryByText(/vibey/)).toBeNull();
+
+    // Expand and replace the archived Bot with an active Bot (产品经理).
+    await userEvent.click(screen.getByText('archived-room'));
+    expect(screen.getByText('已归档')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'ledger已归档' }));
+    await userEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: /产品经理/ }));
+
+    // Even before the save resolves, the replacement Bot is no longer drawn as archived.
+    expect(screen.queryByText('已归档')).toBeNull();
+    expect(screen.queryByText('这个伙伴已归档，这里的消息不会送达。换一个伙伴，或改回 Agent。')).toBeNull();
+    expect(screen.getByText('需求池整理与优先级')).toBeTruthy();
+
+    resolvePatch({
+      ok: true,
+      settings: {
+        enabled: true,
+        show_message_types: ['assistant'],
+        custom_cwd: null,
+        require_mention: true,
+        require_bind: true,
+        routing: { agent_name: null, model: null, reasoning_effort: null, bot_handle: 'pm' },
+        expected_agent_name: null,
+        expected_bot_handle: 'pm',
+        bot_available: true,
+      },
+    });
+    await waitFor(() => expect(api.patchScopeSettings).toHaveBeenCalledTimes(1));
   });
 
   it('binds a DM user to a Bot with no 仅绑定用户 switch, shows admin DM sentence, and handles 409 conflict', async () => {
