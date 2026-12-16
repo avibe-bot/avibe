@@ -9,7 +9,7 @@ import type { ReactNode } from 'react';
 import { TelegramTopicList } from '@/components/steps/TelegramTopicList';
 
 import { frames, type FrameSpec } from '../../frame';
-import { BindPanel, botMeta, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
+import { BindPanel, botMeta, dmSentence, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
 import { settingsFixtures, settingsPage } from './fixtures';
 
 const orange: BindBot = { handle: 'main', name: '阿橙', role: '你的第一个伙伴', avatar: { kind: 'emoji', emoji: '🍊', hue: 30 } };
@@ -135,9 +135,25 @@ const designFrames: FrameSpec[] = frames([
       <UsersPage rows={[
         {
           id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: botMeta(orange),
-          body: <BindPanel target="bot" bot={orange} room={false} sentence="Alex Liu 的私聊会进阿橙的同一个对话；他标为管理员，会被当作你本人。" />,
+          body: <BindPanel target="bot" bot={orange} room={false} sentence={dmSentence('Alex Liu', '阿橙', true)} />,
         },
         { id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: 'reviewer/claude-opus-5-5 · 高' },
+        { id: '319204857761', name: 'Sara Chen', initials: 'SC', platform: 'discord', meta: 'opencode/openai/gpt-5.6-sol' },
+      ]} />
+    )),
+  },
+  // 8b. A DM user who is not an admin, just bound (owner, 12-16 12:01, 「私聊也默认绑伙伴」): routed to the main
+  //     Bot by default; the sentence says what the Bot does for this one person (clause A, for one).
+  {
+    ...D, name: 'dm-just-bound', title: '私聊 · 刚绑定的一位用户（不是管理员）：默认绑到主伙伴',
+    route: '/settings/platforms/users',
+    render: settingsPage('platforms/users', (
+      <UsersPage rows={[
+        {
+          id: '58181121', name: 'Marc Lin', initials: 'ML', platform: 'telegram', meta: botMeta(orange),
+          body: <BindPanel target="bot" bot={orange} room={false} sentence={dmSentence('Marc Lin', '阿橙', false)} />,
+        },
+        { id: 'U04ALEXLIU', name: 'Alex Liu', initials: 'AL', platform: 'slack', admin: true, meta: 'vibey' },
         { id: '319204857761', name: 'Sara Chen', initials: 'SC', platform: 'discord', meta: 'opencode/openai/gpt-5.6-sol' },
       ]} />
     )),
