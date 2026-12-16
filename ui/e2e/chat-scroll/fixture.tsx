@@ -18,7 +18,9 @@
 // harnessTail (the newest N rows are Harness inputs), entry=inbox (start on the Inbox page; the
 // lab chat's card is there, `cardLag` rows behind the newest message), running=1 (a turn is
 // running at the start), liveBootstrap=1 (the bootstrap holds the newest rows of `history` as it is
-// now), showPage=1 (the lab chat's remembered view is its Show Page), unread, aroundDelay.
+// now), showPage=1 (the lab chat's remembered view is its Show Page), unread, aroundDelay,
+// summaryDelay (ms the list of settled groups takes to load, so their chips land after the rows) and
+// summaryHold=1 (that list waits for `__scrollLab.releaseSummary()`).
 // `window.__realRows` (set by an init script before the page loads) replaces the generated
 // conversation with rows read from a real Session's table.
 import '../../design/shell/storage';
@@ -55,6 +57,10 @@ const sendDelay = Number(params.get('sendDelay') ?? 150);
 const sendFails = params.get('send') === 'fail';
 const records = params.get('records') === '1';
 const activityDelay = Number(params.get('activityDelay') ?? 0);
+const summaryDelay = Math.max(0, Number(params.get('summaryDelay') ?? 0));
+// summaryHold=1: the list of settled groups waits until the lab calls `releaseSummary()`.
+let releaseSummary: () => void = () => {};
+const summaryHeld = params.get('summaryHold') === '1' ? new Promise<void>((resolve) => { releaseSummary = resolve; }) : null;
 const recordsRepeat = Math.max(1, Number(params.get('recordsRepeat') ?? 1));
 const initialUnreadCount = Math.max(0, Number(params.get('unread') ?? 0));
 const aroundDelay = Math.max(0, Number(params.get('aroundDelay') ?? 0));
@@ -220,6 +226,8 @@ setTurnState(params.get('running') === '1');
 let turnStateReads = 0;
 
 let loads = 0;
+/** How many times the page has reported an open to `/api/ui/chat-open`. */
+let chatOpenReports = 0;
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 const designFetch = window.fetch;
 window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -243,6 +251,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     serverFirstUnreadId = null;
     return json({ updated: 1, unread_counts: {}, unread_by_session: {} });
   }
+  if (url.pathname === '/api/ui/chat-open') chatOpenReports += 1;
   if (url.pathname === `${base}/turn-state`) turnStateReads += 1;
   if (url.pathname === `${base}/messages` && (init?.method ?? 'GET').toUpperCase() === 'POST') {
     // A sent message: the server's row for it, or a refusal.
@@ -262,6 +271,8 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   // The settled execution-process groups, as the server has them now.
   if (url.pathname === `${base}/activity` && !url.searchParams.has('group_id')) {
+    if (summaryDelay > 0) await new Promise((resolve) => setTimeout(resolve, summaryDelay));
+    if (summaryHeld) await summaryHeld;
     // As the server lists them: summaries, whose rows are read when a chip opens.
     return json({ groups: [...initialGroups, ...settledGroups].map(({ rows: _rows, ...summary }) => summary) });
   }
@@ -324,6 +335,8 @@ declare global {
       push(text?: string, author?: 'user' | 'agent'): WorkbenchMessage;
       /** A turn starting or ending over the event stream; `/turn-state` and the bootstrap report it from then on. */
       turn(phase: 'start' | 'end'): void;
+      /** How many reports of an open the page has sent to `/api/ui/chat-open`. */
+      chatOpenReports(): number;
       /** How often the page has asked for `/turn-state` so far. */
       turnStateReads(): number;
       /** A row the conversation already has, changed over the event stream (its text replaced). */
@@ -337,6 +350,8 @@ declare global {
       reconnect(): void;
       /** The turn that wrote `replyId` leaves a settled execution-process group above it. */
       settle(replyId: string): void;
+      /** The list of settled groups, held by `summaryHold=1`, goes out. */
+      releaseSummary(): void;
       /** Navigate inside the router (e.g. switch to another chat while Transcript stays mounted). */
       navigate(to: string): void;
       /** How many times POST /mark-read ran for the lab session. */
@@ -374,6 +389,9 @@ export function NavigationBridge() {
 
 window.__scrollLab = Object.assign(recorder, {
   history,
+  releaseSummary() {
+    releaseSummary();
+  },
   navigate(to: string) {
     navigateTo?.(to);
   },
@@ -432,6 +450,7 @@ window.__scrollLab = Object.assign(recorder, {
     } as (typeof settledGroups)[number]);
   },
   turnStateReads: () => turnStateReads,
+  chatOpenReports: () => chatOpenReports,
   turn(phase: 'start' | 'end') {
     // The server's state changes first, then it says so.
     setTurnState(phase === 'start');
