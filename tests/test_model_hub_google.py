@@ -78,18 +78,18 @@ async def _server(handler):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "target,supports_reasoning,level",
+    "target,supports_reasoning,expected_efforts,expected_aliases,level",
     [
-        ("models/gemini-4-neon", True, "high"),
-        ("models/gemini-4-hydrogen", True, "high"),
-        ("models/gemini-4-carbon", True, "high"),
-        ("models/gemini-4-neon", None, None),
+        ("models/gemini-4-neon", True, ["low", "high", "xhigh"], None, "xhigh"),
+        ("models/gemini-4-hydrogen", True, ["low", "high", "xhigh"], None, "xhigh"),
+        ("models/gemini-4-carbon", True, ["low", "high"], {"xhigh": "high"}, "high"),
+        ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, None),
     ],
 )
 async def test_public_key_inherited_effort_survives_projection_and_launch(
-    tmp_path, monkeypatch, target, supports_reasoning, level, engine, session,
+    tmp_path, monkeypatch, target, supports_reasoning, expected_efforts, expected_aliases, level, engine, session,
 ):
-    """Hide the duplicate without rewriting the inherited effort or enabling a new wire control."""
+    """Offer distinct xhigh on Neon/Hydrogen and deduplicate equivalent xhigh on Carbon without mutating saved intent."""
     from core.handlers.message_handler import MessageHandler
     from modules.agents.vibey.models import registry_providers
     from tests.test_message_handler_typing import _StubController
@@ -114,8 +114,8 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(
     try:
         async with loopback_engine(tmp_path, service, respond):
             [entry] = _hub_route_menu(service.get_agent_sources("vibey"))
-            assert entry["reasoning_efforts"] == ["low", "high"]
-            assert entry["effort_aliases"] == {"xhigh": "high"}
+            assert entry["reasoning_efforts"] == expected_efforts
+            assert entry.get("effort_aliases") == expected_aliases
             owner = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
             owner.model_hub_service = service
             effort = await MessageHandler(owner)._inherited_effort_for_model("vibey", model.id, "xhigh")

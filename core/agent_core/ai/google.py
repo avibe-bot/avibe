@@ -68,6 +68,8 @@ DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 _SIGNATURE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 # Gemini 3 and later, and the aliases Google points at them, take a discrete thinking level; Gemini 2.5 a budget.
 _LEVEL_MODEL = re.compile(r"^(?:models/)?(?:gemini-(?:[3-9]|\d{2,})(?:\.\d+)?-|gemini-(?:flash|flash-lite|pro)-latest$)")
+# Gemini 4 Neon and Hydrogen support native thinkingLevel="xhigh" (Carbon, Argon, and Gemini 3 cap at "high").
+_XHIGH_LEVEL_MODEL = re.compile(r"^(?:models/)?gemini-4-(?:neon|hydrogen)(?:$|[-_])")
 _BUDGET_MODEL = re.compile(r"^(?:models/)?gemini-2\.5-")
 _MAJOR_VERSION = re.compile(r"^(?:models/)?gemini-(\d+)")
 _LEVELS = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
@@ -680,7 +682,10 @@ def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
     name = model.lower()
     if _LEVEL_MODEL.match(name):
         config: dict[str, Any] = {"includeThoughts": True}
-        level = _LEVELS.get(effort or "") or ("minimal" if effort == "none" else None)
+        if _XHIGH_LEVEL_MODEL.match(name) and effort in {"xhigh", "max"}:
+            level: str | None = "xhigh"
+        else:
+            level = _LEVELS.get(effort or "") or ("minimal" if effort == "none" else None)
         if level == "minimal" and "flash" not in name:
             # Only the Flash family thinks at MINIMAL; Pro-class models refuse it, so Google's own OpenAI-compatible
             # layer sends LOW for them, and so does this.
