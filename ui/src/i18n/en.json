@@ -10066,7 +10066,9 @@
     "since": "Since {{time}}",
     "ended": {
       "taken-back": "You took the browser back.",
-      "group-emptied": "There are no tabs left with the Agent."
+      "group-emptied": "There are no tabs left with the Agent.",
+      "instance-ended": "The instance ended this handover.",
+      "connection-lost": "The connection ended this handover."
     }
   }
 }

@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { fixtureOrigin } from '../../config';
+import { encryptedFixture, fixtureOrigin } from '../../config';
 import type { InstanceRow, Offer, PopupCommand, Snapshot, Tab } from '../../lib/popup-state';
 import { popupLanguage, t } from './copy';
 import './style.css';
@@ -91,7 +91,7 @@ function Popup() {
   }
 
   useEffect(() => {
-    if (!fixtureOrigin) return;
+    if (!fixtureOrigin && !encryptedFixture) return;
     let closed = false;
     let serial = 0;
     let normalId: number | undefined;
@@ -124,7 +124,7 @@ function Popup() {
 
   const rows = state?.instances ?? [];
   const selected = rows.filter((row) => row.status !== 'unavailable' && !excluded.has(row.id))
-    .map(({ id, origin }) => ({ id, origin }));
+    .map(({ id, origin, pin }) => ({ id, origin, pin }));
   const live = state?.active;
   const offers = state?.offers ?? [];
   const canOffer = state?.tab !== undefined && windowId !== undefined;
@@ -142,7 +142,7 @@ function Popup() {
       }}>{t('disconnect')}</Button>;
     }
     if (row.status === 'available' || row.status === 'identity-failed') return <Button size="compact" variant="outline" disabled={busy}
-      onClick={() => void act({ type: 'connect', confirmed: [{ id: row.id, origin: row.origin }] })}>
+      onClick={() => void act({ type: 'connect', confirmed: [{ id: row.id, origin: row.origin, pin: row.pin }] })}>
       {row.status === 'identity-failed' ? t('retry') : t('connect')}
     </Button>;
     return null;
@@ -255,7 +255,7 @@ function Label({ children }: { children: ReactNode }) {
   return <div className="text-2xs font-medium uppercase tracking-wide text-muted">{children}</div>;
 }
 
-if (fixtureOrigin) {
+if (fixtureOrigin || encryptedFixture) {
   document.documentElement.lang = popupLanguage;
   createRoot(document.getElementById('root')!).render(<Popup />);
 }
