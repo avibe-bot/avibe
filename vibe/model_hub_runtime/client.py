@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import functools
 import http.client
 import io
 import json
@@ -1357,11 +1356,8 @@ async def probe_models(
     if not root:
         raise EngineClientError("source requires a base URL for model discovery")
     if protocol == "google":
-        # A Gemini Source keeps the names Google lists (``models/<id>``), as it always has on the OpenAI-compatible
-        # endpoint, so its saved routes and sessions name the same models on either surface.
         return await _probe_google_models(
-            root, secret=secret, timeout=timeout, full_names=normalized_vendor == "gemini",
-            first_page_only=first_page_only,
+            root, secret=secret, timeout=timeout, first_page_only=first_page_only,
         )
     try:
         url = upstream_api_url(root, "/v1/models", protocol)
@@ -1413,12 +1409,11 @@ async def probe_models(
 
 
 def _project_google_inventory(
-    reader: BinaryIO, *, full_names: bool = False,
+    reader: BinaryIO,
 ) -> tuple[tuple[DiscoveredModel, ...], str | None]:
     """Project routing identities and the continuation token, never model limits.
 
-    A model's identity is its listed ``models/<id>`` name without the collection, or the whole name with
-    ``full_names``.
+    The ``models/`` collection is required on the wire, never part of the routing identity.
     """
     names: dict[JSONScope, str] = {}
     objects: set[JSONScope] = set()
@@ -1447,7 +1442,7 @@ def _project_google_inventory(
             if event == "replace":
                 names.pop(scope, None)
             elif event == "scalar" and isinstance(value, str) and value.startswith("models/") and value[7:]:
-                names[scope] = value if full_names else value[7:]
+                names[scope] = value[7:]
         elif path == ("nextPageToken",):
             if event == "replace":
                 page_token, valid_token = None, True
@@ -1465,7 +1460,7 @@ def _project_google_inventory(
 
 
 async def _probe_google_models(
-    root: str, *, secret: str | None, timeout: float, full_names: bool = False,
+    root: str, *, secret: str | None, timeout: float,
     first_page_only: bool = False,
 ) -> tuple[DiscoveredModel, ...]:
     """Follow only page tokens on the same declared, credential-gated endpoint."""
@@ -1498,8 +1493,7 @@ async def _probe_google_models(
                             await run_owned_in_thread(body.write, chunk)
                         await run_owned_in_thread(body.seek, 0)
                         page, page_token = await run_owned_in_thread(
-                            _project_before_deadline, body,
-                            functools.partial(_project_google_inventory, full_names=full_names), deadline=deadline,
+                            _project_before_deadline, body, _project_google_inventory, deadline=deadline,
                         )
                 models.update((model.id, model) for model in page)
                 if first_page_only or page_token is None:
