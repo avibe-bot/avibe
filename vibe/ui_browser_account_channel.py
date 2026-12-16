@@ -140,6 +140,8 @@ async def _from_browser(stream, connection_id):
                 await internal_client.browser_channel_request("take-back", {
                     **data, "hold_id": frame["hold_id"], "reason": frame["reason"],
                 })
+            elif kind == "browser.result":
+                await internal_client.browser_channel_request("snapshot-result", {**data, "frame": frame})
             elif kind == "link.revoke":
                 object_fields(frame, {"type"})
                 await internal_client.browser_channel_request("account-revoke", data)
