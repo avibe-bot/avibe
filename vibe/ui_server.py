@@ -90,7 +90,6 @@ from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
-    is_agent_backend,
 )
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
@@ -14045,13 +14044,9 @@ async def sessions_messages_create(session_id: str):
 
     payload = request.json or {}
     retry_for = payload.get("retry_for")
-    # ``continue_on_backend`` turns a Retry into "continue on another backend": the
-    # session moves to that backend's built-in Agent and the failed input runs there,
-    # in one transaction (a notice whose Agent was disabled or deleted offers it).
+    # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
-    if continue_on_backend is not None and (
-        retry_for is None or not isinstance(continue_on_backend, str) or not is_agent_backend(continue_on_backend)
-    ):
+    if continue_on_backend is not None and (retry_for is None or continue_on_backend != "vibey"):
         return jsonify({"error": "invalid continue_on_backend"}), 400
     if retry_for is not None:
         if not isinstance(retry_for, str) or not retry_for.strip():

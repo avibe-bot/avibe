@@ -38,7 +38,6 @@ from storage.agent_session_rows import (
     MAIN_SESSION_METADATA_KEY,
     MAIN_SESSION_METADATA_VALUE,
     BACKEND_HANDOFF_METADATA_KEY,
-    TERMINAL_SWITCH_BACKEND,
     insert_superseded_native_snapshot,
     SESSION_PROJECT_BASE_METADATA_KEY,
     SESSION_SPEED_FAST,
@@ -50,6 +49,7 @@ from storage.agent_session_rows import (
     is_bot_session,
     is_reserved_bot_session,
     new_session_id,
+    pending_backend_handoff,
     session_speed,
     normalize_workdir,
     normalize_session_project_base,
@@ -1291,9 +1291,8 @@ class ReservedSessionError(PermissionError):
 class SessionBackendLockedError(Exception):
     """Raised when a caller tries to change a session's backend while that is not
     allowed: its turn is running (the in-flight turn will bind its native on the
-    current route any moment), it is a pending fork, it is a bound Vibey session
-    (Vibey is where a bound session can switch to but never away from), or a bound
-    session would be cleared to a blank backend. A bound session on another backend
+    current route any moment), it is a pending fork, or a bound session would be
+    cleared to a blank backend. A bound session changing backend
     switches by replacing its native conversation (``update_session``). Changing the
     agent WITHIN the same backend stays allowed."""
 
@@ -1505,8 +1504,7 @@ def update_session(
     # kept as an inert superseded snapshot, the active row's native is cleared,
     # and a ``backend_handoff`` marker makes the new backend's first turn carry a
     # handoff. Same Avibe session id, so the transcript, deliveries, callbacks,
-    # Watches, Tasks and URL all stay. Two bound cases stay locked: a Vibey
-    # session never leaves Vibey, and a bound row cannot be cleared to a blank
+    # Watches, Tasks and URL all stay. A bound row cannot be cleared to a blank
     # (default) backend. A RUNNING turn locks every backend change — the first turn is
     # already executing on the current route and will bind its native shortly,
     # so a mid-turn switch would either be silently overwritten by the bind-time
@@ -1538,7 +1536,7 @@ def update_session(
         # backend-only edit would leave the old Agent sending it to the old backend.
         raise ValueError("A backend switch must select an Agent on the new backend")
     if backend_changes and (
-        (bound_switch and (current_backend == TERMINAL_SWITCH_BACKEND or not str(agent_backend or "")))
+        (bound_switch and not str(agent_backend or ""))
         or (bound_switch and conn.execute(_open_turn_for_session(session_id)).first() is not None)
         or (
             bound_switch
@@ -1589,6 +1587,12 @@ def update_session(
         # (or pin the picker to the fork's backend) on the next turn.
         existing_metadata.pop("fork_source_native_session_id", None)
         existing_metadata.pop("fork_source_backend", None)
+    # Switching straight back before the other backend binds still needs a fresh
+    # marker: Vibey must bind the very Session id the outbound marker rejects.
+    if bound_switch or (
+        backend_changes and agent_backend == "vibey"
+        and (pending_backend_handoff(existing_metadata) or {}).get("from_native") == session_id
+    ):
         existing_metadata[BACKEND_HANDOFF_METADATA_KEY] = {
             "id": uuid.uuid4().hex,
             "from_backend": current_backend,
