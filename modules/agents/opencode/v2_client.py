@@ -368,6 +368,109 @@ def match_pending_inbox_item_id(items: List[Dict[str, Any]], attempt_id: str) ->
     return None
 
 
+def _normalize_v2_messages(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    normalized: List[Dict[str, Any]] = []
+    for row in raw_rows:
+        msg_type = row.get("type")
+        msg_id = str(row.get("id") or "")
+        time_info = dict(row.get("time")) if isinstance(row.get("time"), dict) else {}
+        if msg_type == "user":
+            text = str(row.get("text") or "")
+            info: Dict[str, Any] = {"id": msg_id, "role": "user", "time": time_info}
+            part_id: Optional[str] = None
+            if isinstance(row.get("metadata"), dict):
+                info["metadata"] = dict(row["metadata"])
+                attempt = row["metadata"].get(V2_ATTEMPT_METADATA_KEY)
+                if isinstance(attempt, str) and attempt.startswith("atm_") and len(attempt) == 36:
+                    part_id = f"prt_{attempt[4:]}"
+            if part_id is None and msg_id.startswith("msg_") and len(msg_id) == 36:
+                part_id = f"prt_{msg_id[4:]}"
+            text_part: Dict[str, Any] = {"type": "text", "text": text}
+            if part_id:
+                text_part["id"] = part_id
+            parts: List[Dict[str, Any]] = [text_part] if (text or part_id) else []
+            normalized.append({"info": info, "parts": parts})
+        elif msg_type == "assistant":
+            info = {"id": msg_id, "role": "assistant", "time": time_info}
+            if isinstance(row.get("agent"), str):
+                info["agent"] = row["agent"]
+            if isinstance(row.get("model"), dict):
+                info["providerID"] = row["model"].get("providerID")
+                info["modelID"] = row["model"].get("id")
+                if isinstance(row["model"].get("variant"), str):
+                    info["variant"] = row["model"]["variant"]
+            if isinstance(row.get("finish"), str):
+                info["finish"] = row["finish"]
+            err = _normalize_v2_error(row.get("error"))
+            if err is not None:
+                info["error"] = err
+            normalized.append({"info": info, "parts": _normalize_v2_parts(row.get("content"))})
+        elif msg_type == "idle":
+            outcome = str(row.get("outcome") or "")
+            if outcome in ("failed", "interrupted"):
+                last_info = normalized[-1]["info"] if normalized else {}
+                if not (last_info.get("role") == "assistant" and last_info.get("error")):
+                    err = _normalize_v2_error(row.get("error")) or _normalize_v2_error(
+                        {
+                            "name": "MessageAbortedError" if outcome == "interrupted" else "Error",
+                            "message": f"OpenCode turn {outcome}",
+                        }
+                    )
+                    created = time_info.get("created") or int(time.time() * 1000)
+                    normalized.append(
+                        {
+                            "info": {
+                                "id": msg_id,
+                                "role": "assistant",
+                                "time": {"created": created, "completed": created},
+                                "error": err,
+                            },
+                            "parts": [],
+                        }
+                    )
+    return normalized
+
+
+def _parse_v2_auth_methods(
+    integrations_raw: Any,
+    provider_to_integration: Dict[str, str],
+    *,
+    include_form_keys: bool = False,
+) -> Dict[str, List[Dict[str, Any]]]:
+    methods_by_integration: Dict[str, List[Dict[str, Any]]] = {}
+    for item in integrations_raw if isinstance(integrations_raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        iid = str(item.get("id") or "").strip()
+        if not iid:
+            continue
+        methods: List[Dict[str, Any]] = []
+        for m in item.get("methods") if isinstance(item.get("methods"), list) else []:
+            if not isinstance(m, dict):
+                continue
+            entry: Dict[str, Any] = {
+                "type": str(m.get("type") or "api"),
+                "label": str(m.get("label") or m.get("id") or ""),
+                "methodID": str(m.get("id") or ""),
+            }
+            if include_form_keys and isinstance(m.get("form"), list):
+                entry["_form_keys"] = [
+                    str(field.get("key") or "").strip()
+                    for field in m["form"]
+                    if isinstance(field, dict) and str(field.get("key") or "").strip()
+                ]
+            methods.append(entry)
+        if methods:
+            methods_by_integration[iid] = methods
+
+    methods_by_provider: Dict[str, List[Dict[str, Any]]] = dict(methods_by_integration)
+    # Every provider alias must resolve to its canonical integration's auth methods.
+    for pid, target_iid in provider_to_integration.items():
+        if target_iid in methods_by_integration:
+            methods_by_provider[pid] = methods_by_integration[target_iid]
+    return methods_by_provider
+
+
 class OpenCodeV2ServerClient(OpenCodeServerClient):
     """Focused OpenCode 2.x HTTP client selected at creation time."""
 
@@ -896,7 +999,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         items = await self.list_pending_inbox_items(session_id, directory)
         return match_pending_inbox_item_id(items, attempt_id)
 
-    async def list_messages(
+    async def _paginate_messages(
         self,
         session_id: str,
         directory: str,
@@ -904,15 +1007,6 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         stop_at_ids: Optional[set[str]] = None,
         tail_only: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Read messages newest-first, deduplicating overlaps and stopping at *stop_at_ids*.
-
-        When *tail_only* is True, stops after the newest page that contains at least
-        one usable normalized ``user``/``assistant`` message (skipping pages that
-        consist solely of control rows). Raises if pagination hits the page cap
-        before exhausting history, reaching *stop_at_ids*, or finding a usable
-        message, so truncated evidence never silently settles a turn or leaves an
-        empty baseline on a large imported session.
-        """
         boundary = {str(mid) for mid in (stop_at_ids or ()) if mid}
         desc_rows: List[Dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -983,67 +1077,32 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 f"OpenCode V2 message history for {session_id} exceeded pagination limit before reaching boundary"
             )
 
-        raw_rows = list(reversed(desc_rows))
-        normalized: List[Dict[str, Any]] = []
-        for row in raw_rows:
-            msg_type = row.get("type")
-            msg_id = str(row.get("id") or "")
-            time_info = dict(row.get("time")) if isinstance(row.get("time"), dict) else {}
-            if msg_type == "user":
-                text = str(row.get("text") or "")
-                info: Dict[str, Any] = {"id": msg_id, "role": "user", "time": time_info}
-                part_id: Optional[str] = None
-                if isinstance(row.get("metadata"), dict):
-                    info["metadata"] = dict(row["metadata"])
-                    attempt = row["metadata"].get(V2_ATTEMPT_METADATA_KEY)
-                    if isinstance(attempt, str) and attempt.startswith("atm_") and len(attempt) == 36:
-                        part_id = f"prt_{attempt[4:]}"
-                if part_id is None and msg_id.startswith("msg_") and len(msg_id) == 36:
-                    part_id = f"prt_{msg_id[4:]}"
-                text_part: Dict[str, Any] = {"type": "text", "text": text}
-                if part_id:
-                    text_part["id"] = part_id
-                parts: List[Dict[str, Any]] = [text_part] if (text or part_id) else []
-                normalized.append({"info": info, "parts": parts})
-            elif msg_type == "assistant":
-                info = {"id": msg_id, "role": "assistant", "time": time_info}
-                if isinstance(row.get("agent"), str):
-                    info["agent"] = row["agent"]
-                if isinstance(row.get("model"), dict):
-                    info["providerID"] = row["model"].get("providerID")
-                    info["modelID"] = row["model"].get("id")
-                    if isinstance(row["model"].get("variant"), str):
-                        info["variant"] = row["model"]["variant"]
-                if isinstance(row.get("finish"), str):
-                    info["finish"] = row["finish"]
-                err = _normalize_v2_error(row.get("error"))
-                if err is not None:
-                    info["error"] = err
-                normalized.append({"info": info, "parts": _normalize_v2_parts(row.get("content"))})
-            elif msg_type == "idle":
-                outcome = str(row.get("outcome") or "")
-                if outcome in ("failed", "interrupted"):
-                    last_info = normalized[-1]["info"] if normalized else {}
-                    if not (last_info.get("role") == "assistant" and last_info.get("error")):
-                        err = _normalize_v2_error(row.get("error")) or _normalize_v2_error(
-                            {
-                                "name": "MessageAbortedError" if outcome == "interrupted" else "Error",
-                                "message": f"OpenCode turn {outcome}",
-                            }
-                        )
-                        created = time_info.get("created") or int(time.time() * 1000)
-                        normalized.append(
-                            {
-                                "info": {
-                                    "id": msg_id,
-                                    "role": "assistant",
-                                    "time": {"created": created, "completed": created},
-                                    "error": err,
-                                },
-                                "parts": [],
-                            }
-                        )
-        return normalized
+        return list(reversed(desc_rows))
+
+    async def list_messages(
+        self,
+        session_id: str,
+        directory: str,
+        *,
+        stop_at_ids: Optional[set[str]] = None,
+        tail_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Read messages newest-first, deduplicating overlaps and stopping at *stop_at_ids*.
+
+        When *tail_only* is True, stops after the newest page that contains at least
+        one usable normalized ``user``/``assistant`` message (skipping pages that
+        consist solely of control rows). Raises if pagination hits the page cap
+        before exhausting history, reaching *stop_at_ids*, or finding a usable
+        message, so truncated evidence never silently settles a turn or leaves an
+        empty baseline on a large imported session.
+        """
+        raw_rows = await self._paginate_messages(
+            session_id,
+            directory,
+            stop_at_ids=stop_at_ids,
+            tail_only=tail_only,
+        )
+        return _normalize_v2_messages(raw_rows)
 
     async def get_version(self) -> Optional[str]:
         try:
@@ -1161,6 +1220,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         directory: Optional[str],
         *,
         include_integrations: bool = False,
+        include_auth_methods: bool = False,
     ) -> Dict[str, Any]:
         # Fetch /api/model before /api/provider: on a cold OpenCode 2.x server,
         # /api/provider can return [] until /api/model initializes the directory.
@@ -1171,8 +1231,10 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         models_raw = model_resp.get("data") if isinstance(model_resp, dict) else []
         integrations_raw = int_resp.get("data") if isinstance(int_resp, dict) else []
 
+        runtime_ids = set(self._active_model_hub_provider_ids())
         connections_by_integration: Dict[str, Dict[str, Any]] = {}
         integrations_by_id: Dict[str, Dict[str, Any]] = {}
+        provider_to_integration: Dict[str, str] = {}
         for item in integrations_raw if isinstance(integrations_raw, list) else []:
             if not isinstance(item, dict):
                 continue
@@ -1180,6 +1242,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if not iid:
                 continue
             integrations_by_id[iid] = item
+            if iid not in runtime_ids:
+                provider_to_integration.setdefault(iid, iid)
             conns = item.get("connections") if isinstance(item.get("connections"), list) else []
             if not conns:
                 continue
@@ -1204,6 +1268,8 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if not pid:
                 continue
             integration_id = str(item.get("integrationID") or pid).strip()
+            if pid not in runtime_ids:
+                provider_to_integration[pid] = integration_id or pid
             settings = item.get("settings") if isinstance(item.get("settings"), dict) else {}
             is_public_unauthenticated = (
                 pid == "opencode"
@@ -1241,6 +1307,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 "capabilities": dict(model["capabilities"]) if isinstance(model.get("capabilities"), dict) else {},
             }
 
+        model_providers = list(by_id.values())
         if include_integrations:
             for iid, item in integrations_by_id.items():
                 if iid in by_id:
@@ -1256,12 +1323,20 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 if is_connected and iid not in connected:
                     connected.append(iid)
 
-        return {
+        result: Dict[str, Any] = {
             "providers": list(by_id.values()),
+            "model_providers": model_providers,
             "connected": connected,
             "default": {},
             "connections": connections_by_integration,
         }
+        if include_auth_methods:
+            result["auth_methods"] = _parse_v2_auth_methods(
+                integrations_raw,
+                provider_to_integration,
+                include_form_keys=False,
+            )
+        return result
 
     async def _get_available_models(
         self,
@@ -1363,7 +1438,11 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.warning("Failed to get OpenCode V2 providers: %s", e)
             return {}
 
-    async def _list_v2_provider_integrations(self) -> tuple[Dict[str, str], Dict[str, List[str]]]:
+    async def _list_v2_provider_integrations(
+        self,
+        *,
+        integrations_raw: Any = None,
+    ) -> Dict[str, str]:
         runtime_ids = set(self._active_model_hub_provider_ids())
         resp = await self._request_json("GET", "/api/provider")
         items = resp.get("data") if isinstance(resp, dict) else resp
@@ -1375,16 +1454,10 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             except Exception:
                 logger.debug("Could not warm V2 provider catalog via /api/model", exc_info=True)
         provider_to_integration: Dict[str, str] = {}
-        integration_to_providers: Dict[str, List[str]] = {}
 
         def _register(pid: str, iid: str) -> None:
-            if not pid or pid in runtime_ids:
-                return
-            resolved_iid = iid or pid
-            provider_to_integration.setdefault(pid, resolved_iid)
-            providers = integration_to_providers.setdefault(resolved_iid, [])
-            if pid not in providers:
-                providers.append(pid)
+            if pid and pid not in runtime_ids:
+                provider_to_integration.setdefault(pid, iid or pid)
 
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
@@ -1395,77 +1468,43 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
 
         # Always touch /api/integration so a cold V2 server initializes its
         # integration registry before /connect/key or OAuth calls.
-        try:
-            int_resp = await self._request_json("GET", "/api/integration")
-            int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
-            for item in int_items if isinstance(int_items, list) else []:
-                if not isinstance(item, dict):
-                    continue
-                iid = str(item.get("id") or "").strip()
-                if iid:
-                    _register(iid, iid)
-        except Exception:
-            logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
-
-        return provider_to_integration, integration_to_providers
-
-    async def lookup_integration_aliases(self, provider_id: str) -> tuple[str, List[str]]:
-        """Best-effort alias lookup. Falls back to the provider ID; never authorizes deletion."""
-        pid = str(provider_id or "").strip()
-        if not pid:
-            return "", []
-        try:
-            provider_to_integration, integration_to_providers = await self._list_v2_provider_integrations()
-        except Exception as exc:
-            logger.debug("Failed to resolve V2 integrationID for %s via /api/provider: %s", pid, exc)
-            return pid, [pid]
-        iid = provider_to_integration.get(pid, pid)
-        siblings = list(integration_to_providers.get(iid) or [pid])
-        return iid, siblings
-
-    async def _fetch_provider_auth_methods(self, *, include_form_keys: bool = False) -> Dict[str, List[Dict[str, Any]]]:
-        resp = await self._request_json("GET", "/api/integration")
-        try:
-            provider_to_integration, integration_to_providers = await self._list_v2_provider_integrations()
-        except Exception:
-            provider_to_integration, integration_to_providers = {}, {}
-        items = resp.get("data") if isinstance(resp, dict) else []
-        methods_by_integration: Dict[str, List[Dict[str, Any]]] = {}
-        for item in items if isinstance(items, list) else []:
+        int_items = integrations_raw
+        if int_items is None:
+            try:
+                int_resp = await self._request_json("GET", "/api/integration")
+                int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
+            except Exception:
+                logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
+                int_items = []
+        for item in int_items if isinstance(int_items, list) else []:
             if not isinstance(item, dict):
                 continue
             iid = str(item.get("id") or "").strip()
-            if not iid:
-                continue
-            methods: List[Dict[str, Any]] = []
-            for m in item.get("methods") if isinstance(item.get("methods"), list) else []:
-                if not isinstance(m, dict):
-                    continue
-                entry: Dict[str, Any] = {
-                    "type": str(m.get("type") or "api"),
-                    "label": str(m.get("label") or m.get("id") or ""),
-                    "methodID": str(m.get("id") or ""),
-                }
-                if include_form_keys and isinstance(m.get("form"), list):
-                    entry["_form_keys"] = [
-                        str(field.get("key") or "").strip()
-                        for field in m["form"]
-                        if isinstance(field, dict) and str(field.get("key") or "").strip()
-                    ]
-                methods.append(entry)
-            if methods:
-                methods_by_integration[iid] = methods
+            if iid:
+                _register(iid, iid)
 
-        methods_by_provider: Dict[str, List[Dict[str, Any]]] = dict(methods_by_integration)
-        for iid, methods in methods_by_integration.items():
-            for pid in integration_to_providers.get(iid, ()):
-                methods_by_provider.setdefault(pid, methods)
-        # An alias resolved to a canonical integration must inherit that canonical
-        # integration's auth methods rather than any synthetic key-only entry.
-        for pid, target_iid in provider_to_integration.items():
-            if target_iid in methods_by_integration:
-                methods_by_provider[pid] = methods_by_integration[target_iid]
-        return methods_by_provider
+        return provider_to_integration
+
+    async def resolve_integration_id(self, provider_id: str) -> str:
+        """Best-effort alias lookup. Falls back to the provider ID; never authorizes deletion."""
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return ""
+        try:
+            provider_to_integration = await self._list_v2_provider_integrations()
+        except Exception as exc:
+            logger.debug("Failed to resolve V2 integrationID for %s via /api/provider: %s", pid, exc)
+            return pid
+        return provider_to_integration.get(pid, pid)
+
+    async def _fetch_provider_auth_methods(self, *, include_form_keys: bool = False) -> Dict[str, List[Dict[str, Any]]]:
+        resp = await self._request_json("GET", "/api/integration")
+        items = resp.get("data") if isinstance(resp, dict) else []
+        try:
+            provider_to_integration = await self._list_v2_provider_integrations(integrations_raw=items)
+        except Exception:
+            provider_to_integration = {}
+        return _parse_v2_auth_methods(items, provider_to_integration, include_form_keys=include_form_keys)
 
     async def get_provider_auth(self) -> Dict[str, Any]:
         try:
@@ -1474,8 +1513,43 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.warning("Failed to get OpenCode V2 provider/auth: %s", e)
             return {}
 
+    async def get_provider_settings_bundle(
+        self,
+        directory: str,
+    ) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        try:
+            catalog = await self._fetch_provider_catalog(
+                directory,
+                include_integrations=True,
+                include_auth_methods=True,
+            )
+        except Exception as e:
+            logger.warning("Failed to get OpenCode V2 provider settings bundle: %s", e)
+            return {}, {}, {"providers": [], "default": {}}
+        runtime_ids = self._active_model_hub_provider_ids()
+        connections = {
+            pid: info
+            for pid, info in catalog["connections"].items()
+            if pid not in runtime_ids
+        }
+        providers_raw = _public_opencode_catalog(
+            {
+                "all": catalog["providers"],
+                "connected": catalog["connected"],
+                "default": catalog["default"],
+                "connections": connections,
+            },
+            runtime_provider_ids=runtime_ids,
+        )
+        config_raw = _public_opencode_catalog(
+            {"providers": catalog["model_providers"], "default": catalog["default"]},
+            runtime_provider_ids=runtime_ids,
+            model_hub_models=None,
+        )
+        return providers_raw, catalog["auth_methods"], config_raw
+
     async def set_api_key_auth(self, provider_id: str, api_key: str) -> None:
-        integration_id, _ = await self.lookup_integration_aliases(provider_id)
+        integration_id = await self.resolve_integration_id(provider_id)
         encoded = _url_quote(integration_id, safe="")
         await self._request_json("POST", f"/api/integration/{encoded}/connect/key", json_body={"key": api_key})
 
@@ -1524,7 +1598,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         method: int = 0,
         prompt_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        integration_id, _ = await self.lookup_integration_aliases(provider_id)
+        integration_id = await self.resolve_integration_id(provider_id)
         try:
             auth_map = await self._fetch_provider_auth_methods(include_form_keys=True)
         except Exception:
@@ -1577,7 +1651,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         _ = (method, prompt_answers)
         if not attempt_id:
             raise RuntimeError("OpenCode V2 OAuth attempt ID is required")
-        integration_id, _ = await self.lookup_integration_aliases(provider_id)
+        integration_id = await self.resolve_integration_id(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         base_path = f"/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}"
@@ -1606,7 +1680,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def cancel_provider_oauth(self, provider_id: str, attempt_id: str) -> None:
         if not attempt_id:
             return
-        integration_id, _ = await self.lookup_integration_aliases(provider_id)
+        integration_id = await self.resolve_integration_id(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         await self._request_json(

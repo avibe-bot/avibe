@@ -132,6 +132,64 @@ class OpenCodeRuntimeConfigInvalidError(RuntimeError):
     """The inherited OpenCode runtime override cannot be safely managed."""
 
 
+def _project_v2_hub_providers(
+    payload: dict[str, Any],
+    policies: list[dict[str, str]],
+) -> None:
+    hub_providers = payload["provider"]
+    v2_providers: dict[str, Any] = {}
+    for pid, pcfg in hub_providers.items():
+        if not isinstance(pid, str) or not isinstance(pcfg, dict):
+            continue
+        raw_models = pcfg.get("models") if isinstance(pcfg.get("models"), dict) else {}
+        v2_models: dict[str, Any] = {}
+        for mid, mcfg in raw_models.items():
+            if not isinstance(mid, str) or not isinstance(mcfg, dict):
+                continue
+            entry: dict[str, Any] = {
+                "modelID": str(mcfg.get("id") or mid),
+                "name": str(mcfg.get("name") or mid),
+                "settings": {},
+                "headers": dict(mcfg["headers"]) if isinstance(mcfg.get("headers"), dict) else {},
+                "body": {},
+            }
+            raw_variants = mcfg.get("variants")
+            if isinstance(raw_variants, dict) and raw_variants:
+                entry["variants"] = [{"id": str(vid)} for vid in raw_variants]
+            v2_models[mid] = entry
+        opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
+        prov_settings: dict[str, Any] = {"transport": "http"}
+        if isinstance(opts.get("baseURL"), str) and opts["baseURL"]:
+            prov_settings["baseURL"] = opts["baseURL"]
+        if isinstance(opts.get("apiKey"), str) and opts["apiKey"]:
+            prov_settings["apiKey"] = opts["apiKey"]
+        prov_entry: dict[str, Any] = {
+            "name": str(pcfg.get("name") or pid),
+            "settings": prov_settings,
+            "headers": {},
+            "body": {},
+            "models": v2_models,
+        }
+        if isinstance(pcfg.get("npm"), str) and pcfg["npm"]:
+            prov_entry["package"] = pcfg["npm"]
+        v2_providers[pid] = prov_entry
+    if not v2_providers:
+        return
+    payload["providers"] = v2_providers
+    payload["disabled_providers"] = []
+    # Last-match-wins: deny all non-Hub providers first, then allow Hub providers.
+    hub_policies = [
+        {"action": "provider.use", "resource": "*", "effect": "deny"},
+        *(
+            {"action": "provider.use", "resource": pid, "effect": "allow"}
+            for pid in sorted(v2_providers)
+        ),
+    ]
+    for policy in hub_policies:
+        if policy not in policies:
+            policies.append(policy)
+
+
 def managed_opencode_runtime_config_content(
     raw: str | bytes | None,
     disabled_mcp: Dict[str, Any] | None = None,
@@ -217,57 +275,7 @@ def managed_opencode_runtime_config_content(
             if policy not in policies:
                 policies.append(policy)
         if is_v2 and isinstance(payload.get("provider"), dict) and payload.get("enabled_providers"):
-            hub_providers = payload["provider"]
-            v2_providers: dict[str, Any] = {}
-            for pid, pcfg in hub_providers.items():
-                if not isinstance(pid, str) or not isinstance(pcfg, dict):
-                    continue
-                raw_models = pcfg.get("models") if isinstance(pcfg.get("models"), dict) else {}
-                v2_models: dict[str, Any] = {}
-                for mid, mcfg in raw_models.items():
-                    if not isinstance(mid, str) or not isinstance(mcfg, dict):
-                        continue
-                    entry: dict[str, Any] = {
-                        "modelID": str(mcfg.get("id") or mid),
-                        "name": str(mcfg.get("name") or mid),
-                        "settings": {},
-                        "headers": dict(mcfg["headers"]) if isinstance(mcfg.get("headers"), dict) else {},
-                        "body": {},
-                    }
-                    raw_variants = mcfg.get("variants")
-                    if isinstance(raw_variants, dict) and raw_variants:
-                        entry["variants"] = [{"id": str(vid)} for vid in raw_variants]
-                    v2_models[mid] = entry
-                opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
-                prov_settings: dict[str, Any] = {"transport": "http"}
-                if isinstance(opts.get("baseURL"), str) and opts["baseURL"]:
-                    prov_settings["baseURL"] = opts["baseURL"]
-                if isinstance(opts.get("apiKey"), str) and opts["apiKey"]:
-                    prov_settings["apiKey"] = opts["apiKey"]
-                prov_entry: dict[str, Any] = {
-                    "name": str(pcfg.get("name") or pid),
-                    "settings": prov_settings,
-                    "headers": {},
-                    "body": {},
-                    "models": v2_models,
-                }
-                if isinstance(pcfg.get("npm"), str) and pcfg["npm"]:
-                    prov_entry["package"] = pcfg["npm"]
-                v2_providers[pid] = prov_entry
-            if v2_providers:
-                payload["providers"] = v2_providers
-                payload["disabled_providers"] = []
-                # Last-match-wins: deny all non-Hub providers first, then allow Hub providers.
-                hub_policies = [
-                    {"action": "provider.use", "resource": "*", "effect": "deny"},
-                    *(
-                        {"action": "provider.use", "resource": pid, "effect": "allow"}
-                        for pid in sorted(v2_providers)
-                    ),
-                ]
-                for policy in hub_policies:
-                    if policy not in policies:
-                        policies.append(policy)
+            _project_v2_hub_providers(payload, policies)
         payload["policies"] = policies
     if is_v2 and v2_plugin_dir is not None:
         plugin_entry = {"package": str(v2_plugin_dir)}
@@ -784,9 +792,17 @@ def _existing_provider_targets(
     return targets
 
 
-def read_opencode_provider_auth_targets(provider_id: str) -> set[tuple[str | None, str | None]]:
+def opencode_provider_auth_targets(
+    probe: OpenCodeConfigProbeResult,
+    provider_id: str,
+) -> set[tuple[str | None, str | None]]:
     """Return distinct (base URL, API key) pairs from the sections an edit would touch."""
-    config, _ = _load_or_create_user_config()
+    if probe.path is not None and probe.config is not None:
+        config = probe.config
+    elif probe.existing_paths:
+        raise ValueError("Existing OpenCode config could not be parsed")
+    else:
+        config = {}
     pairs = set()
     for _, field, provider in _existing_provider_targets(config, provider_id):
         settings = provider.get(field, {})

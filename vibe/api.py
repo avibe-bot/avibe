@@ -17417,18 +17417,6 @@ async def _read_opencode_custom_provider_ids() -> set[str]:
     return {pid for pid in custom_providers if isinstance(pid, str)}
 
 
-async def _read_opencode_config_api_key_provider_ids() -> set[str]:
-    providers = (await _read_opencode_user_config()).providers
-    return {pid for pid, cfg in providers.items() if _opencode_settings_api_key(opencode_provider_settings(cfg))}
-
-
-async def _read_opencode_config_api_key(provider_id: str) -> str | None:
-    if not isinstance(provider_id, str) or not provider_id.strip():
-        return None
-    provider = (await _read_opencode_user_config()).providers.get(provider_id.strip())
-    return _opencode_settings_api_key(opencode_provider_settings(provider))
-
-
 def _coerce_opencode_provider_catalog(providers_raw) -> dict:
     """Normalize OpenCode ``/provider`` payloads into an id-keyed map.
 
@@ -17472,12 +17460,17 @@ async def _get_opencode_providers_async() -> dict:
 
     server = lease.server
     try:
-        providers_raw, auth_raw, config_raw = await asyncio.gather(
-            server.get_providers(),
-            server.get_provider_auth(),
-            server.get_native_available_models(os.path.expanduser("~")),
-            return_exceptions=False,
-        )
+        if callable(getattr(server, "get_provider_settings_bundle", None)):
+            providers_raw, auth_raw, config_raw = await server.get_provider_settings_bundle(
+                os.path.expanduser("~")
+            )
+        else:
+            providers_raw, auth_raw, config_raw = await asyncio.gather(
+                server.get_providers(),
+                server.get_provider_auth(),
+                server.get_native_available_models(os.path.expanduser("~")),
+                return_exceptions=False,
+            )
     finally:
         await lease.release()
 
@@ -18155,11 +18148,7 @@ async def _preflight_opencode_provider_save_async(
     *,
     custom_provider: tuple[str, str] | None,
 ) -> tuple[dict | None, str | None, bool]:
-    from vibe.opencode_config import (
-        read_opencode_provider_base_url,
-        read_opencode_provider_keys,
-        read_opencode_provider_auth_targets,
-    )
+    from vibe.opencode_config import opencode_provider_auth_targets
 
     major = await _opencode_cli_major_version_async()
     state = await asyncio.to_thread(
@@ -18168,18 +18157,22 @@ async def _preflight_opencode_provider_save_async(
         strict_v2_creds=False,
         logger_instance=logger,
     )
+    provider_settings = opencode_provider_settings(state.providers.get(provider_id))
     config_key = api_key
-    stored_config_key = _opencode_settings_api_key(opencode_provider_settings(state.providers.get(provider_id)))
+    stored_config_key = _opencode_settings_api_key(provider_settings)
+    raw_stored_url = provider_settings.get("baseURL")
+    stored_base_url = raw_stored_url if isinstance(raw_stored_url, str) and raw_stored_url.strip() else None
+    existing_entry = state.auth_entries.get(provider_id)
     if not api_key and custom_provider is None and major == 1:
         config_key = stored_config_key
-        if not config_key:
-            keys = await asyncio.to_thread(read_opencode_provider_keys, logger_instance=logger)
-            config_key = keys.get(provider_id)
+        if not config_key and isinstance(existing_entry, dict) and existing_entry.get("type") == "api":
+            auth_key = existing_entry.get("key")
+            config_key = auth_key if isinstance(auth_key, str) and auth_key else None
         if not config_key and provider_id not in state.custom_provider_ids:
             return {"ok": False, "message": "api_key is required"}, None, False
 
     if not api_key:
-        targets = await asyncio.to_thread(read_opencode_provider_auth_targets, provider_id)
+        targets = opencode_provider_auth_targets(state.probe, provider_id)
         if len(targets) > 1:
             if base_url is not _BASE_URL_UNCHANGED and any(url != base_url for url, _ in targets):
                 return {
@@ -18188,7 +18181,10 @@ async def _preflight_opencode_provider_save_async(
                 }, None, False
             config_key = None
         if custom_provider is None and major != 1:
-            has_own_v2 = await asyncio.to_thread(_has_active_v2_opencode_credential, provider_id)
+            has_own_v2 = any(
+                row.get("active") and str(row.get("integration_id") or "").strip() == provider_id
+                for row in state.v2_credentials
+            )
             if not (
                 any(key and key.strip() for _, key in targets)
                 or has_own_v2
@@ -18207,11 +18203,10 @@ async def _preflight_opencode_provider_save_async(
             if (
                 needs_native_cleanup
                 and base_url is not _BASE_URL_UNCHANGED
-                and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                and stored_base_url != base_url
             ):
                 return _opencode_destination_conflict_error(), None, False
         if major != 2 and not needs_native_cleanup and (config_key or major == 1):
-            existing_entry = state.auth_entries.get(provider_id)
             if existing_entry is not None:
                 stored_key = config_key or stored_config_key
                 is_same_v1_migrated_key = (
@@ -18220,7 +18215,7 @@ async def _preflight_opencode_provider_save_async(
                 if major == 1 and not api_key and stored_key and not is_same_v1_migrated_key:
                     if (
                         base_url is not _BASE_URL_UNCHANGED
-                        and await asyncio.to_thread(read_opencode_provider_base_url, provider_id) != base_url
+                        and stored_base_url != base_url
                     ):
                         return _opencode_destination_conflict_error(), None, False
                     config_key = None

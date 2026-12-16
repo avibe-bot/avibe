@@ -1150,6 +1150,17 @@ class OpenCodeServerClient:
         )
         return payload if isinstance(payload, dict) else {}
 
+    async def get_provider_settings_bundle(
+        self,
+        directory: str,
+    ) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        return await asyncio.gather(
+            self.get_providers(),
+            self.get_provider_auth(),
+            self.get_native_available_models(directory),
+            return_exceptions=False,
+        )
+
     def _load_opencode_user_config(self) -> Optional[Dict[str, Any]]:
         probe = load_first_opencode_user_config(logger_instance=logger)
         return probe.config
