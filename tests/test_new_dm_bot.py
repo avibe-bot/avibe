@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import update
 
+from config.platform_registry import im_platform_ids
 from config.v2_settings import RoutingSettings, SettingsStore, UserSettings, parse_settings_payload
 from core.auth import check_auth
 from core.bots import BotService
@@ -25,12 +26,21 @@ MEMBER = AuthorizationContext(instance_role="member")
 
 @pytest.fixture
 def store(monkeypatch, tmp_path):
+    monkeypatch.setattr("storage.settings_service.MAIN_BOT_DEFAULT_PLATFORMS", frozenset(im_platform_ids()))
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     SettingsStore.reset_instance()
     with closing(VibeAgentStore()) as catalog:
         catalog.ensure_main_bot_agent()
     yield SettingsStore.get_instance()
     SettingsStore.reset_instance()
+
+
+def test_platform_gate_does_not_prevent_dm_binding(store, monkeypatch):
+    monkeypatch.setattr("storage.settings_service.MAIN_BOT_DEFAULT_PLATFORMS", {"telegram"})
+    for platform, handle in (("telegram", "main"), ("slack", None)):
+        code = store.create_bind_code().code
+        assert store.bind_user_with_code("u", "User", code, platform=platform)[0]
+        assert store.get_user("u", platform).routing.bot_handle == handle
 
 
 @pytest.mark.parametrize("platform", ["slack", "telegram", "discord", "lark", "wechat"])

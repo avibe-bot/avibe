@@ -46,6 +46,8 @@ from storage.settings_revision import (
 
 SETTINGS_VERSION = 1
 GUILD_POLICY_KIND = "guild_policy"
+# Release gate for automatic destinations only. Explicit Bot choices stay available.
+MAIN_BOT_DEFAULT_PLATFORMS = frozenset({"slack", "discord", "telegram", "lark", "wechat"})
 
 
 def _merge_settings_changes(
@@ -370,13 +372,14 @@ class SQLiteSettingsService:
                         platform, uid = _split_scoped_key(key)
                         raise StaleScopeAgentBindingError(scope_id=make_scope_id(platform or "unknown", "user", uid))
                 inserts = (new_dm_keys & state.users.keys()) - current.users.keys()
+                eligible = MAIN_BOT_DEFAULT_PLATFORMS.intersection(im_platform_ids())
+                inserts = {key for key in inserts if _split_scoped_key(key)[0] in eligible}
                 handle = available_main_bot_handle(conn) if inserts else None
                 if handle:
                     for key in inserts:
-                        if _split_scoped_key(key)[0] in im_platform_ids():
-                            state.users[key] = replace(
-                                state.users[key], custom_cwd=None, routing=RoutingSettings(bot_handle=handle),
-                            )
+                        state.users[key] = replace(
+                            state.users[key], custom_cwd=None, routing=RoutingSettings(bot_handle=handle),
+                        )
             now = _utc_now_iso()
             # Per-row reconcile (NOT a delete-everything rewrite): upsert each
             # managed scope's settings, then delete only the managed rows that

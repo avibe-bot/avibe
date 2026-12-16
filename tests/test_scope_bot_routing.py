@@ -258,7 +258,8 @@ def test_stale_and_im_routing_saves_are_atomic(store):
     assert api.get_settings("telegram")["channels"]["chat"] == original
 
 
-def test_bulk_import_cannot_install_or_displace_a_bot(store):
+def test_bulk_import_cannot_install_or_displace_a_bot(store, monkeypatch):
+    monkeypatch.setattr("storage.settings_service.MAIN_BOT_DEFAULT_PLATFORMS", {"telegram"})
     route = {"routing": {"bot_handle": "main"}, "require_bind": False}
     imported, _ = parse_settings_payload({"channels": {"C1": route}})
     assert imported.channels["slack::C1"].routing.bot_handle is None
