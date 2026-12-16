@@ -614,41 +614,42 @@ export const Transcript = memo(function Transcript({
   // sit above what the reader looks at. A chip that arrives while the platform is still carrying the
   // reader (momentum after a flick, the top bounce) moves their rows by its height, and the write that
   // holds their place is taken back by iOS while it scrolls (see ``isAtRest``): the page jumps, once
-  // for every group that lands. So they wait for rest, as an older page does, and are drawn together
-  // with the one write at rest that always holds. A reader following the tail, or at rest, gets them
-  // at once.
-  const settledChips = activityProp
-    ? { beforeAnchor: activityProp.beforeAnchor, afterAnchor: activityProp.afterAnchor, topGroups: activityProp.topGroups }
-    : null;
-  const [shownChips, setShownChips] = useState(settledChips);
-  const chipsLatestRef = useRef(settledChips);
-  chipsLatestRef.current = settledChips;
+  // for every group that lands. So chips that are NEW wait for rest, as an older page does, and are
+  // drawn together with the one write at rest that always holds. A reader following the tail, or at
+  // rest, gets them at once; what a chip already drawn shows (its steps, its state) is never held.
+  const chipsBefore = activityProp?.beforeAnchor;
+  const chipsAfter = activityProp?.afterAnchor;
+  const chipsTop = activityProp?.topGroups;
+  const settledChips = useMemo(() => {
+    if (!chipsBefore || !chipsAfter || !chipsTop) return null;
+    const ids: string[] = chipsTop.map((group) => group.id);
+    for (const groups of chipsBefore.values()) for (const group of groups) ids.push(group.id);
+    for (const groups of chipsAfter.values()) for (const group of groups) ids.push(group.id);
+    return { beforeAnchor: chipsBefore, afterAnchor: chipsAfter, topGroups: chipsTop, ids: ids.sort().join('|') };
+  }, [chipsBefore, chipsAfter, chipsTop]);
+  const shownChipsRef = useRef(settledChips);
   const chipsSessionRef = useRef(session.id);
   const chipsWaitingRef = useRef(false);
   const restRef = useRef<{ atRest: () => boolean; whenSettled: () => Promise<void> } | null>(null);
+  const [, wakeChips] = useState(0);
+  const shownChips = shownChipsRef.current;
+  const holdChips = settledChips !== null && shownChips !== null && settledChips.ids !== shownChips.ids
+    && chipsSessionRef.current === session.id && !pinnedRef.current
+    && restRef.current !== null && !restRef.current.atRest();
+  const chips = holdChips ? shownChips : settledChips;
   useLayoutEffect(() => {
-    const next = settledChips;
-    const same = next === shownChips
-      || (next !== null && shownChips !== null && next.beforeAnchor === shownChips.beforeAnchor
-        && next.afterAnchor === shownChips.afterAnchor && next.topGroups === shownChips.topGroups);
-    if (same) return;
-    const rest = restRef.current;
-    const otherSession = chipsSessionRef.current !== session.id;
+    shownChipsRef.current = chips;
     chipsSessionRef.current = session.id;
-    if (otherSession || !next || !shownChips || pinnedRef.current || !rest || rest.atRest()) {
-      setShownChips(next);
-      return;
-    }
-    if (chipsWaitingRef.current) return;
+    if (chips === settledChips || chipsWaitingRef.current || !restRef.current) return;
     chipsWaitingRef.current = true;
-    void rest.whenSettled().then(() => {
+    void restRef.current.whenSettled().then(() => {
       chipsWaitingRef.current = false;
-      setShownChips(chipsLatestRef.current);
+      wakeChips((n) => n + 1);
     });
   });
   const activity = useMemo(
-    () => (activityProp && shownChips ? { ...activityProp, ...shownChips } : activityProp),
-    [activityProp, shownChips],
+    () => (activityProp && chips ? { ...activityProp, beforeAnchor: chips.beforeAnchor, afterAnchor: chips.afterAnchor, topGroups: chips.topGroups } : activityProp),
+    [activityProp, chips],
   );
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const lastIsAgentTerminal =
@@ -1087,7 +1088,7 @@ export const Transcript = memo(function Transcript({
         } else {
           const from = el.scrollTop;
           el.scrollTop = el.scrollHeight;
-          noteOpenWrite('restore-pin', el, from, el.scrollTop);
+          noteOpenWrite('restore-pin', el, from, el.scrollTop, !isAtRest());
           lastWriteAtRef.current = performance.now();
           pendingWriteScrollEndRef.current = true;
         }
@@ -1110,7 +1111,7 @@ export const Transcript = memo(function Transcript({
       if (fromScroll ? Math.abs(delta) <= 1 : Math.abs(delta) < 0.5) return;
       const before = el.scrollTop;
       el.scrollTop += delta;
-      noteOpenWrite('anchor-hold', el, before, el.scrollTop);
+      noteOpenWrite('anchor-hold', el, before, el.scrollTop, !isAtRest());
       const applied = el.scrollTop - before;
       takebackRef.current = { from: before, to: el.scrollTop, at: performance.now() };
       lastWriteAtRef.current = takebackRef.current.at;

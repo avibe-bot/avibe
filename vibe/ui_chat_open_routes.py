@@ -153,6 +153,8 @@ def sanitize_chat_open(payload: Any) -> dict[str, Any]:
         "pinned": _bool(payload.get("pinned"), "pinned"),
         "rows": _int(payload.get("rows"), "rows"),
         "hasOlder": _bool(payload.get("hasOlder"), "hasOlder"),
+        # Writes the page made to hold the position while the platform moved the transcript.
+        "movingWrites": _int(payload.get("movingWrites", 0), "movingWrites"),
         "writes": _items(payload, "writes", _MAX_WRITES, _write),
         "flags": _items(payload, "flags", _MAX_FLAGS, _flag),
         "resizes": _items(payload, "resizes", _MAX_RESIZES, _resize),

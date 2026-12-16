@@ -23,6 +23,7 @@ def _report(**overrides):
         "pinned": False,
         "rows": 50,
         "hasOlder": True,
+        "movingWrites": 0,
         "writes": [
             {"t": 120, "site": "open-pin", "from": 0, "to": 8669, "sh": 9167, "ch": 498},
             {"t": 410, "site": "restore-pin", "from": 8669, "to": 8773, "sh": 9271, "ch": 498},
@@ -60,6 +61,7 @@ def test_chat_open_report_logs_one_line_of_numbers_and_names(caplog):
     line = json.loads(record.message.removeprefix("chat_open_anomaly "))
     assert line["sessionId"] == "sesr8eeuv9jxy"
     assert line["fromBottom"] == 8200
+    assert line["movingWrites"] == 0
     assert [w["site"] for w in line["writes"]] == ["open-pin", "restore-pin"]
     assert line["flags"][1] == {"t": 430, "on": False, "reason": "person-scroll"}
     assert line["release"]
@@ -77,6 +79,8 @@ def test_chat_open_report_logs_one_line_of_numbers_and_names(caplog):
         {"fromBottom": -1},
         {"fromBottom": "8200"},
         {"fromBottom": True},
+        {"movingWrites": -1},
+        {"movingWrites": "2"},
         {"pinned": "yes"},
         {"writes": [{"t": 1, "site": "free-text site", "from": 0, "to": 1, "sh": 1, "ch": 1}]},
         {"writes": [{"t": 1, "site": "open-pin", "from": "0", "to": 1, "sh": 1, "ch": 1}]},

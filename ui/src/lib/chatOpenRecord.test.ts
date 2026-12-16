@@ -60,6 +60,17 @@ describe('open record', () => {
     expect(JSON.stringify(body)).not.toMatch(/msg_|text|title/);
   });
 
+  it('reports an open in which the page wrote while the transcript moved, even with the person scrolling', async () => {
+    record.beginOpenRecord('sesabc', () => settledAt());
+    record.noteOpenInput();
+    record.noteOpenWrite('anchor-hold', el(), 5000, 5190, true);
+    record.noteOpenWrite('anchor-hold', el(), 5190, 5191, false);
+    await vi.advanceTimersByTimeAsync(record.OPEN_QUIET_MS + 100);
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse((apiFetch.mock.calls[0] as unknown as [string, { body: string }])[1].body);
+    expect(body.movingWrites).toBe(1);
+  });
+
   it.each([
     ['the person gave input', () => record.noteOpenInput()],
     ['a jump was asked for', () => record.noteOpenDeliberate()],
