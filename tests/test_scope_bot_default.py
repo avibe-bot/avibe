@@ -22,6 +22,7 @@ SEEDS = {"enabled": True, "require_bind": False, "require_mention": True}
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_service, "MAIN_BOT_DEFAULT_PLATFORMS", {"telegram", "slack"})
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     SettingsStore.reset_instance()
     catalog = VibeAgentStore()
@@ -35,6 +36,16 @@ def store(tmp_path, monkeypatch):
 
 def patch(scope, changes, *, context=OWNER, **extra):
     return api.patch_scope_settings({**scope, "changes": changes, **extra}, user_context=context)["settings"]
+
+
+def test_platform_gate_only_controls_the_automatic_room_choice(store, monkeypatch):
+    monkeypatch.setattr(settings_service, "MAIN_BOT_DEFAULT_PLATFORMS", {"telegram"})
+    assert patch(TOPIC, SEEDS, **INTENT)["routing"]["bot_handle"] == "main"
+    channel = {**ROOM, "platform": "slack"}
+    saved = patch(channel, SEEDS, **INTENT)
+    assert saved["enabled"] and saved["require_bind"] is False and saved["routing"]["bot_handle"] is None
+    explicit = patch(channel, {"routing": {"bot_handle": "main"}}, expected_agent_name=None)
+    assert explicit["routing"]["bot_handle"] == "main" and explicit["require_bind"]
 
 
 def test_new_channel_default_is_atomic_and_replay_does_not_reseed_or_rebind(store):

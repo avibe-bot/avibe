@@ -153,7 +153,7 @@ def apply_scope_change(
     channel and keeps the mention gate it inherited, the parent's or else
     ``new_topic_require_mention``. A DM user must already be bound.
     """
-    from storage.settings_service import StaleScopeAgentBindingError, make_scope_id
+    from storage.settings_service import MAIN_BOT_DEFAULT_PLATFORMS, StaleScopeAgentBindingError, make_scope_id
 
     if kind not in SCOPE_KINDS:
         raise ValueError(f"unknown scope kind: {kind}")
@@ -207,6 +207,7 @@ def apply_scope_change(
 
     seed_room = (
         default_bot_on_enable
+        and platform in MAIN_BOT_DEFAULT_PLATFORMS
         and changes.get("enabled") is True
         and routing_patch is None
         and (kind == "channel" or (kind == "thread" and platform == "telegram"))
