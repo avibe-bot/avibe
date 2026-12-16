@@ -17,4 +17,5 @@
     <string name="account">Account</string>
     <string name="switch_instance">Switch instance</string>
     <string name="account_webview_required">Update Android System WebView to sign in to Avibe.</string>
+    <string name="loading_workbench">Loading Workbench</string>
 </resources>

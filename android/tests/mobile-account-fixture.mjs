@@ -223,7 +223,10 @@ if (process.argv.includes('--workbench')) {
       }
     }
     if (req.method !== 'GET') return res.writeHead(405).end();
-    if (path === '/') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+    if (path === '/') {
+      if (process.argv.includes('--slow-workbench')) await new Promise((resolve) => setTimeout(resolve, 5000));
+      return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+    }
     if (path === '/api/session') {
       if (!verified(req, session) || session.kind === 'empty') {
         return json({ authenticated: false }, 401);

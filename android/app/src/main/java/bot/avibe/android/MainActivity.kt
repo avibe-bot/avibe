@@ -7,6 +7,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +19,7 @@ import android.view.WindowInsetsController
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -343,7 +345,10 @@ open class MainActivity : Activity() {
             return
         }
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
-        val accountBar = selected?.let {
+        val compatibilityChrome = selected != null && (isolatedProcess || !webFeatures.documentStart)
+        val loading = if (compatibilityChrome) WorkbenchLoading(this) else null
+        val avatar = if (compatibilityChrome) compatibilityAvatar() else null
+        val accountBar = selected?.takeUnless { compatibilityChrome }?.let {
             LinearLayout(this).apply {
                 addView(button(R.string.account) { showAccountFromRuntime("sheet-account") })
                 addView(button(R.string.switch_instance) { showAccountFromRuntime("sheet-instances") })
@@ -368,10 +373,18 @@ open class MainActivity : Activity() {
             showAccount = if (account != null) ::showAccountFromRuntime else null,
             setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
             instanceName = selected?.name,
+            loading = loading,
+            onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
         )
+        if (compatibilityChrome) {
+            // On the compatibility path, hardware composition can retain stale
+            // tiles after a Workbench frame changes. Keep this fallback local to
+            // the instance WebView.
+            browser.view.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        }
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (!browser.bridgeInstalled) {
+        if (!browser.bridgeInstalled && !compatibilityChrome) {
             column.addView(Button(this).apply {
                 text = getString(R.string.browser_mode, provider.versionName ?: getString(R.string.unknown_version))
                 isAllCaps = false
@@ -382,10 +395,34 @@ open class MainActivity : Activity() {
             })
         }
         accountBar?.let(column::addView)
-        column.addView(browser.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val page = if (!compatibilityChrome) browser.view else FrameLayout(this).apply {
+            addView(browser.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            loading?.let {
+                addView(it.skeleton, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                addView(it.progress, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP))
+            }
+            avatar?.let {
+                val position = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END).apply {
+                    marginEnd = dp(16)
+                }
+                addView(it, position)
+            }
+        }
+        column.addView(page, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         runtimeContainer = column
         root.addView(column)
         browser.load(route)
+    }
+
+    private fun compatibilityAvatar() = ImageButton(this).apply {
+        setImageResource(R.drawable.account_avatar)
+        visibility = View.GONE
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xFFF0F2F6.toInt())
+        }
+        contentDescription = getString(R.string.account)
+        setOnClickListener { showAccountFromRuntime("sheet-account") }
     }
 
     private fun showFailure(message: Int) {

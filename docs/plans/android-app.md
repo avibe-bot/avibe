@@ -163,9 +163,13 @@ app process and a private WebView data directory when profiles are unavailable.
 Account changes start a fresh process and data directory. A cold launch under the
 same account restores the last available instance. Changing between storage modes
 requires a fresh sign-in. If document-start scripts are unavailable, the bundled
-account page loads its bridge before React. The instance uses browser mode with
-native Account and Switch instance buttons on the compatibility path. Voice,
-haptics, and local unread notifications in that mode are outside this step.
+account page loads its bridge before React. On the compatibility path, Android
+shows a native skeleton and top progress line during the initial instance
+load. An avatar sits at the trailing edge of the Workbench header and opens
+the native account page, which includes Switch instance. The instance uses a
+software layer to avoid stale tiles observed with hardware composition in the
+API 35 fixture. Voice, haptics, and local unread notifications in this mode
+are outside this step.
 
 This Android onboarding slice
 shows email and password sign-in. It omits provider and primary passkey
