@@ -278,6 +278,7 @@ from .retry import (
     RecoveryPolicy,
     RecoveryRequest,
     RETRY_DELAYS,
+    quota_notice,
     source_identity,
 )
 from .usage import (
@@ -8027,12 +8028,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         detail_key: Optional[str] = None,
         settlement_generation: Optional[int] = None,
         outcome: RawCallOutcome | None = None,
+        recovery_request: RecoveryRequest | None = None,
     ) -> tuple[EventReason, bool]:
         """Persist one fallback-class Source result before the turn settles."""
 
         if decision.reason is None:
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
+        quota = quota_notice(source.display_name, decision, outcome)
+        if recovery_request is not None:
+            recovery_request.quota = quota
         if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, settlement_generation)
@@ -8077,7 +8082,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if current.supply_channel == "hub":
                     retry_at, changed = self.recovery.failed(
                         current, event_reason,
-                        generation=generation,
+                        generation=generation, quota=quota,
                         retry_after=outcome.retry_after if outcome is not None else None,
                         retry_after_ms=getattr(outcome, "retry_after_ms", None) if outcome is not None else None,
                         response_received_at=outcome.response_received_at if outcome is not None else None,
@@ -9559,6 +9564,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=model_id,
                     settlement_generation=settlement_generation,
                     outcome=outcome,
+                    recovery_request=recovery_request,
                 )
                 if event_reason == "model_unavailable":
                     # Another model on the same Source remains eligible for this request.
@@ -9696,6 +9702,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         break
                     pending.start()
                     pending.reason = "server_error"
+                    pending.quota = None
                     pending.last_upstream_failure = self._upstream_failure(
                         resolved.source_label, retry_outcome, source_id=resolved.source_id,
                         model_id=resolved.model_id, inventory_member=resolved.inventory_member,
@@ -9714,7 +9721,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise
                     pending.start()
                     if pending.expired:
-                        raise self._recovery_exhausted(exc, pending.reason) from exc
+                        raise self._recovery_exhausted(exc, pending) from exc
                     config = self.store.load()
                     resolution = self._invocation_resolution(
                         config, kwargs["backend"], kwargs["model_id"], supply_channel,
@@ -9750,10 +9757,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     pending.source_id = hop.source_id
                     annotation = annotations.get(hop.source_id)
                     pending.reason = annotation.reason if annotation else pending.reason
+                    pending.quota = self.recovery.waiting_quota(hop.source)
                     if delay >= pending.remaining - RECOVERY_ADMISSION_MARGIN_SECONDS:
                         # Another admitted owner can still wake this request early.
                         if not any(hop.recovery == "in_flight" for hop in waitable):
-                            raise self._recovery_exhausted(exc, pending.reason) from exc
+                            raise self._recovery_exhausted(exc, pending) from exc
                         delay = pending.remaining
                     changed = self.recovery.changed
                     pending.publish("waiting", next_eligible_at=hop.retry_at)
@@ -9761,7 +9769,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if pending.expired:
                         # Preserve this request's admission-expiry cause even
                         # if an owner succeeded or configuration changed on wake.
-                        raise self._recovery_exhausted(exc, pending.reason) from exc
+                        raise self._recovery_exhausted(exc, pending) from exc
             # Outside the recovery walk: this one exact re-admission must never
             # turn into a wait, failover, or third send if the replacement fails.
             pending.resending = True
@@ -9782,14 +9790,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         finally:
             pending.clear()
 
-    @staticmethod
-    def _recovery_exhausted(error: ModelHubError, reason: str | None) -> ModelHubError:
+    def _recovery_exhausted(self, error: ModelHubError, pending: RecoveryRequest) -> ModelHubError:
         # The walk's own failure is the most recent one; otherwise the reason the request was waiting out.
+        data = error.data if error.code == RECOVERY_EXHAUSTED_CODE and error.data else _recovery_cause(pending.reason)
+        projection = error.turn_outcome
+        quota = pending.quota
+        if quota is not None and projection is not None:
+            # A quota wait must not mask a stronger blocker that needs action.
+            # Keep the attempts in provenance, not provider prose in the notice.
+            if projection.supply_facts is not None and projection.supply_facts.supply_state == "waiting":
+                if quota.reset_at is not None and quota.reset_at <= self.now():
+                    quota = replace(quota, reset_at=None)
+                projection = replace(projection, quota_notice=quota)
+            else:
+                projection = replace(projection, last_upstream_failure=None)
         return ModelHubError(
             RECOVERY_EXHAUSTED_CODE, status=error.status,
             supply_state=error.supply_state, blockers=error.blockers,
-            data=error.data if error.code == RECOVERY_EXHAUSTED_CODE and error.data else _recovery_cause(reason),
-            turn_outcome=error.turn_outcome,
+            data=data, turn_outcome=projection,
         )
 
 

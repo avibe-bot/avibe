@@ -8,12 +8,15 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import { BackendConnectionForm } from './providers/BackendConnectionForm';
+import { OpencodeProviderConfig } from './providers/OpencodeProviderConfig';
 import { BackendOAuthPanel } from './BackendOAuthPanel';
 import { BackendTestPanel } from './BackendTestPanel';
 import { OpencodeProviderTestPanel } from './OpencodeProviderTestPanel';
 
 const mock = vi.hoisted(() => ({
   api: {
+    getConfig: vi.fn(),
+    detectCli: vi.fn(),
     getClaudeAuth: vi.fn(),
     getCodexAuth: vi.fn(),
     getOpencodeProviders: vi.fn(),
@@ -21,6 +24,7 @@ const mock = vi.hoisted(() => ({
     saveClaudeAuth: vi.fn(),
     saveCodexAuth: vi.fn(),
     setOpencodeProviderAuth: vi.fn(),
+    saveOpencodeCustomProvider: vi.fn(),
     startOAuthWeb: vi.fn(),
     startOAuthWebForOpencodeProvider: vi.fn(),
     getOAuthWebStatus: vi.fn(),
@@ -229,7 +233,6 @@ describe('native authentication ownership presentation', () => {
         ok: false,
         error: 'native_auth_hub_owned',
         reauth_channel: 'hub',
-        detail: 'Switch OpenCode to Direct mode to test a native provider connection.',
       });
       renderInRouter(
         <Panel providerId="fixture" providerName="Fixture" models={['model']} />,
@@ -247,10 +250,31 @@ describe('native authentication ownership presentation', () => {
     }
 
     expect(await screen.findByText(en.settings.backends.nativeAuthHubOwned)).toBeTruthy();
-    if (providerId) {
-      expect(screen.getByText('Switch OpenCode to Direct mode to test a native provider connection.')).toBeTruthy();
-    }
     expect(screen.getByRole('link', { name: en.settings.backends.openModelHub })).toBeTruthy();
     expect(screen.queryByText('native_auth_hub_owned')).toBeNull();
+  });
+
+  it.each([
+    [{ ok: false, message: 'Refresh failed' }, 'warning', 'Refresh failed'],
+    [{ ok: true, apply_on_next_start: true, message: 'Apply on next start' }, 'warning', 'Apply on next start'],
+    [{ ok: true, message: 'Restarted' }, 'success', en.settings.backends.opencodeCustomProviderSaved],
+  ] as const)('reports the custom provider save outcome for %j', async (restart, tone, text) => {
+    mock.api.detectCli.mockResolvedValue({ found: true, status: 'ok', path: 'opencode' });
+    mock.api.getConfig.mockResolvedValue({ agents: { opencode: { enabled: true } }, model_hub: { enabled: false } });
+    mock.api.getOpencodeProviders.mockResolvedValue({ ok: true, providers: [] });
+    mock.api.saveOpencodeCustomProvider.mockResolvedValue({ ok: true, provider_id: 'my-relay', restart });
+
+    renderInRouter(<OpencodeProviderConfig />, '/settings/backends/opencode');
+    const addBtn = await screen.findByRole('button', { name: en.settings.backends.opencodeCustomProviderAdd });
+    await vi.waitFor(() => expect(addBtn.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(addBtn);
+    fireEvent.change(await screen.findByPlaceholderText(en.settings.backends.opencodeCustomProviderNamePlaceholder), { target: { value: 'My Relay' } });
+    fireEvent.change(screen.getByPlaceholderText(en.settings.backends.opencodeCustomProviderIdPlaceholder), { target: { value: 'my-relay' } });
+    fireEvent.change(screen.getByPlaceholderText(en.settings.backends.opencodeProviderBaseUrlPlaceholder), { target: { value: 'https://relay.example/v1' } });
+    fireEvent.change(screen.getByPlaceholderText(en.settings.backends.opencodeProviderApiKeyPlaceholder), { target: { value: 'sk-custom-key' } });
+    fireEvent.click(screen.getByRole('button', { name: en.settings.backends.opencodeCustomProviderSave }));
+
+    await vi.waitFor(() => expect(mock.toast).toHaveBeenCalledWith(text, tone));
+    expect(mock.toast).toHaveBeenCalledTimes(1);
   });
 });

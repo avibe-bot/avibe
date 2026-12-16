@@ -186,7 +186,7 @@ def test_contended_terminal_keeps_cleanup_fenced_until_evidence_commits(
         events = []
         launched = []
         hub_states = []
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
         original_join = manager._join_terminal_cleanup
 
         def hub(_context, _settled_by):
@@ -206,16 +206,16 @@ def test_contended_terminal_keeps_cleanup_fenced_until_evidence_commits(
         monkeypatch.setattr(manager, "_start_persisted_turn", launch)
         monkeypatch.setattr("core.inbox_events.bus.publish", lambda name, _payload: events.append(name))
         with engine_b.connect() as blocker:
-            def terminalize(candidate, outcome, **kwargs):
+            async def terminalize(candidate, outcome, **kwargs):
                 first = candidate == turn_id and kwargs.get("evidence_kind") == "terminal_result" and not contended.is_set()
                 if first:
                     blocker.exec_driver_sql("BEGIN IMMEDIATE")
-                result = original_terminalize(candidate, outcome, **kwargs)
+                result = await original_terminalize(candidate, outcome, **kwargs)
                 if first:
                     contended.set()
                 return result
 
-            monkeypatch.setattr(manager, "_terminalize_durable_turn", terminalize)
+            monkeypatch.setattr(manager, "_terminalize_durable_turn_async", terminalize)
             if owner == "runner":
                 task = await harness.start(turn_id, context)
             else:
@@ -431,18 +431,18 @@ def test_a_durable_step_failure_keeps_the_turn_owner_live(managers, monkeypatch)
 
 
 def _fail_first_turn_write(manager, monkeypatch, *, failures: int = 1) -> list[str]:
-    """Make the first evidence-carrying Turn writes raise, as a busy database would."""
+    """Make the first evidence-carrying Turn store commits raise, as a busy database would."""
 
-    original = manager._terminalize_durable_turn
+    original = manager._run_terminalize_transaction
     calls: list[str] = []
 
-    def terminalize(turn_id, outcome, **kwargs):
+    def terminalize_tx(**kwargs):
         calls.append(str(kwargs.get("evidence_kind")))
         if len(calls) <= failures and calls[-1] == "terminal_result":
             raise RuntimeError("database is locked")
-        return original(turn_id, outcome, **kwargs)
+        return original(**kwargs)
 
-    monkeypatch.setattr(manager, "_terminalize_durable_turn", terminalize)
+    monkeypatch.setattr(manager, "_run_terminalize_transaction", terminalize_tx)
     return calls
 
 
@@ -476,15 +476,15 @@ def test_the_runner_write_is_a_no_op_when_the_turn_write_lands(managers, monkeyp
 
     manager, _other, engine, _engine_b, _starts = managers
     harness = _Harness(manager, engine, monkeypatch)
-    original = manager._reconcile_durable_runner_release
+    original = manager._reconcile_durable_runner_release_async
     releases: list[dict] = []
 
-    def reconcile(*args, **kwargs):
-        result = original(*args, **kwargs)
+    async def reconcile(*args, **kwargs):
+        result = await original(*args, **kwargs)
         releases.append({"terminal_commit": kwargs.get("terminal_commit"), "result": result})
         return result
 
-    monkeypatch.setattr(manager, "_reconcile_durable_runner_release", reconcile)
+    monkeypatch.setattr(manager, "_reconcile_durable_runner_release_async", reconcile)
 
     async def run() -> str:
         turn_id, context = await _activate(manager, text="prompt")
@@ -674,7 +674,7 @@ def test_expired_terminal_retries_keep_the_runner_as_the_only_resume_owner(manag
     resumes = []
     launched = []
     original_resume = manager._resume_post_terminal
-    original_terminalize = manager._terminalize_durable_turn
+    original_terminalize = manager._terminalize_durable_turn_async
 
     async def resume(session_id):
         resumes.append(session_id)
@@ -694,14 +694,14 @@ def test_expired_terminal_retries_keep_the_runner_as_the_only_resume_owner(manag
         )
         first = True
         with engine_b.connect() as blocker:
-            def terminalize(candidate, outcome, **kwargs):
+            async def terminalize(candidate, outcome, **kwargs):
                 nonlocal first
                 if first and candidate == turn_id and kwargs.get("evidence_kind") == "terminal_result":
                     first = False
                     blocker.exec_driver_sql("BEGIN IMMEDIATE")
-                return original_terminalize(candidate, outcome, **kwargs)
+                return await original_terminalize(candidate, outcome, **kwargs)
 
-            monkeypatch.setattr(manager, "_terminalize_durable_turn", terminalize)
+            monkeypatch.setattr(manager, "_terminalize_durable_turn_async", terminalize)
             monkeypatch.setattr(manager, "_settle_model_hub_turn", lambda *_args: blocker.rollback())
             runner = await harness.start(turn_id, context)
             await asyncio.wait_for(runner, WAIT_S)

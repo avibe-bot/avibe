@@ -33,6 +33,7 @@ from vibe.opencode_config import (
 )
 
 from .caller_context import PLUGIN_SOURCE, server_environment
+from .credentials import v2_credential_metadata_digest
 from .v2_client import (
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -42,7 +43,6 @@ from .v2_client import (
     OpenCodeV2ServerClient,
     protocol_for_version,
     read_generation_auth_secret,
-    v2_credential_metadata_digest,
     v2_generation_ready_dir,
 )
 from vibe.desktop_runtime import desktop_caller_provenance

@@ -1306,6 +1306,24 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
     assert all(rehearsal["env"][key] == value for key, value in probe["env"].items())
     assert rehearsal["env"]["DRY_RUN_SHA"] == "${{ steps.verify.outputs.source_sha }}"
     assert rehearsal["run"] == "python3 -I scripts/release_notes.py rehearse"
+    notes_upload = _step(jobs["release-backstop"], "Upload rehearsal release notes")
+    assert notes_upload["uses"] == _step(jobs["build-assets"], "Upload release artifacts")["uses"]
+    assert "env" not in notes_upload
+    assert not re.search(r"\b(?:always|failure|cancelled)\s*\(", notes_upload["if"])
+    assert _workflow_value(notes_upload["if"], {**inputs, "github.ref_type": "branch"}) == (
+        event == "workflow_dispatch" and bool(dry and notes_range)
+    )
+    assert not _workflow_value(notes_upload["if"], {**inputs, "github.ref_type": "tag"})
+    assert not _workflow_value(notes_upload["if"], {
+        "github.event_name": "push", "github.ref_type": "branch",
+        "inputs.dry_run_sha": "a" * 40, "inputs.notes_range": "v3.2.11..v3.2.12",
+    })
+    assert notes_upload["with"] == {
+        "name": "${{ env.ARTIFACT_PREFIX }}notes-rehearsal-${{ github.run_attempt }}",
+        "path": "${{ runner.temp }}/rehearsal-notes.txt",
+        "retention-days": 3,
+        "if-no-files-found": "error",
+    }
     assert all("secrets." not in str(step) for name, job in jobs.items() if name != "release"
                for step in job["steps"] if step is not probe and step is not rehearsal)
     assert probe["run"] == "python3 -I scripts/release_notes.py probe"
@@ -1316,6 +1334,7 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
     steps = [s for name in jobs if name != "release" for s in jobs[name]["steps"]]
     uploads = [s["with"]["name"] for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
     assert set(uploads) == {"${{ env.ARTIFACT_PREFIX }}" + name for name in (
+        "notes-rehearsal-${{ github.run_attempt }}",
         "show-runtime-reused-${{ github.run_attempt }}", "show-runtime-${{ matrix.artifact }}-${{ github.run_attempt }}",
         "canonical-show-runtime-${{ needs.resolve-show-runtime-ref.outputs.ref }}-${{ matrix.artifact }}",
         "release-dist-${{ github.run_attempt }}")}
@@ -1334,11 +1353,20 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
         "a" * 40 if dry else "master")
     proof = _step(jobs["release-backstop"], "Require the full master backstop at the tag's exact SHA")
     assert gate[1]["with"]["persist-credentials"] is False
-    assert gate.index(proof) < gate.index(probe) < gate.index(history_checkout) < gate.index(rehearsal)
+    assert (
+        gate.index(proof) < gate.index(probe) < gate.index(history_checkout)
+        < gate.index(rehearsal) < gate.index(notes_upload)
+    )
     assert proof["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
     args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + proof["run"]],
                                    env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
     assert args.splitlines()[3:] == (["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]) + ["gh-v4.2.0rc1"]
+    notes_tooling = _step(jobs["release"], "Checkout release notes tooling for older tags")["with"]
+    assert notes_tooling["sparse-checkout"].split() == [
+        "scripts/release_notes.py",
+        "scripts/release_notes_terms.json",
+    ]
+    assert notes_tooling["sparse-checkout-cone-mode"] is False
 
 
 @pytest.mark.parametrize(("event", "sha", "conclusion", "signal"), [

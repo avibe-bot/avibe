@@ -518,8 +518,8 @@
       "authz_used": "此次验证已使用，请重新发起验证。",
       "state_changed": "验证期间密钥已更改，请刷新后重试。",
       "setup_required": "请先设置通行密钥，再查看或复制标准档的值。",
-      "legacy_registration_missing": "当前通行密钥缺少服务器可验证的注册信息，请在保险库设置中重新注册。",
-      "factor_unavailable": "已保存的通行密钥不可用，请检查保险库设置后重试。"
+      "legacy_registration_missing": "这个保险库的通行密钥来自旧版本，没有可验证的注册记录，不能在这里查看标准档的值。现有密钥未受影响。",
+      "factor_unavailable": "这个保险库的通行密钥记录不完整或已停用，不能在这里查看标准档的值。现有密钥未受影响。"
     },
     "standard_upgrade": {
       "already_protected": "这个密钥已经是保护档了。",
@@ -543,8 +543,8 @@
       "verification_failed": "未能确认标准档副本已清除，未保存任何改动。",
       "state_changed": "转换期间密钥已更改，仍保持标准档，请刷新后重试。",
       "setup_required": "请先设置保险库通行密钥，再将密钥改为保护档。",
-      "legacy_registration_missing": "当前通行密钥缺少服务器可验证的注册信息，请在保险库设置中重新注册。",
-      "factor_unavailable": "已保存的通行密钥不可用，请检查保险库设置后重试。",
+      "legacy_registration_missing": "这个保险库的通行密钥来自旧版本，没有可验证的注册记录，不能改为保护档。它仍是标准档，可正常使用。",
+      "factor_unavailable": "这个保险库的通行密钥记录不完整或已停用，不能改为保护档。它仍是标准档，可正常使用。",
       "owner_only": "只有实例所有者可以执行此保险库操作。"
     },
     "hd": {
@@ -810,6 +810,7 @@
     "antigravityAuthRequired": "Antigravity 需要登录：{detail}",
     "antigravityVerificationRequired": "Antigravity 账号还需要在 Google 完成一次验证。请在终端运行一次 `agy`，按提示完成后再重试。\n\n{detail}",
     "antigravityCapabilityMissing": "当前 Antigravity CLI（agy）版本不支持 Avibe 需要的功能，请升级后重试。",
+    "antigravityNoSelectableModels": "Antigravity 没有返回可选模型，这一轮没有开始。",
     "antigravityCliNotFound": "找不到 Antigravity CLI：{detail}",
     "antigravityLaunchFailed": "Antigravity CLI 启动失败：{detail}",
     "antigravityError": "Antigravity 错误：{detail}",
@@ -827,7 +828,6 @@
     "opencodeQuestionToolDisabled": "OpenCode 发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeQuestionToolDisabledRestored": "恢复中的 OpenCode 会话发起了交互式提问，但 Avibe 已禁用 OpenCode 的 question 工具。请直接发送一条新消息，告诉我你的答案或下一步方向。",
     "opencodeEmptyResponse": "OpenCode 已结束，但没有产出模型回复。Provider：{provider}；模型：{model}；推理强度：{variant}。这次运行里 OpenCode 没有暴露服务商错误。",
-    "opencodeCancelledPendingSteer": "OpenCode 在读到你的上一条消息前已停止。它没有送达；如果仍然需要，请重新发送。",
     "opencodeProviderRuntimeError": "OpenCode 服务商请求失败。Provider：{provider}；模型：{model}；推理强度：{variant}。详情：{detail}",
     "opencodeBackendError": "OpenCode 错误：{error}",
     "opencodePollTransportFailure": "OpenCode 连续 {count} 次轮询失败，运行时不可达；原生 Turn 已中止并记为失败。",
@@ -1108,8 +1108,8 @@
       "success": "{backend} 已重新登录，可继续使用。",
       "loginInProgress": "{backend} 已有一个登录正在进行中，请先在发起它的地方完成或取消。",
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
-      "opencodeProviderTestRequiresDirect": "OpenCode 当前通过模型网关路由。请先将 OpenCode 切换为直连（Direct）模式后再测试原生服务商连接。",
-      "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新地址和 API 密钥。",
+      "opencodeMixedSettings": "OpenCode 里这个供应商有两套不同的配置。请同时保存要用的 Base URL 和 API Key。",
+      "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新的 Base URL 和 API Key。",
       "opencodeCleanupFailed": "OpenCode 已保存新设置，但无法确认旧登录是否已移除。请检查供应商配置后再重试。",
       "opencodeDisabled": "OpenCode 当前在配置中已禁用。",
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
@@ -1521,6 +1521,8 @@
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",
+      "quota": "{source} 额度已用完。",
+      "quota_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复。",
       "ended": "本次模型请求未完成，自动恢复已结束。你可以稍后重试或切换模型。"
     },
     "launch": {

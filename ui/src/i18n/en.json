@@ -3049,10 +3049,6 @@
         "open": "Migrate configuration",
         "title": "Migrate to the Model Hub",
         "subtitle": "Import authentication saved in configuration files, shell startup files, or supported credential stores.",
-        "defaultEndpoint": "Default provider endpoint",
-        "opencodeV1": "OpenCode 1.x",
-        "opencodeV2": "OpenCode 2.x",
-        "noEndpointKey": "No API key is configured for this address. It will stay in OpenCode.",
         "cleanApiKeys": "Also remove the API keys from the native CLI configuration",
         "cleanApiKeysHint": "Includes shell startup files and each CLI’s config files. Left unchecked, those keys stay as they are; assistants launched through Model Hub don’t use them.",
         "empty": "No configuration found to migrate.",
@@ -7398,14 +7394,17 @@
       "openModels": "Connect a model",
       "sendNow": "Send now",
       "sendingNow": "Sending…",
-      "confirmingNow": "Send status not confirmed",
       "sendFailed": "Couldn't send this message right now. Please try again.",
       "sendStatusUnknown": "We couldn't confirm whether this message was sent. Check the conversation and queue to avoid sending it twice.",
       "sendDeferred": "Couldn't send into the current turn. Your message is still queued.",
       "attachmentsUnavailable": "An attachment is no longer available. Your message is still queued; upload the attachment again to resend it.",
-      "sendReconciling": "We couldn't confirm whether this message was sent. It is kept here, and Avibe won't send it again. Refresh to check the latest status.",
       "recall": "Recall to input",
       "remove": "Remove from queue",
+      "unconfirmed": {
+        "status": "Delivery not confirmed",
+        "sendAgain": "Send again",
+        "remove": "Remove"
+      },
       "attachments": {
         "untitled": "Attachment",
         "previewUnavailable": "Preview unavailable",
@@ -7661,15 +7660,9 @@
       "confirm": "Move to Protected",
       "working": "Moving to Protected…",
       "cancel": "Cancel",
-      "close": "Close",
       "done": "{{name}} moved to Protected",
-      "cleanupIncomplete": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; rotate the value too for a clean break.",
-      "cleanupIncompleteKey": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; for full isolation, move funds to a newly created Protected key.",
-      "cleanupIncompleteWallet": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; for full isolation, move funds to a newly created Protected wallet.",
-      "retryCleanup": "Retry cleanup",
-      "retryingCleanup": "Cleaning up…",
-      "cleanupDone": "Finished cleaning up the old Standard copy for {{name}}.",
-      "cleanupFailed": "Cleanup did not finish. {{name}} is already Protected; try again or restart Avibe.",
+      "walCleanupPending": "Moved to Protected. The old Standard ciphertext is being cleared in the background.",
+      "walCleanupRowStatus": "Clearing the old Standard ciphertext",
       "refusedExternal": "External or MPC private keys are not held on this machine, so they cannot be moved to Protected.",
       "refusedBlocked": "This wallet failed its address check and cannot be moved to Protected.",
       "refusedTemporary": "Temporary secrets delete on expiry and cannot be moved to Protected.",
@@ -7680,7 +7673,8 @@
         "expired": "Verification timed out. The secret is still Standard and usable; try again.",
         "changed": "This secret changed before the move completed. It is still Standard and usable; reload and try again.",
         "selfVerifyFailed": "Verification of the new Protected copy failed. The secret is still Standard and usable.",
-        "commitUncertain": "Couldn't confirm the result. Refresh the Vault to see whether it is now Standard or Protected.",
+        "commitStillStandard": "The change to Protected did not finish. It is still Standard and works as before.",
+        "commitUnreadable": "Couldn't read its current protection level.",
         "failed": "Couldn't move this secret to Protected. It is still Standard and usable."
       }
     },
@@ -7690,7 +7684,8 @@
     "edit": {
       "title": "Edit key",
       "subtitle": "Changing the value or access rules needs approval again",
-      "lockedHint": "Name, kind and protection can't be changed"
+      "lockedHint": "Name, kind and protection can't be changed",
+      "lockedHintStandard": "Name and kind can't be changed"
     },
     "fields": {
       "title": "Fields",
@@ -8045,7 +8040,7 @@
       "previewInvalidPeriod": "Period must be between 1 and 300 seconds.",
       "copyPreviewAria": "Copy current {{digits}}-digit code",
       "copyFailed": "Couldn't copy. Try again.",
-      "custodyNoticeStandard": "In Standard tier, the 2FA seed stays encrypted in the local credential helper, and normal Agent calls receive only short-lived codes. It does not stop programs on this computer that can run commands; use Protected for important accounts.",
+      "custodyNoticeStandard": "In Standard tier, the 2FA seed stays encrypted in the local credential helper, and normal Agent calls receive only short-lived codes. It does not stop programs on this computer that can run commands.",
       "custodyNoticeProtected": "In Protected tier, the 2FA seed stays wrapped by your Passkey and is decrypted only inside sandbox.avibe.bot. Agents require your Passkey approval to get a short-lived code.",
       "tierUnsupportedNotice": "2FA fields aren't available for this protection tier on this machine. Switch protection tier or remove the 2FA field to save.",
       "requireSeedHint": "Enter an otpauth://totp URI or Base32 secret to save this field as a 2FA code.",
@@ -8238,7 +8233,7 @@
         "passphraseFolded": "Most wallets don’t use one",
         "passphraseHint": "Only if your old wallet used one. A wrong passphrase gives no error, just different addresses, so check them below.",
         "previewTitle": "Compare with your old wallet’s first account",
-        "previewHint": "MetaMask’s Account 1 and Phantom’s first account show the same EVM and Solana addresses. The Taproot address shows only in wallets that support Taproot, such as Phantom."
+        "previewHint": "MetaMask’s Account 1 shows the same EVM address; Phantom’s first account shows the same EVM, SegWit BTC and Solana addresses. Switch the BTC type to compare Taproot or Legacy."
       },
       "avaultOld": "Seed phrase wallets need avault {{version}} or later; {{installed}} is installed.",
       "avaultOldHint": "Update, then come back to save; what you entered stays. Your existing keys are unaffected.",

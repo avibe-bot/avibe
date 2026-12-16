@@ -89,11 +89,16 @@ impl Offer {
     /// Judges an authenticated connection by its selected path alone: iroh
     /// sends application data on that one. A path that is open and not
     /// selected, whatever its address, neither ends the link nor names it.
-    pub(super) fn judge(&self, peer: EndpointId, paths: impl IntoIterator<Item = (bool, TransportAddr)>) -> Verdict {
+    pub(super) fn judge(
+        &self,
+        peer: EndpointId,
+        paths: impl IntoIterator<Item = (bool, TransportAddr)>,
+        on_link: impl FnOnce(IpAddr) -> bool,
+    ) -> Verdict {
         let Some((_, remote)) = paths.into_iter().find(|(selected, _)| *selected) else {
             return Verdict::Unselected;
         };
-        self.selected(peer, &remote)
+        self.selected(peer, &remote, on_link)
             .map_or_else(|| Verdict::Refused(class(&remote)), Verdict::Accepted)
     }
 
@@ -105,7 +110,12 @@ impl Offer {
     /// one, as an unlisted private address is: two computers on one overlay
     /// network (a tailnet) or behind one carrier's NAT. `parse` lists no such
     /// address, so none is dialled before the peer is authenticated.
-    pub(super) fn selected(&self, peer: EndpointId, remote: &TransportAddr) -> Option<SelectedPath> {
+    pub(super) fn selected(
+        &self,
+        peer: EndpointId,
+        remote: &TransportAddr,
+        on_link: impl FnOnce(IpAddr) -> bool,
+    ) -> Option<SelectedPath> {
         if peer != self.id {
             return None;
         }
@@ -128,7 +138,13 @@ impl Offer {
                         AddressFamily::Ipv6
                     }))
                 } else {
-                    punched_family(*a).map(SelectedPath::Punched)
+                    punched_family(*a).map(|family| {
+                        if on_link(a.ip()) {
+                            SelectedPath::Lan(family)
+                        } else {
+                            SelectedPath::Punched(family)
+                        }
+                    })
                 }
             }
             _ => None,

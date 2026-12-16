@@ -58,6 +58,7 @@ TURN_OWNER_STATES = ("starting", "active")
 # ``pending_steer`` are definitively unwritten.
 POSSIBLY_WRITTEN_DELIVERY_STATES = frozenset({"accepted", "steering", "reconciling_steer"})
 UNWRITTEN_STEER_STATES = frozenset({"queued", "pending_steer"})
+STEER_UNCONFIRMED = "steer_unconfirmed"
 FAILURE_RETRY_HISTORY_KIND = "backend_failure_retry"
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 # This entry sits inside the private resource_user_context envelope. Only the
@@ -637,23 +638,51 @@ def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, A
     return prefix
 
 
+def _unconfirmed_steer_payload(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Only the final steer receipt exposes a retired input. Dismissal supersedes it."""
+    if row["state"] != "retired":
+        return None
+    events = _history(row["delivery_history_json"])["events"]
+    last = events[-1] if events else None
+    if not isinstance(last, dict) or last.get("kind") != "steer" or last.get("outcome") != STEER_UNCONFIRMED:
+        return None
+    payload = delivery_payload(row)
+    return {**payload, "unconfirmed": True} if payload["source"] == "user" else None
+
+
+def dismiss_unconfirmed_steer(conn: Connection, row: dict[str, Any]) -> bool:
+    """Hide the authorized queue item without deleting its snapshot or reopening it."""
+    if _unconfirmed_steer_payload(row) is None:
+        return False
+    return cas_delivery(
+        conn, row["id"], expected_version=row["version"], expected_states=("retired",),
+        values={}, history_event={"kind": "unconfirmed_dismissed"},
+    ) is not None
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
-    """Read the backlog, optionally including unaccepted UI-visible steers.
-
-    Steering rows remain fenced, not claimable or removable. Operational callers
-    retain the strict queued-only default; queue/bootstrap use the wider read
-    projection so an uncertain native write never hides the original input.
-    """
-    states = ("queued", "pending_steer", "steering", "reconciling_steer") if include_steering else ("queued",)
-    rows = conn.execute(
-        select(message_deliveries)
-        .where(message_deliveries.c.session_id == session_id)
-        .where(message_deliveries.c.state.in_(states))
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-    ).mappings()
-    return [delivery_payload(dict(row)) for row in rows]
+    """Operational reads stay queued-only. Web also shows live steers, then unconfirmed inputs."""
+    c = message_deliveries.c
+    query = select(message_deliveries).where(c.session_id == session_id)
+    if include_steering:
+        # Use the Session/state index and prefilter history before decoding snapshots.
+        query = query.where(
+            c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
+            or_(c.state != "retired", and_(
+                c.delivery_history_json.contains(STEER_UNCONFIRMED),
+                func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
+            )),
+        ).order_by(c.state == "retired")
+    else:
+        query = query.where(c.state == "queued")
+    result = []
+    for row in conn.execute(query.order_by(c.submitted_at, c.id)).mappings():
+        payload = _unconfirmed_steer_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
+        if payload is not None:
+            result.append(payload)
+    return result
 
 
 def _delivery_payload_from_snapshot(
@@ -2070,146 +2099,6 @@ def materialize_steer_acceptance(
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
     return accepted
-
-
-def record_steer_inbox_cancellation(
-    conn: Connection,
-    *,
-    turn_id: str,
-    attempt_id: str,
-    disposition: Literal["pending_delete", "undelivered_cancelled", "consumed"],
-    inbox_id: str | None = None,
-    only_if_pending: bool = False,
-) -> list[dict[str, Any]]:
-    """Record a crash-safe recoverable disposition for a cancelled accepted inbox item (start or steer)."""
-    if disposition not in {"pending_delete", "undelivered_cancelled", "consumed"}:
-        raise ValueError(f"unsupported steer inbox cancellation disposition: {disposition}")
-    if not turn_id or not attempt_id:
-        return []
-    turn = get_turn(conn, turn_id)
-    turn_start_attempt_id = str((turn or {}).get("start_attempt_id") or "").strip()
-    initial_delivery_id = str((turn or {}).get("initial_delivery_id") or "").strip()
-    rows = [
-        dict(row)
-        for row in conn.execute(
-            select(message_deliveries)
-            .where(message_deliveries.c.turn_id == turn_id)
-            .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
-            .where(message_deliveries.c.state.in_(("accepted", "claimed")))
-        ).mappings().all()
-    ]
-    if initial_delivery_id and not any(str(r.get("id") or "") == initial_delivery_id for r in rows):
-        init_row = get_delivery(conn, initial_delivery_id)
-        if init_row is not None and str(init_row.get("state") or "") in {"accepted", "claimed"}:
-            rows.append(init_row)
-    updated: list[dict[str, Any]] = []
-    for row in rows:
-        events = _history(row.get("delivery_history_json"))["events"]
-        row_state = str(row.get("state") or "")
-        is_initial = (
-            str(row.get("turn_role") or "") == "initial"
-            or (initial_delivery_id and str(row.get("id") or "") == initial_delivery_id)
-        )
-        if is_initial:
-            matched_accepted = bool(
-                turn_start_attempt_id and turn_start_attempt_id == attempt_id
-            )
-        else:
-            if row_state != "accepted":
-                continue
-            matched_accepted = any(
-                isinstance(ev, dict)
-                and str(ev.get("kind") or "") == "steer"
-                and str(ev.get("outcome") or "") == "accepted"
-                and str(ev.get("turn_id") or "") == turn_id
-                and str(ev.get("attempt_id") or "") == attempt_id
-                for ev in events
-            )
-        if not matched_accepted:
-            continue
-        prior_cancel_events = [
-            ev
-            for ev in events
-            if isinstance(ev, dict)
-            and str(ev.get("kind") or "") == "steer_inbox_cancellation"
-            and str(ev.get("turn_id") or "") == turn_id
-            and str(ev.get("attempt_id") or "") == attempt_id
-        ]
-        last_disposition = (
-            str(prior_cancel_events[-1].get("disposition") or "")
-            if prior_cancel_events
-            else ""
-        )
-        if only_if_pending and last_disposition != "pending_delete":
-            continue
-        if last_disposition == disposition:
-            updated.append(row)
-            continue
-        message_id = str(row.get("message_id") or "").strip() or None
-        event_payload: dict[str, Any] = {
-            "kind": "steer_inbox_cancellation",
-            "turn_id": turn_id,
-            "attempt_id": attempt_id,
-            "disposition": disposition,
-            "message_id": message_id,
-        }
-        if inbox_id:
-            event_payload["inbox_id"] = str(inbox_id)
-        elif prior_cancel_events and prior_cancel_events[-1].get("inbox_id"):
-            event_payload["inbox_id"] = str(prior_cancel_events[-1]["inbox_id"])
-        saved = cas_delivery(
-            conn,
-            str(row["id"]),
-            expected_version=int(row["version"]),
-            expected_states=(row_state,),
-            values={},
-            history_event=event_payload,
-        )
-        if saved is not None:
-            updated.append(saved)
-    return updated
-
-
-def has_pending_inbox_cancellation(
-    conn: Connection,
-    *,
-    turn_id: str,
-    attempt_id: str,
-) -> bool:
-    """Return True if an accepted or claimed-start delivery for (turn_id, attempt_id) recorded inbox cancellation."""
-    if not turn_id or not attempt_id:
-        return False
-    turn = get_turn(conn, turn_id)
-    initial_delivery_id = str((turn or {}).get("initial_delivery_id") or "").strip()
-    histories = [
-        raw
-        for (raw,) in conn.execute(
-            select(message_deliveries.c.delivery_history_json)
-            .where(message_deliveries.c.turn_id == turn_id)
-            .where(message_deliveries.c.turn_role.in_(("initial", "steer")))
-            .where(message_deliveries.c.state.in_(("accepted", "claimed")))
-        ).all()
-    ]
-    if initial_delivery_id:
-        init_row = get_delivery(conn, initial_delivery_id)
-        if init_row is not None and init_row.get("delivery_history_json"):
-            histories.append(init_row["delivery_history_json"])
-    for raw_history in histories:
-        events = _history(raw_history)["events"]
-        cancel_events = [
-            ev
-            for ev in events
-            if isinstance(ev, dict)
-            and str(ev.get("kind") or "") == "steer_inbox_cancellation"
-            and str(ev.get("turn_id") or "") == turn_id
-            and str(ev.get("attempt_id") or "") == attempt_id
-        ]
-        if cancel_events and str(cancel_events[-1].get("disposition") or "") in {
-            "pending_delete",
-            "undelivered_cancelled",
-        }:
-            return True
-    return False
 
 
 def mark_attempt_receipt(

@@ -3049,10 +3049,6 @@
         "open": "迁移配置",
         "title": "迁移到模型网关",
         "subtitle": "导入配置文件、Shell 启动文件或受支持凭据库中已保存的认证。",
-        "defaultEndpoint": "供应商默认地址",
-        "opencodeV1": "OpenCode 1.x",
-        "opencodeV2": "OpenCode 2.x",
-        "noEndpointKey": "这个地址没有对应的 API Key，将保留在 OpenCode 中。",
         "cleanApiKeys": "同时清理原生 CLI 中的 API Key 配置",
         "cleanApiKeysHint": "包括 Shell 启动文件和各 CLI 的配置文件。不勾选时这些 Key 保持原样，经模型网关启动的助手不会使用它们。",
         "empty": "没有检测到可迁移的配置。",
@@ -7398,14 +7394,17 @@
       "title": "排队中 · {{count}}",
       "sendNow": "立即发送",
       "sendingNow": "发送中…",
-      "confirmingNow": "发送状态未确认",
       "sendFailed": "暂时无法发送这条消息，请稍后重试。",
       "sendStatusUnknown": "暂时无法确认发送结果，请先查看会话记录和队列，避免重复发送。",
       "sendDeferred": "暂时无法发送到当前任务，消息仍保留在队列中。",
       "attachmentsUnavailable": "部分附件已不可用，原消息仍保留在队列中。请重新上传附件后再发送。",
-      "sendReconciling": "暂时无法确认这条消息是否发送成功。消息已保留，系统不会重复发送；请刷新页面查看最新状态。",
       "recall": "撤回到输入框",
       "remove": "移出队列",
+      "unconfirmed": {
+        "status": "未确认送达",
+        "sendAgain": "再发一次",
+        "remove": "删除"
+      },
       "attachments": {
         "untitled": "附件",
         "previewUnavailable": "预览不可用",
@@ -7661,15 +7660,9 @@
       "confirm": "改为保护档",
       "working": "正在改为保护档…",
       "cancel": "取消",
-      "close": "关闭",
       "done": "{{name}} 已改为保护档",
-      "cleanupIncomplete": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 完成清理；要彻底，请同时更换密钥值。",
-      "cleanupIncompleteKey": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 完成清理；要彻底隔离，请把资产转到新建的保护档密钥。",
-      "cleanupIncompleteWallet": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 完成清理；要彻底隔离，请把资产转到新建的保护档钱包。",
-      "retryCleanup": "重试清理",
-      "retryingCleanup": "正在清理…",
-      "cleanupDone": "「{{name}}」旧的标准档副本已清理完毕。",
-      "cleanupFailed": "清理未完成。「{{name}}」已是保护档，请重试或重启 Avibe。",
+      "walCleanupPending": "已改为保护档。旧的标准档密文在后台清除。",
+      "walCleanupRowStatus": "旧标准档密文清除中",
       "refusedExternal": "外部或 MPC 密钥的私钥不在这台电脑上，无法改为保护档。",
       "refusedBlocked": "这个钱包的地址核对未通过，无法改为保护档。",
       "refusedTemporary": "临时密钥到期自动删除，不支持改为保护档。",
@@ -7680,7 +7673,8 @@
         "expired": "验证已超时，密钥仍为标准档且可正常使用，请重试。",
         "changed": "操作期间此密钥已变化，密钥仍为标准档且可正常使用，请刷新后重试。",
         "selfVerifyFailed": "新保护档副本校验未通过，密钥仍为标准档且可正常使用。",
-        "commitUncertain": "暂时无法确认结果。请刷新保险库查看它现在是标准档还是保护档。",
+        "commitStillStandard": "改为保护档未完成，它仍是标准档，可正常使用。",
+        "commitUnreadable": "没能读取它现在的保护级别。",
         "failed": "暂时无法改为保护档，密钥仍为标准档且可正常使用。"
       }
     },
@@ -7690,7 +7684,8 @@
     "edit": {
       "title": "编辑密钥",
       "subtitle": "修改值或访问规则后，需要重新批准",
-      "lockedHint": "名称、类型、保护级别不可修改"
+      "lockedHint": "名称、类型、保护级别不可修改",
+      "lockedHintStandard": "名称、类型不可修改"
     },
     "fields": {
       "title": "字段",
@@ -8045,7 +8040,7 @@
       "previewInvalidPeriod": "刷新周期需在 1 至 300 秒之间。",
       "copyPreviewAria": "复制当前 {{digits}} 位 2FA 动态码",
       "copyFailed": "复制失败，请重试。",
-      "custodyNoticeStandard": "标准档下，原始 2FA 密钥加密保存在本地凭证组件中；Agent 正常调用时只拿到短期有效的动态码。它防不了这台电脑上能运行命令的程序，要紧的账号请用保护档。",
+      "custodyNoticeStandard": "标准档下，原始 2FA 密钥加密保存在本地凭证组件中；Agent 正常调用时只拿到短期有效的动态码。它防不了这台电脑上能运行命令的程序。",
       "custodyNoticeProtected": "保护档下，原始 2FA 密钥由 Passkey 加密保护，仅在 sandbox.avibe.bot 安全窗口内解密；Agent 获取短期动态码前需经你的 Passkey 批准。",
       "tierUnsupportedNotice": "当前保护级别在此设备上不支持 2FA 动态码字段，请切换保护级别或移除该 2FA 字段后再保存。",
       "requireSeedHint": "请填入有效的 otpauth://totp 链接或 Base32 密钥后再保存为 2FA 动态码字段。",
@@ -8238,7 +8233,7 @@
         "passphraseFolded": "大多数钱包没有设置",
         "passphraseHint": "只有原钱包设置过才填。填错不会报错，只会得到另一组地址，所以请对照下面的地址。",
         "previewTitle": "和原钱包的第一个账户核对",
-        "previewHint": "MetaMask 的 Account 1、Phantom 的第一个账户应显示相同的 EVM 和 Solana 地址。Taproot 地址只在 Phantom 等支持 Taproot 的钱包里看得到。"
+        "previewHint": "MetaMask 的 Account 1 应显示相同的 EVM 地址，Phantom 的第一个账户应显示相同的 EVM、SegWit BTC 和 Solana 地址。点击 BTC 标签可切换核对 Taproot 或传统地址。"
       },
       "avaultOld": "助记词钱包需要 avault {{version}} 或更新版本，当前是 {{installed}}。",
       "avaultOldHint": "更新后回到这里即可保存，已填写的内容会保留。现有密钥不受影响。",

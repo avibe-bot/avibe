@@ -308,6 +308,9 @@ const SecretRow: React.FC<{
             })}
           </div>
         ) : null}
+        {isProtected && Boolean(s.wal_cleanup_pending) ? (
+          <span className="text-xs text-muted">{t('vaults.standardUpgrade.walCleanupRowStatus')}</span>
+        ) : null}
       </div>
       <div className="order-last flex w-full min-w-0 flex-wrap items-center gap-1.5 md:order-none md:w-auto md:max-w-sm md:flex-col md:items-end">
         <VaultRowTags secret={s} selected={selected} onToggle={onToggleTag} />
@@ -804,17 +807,19 @@ export const VaultsPage: React.FC = () => {
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<VaultSecret[] | null> => {
+    let liveSecrets: VaultSecret[] | null = null;
     setLoading(true);
     setError(null);
     try {
       const requestedAt = Date.now();
       const res = await api.listVaultSecrets();
       const fetchedAt = Date.now();
-      const liveSecrets = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
-      setSecrets(liveSecrets);
+      const listed = (res.secrets ?? []).filter((s) => !isExpiredTemporarySecret(s, fetchedAt));
+      setSecrets(listed);
       setVaultCapabilities(res.capabilities ?? {});
-      pruneHdWalletBlocks(liveSecrets.map((secret) => secret.name), requestedAt);
+      pruneHdWalletBlocks(listed.map((secret) => secret.name), requestedAt);
+      liveSecrets = listed;
       setNow(fetchedAt);
     } catch (err: unknown) {
       setError(messageFromError(t, err));
@@ -823,7 +828,7 @@ export const VaultsPage: React.FC = () => {
     }
     if (!canReadVaultState) {
       setGrants([]);
-      return;
+      return liveSecrets;
     }
     // Active grants are a best-effort control strip; a grants failure (e.g. an
     // older backend without the route) must neither blank out the secret
@@ -834,6 +839,7 @@ export const VaultsPage: React.FC = () => {
     } catch {
       setGrants([]);
     }
+    return liveSecrets;
   }, [api, canReadVaultState, t]);
 
   useEffect(() => {
@@ -1174,14 +1180,14 @@ export const VaultsPage: React.FC = () => {
     busy: boolean;
     needsSetup: boolean;
     staged?: StagedStandardKeyUpgrade | null;
-    cleanupIncomplete?: boolean;
+    walCleanupPending?: boolean;
     error: string | null;
     desktopHandoff?: boolean;
   } | null>(null);
   const revealSandboxReady = useVaultSandboxWarm(
     menuRevealKey !== null ||
       menuStandardRevealName !== null ||
-      (standardUpgrade !== null && !standardUpgrade.staged),
+      (standardUpgrade !== null && !standardUpgrade.staged && !standardUpgrade.walCleanupPending),
   );
   // Show and Copy wait for both, so their click never waits on either.
   const revealPreparing = !revealSandboxReady || revealContext.pending;
@@ -1215,6 +1221,9 @@ export const VaultsPage: React.FC = () => {
   const closeStandardUpgrade = useCallback(() => {
     const active = standardUpgrade;
     if (!active || active.busy) return;
+    if (active.walCleanupPending && active.desktopHandoff) {
+      setDesktopHandoffDone(true);
+    }
     if (active.staged) {
       void cancelStandardKeyUpgrade(
         api,
@@ -1276,7 +1285,6 @@ export const VaultsPage: React.FC = () => {
         changed: t('vaults.standardUpgrade.errors.changed'),
         self_verify_failed: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
         root_mismatch: t('vaults.standardUpgrade.errors.selfVerifyFailed'),
-        commit_uncertain: t('vaults.standardUpgrade.errors.commitUncertain'),
       };
       if (active.secret.kind === 'keypair' && !active.staged) {
         const stageOutcome = await stageStandardKeyUpgrade(
@@ -1331,7 +1339,7 @@ export const VaultsPage: React.FC = () => {
       if (outcome.ok) {
         setPinnedSecretName(outcome.secret.name);
         refresh();
-        if (!outcome.verifiedStandardRemoved) {
+        if (outcome.walCleanupPending) {
           setStandardUpgrade((prev) =>
             prev
               ? {
@@ -1340,7 +1348,7 @@ export const VaultsPage: React.FC = () => {
                   busy: false,
                   needsSetup: false,
                   staged: null,
-                  cleanupIncomplete: true,
+                  walCleanupPending: true,
                   error: null,
                 }
               : prev,
@@ -1364,14 +1372,33 @@ export const VaultsPage: React.FC = () => {
         return;
       }
       if (outcome.reason === 'commit_uncertain') {
-        void refresh();
+        // The commit's answer was lost: the list is the truth, so read it before saying anything.
+        const listed = await refresh();
+        const current = listed?.find((row) => row.name === active.secret.name);
+        if (current?.protection === 'protected') {
+          setPinnedSecretName(current.name);
+          if (current.wal_cleanup_pending) {
+            setStandardUpgrade((prev) =>
+              prev
+                ? { ...prev, secret: current, busy: false, needsSetup: false, staged: null, walCleanupPending: true, error: null }
+                : prev,
+            );
+            return;
+          }
+          if (active.desktopHandoff) setDesktopHandoffDone(true);
+          setStandardUpgrade(null);
+          showToast(t('vaults.standardUpgrade.done', { name: current.name }), 'success');
+          return;
+        }
         setStandardUpgrade((prev) =>
           prev
             ? {
                 ...prev,
                 busy: false,
                 staged: null,
-                error: t('vaults.standardUpgrade.errors.commitUncertain'),
+                error: current
+                  ? t('vaults.standardUpgrade.errors.commitStillStandard')
+                  : t('vaults.standardUpgrade.errors.commitUnreadable'),
               }
             : prev,
         );
@@ -1385,7 +1412,9 @@ export const VaultsPage: React.FC = () => {
         || outcome.reason === 'changed'
         || outcome.reason === 'root_mismatch'
         || outcome.reason === 'commit_invalid'
-        || outcome.reason === 'already_protected';
+        || outcome.reason === 'already_protected'
+        || outcome.reason === 'factor_unavailable'
+        || outcome.reason === 'legacy_registration';
       if (dropStaged && active.staged) {
         void cancelStandardKeyUpgrade(api, active.staged.secretName, active.staged.verifyContext.verifyChallengeId);
       }
@@ -1404,41 +1433,6 @@ export const VaultsPage: React.FC = () => {
       authorizationWindow?.close();
     }
   }, [api, refresh, showToast, standardUpgrade, t, vaultRef]);
-  const retryStandardUpgradeCleanup = useCallback(async () => {
-    const active = standardUpgrade;
-    if (!active || active.busy) return;
-    setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
-    try {
-      const res = await api.cleanupVaultStandardUpgradeWal(active.secret.name);
-      if (res.ok && res.wal_checkpoint_completed) {
-        if (active.desktopHandoff) setDesktopHandoffDone(true);
-        setStandardUpgrade(null);
-        showToast(t('vaults.standardUpgrade.cleanupDone', { name: active.secret.name }), 'success');
-        return;
-      }
-      setStandardUpgrade((prev) =>
-        prev
-          ? {
-              ...prev,
-              busy: false,
-              cleanupIncomplete: true,
-              error: res.message ?? null,
-            }
-          : prev,
-      );
-    } catch (err: unknown) {
-      setStandardUpgrade((prev) =>
-        prev
-          ? {
-              ...prev,
-              busy: false,
-              cleanupIncomplete: true,
-              error: vaultErrorMessage(t, err, t('vaults.standardUpgrade.cleanupFailed', { name: active.secret.name })),
-            }
-          : prev,
-      );
-    }
-  }, [api, showToast, standardUpgrade, t]);
   if (!canManageVaultSecrets && (standardReveal !== null || standardRevealSetup !== null)) {
     if (standardReveal !== null) setStandardReveal(null);
     if (standardRevealSetup !== null) setStandardRevealSetup(null);
@@ -1830,11 +1824,10 @@ export const VaultsPage: React.FC = () => {
           tags={standardUpgrade.secret.tags ?? []}
           step={standardUpgrade.staged ? 2 : 1}
           needsSetup={standardUpgrade.needsSetup}
-          cleanupIncomplete={Boolean(standardUpgrade.cleanupIncomplete)}
+          walCleanupPending={Boolean(standardUpgrade.walCleanupPending)}
           busy={standardUpgrade.busy}
           error={standardUpgrade.error}
           onConfirm={() => { void confirmUpgradeStandard(); }}
-          onRetryCleanup={() => { void retryStandardUpgradeCleanup(); }}
           onClose={closeStandardUpgrade}
         />
       ) : null}

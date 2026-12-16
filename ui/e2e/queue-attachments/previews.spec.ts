@@ -140,7 +140,7 @@ test('a queued image is visible, 20px, centred, and costs the row no height', as
     .toBeGreaterThan(0);
 });
 
-test('an unconfirmed image survives reload and can be inspected but not resent or removed', async ({ page }) => {
+test('a fenced head with an image survives reload, can be inspected, and cannot be sent or removed', async ({ page }) => {
   await page.goto('/e2e/queue-attachments/fixture.html?confirming');
   for (let visit = 0; visit < 2; visit += 1) {
     if (visit) await page.reload();
@@ -148,9 +148,9 @@ test('an unconfirmed image survives reload and can be inspected but not resent o
     await expect(pendingRow).toContainText('队列图片.png');
     const image = pendingRow.locator('img');
     await expect.poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
-    const pending = page.getByRole('button', { name: 'Send status not confirmed' });
+    const pending = page.getByRole('button', { name: 'Sending…' });
     await expect(pending).toBeDisabled();
-    await expect(pending.locator('.animate-spin')).toHaveCount(0);
+    await expect(pending.locator('.animate-spin')).toHaveCount(1);
     await expect(pendingRow.getByRole('button', { name: 'Remove from queue' })).toBeDisabled();
     await activate(page, pendingRow.locator('[data-queue-attachment]').first());
     await expect(page.getByRole('dialog')).toBeVisible();

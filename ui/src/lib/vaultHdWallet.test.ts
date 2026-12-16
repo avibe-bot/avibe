@@ -19,6 +19,13 @@ type CorpusAccount = {
 type CorpusEntry = { id: string; words: string; passphrase: string; seed_hex: string; seed_sha256: string; accounts: CorpusAccount[] };
 const corpusPath = process.env.VAULT_HD_CORPUS ?? resolve(__dirname, '../../../tests/fixtures/vault_signing/hd-seed-corpus.json');
 const corpus = JSON.parse(readFileSync(corpusPath, 'utf8')) as { entries: CorpusEntry[] };
+type OfficialAnchors = {
+  bip84: Array<{ path: string; mainnet_address: string }>;
+  slip132_bip44: { path: string; mainnet_address: string };
+};
+const officialAnchors = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../tests/fixtures/vault_signing/hd-bitcoin/official-anchors.json'), 'utf8'),
+) as OfficialAnchors;
 
 describe('seed-phrase wallet derivation against the independent corpus', () => {
   it('covers the agreed strata', () => {
@@ -47,6 +54,15 @@ describe('seed-phrase wallet derivation against the independent corpus', () => {
       expect(bytesToHex(outputKey)).toBe(expected.bitcoin_output_key);
       expect(taprootAddress(outputKey, 'testnet')).toBe(expected.btc_taproot_testnet);
     }
+  });
+
+  it('derives the published BIP84 SegWit and SLIP132/BIP44 Legacy anchors for abandon…about', () => {
+    const words = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'.split(' ');
+    const derived = deriveAccounts(wordsToSeed(words), 2);
+    const bip84 = Object.fromEntries(officialAnchors.bip84.map((v) => [v.path, v.mainnet_address]));
+    expect(derived[0].btc_segwit).toBe(bip84["m/84'/0'/0'/0/0"]);
+    expect(derived[1].btc_segwit).toBe(bip84["m/84'/0'/0'/0/1"]);
+    expect(derived[0].btc_legacy).toBe(officialAnchors.slip132_bip44.mainnet_address);
   });
 });
 

@@ -2,15 +2,33 @@ import { useEffect, useSyncExternalStore } from 'react';
 
 import { apiFetch } from './apiFetch';
 import {
-  ensureDeviceChannelVersion,
   getDeviceChannelRestartHint,
   getDeviceChannelVersionStatus,
-  requestDeviceChannelVersion,
   subscribeDeviceChannelRestartHint,
   subscribeDeviceChannelVersion,
   type DeviceChannelVersionStatus,
-} from './deviceLink';
+} from './deviceLinkState';
 import { onPageReactivated } from './pageActivity';
+
+type DeviceLinkModule = typeof import('./deviceLink');
+
+let loadedDeviceLink: DeviceLinkModule | null = null;
+let deviceLinkPromise: Promise<DeviceLinkModule> | null = null;
+
+function loadDeviceLink(): Promise<DeviceLinkModule> {
+  if (loadedDeviceLink) return Promise.resolve(loadedDeviceLink);
+  deviceLinkPromise ??= import('./deviceLink').then(
+    (mod) => {
+      loadedDeviceLink = mod;
+      return mod;
+    },
+    (error) => {
+      deviceLinkPromise = null;
+      throw error;
+    },
+  );
+  return deviceLinkPromise;
+}
 
 /**
  * Subscribes to the single document-scoped `/api/version` device-channel probe
@@ -31,19 +49,47 @@ export function useDeviceChannelVersion(enabled = true): DeviceChannelVersionSta
 
   useEffect(() => {
     if (!enabled) return undefined;
-    const current = getDeviceChannelVersionStatus();
-    if (current === 'pending' || current === 'indeterminate') {
-      void ensureDeviceChannelVersion(apiFetch);
-    }
+    let active = true;
+    const ensure = () => {
+      const current = getDeviceChannelVersionStatus();
+      if (current !== 'pending' && current !== 'indeterminate') return;
+      if (loadedDeviceLink) {
+        void loadedDeviceLink.ensureDeviceChannelVersion(apiFetch);
+        return;
+      }
+      void loadDeviceLink()
+        .then((mod) => {
+          if (!active) return;
+          const latest = getDeviceChannelVersionStatus();
+          if (latest === 'pending' || latest === 'indeterminate') {
+            void mod.ensureDeviceChannelVersion(apiFetch);
+          }
+        })
+        .catch(() => undefined);
+    };
+    ensure();
     const stop = onPageReactivated(() => {
       if (getDeviceChannelVersionStatus() === 'v1') return;
-      void requestDeviceChannelVersion(apiFetch, undefined, {
+      const opts = {
         honorRetryNotBefore: true,
         reprobeLegacy: true,
         scheduleAutoRetry: true,
-      });
+      };
+      if (loadedDeviceLink) {
+        void loadedDeviceLink.requestDeviceChannelVersion(apiFetch, undefined, opts);
+        return;
+      }
+      void loadDeviceLink()
+        .then((mod) => {
+          if (!active || getDeviceChannelVersionStatus() === 'v1') return;
+          void mod.requestDeviceChannelVersion(apiFetch, undefined, opts);
+        })
+        .catch(() => undefined);
     });
-    return stop;
+    return () => {
+      active = false;
+      stop();
+    };
   }, [enabled]);
 
   return status;

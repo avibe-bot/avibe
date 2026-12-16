@@ -757,6 +757,8 @@ describe('ChatPage optimistic send', () => {
       clientHeight: { value: 800, configurable: true },
       scrollTop: { value: 4_000, writable: true, configurable: true },
     });
+    // The reader scrolled up: only their own scroll leaves the tail.
+    fireEvent.wheel(scroller, { deltaY: -400 });
     fireEvent.scroll(scroller);
     await frames();
     expect(scroller.scrollTop).toBe(4_000);
@@ -990,6 +992,8 @@ describe('ChatPage send while the agent is busy', () => {
       clientHeight: { value: 800, configurable: true },
       scrollTop: { value: 4_000, writable: true, configurable: true },
     });
+    // The reader scrolled up: only their own scroll leaves the tail.
+    fireEvent.wheel(scroller, { deltaY: -400 });
     fireEvent.scroll(scroller);
     const { post, result } = send('do this next');
     await frames();
@@ -1196,15 +1200,16 @@ describe("ChatPage send in a Bot's conversation", () => {
     },
   );
 
-  it('keeps a steer whose receipt is unknown in the queue strip, which says it could not be confirmed', async () => {
+  it('keeps a steer whose receipt is unknown out of the transcript, as a sending row above the composer', async () => {
     await openBusyBot();
     const { post } = send('also check the tests');
     const reconciling = serverRow(post, 'q1', { type: 'queued', state: 'reconciling_steer', session_id: BOT_SESSION });
     mocks.api.listSessionQueue.mockResolvedValue({ queued: [reconciling] });
     await act(async () => mocks.events!.onQueueUpdated({ session_id: BOT_SESSION }));
-    expect(queueRowsOf('also check the tests')).toHaveLength(1);
+    expect(queueRowsOf('also check the tests')).toHaveLength(0);
     expect(transcriptRowsOf('also check the tests')).toHaveLength(0);
-    expect(screen.getByText('chat.queue.sendReconciling')).toBeTruthy();
+    expect(screen.getByText('also check the tests').closest('[data-unconfirmed-row="sending"]')).not.toBeNull();
+    expect(screen.getByText('chat.pendingSend.sending')).toBeTruthy();
   });
 
   it('keeps Send now off while the queue head is a steer drawn in the transcript', async () => {

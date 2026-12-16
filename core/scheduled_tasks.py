@@ -8,7 +8,9 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -128,6 +130,21 @@ from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
 
+_QUIET_APSCHEDULER_LOGGERS = (
+    "apscheduler.executors.default",
+    "apscheduler.scheduler",
+)
+
+
+def _quiet_apscheduler_loggers() -> None:
+    """Demote routine APScheduler tick/job-lifecycle chatter while keeping WARNING+ and explicit overrides."""
+    if logging.getLogger("apscheduler").level != logging.NOTSET:
+        return
+    for name in _QUIET_APSCHEDULER_LOGGERS:
+        ap_logger = logging.getLogger(name)
+        if ap_logger.level == logging.NOTSET:
+            ap_logger.setLevel(logging.WARNING)
+
 _MOBILE_PAIRED_JOB = "mobile-health-maintenance"
 _MOBILE_RECOVERY_JOB = "mobile-health-callback-recovery"
 _DEVICE_CHANNEL_WAKE = "device-channel-deadline"
@@ -225,6 +242,8 @@ from core.task_execution_store import TaskExecutionStore as TaskExecutionStore
 
 # A cancelled claim's settlement that projected no definition result.
 _NOT_PROJECTED = object()
+# Upper bound for the in-memory session_id -> canonical lock key LRU cache.
+_MAX_SESSION_LOCK_CACHE_ENTRIES = 2048
 
 
 class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
@@ -631,6 +650,7 @@ class ScheduledTaskService:
         # Controller CLI waiters publish immutable snapshots for off-loop scans.
         # They vanish on shutdown; only a read terminal result answers the pair durably.
         self.sync_waiting_run_ids: frozenset[str] = frozenset()
+        _quiet_apscheduler_loggers()
         self.scheduler = AsyncIOScheduler(timezone="UTC")
         self.scheduler.add_listener(
             self._on_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_ERROR
@@ -704,8 +724,11 @@ class ScheduledTaskService:
         # lets the sweep release a leaked lock without ever freeing one a live
         # execution still holds (see ``_release_leaked_session_locks``).
         self._session_lock_owners: Dict[str, str] = {}
-        # Cache of session_id -> canonical lock key (resolution hits SQLite).
-        self._session_lock_cache: Dict[str, str] = {}
+        # Bounded LRU cache of session_id -> canonical lock key (resolution hits SQLite).
+        # Guarded by a lock because both the controller loop and the off-loop
+        # runtime-work scanner call ``_canonical_session_lock``.
+        self._session_lock_cache_lock = threading.Lock()
+        self._session_lock_cache: OrderedDict[str, str] = OrderedDict()
         self._pending_recovered_activity_terminals: list[Any] = []
         # Monotonic timestamp of the last staleness sweep, so the sweep can ride the
         # 2 s store tick while running at most once per configured interval.
@@ -5177,9 +5200,11 @@ class ScheduledTaskService:
         self._drain_dirty = True
 
     def _canonical_session_lock(self, session_id: str, session_key: Optional[str]) -> str:
-        cached = self._session_lock_cache.get(session_id)
-        if cached is not None:
-            return cached
+        with self._session_lock_cache_lock:
+            cached = self._session_lock_cache.get(session_id)
+            if cached is not None:
+                self._session_lock_cache.move_to_end(session_id)
+                return cached
         try:
             resolved = resolve_session_id_target(session_id)
             # avibe/workbench sessions are 1:1 with the session id — a project scope
@@ -5193,7 +5218,11 @@ class ScheduledTaskService:
             # avibe/web sessions (no IM scope) or unresolved ids: fall back to a
             # carried session key if present, else the id is its own identity.
             key = self._normalize_session_key(session_key) if session_key else f"sid:{session_id}"
-        self._session_lock_cache[session_id] = key
+        with self._session_lock_cache_lock:
+            self._session_lock_cache[session_id] = key
+            self._session_lock_cache.move_to_end(session_id)
+            while len(self._session_lock_cache) > _MAX_SESSION_LOCK_CACHE_ENTRIES:
+                self._session_lock_cache.popitem(last=False)
         return key
 
     @staticmethod

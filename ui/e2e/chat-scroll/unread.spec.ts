@@ -95,6 +95,7 @@ test('once-per-visit rule: scroll into view dismisses chip, backgrounding keeps 
     const divider = scroller.querySelector<HTMLElement>('[data-unread-divider]')!;
     const sRect = scroller.getBoundingClientRect();
     const dRect = divider.getBoundingClientRect();
+    window.__scrollLab.reader();
     scroller.scrollTop = Math.max(0, scroller.scrollTop + (dRect.top - sRect.top) - 40);
     scroller.dispatchEvent(new Event('scroll'));
   });
@@ -103,6 +104,7 @@ test('once-per-visit rule: scroll into view dismisses chip, backgrounding keeps 
 
   // Scrolling back to the bottom keeps the chip dismissed.
   await transcript(page).evaluate((el) => {
+    window.__scrollLab.reader();
     el.scrollTop = el.scrollHeight;
     el.dispatchEvent(new Event('scroll'));
   });

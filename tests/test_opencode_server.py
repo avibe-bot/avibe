@@ -25,31 +25,7 @@ from storage import message_deliveries as delivery_store
 from vibe.opencode_config import OPENCODE_REASONING_VARIANTS
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "modules" / "agents" / "opencode" / "server.py"
-
-
-def _load_server_module():
-    aiohttp_stub = types.ModuleType("aiohttp")
-    aiohttp_stub.ClientSession = object
-    aiohttp_stub.ClientTimeout = object
-    previous_aiohttp = sys.modules.get("aiohttp")
-    sys.modules["aiohttp"] = aiohttp_stub
-    try:
-        spec = importlib.util.spec_from_file_location("opencode_server_for_test", MODULE_PATH)
-        assert spec and spec.loader
-        module = importlib.util.module_from_spec(spec)
-        # Dataclasses resolve their annotations through the module registry.
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        if previous_aiohttp is None:
-            sys.modules.pop("aiohttp", None)
-        else:
-            sys.modules["aiohttp"] = previous_aiohttp
-
-
-SERVER_MODULE = _load_server_module()
+from modules.agents.opencode import server as SERVER_MODULE
 OpenCodeRuntimeConfigInvalidError = SERVER_MODULE.OpenCodeRuntimeConfigInvalidError
 OpenCodeServerClient = SERVER_MODULE.OpenCodeServerClient
 
@@ -487,6 +463,19 @@ class OpenCodeServerTests(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+
+        for version in ("1.18.14", "1.18.15", "1.19.6", "1.19.7", None):
+            manager.binary_version = version
+            await manager.prompt_async(
+                session_id="ses-1", directory="/tmp/work", text="hello",
+                attempt_id="atm_1234567890abcdef1234567890abcdef",
+            )
+            sent = fake_session.posts[-1]["json"]
+            self.assertEqual(sent["parts"], body["parts"])
+            if version == "1.19.6":
+                self.assertEqual(sent["messageID"], "msg_1234567890abcdef1234567890abcdef")
+            else:
+                self.assertNotIn("messageID", sent)
 
     def test_durable_attempt_maps_to_opencode_part_evidence(self):
         attempt_id = delivery_store.new_attempt_id()

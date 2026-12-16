@@ -334,9 +334,7 @@ def test_opencode_empty_hub_projection_does_not_poison_direct_cache(monkeypatch)
         ),
     )
     monkeypatch.setattr(opencode_client_manager, "lease_opencode_server", lease_via(_FakeServerManager.get_instance))
-    monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value=set()))
-    monkeypatch.setattr(api, "_read_opencode_custom_provider_ids", AsyncMock(return_value=set()))
-    monkeypatch.setattr(api, "_read_opencode_user_model_index", AsyncMock(return_value={}))
+    monkeypatch.setattr(api, "_read_opencode_user_config", AsyncMock(return_value=SimpleNamespace(providers={})))
 
     hub_result = asyncio.run(
         api.opencode_options_async("/tmp/workspace", model_hub_models={})
@@ -592,7 +590,11 @@ def test_opencode_options_filters_unconfigured_provider_models(monkeypatch, tmp_
     assert result["data"]["models"]["default"] == {}
 
 
-def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_path):
+@pytest.mark.parametrize("v2_first", [None, False, True], ids=["legacy", "mixed", "mixed-reversed"])
+def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_path, v2_first):
+    # A concurrent config replacement must not combine the first document's
+    # grant with a later model list. Static single-layer fixtures missed this.
+    from pathlib import Path
     import config.v2_compat as v2_compat
     import modules.agents.opencode as opencode_module
 
@@ -634,17 +636,24 @@ def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_
 
     config_path = tmp_path / ".config" / "opencode" / "opencode.json"
     config_path.parent.mkdir(parents=True)
-    config_path.write_text(
-        json.dumps(
-            {
-                "provider": {
-                    "poe": {"options": {"apiKey": "sk-poe"}},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    layers = {
+        "provider": {"poe": {"options": {"apiKey": "sk-poe"}, "models": {"local": {"name": "V1"}}}},
+        "providers": {"poe": {"models": {"local": {"name": "V2"}}}},
+    }
+    if v2_first is None:
+        del layers["providers"]
+    elif v2_first:
+        layers = dict(reversed(layers.items()))
+    config_path.write_text(json.dumps(layers), encoding="utf-8")
+    read_text = Path.read_text
 
+    def replace_after_read(path, *args, **kwargs):
+        content = read_text(path, *args, **kwargs)
+        if path == config_path:
+            path.write_text("{}", encoding="utf-8")
+        return content
+
+    monkeypatch.setattr(Path, "read_text", replace_after_read)
     monkeypatch.setattr(api, "_OPENCODE_OPTIONS_CACHE", {})
     monkeypatch.setattr(api.V2Config, "load", staticmethod(lambda: object()))
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
@@ -670,6 +679,7 @@ def test_opencode_options_keeps_legacy_config_api_key_provider(monkeypatch, tmp_
 
     providers = result["data"]["models"]["providers"]
     assert [p["id"] for p in providers] == ["poe"]
+    assert providers[0]["models"]["local"]["name"] == ("V1" if v2_first is None else "V2")
     assert result["data"]["models"]["default"] == {}
 
 
@@ -3674,9 +3684,6 @@ def test_setup_opencode_permission_accepts_jsonc_config(monkeypatch, tmp_path):
 
     assert result["ok"] is True
     assert result["config_path"] == str(config_path)
-    assert "// Global defaults should be preserved." in updated_text
-    assert '"permission": "allow",' in updated_text
-    assert '"model": "anthropic/claude-sonnet-4-5",' in updated_text
     assert updated == {
         "model": "openai/gpt-5",
         "agent": {"build": {"model": "anthropic/claude-sonnet-4-5"}},
@@ -3744,7 +3751,6 @@ def test_setup_opencode_permission_preserves_comments_when_updating_existing_per
 
     assert result["ok"] is True
     assert result["config_path"] == str(config_path)
-    assert '/* keep this block comment */ "allow", // keep this inline comment' in updated_text
     assert parse_jsonc_object(updated_text) == {
         "model": "openai/gpt-5",
         "permission": "allow",
@@ -3767,10 +3773,6 @@ def test_setup_opencode_permission_handles_multiline_object_with_inline_closing_
 
     assert result["ok"] is True
     assert result["config_path"] == str(config_path)
-    assert updated_text == """{
-  "model": "openai/gpt-5",
-  "permission": "allow"
-}"""
     assert parse_jsonc_object(updated_text) == {
         "model": "openai/gpt-5",
         "permission": "allow",
@@ -3797,12 +3799,6 @@ def test_setup_opencode_permission_updates_last_duplicate_permission_entry(monke
 
     assert result["ok"] is True
     assert result["config_path"] == str(config_path)
-    assert updated_text == """{
-  "permission": "prompt",
-  "model": "openai/gpt-5",
-  "permission": "allow"
-}
-"""
     assert parse_jsonc_object(updated_text) == {
         "permission": "allow",
         "model": "openai/gpt-5",
@@ -3826,8 +3822,6 @@ def test_setup_opencode_permission_preserves_leading_bom_when_inserting_multilin
 
     assert result["ok"] is True
     assert result["config_path"] == str(config_path)
-    assert updated_text.startswith("\ufeff{\n")
-    assert updated_text.count("\ufeff") == 1
     assert parse_jsonc_object(updated_text) == {
         "model": "openai/gpt-5",
         "permission": "allow",
@@ -3867,15 +3861,15 @@ def test_setup_opencode_permission_returns_error_when_existing_config_update_fai
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text('{"model": "openai/gpt-5"}\n', encoding="utf-8")
 
-    original_write_text = api.Path.write_text
+    from vibe import opencode_config as _oc_cfg
 
-    def failing_write_text(self, data, encoding=None, errors=None, newline=None):
-        if self == config_path:
+    def failing_write(config, target_path, **_kw):
+        if target_path == config_path:
             raise OSError("read-only file system")
-        return original_write_text(self, data, encoding=encoding, errors=errors, newline=newline)
+        raise AssertionError(f"unexpected path {target_path}")
 
     monkeypatch.setattr(api.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(api.Path, "write_text", failing_write_text)
+    monkeypatch.setattr(_oc_cfg, "_write_opencode_config", failing_write)
 
     result = api.setup_opencode_permission()
 

@@ -12,6 +12,12 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
+import stat
+import threading
+import time
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -27,6 +33,13 @@ from modules.agents.vibey.prompt import coding_prompt, preamble, system_prompt
 logger = logging.getLogger(__name__)
 DEADLINE_S = 30 * 60
 VERSION = 1
+DEFAULT_PROMPT_RETENTION_S = 14 * 24 * 3600
+DEFAULT_KEEP_RECENT_SESSIONS = 200
+DEFAULT_PROMPT_PRUNE_BATCH = 200
+_PROMPT_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PROMPT_EXPECTED_FILES = frozenset({"snapshot.json", "pending.json"})
+_PROMPT_TEMP_FILE_RE = re.compile(r"^\.(?:snapshot|pending)\.json\..+\.tmp$")
+_PROMPT_PRUNE_LOCK = threading.Lock()
 
 # IDs are the extension point for future modules (including Bots). Unknown = 2.
 # Presence changes of optional static modules describe configuration, not upgrades.
@@ -474,6 +487,24 @@ class SnapshotStore:
         except (OSError, ValueError):
             logger.warning("Could not inherit optional prompt snapshot for Session %s", target)
 
+    def prune(
+        self,
+        *,
+        active_session_ids: AbstractSet[str] | None = None,
+        max_age_seconds: float = DEFAULT_PROMPT_RETENTION_S,
+        keep_recent_sessions: int = DEFAULT_KEEP_RECENT_SESSIONS,
+        max_entries_per_pass: int = DEFAULT_PROMPT_PRUNE_BATCH,
+        now: float | None = None,
+    ) -> PromptPruneStats:
+        return prune_prompt_snapshots(
+            self.root / "prompts",
+            active_session_ids=active_session_ids,
+            max_age_seconds=max_age_seconds,
+            keep_recent_sessions=keep_recent_sessions,
+            max_entries_per_pass=max_entries_per_pass,
+            now=now,
+        )
+
     @staticmethod
     def _write(path: Path, data: Any) -> None:
         SnapshotStore._write_bytes(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
@@ -481,3 +512,195 @@ class SnapshotStore:
     @staticmethod
     def _write_bytes(path: Path, data: bytes) -> None:
         write_atomic(path, data)
+
+
+@dataclass(frozen=True)
+class PromptPruneStats:
+    """Structured summary of one bounded prompt-snapshot retention pass."""
+
+    scanned: int = 0
+    deleted: int = 0
+    skipped_active: int = 0
+    skipped_recent: int = 0
+    skipped_kept: int = 0
+    skipped_invalid: int = 0
+    bytes_reclaimed: int = 0
+    has_more: bool = False
+
+
+def _inspect_prompt_dir(directory: str) -> tuple[float, int] | None:
+    """Return ``(newest_mtime, total_bytes)`` for a flat prompt snapshot directory, or ``None`` if unexpected."""
+    try:
+        dir_info = os.lstat(directory)
+    except OSError:
+        return None
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        return None
+    newest_mtime = -1.0
+    total_bytes = 0
+    found = False
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 16:
+                    return None
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    return None
+                if entry.name not in _PROMPT_EXPECTED_FILES and not _PROMPT_TEMP_FILE_RE.fullmatch(entry.name):
+                    return None
+                found = True
+                if info.st_mtime > newest_mtime:
+                    newest_mtime = info.st_mtime
+                total_bytes += info.st_size
+    except OSError:
+        return None
+    if not found:
+        return None
+    return newest_mtime, total_bytes
+
+
+def prune_prompt_snapshots(
+    prompts_dir: str | os.PathLike[str],
+    *,
+    active_session_ids: AbstractSet[str] | None = None,
+    max_age_seconds: float = DEFAULT_PROMPT_RETENTION_S,
+    keep_recent_sessions: int = DEFAULT_KEEP_RECENT_SESSIONS,
+    max_entries_per_pass: int = DEFAULT_PROMPT_PRUNE_BATCH,
+    now: float | None = None,
+) -> PromptPruneStats:
+    """Safely prune stale optional prompt snapshot directories under ``prompts_dir``.
+
+    Preserves every session in ``active_session_ids``, every snapshot modified within
+    ``max_age_seconds``, and the newest ``keep_recent_sessions`` sessions overall.
+    Never follows symlinks or deletes unexpected files/subdirectories.
+    """
+    if max_entries_per_pass <= 0:
+        return PromptPruneStats()
+    raw_root = os.fspath(prompts_dir)
+    try:
+        root_info = os.lstat(raw_root)
+    except OSError:
+        return PromptPruneStats()
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        return PromptPruneStats()
+
+    resolved_root = os.path.realpath(raw_root)
+    now_ts = time.time() if now is None else now
+    cutoff = now_ts - max_age_seconds
+    active_set = frozenset(active_session_ids) if active_session_ids else frozenset()
+    keep_recent = max(0, keep_recent_sessions)
+
+    scanned = 0
+    skipped_active = 0
+    skipped_recent = 0
+    skipped_kept = 0
+    skipped_invalid = 0
+    deleted = 0
+    bytes_reclaimed = 0
+
+    with _PROMPT_PRUNE_LOCK:
+        valid: list[tuple[str, str, float]] = []
+        try:
+            with os.scandir(resolved_root) as listing:
+                for entry in listing:
+                    scanned += 1
+                    name = entry.name
+                    if not _PROMPT_SESSION_ID_RE.fullmatch(name):
+                        skipped_invalid += 1
+                        continue
+                    try:
+                        entry_info = os.lstat(entry.path)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(entry_info.st_mode) or not stat.S_ISDIR(entry_info.st_mode):
+                        skipped_invalid += 1
+                        continue
+                    resolved_entry = os.path.realpath(entry.path)
+                    try:
+                        if (
+                            os.path.commonpath([resolved_root, resolved_entry]) != resolved_root
+                            or resolved_entry == resolved_root
+                        ):
+                            skipped_invalid += 1
+                            continue
+                    except ValueError:
+                        skipped_invalid += 1
+                        continue
+                    inspected = _inspect_prompt_dir(resolved_entry)
+                    if inspected is None:
+                        skipped_invalid += 1
+                        continue
+                    newest_mtime, _size = inspected
+                    valid.append((name, resolved_entry, newest_mtime))
+        except OSError:
+            return PromptPruneStats()
+
+        # Rank newest first so the top ``keep_recent`` sessions are always preserved.
+        valid.sort(key=lambda item: (-item[2], item[0]))
+        eligible: list[tuple[float, str, str]] = []
+        for idx, (name, path, newest_mtime) in enumerate(valid):
+            if name in active_set:
+                skipped_active += 1
+                continue
+            if newest_mtime > cutoff:
+                skipped_recent += 1
+                continue
+            if idx < keep_recent:
+                skipped_kept += 1
+                continue
+            eligible.append((newest_mtime, name, path))
+
+        # Reclaim oldest stale snapshots first within the per-pass budget.
+        eligible.sort(key=lambda item: (item[0], item[1]))
+        has_more = len(eligible) > max_entries_per_pass
+
+        for _mtime, _name, path in eligible[:max_entries_per_pass]:
+            try:
+                entry_info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                skipped_invalid += 1
+                continue
+            if stat.S_ISLNK(entry_info.st_mode) or not stat.S_ISDIR(entry_info.st_mode):
+                skipped_invalid += 1
+                continue
+            resolved_entry = os.path.realpath(path)
+            try:
+                if (
+                    os.path.commonpath([resolved_root, resolved_entry]) != resolved_root
+                    or resolved_entry == resolved_root
+                ):
+                    skipped_invalid += 1
+                    continue
+            except ValueError:
+                skipped_invalid += 1
+                continue
+            inspected = _inspect_prompt_dir(resolved_entry)
+            if inspected is None:
+                skipped_invalid += 1
+                continue
+            fresh_mtime, fresh_size = inspected
+            if fresh_mtime > cutoff:
+                skipped_recent += 1
+                continue
+            try:
+                shutil.rmtree(resolved_entry)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+            deleted += 1
+            bytes_reclaimed += fresh_size
+
+    return PromptPruneStats(
+        scanned=scanned,
+        deleted=deleted,
+        skipped_active=skipped_active,
+        skipped_recent=skipped_recent,
+        skipped_kept=skipped_kept,
+        skipped_invalid=skipped_invalid,
+        bytes_reclaimed=bytes_reclaimed,
+        has_more=has_more,
+    )

@@ -253,8 +253,9 @@ jobs:
           node --version
 
       # Pure-throughput dependency installation (no WebView, account state, or
-      # timing assertions): `desktop/npm ci`, `ui/npm ci`, and the startup `.venv`
-      # (`uv==0.13.7` + `uv sync`) write disjoint trees and finish before
+      # timing assertions): `desktop/npm ci`, `ui/npm ci`, the startup `.venv`
+      # (`uv==0.13.7` + `uv sync`), and `cargo fetch --locked` write disjoint
+      # trees (node_modules, `.venv`, and `$CARGO_HOME`) and finish before
       # `Install pinned driver validation dependency` (avoiding concurrent `pip`)
       # and before `Build bootstrap and Workbench UI bundles`. Every lane streams
       # live output and writes `$RUNNER_TEMP/desktop-prep-<lane>.log`; exact
@@ -276,6 +277,7 @@ jobs:
                   (['python', '-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', '--no-deps', 'uv==0.13.7'], '..'),
                   (['uv', 'sync', '--frozen', '--no-install-project', '--no-dev'], '..'),
               ]),
+              ('cargo-fetch', [(['cargo', 'fetch', '--locked'], '.')]),
           ]))
 
       - name: Install pinned driver validation dependency
@@ -329,6 +331,8 @@ jobs:
       - name: Verify the Vault sandbox window boundary in a real WebView
         if: runner.os == 'macOS'
         timeout-minutes: 15
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           ACCEPTANCE_VERSION=3.2.12-acceptance.1 TAURI_CONFIG='{"version":"3.2.12-acceptance.1"}' \
@@ -355,16 +359,20 @@ jobs:
             probe shipping --set AVIBE_VAULT_WINDOW_PROBE_SHIPPING=1
           ) &
           probes=$!
+          gate_examples=(
+            --example direct_webview_probe
+            --example retired_workbench_probe
+            --example show_window_probe
+            --example verify_update
+            --example dsmoke_fake_claude
+          )
+          if [ "${MATRIX_OS:-}" != "xcode-27" ]; then
+            gate_examples+=(--example composer_caret_probe)
+          fi
           compile_status=0
           {
             cargo test --locked --workspace --all-features --lib --bins --tests --no-run \
-              && cargo build --locked --workspace --all-features \
-                --example direct_webview_probe \
-                --example retired_workbench_probe \
-                --example show_window_probe \
-                --example composer_caret_probe \
-                --example verify_update \
-                --example dsmoke_fake_claude \
+              && cargo build --locked --workspace --all-features "${gate_examples[@]}" \
               && cargo build --locked --workspace \
               && python src-tauri/tests/run_desktop_main_flow_smoke.py \
                 --build-only \

@@ -127,3 +127,29 @@ esac""",
                 self.assertFalse((self.root / "calls").exists())
                 self.assertIn("path_restored", result.stdout)
                 self.assertEqual(result.returncode == 0, passed, result.stdout + result.stderr)
+
+    def test_initial_path_survives_more_than_200_unrelated_log_lines_and_rotation(self) -> None:
+        path = "direct path connection=2 phase=open selected="
+        initial = f"{path}ipv4 scope=local client=desktop"
+        self.ui.with_name(f"{self.ui.name}.1").write_text(initial + "\n")
+        self.ui.write_text("\n".join(f"2026-11-30 21:50:00,000 - vibe.ui_server - INFO - noise {i}" for i in range(250)) + "\n")
+        env = {
+            "HOME": str(self.root),
+            "PATH": str(self.root),
+            "AVIBE_GATE_PYTHON": sys.executable,
+            "AVIBE_GATE_GUEST_CONFIRM": "1",
+            "AVIBE_GATE_WORK_DIR": ".",
+            "UI": str(self.ui),
+            "AVIBE_GATE_DESKTOP_STDERR": "desktop.log",
+            "AVIBE_GATE_BLOCK_DURATION_SEC": "0",
+            "AVIBE_GATE_RECOVERY_TIMEOUT_SEC": "0",
+            "AVIBE_GATE_NET_BLOCK_CMD": 'echo "$BREAK" >> "$UI"',
+            "AVIBE_GATE_NET_LIFT_CMD": 'echo "$RETURN" >> "$UI"',
+            "BREAK": "direct path connection=2 phase=change selected=relay scope=none client=desktop",
+            "RETURN": "direct path connection=2 phase=change selected=ipv4 scope=local client=desktop",
+        }
+        result = subprocess.run(
+            ["/bin/bash", str(SCRIPT)], cwd=self.root, env=env, text=True, capture_output=True, timeout=10, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("path_restored", result.stdout)

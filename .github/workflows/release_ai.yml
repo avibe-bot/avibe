@@ -167,6 +167,14 @@ jobs:
           RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
           RELEASE_NOTES_MANUAL_MODEL: ${{ inputs.model }}
         run: python3 -I scripts/release_notes.py rehearse
+      - name: Upload rehearsal release notes
+        if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.dry_run_sha != '' && inputs.notes_range != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}notes-rehearsal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rehearsal-notes.txt
+          retention-days: 3
+          if-no-files-found: error
 
   resolve-show-runtime-ref:
     needs: release-backstop
@@ -760,7 +768,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: release-notes-tooling
-          sparse-checkout: scripts/release_notes.py
+          sparse-checkout: |
+            scripts/release_notes.py
+            scripts/release_notes_terms.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
 

@@ -424,11 +424,15 @@ def _configure_activation_owner(
     )
 
 
-def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
+def test_hfr_137_opencode_turn_claim_that_loses_to_cleanup_during_write_is_compensated(
     managers,
     monkeypatch,
 ) -> None:
-    """HFR-137: the Turn owner commits before shared-server cleanup observes it."""
+    """HFR-137, #2655: an off-loop Turn claim never holds the activation boundary
+    across SQLite I/O, so a shared-server cleanup that starts meanwhile retires
+    the generation immediately instead of blocking the loop. When the claim lands,
+    its post-commit confirm observes retirement, compensates the Turn back to
+    queued, and starts nothing on the retired generation."""
 
     manager, _other, engine, engine_b, starts = managers
     with engine.begin() as conn:
@@ -442,18 +446,14 @@ def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
     _configure_activation_owner(manager, registry, identity)
     claim_entered = threading.Event()
     allow_claim = threading.Event()
-    retire_started = threading.Event()
-    order: list[str] = []
     retired: list[bool] = []
     delivered: list = []
     original_claim = delivery_store.claim_start_batch
 
     def claim_with_barrier(*args, **kwargs):
         result = original_claim(*args, **kwargs)
-        order.append("claim-written")
         claim_entered.set()
         assert allow_claim.wait(timeout=2)
-        order.append("claim-returned")
         return result
 
     monkeypatch.setattr(delivery_store, "claim_start_batch", claim_with_barrier)
@@ -473,10 +473,7 @@ def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
         )
 
     def retire() -> None:
-        retire_started.set()
-
         def final_predicate() -> bool:
-            order.append("cleanup-snapshot")
             with engine_b.connect() as conn:
                 return delivery_store.active_turn(conn, "ses_fsm") is None
 
@@ -487,17 +484,61 @@ def test_hfr_137_opencode_turn_claim_commit_precedes_cleanup(
     admission_thread.start()
     assert claim_entered.wait(timeout=2)
     retirement_thread.start()
-    assert retire_started.wait(timeout=2)
+    # Cleanup retires immediately without waiting for the off-loop write.
+    retirement_thread.join(timeout=2)
+    assert not retirement_thread.is_alive()
+    assert retired == [True]
+
     allow_claim.set()
     admission_thread.join(timeout=2)
-    retirement_thread.join(timeout=2)
-
     assert not admission_thread.is_alive()
-    assert not retirement_thread.is_alive()
-    assert retired == [False]
-    assert order == ["claim-written", "claim-returned", "cleanup-snapshot"]
-    assert delivered[0].state == "claimed"
-    assert starts == [(delivered[0].turn_id, "OpenCode prompt")]
+
+    assert delivered[0].state == "queued"
+    assert delivered[0].turn_id is None
+    assert starts == []
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm") is None
+    rows = _rows(engine)
+    assert len(rows) == 1
+    assert rows[0]["state"] == "queued"
+    assert rows[0]["turn_id"] is None
+
+
+def test_hfr_137_opencode_turn_claim_confirmed_before_cleanup_blocks_retirement(
+    managers,
+) -> None:
+    """HFR-137, #2655: a Turn claim confirmed while its generation is live stands,
+    so a subsequent graceful shared-server cleanup sees the active Turn and declines."""
+
+    manager, _other, engine, engine_b, starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_backend="opencode", agent_variant="opencode")
+        )
+    registry = RuntimeActivationRegistry()
+    identity = registry.attach("opencode", "http://127.0.0.1:4096")
+    _configure_activation_owner(manager, registry, identity)
+
+    delivered = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="OpenCode prompt",
+            ),
+            context=_context(),
+        )
+    )
+
+    def final_predicate() -> bool:
+        with engine_b.connect() as conn:
+            return delivery_store.active_turn(conn, "ses_fsm") is None
+
+    assert registry.retire_if_current(identity, final_predicate) is False
+    assert delivered.state == "claimed"
+    assert starts == [(delivered.turn_id, "OpenCode prompt")]
 
 
 def test_hfr_137_opencode_cleanup_first_preserves_queued_turn_owner(
@@ -4137,26 +4178,26 @@ def test_adapter_not_active_race_resumes_exact_linked_successor(
             return False
 
         manager.controller.command_handler.handle_stop = not_active
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
         competing_terminal_written = False
 
-        def terminalize_with_competing_result(candidate, outcome, **kwargs):
+        async def terminalize_with_competing_result(candidate, outcome, **kwargs):
             nonlocal competing_terminal_written
             if kwargs.get("settled_by") == "adapter_not_active":
                 assert competing_terminal_written is False
                 competing_terminal_written = True
-                won = original_terminalize(
+                won = await original_terminalize(
                     candidate,
                     "canceled",
                     settled_by=SETTLED_BY_STOPPED,
                     evidence_kind="competing_terminal_result",
                 )
                 assert won["successor_turn_id"]
-            return original_terminalize(candidate, outcome, **kwargs)
+            return await original_terminalize(candidate, outcome, **kwargs)
 
         monkeypatch.setattr(
             manager,
-            "_terminalize_durable_turn",
+            "_terminalize_durable_turn_async",
             terminalize_with_competing_result,
         )
         started: list[str] = []
@@ -4212,26 +4253,26 @@ def test_adapter_not_active_runner_cleanup_starts_linked_successor_once(
             return False
 
         manager.controller.command_handler.handle_stop = not_active
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
         competing_terminal_written = False
 
-        def terminalize_with_competing_result(candidate, outcome, **kwargs):
+        async def terminalize_with_competing_result(candidate, outcome, **kwargs):
             nonlocal competing_terminal_written
             if kwargs.get("settled_by") == "adapter_not_active":
                 assert competing_terminal_written is False
                 competing_terminal_written = True
-                won = original_terminalize(
+                won = await original_terminalize(
                     candidate,
                     "canceled",
                     settled_by=SETTLED_BY_STOPPED,
                     evidence_kind="competing_terminal_result",
                 )
                 assert won["successor_turn_id"]
-            return original_terminalize(candidate, outcome, **kwargs)
+            return await original_terminalize(candidate, outcome, **kwargs)
 
         monkeypatch.setattr(
             manager,
-            "_terminalize_durable_turn",
+            "_terminalize_durable_turn_async",
             terminalize_with_competing_result,
         )
         started: list[str] = []
@@ -4369,14 +4410,14 @@ def test_recovery_consumes_persisted_not_active_stop_receipt(managers) -> None:
         manager.controller.command_handler.handle_stop = AsyncMock(
             side_effect=not_active
         )
-        original_terminalize = manager._terminalize_durable_turn
+        original_terminalize = manager._terminalize_durable_turn_async
 
-        def crash_after_receipt(*args, **kwargs):
+        async def crash_after_receipt(*args, **kwargs):
             if kwargs.get("evidence_kind") == "stop_not_active":
                 raise OSError("crash after Stop receipt commit")
-            return original_terminalize(*args, **kwargs)
+            return await original_terminalize(*args, **kwargs)
 
-        manager._terminalize_durable_turn = crash_after_receipt
+        manager._terminalize_durable_turn_async = crash_after_receipt
         with pytest.raises(OSError, match="Stop receipt"):
             await manager.deliver(
                 DeliveryRequest(
@@ -4850,7 +4891,7 @@ def test_retained_lost_turn_report_is_retried_on_its_own_clock(managers) -> None
     _first, restarted, _engine, _engine_b, _starts = managers
     emitted, _stamped = _capture_lost_turn_report(restarted)
     restarted.LOST_TURN_RETRY_DELAYS = (0.0, 0.0)
-    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None)]
+    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None, None)]
     failures = 1
 
     async def _emit(_context, kind, text, **_kwargs):
@@ -4884,7 +4925,7 @@ def test_lost_turn_retry_gives_up_instead_of_spinning(managers) -> None:
     _first, restarted, _engine, _engine_b, _starts = managers
     emitted, _stamped = _capture_lost_turn_report(restarted)
     restarted.LOST_TURN_RETRY_DELAYS = (0.0, 0.0)
-    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None)]
+    restarted._pending_lost_turn_reports["slack"] = [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None, None)]
 
     async def _emit(_context, kind, text, **_kwargs):
         emitted.append((kind, text))
@@ -4901,7 +4942,7 @@ def test_lost_turn_retry_gives_up_instead_of_spinning(managers) -> None:
 
     # One initial attempt plus one per configured delay, then it stops.
     assert len(emitted) == 3
-    assert restarted._pending_lost_turn_reports["slack"] == [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None)]
+    assert restarted._pending_lost_turn_reports["slack"] == [("ses_fsm", "m-origin", "trn-origin", "codex", "turn.interrupted.serviceRestart", None, None)]
 
 
 def test_lost_turn_owning_a_run_leaves_the_notice_to_the_harness_lane(managers) -> None:
@@ -7465,9 +7506,94 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     assert all("watch" not in text for _, text in starts)
 
 
+def test_unconfirmed_typed_steer_releases_scheduled_input_and_survives_restart(managers, tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-101: release FIFO without replaying or losing the person's input."""
+    from storage import media_service
+
+    first, restarted, engine, fresh_engine, starts = managers
+    turn, _ = asyncio.run(_activate(first))
+    file = tmp_path / "notes.txt"
+    file.write_text("keep me", encoding="utf-8")
+    with engine.begin() as conn:
+        token = media_service.register(conn, scope_id=None, session_id="ses_fsm", kind="file", source="user_upload",
+                                       local_path=str(file), file_name=file.name, content_type="text/plain")
+    attachments = [{"token": token, "name": file.name}]
+    first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    first._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    typed = asyncio.run(first.deliver(DeliveryRequest(
+        session_id="ses_fsm", priority="p1", content="read these notes", content_json={"attachments": attachments},
+        metadata={"client_message_id": "notes-id"},
+    ), context=_context()))
+    original = _row(engine, typed.delivery_id)
+    _insert_queued_delivery_with_run(engine, delivery_id="task", text="scheduled check", now="2100-01-01T12:00:00Z",
+                                     run_id="task", run_status="running", trigger="scheduled")
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "task").values(run_type="scheduled", source_kind="scheduler"))
+    assert asyncio.run(first.terminalize_turn(turn))
+    obs = first.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
+    assert not asyncio.run(first.recover_runtime_delivery_observation(obs))
+    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    assert _row(engine, "task")["state"] == "queued"
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).where(session_turns.c.id == turn).values(terminal_at="2020-01-01T00:00:00Z"))
+    published = []
+    monkeypatch.setattr("storage.background._publish_queue_updated", published.append)
+    assert asyncio.run(first.recover_runtime_delivery_observation(obs))
+    assert first._reconcile_steer_attempt.await_args.args[1].attempt_id == original["current_attempt_id"]
+    assert "ses_fsm" in published
+    assert [text for _, text in starts] == ["primary", "scheduled check"]
+    first._steer.assert_awaited_once()
+    with fresh_engine.connect() as conn:
+        assert delivery_store.list_queued(conn, "ses_fsm") == []
+        row, = delivery_store.list_queued(conn, "ses_fsm", include_steering=True)
+        assert row["id"] == typed.delivery_id and row["state"] == "retired" and row["unconfirmed"] is True
+        assert row["text"] == "read these notes" and row["content"]["attachments"] == attachments
+        assert row["metadata"]["client_message_id"] == "notes-id" and row["created_at"] == original["submitted_at"]
+    assert restarted.turn_state("ses_fsm")["pending_input_count"] == 0
+
+
+def test_mixed_unknown_steer_retires_together_only_with_harness_owner(managers):
+    first, other, engine, _, starts = managers
+    turn, _ = asyncio.run(_activate(first))
+    other._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    at = "2020-01-01T00:00:00Z"
+    _insert_queued_delivery_with_run(engine, delivery_id="typed-2", text="also keep", now=at)
+    _insert_queued_delivery_with_run(engine, delivery_id="typed", text="keep me", now=at)
+    _insert_queued_delivery_with_run(engine, delivery_id="watch", text="watch event", now=at, trigger="watch")
+    with engine.begin() as conn:
+        delivery_store.open_steer_attempt_batch(
+            conn, deliveries=delivery_store.claimable_fifo_prefix(conn, "ses_fsm"), turn_id=turn,
+            attempt_id="shared", expected_native_turn_id=f"native-{turn}",
+        )
+        assert len(delivery_store.mark_attempt_receipt_batch(
+            conn, leader_delivery_id="typed", outcome="unknown", receipt={},
+        )) == 3
+    assert asyncio.run(first.terminalize_turn(turn))
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).values(terminal_at=at))
+    obs = other.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
+    assert not asyncio.run(other.recover_runtime_delivery_observation(obs))
+    batch = ("typed", "typed-2", "watch")
+    assert all(_row(engine, key)["state"] == "reconciling_steer" for key in batch)
+    with engine.begin() as conn:
+        conn.execute(agent_runs.insert().values(id="run", run_type="watch", status="running", session_id="ses_fsm",
+                                                delivery_id="watch", created_at=at, updated_at=at, metadata_json="{}"))
+    assert asyncio.run(other.recover_runtime_delivery_observation(obs))
+    assert all(_row(engine, key)["state"] == "retired" for key in batch)
+    _insert_queued_delivery_with_run(engine, delivery_id="live", text="next", now="2020-01-02T00:00:00Z")
+    with engine.connect() as conn:
+        rows = delivery_store.list_queued(conn, "ses_fsm", include_steering=True)
+        assert [r["id"] for r in rows] == ["live", "typed", "typed-2"]
+        run = conn.execute(select(agent_runs)).mappings().one()
+        assert run["status"] == "failed"
+        assert json.loads(run["metadata_json"])["owed_failure_notice"]["state"] == "pending"
+    assert len(starts) == 1
+
+
 @pytest.mark.parametrize("restart", [False, True])
-def test_harness_steer_recovery_behind_typed_fence(managers, restart):
-    """An older typed fence must not hide a later terminal Watch or be sent again."""
+@pytest.mark.parametrize("typed_first", [True, False])
+def test_harness_steer_recovery_behind_typed_fence(managers, restart, typed_first):
+    """One observation must recover both terminal attempts, in either FIFO order."""
     first, other, engine, _, starts = managers
     first._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
     other._reconcile_steer_attempt = AsyncMock(return_value=steer_result(
@@ -7485,7 +7611,9 @@ def test_harness_steer_recovery_behind_typed_fence(managers, restart):
     assert asyncio.run(first.terminalize_turn(turn))
     with engine.begin() as conn:
         at = "2020-01-01T01:00:00Z"
-        conn.execute(update(message_deliveries).where(message_deliveries.c.id == typed.delivery_id).values(submitted_at=at))
+        head = typed if typed_first else watch
+        conn.execute(update(message_deliveries).where(message_deliveries.c.id == head.delivery_id).values(submitted_at=at))
+        conn.execute(update(session_turns).where(session_turns.c.id != turn).values(terminal_at=at))
         conn.execute(agent_runs.insert().values(
             id="watch", run_type="watch", status="running", session_id="ses_fsm",
             delivery_id=watch.delivery_id, created_at=at, updated_at=at, metadata_json="{}",
@@ -7503,7 +7631,7 @@ def test_harness_steer_recovery_behind_typed_fence(managers, restart):
     else:
         obs = other.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())[0][0]
         asyncio.run(other.recover_runtime_delivery_observation(obs))
-    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    assert _row(engine, typed.delivery_id)["state"] == "retired"
     assert _row(engine, watch.delivery_id)["state"] == "retired"
     assert len(starts) == 2
 
@@ -7547,7 +7675,13 @@ def test_idle_task_deadline_with_unresolved_typed_fence(managers) -> None:
     sweep("12:11")
     sweep("12:11")
     assert _row(engine, "later")["state"] == "retired"
-    assert _row(engine, typed.delivery_id)["state"] == "reconciling_steer"
+    # No receipt scan ran during the idle sweep. Its eventual recovery may
+    # release the fence, but must never start the already-expired Task.
+    with engine.begin() as conn:
+        conn.execute(update(session_turns).where(session_turns.c.id == turn).values(terminal_at="2020-01-01T00:00:00Z"))
+    first._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+    asyncio.run(first.recover_durable_delivery_state("ses_fsm", service_restart=True))
+    assert _row(engine, typed.delivery_id)["state"] == "retired"
     with engine.connect() as conn:
         row = conn.execute(select(agent_runs).where(agent_runs.c.id == "task")).mappings().one()
         assert row["status"] == "failed"
@@ -8587,10 +8721,13 @@ def test_stale_send_now_does_not_mutate_the_deferred_queue(managers) -> None:
     replacement_turn_id, replacement_context = asyncio.run(
         _activate(manager, text="replacement turn", priority="p1")
     )
-    manager._observe_active_delivery_turn = lambda _session_id: (
-        old_turn,
-        (old_turn_id, f"native-{old_turn_id}"),
-    )
+    async def _observe_stale_turn(_session_id: str):
+        return (
+            old_turn,
+            (old_turn_id, f"native-{old_turn_id}"),
+        )
+
+    manager._observe_active_delivery_turn_async = _observe_stale_turn
 
     result = asyncio.run(
         manager.deliver(
@@ -9731,9 +9868,9 @@ async def test_agent_initiated_continuation_materializes_as_hidden_turn_input(
             "settles_run": True,
         },
     )
+    holder = manager.in_flight["ses_fsm"].task
     sink["done_event"].set()
-    for _ in range(4):
-        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(holder, return_exceptions=True), 5)
     with engine.connect() as conn:
         turn = delivery_store.get_turn(
             conn,

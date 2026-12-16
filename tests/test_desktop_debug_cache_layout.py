@@ -185,7 +185,16 @@ def test_platform_registry_subgraph_selection_stays_registry_only_and_platform_t
         for smaller, larger in zip(tier_sets[1:], tier_sets):
             assert smaller < larger
             assert {'avibe-desktop', 'avibe-runtime-host', 'avibe-computer-use-windows'}.isdisjoint(smaller)
-    win_compact = cache.package_names(lock, runner_os='Windows', roots=cache.selected_root_tiers('Windows')[-1])
+    # Windows Tier 2 keeps Tauri + all plugins + Win32/WebView2 bindings when Tier 1
+    # exceeds the 2 GB raw cap, instead of dropping straight to the Tauri-less tier.
+    win_tiers = cache.selected_root_tiers('Windows')
+    win_tier2 = cache.package_names(lock, runner_os='Windows', roots=win_tiers[1])
+    assert {
+        'tauri', 'tauri-plugin-single-instance', 'tauri-plugin-window-state',
+        'windows', 'windows-sys', 'webview2-com', 'reqwest',
+    } <= win_tier2
+    assert 'iroh' not in win_tier2
+    win_compact = cache.package_names(lock, runner_os='Windows', roots=win_tiers[-1])
     assert {'windows-sys', 'windows', 'webview2-com'}.isdisjoint(win_compact)
 
     missing_lock = tmp_path / 'Cargo.lock'

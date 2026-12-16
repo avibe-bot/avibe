@@ -2,16 +2,19 @@ param(
     [switch] $CaptureProductionDriver,
     [string] $ProductionBinaryPath,
     [string] $ProductionEvidencePath,
-    [switch] $SourceReleaseOnly
+    [switch] $SourceReleaseOnly,
+    [string] $CargoTargetDir
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$usingExternalTargetDir = -not [string]::IsNullOrWhiteSpace($CargoTargetDir)
+
 # The split CI release leg must build from source. The external-binary path
 # belongs to packaging and deliberately does not issue a refusal receipt.
-if ($SourceReleaseOnly -and ($ProductionBinaryPath -or $ProductionEvidencePath -or $CaptureProductionDriver)) {
-    throw 'SourceReleaseOnly cannot be combined with packaging or capture arguments.'
+if ($SourceReleaseOnly -and ($ProductionBinaryPath -or $ProductionEvidencePath -or $CaptureProductionDriver -or $usingExternalTargetDir)) {
+    throw 'SourceReleaseOnly cannot be combined with packaging, capture, or CargoTargetDir arguments.'
 }
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
@@ -183,7 +186,13 @@ function Remove-OwnedPath([string] $Path, [string] $Label) {
     throw "$Label cleanup did not finish within 20 seconds: $lastError"
 }
 
-function Invoke-CargoJson([string] $Workspace, [string[]] $Arguments, [string] $LogName) {
+function Invoke-CargoJson(
+    [string] $Workspace,
+    [string[]] $Arguments,
+    [string] $LogName,
+    [string] $TargetDir = '',
+    [switch] $DeterministicTestProfile
+) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = 'cargo'
     $psi.WorkingDirectory = $Workspace
@@ -191,6 +200,13 @@ function Invoke-CargoJson([string] $Workspace, [string[]] $Arguments, [string] $
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    if ($TargetDir) {
+        $psi.Environment['CARGO_TARGET_DIR'] = $TargetDir
+    }
+    if ($DeterministicTestProfile) {
+        $psi.Environment['CARGO_PROFILE_TEST_DEBUG'] = '0'
+        $psi.Environment['CARGO_PROFILE_TEST_INCREMENTAL'] = 'false'
+    }
     foreach ($argument in $Arguments) { $psi.ArgumentList.Add($argument) }
     $process = $null
     try {
@@ -285,28 +301,72 @@ try {
     $provenance | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $provenancePath -Encoding UTF8
 
     $workspace = Join-Path ([string]$prepRecord.source_root) 'libs\cua-driver\rust'
-    $targetDir = Join-Path $sourceWork 'target'
-    $env:CARGO_TARGET_DIR = $targetDir
+    if ($usingExternalTargetDir) {
+        $resolvedArtifactRoot = (Resolve-Path -LiteralPath $artifactRoot).Path
+        $artifactPrefix = $resolvedArtifactRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        $desktopPrefix = $desktop.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        $candidateTargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CargoTargetDir)
+        if ($candidateTargetDir.Equals($resolvedArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            $candidateTargetDir.StartsWith($artifactPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'CargoTargetDir must stay outside the disposable artifact root.'
+        }
+        if ($candidateTargetDir.Equals($desktop, [StringComparison]::OrdinalIgnoreCase) -or
+            $candidateTargetDir.StartsWith($desktopPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'CargoTargetDir must stay outside desktop/.'
+        }
+        New-Item -ItemType Directory -Force -Path $candidateTargetDir | Out-Null
+        $targetDir = (Resolve-Path -LiteralPath $candidateTargetDir).Path
+        if ($targetDir.Equals($resolvedArtifactRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            $targetDir.StartsWith($artifactPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'CargoTargetDir must stay outside the disposable artifact root.'
+        }
+        if ($targetDir.Equals($desktop, [StringComparison]::OrdinalIgnoreCase) -or
+            $targetDir.StartsWith($desktopPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'CargoTargetDir must stay outside desktop/.'
+        }
+    } else {
+        $targetDir = Join-Path $sourceWork 'target'
+    }
     $artifacts = @{}
-    foreach ($package in $packages) {
-        $rows = Invoke-CargoJson $workspace @('test', '--locked', '-p', $package, '--lib', '--no-run', '--message-format=json') ('build-' + ($package -replace '-', '_'))
-        $targetName = $package -replace '-', '_'
-        $artifactRows = @($rows | Where-Object { $_.reason -eq 'compiler-artifact' })
-        $paths = @($artifactRows | ForEach-Object {
-            $row = $_
-            $hasTarget = $null -ne $row.PSObject.Properties['target']
-            $hasProfile = $null -ne $row.PSObject.Properties['profile']
-            $hasExecutable = $null -ne $row.PSObject.Properties['executable']
-            if (-not ($hasTarget -and $hasProfile -and $hasExecutable)) { return }
-            if ($row.target.name -eq $targetName -and
-                $row.profile.test -eq $true -and
-                $row.executable -and
-                @($row.target.kind) -contains 'lib') {
-                [string]$row.executable
-            }
-        } | Select-Object -Unique)
-        if ($paths.Count -ne 1) { throw "Expected exactly one current $package test executable from cargo messages; found $($paths.Count)." }
-        $artifacts[$package] = (Resolve-Path -LiteralPath $paths[0]).Path
+    if ($packages.Count -gt 0) {
+        # 0002 is pinned by the shipped tool snapshot. Overlay only its cfg(test)
+        # fixture, never the release leg. An unmatched --include also exits zero.
+        $testPatch = Join-Path $desktop 'cua-driver\patches\test-literal-report.patch'
+        $fixture = 'libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs'
+        $applied = & git -C $prepRecord.source_root apply --include=$fixture --numstat --apply $testPatch
+        if ($LASTEXITCODE -ne 0 -or -not $applied) { throw 'Literal launch test patch did not apply.' }
+        Set-Content -LiteralPath (Join-Path $logs 'test-literal-report.patch.sha256') -Value (Sha256 $testPatch)
+
+        $cargoArgs = [System.Collections.Generic.List[string]]::new()
+        $cargoArgs.Add('test')
+        $cargoArgs.Add('--locked')
+        foreach ($package in $packages) {
+            $cargoArgs.Add('-p')
+            $cargoArgs.Add($package)
+        }
+        $cargoArgs.Add('--lib')
+        $cargoArgs.Add('--no-run')
+        $cargoArgs.Add('--message-format=json')
+        $rows = Invoke-CargoJson $workspace ($cargoArgs.ToArray()) 'build-security-tests' $targetDir -DeterministicTestProfile:$usingExternalTargetDir
+        $artifactRows = @($rows | Where-Object { $null -ne $_.PSObject.Properties['reason'] -and $_.reason -eq 'compiler-artifact' })
+        foreach ($package in $packages) {
+            $targetName = $package -replace '-', '_'
+            $paths = @($artifactRows | ForEach-Object {
+                $row = $_
+                $hasTarget = $null -ne $row.PSObject.Properties['target']
+                $hasProfile = $null -ne $row.PSObject.Properties['profile']
+                $hasExecutable = $null -ne $row.PSObject.Properties['executable']
+                if (-not ($hasTarget -and $hasProfile -and $hasExecutable)) { return }
+                if ($row.target.name -eq $targetName -and
+                    $row.profile.test -eq $true -and
+                    $row.executable -and
+                    @($row.target.kind) -contains 'lib') {
+                    [string]$row.executable
+                }
+            } | Select-Object -Unique)
+            if ($paths.Count -ne 1) { throw "Expected exactly one current $package test executable from cargo messages; found $($paths.Count)." }
+            $artifacts[$package] = (Resolve-Path -LiteralPath $paths[0]).Path
+        }
     }
 
     $name = 'avibedrv' + [guid]::NewGuid().ToString('N').Substring(0, 10)
@@ -330,6 +390,27 @@ try {
         Copy-Item -LiteralPath $artifact -Destination $destination
         foreach ($dll in @(Get-ChildItem -LiteralPath (Split-Path $artifact) -Filter '*.dll' -File)) { Copy-Item -LiteralPath $dll.FullName -Destination $bin -Force }
         $provenance.test_binaries += [ordered]@{ package = $package; path = (Split-Path $destination -Leaf); sha256 = Sha256 $destination }
+    }
+    if ($usingExternalTargetDir -and $packages.Count -gt 0) {
+        # Keep only third-party dependency crates in the shared Cargo target cache;
+        # workspace crates must always compile fresh from the verified, patched source.
+        $metadataRows = Invoke-CargoJson $workspace @('metadata', '--no-deps', '--locked', '--format-version', '1') 'workspace-metadata' $targetDir
+        $workspaceMembers = @($metadataRows | ForEach-Object {
+            if ($null -ne $_.PSObject.Properties['packages']) {
+                @($_.packages | ForEach-Object { [string]$_.name })
+            }
+        } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        if ($workspaceMembers.Count -eq 0) {
+            throw 'Expected workspace member names from cargo metadata before cleaning cached target directory.'
+        }
+        $cleanArgs = [System.Collections.Generic.List[string]]::new()
+        $cleanArgs.Add('clean')
+        $cleanArgs.Add('--locked')
+        foreach ($member in $workspaceMembers) {
+            $cleanArgs.Add('-p')
+            $cleanArgs.Add($member)
+        }
+        $null = Invoke-CargoJson $workspace ($cleanArgs.ToArray()) 'clean-workspace-artifacts' $targetDir
     }
     $provenance | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $provenancePath -Encoding UTF8
 
@@ -360,11 +441,12 @@ try {
                 throw "Provided production Cua Driver binary is missing: $ProductionBinaryPath"
             }
         } else {
+            $productionTargetDir = Join-Path $sourceWork 'target'
             $productionRows = Invoke-CargoJson $workspace @(
                 'build', '--locked', '--release', '-p', 'cua-driver', '--bin', 'cua-driver',
                 '--target', 'x86_64-pc-windows-msvc', '--message-format=json'
-            ) 'build-production'
-            $productionBinary = Join-Path $targetDir 'x86_64-pc-windows-msvc\release\cua-driver.exe'
+            ) 'build-production' $productionTargetDir
+            $productionBinary = Join-Path $productionTargetDir 'x86_64-pc-windows-msvc\release\cua-driver.exe'
             if (-not (Test-Path -LiteralPath $productionBinary -PathType Leaf)) {
                 throw "Production Cua Driver build did not produce $productionBinary"
             }

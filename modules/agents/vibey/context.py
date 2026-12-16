@@ -26,7 +26,7 @@ import hashlib
 import html
 import re
 from dataclasses import replace
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -35,7 +35,10 @@ from core.agent_core.harness.context import COMMAND_TOOLS, StateRequest, display
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from core.managed_skills import is_skill_name
 from modules.agents.vibey.prompt import EnvironmentValue, render_environment
-from storage.models import messages
+from storage.models import media_objects, messages
+
+#: Chunk size for primary-key ``IN (...)`` lookups against ``media_objects`` so SQLite variable limits are never hit.
+_IMAGE_SIZE_BATCH_SIZE = 500
 
 #: The tags of the block ``vibe skill load`` writes for each skill it loads (``render_skill_content``).
 _SKILL_TAG = re.compile(r'<skill_content name="([^"]*)"[^>]*>|</skill_content>')
@@ -126,6 +129,30 @@ class VibeyContextHost:
                 content = render_skill_content(skill)
                 found[name] = (hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest(), content)
         return found
+
+    def image_sizes(self, tokens: Collection[str]) -> dict[str, int]:
+        """Raw stored byte size by media token from ``media_objects`` via primary-key lookup.
+
+        Returns immediately with zero SQL queries when ``tokens`` is empty. Called off the event loop by the loop's
+        budgeting path; NULL or negative sizes degrade safely to ``0`` and unknown tokens are omitted.
+        """
+        if not tokens:
+            return {}
+        unique = list(dict.fromkeys(token for token in tokens if token))
+        if not unique:
+            return {}
+        sizes: dict[str, int] = {}
+        with self._engine.connect() as conn:
+            for start in range(0, len(unique), _IMAGE_SIZE_BATCH_SIZE):
+                chunk = unique[start : start + _IMAGE_SIZE_BATCH_SIZE]
+                rows = conn.execute(
+                    select(media_objects.c.token, media_objects.c.size_bytes).where(
+                        media_objects.c.token.in_(chunk)
+                    )
+                ).all()
+                for row in rows:
+                    sizes[row.token] = max(0, int(row.size_bytes or 0))
+        return sizes
 
 
 def _environment(fields: Mapping[str, EnvironmentValue]) -> str:

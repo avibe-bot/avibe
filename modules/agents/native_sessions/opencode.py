@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,6 +61,35 @@ class OpenCodeNativeSessionProvider(NativeSessionProvider):
         data_home = os.environ.get("XDG_DATA_HOME")
         base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
         return base / "opencode" / "opencode.db"
+
+    def legacy_message_ids(
+        self, directory: str, session_id: str, parts: dict[str, str]
+    ) -> dict[str, str]:
+        """Read retained V1 identities including WAL commits. Absence alone proves nothing."""
+        if not parts:
+            return {}
+        try:
+            self.db_path.stat()
+        except FileNotFoundError:
+            return {}
+        query = """
+            SELECT m.id FROM part p JOIN message m ON m.id = p.message_id
+            JOIN session s ON s.id = m.session_id
+            WHERE p.id = ? AND p.session_id = ? AND m.session_id = p.session_id
+              AND json_extract(m.data, '$.role') = 'user'
+              AND s.directory IN (?, ?)
+        """
+        directory_real = os.path.realpath(directory)
+        with closing(sqlite3.connect(self.db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as conn:
+            conn.execute("BEGIN")
+            if not {"part", "message", "session"} <= self._table_names(conn):
+                return {}
+            found = {}
+            for attempt, part in parts.items():
+                row = conn.execute(query, (part, session_id, directory, directory_real)).fetchone()
+                if row:
+                    found[attempt] = row[0]
+            return found
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)

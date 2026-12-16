@@ -94,7 +94,206 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  build-workbench:
+    # Build the platform-independent Workbench (`ui/dist`) and desktop bootstrap/account
+    # UI (`desktop/dist`) bundles once on Linux and hand them to every target via an
+    # exact-ID, SHA-256-sealed artifact so macOS and Windows skip duplicate Vite builds.
+    # Acceptance branches stay isolated and never run this job.
+    if: ${{ !startsWith(github.ref, 'refs/heads/acceptance/') }}
+    name: Build shared UI bundles
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload_ui.outputs.artifact-id }}
+      archive_name: ${{ steps.pack_ui.outputs.archive_name }}
+      bundle_sha256: ${{ steps.pack_ui.outputs.bundle_sha256 }}
+      manifest_sha256: ${{ steps.pack_ui.outputs.manifest_sha256 }}
+      source_sha: ${{ steps.pack_ui.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 1
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22.23.4"
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            desktop/package-lock.json
+
+      - name: Build Workbench
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build bootstrap UI
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Pack and seal shared UI bundle
+        id: pack_ui
+        shell: bash
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          TARGETS_INPUT: ${{ inputs.targets }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import gzip
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import stat
+          import subprocess
+          import tarfile
+
+          repo_root = Path.cwd().resolve()
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if re.fullmatch(r"[0-9a-f]{40}", head_sha) is None:
+              raise SystemExit(f"Invalid HEAD commit SHA: {head_sha!r}")
+          expected_input_sha = os.environ.get("INPUT_SOURCE_SHA", "").strip()
+          if expected_input_sha and head_sha != expected_input_sha:
+              raise SystemExit(f"Checkout HEAD {head_sha} does not match inputs.source_sha {expected_input_sha}")
+
+          required_entries = ["ui/dist/index.html", "desktop/dist/index.html"]
+          if (repo_root / "desktop/account/index.html").is_file():
+              required_entries.append("desktop/dist/account/index.html")
+
+          roots = ("ui/dist", "desktop/dist")
+          files: dict[str, dict[str, object]] = {}
+          seen_casefold: set[str] = set()
+          for rel_root in roots:
+              root_path = repo_root / rel_root
+              if root_path.is_symlink() or not root_path.is_dir():
+                  raise SystemExit(f"Expected built UI directory: {rel_root}")
+              count = 0
+              for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+                  dirnames.sort()
+                  filenames.sort()
+                  current = Path(dirpath)
+                  for name in dirnames:
+                      candidate = current / name
+                      if candidate.is_symlink():
+                          raise SystemExit(f"Refusing symlink directory in UI bundle: {candidate}")
+                  for name in filenames:
+                      candidate = current / name
+                      info = candidate.lstat()
+                      if not stat.S_ISREG(info.st_mode):
+                          raise SystemExit(f"Refusing non-regular file in UI bundle: {candidate}")
+                      rel = candidate.relative_to(repo_root).as_posix()
+                      parts = PurePosixPath(rel).parts
+                      if (
+                          not rel.startswith(f"{rel_root}/")
+                          or "\\" in rel
+                          or ":" in rel
+                          or "\x00" in rel
+                          or any(part in {"", ".", ".."} or part.endswith((" ", ".")) for part in parts)
+                      ):
+                          raise SystemExit(f"Unsafe UI bundle path: {rel!r}")
+                      folded = rel.casefold()
+                      if folded in seen_casefold:
+                          raise SystemExit(f"Case-colliding UI bundle path: {rel!r}")
+                      seen_casefold.add(folded)
+                      digest = hashlib.sha256()
+                      size = 0
+                      with candidate.open("rb") as stream:
+                          for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                              digest.update(chunk)
+                              size += len(chunk)
+                      files[rel] = {"sha256": digest.hexdigest(), "size": size}
+                      count += 1
+              if count == 0:
+                  raise SystemExit(f"Built UI directory is empty: {rel_root}")
+
+          for req in required_entries:
+              if req not in files:
+                  raise SystemExit(f"Missing required UI bundle entry: {req}")
+
+          manifest = {
+              "schema_version": 1,
+              "source_sha": head_sha,
+              "files": dict(sorted(files.items())),
+          }
+          manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+          manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+
+          scope_digest = hashlib.sha256(
+              f"{os.environ.get('TARGETS_INPUT', '')}\0{os.environ.get('RUN_ATTEMPT', '')}".encode("utf-8")
+          ).hexdigest()[:12]
+          artifact_suffix = f"{scope_digest}-{os.urandom(4).hex()}"
+          archive_name = f"desktop-workbench-ui-{artifact_suffix}.tar.gz"
+
+          bundle_dir = Path(os.environ["RUNNER_TEMP"]) / "desktop-ui-bundle"
+          bundle_dir.mkdir(parents=True, exist_ok=True)
+          archive_path = bundle_dir / archive_name
+          with archive_path.open("wb") as raw_out:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=3, mtime=0) as gz_out:
+                  with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                      m_info = tarfile.TarInfo(name="manifest.json")
+                      m_info.size = len(manifest_bytes)
+                      m_info.mode = 0o644
+                      m_info.mtime = 0
+                      m_info.uid = 0
+                      m_info.gid = 0
+                      m_info.uname = ""
+                      m_info.gname = ""
+                      tar.addfile(m_info, io.BytesIO(manifest_bytes))
+                      for rel in sorted(files):
+                          src = repo_root / rel
+                          t_info = tarfile.TarInfo(name=rel)
+                          t_info.size = int(files[rel]["size"])
+                          t_info.mode = 0o644
+                          t_info.mtime = 0
+                          t_info.uid = 0
+                          t_info.gid = 0
+                          t_info.uname = ""
+                          t_info.gname = ""
+                          with src.open("rb") as stream:
+                              tar.addfile(t_info, stream)
+
+          bundle_hash = hashlib.sha256()
+          with archive_path.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                  bundle_hash.update(chunk)
+          bundle_sha256 = bundle_hash.hexdigest()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"source_sha={head_sha}\n")
+              out.write(f"bundle_sha256={bundle_sha256}\n")
+              out.write(f"manifest_sha256={manifest_sha256}\n")
+              out.write(f"archive_name={archive_name}\n")
+          print(f"Packed {len(files)} UI files into {archive_name} ({archive_path.stat().st_size} bytes, sha256={bundle_sha256})")
+          PY
+
+      - name: Upload shared UI bundle
+        id: upload_ui
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          # With archive: false, actions/upload-artifact derives the artifact name from
+          # the file's basename; unique per-call naming avoids 409 collisions across
+          # parallel macOS and Windows reusable-workflow calls in desktop-release.yml.
+          path: ${{ runner.temp }}/desktop-ui-bundle/${{ steps.pack_ui.outputs.archive_name }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
   package:
+    needs: [build-workbench]
     # Never allocate a credentialed matrix job on an acceptance branch, including
     # when its dispatch inputs are invalid. The branch build below has no environment.
     if: ${{ !startsWith(github.ref, 'refs/heads/acceptance/') }}
@@ -159,9 +358,7 @@ jobs:
         with:
           node-version: "22.23.4"
           cache: npm
-          cache-dependency-path: |
-            ui/package-lock.json
-            desktop/package-lock.json
+          cache-dependency-path: desktop/package-lock.json
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
         with:
@@ -216,17 +413,240 @@ jobs:
         run: |
           rm -rf desktop/target/release/.fingerprint desktop/target/release/build desktop/target/release/deps
 
-      - name: Build Workbench
-        working-directory: ui
-        run: |
-          npm ci
-          npm run build
+      - name: Download shared UI bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          artifact-ids: ${{ needs.build-workbench.outputs.artifact_id || 'missing-id' }}
+          path: ${{ runner.temp }}/desktop-ui-bundle
+          skip-decompress: true
+          digest-mismatch: error
 
-      - name: Build bootstrap UI
-        working-directory: desktop
+      - name: Verify and unpack shared UI bundle
+        shell: bash
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          EXPECTED_ARCHIVE_NAME: ${{ needs.build-workbench.outputs.archive_name }}
+          EXPECTED_SOURCE_SHA: ${{ needs.build-workbench.outputs.source_sha }}
+          EXPECTED_BUNDLE_SHA256: ${{ needs.build-workbench.outputs.bundle_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.build-workbench.outputs.manifest_sha256 }}
         run: |
-          npm ci
-          npm run build
+          set -euo pipefail
+          python -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import tarfile
+          import tempfile
+
+          MAX_FILES = 50_000
+          MAX_TOTAL_BYTES = 512 * 1024 * 1024
+          MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+          ALLOWED_PREFIXES = ("ui/dist/", "desktop/dist/")
+
+          def is_regular(path: Path) -> bool:
+              info = path.lstat()
+              if not stat.S_ISREG(info.st_mode):
+                  return False
+              reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+              if reparse and (getattr(info, "st_file_attributes", 0) & reparse):
+                  return False
+              return True
+
+          def validate_relpath(name: str, *, allow_manifest: bool) -> PurePosixPath:
+              if allow_manifest and name == "manifest.json":
+                  return PurePosixPath(name)
+              if (
+                  not any(name.startswith(prefix) for prefix in ALLOWED_PREFIXES)
+                  or name.startswith("/")
+                  or name.endswith("/")
+                  or "\\" in name
+                  or ":" in name
+                  or "\x00" in name
+              ):
+                  raise SystemExit(f"Unsafe archive entry path: {name!r}")
+              pure = PurePosixPath(name)
+              if pure.as_posix() != name:
+                  raise SystemExit(f"Non-canonical archive entry path: {name!r}")
+              if any(part in {"", ".", ".."} or part.endswith((" ", ".")) for part in pure.parts):
+                  raise SystemExit(f"Unsafe archive path component: {name!r}")
+              return pure
+
+          def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise SystemExit("Duplicate key in UI bundle manifest")
+              return result
+
+          expected_archive_name = os.environ.get("EXPECTED_ARCHIVE_NAME", "").strip()
+          expected_source_sha = os.environ.get("EXPECTED_SOURCE_SHA", "").strip()
+          expected_bundle_sha256 = os.environ.get("EXPECTED_BUNDLE_SHA256", "").strip()
+          expected_manifest_sha256 = os.environ.get("EXPECTED_MANIFEST_SHA256", "").strip()
+          if re.fullmatch(r"desktop-workbench-ui-[0-9a-f]{12}-[0-9a-f]{8}\.tar\.gz", expected_archive_name) is None:
+              raise SystemExit(f"Invalid producer archive name: {expected_archive_name!r}")
+          if re.fullmatch(r"[0-9a-f]{40}", expected_source_sha) is None:
+              raise SystemExit(f"Invalid producer source SHA: {expected_source_sha!r}")
+          if re.fullmatch(r"[0-9a-f]{64}", expected_bundle_sha256) is None:
+              raise SystemExit(f"Invalid producer bundle SHA-256: {expected_bundle_sha256!r}")
+          if re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None:
+              raise SystemExit(f"Invalid producer manifest SHA-256: {expected_manifest_sha256!r}")
+
+          repo_root = Path.cwd().resolve()
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if head_sha != expected_source_sha:
+              raise SystemExit(f"HEAD {head_sha} does not match UI bundle source SHA {expected_source_sha}")
+          input_source_sha = os.environ.get("INPUT_SOURCE_SHA", "").strip()
+          if input_source_sha and head_sha != input_source_sha:
+              raise SystemExit(f"HEAD {head_sha} does not match inputs.source_sha {input_source_sha}")
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          incoming_dir = runner_temp / "desktop-ui-bundle"
+          if incoming_dir.is_symlink() or not incoming_dir.is_dir():
+              raise SystemExit(f"Missing downloaded UI bundle directory: {incoming_dir}")
+          entries = sorted(incoming_dir.iterdir())
+          if len(entries) != 1 or entries[0].name != expected_archive_name or not is_regular(entries[0]):
+              raise SystemExit(f"Expected exactly {expected_archive_name!r} as a regular file in {incoming_dir}")
+          archive_path = entries[0]
+
+          actual_bundle_hash = hashlib.sha256()
+          with archive_path.open("rb") as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                  actual_bundle_hash.update(chunk)
+          if actual_bundle_hash.hexdigest() != expected_bundle_sha256:
+              raise SystemExit(
+                  f"UI bundle archive SHA-256 mismatch: expected {expected_bundle_sha256}, "
+                  f"got {actual_bundle_hash.hexdigest()}"
+              )
+
+          required_entries = ["ui/dist/index.html", "desktop/dist/index.html"]
+          if (repo_root / "desktop/account/index.html").is_file():
+              required_entries.append("desktop/dist/account/index.html")
+
+          with tempfile.TemporaryDirectory(prefix=".desktop-ui-stage-", dir=repo_root) as stage_name:
+              stage_root = Path(stage_name).resolve()
+              manifest_data: dict[str, object] | None = None
+              manifest_files: dict[str, dict[str, object]] | None = None
+              seen_casefold: set[str] = set()
+              extracted_files: set[str] = set()
+              total_bytes = 0
+
+              with tarfile.open(archive_path, "r:gz") as tar:
+                  for member in tar:
+                      if not member.isreg() or member.issym() or member.islnk():
+                          raise SystemExit(f"Refusing non-regular tar member: {member.name!r}")
+                      if member.size < 0:
+                          raise SystemExit(f"Invalid negative tar member size: {member.name!r}")
+                      pure = validate_relpath(member.name, allow_manifest=True)
+                      folded = member.name.casefold()
+                      if folded in seen_casefold:
+                          raise SystemExit(f"Duplicate or case-colliding archive member: {member.name!r}")
+                      seen_casefold.add(folded)
+
+                      source_stream = tar.extractfile(member)
+                      if source_stream is None:
+                          raise SystemExit(f"Unreadable tar member: {member.name!r}")
+
+                      if member.name == "manifest.json":
+                          if manifest_data is not None or extracted_files:
+                              raise SystemExit("manifest.json must appear once as the first archive entry")
+                          if member.size > MAX_MANIFEST_BYTES:
+                              raise SystemExit(f"Manifest exceeds size limit: {member.size}")
+                          raw_manifest = source_stream.read(MAX_MANIFEST_BYTES + 1)
+                          if len(raw_manifest) != member.size or len(raw_manifest) > MAX_MANIFEST_BYTES:
+                              raise SystemExit("Manifest byte length mismatch")
+                          if hashlib.sha256(raw_manifest).hexdigest() != expected_manifest_sha256:
+                              raise SystemExit("UI bundle manifest SHA-256 mismatch")
+                          manifest_data = json.loads(raw_manifest.decode("utf-8"), object_pairs_hook=unique_pairs)
+                          if not isinstance(manifest_data, dict) or set(manifest_data) != {"schema_version", "source_sha", "files"}:
+                              raise SystemExit("Invalid UI bundle manifest structure")
+                          if (
+                              type(manifest_data["schema_version"]) is not int
+                              or manifest_data["schema_version"] != 1
+                              or not isinstance(manifest_data["source_sha"], str)
+                              or manifest_data["source_sha"] != head_sha
+                          ):
+                              raise SystemExit("UI bundle manifest schema or source SHA mismatch")
+                          raw_files = manifest_data["files"]
+                          if not isinstance(raw_files, dict) or not raw_files or len(raw_files) > MAX_FILES:
+                              raise SystemExit("Invalid UI bundle manifest file table")
+                          manifest_files = {}
+                          manifest_casefold: set[str] = set()
+                          for rel_key, meta in raw_files.items():
+                              if not isinstance(rel_key, str):
+                                  raise SystemExit("Non-string manifest file path")
+                              validate_relpath(rel_key, allow_manifest=False)
+                              key_folded = rel_key.casefold()
+                              if key_folded in manifest_casefold:
+                                  raise SystemExit(f"Case-colliding manifest path: {rel_key!r}")
+                              manifest_casefold.add(key_folded)
+                              if (
+                                  not isinstance(meta, dict)
+                                  or set(meta) != {"sha256", "size"}
+                                  or not isinstance(meta["sha256"], str)
+                                  or re.fullmatch(r"[0-9a-f]{64}", meta["sha256"]) is None
+                                  or type(meta["size"]) is not int
+                                  or meta["size"] < 0
+                              ):
+                                  raise SystemExit(f"Invalid manifest entry for {rel_key!r}")
+                              manifest_files[rel_key] = meta
+                          continue
+
+                      if manifest_files is None:
+                          raise SystemExit("UI bundle archive is missing leading manifest.json")
+                      expected_meta = manifest_files.get(member.name)
+                      if expected_meta is None:
+                          raise SystemExit(f"Unexpected archive file not in manifest: {member.name!r}")
+                      if member.size != expected_meta["size"]:
+                          raise SystemExit(f"Archive size mismatch for {member.name!r}")
+                      total_bytes += member.size
+                      if len(extracted_files) >= MAX_FILES or total_bytes > MAX_TOTAL_BYTES:
+                          raise SystemExit("UI bundle exceeds extraction size/count limits")
+
+                      dest = stage_root.joinpath(*pure.parts)
+                      if stage_root not in dest.parents:
+                          raise SystemExit(f"Extracted path escapes staging root: {member.name!r}")
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      file_hash = hashlib.sha256()
+                      written = 0
+                      with dest.open("xb") as out_stream:
+                          for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                              file_hash.update(chunk)
+                              out_stream.write(chunk)
+                              written += len(chunk)
+                      if written != expected_meta["size"] or file_hash.hexdigest() != expected_meta["sha256"]:
+                          raise SystemExit(f"Extracted content digest/size mismatch for {member.name!r}")
+                      extracted_files.add(member.name)
+
+              if manifest_files is None or extracted_files != set(manifest_files):
+                  raise SystemExit("UI bundle archive entries do not match manifest file table")
+              for req in required_entries:
+                  if req not in extracted_files:
+                      raise SystemExit(f"Missing required unpacked UI file: {req}")
+
+              for rel_root in ("ui/dist", "desktop/dist"):
+                  staged_dir = stage_root / rel_root
+                  if not staged_dir.is_dir():
+                      raise SystemExit(f"Missing staged UI directory: {rel_root}")
+                  target_dir = repo_root / rel_root
+                  if target_dir.is_symlink():
+                      target_dir.unlink()
+                  elif target_dir.exists():
+                      shutil.rmtree(target_dir)
+                  target_dir.parent.mkdir(parents=True, exist_ok=True)
+                  staged_dir.rename(target_dir)
+
+          prebuilt_conf = runner_temp / "tauri-prebuilt-ui.conf.json"
+          prebuilt_conf.write_text(json.dumps({"build": {"beforeBuildCommand": None}}) + "\n", encoding="utf-8")
+          print(f"Verified and unpacked {len(extracted_files)} shared UI files ({total_bytes} bytes)")
+          PY
+
+      - name: Install locked Tauri CLI
+        working-directory: desktop
+        run: npm ci --ignore-scripts
 
       - name: Prepare package version
         shell: bash
@@ -343,6 +763,30 @@ jobs:
         run: |
           rm -f "desktop/src-tauri/binaries/cua-driver-$TARGET.exe" "desktop/src-tauri/binaries/cua-driver-$TARGET.exe.provenance.json"
 
+      # Third-party Cargo dependency output for the pinned Windows Cua Driver
+      # ordinary-user security tests. Kept under runner.temp (outside desktop/)
+      # so it never enters bundle-input sealing; workspace crates are cleaned
+      # before saving and recompiled fresh from verified, patched source.
+      - name: Restore Windows Cua Driver security-test Rust cache
+        id: windows-cua-driver-test-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cua-driver-test-target/debug/.fingerprint
+            ${{ runner.temp }}/cua-driver-test-target/debug/build
+            ${{ runner.temp }}/cua-driver-test-target/debug/deps
+          key: cua-driver-test-target-${{ matrix.target }}-${{ steps.toolchain.outputs.rustc }}-${{ steps.toolchain.outputs.windows }}-${{ hashFiles('desktop/cua-driver/**', 'desktop/scripts/prepare-cua-driver.py', 'desktop/scripts/test-windows-driver-source.ps1') }}
+
+      # Only an exact hit may supply dependency artifacts; discard any prefix
+      # match before test-windows-driver-source.ps1 compiles.
+      - name: Discard an inexact Windows Cua Driver security-test cache match
+        if: runner.os == 'Windows' && steps.windows-cua-driver-test-cache.outputs.cache-hit != 'true' && steps.windows-cua-driver-test-cache.outputs.cache-matched-key != ''
+        shell: bash
+        run: |
+          : "${RUNNER_TEMP:?}"
+          rm -rf "$RUNNER_TEMP/cua-driver-test-target"
+
       # A release that misses rebuilds from source, which is correct and slow:
       # the driver alone takes 9 to 17 minutes. The warning names the cause on
       # the run page instead of leaving a long build to be explained later.
@@ -354,6 +798,7 @@ jobs:
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
           MACOS_DRIVER_CACHE_HIT: ${{ steps.cua-driver-cache.outputs.cache-hit }}
           WINDOWS_DRIVER_CACHE_HIT: ${{ steps.windows-cua-driver-cache.outputs.cache-hit }}
+          WINDOWS_DRIVER_TEST_CACHE_HIT: ${{ steps.windows-cua-driver-test-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           printf '%s\n' "| Target | Cache | State |" "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
@@ -372,6 +817,7 @@ jobs:
             report "prepared Cua Driver" "$MACOS_DRIVER_CACHE_HIT"
           elif [ "$RUNNER_OS" = Windows ]; then
             report "prepared Cua Driver" "$WINDOWS_DRIVER_CACHE_HIT"
+            report "Cua Driver security-test Rust deps" "$WINDOWS_DRIVER_TEST_CACHE_HIT"
           fi
 
       # A restored driver that fails verification is rebuilt, never used. That
@@ -426,6 +872,7 @@ jobs:
             }
           }
           $evidence = Join-Path $env:RUNNER_TEMP 'avibe-windows-driver-package-evidence'
+          $testTargetDir = Join-Path $env:RUNNER_TEMP 'cua-driver-test-target'
           # Capture tools/list and dump-docs from the staged EXE. The same fixture
           # also runs 11 native selectors in separate source-built test binaries;
           # those selectors are source evidence, not production-EXE action smoke.
@@ -433,7 +880,8 @@ jobs:
             -File desktop/scripts/test-windows-driver-source.ps1 `
             -CaptureProductionDriver `
             -ProductionBinaryPath (Resolve-Path -LiteralPath $driver).Path `
-            -ProductionEvidencePath $evidence
+            -ProductionEvidencePath $evidence `
+            -CargoTargetDir $testTargetDir
           if ($LASTEXITCODE -ne 0) { throw "Ordinary-user Windows Cua Driver verification failed" }
           Copy-Item -Force -LiteralPath "${driver}.provenance.json" -Destination (Join-Path $evidence 'driver-provenance.json')
           $snapshot = Join-Path $env:RUNNER_TEMP 'tools-windows-v0.31.0.captured.json'
@@ -465,6 +913,16 @@ jobs:
             desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe
             desktop/src-tauri/binaries/cua-driver-${{ matrix.target }}.exe.provenance.json
           key: ${{ steps.windows-cua-driver-cache.outputs.cache-primary-key }}
+
+      - name: Save Windows Cua Driver security-test Rust cache
+        if: runner.os == 'Windows' && !inputs.release_tag && env.DESKTOP_CACHE_WARMUP == 'true' && steps.windows-cua-driver-test-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cua-driver-test-target/debug/.fingerprint
+            ${{ runner.temp }}/cua-driver-test-target/debug/build
+            ${{ runner.temp }}/cua-driver-test-target/debug/deps
+          key: ${{ steps.windows-cua-driver-test-cache.outputs.cache-primary-key }}
 
       # Seal generated inputs while they still describe the verified driver and
       # Runtime, before running the shell build or any of its Cargo build scripts.
@@ -500,6 +958,7 @@ jobs:
           --bundles "${{ env.DESKTOP_BUNDLE }}"
           --features bundled-runtime
           --config tauri.release.conf.json
+          --config "${{ runner.temp }}/tauri-prebuilt-ui.conf.json"
           -- --locked
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -513,7 +972,7 @@ jobs:
       - name: Compile Windows shell without NSIS
         if: env.INNER_SIGNING == 'true'
         working-directory: desktop
-        run: npm run tauri -- build --no-bundle --features bundled-runtime --config tauri.release.conf.json -- --locked
+        run: npm run tauri -- build --no-bundle --features bundled-runtime --config tauri.release.conf.json --config "${{ runner.temp }}/tauri-prebuilt-ui.conf.json" -- --locked
 
       - name: Bind Windows payloads to this build attempt
         if: env.INNER_SIGNING == 'true'

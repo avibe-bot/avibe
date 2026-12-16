@@ -557,6 +557,7 @@ def test_asr_routes_monkeypatch_seams_work_via_ui_server(monkeypatch):
         "vibe.ui_agents_bots_routes",
         "vibe.ui_web_push_routes",
         "vibe.ui_asr_routes",
+        "vibe.ui_chat_open_routes",
         "vibe.ui_media_preview_routes",
     ],
 )

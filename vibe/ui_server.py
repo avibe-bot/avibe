@@ -118,6 +118,7 @@ from vibe.ui_workspace_routes import (
 )
 from vibe.ui_agents_bots_routes import register_agents_bots_routes
 from vibe.ui_asr_routes import register_asr_routes
+from vibe.ui_chat_open_routes import register_chat_open_routes
 from vibe.ui_media_preview_routes import register_media_preview_routes
 from vibe.ui_backend_routes import register_backend_routes
 from vibe.ui_web_push_routes import (
@@ -270,6 +271,7 @@ register_backend_routes(app)
 register_agents_bots_routes(app)
 register_web_push_routes(app)
 register_asr_routes(app)
+register_chat_open_routes(app)
 register_media_preview_routes(app)
 
 
@@ -8922,6 +8924,11 @@ def direct_rendezvous():
     rendezvous_state.log_startup(payload.get("startup"))
     rendezvous_state.log_handovers(payload.get("handovers"))
     rendezvous_state.log_slow_store_removals(payload.get("slow_store_removals_ms"))
+    if "returns" in payload:
+        try:
+            rendezvous_state.log_returns(payload["returns"])
+        except Exception:
+            pass  # A failed diagnostic must not cost the client its offer.
     response = jsonify(result)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -12218,7 +12225,7 @@ async def sessions_bootstrap(session_id: str):
         turn_body, controller_available = None, None
     authorization_context = getattr(g, "authorization_context", None)
     payload["turn_state"] = _session_runtime_projection(
-        turn_body, pending_input_count=len(payload["queued"]),
+        turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
         shared_bot=bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id)),
     )
@@ -14046,6 +14053,8 @@ async def sessions_messages_create(session_id: str):
     # A quick-reply click tags the row with the agent message it answers.
     quick_reply_for = (payload.get("metadata") or {}).get("quick_reply_for")
     answer_action = bool(quick_reply_for or payload.get("in_reply_to"))
+    # Send again on an unconfirmed message is not a composer submit: what the person is typing stays.
+    keep_draft = payload.get("keep_draft") is True
     message_kind = workbench_message_kind(payload, quick_reply_for)
     if retry_for:
         message_kind = "quick_reply"
@@ -14322,13 +14331,13 @@ async def sessions_messages_create(session_id: str):
                 row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
-            if not answer_action and not retry_for:
+            if not (answer_action or retry_for or keep_draft):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id)
             workbench_sessions_service.touch_session(conn, session_id)
         result = message_deliveries.public_delivery_payload(row)
         result["draft"] = _session_draft_payload(draft)
-        result["draft_advanced"] = not bool(answer_action or retry_for)
+        result["draft_advanced"] = not bool(answer_action or retry_for or keep_draft)
         return result
 
     # Reserve the row FIRST (pending), then decide by the dispatch outcome.
@@ -14653,15 +14662,39 @@ def sessions_mark_read(session_id: str):
 
     engine = _projects_engine()
     try:
-        with engine.begin() as conn:
+        with engine.connect() as conn:
+            # Validate session access and check whether mark_session_read would
+            # actually update any row on a read-only snapshot first. When 0 rows
+            # match (e.g. focusing an already-read chat), compute the response
+            # in this same snapshot and skip acquiring a SQLite write lock.
+            conn.exec_driver_sql("BEGIN")
             session = workbench_sessions_service.get_session(
                 conn,
                 session_id,
                 authorization_context=authorization_context,
                 bot_conversation=True,
             )
+            has_unread = messages_service.has_unread_for_mark_read(
+                conn, session_id, until_message_id=until_message_id
+            )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
+            if not has_unread:
+                unread_counts, unread_by_session = messages_service.unread_summary(
+                    conn,
+                    platform="avibe",
+                    scope_ids=accessible_scope_ids,
+                    include_visible_bots=authorization_context.can_read_instance,
+                    hidden_session_ids=hidden_session_ids,
+                )
+                bots = current_bot_session_ids(conn)
+    except LookupError as err:
+        return jsonify({"error": str(err)}), 404
+
+    updated = 0
+    before_target: dict[str, int] = {}
+    if has_unread:
+        with engine.begin() as conn:
             # Only this Session's badge can change. Count it on the same
             # reader/platform projection, not from UPDATE rowcount (which
             # includes other platforms and non-badge agent messages).
@@ -14673,42 +14706,34 @@ def sessions_mark_read(session_id: str):
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
             )
-    except LookupError as err:
-        return jsonify({"error": str(err)}), 404
 
-    # Commit mark_session_read above before reading aggregate unread counts so
-    # SQLite's write lock is released immediately instead of being held across
-    # post-update unread_counts / unread_counts_by_session queries.
-    with engine.connect() as conn:
-        # Keep unread_counts, unread_by_session, and bot classification on one
-        # consistent SQLite read snapshot without acquiring a write lock.
-        conn.exec_driver_sql("BEGIN")
-        unread_counts = messages_service.unread_counts(
-            conn,
-            platform="avibe",
-            scope_ids=accessible_scope_ids,
-            hidden_session_ids=hidden_session_ids,
-        )
-        unread_by_session = messages_service.unread_counts_by_session(
-            conn,
-            platform="avibe",
-            scope_ids=accessible_scope_ids,
-            include_visible_bots=authorization_context.can_read_instance,
-            hidden_session_ids=hidden_session_ids,
-        )
-        bots = current_bot_session_ids(conn)
+        # Commit mark_session_read above before reading aggregate unread counts so
+        # SQLite's write lock is released immediately instead of being held across
+        # the post-update unread_summary query.
+        with engine.connect() as conn:
+            # Keep unread_counts, unread_by_session, and bot classification on one
+            # consistent SQLite read snapshot without acquiring a write lock.
+            conn.exec_driver_sql("BEGIN")
+            unread_counts, unread_by_session = messages_service.unread_summary(
+                conn,
+                platform="avibe",
+                scope_ids=accessible_scope_ids,
+                include_visible_bots=authorization_context.can_read_instance,
+                hidden_session_ids=hidden_session_ids,
+            )
+            bots = current_bot_session_ids(conn)
     preferences = get_notification_preferences(user_key)
     unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
-    previous = dict(unread_by_session)
-    previous[session_id] = before_target.get(session_id, 0)
-    previous_badge_total = notification_badge_total(
-        split_unread_counts(previous, bot_session_ids=bots), preferences,
-    )
     current_badge_total = notification_badge_total(
         unread_by_category,
         preferences,
     )
     if updated:
+        previous = dict(unread_by_session)
+        previous[session_id] = before_target.get(session_id, 0)
+        previous_badge_total = notification_badge_total(
+            split_unread_counts(previous, bot_session_ids=bots), preferences,
+        )
         broker.publish(
             "inbox.unread.changed",
             {
@@ -14775,8 +14800,10 @@ async def sessions_turn_state(session_id: str):
     shared_bot = bool(authority and not authority.is_instance_owner and _is_bot_session(session_id))
     own_pending = None
     if shared_bot:
-        with _projects_engine().connect() as conn:
-            own_pending = len(_web_conversation_queue(conn, session_id, authority)) if authority.can_chat else 0
+        own_pending = 0
+        if authority.can_chat:
+            rows = await _session_db(_projects_engine().connect, _web_conversation_queue, session_id, authority)
+            own_pending = _web_pending_input_count(rows)
     projection = _session_runtime_projection(
         body,
         authorization_context=authority,
@@ -14802,6 +14829,10 @@ def _queue_item_for_context(conn, session_id, row, context) -> bool:
                 and visible_bot_session_agent_id(conn, session_id) is not None)
 
 
+def _web_pending_input_count(queued: list[dict]) -> int:
+    return sum(not row.get("unconfirmed") for row in queued)
+
+
 def _web_conversation_queue(conn, session_id, context) -> list[dict]:
     from storage import message_deliveries
 
@@ -14822,7 +14853,7 @@ def sessions_queue_list(session_id: str):
 
 @app.route("/api/sessions/<session_id>/queue/<message_id>", methods=["DELETE"])
 def sessions_queue_remove(session_id: str, message_id: str):
-    """Drop one queued message (the per-item delete in the queue strip)."""
+    """Drop a queued message or dismiss an unconfirmed input."""
     from storage import message_deliveries
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
@@ -14833,9 +14864,12 @@ def sessions_queue_remove(session_id: str, message_id: str):
         reserve_write_lock(conn)
         context = getattr(g, "authorization_context", None)
         row = message_deliveries.get_delivery(conn, message_id)
-        if row is not None and not _queue_item_for_context(conn, session_id, row, context):
+        if not _queue_item_for_context(conn, session_id, row, context):
             return jsonify({"removed": False})
-        removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
+        if row["state"] == "retired":
+            removed = message_deliveries.dismiss_unconfirmed_steer(conn, row)
+        else:
+            removed = message_deliveries.retire_queued_with_run(conn, session_id, message_id)
     if removed:
         broker.publish("queue.updated", {"session_id": session_id})
     return jsonify({"removed": bool(removed)})

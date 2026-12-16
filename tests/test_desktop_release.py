@@ -1867,7 +1867,7 @@ def test_signpath_test_signing_is_a_dispatch_only_isolated_lane():
     package_triggers = package.get("on", package.get(True))
     assert "signpath_test" not in package_triggers["workflow_dispatch"]["inputs"]
     assert "signpath_test" not in package_triggers["workflow_call"]["inputs"]
-    assert set(package["jobs"]) == {"package", "unsigned-acceptance"}
+    assert set(package["jobs"]) == {"build-workbench", "package", "unsigned-acceptance"}
     assert "signpath" not in package["jobs"]["package"]["if"]
 
     test_workflow = workflow("desktop-signpath-test.yml")
@@ -2086,3 +2086,307 @@ def test_release_notes_start_at_the_previous_release_not_a_runtime_tag(tmp_path,
                             env={**os.environ, "GITHUB_OUTPUT": str(output), "TAG": "gh-v3.0.6rc2"}, timeout=10)
     assert result.returncode == 0, result.stderr
     assert output.read_text().splitlines() == [f"prev={previous}"]
+
+
+def test_shared_workbench_ui_job_boundary_and_wiring():
+    """Shared UI builds once on Linux with read-only permissions and exact-ID SHA-256 verification."""
+    document = workflow("desktop-package.yml")
+    jobs = document["jobs"]
+    ui_job = jobs["build-workbench"]
+    pkg_job = jobs["package"]
+
+    assert ui_job["runs-on"] == "ubuntu-latest"
+    assert ui_job["permissions"] == {"contents": "read"}
+    assert "environment" not in ui_job
+    assert secret_references(ui_job) == set()
+    assert ui_job["if"] == pkg_job["if"] == "${{ !startsWith(github.ref, 'refs/heads/acceptance/') }}"
+    assert ui_job["outputs"] == {
+        "artifact_id": "${{ steps.upload_ui.outputs.artifact-id }}",
+        "archive_name": "${{ steps.pack_ui.outputs.archive_name }}",
+        "bundle_sha256": "${{ steps.pack_ui.outputs.bundle_sha256 }}",
+        "manifest_sha256": "${{ steps.pack_ui.outputs.manifest_sha256 }}",
+        "source_sha": "${{ steps.pack_ui.outputs.source_sha }}",
+    }
+
+    ui_steps = ui_job["steps"]
+    assert ui_steps[0]["uses"].startswith("actions/checkout@")
+    assert ui_steps[0]["with"]["ref"] == "${{ inputs.source_sha || github.sha }}"
+    assert ui_steps[0]["with"]["persist-credentials"] is False
+    assert ui_steps[1]["uses"].startswith("actions/setup-python@")
+    assert ui_steps[1]["with"]["python-version"] == "3.12"
+    ui_node = next(item for item in ui_steps if str(item.get("uses", "")).startswith("actions/setup-node@"))
+    assert ui_node["with"]["node-version"] == "22.23.4"
+    assert set(ui_node["with"]["cache-dependency-path"].split()) == {
+        "ui/package-lock.json",
+        "desktop/package-lock.json",
+    }
+    upload = next(item for item in ui_steps if item.get("id") == "upload_ui")
+    assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"])
+    assert "name" not in upload["with"]
+    assert upload["with"]["path"] == "${{ runner.temp }}/desktop-ui-bundle/${{ steps.pack_ui.outputs.archive_name }}"
+    assert upload["with"]["archive"] is False
+    assert upload["with"]["retention-days"] == 1
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert not any("continue-on-error" in item for item in ui_steps)
+
+    # Package targets wait on build-workbench, download by exact artifact ID, verify before Runtime/Tauri,
+    # and never rebuild ui/ or run Tauri's beforeBuildCommand.
+    assert pkg_job["needs"] == ["build-workbench"]
+    pkg_steps = pkg_job["steps"]
+    pkg_node = next(item for item in pkg_steps if str(item.get("uses", "")).startswith("actions/setup-node@"))
+    assert pkg_node["with"]["cache-dependency-path"] == "desktop/package-lock.json"
+    download = step("Download shared UI bundle")
+    assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", download["uses"])
+    assert download["with"] == {
+        "artifact-ids": "${{ needs.build-workbench.outputs.artifact_id || 'missing-id' }}",
+        "path": "${{ runner.temp }}/desktop-ui-bundle",
+        "skip-decompress": True,
+        "digest-mismatch": "error",
+    }
+    unpack = step("Verify and unpack shared UI bundle")
+    install_cli = step("Install locked Tauri CLI")
+    assert install_cli["working-directory"] == "desktop"
+    assert install_cli["run"] == "npm ci --ignore-scripts"
+    assert not any(item.get("name") in {"Build Workbench", "Build bootstrap UI"} for item in pkg_steps)
+    assert (
+        pkg_steps.index(download)
+        < pkg_steps.index(unpack)
+        < pkg_steps.index(install_cli)
+        < pkg_steps.index(step("Build verified private Runtime"))
+    )
+    for tauri_step_name in ("Build self-contained installer", "Compile Windows shell without NSIS"):
+        run_text = step(tauri_step_name)["run"]
+        assert "--config tauri.release.conf.json" in run_text
+        assert '--config "${{ runner.temp }}/tauri-prebuilt-ui.conf.json"' in run_text
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        None,
+        "archive-digest",
+        "manifest-digest",
+        "source-sha",
+        "symlink-member",
+        "path-traversal",
+        "unexpected-path",
+        "case-collision",
+        "file-content",
+        "extra-unlisted",
+        "missing-listed",
+        "duplicate-incoming",
+        "wrong-archive-name",
+        "producer-symlink",
+    ],
+)
+def test_shared_ui_bundle_pack_and_unpack_round_trip_and_rejects_tampering(tmp_path, mutation):
+    """Execute the real workflow pack/unpack scripts and prove fail-closed rejection on tampering."""
+    import gzip
+    import io
+    import tarfile
+
+    pack_script = step("Pack and seal shared UI bundle", job="build-workbench")["run"]
+    unpack_script = step("Verify and unpack shared UI bundle", job="package")["run"]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-qm", "ui fixture")
+    head_sha = git(repo, "rev-parse", "HEAD")
+
+    (repo / "ui/dist/assets").mkdir(parents=True)
+    (repo / "ui/dist/index.html").write_text("<html>workbench</html>\n", encoding="utf-8")
+    (repo / "ui/dist/assets/app.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (repo / "ui/dist/assets/app.js.br").write_bytes(b"\x01\x02\x03brotli")
+    (repo / "desktop/account").mkdir(parents=True)
+    (repo / "desktop/account/index.html").write_text("<html>src</html>\n", encoding="utf-8")
+    (repo / "desktop/dist/account").mkdir(parents=True)
+    (repo / "desktop/dist/index.html").write_text("<html>bootstrap</html>\n", encoding="utf-8")
+    (repo / "desktop/dist/account/index.html").write_text("<html>account</html>\n", encoding="utf-8")
+
+    if mutation == "producer-symlink":
+        (repo / "ui/dist/evil-link").symlink_to(repo / "ui/dist/index.html")
+
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    (binaries / "python").symlink_to(sys.executable)
+    base_env = {**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"}
+
+    pack_temp = tmp_path / "pack-temp"
+    pack_temp.mkdir()
+    pack_out = tmp_path / "pack-output"
+    pack_result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", pack_script],
+        cwd=repo,
+        env={
+            **base_env,
+            "RUNNER_TEMP": str(pack_temp),
+            "GITHUB_OUTPUT": str(pack_out),
+            "INPUT_SOURCE_SHA": head_sha,
+            "TARGETS_INPUT": '["aarch64-apple-darwin"]',
+            "RUN_ATTEMPT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if mutation == "producer-symlink":
+        assert pack_result.returncode != 0
+        assert "non-regular" in pack_result.stderr or "symlink" in pack_result.stderr
+        return
+
+    assert pack_result.returncode == 0, pack_result.stderr
+    outputs = dict(line.split("=", 1) for line in pack_out.read_text(encoding="utf-8").splitlines())
+    assert outputs["source_sha"] == head_sha
+    assert re.fullmatch(r"[0-9a-f]{64}", outputs["bundle_sha256"])
+    assert re.fullmatch(r"[0-9a-f]{64}", outputs["manifest_sha256"])
+    assert re.fullmatch(r"desktop-workbench-ui-[0-9a-f]{12}-[0-9a-f]{8}\.tar\.gz", outputs["archive_name"])
+
+    # Distinct archive basenames prevent 409 collisions across parallel macOS/Windows workflow calls.
+    pack_out_2 = tmp_path / "pack-output-2"
+    pack_result_2 = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", pack_script],
+        cwd=repo,
+        env={
+            **base_env,
+            "RUNNER_TEMP": str(pack_temp),
+            "GITHUB_OUTPUT": str(pack_out_2),
+            "INPUT_SOURCE_SHA": head_sha,
+            "TARGETS_INPUT": '["x86_64-pc-windows-msvc"]',
+            "RUN_ATTEMPT": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert pack_result_2.returncode == 0, pack_result_2.stderr
+    outputs_2 = dict(line.split("=", 1) for line in pack_out_2.read_text(encoding="utf-8").splitlines())
+    assert outputs_2["archive_name"] != outputs["archive_name"]
+
+    # Prepare clean consumer checkout with no dist/ directories.
+    consumer = tmp_path / "consumer"
+    shutil.copytree(repo, consumer)
+    shutil.rmtree(consumer / "ui/dist")
+    shutil.rmtree(consumer / "desktop/dist")
+
+    unpack_temp = tmp_path / "unpack-temp"
+    incoming = unpack_temp / "desktop-ui-bundle"
+    incoming.mkdir(parents=True)
+    archive = incoming / outputs["archive_name"]
+    shutil.copyfile(pack_temp / "desktop-ui-bundle" / outputs["archive_name"], archive)
+
+    expected_source_sha = outputs["source_sha"]
+    expected_bundle_sha = outputs["bundle_sha256"]
+    expected_manifest_sha = outputs["manifest_sha256"]
+
+    def repack(entries: list[tuple[tarfile.TarInfo, bytes | None]]) -> tuple[str, str]:
+        buf = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=3, mtime=0) as gz_out:
+            with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                for info, payload in entries:
+                    if payload is None:
+                        tar.addfile(info)
+                    else:
+                        info.size = len(payload)
+                        tar.addfile(info, io.BytesIO(payload))
+        raw = buf.getvalue()
+        archive.write_bytes(raw)
+        manifest_bytes = next(p for i, p in entries if i.name == "manifest.json")
+        return hashlib.sha256(raw).hexdigest(), hashlib.sha256(manifest_bytes).hexdigest()
+
+    def load_entries() -> list[tuple[tarfile.TarInfo, bytes]]:
+        loaded = []
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                loaded.append((member, tar.extractfile(member).read()))
+        return loaded
+
+    if mutation == "archive-digest":
+        data = bytearray(archive.read_bytes())
+        data[-1] ^= 1
+        archive.write_bytes(data)
+    elif mutation == "manifest-digest":
+        entries = load_entries()
+        manifest = json.loads(entries[0][1])
+        manifest["source_sha"] = "0" * 40
+        entries[0] = (entries[0][0], json.dumps(manifest).encode("utf-8"))
+        expected_bundle_sha, _ = repack(entries)
+    elif mutation == "source-sha":
+        git(consumer, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--allow-empty", "-qm", "different head")
+    elif mutation == "symlink-member":
+        entries = load_entries()
+        sym = tarfile.TarInfo(name="ui/dist/link.js")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "/etc/passwd"
+        entries.append((sym, None))
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "path-traversal":
+        entries = load_entries()
+        bad = tarfile.TarInfo(name="ui/dist/../../evil.txt")
+        entries.append((bad, b"pwn"))
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "unexpected-path":
+        entries = load_entries()
+        bad = tarfile.TarInfo(name="scripts/evil.py")
+        entries.append((bad, b"pwn"))
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "case-collision":
+        entries = load_entries()
+        manifest = json.loads(entries[0][1])
+        extra_bytes = b"collide"
+        manifest["files"]["ui/dist/INDEX.HTML"] = {
+            "sha256": hashlib.sha256(extra_bytes).hexdigest(),
+            "size": len(extra_bytes),
+        }
+        entries[0] = (entries[0][0], json.dumps(manifest, sort_keys=True).encode("utf-8"))
+        entries.append((tarfile.TarInfo(name="ui/dist/INDEX.HTML"), extra_bytes))
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "file-content":
+        entries = load_entries()
+        idx = next(i for i, (info, _) in enumerate(entries) if info.name == "ui/dist/index.html")
+        orig = entries[idx][1]
+        entries[idx] = (entries[idx][0], b"X" + orig[1:])
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "extra-unlisted":
+        entries = load_entries()
+        entries.append((tarfile.TarInfo(name="ui/dist/extra.js"), b"surprise"))
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "missing-listed":
+        entries = [item for item in load_entries() if item[0].name != "ui/dist/assets/app.js"]
+        expected_bundle_sha, expected_manifest_sha = repack(entries)
+    elif mutation == "duplicate-incoming":
+        (incoming / "second.tar.gz").write_bytes(b"extra")
+    elif mutation == "wrong-archive-name":
+        archive.rename(incoming / "desktop-workbench-ui-000000000000-00000000.tar.gz")
+
+    unpack_result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", unpack_script],
+        cwd=consumer,
+        env={
+            **base_env,
+            "RUNNER_TEMP": str(unpack_temp),
+            "INPUT_SOURCE_SHA": "" if mutation == "source-sha" else head_sha,
+            "EXPECTED_ARCHIVE_NAME": outputs["archive_name"],
+            "EXPECTED_SOURCE_SHA": expected_source_sha,
+            "EXPECTED_BUNDLE_SHA256": expected_bundle_sha,
+            "EXPECTED_MANIFEST_SHA256": expected_manifest_sha,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if mutation is None:
+        assert unpack_result.returncode == 0, unpack_result.stderr
+        assert (consumer / "ui/dist/index.html").read_text(encoding="utf-8") == "<html>workbench</html>\n"
+        assert (consumer / "ui/dist/assets/app.js.br").read_bytes() == b"\x01\x02\x03brotli"
+        assert (consumer / "desktop/dist/index.html").read_text(encoding="utf-8") == "<html>bootstrap</html>\n"
+        assert (consumer / "desktop/dist/account/index.html").read_text(encoding="utf-8") == "<html>account</html>\n"
+        prebuilt = json.loads((unpack_temp / "tauri-prebuilt-ui.conf.json").read_text(encoding="utf-8"))
+        assert prebuilt == {"build": {"beforeBuildCommand": None}}
+    else:
+        assert unpack_result.returncode != 0, f"Expected failure for {mutation}"
+        assert not (consumer / "ui/dist").exists()
+        assert not (consumer / "desktop/dist").exists()
+        assert not (unpack_temp / "tauri-prebuilt-ui.conf.json").exists()

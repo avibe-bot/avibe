@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -31,6 +33,7 @@ SOURCES_PATH = DESKTOP_DIR / "runtime-sources.json"
 DEFAULT_OUTPUT = DESKTOP_DIR / "src-tauri" / "resources" / "runtime"
 COPY_CHUNK = 1024 * 1024
 create_runtime_zip = run_path(str(Path(__file__).with_name("runtime_zip.py")))["create_runtime_zip"]
+retry_urlopen = run_path(str(REPO_ROOT / "scripts" / "release_asset_download.py"))["retry_urlopen"]
 CLI_BIN_DIR = "bin"  # Also prepended by RuntimeCommand::private in launcher.rs.
 
 # Everything the probe Runtime records about its own startup, relative to the
@@ -61,8 +64,81 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+class _BuildCancelled(RuntimeError):
+    """Internal signal used to stop background build workers after a sibling failure."""
+
+
 def run(command: list[str], *, cwd: Path = REPO_ROOT, env: dict[str, str] | None = None) -> None:
     subprocess.run(command, cwd=cwd, env=env, check=True)
+
+
+def _terminate_process(process: subprocess.Popen[Any]) -> None:
+    """Terminate a cancellable worker subprocess and its children before reaping it."""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        process.wait()
+
+
+def _run_cancellable(
+    command: list[str],
+    *,
+    cwd: Path = REPO_ROOT,
+    env: dict[str, str] | None = None,
+    cancel_event: threading.Event,
+) -> None:
+    """Run a command in its own process group so sibling failure can stop it cleanly."""
+    if cancel_event.is_set():
+        raise _BuildCancelled("Background runtime build step cancelled")
+    popen_kwargs: dict[str, Any] = {"cwd": cwd, "env": env}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    process = subprocess.Popen(command, **popen_kwargs)
+    try:
+        while True:
+            if cancel_event.is_set():
+                _terminate_process(process)
+                raise _BuildCancelled("Background runtime build step cancelled")
+            try:
+                returncode = process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                continue
+            if returncode != 0:
+                raise subprocess.CalledProcessError(returncode, command)
+            return
+    except BaseException:
+        if process.poll() is None:
+            _terminate_process(process)
+        raise
 
 
 def rename_payload(
@@ -118,7 +194,6 @@ def download(source: dict[str, str], cache_dir: Path) -> Path:
             partial.unlink(missing_ok=True)
             raise
 
-    retry_urlopen = run_path(str(REPO_ROOT / "scripts" / "release_asset_download.py"))["retry_urlopen"]
     retry_urlopen(request, write_stream, timeout=120)
     if sha256(partial) != expected:
         partial.unlink(missing_ok=True)
@@ -416,6 +491,42 @@ def install_node_toolchain(
         raise SystemExit("Private npm entrypoint returned an unexpected version")
 
 
+def prepare_node_toolchain(
+    target_config: dict[str, Any],
+    node_source: dict[str, str],
+    cache_dir: Path,
+    work_dir: Path,
+    expected_npm_version: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Download, extract, validate, and stage Node.js + npm outside the Runtime payload."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise _BuildCancelled("Node toolchain preparation cancelled")
+    node_archive = download(node_source, cache_dir)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _BuildCancelled("Node toolchain preparation cancelled")
+    staged = work_dir / "node-staged"
+    staged.mkdir()
+    install_node_toolchain(
+        target_config,
+        node_archive,
+        staged,
+        work_dir,
+        expected_npm_version,
+    )
+    return staged
+
+
+def stage_node_toolchain(staged: Path, payload: Path) -> None:
+    """Move a verified staged Node.js + npm tree into the Runtime payload."""
+    rename_payload(staged / "tools", payload / "tools")
+    licenses = payload / "licenses"
+    licenses.mkdir(exist_ok=True)
+    for item in sorted((staged / "licenses").iterdir()):
+        os.replace(item, licenses / item.name)
+
+
 def _validate_npm_links(npm_source: Path) -> None:
     """Allow only npm's contained file links, which copytree dereferences."""
 
@@ -485,19 +596,25 @@ def _voice_codec_verified(library: Path, *, arch: str, minimum: str, version: st
         raise SystemExit(f"Voice codec did not load and report {version}")
 
 
-def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], cache_dir: Path,
-                        payload: Path, work_dir: Path) -> None:
-    """Build libopus from the pinned Xiph source into the Runtime (macOS only).
-
-    It is signed with the rest of the tree, so the hardened-runtime Python's library validation
-    accepts it; the host checks that signature (whole file, same signer as its interpreter) before
-    every load, since library validation alone does not catch altered pages at load time.
-    """
+def compile_voice_codec(
+    target_config: dict[str, Any],
+    source: dict[str, str],
+    cache_dir: Path,
+    work_dir: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[Path, Path] | None:
+    """Build libopus from the pinned Xiph source into an isolated prefix (macOS only)."""
     if target_config["os"] != "macos":
-        return
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        raise _BuildCancelled("Voice codec build cancelled")
     arch = {"aarch64": "arm64", "x86_64": "x86_64"}[target_config["arch"]]
     minimum = target_config["voice_codec_minimum_macos"]
-    tree = extract_source(download(source, cache_dir), work_dir / "voice-codec-source")
+    archive = download(source, cache_dir)
+    if cancel_event is not None and cancel_event.is_set():
+        raise _BuildCancelled("Voice codec build cancelled")
+    tree = extract_source(archive, work_dir / "voice-codec-source")
     # A binary build must be redistributed with its licence and the patent notices in COPYING.
     # Checked before anything is built, so nothing can enter the bundle without it.
     copying = tree / "COPYING"
@@ -505,14 +622,43 @@ def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], c
         raise SystemExit("Opus source has no COPYING; refusing to ship the library without its licence")
     prefix = work_dir / "voice-codec-prefix"
     env = _voice_codec_build_env(arch, minimum)
-    run(["./configure", f"--host={arch.replace('arm64', 'aarch64')}-apple-darwin", "--disable-static",
-         "--enable-shared", "--disable-doc", "--disable-extra-programs", f"--prefix={prefix}"], cwd=tree, env=env)
-    run(["make", f"-j{os.cpu_count() or 2}"], cwd=tree, env=env)
-    run(["make", "install"], cwd=tree, env=env)
+
+    def run_step(command: list[str]) -> None:
+        if cancel_event is not None:
+            _run_cancellable(command, cwd=tree, env=env, cancel_event=cancel_event)
+        else:
+            run(command, cwd=tree, env=env)
+
+    run_step(
+        [
+            "./configure",
+            f"--host={arch.replace('arm64', 'aarch64')}-apple-darwin",
+            "--disable-static",
+            "--enable-shared",
+            "--disable-doc",
+            "--disable-extra-programs",
+            f"--prefix={prefix}",
+        ]
+    )
+    run_step(["make", f"-j{os.cpu_count() or 2}"])
+    run_step(["make", "install"])
+    return prefix / "lib" / "libopus.0.dylib", copying
+
+
+def stage_voice_codec(
+    target_config: dict[str, Any],
+    source: dict[str, str],
+    built: tuple[Path, Path],
+    payload: Path,
+) -> None:
+    """Normalize, ad-hoc sign, verify, and place the built libopus into the Runtime."""
+    built_library, copying = built
+    arch = {"aarch64": "arm64", "x86_64": "x86_64"}[target_config["arch"]]
+    minimum = target_config["voice_codec_minimum_macos"]
     destination = payload.joinpath(*VOICE_CODEC_DIR.parts)
     destination.mkdir(parents=True, exist_ok=True)
     library = destination / "libopus.dylib"
-    shutil.copyfile(prefix / "lib" / "libopus.0.dylib", library)
+    shutil.copyfile(built_library, library)
     # libtool appends its own prefix-qualified install name after LDFLAGS. Normalize the copied
     # library before the verifier reads it and before any signature is applied.
     run(["install_name_tool", "-id", _VOICE_CODEC_INSTALL_NAME, str(library)])
@@ -523,6 +669,19 @@ def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], c
     licenses = payload / "licenses"
     licenses.mkdir(exist_ok=True)
     shutil.copy2(copying, licenses / "opus-COPYING")
+
+
+def install_voice_codec(target_config: dict[str, Any], source: dict[str, str], cache_dir: Path,
+                        payload: Path, work_dir: Path) -> None:
+    """Build libopus from the pinned Xiph source into the Runtime (macOS only).
+
+    It is signed with the rest of the tree, so the hardened-runtime Python's library validation
+    accepts it; the host checks that signature (whole file, same signer as its interpreter) before
+    every load, since library validation alone does not catch altered pages at load time.
+    """
+    built = compile_voice_codec(target_config, source, cache_dir, work_dir)
+    if built is not None:
+        stage_voice_codec(target_config, source, built, payload)
 
 
 def record_voice_codec(payload: Path, version: str) -> None:
@@ -1039,8 +1198,6 @@ def main() -> int:
         raise SystemExit(f"Unsupported target: {args.target}") from None
 
     args.cache.mkdir(parents=True, exist_ok=True)
-    python_archive = download(target_config["python"], args.cache)
-    node_archive = download(target_config["node"], args.cache)
 
     work_parent = DESKTOP_DIR / "target"
     work_parent.mkdir(exist_ok=True)
@@ -1054,46 +1211,97 @@ def main() -> int:
     ) as temporary:
         work_dir = Path(temporary)
         payload = work_dir / "payload"
-        python_root = extract_source(python_archive, payload)
-        if python_root.name != "python":
-            raise SystemExit(f"Unexpected Python archive root: {python_root.name}")
-        private_python = payload / target_config["python_entrypoint"]
-        staged_manifest = os.environ.get("AVIBE_DESKTOP_SHOW_MANIFEST")
-        if staged_manifest is not None:
-            expected_manifest = Path(staged_manifest)
-        else:
-            # Untagged local builds follow the ordinary local wheel's stable-release policy.
-            expected_manifest = work_dir / "show-runtime-manifest.json"
-            run([sys.executable, str(REPO_ROOT / "scripts" / "prepare_local_show_runtime_manifest.py"),
-                 "--output", str(expected_manifest)])
-        wheel = build_wheel(work_dir, private_python, expected_manifest)
-        runtime_version = install_python_environment(
-            private_python,
-            wheel,
-            work_dir,
-            sources.get("sdist_build_allowlist", []),
-        )
-        verify_python_runtime_excludes_agent_backends(private_python, work_dir)
-        install_runtime_cli(target_config, payload)
-        install_node_toolchain(
-            target_config,
-            node_archive,
-            payload,
-            work_dir,
-            sources["npm_version"],
-        )
-        install_voice_codec(target_config, sources["voice_codec"], args.cache, payload, work_dir)
-        record_voice_codec(payload, sources["voice_codec"]["version"])
-        write_inventory(private_python, payload)
-        # The installed location differs from the build location and commonly
-        # contains spaces (Application Support / AppData). Probe that boundary
-        # before hashing the payload, so no install-time repair is necessary.
-        installed_payload = work_dir / "relocated runtime"
-        rename_payload(payload, installed_payload)
-        payload = installed_payload
-        prune_payload(payload)
-        private_python = payload / target_config["python_entrypoint"]
-        compile_payload(private_python, python_library(private_python, payload))
+        cancel_event = threading.Event()
+
+        def cancel_on_failure(future: concurrent.futures.Future[Any]) -> None:
+            if future.cancelled() or future.exception() is not None:
+                cancel_event.set()
+
+        # Overlap independent asset preparation (Node.js + npm staging and, on
+        # macOS, the libopus source build) with Python extraction, wheel build,
+        # dependency install, and bytecode compilation. Every background worker
+        # writes only to its own subdirectory of work_dir and joins before
+        # signing, probing, and archiving.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            node_future = pool.submit(
+                prepare_node_toolchain,
+                target_config,
+                target_config["node"],
+                args.cache,
+                work_dir,
+                sources["npm_version"],
+                cancel_event=cancel_event,
+            )
+            node_future.add_done_callback(cancel_on_failure)
+            voice_codec_future: concurrent.futures.Future[tuple[Path, Path] | None] | None = None
+            if target_config["os"] == "macos":
+                voice_codec_future = pool.submit(
+                    compile_voice_codec,
+                    target_config,
+                    sources["voice_codec"],
+                    args.cache,
+                    work_dir,
+                    cancel_event=cancel_event,
+                )
+                voice_codec_future.add_done_callback(cancel_on_failure)
+
+            try:
+                python_archive = download(target_config["python"], args.cache)
+                python_root = extract_source(python_archive, payload)
+                if python_root.name != "python":
+                    raise SystemExit(f"Unexpected Python archive root: {python_root.name}")
+                private_python = payload / target_config["python_entrypoint"]
+                staged_manifest = os.environ.get("AVIBE_DESKTOP_SHOW_MANIFEST")
+                if staged_manifest is not None:
+                    expected_manifest = Path(staged_manifest)
+                else:
+                    # Untagged local builds follow the ordinary local wheel's stable-release policy.
+                    expected_manifest = work_dir / "show-runtime-manifest.json"
+                    run(
+                        [
+                            sys.executable,
+                            str(REPO_ROOT / "scripts" / "prepare_local_show_runtime_manifest.py"),
+                            "--output",
+                            str(expected_manifest),
+                        ]
+                    )
+                wheel = build_wheel(work_dir, private_python, expected_manifest)
+                runtime_version = install_python_environment(
+                    private_python,
+                    wheel,
+                    work_dir,
+                    sources.get("sdist_build_allowlist", []),
+                )
+                verify_python_runtime_excludes_agent_backends(private_python, work_dir)
+                install_runtime_cli(target_config, payload)
+                try:
+                    staged_node = node_future.result()
+                except _BuildCancelled:
+                    if voice_codec_future is not None:
+                        voice_codec_future.result()
+                    raise
+                stage_node_toolchain(staged_node, payload)
+                write_inventory(private_python, payload)
+                # The installed location differs from the build location and commonly
+                # contains spaces (Application Support / AppData). Probe that boundary
+                # before hashing the payload, so no install-time repair is necessary.
+                installed_payload = work_dir / "relocated runtime"
+                rename_payload(payload, installed_payload)
+                payload = installed_payload
+                prune_payload(payload)
+                private_python = payload / target_config["python_entrypoint"]
+                if voice_codec_future is not None and voice_codec_future.done():
+                    # Surface an already-failed codec build before running compileall.
+                    voice_codec_future.result()
+                compile_payload(private_python, python_library(private_python, payload))
+                if voice_codec_future is not None:
+                    built_voice_codec = voice_codec_future.result()
+                    if built_voice_codec is not None:
+                        stage_voice_codec(target_config, sources["voice_codec"], built_voice_codec, payload)
+                        record_voice_codec(payload, sources["voice_codec"]["version"])
+            except BaseException:
+                cancel_event.set()
+                raise
         if args.codesign_identity:
             sign_payload(target_config, payload, args.codesign_identity, args.codesign_keychain)
         # Probe the tree as it ships, bytecode and signatures included, with no

@@ -627,6 +627,7 @@ def validate_first_pass_log_clean_failure(
 GATE_NOTICE = '[gate-notice] '
 GATE_NOTICE_LIMIT = 5
 GATE_NOTICE_CHARS = 4000
+SAME_ORIGIN_NOTICE = 'same-origin '
 
 
 def surface_gate_notices(log_path: Path, target: str) -> list[str]:
@@ -636,7 +637,9 @@ def surface_gate_notices(log_path: Path, target: str) -> list[str]:
     log's replay to the console stops after 2 s (`run_logged`), so a note a
     test prints on a pass is otherwise lost. The text after the marker is
     taken even when other output ran into the start of the line; at most
-    `GATE_NOTICE_LIMIT` per target, each cut to `GATE_NOTICE_CHARS`. Purely
+    `GATE_NOTICE_LIMIT` per target, each cut to `GATE_NOTICE_CHARS`. Keep
+    the same-origin trace (including its one possible process-loss retry)
+    even if earlier notes filled the budget. Purely
     informational: nothing here reaches the receipt or the verdict, and a log
     that cannot be read (missing, a directory, unreadable) yields no notes
     instead of failing the shard. The log is read a line at a time.
@@ -648,8 +651,16 @@ def surface_gate_notices(log_path: Path, target: str) -> list[str]:
                 at = line.find(GATE_NOTICE)
                 if at < 0:
                     continue
-                notes.append(line[at + len(GATE_NOTICE):].rstrip('\r\n')[:GATE_NOTICE_CHARS])
-                if len(notes) == GATE_NOTICE_LIMIT:
+                note = line[at + len(GATE_NOTICE):].rstrip('\r\n')[:GATE_NOTICE_CHARS]
+                if len(notes) < GATE_NOTICE_LIMIT:
+                    notes.append(note)
+                elif note.startswith(SAME_ORIGIN_NOTICE):
+                    for i in reversed(range(len(notes))):
+                        if not notes[i].startswith(SAME_ORIGIN_NOTICE):
+                            notes.pop(i)
+                            notes.append(note)
+                            break
+                if len(notes) == GATE_NOTICE_LIMIT and sum(n.startswith(SAME_ORIGIN_NOTICE) for n in notes) >= 2:
                     break
     except OSError:
         return []

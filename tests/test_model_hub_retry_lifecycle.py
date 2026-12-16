@@ -17,13 +17,14 @@ import pytest
 
 from config.v2_config import ModelHubConfig, ModelHubRouteConfig, ModelHubRouteHopConfig, ModelHubSourceStateConfig
 from core.handlers.model_hub.adapter import RawOutcomeKind
+from core.handlers.model_hub.provenance import render_turn_outcome_copy
 from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
 from core.handlers.model_hub.service import ModelHubError, ModelHubService
 from core.handlers.model_hub.stream_wire import ProtocolSSEState
 from core.handlers.model_hub import turn_gateway
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
-from modules.agents.model_hub import ModelHubRuntimeRouter, bind_launch
+from modules.agents.model_hub import ModelHubRuntimeRouter, bind_launch, refusal_fixed_in_models
 from tests.test_model_hub_l3 import _assert_valid, _canonicalize_fixed_test_routes, _outcome, _source
 from tests.test_model_hub_retry_policy import WIRE, clock_service, fail
 from vibe.model_hub_runtime import adapter as engine_adapter_module
@@ -411,6 +412,75 @@ def test_failure_persistence_error_keeps_temporary_admission_and_original_termin
             await service.resolve(backend=backend, model_id=models[backend], request={})
         assert [blocker.reason for blocker in terminal.value.blockers] == ["cooldown"]
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("code,detail,expected,expected_zh", [
+    ("rate_limit_error", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59h46m40s.",
+     "Team quota used up. Expected back Dec 18, 00:05.", "Team 额度已用完，预计 12 月 18 日 00:05 恢复。"),
+    ("rate_limit_error", "Individual quota reached. Resets in 59h99m40s.", "Team quota used up.", "Team 额度已用完。"),
+    ("usage_limit_reached", "private provider text", "Team quota used up. Expected back Dec 15, 13:18.",
+     "Team 额度已用完，预计 12 月 15 日 13:18 恢复。"),
+    ("insufficient_quota", "private provider text", "Team quota used up.", "Team 额度已用完。"),
+    ("rate_limit_error", "Too many requests. Resets in 59h46m40s.", RECOVERY_EXHAUSTED_MESSAGE, None),
+])
+async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, monkeypatch, code, detail, expected, expected_zh):
+    """MH-RETRY-COPY-001: the wire and the shared notice must not substitute backoff for a reset."""
+    monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
+    service, clock, models = configured_service(tmp_path, sources=[_source("src_quota0001", "Team")])
+    receipt = datetime(2026, 12, 15, 12, 18, 34).astimezone(timezone.utc)
+    clock.offset = (receipt - clock.now()).total_seconds()
+
+    class ReceiptClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.now()
+
+    monkeypatch.setattr(engine_client_module, "datetime", ReceiptClock)
+    calls = []
+
+    async def respond(request):
+        calls.append(await request.json())
+        error = {"type": code, "message": detail}
+        if code == "usage_limit_reached":
+            error["resets_in_seconds"] = 3600
+        return web.json_response({"error": error}, status=429, headers={"Retry-After": "600"})
+
+    async with loopback_engine(tmp_path, service, respond):
+        for _ in range(2):
+            async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+                async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
+                    ending = (await response.json())["error"]
+                    assert response.status == 400 and ending["code"] == RECOVERY_EXHAUSTED_CODE
+                    assert ending["message"] == expected
+                if expected_zh:
+                    projection = gateway.correlation.terminal_projection("turn_lifecycle", backend="codex")
+                    assert render_turn_outcome_copy(projection, "zh") == expected_zh
+                    assert render_turn_outcome_copy(projection, "en") == expected
+            clock.advance(10)
+    assert len(calls) == 1 and clock.delays == []
+    state = service.store.load().sources[0].state
+    assert state.retry_at == (receipt + timedelta(seconds=600)).isoformat()
+    assert state.detail_key.endswith("rate_limited" if code == "rate_limit_error" else "quota_exhausted")
+
+
+async def test_quota_wait_does_not_hide_an_interrupted_route(tmp_path):
+    """MH-RETRY-COPY-001: quota on a recoverable hop must not erase a sibling's Models action."""
+    blocked = _source("src_blocked01", "Backup")
+    blocked.state = ModelHubSourceStateConfig(
+        status="needs_action", detail_key="models.source.needs_action.credential_revoked",
+    )
+    primary = _source("src_primary01", "Primary")
+    refusal = _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="quota_exhausted", source_id=primary.id)
+    service, _, models = configured_service(tmp_path, sources=[primary, blocked], outcomes=[
+        replace(refusal, upstream_detail="private quota detail"),
+    ])
+    with pytest.raises(ModelHubError) as error:
+        await service.resolve_with_recovery(backend="codex", model_id=models["codex"], request={})
+    projection = error.value.turn_outcome
+    assert error.value.code == RECOVERY_EXHAUSTED_CODE and projection.supply_facts.supply_state == "interrupted"
+    assert refusal_fixed_in_models(outcome=projection)
+    text = render_turn_outcome_copy(projection, "en")
+    assert "Backup" in text and "private quota detail" not in text
 
 
 def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path):

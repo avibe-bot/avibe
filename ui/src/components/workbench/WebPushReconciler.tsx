@@ -1,11 +1,31 @@
-import { useCallback, useEffect, type FC } from 'react';
+import { useEffect, type FC } from 'react';
 
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useNotificationPreferences } from '@/context/NotificationPreferencesContext';
 import { hasNativeCapability } from '@/lib/native';
 import { onPageReactivated, readPageActivity } from '@/lib/pageActivity';
-import { reconcileWebPush, restoreWebPushAfterBinding } from '@/lib/webPush';
+import { useLatestRef } from '@/lib/useLatestRef';
+
+type WebPushModule = typeof import('@/lib/webPush');
+
+let loadedWebPush: WebPushModule | null = null;
+let webPushPromise: Promise<WebPushModule> | null = null;
+
+function loadWebPush(): Promise<WebPushModule> {
+  if (loadedWebPush) return Promise.resolve(loadedWebPush);
+  webPushPromise ??= import('@/lib/webPush').then(
+    (mod) => {
+      loadedWebPush = mod;
+      return mod;
+    },
+    (error) => {
+      webPushPromise = null;
+      throw error;
+    },
+  );
+  return webPushPromise;
+}
 
 /**
  * Keeps this device's notifications registered without Settings being open. In the App: its
@@ -18,19 +38,35 @@ export const WebPushReconciler: FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const { preferences, loaded } = useNotificationPreferences();
   const canReconcile = capabilities.can_read_instance && loaded && preferences.enabled;
-
-  const reconcile = useCallback(() => {
-    if (!canReconcile) return;
-    if (hasNativeCapability('push')) void reconcileWebPush(api);
-    else void restoreWebPushAfterBinding(api);
-  }, [api, canReconcile]);
+  const canReconcileRef = useLatestRef(canReconcile);
 
   useEffect(() => {
+    let active = true;
+    const reconcile = () => {
+      if (!active || !canReconcileRef.current) return;
+      const isNativePush = hasNativeCapability('push');
+      if (loadedWebPush) {
+        if (isNativePush) void loadedWebPush.reconcileWebPush(api);
+        else void loadedWebPush.restoreWebPushAfterBinding(api);
+        return;
+      }
+      void loadWebPush()
+        .then((mod) => {
+          if (!active || !canReconcileRef.current) return;
+          if (isNativePush) void mod.reconcileWebPush(api);
+          else void mod.restoreWebPushAfterBinding(api);
+        })
+        .catch(() => undefined);
+    };
     // The App reconciles whenever it loads. A browser page loaded in a background tab waits
     // until it is the one in front; coming to the front is a reactivation.
-    if (hasNativeCapability('push') || readPageActivity()) reconcile();
-    return onPageReactivated(reconcile);
-  }, [reconcile]);
+    if (canReconcile && (hasNativeCapability('push') || readPageActivity())) reconcile();
+    const stop = onPageReactivated(reconcile);
+    return () => {
+      active = false;
+      stop();
+    };
+  }, [api, canReconcile, canReconcileRef]);
 
   return null;
 };

@@ -887,6 +887,14 @@ def create_app(
         armed = watchdog.arm_warm_census(controller)
         return {"armed": armed, "controller_pid": os.getpid()}
 
+    @app.post("/internal/diagnostics/gc-census-now")
+    async def _sample_gc_census_now():
+        watchdog = getattr(controller, "_loop_watchdog", None)
+        if watchdog is None:
+            raise HTTPException(status_code=503, detail="watchdog_unavailable")
+        result = await asyncio.to_thread(watchdog.sample_census_now, controller)
+        return {"controller_pid": os.getpid(), **result}
+
     @app.post('/internal/device-owner-proof/refresh')
     async def _refresh_device_owner_proof():
         from storage.mobile_read_proof import refresh_service_proof
@@ -1591,42 +1599,70 @@ def create_app(
                 status_code=400,
                 content={"ok": False, "error": "session_id and user_message_id are required"},
             )
-        with get_cached_sqlite_engine().begin() as conn:
+        def _load_dispatch_delivery() -> tuple[
+            dict[str, Any] | None,
+            bool,
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+        ]:
+            from core.workbench_media import resolve_attachment_specs
             from storage.agent_session_rows import reserve_write_lock
 
-            reserve_write_lock(conn)
-            delivery = message_deliveries.get_delivery(conn, delivery_id)
-            archived = workbench_sessions_service.is_session_archived(conn, session_id)
-            if (
-                archived
-                and delivery is not None
-                and delivery["session_id"] == session_id
-                and delivery["state"] == "reserved"
-            ):
-                message_deliveries.retire_not_written(
-                    conn,
-                    session_id,
-                    delivery_id,
-                    reason="session_archived",
+            def _extract_payload(
+                conn: Any,
+                loaded_delivery: dict[str, Any] | None,
+                is_archived: bool,
+            ) -> tuple[dict[str, Any] | None, bool, dict[str, Any] | None, list[dict[str, Any]]]:
+                loaded_payload = (
+                    message_deliveries.delivery_payload(loaded_delivery)
+                    if loaded_delivery is not None and loaded_delivery["session_id"] == session_id
+                    else None
                 )
-                delivery = message_deliveries.get_delivery(conn, delivery_id)
-            delivery_payload = (
-                message_deliveries.delivery_payload(delivery)
-                if delivery is not None and delivery["session_id"] == session_id
-                else None
-            )
-            attachment_specs: list[dict[str, Any]] = []
-            if delivery_payload is not None:
-                from core.workbench_media import resolve_attachment_specs
-
-                attachment_specs = resolve_attachment_specs(
-                    conn,
-                    session_id=session_id,
-                    attachments=(delivery_payload.get("content") or {}).get(
-                        "attachments"
+                loaded_attachments: list[dict[str, Any]] = []
+                if not is_archived and loaded_payload is not None:
+                    loaded_attachments = resolve_attachment_specs(
+                        conn,
+                        session_id=session_id,
+                        attachments=(loaded_payload.get("content") or {}).get(
+                            "attachments"
+                        )
+                        or [],
                     )
-                    or [],
-                )
+                return loaded_delivery, is_archived, loaded_payload, loaded_attachments
+
+            engine = get_cached_sqlite_engine()
+            with engine.connect() as conn:
+                loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
+                is_archived = workbench_sessions_service.is_session_archived(conn, session_id)
+                if not (
+                    is_archived
+                    and loaded_delivery is not None
+                    and loaded_delivery["session_id"] == session_id
+                    and loaded_delivery["state"] == "reserved"
+                ):
+                    return _extract_payload(conn, loaded_delivery, is_archived)
+            with engine.begin() as conn:
+                reserve_write_lock(conn)
+                loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
+                is_archived = workbench_sessions_service.is_session_archived(conn, session_id)
+                if (
+                    is_archived
+                    and loaded_delivery is not None
+                    and loaded_delivery["session_id"] == session_id
+                    and loaded_delivery["state"] == "reserved"
+                ):
+                    message_deliveries.retire_not_written(
+                        conn,
+                        session_id,
+                        delivery_id,
+                        reason="session_archived",
+                    )
+                    loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
+                return _extract_payload(conn, loaded_delivery, is_archived)
+
+        delivery, archived, delivery_payload, attachment_specs = await _run_store_step(
+            _load_dispatch_delivery
+        )
         if archived or delivery is None or delivery["session_id"] != session_id:
             return JSONResponse(
                 status_code=409,
@@ -1707,8 +1743,11 @@ def create_app(
             text,
             delivery_intent=delivery_intent,
         )
-        with get_cached_sqlite_engine().connect() as conn:
-            settled = message_deliveries.get_delivery(conn, delivery_id)
+        def _read_settled_delivery() -> dict[str, Any] | None:
+            with get_cached_sqlite_engine().connect() as conn:
+                return message_deliveries.get_delivery(conn, delivery_id)
+
+        settled = await _run_store_step(_read_settled_delivery)
         if failure_retry and (settled or {}).get("state") == "retired":
             return JSONResponse(
                 status_code=409,

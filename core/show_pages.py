@@ -31,7 +31,11 @@ from core.show_runtime_failures import (
     ShowRuntimeFailureClass,
     ShowRuntimeRecoveryAction,
 )
-from storage.db import get_cached_sqlite_engine, create_sqlite_engine
+from storage.db import (
+    create_sqlite_engine,
+    get_cached_sqlite_engine,
+    is_migration_lock_held_by_current_thread,
+)
 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 from storage.models import agent_sessions, agents, scopes, show_page_access_entries, show_pages
 from storage.pagination import PageRequest, PageResult, page_sequence
@@ -789,7 +793,7 @@ class ShowPageStore:
                 from storage.migrations import run_migrations
 
                 run_migrations(self.db_path)
-        self._owns_engine = db_path is not None
+        self._owns_engine = is_migration_lock_held_by_current_thread(self.db_path)
         factory = create_sqlite_engine if self._owns_engine else get_cached_sqlite_engine
         self.engine = factory(self.db_path, read_only=read_only)
 

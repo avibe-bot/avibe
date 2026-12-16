@@ -844,6 +844,85 @@ def test_public_fault_and_route_fallback_counts_are_bounded_independent_receipts
                 assert ask(faults[:1], bad) == fault_lines[:1]
 
 
+_RETURN_ROW = {
+    "age_s": 42, "bg": "kept", "off_ms": 0, "bind_ms": 45, "on_ms": 46, "select_ms": 46,
+    "usable_ms": 355, "pref_ms": 356, "release_ms": 47, "reason": "bind", "old_public": 0,
+    "connect_ms": 52, "backend": "public", "first_ms": 355, "end_ms": 9200, "result": "direct",
+}
+_RETURN_LINE = (
+    "direct return age_s=42 bg=kept off_ms=0 bind_ms=45 on_ms=46 select_ms=46 usable_ms=355"
+    " pref_ms=356 release_ms=47 reason=bind old_public=0 connect_ms=52 backend=public first_ms=355"
+    " end_ms=9200 result=direct app=unknown client=ios"
+)
+
+
+@pytest.fixture
+def return_logs(monkeypatch, caplog):
+    # Keep even a failing case's diagnostic values out of public CI output.
+    messages = []
+    caplog.set_level("INFO", logger="vibe.direct_rendezvous")
+    monkeypatch.setattr(direct_rendezvous.logger, "handle", lambda record: messages.append(record.getMessage()))
+    return messages
+
+
+def test_returns_leave_the_offer_and_path_use_unchanged(instance, return_logs, monkeypatch):
+    config, rendezvous = instance
+    rendezvous.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))
+    client = _signed_in(config)
+    body = {**_body(), "path_use": [_path_use(client="ios")]}
+    baseline = _post(client, body).get_json()
+    assert not any(line.startswith("direct return") for line in return_logs)
+    path_use = [line for line in return_logs if " path_use " in line]
+    assert len(path_use) == 1
+    row = dict(_RETURN_ROW, client="ios", app="92.2", extra="ignored\nfield")
+    for batch, expected in (
+        ([row, dict(row, reason="pref\nforged"), _RETURN_ROW],
+         [_RETURN_LINE.replace("unknown", "92.2"), _RETURN_LINE, "direct return dropped=1"]),
+        (None, ["direct return dropped=1"]),
+        ([], []),
+        ([row] + [_RETURN_ROW] * 8, [_RETURN_LINE] * 8 + ["direct return dropped=1"]),
+        ([None] * 1000 + [row] * 8, [_RETURN_LINE.replace("unknown", "92.2")] * 8 + ["direct return dropped=99"]),
+    ):
+        return_logs.clear()
+        response = _post(client, {**body, "returns": batch})
+        assert response.status_code == 200 and response.get_json() == baseline
+        if [line for line in return_logs if " path_use " in line] != path_use:
+            pytest.fail("returns changed the sibling report")
+        if [line for line in return_logs if line.startswith("direct return")] != expected:
+            pytest.fail("unexpected return log shape or count")
+        assert not any("forged" in line or "ignored" in line for line in return_logs)
+
+    def failed_sink(entries):
+        raise OSError
+
+    monkeypatch.setattr(direct_rendezvous, "log_returns", failed_sink)
+    assert _post(client, {**body, "returns": [row]}).get_json() == baseline
+
+
+def test_returns_drop_only_invalid_slots_and_never_log_free_text(return_logs):
+    bad = [None, [], "text", 0, dict(_RETURN_ROW, old_public=2), dict(_RETURN_ROW, client="desktop")]
+    for key, value in _RETURN_ROW.items():
+        bad.append({k: v for k, v in _RETURN_ROW.items() if k != key})
+        invalid = (False, 1.0, "1", None) if type(value) is int else ([], {}, "forged\nline", "other")
+        bad.extend({**_RETURN_ROW, key: item} for item in invalid)
+    for invalid in bad:
+        return_logs.clear()
+        direct_rendezvous.log_returns([invalid, _RETURN_ROW])
+        if return_logs != [_RETURN_LINE, "direct return dropped=1"]:
+            pytest.fail("malformed slot was logged or suppressed a valid neighbor")
+
+
+def test_returns_bound_the_last_eight_slots_times_and_build(return_logs):
+    row = dict(_RETURN_ROW, age_s=999999, off_ms=-20, end_ms=10**60)
+    expected = _RETURN_LINE.replace("age_s=42", "age_s=86400").replace("off_ms=0", "off_ms=-1").replace(
+        "end_ms=9200", "end_ms=600000"
+    )
+    builds = [None, 12, "", "1" * 33, "١", "1\nforged", "text"]
+    direct_rendezvous.log_returns([_RETURN_ROW, None] + [dict(row, app=build) for build in builds])
+    if return_logs != [expected] * 7 + ["direct return dropped=2"]:
+        pytest.fail("unexpected time clamp, build fallback or prefix handling")
+
+
 def test_path_guard_batch_is_independent_of_path_use_and_the_offer(instance, caplog):
     config, rv = instance
     rv.publish(DirectEndpoint(INSTANCE_ENDPOINT, ("192.168.1.20:51234",)))

@@ -91,6 +91,8 @@ describe('upgradeStandardSecret orchestrator', () => {
       }),
       commitVaultStandardUpgrade: vi.fn().mockResolvedValue({
         ok: true,
+        wal_checkpoint_completed: true,
+        wal_cleanup_pending: false,
         verified_standard_removed: true,
         secret: { name: 'ACME_PROD', protection: 'protected', kind: 'static', tags: ['prod'], fields: ['password', 'totp'], field_types: { totp: 'totp' } },
       }),
@@ -101,6 +103,7 @@ describe('upgradeStandardSecret orchestrator', () => {
     if (outcome.ok) {
       expect(outcome.secret.protection).toBe('protected');
       expect(outcome.verifiedStandardRemoved).toBe(true);
+      expect(outcome.walCleanupPending).toBe(false);
     }
     expect(sandbox.authorizeStandardUpgrade).toHaveBeenCalledWith(
       { upgradeSessionId: session.upgradeSessionId, context, wrapMeta: WRAP_META },
@@ -112,6 +115,29 @@ describe('upgradeStandardSecret orchestrator', () => {
       envelopes,
     });
     expect(sandbox.cancelStandardUpgrade).not.toHaveBeenCalled();
+
+    // When commit reports wal_cleanup_pending: true, surface it cleanly on the ok outcome.
+    api.commitVaultStandardUpgrade.mockResolvedValueOnce({
+      ok: true,
+      wal_checkpoint_completed: false,
+      wal_cleanup_pending: true,
+      verified_standard_removed: false,
+      secret: {
+        name: 'ACME_PROD',
+        protection: 'protected',
+        kind: 'static',
+        tags: ['prod'],
+        fields: ['password', 'totp'],
+        field_types: { totp: 'totp' },
+        wal_cleanup_pending: true,
+      },
+    });
+    const pendingOutcome = await upgradeStandardSecret(api, async () => sandbox, 'ACME_PROD', 'win_2');
+    expect(pendingOutcome.ok).toBe(true);
+    if (pendingOutcome.ok) {
+      expect(pendingOutcome.walCleanupPending).toBe(true);
+      expect(pendingOutcome.secret.wal_cleanup_pending).toBe(true);
+    }
   });
 
   it('cancels sandbox session on recipientPublicKeySha256 mismatch, cancellation, or self-verify failure', async () => {
@@ -292,8 +318,10 @@ describe('upgradeStandardSecret orchestrator', () => {
       cancelVaultStandardUpgrade: vi.fn().mockResolvedValue({ ok: true, cancelled: 1 }),
       commitVaultStandardUpgrade: vi.fn().mockResolvedValue({
         ok: true,
-        verified_standard_removed: true,
-        secret: { id: 'vlt_sol', name: 'SOL_WALLET', kind: 'keypair', protection: 'protected' } as never,
+        wal_checkpoint_completed: false,
+        wal_cleanup_pending: true,
+        verified_standard_removed: false,
+        secret: { id: 'vlt_sol', name: 'SOL_WALLET', kind: 'keypair', protection: 'protected', wal_cleanup_pending: true } as never,
       }),
     };
 
@@ -304,6 +332,9 @@ describe('upgradeStandardSecret orchestrator', () => {
 
     const committed = await verifyAndCommitStandardKeyUpgrade(api, getSandbox, resetSandbox, staged.staged, 'win_step2');
     expect(committed.ok).toBe(true);
+    if (committed.ok) {
+      expect(committed.walCleanupPending).toBe(true);
+    }
     expect(getSandbox).toHaveBeenCalledTimes(2);
     expect(sandbox2.verifyStandardUpgradeKey).toHaveBeenCalledTimes(1);
     expect(resetSandbox).toHaveBeenCalledTimes(2);
@@ -587,4 +618,253 @@ describe('upgradeStandardSecret orchestrator', () => {
       ),
     ).toBeNull();
   });
+
+  it('locks an unlocked sandbox and re-binds a fresh session + challenge when requires_root_attestation is true', async () => {
+    const begin1 = {
+      upgradeSessionId: 'upg-1',
+      recipientPublicKey: 'pk-1',
+      recipientPublicKeySha256: '1'.repeat(64),
+    };
+    const begin2 = {
+      upgradeSessionId: 'upg-2',
+      recipientPublicKey: 'pk-2',
+      recipientPublicKeySha256: '2'.repeat(64),
+    };
+    const lock = vi.fn(async () => ({ ok: true, state: 'locked' }));
+    const status = vi.fn(async () => ({ state: 'unlocked' }));
+    const beginStandardUpgrade = vi.fn()
+      .mockResolvedValueOnce(begin1)
+      .mockResolvedValueOnce(begin2);
+    const authorizeStandardUpgrade = vi.fn(async () => {
+      throw Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' });
+    });
+    const cancelStandardUpgrade = vi.fn(async () => {});
+    const createVaultStandardUpgradeChallenge = vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
+      ok: true,
+      requires_root_attestation: true,
+      wrap_meta: '{"v":1}',
+      context: {
+        v: 1 as const,
+        purpose: 'vault-standard-upgrade' as const,
+        challengeId: payload.recipient_public_key === 'pk-1' ? 'vop_1' : 'vop_2',
+        nonce: 'nonce',
+        expiresAt: '2026-12-15T12:00:00Z',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        target: { secretId: 'vlt_1', name: 'LEGACY_SECRET', fields: ['value'] },
+        recipientPublicKeySha256: payload.recipient_public_key === 'pk-1' ? '1'.repeat(64) : '2'.repeat(64),
+        factors: [{ factorId: 'vaf_1', credentialId: 'Y3JlZA' }],
+      },
+    }));
+
+    const outcome = await upgradeStandardSecret(
+      {
+        createVaultStandardUpgradeChallenge,
+        reboxVaultStandardUpgrade: vi.fn(),
+        commitVaultStandardUpgrade: vi.fn(),
+      },
+      async () => ({
+        status,
+        lock,
+        beginStandardUpgrade,
+        authorizeStandardUpgrade,
+        completeStandardUpgrade: vi.fn(),
+        cancelStandardUpgrade,
+      }),
+      'LEGACY_SECRET',
+      'win-1',
+    );
+
+    expect(outcome).toEqual({ ok: false, reason: 'cancelled' });
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(beginStandardUpgrade).toHaveBeenCalledTimes(2);
+    expect(createVaultStandardUpgradeChallenge).toHaveBeenCalledTimes(2);
+    expect(authorizeStandardUpgrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        upgradeSessionId: 'upg-2',
+        context: expect.objectContaining({ challengeId: 'vop_2', recipientPublicKeySha256: '2'.repeat(64) }),
+      }),
+      'win-1',
+    );
+    expect(cancelStandardUpgrade).toHaveBeenCalledWith('upg-2');
+  });
+
+  it('skips sandbox.lock and extra challenge when requires_root_attestation is true and sandbox is already locked', async () => {
+    const lock = vi.fn(async () => ({ ok: true, state: 'locked' }));
+    const status = vi.fn(async () => ({ state: 'locked' }));
+    const beginStandardUpgrade = vi.fn(async () => ({
+      upgradeSessionId: 'upg-locked',
+      recipientPublicKey: 'pk-locked',
+      recipientPublicKeySha256: '3'.repeat(64),
+    }));
+    const authorizeStandardUpgrade = vi.fn(async () => {
+      throw Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' });
+    });
+    const createVaultStandardUpgradeChallenge = vi.fn(async () => ({
+      ok: true,
+      requires_root_attestation: true,
+      wrap_meta: '{"v":1}',
+      context: {
+        v: 1 as const,
+        purpose: 'vault-standard-upgrade' as const,
+        challengeId: 'vop_locked',
+        nonce: 'nonce',
+        expiresAt: '2026-12-15T12:00:00Z',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        target: { secretId: 'vlt_1', name: 'LEGACY_SECRET', fields: ['value'] },
+        recipientPublicKeySha256: '3'.repeat(64),
+        factors: [{ factorId: 'vaf_1', credentialId: 'Y3JlZA' }],
+      },
+    }));
+
+    const outcome = await upgradeStandardSecret(
+      {
+        createVaultStandardUpgradeChallenge,
+        reboxVaultStandardUpgrade: vi.fn(),
+        commitVaultStandardUpgrade: vi.fn(),
+      },
+      async () => ({
+        status,
+        lock,
+        beginStandardUpgrade,
+        authorizeStandardUpgrade,
+        completeStandardUpgrade: vi.fn(),
+        cancelStandardUpgrade: vi.fn(async () => {}),
+      }),
+      'LEGACY_SECRET',
+      'win-1',
+    );
+
+    expect(outcome).toEqual({ ok: false, reason: 'cancelled' });
+    expect(lock).not.toHaveBeenCalled();
+    expect(beginStandardUpgrade).toHaveBeenCalledTimes(1);
+    expect(createVaultStandardUpgradeChallenge).toHaveBeenCalledTimes(1);
+  });
+
+  it('stageStandardKeyUpgrade locks an unlocked sandbox and re-binds a fresh session + challenge when requires_root_attestation is true', async () => {
+    const begin1 = { upgradeSessionId: 'kupg-1', recipientPublicKey: 'kpk-1', recipientPublicKeySha256: '4'.repeat(64) };
+    const begin2 = { upgradeSessionId: 'kupg-2', recipientPublicKey: 'kpk-2', recipientPublicKeySha256: '5'.repeat(64) };
+    const lock = vi.fn(async () => ({ ok: true, state: 'locked' }));
+    const status = vi.fn(async () => ({ state: 'unlocked' }));
+    const beginStandardUpgradeKey = vi.fn().mockResolvedValueOnce(begin1).mockResolvedValueOnce(begin2);
+    const authorizeStandardUpgradeKey = vi.fn(async () => {
+      throw Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' });
+    });
+    const cancelStandardUpgradeKey = vi.fn(async () => {});
+    const createVaultStandardUpgradeChallenge = vi.fn(async (_name: string, payload: { recipient_public_key: string }) => ({
+      ok: true,
+      upgrade_kind: 'keypair' as const,
+      mode: 'keypair-ed25519' as const,
+      requires_root_attestation: true,
+      wrap_meta: '{"v":1}',
+      context: {
+        v: 1 as const,
+        purpose: 'vault-standard-upgrade-key' as const,
+        challengeId: payload.recipient_public_key === 'kpk-1' ? 'vop_k1' : 'vop_k2',
+        nonce: 'nonce',
+        expiresAt: '2026-12-15T12:00:00Z',
+        rpId: 'sandbox.avibe.bot',
+        origin: 'https://sandbox.avibe.bot',
+        target: { secretId: 'vlt_k', name: 'LEGACY_KEY', mode: 'keypair-ed25519' as const, publicKey: 'aa'.repeat(32) },
+        recipientPublicKeySha256: payload.recipient_public_key === 'kpk-1' ? '4'.repeat(64) : '5'.repeat(64),
+        factors: [{ factorId: 'vaf_1', credentialId: 'Y3JlZA' }],
+      },
+    }));
+
+    const outcome = await stageStandardKeyUpgrade(
+      {
+        createVaultStandardUpgradeChallenge,
+        reboxVaultStandardUpgrade: vi.fn(),
+        stageVaultStandardUpgrade: vi.fn(),
+        commitVaultStandardUpgrade: vi.fn(),
+      },
+      async () => ({
+        status,
+        lock,
+        beginStandardUpgradeKey,
+        authorizeStandardUpgradeKey,
+        completeStandardUpgradeKey: vi.fn(),
+        cancelStandardUpgradeKey,
+        verifyStandardUpgradeKey: vi.fn(),
+      }),
+      vi.fn(),
+      'LEGACY_KEY',
+      'win-k1',
+    );
+
+    expect(outcome).toEqual({ ok: false, reason: 'cancelled' });
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(beginStandardUpgradeKey).toHaveBeenCalledTimes(2);
+    expect(createVaultStandardUpgradeChallenge).toHaveBeenCalledTimes(2);
+    expect(authorizeStandardUpgradeKey).toHaveBeenCalledWith(
+      expect.objectContaining({
+        upgradeSessionId: 'kupg-2',
+        context: expect.objectContaining({ challengeId: 'vop_k2', recipientPublicKeySha256: '5'.repeat(64) }),
+      }),
+      'win-k1',
+    );
+    expect(cancelStandardUpgradeKey).toHaveBeenCalledWith('kupg-2');
+  });
+
+  it.each(['locked', 'needs-setup'] as const)(
+    'stageStandardKeyUpgrade skips sandbox.lock when requires_root_attestation is true and sandbox is %s',
+    async (sandboxState) => {
+      const lock = vi.fn(async () => ({ ok: true, state: 'locked' }));
+      const status = vi.fn(async () => ({ state: sandboxState }));
+      const beginStandardUpgradeKey = vi.fn(async () => ({
+        upgradeSessionId: 'kupg-cold',
+        recipientPublicKey: 'kpk-cold',
+        recipientPublicKeySha256: '6'.repeat(64),
+      }));
+      const authorizeStandardUpgradeKey = vi.fn(async () => {
+        throw Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' });
+      });
+      const createVaultStandardUpgradeChallenge = vi.fn(async () => ({
+        ok: true,
+        upgrade_kind: 'keypair' as const,
+        mode: 'keypair-ed25519' as const,
+        requires_root_attestation: true,
+        wrap_meta: '{"v":1}',
+        context: {
+          v: 1 as const,
+          purpose: 'vault-standard-upgrade-key' as const,
+          challengeId: 'vop_kcold',
+          nonce: 'nonce',
+          expiresAt: '2026-12-15T12:00:00Z',
+          rpId: 'sandbox.avibe.bot',
+          origin: 'https://sandbox.avibe.bot',
+          target: { secretId: 'vlt_k', name: 'LEGACY_KEY', mode: 'keypair-ed25519' as const, publicKey: 'aa'.repeat(32) },
+          recipientPublicKeySha256: '6'.repeat(64),
+          factors: [{ factorId: 'vaf_1', credentialId: 'Y3JlZA' }],
+        },
+      }));
+
+      const outcome = await stageStandardKeyUpgrade(
+        {
+          createVaultStandardUpgradeChallenge,
+          reboxVaultStandardUpgrade: vi.fn(),
+          stageVaultStandardUpgrade: vi.fn(),
+          commitVaultStandardUpgrade: vi.fn(),
+        },
+        async () => ({
+          status,
+          lock,
+          beginStandardUpgradeKey,
+          authorizeStandardUpgradeKey,
+          completeStandardUpgradeKey: vi.fn(),
+          cancelStandardUpgradeKey: vi.fn(async () => {}),
+          verifyStandardUpgradeKey: vi.fn(),
+        }),
+        vi.fn(),
+        'LEGACY_KEY',
+        'win-k2',
+      );
+
+      expect(outcome).toEqual({ ok: false, reason: 'cancelled' });
+      expect(lock).not.toHaveBeenCalled();
+      expect(beginStandardUpgradeKey).toHaveBeenCalledTimes(1);
+      expect(createVaultStandardUpgradeChallenge).toHaveBeenCalledTimes(1);
+    },
+  );
 });

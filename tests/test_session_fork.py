@@ -659,6 +659,43 @@ def test_opencode_upgrade_bounded_poll_keeps_users_before_v1_checkpoint(tmp_path
     )) == (True, "oc-msg-3")
 
 
+def test_opencode_fork_uses_v2_touched_and_strips_marker_from_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    db = tmp_path / "vibe.sqlite"
+    source = _seed_source_session(db, tmp_path, backend="opencode")
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == source).values(
+                metadata_json=json.dumps({
+                    "opencode_v2_touched": {"native_session_id": "thread-source"},
+                    "opencode_continuity": {"protocol": "v2", "native_session_id": "thread-source"},
+                }),
+            ))
+    finally:
+        engine.dispose()
+    (tmp_path / "opencode").mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(tmp_path / "opencode" / "opencode.db") as conn:
+        conn.execute("CREATE TABLE session_v2(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE session_message(session_id TEXT, seq INT, id TEXT, type TEXT, data TEXT)")
+        conn.executemany(
+            "INSERT INTO session_message VALUES ('thread-source', ?, ?, ?, '{}')",
+            [(1, "oc-msg-1", "user"), (2, "oc-msg-2", "assistant"), (3, "oc-idle-1", "idle"), (4, "oc-msg-3", "user")],
+        )
+    result = reserve_forked_session(source_session_id=source, db_path=db, trim_latest_running_turn=True)
+    assert result.fork.opencode_fork_message_id == "oc-msg-3"
+    engine = create_sqlite_engine(db)
+    try:
+        with engine.connect() as conn:
+            child_meta = json.loads(
+                conn.execute(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == result.session_id)).scalar_one() or "{}"
+            )
+    finally:
+        engine.dispose()
+    assert "opencode_v2_touched" not in child_meta
+    assert "opencode_continuity" not in child_meta
+
+
 def test_opencode_claimed_start_keeps_interrupted_history_until_native_part_exists(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

@@ -14,6 +14,13 @@ fi
 hits=0
 candidates=0
 
+for tool in file nm strings grep; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "required tool not found: $tool" >&2
+    exit 1
+  }
+done
+
 for root in "$@"; do
   [[ -e "$root" ]] || { echo "path does not exist: $root" >&2; exit 1; }
 done
@@ -26,9 +33,15 @@ while IFS= read -r -d '' path; do
   esac
   candidates=$((candidates + 1))
 
-  nm_output=$(nm -a "$path" 2>&1 || true)
-  symbol_output=$(printf '%s\n' "$nm_output" | grep -E '(^|[[:space:]])_?(sendmsg_x|recvmsg_x)($|[[:space:]])' || true)
-  string_output=$(strings -a "$path" 2>/dev/null | grep -E 'sendmsg_x|recvmsg_x' || true)
+  symbol_output=$(
+    { LC_ALL=C nm -a "$path" 2>&1 || true; } \
+      | { LC_ALL=C grep -aF -e sendmsg_x -e recvmsg_x || [[ $? -eq 1 ]]; } \
+      | { LC_ALL=C grep -aE '(^|[[:space:]])_?(sendmsg_x|recvmsg_x)($|[[:space:]])' || [[ $? -eq 1 ]]; }
+  )
+  string_output=$(
+    LC_ALL=C strings -a "$path" 2>/dev/null \
+      | { LC_ALL=C grep -aF -e sendmsg_x -e recvmsg_x || [[ $? -eq 1 ]]; }
+  )
 
   if [[ -n "$symbol_output" ]]; then
     hits=$((hits + 1))

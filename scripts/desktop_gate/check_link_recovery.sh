@@ -105,12 +105,7 @@ while [ "${round}" -le "${ROUNDS}" ]; do
   initial_selected="null"
   initial_scope="null"
   while true; do
-    total_lines="$(gate_ui_log_line_count)"
-    from_line=0
-    if [ "${total_lines}" -gt 200 ]; then
-      from_line=$((total_lines - 200))
-    fi
-    path_info="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line "${from_line}" --client desktop --field latest_path)"
+    path_info="$("${AVIBE_GATE_PYTHON}" "${GATE_PARSER}" parse-ui-log "${AVIBE_GATE_INSTANCE_UI_LOG}" --from-line 0 --include-backups --client desktop --field active_path)"
     read -r sel scope <<< "${path_info}"
     if [ "${sel}" = "ipv4" ] || [ "${sel}" = "ipv6" ]; then
       initial_selected="${sel}"

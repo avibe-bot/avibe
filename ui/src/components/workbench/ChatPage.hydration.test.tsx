@@ -456,7 +456,7 @@ describe('ChatPage transcript hydration', () => {
   it.each([
     { status: 'queued', reason: 'attachments_unavailable', notice: 'chat.queue.attachmentsUnavailable' },
     { status: 'queued', reason: 'runtime_unavailable', notice: 'chat.queue.sendDeferred' },
-    { status: 'reconciling_steer', reason: undefined, notice: 'chat.queue.sendReconciling' },
+    { status: 'reconciling_steer', reason: undefined, notice: null },
   ])('retains the image and explains $status after send-now', async ({ status, reason, notice }) => {
     const image = {
       ...queuedMessage('queued-image', ''),
@@ -484,12 +484,16 @@ describe('ChatPage transcript hydration', () => {
     expect(mocks.api.sendQueuedNow).toHaveBeenCalledWith('session-new', 'queued-image');
     expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
     await act(async () => send.resolve({ ok: true, status, reason }));
-    await screen.findByText(notice);
-    expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
-    const control = screen.getByRole('button', {
-      name: status === 'reconciling_steer' ? 'chat.queue.confirmingNow' : 'chat.queue.sendNow',
-    }) as HTMLButtonElement;
-    expect(control.disabled).toBe(status === 'reconciling_steer');
+    if (notice === null) {
+      // No receipt yet: the message is drawn as sending above the composer, with its image, and nothing to press.
+      await waitFor(() => expect(document.querySelector('[data-unconfirmed-row="sending"]')).not.toBeNull());
+      expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
+      expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
+    } else {
+      await screen.findByText(notice);
+      expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
+      expect((screen.getByRole('button', { name: 'chat.queue.sendNow' }) as HTMLButtonElement).disabled).toBe(false);
+    }
     expect(mocks.api.cancelSession).not.toHaveBeenCalled();
   });
 
@@ -713,8 +717,7 @@ describe('ChatPage transcript hydration', () => {
       expect(screen.getByText(queued.text)).toBeTruthy();
     }
     if (['pending_steer', 'steering', 'reconciling_steer'].includes(state)) {
-      const name = state === 'reconciling_steer' ? 'chat.queue.confirmingNow' : 'chat.queue.sendingNow';
-      expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: 'chat.queue.sendingNow' }) as HTMLButtonElement).disabled).toBe(true);
       // The server's fence remains authoritative, but the HTTP invocation's
       // spinner must already be released once that fence settles.
       mocks.api.listSessionQueue.mockResolvedValue({ queued: [queued, otherRow] });
@@ -776,17 +779,15 @@ describe('ChatPage transcript hydration', () => {
         <Routes><Route path="/chat/:sessionId" element={<ChatPage />} /></Routes>
       </MemoryRouter>,
     );
-    const confirming = await screen.findByRole('button', { name: 'chat.queue.confirmingNow' });
-    expect((confirming as HTMLButtonElement).disabled).toBe(true);
+    await waitFor(() => expect(document.querySelector('[data-unconfirmed-row="sending"]')).not.toBeNull());
+    expect(screen.queryByRole('button', { name: 'chat.queue.sendNow' })).toBeNull();
     expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
-    fireEvent.click(confirming);
     expect(mocks.api.sendQueuedNow).not.toHaveBeenCalled();
     mocks.api.listSessionQueue.mockResolvedValue({
       queued: settlement === 'accepted' ? [] : [{ ...image, state: 'queued' }],
     });
     act(() => mocks.events?.onQueueUpdated({ session_id: 'session-new' }));
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'chat.queue.confirmingNow' })).toBeNull());
-    expect(screen.queryByText('chat.queue.sendReconciling')).toBeNull();
+    await waitFor(() => expect(document.querySelector('[data-unconfirmed-row="sending"]')).toBeNull());
     if (settlement === 'queued') {
       expect((screen.getByRole('button', { name: 'chat.queue.sendNow' }) as HTMLButtonElement).disabled).toBe(false);
       expect(document.querySelector('img[src="/api/media/image-token"]')).not.toBeNull();
@@ -1811,6 +1812,8 @@ describe('ChatPage transcript hydration', () => {
           clientHeight: { value: 800, configurable: true },
           scrollTop: { value: 0, writable: true, configurable: true },
         });
+        // The reader scrolled up: only their own scroll leaves the tail.
+        fireEvent.wheel(scrollRoot, { deltaY: -400 });
         fireEvent.scroll(scrollRoot);
       }
       phaseAdvanced = true;

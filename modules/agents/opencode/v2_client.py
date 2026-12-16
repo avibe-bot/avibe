@@ -10,22 +10,19 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import time
-from asyncio.subprocess import Process
 from importlib.resources import files as _package_files
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote as _url_quote
 
 import aiohttp
 import psutil
 
 from config.atomic_io import write_atomic
-from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
 from vibe.opencode_config import normalize_opencode_model_variants
-from .server import (
-    DEFAULT_OPENCODE_HOST,
+from . import credentials as _credentials
+from .client import (
     DIRECTORY_BOOTSTRAP_TIMEOUT,
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -33,9 +30,13 @@ from .server import (
     OpenCodeDirectoryBootstrapTimeoutError,
     OpenCodePromptRejectedError,
     OpenCodeServerClient,
-    _OpenCodeGenerationLifecycle,
     _public_opencode_catalog,
     native_message_id_for_attempt,
+)
+from .credentials import (
+    OpenCodeV2CredentialReadError,
+    read_v2_credential_metadata_sync,
+    v2_credential_metadata_digest,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,10 +99,6 @@ class OpenCodeForkBoundaryUnavailableError(RuntimeError):
         super().__init__(
             detail or f"Could not resolve an exact fork boundary for OpenCode session {source_session_id}"
         )
-
-
-class OpenCodeSharedIntegrationError(ValueError):
-    """Deleting an aliased provider would revoke a native credential shared with other providers."""
 
 
 V2_PLUGIN_SOURCE = _package_files(__package__).joinpath("v2_plugin.js").read_text(encoding="utf-8")
@@ -222,109 +219,6 @@ def verify_v2_plugin_ready(
     return False
 
 
-class OpenCodeV2CredentialReadError(RuntimeError):
-    """Raised when OpenCode V2 credential or integration metadata cannot be read conclusively."""
-
-
-def read_v2_credential_metadata_sync(
-    db_path: Path | None = None,
-    *,
-    strict: bool = False,
-) -> list[dict[str, Any]]:
-    """Read non-secret metadata rows from OpenCode V2 SQLite `credential` table."""
-    path = db_path or OpenCodeNativeSessionProvider.default_db_path()
-    if not path.is_file():
-        return []
-    try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
-        try:
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential' LIMIT 1"
-            ).fetchone()
-            if not has_table:
-                return []
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(credential)").fetchall()}
-            if not {"id", "integration_id", "active"}.issubset(cols):
-                if strict:
-                    raise OpenCodeV2CredentialReadError("OpenCode V2 credential table schema is unsupported")
-                return []
-            select_cols = ["id", "integration_id", "active"] + [
-                c for c in ("connector_id", "method_id", "time_created") if c in cols
-            ]
-            select_exprs = list(select_cols)
-            if "value" in cols:
-                select_cols.append("auth_type")
-                select_exprs.append(
-                    "CASE WHEN json_valid(value) THEN COALESCE(json_extract(value, '$.type'), '') ELSE '' END"
-                )
-            rows = conn.execute(
-                f"SELECT {', '.join(select_exprs)} FROM credential ORDER BY id ASC LIMIT 513"
-            ).fetchall()
-            if len(rows) > 512:
-                if strict:
-                    raise OpenCodeV2CredentialReadError(
-                        "OpenCode V2 credential table exceeds 512-row metadata read limit"
-                    )
-                rows = rows[:512]
-            raw_items = [dict(zip(select_cols, raw)) for raw in rows]
-            # Mirror OpenCode 2.x Credential.all / l7(): rows are ordered by
-            # (active ASC, time_created ASC, id ASC) with SQLite NULL < 0 < 1,
-            # and the last row per non-empty integration_id is the active login.
-            def _active_rank(raw_active: Any) -> int:
-                if raw_active is None:
-                    return 0
-                return 2 if bool(raw_active) else 1
-
-            by_integration: dict[str, list[dict[str, Any]]] = {}
-            for item in raw_items:
-                iid = str(item.get("integration_id") or "").strip()
-                if iid:
-                    by_integration.setdefault(iid, []).append(item)
-            selected_ids: set[str] = set()
-            for group in by_integration.values():
-                winner = max(
-                    group,
-                    key=lambda it: (
-                        _active_rank(it.get("active")),
-                        it.get("time_created") if isinstance(it.get("time_created"), (int, float)) else -1,
-                        str(it.get("id") or ""),
-                    ),
-                )
-                winner_id = str(winner.get("id") or "")
-                if winner_id:
-                    selected_ids.add(winner_id)
-            return [
-                {
-                    "id": str(item.get("id") or ""),
-                    "integration_id": str(item.get("integration_id") or ""),
-                    "active": bool(
-                        str(item.get("integration_id") or "").strip()
-                        and str(item.get("id") or "") in selected_ids
-                    ),
-                    "connector_id": str(item.get("connector_id") or ""),
-                    "method_id": str(item.get("method_id") or ""),
-                    "auth_type": str(item.get("auth_type") or "").strip().lower(),
-                }
-                for item in raw_items
-            ]
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
-        if strict:
-            raise OpenCodeV2CredentialReadError(
-                f"Failed to read OpenCode V2 credential metadata: {exc}"
-            ) from exc
-        return []
-
-
-def v2_credential_metadata_digest(db_path: Path | None = None) -> Optional[str]:
-    rows = read_v2_credential_metadata_sync(db_path=db_path)
-    if not rows:
-        return None
-    canonical = [(r["id"], r["integration_id"], r["active"], r["connector_id"], r["method_id"]) for r in rows]
-    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
 def _pid_in_tree(root_pid: int, candidate_pid: int) -> bool:
     if candidate_pid == root_pid:
         return True
@@ -432,8 +326,14 @@ def _verify_canonical_directory(
 
 _SAFE_V2_INBOX_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _VALID_V2_SESSION_STATUS_TYPES = frozenset({"running", "busy", "retry", "idle"})
-_V2_CONTROL_TIMEOUT = aiohttp.ClientTimeout(total=15)
-_V2_READ_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_V2_CONTROL_TIMEOUT_SECONDS = 15
+_V2_READ_TIMEOUT_SECONDS = 30
+
+
+def _expect_data(resp: Any, expected_type: type, *, context: str) -> Any:
+    if not isinstance(resp, dict) or not isinstance(resp.get("data"), expected_type):
+        raise RuntimeError(f"OpenCode V2 {context} returned malformed payload")
+    return resp["data"]
 
 
 def _validate_v2_inbox_item_id(inbox_id: Any) -> str:
@@ -479,6 +379,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         *,
         request_timeout_seconds: int = 60,
         model_hub_provider_ids: tuple[str, ...] = (),
+        binary_version: Optional[str] = None,
         auth_secret: Optional[str] = None,
         generation_id: Optional[str] = None,
         plugin_ready_dir: Optional[Path] = None,
@@ -487,11 +388,56 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             base_url,
             request_timeout_seconds=request_timeout_seconds,
             model_hub_provider_ids=model_hub_provider_ids,
+            binary_version=binary_version,
         )
         self._auth_secret = auth_secret
         self._v2_generation_id = generation_id
         self._plugin_ready_dir = plugin_ready_dir
         self._protocol_conflict_version: Optional[str] = None
+
+    async def is_healthy(
+        self,
+        *,
+        pid: Optional[int] = None,
+        binary_version: Optional[str] = None,
+    ) -> bool:
+        try:
+            status, data = await self._request_json(
+                "GET",
+                "/api/info",
+                timeout=aiohttp.ClientTimeout(total=5),
+                return_status=True,
+            )
+            if status != 200 or not isinstance(data, dict):
+                return False
+            raw_version = data.get("version")
+            if not isinstance(raw_version, str) or not raw_version.strip():
+                return False
+            reported = raw_version.strip().lstrip("vV")
+            major = parse_major_version(reported)
+            if major != 2:
+                if major is not None:
+                    self._protocol_conflict_version = raw_version.strip()
+                return False
+            expected_raw = binary_version if binary_version is not None else self.binary_version
+            if isinstance(expected_raw, str) and expected_raw.strip():
+                expected = expected_raw.strip().lstrip("vV")
+                if parse_major_version(expected) == 2 and reported != expected:
+                    self._protocol_conflict_version = raw_version.strip()
+                    return False
+            info_pid = data.get("pid")
+            if (
+                pid is not None
+                and isinstance(info_pid, int)
+                and not isinstance(info_pid, bool)
+                and info_pid > 0
+            ):
+                if not await asyncio.to_thread(_pid_in_tree, pid, info_pid):
+                    return False
+            return True
+        except Exception as exc:
+            logger.debug("OpenCode V2 health check failed: %s", exc)
+            return False
 
     @property
     def has_auth(self) -> bool:
@@ -552,7 +498,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 headers=headers,
                 json=json_body,
                 allow_redirects=False,
-                timeout=timeout if timeout is not None else _V2_READ_TIMEOUT,
+                timeout=timeout if timeout is not None else aiohttp.ClientTimeout(total=_V2_READ_TIMEOUT_SECONDS),
             ) as resp:
                 status = resp.status
                 if allow_404 and status == 404:
@@ -767,7 +713,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 f"/api/session/{session_id}/agent",
                 directory=directory,
                 json_body={"agent": agent},
-                timeout=_V2_CONTROL_TIMEOUT,
+                timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             )
         if model and model.get("providerID") and model.get("modelID"):
             model_payload: Dict[str, Any] = {
@@ -782,7 +728,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 f"/api/session/{session_id}/model",
                 directory=directory,
                 json_body={"model": model_payload},
-                timeout=_V2_CONTROL_TIMEOUT,
+                timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             )
         if self._plugin_ready_dir is not None:
             await asyncio.to_thread(
@@ -912,10 +858,9 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             raise RuntimeError(
                 f"OpenCode V2 GET /inbox returned unexpected HTTP {status}"
             )
-        if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
-            raise RuntimeError("OpenCode V2 GET /inbox returned malformed payload")
+        raw_items = _expect_data(resp, list, context="GET /inbox")
         items: List[Dict[str, Any]] = []
-        for item in resp["data"]:
+        for item in raw_items:
             if not isinstance(item, dict):
                 raise RuntimeError("OpenCode V2 GET /inbox returned malformed item")
             try:
@@ -995,9 +940,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 raise RuntimeError(
                     f"OpenCode V2 GET /message returned unexpected HTTP {status}"
                 )
-            if not isinstance(resp, dict) or not isinstance(resp.get("data"), list):
-                raise RuntimeError("OpenCode V2 GET /message returned malformed payload")
-            batch = resp["data"]
+            batch = _expect_data(resp, list, context="GET /message")
             for item in batch:
                 if not isinstance(item, dict):
                     raise RuntimeError("OpenCode V2 GET /message returned malformed item")
@@ -1120,16 +1063,14 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             "GET",
             "/api/session/active",
             directory=directory,
-            timeout=_V2_CONTROL_TIMEOUT,
+            timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             return_status=True,
         )
         if status_code != 200:
             raise RuntimeError(
                 f"OpenCode V2 GET /api/session/active returned unexpected HTTP {status_code}"
             )
-        if not isinstance(resp, dict) or not isinstance(resp.get("data"), dict):
-            raise RuntimeError("OpenCode V2 GET /api/session/active returned malformed payload")
-        data = resp["data"]
+        data = _expect_data(resp, dict, context="GET /api/session/active")
         for entry_sid, entry_status in data.items():
             if not isinstance(entry_sid, str) or not entry_sid.strip():
                 raise RuntimeError("OpenCode V2 GET /api/session/active returned invalid session key")
@@ -1159,7 +1100,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             f"/api/session/{session_id}/interrupt",
             directory=directory,
             params={"resume": "false"},
-            timeout=_V2_CONTROL_TIMEOUT,
+            timeout=aiohttp.ClientTimeout(total=_V2_CONTROL_TIMEOUT_SECONDS),
             return_status=True,
         )
         return status in (200, 202, 204)
@@ -1382,27 +1323,19 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 out["model"] = f"{pid}/{mid}"
         return out
 
-    async def direct_picker_get(self, endpoint: str, directory: str) -> Dict[str, Any]:
-        if self._active_model_hub_provider_ids() or endpoint not in (
-            "/path",
-            "/config",
-            "/provider",
-            "/config/providers",
-        ):
+    async def direct_picker_path(self, directory: str) -> Dict[str, Any]:
+        if self._active_model_hub_provider_ids():
             raise ValueError("not a direct picker read")
-        if endpoint == "/path":
-            target_directory = os.path.abspath(directory)
-            resp = await self._request_json("GET", "/api/location", directory=target_directory)
-            reported = _extract_location_response_directory(resp)
-            return {"directory": os.path.realpath(reported) if reported else ""}
-        if endpoint == "/config":
-            resp = await self._request_json("GET", "/api/config", directory=directory)
-            return self._merge_config_response(resp)
-        if endpoint == "/config/providers":
-            catalog = await self._fetch_provider_catalog(directory)
-            return {"providers": catalog["providers"], "default": catalog["default"]}
-        catalog = await self._fetch_provider_catalog(directory)
-        return {"all": catalog["providers"], "connected": catalog["connected"], "default": catalog["default"]}
+        target_directory = os.path.abspath(directory)
+        resp = await self._request_json("GET", "/api/location", directory=target_directory)
+        reported = _extract_location_response_directory(resp)
+        return {"directory": os.path.realpath(reported) if reported else ""}
+
+    async def direct_picker_config(self, directory: str) -> Dict[str, Any]:
+        if self._active_model_hub_provider_ids():
+            raise ValueError("not a direct picker read")
+        resp = await self._request_json("GET", "/api/config", directory=directory)
+        return self._merge_config_response(resp)
 
     async def direct_picker_providers(self, directory: str) -> List[Dict[str, Any]]:
         catalog = await self._fetch_provider_catalog(directory)
@@ -1430,28 +1363,17 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             logger.warning("Failed to get OpenCode V2 providers: %s", e)
             return {}
 
-    async def _list_v2_provider_integrations(
-        self,
-        *,
-        strict: bool = False,
-    ) -> tuple[Dict[str, str], Dict[str, List[str]]]:
-        """Return ``(provider_id -> integration_id, integration_id -> [provider_ids])``."""
+    async def _list_v2_provider_integrations(self) -> tuple[Dict[str, str], Dict[str, List[str]]]:
         runtime_ids = set(self._active_model_hub_provider_ids())
         resp = await self._request_json("GET", "/api/provider")
         items = resp.get("data") if isinstance(resp, dict) else resp
         if not isinstance(items, list) or not items:
-            # A cold Direct V2 server returns an empty /api/provider list until
-            # /api/model initializes the provider catalog. Warm it before reading
-            # so sole-vs-shared alias checks never see a truncated provider list.
             try:
                 await self._request_json("GET", "/api/model")
                 resp = await self._request_json("GET", "/api/provider")
                 items = resp.get("data") if isinstance(resp, dict) else resp
             except Exception:
                 logger.debug("Could not warm V2 provider catalog via /api/model", exc_info=True)
-        if strict and not isinstance(items, list):
-            raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/provider response")
-        loaded_provider_list = isinstance(items, list) and bool(items)
         provider_to_integration: Dict[str, str] = {}
         integration_to_providers: Dict[str, List[str]] = {}
 
@@ -1464,122 +1386,31 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if pid not in providers:
                 providers.append(pid)
 
-        live_explicit_provider_ids: set[str] = set()
-        visible_provider_ids: set[str] = set()
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
             pid = str(item.get("id") or "").strip()
-            if not pid:
-                continue
-            visible_provider_ids.add(pid)
-            explicit_iid = str(item.get("integrationID") or "").strip()
-            if explicit_iid:
-                live_explicit_provider_ids.add(pid)
-            iid = explicit_iid or pid
-            _register(pid, iid)
+            if pid:
+                _register(pid, str(item.get("integrationID") or "").strip() or pid)
 
-        # In Hub mode, provider.transform removes native providers from /api/provider.
-        # Supplement with /api/config provider integrationID declarations and
-        # /api/integration canonical IDs so alias-to-integration ownership stays intact.
-        # Always query /api/integration (even in Direct mode) so a cold V2 server
-        # initializes its integration registry before connect/key or OAuth calls.
-        api_config_provider_ids: set[str] = set()
-        try:
-            from vibe.opencode_config import iter_opencode_config_providers
-
-            cfg_resp = await self._request_json("GET", "/api/config")
-            merged_cfg = self._merge_config_response(cfg_resp)
-            for pid, pcfg in iter_opencode_config_providers(merged_cfg).items():
-                if not isinstance(pcfg, dict):
-                    continue
-                api_config_provider_ids.add(pid)
-                declared_iid = str(pcfg.get("integrationID") or "").strip()
-                if declared_iid:
-                    live_explicit_provider_ids.add(pid)
-                    _register(pid, declared_iid)
-        except Exception:
-            logger.debug("Could not supplement V2 provider integrations from /api/config", exc_info=True)
-
-        known_integration_ids: set[str] = set()
-        canonical_builtin_ids: set[str] = set()
-        connected_integration_ids: set[str] = set()
+        # Always touch /api/integration so a cold V2 server initializes its
+        # integration registry before /connect/key or OAuth calls.
         try:
             int_resp = await self._request_json("GET", "/api/integration")
             int_items = int_resp.get("data") if isinstance(int_resp, dict) else int_resp
-            if strict and not isinstance(int_items, list):
-                raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/integration response")
             for item in int_items if isinstance(int_items, list) else []:
                 if not isinstance(item, dict):
                     continue
                 iid = str(item.get("id") or "").strip()
                 if iid:
-                    known_integration_ids.add(iid)
-                    methods = item.get("methods") if isinstance(item.get("methods"), list) else []
-                    if any(
-                        isinstance(m, dict) and str(m.get("type") or "").strip() in {"oauth", "env", "external"}
-                        for m in methods
-                    ):
-                        canonical_builtin_ids.add(iid)
-                    if isinstance(item.get("connections"), list) and item.get("connections"):
-                        connected_integration_ids.add(iid)
-                    if runtime_ids or not loaded_provider_list or iid in canonical_builtin_ids or iid in connected_integration_ids:
-                        _register(iid, iid)
-        except OpenCodeV2CredentialReadError:
-            raise
-        except Exception as exc:
-            if strict:
-                raise OpenCodeV2CredentialReadError(
-                    f"Failed to read OpenCode V2 /api/integration registry: {exc}"
-                ) from exc
+                    _register(iid, iid)
+        except Exception:
             logger.debug("Could not supplement V2 provider integrations from /api/integration", exc_info=True)
-
-        # OpenCode 2.x GET /api/config strips provider `integrationID` fields.
-        # Supplement declared aliases from the user's opencode.json when the
-        # integration registry is populated, the provider has no proven live
-        # canonical mapping or built-in/visible-connected identity, and the target
-        # integrationID exists in /api/integration.
-        if known_integration_ids:
-            try:
-                from vibe.opencode_config import iter_opencode_config_providers, load_first_opencode_user_config
-
-                probe = await asyncio.to_thread(load_first_opencode_user_config)
-                if probe is not None and isinstance(probe.config, dict):
-                    for pid, pcfg in iter_opencode_config_providers(probe.config).items():
-                        if not isinstance(pcfg, dict) or not pid or pid in runtime_ids:
-                            continue
-                        declared_iid = str(pcfg.get("integrationID") or "").strip()
-                        if not declared_iid or declared_iid == pid:
-                            continue
-                        if declared_iid not in known_integration_ids:
-                            continue
-                        if (
-                            (pid not in api_config_provider_ids and pid not in connected_integration_ids)
-                            or pid in live_explicit_provider_ids
-                            or pid in canonical_builtin_ids
-                            or (pid in connected_integration_ids and pid in visible_provider_ids)
-                        ):
-                            continue
-                        existing_iid = provider_to_integration.get(pid)
-                        if existing_iid is not None and existing_iid != pid:
-                            continue
-                        if existing_iid == pid and pid not in connected_integration_ids:
-                            old_siblings = integration_to_providers.get(pid)
-                            if old_siblings and pid in old_siblings:
-                                old_siblings.remove(pid)
-                                if not old_siblings:
-                                    integration_to_providers.pop(pid, None)
-                        provider_to_integration[pid] = declared_iid
-                        providers = integration_to_providers.setdefault(declared_iid, [])
-                        if pid not in providers:
-                            providers.append(pid)
-            except Exception:
-                logger.debug("Could not supplement V2 provider aliases from user opencode.json", exc_info=True)
 
         return provider_to_integration, integration_to_providers
 
-    async def _resolve_integration_id(self, provider_id: str) -> tuple[str, List[str]]:
-        """Resolve a provider ID to its V2 integration ID and every provider ID sharing it."""
+    async def lookup_integration_aliases(self, provider_id: str) -> tuple[str, List[str]]:
+        """Best-effort alias lookup. Falls back to the provider ID; never authorizes deletion."""
         pid = str(provider_id or "").strip()
         if not pid:
             return "", []
@@ -1644,24 +1475,19 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             return {}
 
     async def set_api_key_auth(self, provider_id: str, api_key: str) -> None:
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         encoded = _url_quote(integration_id, safe="")
         await self._request_json("POST", f"/api/integration/{encoded}/connect/key", json_body={"key": api_key})
 
     async def remove_provider_auth(self, provider_id: str) -> bool:
         pid = str(provider_id or "").strip()
-        try:
-            provider_to_integration, integration_to_providers = await self._list_v2_provider_integrations(strict=True)
-        except OpenCodeV2CredentialReadError:
-            raise
-        except Exception as exc:
-            raise OpenCodeV2CredentialReadError(
-                f"Failed to resolve OpenCode V2 integration for '{pid}': {exc}"
-            ) from exc
+        if not pid:
+            return False
         resp = await self._request_json("GET", "/api/credential")
         creds = resp.get("data") if isinstance(resp, dict) else None
         if not isinstance(creds, list):
             raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/credential response")
+        matching_cred_ids: list[str] = []
         for cred in creds:
             if (
                 not isinstance(cred, dict)
@@ -1671,57 +1497,25 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 or not cred["integrationID"].strip()
             ):
                 raise OpenCodeV2CredentialReadError("Malformed OpenCode V2 /api/credential entry")
-        if pid not in provider_to_integration:
-            if creds:
-                raise OpenCodeV2CredentialReadError(
-                    f"Cannot verify OpenCode V2 integration mapping for '{pid}' while credentials are present"
-                )
-            db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
-            if any(row.get("active") for row in db_rows):
-                raise OpenCodeV2CredentialReadError(
-                    f"OpenCode V2 /api/credential returned empty while opencode.db still has active credentials for '{pid}'"
-                )
-            return False
-        integration_id = provider_to_integration[pid]
-        siblings = list(integration_to_providers.get(integration_id) or [pid])
-        matching_cred_ids = [
-            cred["id"].strip()
-            for cred in creds
-            if cred["integrationID"].strip() == integration_id
-        ]
-        if not matching_cred_ids:
-            db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
-            if any(
-                row.get("active") and str(row.get("integration_id") or "").strip() == integration_id
-                for row in db_rows
-            ):
-                raise OpenCodeV2CredentialReadError(
-                    f"OpenCode V2 /api/credential did not list active opencode.db login for '{integration_id}'"
-                )
-            return False
-        other_siblings = [s for s in siblings if s != pid]
-        if pid != integration_id and other_siblings:
-            raise OpenCodeSharedIntegrationError(
-                f"Provider '{pid}' shares OpenCode integration '{integration_id}' with "
-                f"{', '.join(other_siblings)}; disconnect '{integration_id}' directly to remove the shared credential."
-            )
+            if cred["integrationID"].strip() == pid:
+                matching_cred_ids.append(cred["id"].strip())
         for cred_id in matching_cred_ids:
             encoded = _url_quote(cred_id, safe="")
             try:
                 await self._request_json("DELETE", f"/api/credential/{encoded}", allow_404=False)
             except Exception as exc:
                 raise OpenCodeV2CredentialReadError(
-                    f"Failed to delete OpenCode V2 credential '{cred_id}' for '{integration_id}': {exc}"
+                    f"Failed to delete OpenCode V2 credential '{cred_id}' for '{pid}': {exc}"
                 ) from exc
-        post_db_rows = await asyncio.to_thread(read_v2_credential_metadata_sync, strict=True)
+        post_db_rows = await asyncio.to_thread(_credentials.read_v2_credential_metadata_sync, strict=True)
         if any(
-            row.get("active") and str(row.get("integration_id") or "").strip() == integration_id
+            row.get("active") and str(row.get("integration_id") or "").strip() == pid
             for row in post_db_rows
         ):
             raise OpenCodeV2CredentialReadError(
-                f"OpenCode V2 opencode.db still holds an active login for '{integration_id}' after DELETE"
+                f"OpenCode V2 opencode.db still holds an active login for '{pid}'"
             )
-        return True
+        return bool(matching_cred_ids)
 
     async def start_provider_oauth(
         self,
@@ -1730,7 +1524,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         method: int = 0,
         prompt_answers: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         try:
             auth_map = await self._fetch_provider_auth_methods(include_form_keys=True)
         except Exception:
@@ -1783,7 +1577,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         _ = (method, prompt_answers)
         if not attempt_id:
             raise RuntimeError("OpenCode V2 OAuth attempt ID is required")
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         base_path = f"/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}"
@@ -1812,7 +1606,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
     async def cancel_provider_oauth(self, provider_id: str, attempt_id: str) -> None:
         if not attempt_id:
             return
-        integration_id, _ = await self._resolve_integration_id(provider_id)
+        integration_id, _ = await self.lookup_integration_aliases(provider_id)
         encoded_pid = _url_quote(integration_id, safe="")
         encoded_aid = _url_quote(attempt_id, safe="")
         await self._request_json(
@@ -1820,95 +1614,3 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             f"/api/integration/{encoded_pid}/connect/oauth/{encoded_aid}",
             allow_404=True,
         )
-
-
-class OpenCodeV2Generation(_OpenCodeGenerationLifecycle, OpenCodeV2ServerClient):
-    """One V2 ``opencode serve`` process sharing the exact generation lifecycle without diamond inheritance."""
-
-    def __init__(
-        self,
-        *,
-        generation_id: str,
-        pid: int,
-        port: int,
-        spec_digest: str,
-        process_created_at: float | None,
-        process_start_token: str | None = None,
-        released_identity: bool = False,
-        host: str = DEFAULT_OPENCODE_HOST,
-        binary: str = "",
-        binary_version: Optional[str] = None,
-        auth_secret: Optional[str] = None,
-        plugin_ready_dir: Optional[Path] = None,
-        caller_context_path: Optional[str] = None,
-        model_hub_overlay_hash: Optional[str] = None,
-        model_hub_provider_ids: tuple[str, ...] = (),
-        active_run_sessions: Iterable[str] = (),
-        leases: Optional[Mapping[str, float]] = None,
-        started_at: float | None = None,
-        desktop_runtime_id: Any = None,
-        process: Optional[Process] = None,
-        request_timeout_seconds: int = 60,
-    ) -> None:
-        OpenCodeV2ServerClient.__init__(
-            self,
-            f"http://{host}:{port}",
-            request_timeout_seconds=request_timeout_seconds,
-            model_hub_provider_ids=model_hub_provider_ids,
-            auth_secret=auth_secret,
-            generation_id=generation_id,
-            plugin_ready_dir=plugin_ready_dir,
-        )
-        self._init_generation_lifecycle(
-            generation_id=generation_id,
-            pid=pid,
-            port=port,
-            spec_digest=spec_digest,
-            process_created_at=process_created_at,
-            process_start_token=process_start_token,
-            released_identity=released_identity,
-            host=host,
-            binary=binary,
-            binary_version=binary_version,
-            caller_context_path=caller_context_path,
-            model_hub_overlay_hash=model_hub_overlay_hash,
-            active_run_sessions=active_run_sessions,
-            leases=leases,
-            started_at=started_at,
-            desktop_runtime_id=desktop_runtime_id,
-            process=process,
-        )
-
-    async def is_healthy(self) -> bool:
-        try:
-            status, data = await self._request_json(
-                "GET",
-                "/api/info",
-                timeout=aiohttp.ClientTimeout(total=5),
-                return_status=True,
-            )
-            if status != 200 or not isinstance(data, dict):
-                return False
-            raw_version = data.get("version")
-            if not isinstance(raw_version, str) or not raw_version.strip():
-                return False
-            reported = raw_version.strip().lstrip("vV")
-            major = parse_major_version(reported)
-            if major != 2:
-                if major is not None:
-                    self._protocol_conflict_version = raw_version.strip()
-                return False
-            expected_raw = getattr(self, "binary_version", None)
-            if isinstance(expected_raw, str) and expected_raw.strip():
-                expected = expected_raw.strip().lstrip("vV")
-                if parse_major_version(expected) == 2 and reported != expected:
-                    self._protocol_conflict_version = raw_version.strip()
-                    return False
-            info_pid = data.get("pid")
-            if isinstance(info_pid, int) and not isinstance(info_pid, bool) and info_pid > 0:
-                if not await asyncio.to_thread(_pid_in_tree, self.pid, info_pid):
-                    return False
-            return True
-        except Exception as exc:
-            logger.debug("OpenCode V2 health check failed: %s", exc)
-            return False

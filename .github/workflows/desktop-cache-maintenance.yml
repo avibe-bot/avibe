@@ -104,7 +104,10 @@ jobs:
       - name: Retain only current release cache entries
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_CACHE_BUDGET: "1600000000"
+          # Budget for the 7-entry master release cache set (~1,397 MB prior
+          # 6 entries + Windows Cua Driver security-test dependency cache),
+          # 20% of GitHub's 10 GB repository cache limit.
+          RELEASE_CACHE_BUDGET: "2000000000"
         shell: bash
         run: |
           set -euo pipefail
@@ -143,6 +146,7 @@ jobs:
             cua-driver-aarch64-apple-darwin- \
             cua-driver-x86_64-apple-darwin- \
             cua-driver-x86_64-pc-windows-msvc- \
+            cua-driver-test-target-x86_64-pc-windows-msvc- \
             macOS-aarch64-apple-darwin-desktop-package- \
             macOS-x86_64-apple-darwin-desktop-package- \
             Windows-x86_64-pc-windows-msvc-desktop-package-; do

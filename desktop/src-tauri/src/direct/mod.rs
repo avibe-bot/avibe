@@ -538,16 +538,27 @@ impl Client {
             let mut accepting = true;
             let mut paths = link.conn.paths_stream();
             let mut deadlines = link.deadlines();
+            let mut refreshed_for: Option<(u64, std::net::IpAddr)> = None;
+            let mut refresh_task: Option<(u64, std::net::IpAddr, JoinHandle<Vec<path::LocalInterface>>)> = None;
             let reason = loop {
                 let bound = *deadlines.borrow_and_update();
                 let remaining = bound.saturating_sub(link.clock.now());
                 if remaining.is_zero() {
                     break FaultCode::Expired;
                 }
-                let path = match link.path_state() {
-                    Ok(path) => path,
+                let observed = match link.monitor_path() {
+                    Ok(observed) => observed,
                     Err(reason) => break reason,
                 };
+                let path = observed.as_ref().map(|(_, path, _)| *path);
+                if let Some((iroh::TransportAddr::Ip(addr), _, gen)) = &observed {
+                    if path::punched_family(*addr).is_some() {
+                        let key = (*gen, addr.ip());
+                        if refreshed_for != Some(key) && refresh_task.is_none() {
+                            refresh_task = Some((key.0, key.1, tokio::task::spawn_blocking(path::local_interfaces)));
+                        }
+                    }
+                }
                 {
                     let _writer = writer.lock().unwrap();
                     if !tx.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &link)) {
@@ -565,6 +576,16 @@ impl Client {
                 tokio::select! {
                     biased;
                     _=deadlines.changed()=>continue,
+                    done = async {
+                        (&mut refresh_task.as_mut().expect("guarded by if").2).await
+                    }, if refresh_task.is_some() => {
+                        let (gen, ip, _) = refresh_task.take().expect("guarded by if");
+                        refreshed_for = Some((gen, ip));
+                        if let Ok(ifaces) = done {
+                            link.set_interfaces(ifaces);
+                        }
+                        continue;
+                    }
                     _=tokio::time::sleep(remaining.min(Duration::from_millis(250)))=>continue,
                     _=health.changed(), if accepting => {
                         accepting=false;

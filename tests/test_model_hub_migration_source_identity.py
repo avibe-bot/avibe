@@ -20,6 +20,7 @@ from core.handlers.model_hub.service import ModelHubError
 from tests.scenarios.model_hub.test_model_hub_migration_scenarios import (
     _isolate_native_home,
     _service,
+    _validate_scan,
     _write,
     _write_claude_oauth,
     _write_codex_oauth,
@@ -354,6 +355,48 @@ def _opencode_upgrade(monkeypatch, tmp_path, *, v2, v1=None, auth_key=None):
     return (*_service(tmp_path, migration_home=home), path, auth)
 
 
+def test_mh_mig_003_shared_conflict_has_no_endpoint_note(monkeypatch, tmp_path):
+    service, _, _, path, _ = _opencode_upgrade(
+        monkeypatch, tmp_path, v1={"apiKey": "{env:OPENAI_API_KEY}"},
+        v2={"apiKey": "fixture-other", "baseURL": "https://relay.example/v1"},
+    )
+    _write(path.parents[2] / ".profile", 'export OPENAI_API_KEY="fixture-shared"\n')
+    rows = service.migration_scan()["items"]
+    [codex] = [row for row in rows if row["backend"] == "codex"]
+    assert "opencode" in codex["required_backends"]
+    conflicts = [row for row in rows if row["backend"] == "opencode"]
+    assert len(conflicts) == 2
+    assert all(row["proposed_action"] == "keep_native" and row["notes_key"] is None for row in conflicts)
+
+
+def test_mh_mig_005_pending_rc13_scan_resumes_without_rewriting_journal(monkeypatch, tmp_path):
+    relay = {"apiKey": "fixture-key", "baseURL": "https://relay.example/v1?region=east"}
+    service, store, adapter, _, _ = _opencode_upgrade(monkeypatch, tmp_path, v2=relay)
+    [row] = service.migration_scan()["items"]
+    adapter.fail_sync_count = 1
+    with pytest.raises(ModelHubError, match="migration_recovery_pending"):
+        asyncio.run(service.migration_apply([row["id"]], clean_api_keys=True))
+    journal = service.migration_journal
+    pending = journal.load()
+    assert pending["phase"] == "exposed"
+    # gh-v3.2.13rc13 stored the explicitly chosen row with its scan defaults.
+    [saved] = pending["items"]
+    saved.update(selected=False, requires_confirmation=True, config_sections=["providers"],
+                 base_url="https://relay.example/v1")
+    journal.save(pending)
+    before = journal.path.read_bytes()
+    scan = service.migration_scan()
+    _validate_scan(scan)
+    assert journal.path.read_bytes() == before
+    [resume] = scan["items"]
+    assert not {"requires_confirmation", "base_url", "config_sections"}.intersection(resume)
+    assert resume["id"] == row["id"]
+    assert asyncio.run(service.migration_apply([resume["id"]], clean_api_keys=True))["applied"] == 1
+    assert journal.load() is None and len(adapter.provisioned) == 1
+    [source] = store.config.sources
+    assert adapter.keys[source.credential_ref][2:] == (relay["apiKey"], relay["baseURL"])
+
+
 def test_mh_mig_003_v2_endpoint_never_inherits_legacy_auth(monkeypatch, tmp_path):
     relay = "http://127.0.0.1:10477/v1"
     key = "fixture-old-auth"
@@ -362,12 +405,13 @@ def test_mh_mig_003_v2_endpoint_never_inherits_legacy_auth(monkeypatch, tmp_path
     )
     scan = service.migration_scan()
     assert all(value not in json.dumps(scan) for value in (key, "private-value"))
-    [info] = [row for row in scan["items"] if row.get("base_url") == relay]
+    _validate_scan(scan)
+    [info] = [row for row in scan["items"] if row["source_paths"] == [str(path)]]
     assert info["proposed_action"] == "keep_native" and not info["selected"]
     assert info["masked_credential"] is None
     [old] = [row for row in scan["items"] if row["proposed_action"] == "import"]
     assert not old.get("base_url") and old["source_paths"] == [str(auth)]
-    assert not old["selected"] and old["requires_confirmation"]
+    assert old["selected"] and not old.get("requires_confirmation")
     before = path.read_bytes(), auth.read_bytes()
     with pytest.raises(ModelHubError, match="migration_item_conflict"):
         asyncio.run(service.migration_apply([info["id"]], clean_api_keys=True))
@@ -397,91 +441,87 @@ def test_mh_mig_005_opencode_mirrors_import_once_and_clean_both_copies(monkeypat
     options = {"baseURL": "http://127.0.0.1:10477/v1", "apiKey": "fixture-mirrored"}
     service, store, adapter, path, _ = _opencode_upgrade(monkeypatch, tmp_path, v1=options, v2=options)
     [row] = service.migration_scan()["items"]
-    assert row["requires_confirmation"] and not row["selected"]
-    assert row["base_url"] == options["baseURL"]
+    assert row["selected"] and not row.get("requires_confirmation")
+    _validate_scan({"items": [row]})
     assert options["apiKey"] not in json.dumps(row)
-    assert row["config_sections"] == ["provider", "providers"]
     for _ in range(2):
         assert asyncio.run(service.migration_apply([row["id"]], clean_api_keys=True))["applied"] == 1
     assert len(store.config.sources) == len(adapter.provisioned) == 1
+    assert [key[2:] for key in adapter.keys.values()] == [(options["apiKey"], options["baseURL"])]
     assert json.loads(path.read_text()) == {"provider": {"openai": {}}, "providers": {"openai": {}}}
 
 
-@pytest.mark.parametrize("different", ["apiKey", "baseURL"])
-@pytest.mark.parametrize("choice", ["provider", "providers", "both"])
-def test_mh_mig_005_distinct_opencode_rows_follow_individual_consent(monkeypatch, tmp_path, different, choice):
+@pytest.mark.parametrize("different", ["apiKey", "baseURL", "query"])
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_mh_mig_005_group_keeps_conflicting_opencode_grants_native(monkeypatch, tmp_path, different, cleanup):
     old = {"baseURL": "http://127.0.0.1:10477/v1", "apiKey": "fixture-aaaa-same"}
     new = dict(old)
-    new[different] = "fixture-bbbb-same" if different == "apiKey" else "http://127.0.0.1:10478/v1"
-    service, store, adapter, path, _ = _opencode_upgrade(monkeypatch, tmp_path, v1=old, v2=new)
+    if different == "query":
+        new["baseURL"] += "?region=east"
+    else:
+        new[different] = "fixture-bbbb-same" if different == "apiKey" else "http://127.0.0.1:10478/v1"
+    service, store, adapter, path, auth = _opencode_upgrade(monkeypatch, tmp_path, v1=old, v2=new)
+    _write(auth, json.dumps({"anthropic": {"type": "api", "key": "fixture-unrelated"}}))
+    before = path.read_bytes(), auth.read_bytes()
     rows = service.migration_scan()["items"]
-    assert len(rows) == len({row["id"] for row in rows}) == 2
     assert rows == service.migration_scan()["items"]
-    assert all(row["requires_confirmation"] and not row["selected"] for row in rows)
     assert all(options["apiKey"] not in json.dumps(rows) for options in (old, new))
-    ids = [row["id"] for row in rows if choice == "both" or choice in row["config_sections"]]
-    expected = {"provider": old, "providers": new}
-    targets = {(o["apiKey"], o["baseURL"]) for section, o in expected.items() if choice in ("both", section)}
-    for _ in range(2):
-        assert asyncio.run(service.migration_apply(ids, clean_api_keys=True))["applied"] == len(targets)
-    assert len(store.config.sources) == len(adapter.provisioned) == len(targets)
-    assert {entry[2:] for entry in adapter.keys.values()} == targets
-    result = json.loads(path.read_text())
-    for section, field in (("provider", "options"), ("providers", "settings")):
-        if choice not in ("both", section):
-            assert result[section]["openai"][field] == expected[section]
-        else:
-            assert "apiKey" not in result[section]["openai"].get(field, {})
+    ids = [row["id"] for row in rows if row["proposed_action"] == "import"]
+    assert asyncio.run(service.migration_apply(ids, clean_api_keys=cleanup))["applied"] == 1
+    assert len(store.config.sources) == len(adapter.provisioned) == 1
+    assert [entry[2:] for entry in adapter.keys.values()] == [("fixture-unrelated", None)]
+    assert path.read_bytes() == before[0]
+    assert json.loads(auth.read_text()) == ({} if cleanup else json.loads(before[1]))
+    skipped = [row for row in rows if row["vendor"] == "openai"]
+    assert len({row["id"] for row in skipped}) == 2
+    assert all(row["proposed_action"] == "keep_native" and not row["selected"] for row in skipped)
+    for row in skipped:
+        with pytest.raises(ModelHubError, match="migration_item_conflict"):
+            asyncio.run(service.migration_apply([row["id"]], clean_api_keys=True))
+    assert path.read_bytes() == before[0]
 
 
-def test_mh_mig_005_skipping_v2_relay_does_not_block_other_imports(monkeypatch, tmp_path):
+def test_mh_mig_005_v2_relay_requires_complete_current_group(monkeypatch, tmp_path):
     relay = {"apiKey": "fixture-relay", "baseURL": "http://127.0.0.1:10477/v1"}
     service, _, adapter, path, auth = _opencode_upgrade(monkeypatch, tmp_path, v2=relay)
     _write(auth, json.dumps({"anthropic": {"type": "api", "key": "fixture-unrelated"}}))
     rows = service.migration_scan()["items"]
-    [optional] = [row for row in rows if not row["selected"]]
-    [required] = [row for row in rows if row["selected"]]
-    assert optional["requires_confirmation"] and optional["base_url"] == relay["baseURL"]
-    before = path.read_bytes()
-    with pytest.raises(ModelHubError, match="migration_item_conflict"):
-        asyncio.run(service.migration_apply([optional["id"]], clean_api_keys=True))
-    assert not adapter.provisioned
-    result = asyncio.run(service.migration_apply([required["id"]], clean_api_keys=True))
-    assert result["applied"] == 1 and path.read_bytes() == before
-    assert [entry[0] for entry in adapter.keys.values()] == ["anthropic"]
-    [remaining] = service.migration_scan()["items"]
-    assert not remaining["selected"]
+    assert len(rows) == 2 and all(row["selected"] for row in rows)
+    before = path.read_bytes(), auth.read_bytes()
+    for row in rows:
+        with pytest.raises(ModelHubError, match="migration_item_conflict"):
+            asyncio.run(service.migration_apply([row["id"]], clean_api_keys=True))
+    assert (path.read_bytes(), auth.read_bytes()) == before
     path.write_text(path.read_text().replace("10477", "10478"))
     with pytest.raises(ModelHubError, match="migration_item_conflict"):
-        asyncio.run(service.migration_apply([remaining["id"]]))
-    assert len(adapter.provisioned) == 1
+        asyncio.run(service.migration_apply([row["id"] for row in rows]))
+    assert not adapter.provisioned
+    ids = [row["id"] for row in service.migration_scan()["items"]]
+    assert asyncio.run(service.migration_apply(ids, clean_api_keys=True))["applied"] == 2
+    assert {entry[2:] for entry in adapter.keys.values()} == {
+        ("fixture-unrelated", None), ("fixture-relay", "http://127.0.0.1:10478/v1"),
+    }
+    assert json.loads(auth.read_text()) == {}
+    assert json.loads(path.read_text())["providers"]["openai"] == {}
 
 
 @pytest.mark.parametrize("same_key", [False, True])
-def test_mh_mig_005_relay_opt_in_leaves_legacy_auth_native(monkeypatch, tmp_path, same_key):
+def test_mh_mig_005_relay_conflict_keeps_both_relay_and_legacy_auth_native(monkeypatch, tmp_path, same_key):
     legacy = "fixture-legacy-auth"
     relay = {"baseURL": "https://relay.example/v1", "apiKey": legacy if same_key else "fixture-v2-auth"}
     service, store, adapter, path, auth = _opencode_upgrade(monkeypatch, tmp_path, v2=relay, auth_key=legacy)
-    before = auth.read_bytes()
+    before = path.read_bytes(), auth.read_bytes()
     rows = service.migration_scan()["items"]
-    assert len(rows) == 2 and all(not item["selected"] for item in rows)
-    [key] = [item for item in rows if item.get("base_url") == relay["baseURL"]]
-    assert key["source_paths"] == [str(path)]
-    assert asyncio.run(service.migration_apply([key["id"]], clean_api_keys=True))["applied"] == 1
-    [source] = store.config.sources
-    assert adapter.keys[source.credential_ref][2:] == (relay["apiKey"], relay["baseURL"])
-    assert auth.read_bytes() == before
-    assert json.loads(path.read_text())["providers"]["openai"] == {}
-    [remaining] = service.migration_scan()["items"]
-    assert remaining["source_paths"] == [str(auth)] and not remaining.get("base_url")
+    assert len(rows) == 2 and all(item["proposed_action"] == "keep_native" for item in rows)
+    assert {tuple(item["source_paths"]) for item in rows} == {(str(path),), (str(auth),)}
+    with pytest.raises(ModelHubError, match="migration_item_conflict"):
+        asyncio.run(service.migration_apply([item["id"] for item in rows], clean_api_keys=True))
+    assert not adapter.provisioned and not store.config.sources
+    assert (path.read_bytes(), auth.read_bytes()) == before
 
 
 def test_migration_cleanup_preserves_unselected_v1_and_retained_v2_db_base_url(monkeypatch, tmp_path) -> None:
-    """Contract: Selecting auth.json Y@A and V2 X@B with cleanup must not erase unselected V1 X@A,
-    and cleaning a static V2 key must keep baseURL when opencode.db retains an active same-ID login.
-    Regression: PR #5498 comment 7722427073 item 1.
-    Gap: Earlier cleanup keyed carried_opencode without section and omitted opencode.db from retained_auth.
-    """
+    """Preserve conflicting grants and the endpoint of an independent retained DB login."""
     import sqlite3
 
     home = tmp_path / "home"
@@ -494,7 +534,10 @@ def test_migration_cleanup_preserves_unselected_v1_and_retained_v2_db_base_url(m
         json.dumps(
             {
                 "provider": {"openai": {"options": {"apiKey": "key-X-shared", "baseURL": "https://a.example/v1"}}},
-                "providers": {"openai": {"settings": {"apiKey": "key-X-shared", "baseURL": "https://b.example/v1"}}},
+                "providers": {
+                    "openai": {"settings": {"apiKey": "key-X-shared", "baseURL": "https://b.example/v1"}},
+                    "anthropic": {"settings": {"apiKey": "fixture-other", "baseURL": "https://c.example/v1"}},
+                },
             }
         ),
     )
@@ -502,40 +545,24 @@ def test_migration_cleanup_preserves_unselected_v1_and_retained_v2_db_base_url(m
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE credential (id TEXT, integration_id TEXT, active INTEGER)")
-    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_oai', 'openai', 1)")
+    conn.execute("INSERT INTO credential (id, integration_id, active) VALUES ('c_ant', 'anthropic', 1)")
     conn.commit()
     conn.close()
 
     service, _store, _adapter = _service(tmp_path, migration_home=home)
     scan_items = service.migration_scan()["items"]
-    # Select auth.json Y@A (masked key-Y) and V2 X@B (base_url https://b.example/v1); leave V1 X@A unselected.
-    pick_y_a = [
-        it for it in scan_items
-        if it.get("proposed_action") == "import"
-        and it.get("base_url") == "https://a.example/v1"
-        and "Y" in str(it.get("masked_credential") or "")
-    ]
-    pick_x_b = [
-        it for it in scan_items
-        if it.get("proposed_action") == "import"
-        and it.get("base_url") == "https://b.example/v1"
-    ]
-    assert len(pick_y_a) == 1 and len(pick_x_b) == 1
-    assert asyncio.run(service.migration_apply([pick_y_a[0]["id"], pick_x_b[0]["id"]], clean_api_keys=True))["applied"] == 2
-
-    saved = json.loads(path.read_text(encoding="utf-8"))
-    # Unselected V1 X@A (key AND URL) MUST survive intact.
+    [other] = [row for row in scan_items if row["proposed_action"] == "import"]
+    assert other["vendor"] == "anthropic"
+    assert asyncio.run(service.migration_apply([other["id"]], clean_api_keys=True))["applied"] == 1
+    saved = json.loads(path.read_text())
     assert saved["provider"]["openai"]["options"] == {"apiKey": "key-X-shared", "baseURL": "https://a.example/v1"}
-    # V2 static key was removed, while baseURL stays for the retained opencode.db login.
-    assert saved["providers"]["openai"]["settings"] == {"baseURL": "https://b.example/v1"}
+    assert saved["providers"]["openai"]["settings"] == {"apiKey": "key-X-shared", "baseURL": "https://b.example/v1"}
+    assert json.loads(auth.read_text())["openai"]["key"] == "key-Y-auth"
+    assert saved["providers"]["anthropic"]["settings"] == {"baseURL": "https://c.example/v1"}
 
 
 def test_migration_scan_masks_blocked_v1_secrets_and_path_relay_tokens(monkeypatch, tmp_path) -> None:
-    """Contract: Blocked V1 options.apiKey/headers values are treated as secrets and opaque path-only
-    relay segments (including short tokens) are masked in public scan base_url before user confirmation.
-    Regression: PR #5498 comment 7722427073 item 2.
-    Gap: Earlier scan only gathered secrets from non-blocked items and emitted path tokens verbatim.
-    """
+    """Reject known secrets from blocked V1 providers and keep other paths private."""
     home = tmp_path / "home"
     _isolate_native_home(monkeypatch, home)
     path = home / ".config" / "opencode" / "opencode.json"
@@ -572,16 +599,13 @@ def test_migration_scan_masks_blocked_v1_secrets_and_path_relay_tokens(monkeypat
     assert "blocked-secret-val" not in serialized
     assert "hdr-secret-tok" not in serialized
     assert "a9b2c" not in serialized
-    assert any(it.get("base_url") == "https://relay.example/***/***/v1" for it in scan_items)
+    actions = {row["vendor"]: row["proposed_action"] for row in scan_items}
+    assert actions["openai"] == actions["anthropic"] == "reauth"
+    assert actions["deepseek"] == "keep_native"
 
 
 def test_migration_cleanup_preserves_unselected_v1_env_ref_and_shell_export(monkeypatch, tmp_path) -> None:
-    """Contract: Selecting auth.json Y@A and V2 X@B with cleanup preserves an unselected V1
-    {env:RELAY_KEY} reference, its baseURL, and its shell export line; and an unrelated header
-    like X-Provider: openai does not block an eligible api.openai.com import.
-    Regression: PR #5498 comment 7722740470 items 1 & 4.
-    Gap: Earlier alternate rows inherited primary shell_variables and collected all header values as secrets.
-    """
+    """Cleanup of an independent provider must preserve every reference of a conflicting grant."""
     home = tmp_path / "home"
     _isolate_native_home(monkeypatch, home)
     zshrc = home / ".zshrc"
@@ -597,7 +621,8 @@ def test_migration_cleanup_preserves_unselected_v1_env_ref_and_shell_export(monk
                     "hdr-ok": {"options": {"headers": {"X-Provider": "openai"}, "baseURL": "https://hdr.example/v1"}},
                 },
                 "providers": {
-                    "openai": {"settings": {"apiKey": "key-X-shared", "baseURL": "https://api.openai.com/v1"}},
+                    "openai": {"settings": {"apiKey": "key-X-shared", "baseURL": "https://b.example/v1"}},
+                    "anthropic": {"settings": {"apiKey": "fixture-other", "baseURL": "https://api.openai.com/v1"}},
                 },
             }
         ),
@@ -606,21 +631,12 @@ def test_migration_cleanup_preserves_unselected_v1_env_ref_and_shell_export(monk
 
     service, _store, _adapter = _service(tmp_path, migration_home=home)
     scan_items = service.migration_scan()["items"]
-    # Item 4: X-Provider: openai must NOT block https://api.openai.com/v1.
-    pick_x_b = [
-        it for it in scan_items
-        if it.get("proposed_action") == "import"
-        and it.get("base_url") == "https://api.openai.com/v1"
-    ]
-    pick_y_a = [
-        it for it in scan_items
-        if it.get("proposed_action") == "import"
-        and it.get("base_url") == "https://a.example/v1"
-        and "Y" in str(it.get("masked_credential") or "")
-    ]
-    assert len(pick_x_b) == 1 and len(pick_y_a) == 1
-    assert asyncio.run(service.migration_apply([pick_y_a[0]["id"], pick_x_b[0]["id"]], clean_api_keys=True))["applied"] == 2
-
+    # X-Provider: openai is a label and must not block the independent endpoint.
+    [other] = [row for row in scan_items if row["proposed_action"] == "import"]
+    assert other["vendor"] == "anthropic"
+    assert asyncio.run(service.migration_apply([other["id"]], clean_api_keys=True))["applied"] == 1
+    assert [key[2:] for key in _adapter.keys.values()] == [("fixture-other", "https://api.openai.com/v1")]
+    assert json.loads(auth.read_text())["openai"]["key"] == "key-Y-auth"
     saved = json.loads(path.read_text(encoding="utf-8"))
     # Unselected V1 {env:RELAY_KEY} and its baseURL AND export line in .zshrc MUST survive intact.
     assert saved["provider"]["openai"]["options"] == {"apiKey": "{env:RELAY_KEY}", "baseURL": "https://a.example/v1"}
@@ -628,11 +644,7 @@ def test_migration_cleanup_preserves_unselected_v1_env_ref_and_shell_export(monk
 
 
 def test_migration_scan_masks_host_labels_matching_blocked_headers(monkeypatch, tmp_path) -> None:
-    """Contract: Hostname labels matching blocked header/token values (including X-Access and
-    non-keyword custom headers) are blocked or masked in public scan base_url before confirmation.
-    Regression: PR #5498 comment 7723751509 item 3.
-    Gap: Earlier scan only masked path segments and did not include X-Access or host-label masking.
-    """
+    """Only credential-bearing headers should block a matching destination."""
     home = tmp_path / "home"
     _isolate_native_home(monkeypatch, home)
     path = home / ".config" / "opencode" / "opencode.json"
@@ -665,5 +677,111 @@ def test_migration_scan_masks_host_labels_matching_blocked_headers(monkeypatch, 
     serialized = json.dumps(scan_items)
     assert "xaccess-secret-val" not in serialized
     assert "tenant998877" not in serialized
-    assert any(it.get("base_url") == "https://***.relay.example/v1" for it in scan_items)
-    assert any(it.get("base_url") == "https://api.openai.com/v1" for it in scan_items)
+    actions = {row["vendor"]: row["proposed_action"] for row in scan_items}
+    assert actions["openai"] == "reauth"
+    assert actions["anthropic"] == actions["deepseek"] == "keep_native"
+
+
+def test_migration_scan_rejects_secret_host_labels_and_keeps_real_routes_private(monkeypatch, tmp_path) -> None:
+    """Block known credentials even in the last two labels. Preserve unrelated routes."""
+    home = tmp_path / "home"
+    _isolate_native_home(monkeypatch, home)
+    path = home / ".config" / "opencode" / "opencode.json"
+    _write(
+        path,
+        json.dumps(
+            {
+                "provider": {
+                    "hdr-source": {
+                        "options": {
+                            "headers": {
+                                "X-Access": "qrst",
+                                "X-Access-Short": "q9r2",
+                                "X-Custom-Dotted": "tok.123",
+                                "X-Custom-Root": "rootlbl",
+                                "X-Custom-Tld": "tldlbl",
+                                "X-Provider": "openai",
+                                "User-Agent": "opaque913",
+                            },
+                            "baseURL": "https://v1.example/v1",
+                        }
+                    },
+                    "vendor-secret": {
+                        "options": {
+                            "headers": {
+                                "X-Access-Key": "anthropic",
+                                "X-Provider": "opaque777",
+                            },
+                            "baseURL": "https://v1b.example/v1",
+                        }
+                    },
+                },
+                "providers": {
+                    "openai": {"settings": {"baseURL": "https://qrst.relay.example/v1"}},
+                    "anthropic": {"settings": {"baseURL": "https://relay.qrst/v1"}},
+                    "deepseek": {"settings": {"baseURL": "https://gw-tok.123-end.relay.example/v1"}},
+                    "openrouter": {"settings": {"baseURL": "https://api.tok.123/v1"}},
+                    "google": {"settings": {"baseURL": "https://rootlbl.tldlbl/v1"}},
+                    "groq": {"settings": {"baseURL": "https://api.anthropic.com/v1"}},
+                    "mistral": {"settings": {"baseURL": "https://api.openai.com/v1"}},
+                    "xai": {"settings": {"baseURL": "https://gw-q9r2.relay.example/v1"}},
+                    "cohere": {"settings": {"baseURL": "https://opaque913.relay.example/v1"}},
+                    "perplexity": {"settings": {"baseURL": "https://opaque777.relay.example/v1"}},
+                },
+            }
+        ),
+    )
+    service, _store, _adapter = _service(tmp_path, migration_home=home)
+    scan_items = service.migration_scan()["items"]
+    serialized = json.dumps(scan_items)
+    for leaked in ("qrst", "q9r2", "tok.123", "rootlbl", "tldlbl", "api.anthropic.com", "opaque913", "opaque777"):
+        assert leaked not in serialized
+
+    by_vendor = {it.get("vendor"): it for it in scan_items if it.get("vendor") in {
+        "openai", "anthropic", "deepseek", "openrouter", "google", "groq", "mistral", "xai", "cohere", "perplexity",
+    }}
+    _validate_scan({"items": scan_items})
+    for vendor in ("openai", "anthropic", "groq", "xai"):
+        assert by_vendor[vendor]["proposed_action"] == "reauth"
+    raw_items = {
+        it.vendor: it
+        for it in scan_native_configs(_store.load(), home=home, mask_credential=lambda _: "***")
+    }
+    assert raw_items["deepseek"].base_url == "https://gw-tok.123-end.relay.example/v1"
+    assert raw_items["openrouter"].base_url == "https://api.tok.123/v1"
+    assert raw_items["google"].base_url == "https://rootlbl.tldlbl/v1"
+    assert raw_items["cohere"].base_url == "https://opaque913.relay.example/v1"
+    assert raw_items["perplexity"].base_url == "https://opaque777.relay.example/v1"
+    assert raw_items["mistral"].base_url == "https://api.openai.com/v1"
+    assert raw_items["openai"].base_url is None
+    assert raw_items["xai"].base_url is None
+
+
+def test_mh_mig_003_short_substrings_never_change_private_routes(monkeypatch, tmp_path):
+    home = tmp_path / "native"
+    _isolate_native_home(monkeypatch, home)
+    relay = "https://gwq.gwa9.gwz.gw3.gw4.gw5.relay.example/v1"
+    ordinary = "https://api.openai.com/v1"
+    _write(home / ".local/share/opencode/auth.json", json.dumps({"groq": {"type": "api", "key": "q"}}))
+    _write(home / ".zshrc", 'export RELAY_KEY="5"\n')
+    _write(home / ".config/opencode/opencode.json", json.dumps({
+        "provider": {
+            "anthropic": {"options": {"apiKey": "a9"}},
+            "deepseek": {"options": {"apiKey": "{env:RELAY_KEY}", "baseURL": "https://src.example"}},
+            "hdr": {"options": {"headers": {"X-Access": "Bearer z", "X-Provider": "openai"}}},
+        },
+        "providers": {
+            "hdr2": {"headers": {"X-Custom": "3"}},
+            "openrouter": {"settings": {"apiKey": "4", "baseURL": relay}},
+            "openai": {"settings": {"apiKey": "fixture", "baseURL": ordinary}},
+        },
+    }))
+    service, store, _ = _service(tmp_path, migration_home=home)
+    rows = {item["vendor"]: item for item in service.migration_scan()["items"]}
+    assert relay not in json.dumps(rows) and ordinary not in json.dumps(rows)
+    native = {it.vendor: it for it in scan_native_configs(store.load(), home=home, mask_credential=lambda _: "***")}
+    for vendor, destination in (("openrouter", relay), ("openai", ordinary)):
+        assert native[vendor].base_url == destination
+        assert native[vendor].id == rows[vendor]["id"]
+        assert rows[vendor]["proposed_action"] == "import"
+        assert rows[vendor]["selected"] and not rows[vendor].get("requires_confirmation")

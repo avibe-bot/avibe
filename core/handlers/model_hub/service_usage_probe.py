@@ -1974,7 +1974,13 @@ class _ModelHubUsageAndProbeMixin:
         if pending is not None:
             # Resume the selected operation even though native credentials
             # have already been withdrawn. Never expose the private journal.
-            return {"items": pending["items"]}
+            # Older journals include per-row review fields. Keep the saved
+            # operation intact and project only the grouped scan contract.
+            legacy = {"requires_confirmation", "base_url", "config_sections"}
+            return {"items": [
+                {key: value for key, value in row.items() if key not in legacy}
+                for row in pending["items"]
+            ]}
         config = self.store.load()
         return {
             "items": [

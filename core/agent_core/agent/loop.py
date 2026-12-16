@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -93,6 +94,9 @@ from core.agent_core.harness.context import (
     CLEAR_SOFT_RATIO,
     DEFAULT_MAX_OUTPUT_TOKENS,
     INEFFECTIVE_RATIO,
+    KEEP_IMAGE_BYTES,
+    MAX_CONTEXT_IMAGES,
+    MAX_CONTEXT_IMAGE_BYTES,
     UNPRODUCTIVE_CHECKPOINTS,
     MAX_OVERFLOWS,
     MAX_ROLLS,
@@ -141,6 +145,8 @@ from core.agent_core.harness.context import (
     notes_tokens,
     output_tokens,
     request_facts,
+    request_image_stats,
+    request_image_tokens,
     request_tokens,
     review_mind,
     rolling_cut,
@@ -353,6 +359,7 @@ class _PreparedConversation:
     tools: dict[str, Tool]
     view: ContextView
     budget: Budget | None
+    image_sizes: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -585,7 +592,9 @@ class Agent:
             route = preparing._refusals.render(deepcopy(selected), portable=False)
             prepared = await preparing._prepare_conversation(preparing.system, route)
             transition = (
-                preparing._context_transition(prepared.request, prepared.view, prepared.budget, _Ladder())
+                preparing._context_transition(
+                    prepared.request, prepared.view, prepared.budget, _Ladder(), image_sizes=prepared.image_sizes,
+                )
                 if prepared.budget is not None else None
             )
             facts = dict(
@@ -1515,7 +1524,10 @@ class Agent:
                     delivered_by_tool = bool(self._generated_images) or self._reply_sent_turn == self._ctx.turn_id
                     replied = has_reply(message, generated_images=delivered_by_tool)
                     normal_unanswered_stop = message.stop_reason == "stop" and not delivered_by_tool
-                    blank_stop = normal_unanswered_stop and _silent_stop(message)
+                    # A tool_use stop with only thinking or whitespace has no call to execute.
+                    blank_stop = (
+                        not delivered_by_tool and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
+                    )
                     response, final = await self._commit_model_message(
                         message,
                         emit,
@@ -1903,6 +1915,34 @@ class Agent:
         """
         return cache_cold(request, self._rows, now=self.context.clock(), last_model_at=self._last_model_at)
 
+    async def _image_sizes(self, request: ModelRequest) -> Mapping[str, int]:
+        """Look up raw stored byte sizes for images in ``request`` off the event loop.
+
+        Returns an empty mapping with zero I/O when images are unsupported, absent,
+        or the host does not expose ``image_sizes``.
+        """
+        if self.context is None or not request.supports_images:
+            return {}
+        tokens = request_image_tokens(request.messages)
+        if not tokens:
+            return {}
+        host = self.context.host
+        lookup = getattr(host, "image_sizes", None) if host is not None else None
+        if not callable(lookup):
+            return {}
+        unique = tuple(dict.fromkeys(tokens))
+        try:
+            if inspect.iscoroutinefunction(lookup):
+                found = await self._scope.call(lambda: lookup(unique))
+            else:
+                found = await self._scope.call(lambda: asyncio.to_thread(lookup, unique))
+        except (_Aborted, asyncio.CancelledError):
+            raise
+        except Exception:
+            logger.warning("Failed to look up context image sizes; using count-only guardrail", exc_info=True)
+            return {}
+        return found if isinstance(found, Mapping) else {}
+
     async def _prepare_conversation(self, system: str, selected: ModelSelection) -> _PreparedConversation:
         """Compose and budget before any context transition; also used by dry_tick."""
         view, history, anchor = await self._scope.call(lambda: read_in_worker(
@@ -1931,15 +1971,40 @@ class Agent:
         request, tools = await self._request(
             system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
         )
+        image_sizes = await self._image_sizes(request) if self.context is not None else {}
         plan = (
-            budget(request, selected.capabilities, transcript=view.messages, anchor=anchor)
+            budget(
+                request,
+                selected.capabilities,
+                transcript=view.messages,
+                anchor=anchor,
+                image_sizes=image_sizes,
+            )
             if self.context is not None else None
         )
-        return _PreparedConversation(request, tools, view, plan)
+        return _PreparedConversation(request, tools, view, plan, image_sizes)
+
+    def _normal_cut(
+        self,
+        view: ContextView,
+        plan: Budget,
+        *,
+        image_sizes: Optional[Mapping[str, int]] = None,
+    ) -> Optional[int]:
+        if plan.over_image_guardrail:
+            return normal_cut(
+                view.units,
+                plan.keep,
+                turn_inputs=self._turn_inputs,
+                pinned=view.pinned,
+                keep_image_bytes=KEEP_IMAGE_BYTES,
+                image_sizes=image_sizes,
+            )
+        return normal_cut(view.units, plan.keep, turn_inputs=self._turn_inputs, pinned=view.pinned)
 
     def _context_transition(
         self, request: ModelRequest, view: ContextView, plan: Budget, ladder: _Ladder,
-        *, minimal_checked: bool = False,
+        *, minimal_checked: bool = False, image_sizes: Optional[Mapping[str, int]] = None,
     ) -> ContextTransition | None:
         """Select the next effect without applying it, for both live and dry preparation."""
         if (not plan.can_fit and not minimal_checked) or ladder.refused:
@@ -1948,8 +2013,8 @@ class Agent:
             plan.est >= CLEAR_SOFT_RATIO * plan.threshold or self._cache_cold(request)
         ) and clearable_results(view):
             return "clear_tool_results"
-        if plan.est >= plan.threshold and not ladder.compacted and not self._stopped:
-            if normal_cut(view.units, plan.keep, turn_inputs=self._turn_inputs, pinned=view.pinned) is not None:
+        if (plan.est >= plan.threshold or plan.over_image_guardrail) and not ladder.compacted and not self._stopped:
+            if self._normal_cut(view, plan, image_sizes=image_sizes) is not None:
                 return "checkpoint"
         if plan.fits or ((ladder.summary_failed or self._stopped) and plan.can_fit):
             return None
@@ -1974,7 +2039,14 @@ class Agent:
                 await self._drain_steers(emit)
             prepared = await self._prepare_conversation(system, selected)
             if prepared.budget is None or not await self._stage(
-                system, selected, prepared.request, prepared.view, prepared.budget, emit, ladder,
+                system,
+                selected,
+                prepared.request,
+                prepared.view,
+                prepared.budget,
+                emit,
+                ladder,
+                image_sizes=prepared.image_sizes,
             ):
                 return prepared.request, prepared.tools
 
@@ -1987,13 +2059,15 @@ class Agent:
         plan: Budget,
         emit: Callable[..., Awaitable[None]],
         ladder: _Ladder,
+        *,
+        image_sizes: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """C-9 on the final request (sections 3 and 8); True when it changed the context.
 
         Whether the run still takes checkpoints is read from its live bound at every decision, never kept: a
         checkpoint attempt in this pass can use it up.
         """
-        transition = self._context_transition(request, view, plan, ladder)
+        transition = self._context_transition(request, view, plan, ladder, image_sizes=image_sizes)
         if transition is None:
             return False
         # A compaction may follow: read memo input off the event loop only on
@@ -2013,7 +2087,9 @@ class Agent:
                 raise self._exhausted(request, view, plan, kind=self._cause(view, minimal))
             # The minimal check is admission, not a replacement for the normal
             # clear/checkpoint ladder. Keep that order even on oversized input.
-            transition = self._context_transition(request, view, plan, ladder, minimal_checked=True)
+            transition = self._context_transition(
+                request, view, plan, ladder, minimal_checked=True, image_sizes=image_sizes,
+            )
         refused, ladder.refused = ladder.refused, False
         if transition == "clear_tool_results":
             await self._commit_context([("context_edit", clear_edit(target)) for target in clearable_results(view)])
@@ -2021,14 +2097,16 @@ class Agent:
         shrink = refused
         if not shrink:
             if transition == "checkpoint":
-                cut = normal_cut(view.units, plan.keep, turn_inputs=self._turn_inputs, pinned=view.pinned)
+                cut = self._normal_cut(view, plan, image_sizes=image_sizes)
                 if cut is not None:
                     ladder.compacted = True
                     turn = self._checkpoint_turn(request, view, plan, cut, mode="normal", reason="threshold")
                     if not self.side_turn_fits(turn, selected, system=system):
                         shrink = True  # no fork can take the whole context: the ladder from (b)
                     else:
-                        outcome = await self._checkpoint(system, selected, turn, emit)
+                        outcome = await self._checkpoint(
+                            system, selected, turn, emit, plan=plan, image_sizes=image_sizes,
+                        )
                         if outcome.ok:
                             return True
                         # A checkpoint request that overflowed means the whole context cannot fit a fork (b).
@@ -2038,7 +2116,9 @@ class Agent:
             # With no checkpoint request left to try, a request that can fit at all is sent; the provider judges.
             if not shrink and (ladder.summary_failed or self._stopped) and plan.can_fit:
                 return False
-        return await self._shrink(system, selected, request, view, plan, emit, ladder, refused=refused)
+        return await self._shrink(
+            system, selected, request, view, plan, emit, ladder, refused=refused, image_sizes=image_sizes,
+        )
 
     @property
     def _stopped(self) -> bool:
@@ -2148,6 +2228,7 @@ class Agent:
         ladder: _Ladder,
         *,
         refused: bool,
+        image_sizes: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """The overflow ladder (section 8), one loop; True when a step changed the context, False to send as it is.
 
@@ -2162,14 +2243,16 @@ class Agent:
                 return False
             if not stopped and not ladder.summary_failed and not ladder.compacted:
                 ladder.compacted = True
-                cut = normal_cut(units, plan.keep, turn_inputs=self._turn_inputs, pinned=view.pinned)
+                cut = self._normal_cut(view, plan, image_sizes=image_sizes)
                 turn = (
                     None
                     if cut is None
                     else self._checkpoint_turn(request, view, plan, cut, mode="normal", reason="overflow")
                 )
                 if turn is not None and self.side_turn_fits(turn, selected, system=system):
-                    outcome = await self._checkpoint(system, selected, turn, emit)
+                    outcome = await self._checkpoint(
+                        system, selected, turn, emit, plan=plan, image_sizes=image_sizes,
+                    )
                     if outcome.ok:
                         return True
                     ladder.summary_failed = not outcome.overflow
@@ -2294,7 +2377,14 @@ class Agent:
         return _Exhausted(plan.input_limit, tuple(parts), kind)
 
     async def _checkpoint(
-        self, system: str, selected: ModelSelection, turn: SideTurn, emit: Callable[..., Awaitable[None]]
+        self,
+        system: str,
+        selected: ModelSelection,
+        turn: SideTurn,
+        emit: Callable[..., Awaitable[None]],
+        *,
+        plan: Optional[Budget] = None,
+        image_sizes: Optional[Mapping[str, int]] = None,
     ) -> _Outcome:
         """Sections 6 and 7: a checkpoint turn, the side turn ``_checkpoint_turn`` built; on success its row joins
         the context. The events and the run's bound are the checkpoint's; the turn is ``side_turn``'s."""
@@ -2307,7 +2397,23 @@ class Agent:
             return _Outcome(False, result.overflow)
         row = result.folded
         assert row is not None  # a checkpoint's fold commits its row or fails
-        if mode == "normal" and row.payload["tokens_after_estimate"] >= INEFFECTIVE_RATIO * row.payload["threshold"]:
+        ineffective = False
+        if mode == "normal":
+            ineffective = row.payload["tokens_after_estimate"] >= INEFFECTIVE_RATIO * row.payload["threshold"]
+            if not ineffective and plan is not None and plan.over_image_guardrail:
+                after_count, after_bytes = request_image_stats(
+                    self._carried(_borrowed_context_view(self._rows)), image_sizes
+                )
+                ineffective = (
+                    (plan.image_count >= MAX_CONTEXT_IMAGES and after_count >= INEFFECTIVE_RATIO * MAX_CONTEXT_IMAGES)
+                    or (
+                        plan.image_bytes >= MAX_CONTEXT_IMAGE_BYTES
+                        and after_bytes >= INEFFECTIVE_RATIO * MAX_CONTEXT_IMAGE_BYTES
+                    )
+                    or after_count >= MAX_CONTEXT_IMAGES
+                    or after_bytes >= MAX_CONTEXT_IMAGE_BYTES
+                )
+        if ineffective:
             self._unproductive += 1  # it made too little room to count as progress
         await emit(
             CompactionFinished,

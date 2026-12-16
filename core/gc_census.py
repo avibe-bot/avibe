@@ -1,4 +1,4 @@
-"""One-shot local watchdog diagnostic. Only static labels and aggregate counts leave this module."""
+"""Bounded local watchdog heap census. Only static labels and aggregate counts leave this module."""
 
 from __future__ import annotations
 
@@ -55,6 +55,12 @@ _PATHS = (
     ("transcript_indexes", "agent_service.agents.@vibey.store"),
     ("transcript_locks", "agent_service.agents.@vibey.store._store._locks"),
     ("builtin_catalog", "model_hub_service._builtin_snapshot_cache"),
+    ("scheduled_tasks", "scheduled_task_service"),
+    ("watches", "watch_service"),
+    ("mcp_runtime", "mcp_runtime"),
+    ("runtime_work", "runtime_work_supervisor"),
+    ("session_manager", "session_manager"),
+    ("im_clients", "im_clients"),
 )
 
 
@@ -118,16 +124,31 @@ def _counts(controller):
                 if size > _EDGE_LIMIT - edges:
                     truncated = True
                     continue
-                children = gc.get_referents(obj)
+                try:
+                    children = gc.get_referents(obj)
+                except RuntimeError:
+                    truncated = True
+                    continue
             elif id(type(obj)) in follow:
                 if edges >= _EDGE_LIMIT:
                     truncated = True
                     continue
-                children = [object.__getattribute__(obj, "__dict__").get(follow[id(type(obj))])]
+                try:
+                    attrs = object.__getattribute__(obj, "__dict__")
+                except AttributeError:
+                    continue
+                if type(attrs) is not dict:
+                    continue
+                children = [attrs.get(follow[id(type(obj))])]
             elif obj is root:
                 # Fixed controller-owned root only; only traverse its already held
                 # container referents, never arbitrary user objects/descriptors.
-                children = [x for x in gc.get_referents(obj) if type(x) is dict or type(x) is list or type(x) is tuple]
+                try:
+                    referents = gc.get_referents(obj)
+                except RuntimeError:
+                    truncated = True
+                    continue
+                children = [x for x in referents if type(x) is dict or type(x) is list or type(x) is tuple]
             else:
                 continue
             if len(children) > _EDGE_LIMIT - edges:
@@ -147,9 +168,10 @@ def _counts(controller):
     )
 
 
-def sample_controller(controller, **trigger):
+def sample_controller(controller, **trigger) -> dict[str, object]:
     start = time.perf_counter()
     report = _counts(controller)
     report.update(trigger)
     report["elapsed_ms"] = round((time.perf_counter() - start) * 1000, 1)
     logging.getLogger("core.loop_watchdog").warning("GC census: %s", json.dumps(report, separators=(",", ":")))
+    return report

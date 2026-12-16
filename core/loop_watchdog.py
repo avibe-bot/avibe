@@ -66,6 +66,7 @@ GC_SLOW_SECONDS = 0.2
 # freeze retains (startup recovery still running, later first-use imports left
 # unfrozen) and its memory effect are unmeasured, bounded by the same unfreeze rollback.
 WARM_FREEZE_AFTER_SECONDS = 120
+ON_DEMAND_CENSUS_COOLDOWN_SECONDS = 30.0
 _MAX_GC_REPORTS = 64
 _MAX_OWN_CODES = 200_000
 # Written only at Vibey stream boundaries on the controller loop; sampled without a lock by GC.
@@ -116,6 +117,8 @@ class EventLoopWatchdog:
         self._census: Callable[[], None] | None = None
         self._census_due = False
         self._census_claimed = False
+        self._census_lock = threading.Lock()
+        self._last_on_demand_census_at: float | None = None
         self._watchdog_birth = self._answered_at
         self._warm_since = None
         self._trigger_candidates = -1
@@ -181,6 +184,42 @@ class EventLoopWatchdog:
                                                 trigger_uptime_s=round(self._trigger_uptime, 3),
                                                 sample_uptime_s=round(self._monotonic() - self._watchdog_birth, 3))
         return True
+
+    def sample_census_now(
+        self,
+        controller,
+        *,
+        cooldown_seconds: float = ON_DEMAND_CENSUS_COOLDOWN_SECONDS,
+    ) -> dict[str, object]:
+        """Run one bounded on-demand heap census regardless of uptime or open streams."""
+        if not self._census_lock.acquire(blocking=False):
+            return {"ok": False, "reason": "busy"}
+        try:
+            now = self._monotonic()
+            cooldown = max(0.0, float(cooldown_seconds))
+            if self._last_on_demand_census_at is not None and cooldown > 0.0:
+                elapsed = max(0.0, now - self._last_on_demand_census_at)
+                if elapsed < cooldown:
+                    return {
+                        "ok": False,
+                        "reason": "cooldown",
+                        "retry_after_s": round(cooldown - elapsed, 3),
+                    }
+            from core.gc_census import sample_controller
+
+            with self._freeze_lock:
+                freeze_state = self._freeze_state
+            report = sample_controller(
+                controller,
+                trigger="on_demand",
+                open_streams=_active_requests,
+                freeze_state=freeze_state,
+                sample_uptime_s=round(now - self._watchdog_birth, 3),
+            )
+            self._last_on_demand_census_at = self._monotonic()
+            return {"ok": True, "report": report}
+        finally:
+            self._census_lock.release()
 
     def _observe_gc(self, phase: str, info: dict[str, int]) -> None:
         if phase == "start":

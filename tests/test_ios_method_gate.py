@@ -158,7 +158,7 @@ def current_catalog(policy):
 def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_deleting_or_faking():
     p = Policy.load()
     compiled = current_catalog(p)
-    assert Counter(p.categories.values()) == {'GATING': 654, 'NIGHTLY': 1026}
+    assert Counter(p.categories.values()) == {'GATING': 654, 'NIGHTLY': 1043}
     owners = {k: {m for m, (kind, _) in p.owners.items() if kind == k} for k in ('fixture', 'external', 'retired')}
 
     # RC mode runs the exact RC manifest set across 4 shards, with 0 Node fixture consumers.
@@ -193,6 +193,28 @@ def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_d
     rc_with_new = p.select(compiled, [], 'workflow_dispatch', 'rc')
     assert Counter(sum(rc_with_new['shards'], [])) == Counter(p.rc_methods | {new})
     assert rc_with_new['unreviewed_gating'] == [new]
+
+
+def test_ios_ci_timing_weights_stay_aligned_across_manifests_and_balance_rc_shards():
+    """reviewed-tests.tsv and rc-candidate-set.tsv keep identical median_s weights and balance RC shards."""
+    reviewed_seconds = {
+        f'{t}/{c}/{m}': sec
+        for t, c, m, _cat, sec, _why in rows(DATA / 'reviewed-tests.tsv', 'target class method category median_s why')
+    }
+    rc_seconds = {
+        f'{t}/{c}/{m}': sec
+        for t, c, m, _bucket, sec, _ev in rows(DATA / 'rc-candidate-set.tsv', 'target class method bucket median_s evidence')
+    }
+    mismatches = {m: (reviewed_seconds.get(m), sec) for m, sec in rc_seconds.items() if reviewed_seconds.get(m) != sec}
+    assert mismatches == {}
+
+    p = Policy.load()
+    assert all(m in p.tenths and p.tenths[m] >= 0 for m in p.rc_methods)
+    rc = p.select(current_catalog(p), [], 'workflow_dispatch', 'rc')
+    assert max(rc['estimated_tenths']) - min(rc['estimated_tenths']) <= 2
+    shard_of = {m: idx for idx, shard in enumerate(rc['shards']) for m in shard}
+    top4 = sorted(p.rc_methods, key=lambda m: (-p.tenths[m], m))[:4]
+    assert len({shard_of[m] for m in top4}) == 4
 
 
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):
@@ -2908,6 +2930,25 @@ def test_gate_notices_are_bounded_and_need_the_marker(tmp_path, capsys):
     assert len(notes) == len(out[1:]) == gate.GATE_NOTICE_LIMIT
     assert all(len(note) == gate.GATE_NOTICE_CHARS for note in notes)
     assert out[1].startswith('::notice title=iOS test note (AvibeTests)::note 0 ')
+
+
+def test_same_origin_completion_trace_survives_a_full_notice_budget_and_process_retry(tmp_path, capsys):
+    log = tmp_path / 'AvibeTests.log'
+    earlier = [f'[popup-test] slow-wait {n}' for n in range(gate.GATE_NOTICE_LIMIT)]
+    retry = 'same-origin document=0.93 seconds; exit=1.0 seconds; web-content=terminated'
+    trace = (
+        'same-origin document=0.93 seconds; js-start=0.94 seconds; js-created=0.95 seconds; '
+        'js-delivered=0.96 seconds; confirmation-published=0.961 seconds; provisional-enter=0.962 seconds; '
+        'confirmation-nil-published=0.963 seconds; provisional-exit=0.964 seconds; receipt-armed=0.965 seconds; '
+        'app-await-returned=0.969 seconds; app-return=0.97 seconds; js-resolved=0.98 seconds; '
+        'js-completion=335.3 seconds; js-resumed=335.31 seconds; js-task-end=335.32 seconds; '
+        'exit=335.58 seconds; web-content=no-termination-seen; '
+        'longest gap js-resolved -> js-completion (334.32 seconds); beats at js-completion: clocks at 12:00'
+    )
+    log.write_text('\n'.join(f'prefix[gate-notice] {note}' for note in [*earlier, retry, trace]), encoding='utf-8')
+    notes = gate.surface_gate_notices(log, 'AvibeTests')
+    assert notes == [*earlier[:-2], retry, trace]
+    assert capsys.readouterr().out.splitlines()[-1] == f'::notice title=iOS test note (AvibeTests)::{trace}'
 
 
 def test_a_gate_notice_starts_its_own_line_after_a_replay_cut_mid_line(tmp_path, capsys):

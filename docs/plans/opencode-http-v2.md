@@ -1,54 +1,184 @@
-# OpenCode 2.x over native HTTP
+# OpenCode 2.x upgrade
 
-Decision date 2026-12-14. Baseline Avibe 295c56f46. Validation targets OpenCode 1.19.6 and 2.0.32. Treat support for other builds as a compatibility target, not evidence that they passed.
+Keep one OpenCode backend across Web and IM. A CLI upgrade should preserve
+the public Session, its native history, the selected model and the ability to
+steer, stop and fork. The reference upgrade is 1.19.6 to 2.0.32. Other builds
+need their own compatibility checks.
 
-## Goal and evidence
+## Runtime and project ownership
 
-Keep one built-in OpenCode backend, the existing Web and IM controls, explicit Avibe model selection, and one owner of each process, Session and Turn. A user upgrading the CLI can continue a saved conversation, steer a running task, stop it, and use Direct or Model Hub. Leave the CLI install, user files and regression version pin alone.
+[The controller](../../core/controller.py) owns one loopback server per
+[generation](../../modules/agents/opencode/server.py), which composes its
+protocol-specific HTTP client ([V1](../../modules/agents/opencode/client.py) or
+[V2](../../modules/agents/opencode/v2_client.py)) with no circular imports.
+Select the native HTTP client from the binary version and retain that protocol
+on adoption and Web leases. Confirm listener ownership before authentication.
+V2 checks authenticated JSON from `/api/info`. HTML from a legacy endpoint
+proves nothing. Bound startup retries and reject conflicting versions. Never
+switch protocols after a write.
 
-On the Web/controller path the old client expects JSON from /global/health, while 2.0.32 serves HTML there and on several legacy paths. It waits 120 seconds. An isolated V2 server answered /api/info and used a different message API. In a tool loop both native clients delivered a mid-turn instruction before the next model invocation. V2 ACP rejected concurrent prompts, and both ACP peers stopped work on stdin EOF. Implement the native path only. No ACP fallback, alternate backend, user version switch, extra daemon or second Turn state machine.
+[The V2 client](../../modules/agents/opencode/v2_client.py) initializes the
+project separately from server readiness. Pass `location.directory` on creation
+and check canonical paths on location, resume, picker and both sides of a fork.
+A symlink may name the same project. A missing or different path cannot prove
+ownership. Keep server authentication scoped to the generation and separate
+from provider and Hub credentials.
 
-References: [migration](https://opencode.ai/docs/migrate-v1/), [server API](https://opencode.ai/docs/build/api), [plugin migration](https://opencode.ai/docs/build/plugins/migrate-v1/) and [ACP](https://opencode.ai/docs/cli/acp/). Pin behavioral probes to real binaries because published types may advance.
+Require the [managed plugin](../../modules/agents/opencode/v2_plugin.js) for
+the current generation and directory before dispatch or managed Direct options.
+Bind tool execution to its caller, resolving child sessions through their
+parents. Refuse an unproved remote shell binding. Preserve tool restrictions,
+skills, attachments and managed MCP. Normalize V2 shell and question events for
+both live and restored polling.
 
-## A. Native client, Direct and lifecycle
+## Migration and model routing
 
-1. Inventory all OpenCodeServerClient consumers, including settings, auth, picker proof, controller, fork, diagnostics, background refresh and recovery. Select a client once per owned generation from the existing binary identity/version, and preserve its protocol on adoption and Web leases. Map missing legacy record fields compatibly. Never infer V2 from HTML alone. Verify the actual server version and reject unsupported or conflicting protocols with an actionable localized diagnostic. Never fall through to a different protocol after a write.
-2. Preserve one controller-owned loopback serve per generation. Reuse generation records, ownership checks, leases, request scopes, cleanup and launch hashes in server.py and client_manager.py. Confirm port ownership before sending authentication. On V2 require successful authenticated JSON from /api/info matching the owned process and version. Treat transient startup 503 as not ready within the existing bounded startup budget. Separate readiness from project initialization. Validate directory-scoped /api/location and propagate the same project to every scoped operation. UI leases from core/internal_server.py must use the same protocol and generation with no duplicate launch.
-3. Scope generated server auth to the owned process. Keep confidential material out of arguments, status, logs, browser responses and general generation metadata. Reuse protected local storage or an authenticated controller operation if recovery and UI access require it. Bind its lifetime to that generation. Do not pass service secrets to tool subprocesses or send them across redirects. Separate server authentication, upstream provider credentials and Hub credentials. Honor the configured provider and credential cutover. Validate API key add/remove and supported OAuth connect/redirect/disconnect through isolated fixtures, including exact provider ownership and failure paths. No live accounts.
-4. Keep V1 behavior. Put V2 translations in the OpenCode client and plugin, with a common normalized view for the existing poller. Translate /api/model, /api/agent and /api/integration by allowlisting public fields. Preserve provider/model IDs, agent mode, variants, current Direct picker visibility and removal rules. Validate proof against actual directory and provider data, never fabricate a V1 proof. No native default substitution. Apply the explicit agent, model and effort before prompt delivery, including changes on a reused session. Serialize these changes with the Turn. Test unset effort after an explicit one.
-5. Translate create, get, fork, prompt, message history, status and interrupt. Capture minimal sanitized V2 fixtures before fixing. V2 prompt returns a queued item ID. Preserve durable attempt identity via validated message IDs or echoed metadata, reconcile ambiguous acknowledgements before any retry. Preserve message order across pages, parts, tool IDs and incremental text. Associate terminal success, interruption or failure with this attempt, never a previous idle or a tool step. Reuse Avibe's result delivery and one terminal settlement, including multiple answers around a steer. Issue native steer on the active generation only. Do not silently queue or retry an ambiguous insertion. Interrupt with resume disabled, confirm cancellation and allow the next turn.
-6. Preserve system instructions, attachments, skills, subagent model and tool policy. Migrate the V2 plugin using setup(ctx) in a managed per-generation directory. Keep V1 hooks working. Scope caller context to the actual tool session for parallel calls, children and cancellation. Never inherit another session's binding. V2 shell creation alone lacks a reliable session ID. Propagate from tool execution, tested with reversed completion order. Preserve existing permission decisions, form handling and disabled tools. Avibe-managed MCP stays available. Preserve native MCP suppression per vibe/opencode_config.py, including V1's known per-name limitation. Verify differences such as shell versus bash and project-external access. Avoid expanding permissions implicitly or bypassing explicit user choices.
-7. Keep the public Session ID and use native migration, no DB conversion by Avibe. Wait boundedly for native migration when required. Check the saved native ID and continuity against existing durable message evidence. Distinguish missing, migrating, inaccessible, stale and unavailable histories. In a downgrade, 1.x may find the ID but miss 2.x messages. Preserve history and tell the user how to reopen with the right version when continuity cannot be verified. Never substitute a fresh session as a successful resume. Keep hot configuration changes on the next Turn. Respect explicit disable, credential cutover and explicit shutdown. On controller loss reattach only to a live, owned generation with the required dependencies. Reconcile saved polls exactly once. On lost execution report interruption or uncertain delivery without replaying tool effects.
-8. Keep V2 Hub closed with a clear localized error until B has proven a safe route. Apply this at shared launch preparation for both Web lease and Turn entry, not just the send call. Leave V1 Hub intact. Do not switch a Hub request to Direct. No broad refactor of the controller, poller or unrelated backends.
+OpenCode owns the [native migration](https://opencode.ai/docs/migrate-v1/) of
+configuration, logins and history. Wait for it within the startup budget.
+[Session continuity](../../modules/agents/opencode/session.py) persists a
+lightweight `opencode_v2_touched` marker before a session's first V2 write (also
+recognizing legacy `opencode_continuity.protocol == "v2"` markers and active V2
+polls) and refuses downgrading a 2.x-touched session back to OpenCode 1.x. There
+is no downgrade synchronization, automatic history merge or silent fresh start.
 
-### History, fork and delivery invariants before implementation
+[Model Hub import](../../core/handlers/model_hub/migration.py) requires separate
+user consent. Native migration grants no permission to import a provider into
+Hub or to change routing. Avibe selects the agent, model and effort explicitly,
+including when clearing a previous effort on a reused Session.
 
-- **Include offline readers.** modules/agents/native_sessions/opencode.py powers list, title, preview and the running fork point in core/services/session_fork.py and modules/agents/opencode/session.py. An isolated V2 sample had one stored session but the old reader listed zero. V1 uses session/message/part. V2 uses session_v2/session_message with a per-session sequence. Mixed stores contain both copies of the same ID, so table presence alone cannot choose the copy. Use the actual source version and binding. Keep existing SQLite access read-only, introspect compatible shapes, isolate it in the native provider, and respect workdir, archive and ownership filtering. Avoid history scans on the event loop.
-- **Freeze fork semantics.** Preserve the boundary at reservation. For A+B completed and C executing, fork, finish C, then speak in the child. Verify the upstream sees A+B but not C. Include a first-turn fork, missing boundary and a mixed store whose old branch contains only A. For an unresolved running boundary, preserve trim intent and surface an actionable error rather than silently copying the full tip. Preserve explicit terminal fork behavior.
-- **Proof after settlement.** A mixed fixture retained 14 of 14 prior native message IDs but contained later V2 replies absent in V1. Prefer a completed message ID scoped to the binding plus source protocol over timestamps or an in-memory cursor. Verify migrated IDs with actual fixtures. Use existing durable evidence first. If evidence expires with the poll, retain the minimum committed checkpoint in existing session metadata before retiring the poll, without message text, new tables or a global registry. Protect against stale writers. For legacy rows without a checkpoint, preserve normal V1-only resumes, establish continuity from the source history on migration, and refuse ambiguous cross-version writes. Verify before continuation, fork, and restored-poll reassignment. A failed baseline read cannot license a cross-version write. Test V1 A → V2 B → restart → same-ID stale V1 refusal → V2 continuation. Include V2 migration before a still-running V1 Turn finishes. Never discard a late completion.
-- **One receipt contract.** Before start or steer, persist its scoped attempt ID, generation, session and baseline. Prove the client-provided ID or metadata survives a dropped HTTP response using real 2.0.32. Reconcile queued and committed receipts for that exact attempt across restart using the existing recovery owner. Receipt means accepted, not completed. If unknown, report uncertainty, issue zero automatic resends and do not use an old idle event. Losing the original process permits only read-only settlement from exact evidence. Never treat a fresh server as the original running executor. Test both start and steer, including steering before the first model call after a tool.
+- **Direct.** Reconcile provider, integration and connection data. Exclude
+  internal Hub providers and distinguish public access from an authenticated
+  login. Check [picker inventory](../../modules/agents/opencode/picker_inventory.py)
+  against the actual project. Scope native login cleanup strictly to exact-ID
+  credentials (`cred.integration_id == provider_id`) with one final strict
+  [credential metadata](../../modules/agents/opencode/credentials.py) post-check;
+  disconnecting an alias removes only its own config and leaves another
+  provider's login untouched. Forward declared OAuth answers, commit
+  replacement settings before retiring an old same-ID login, surface partial
+  cleanup, and refuse conflicting destination and credential changes in the
+  shared preflight. Restore the pre-upgrade (`b3d167deb`) Hub test notice and
+  link and ordinary save feedback for both built-in and custom providers. Drop
+  the special login removal success message and Hub-owned probe detail. Preserve
+  ownership errors, reauthentication routing, failure details, restart and
+  catalog results, and authentication safeguards for both CLI versions. Warn
+  when a custom provider save succeeds but refresh fails or waits for the next
+  start.
+- **Migration.** Restore the same grouped consent in setup cards and Settings.
+  Both submit every importable row of each selected group. Offer a single
+  eligible V1 or V2 grant by default. Coalesce exact matches by provider,
+  protocol, full destination, key and auth scheme. When V1 and V2 grants for
+  a provider disagree, keep them native and preserve their keys, addresses
+  and references even when cleaning an independent import. A keyless V2 URL
+  cannot borrow V1 auth. Reject hidden or stale IDs and incomplete groups.
+  Keep destinations and section provenance internal. Validate real targets
+  and reject embedded credentials without generating URL previews. Omit
+  row-level confirmation and preview metadata from scans, including pending
+  `gh-v3.2.13rc13` journals. Project those records without rewriting them.
+  Conflicts carry no endpoint note when a shared assignment blocks a group.
+  Verify both surfaces and scan/apply with and without cleanup (MH-MIG-003,
+  MH-MIG-004, MH-MIG-005). This standalone restoration supersedes the UI
+  changes in #5498 and #5531. Runtime and config behavior stay unchanged.
+- **Model settings.** Resolve adapters independently in V1 and V2 config.
+  Preserve explicit adapter choices, provider-specific variants, Claude thinking
+  budgets and disabled effort. Apply edits without rewriting unrelated settings.
+  Direct Anthropic variants in both `provider` and `providers` use the shared
+  Claude model rules. Budget-based models and opaque relay IDs need explicit
+  `budgetTokens` (high above low). Adaptive Claude models use top-level `effort`
+  alongside adaptive thinking. `none` disables thinking and clearing the selection
+  removes the variant. Re-save an affected model once to replace old generated
+  `thinking.effort` entries. Leave native files untouched on startup. Verify the
+  saved configuration and loopback requests with 1.19.6 and 2.0.32.
+- **Hub.** The [runtime router](../../modules/agents/model_hub.py) owns source
+  selection and route identity. The V2 plugin checks the projected model and
+  final loopback destination, sets permitted headers and the wire model, and
+  blocks WebSocket bypass. Cover auxiliary and child requests. A failed Hub
+  route must never fall back to Direct.
 
-## B. Hub isolation and release acceptance
+**Configuration upgrade contract.** OpenCode 2.0.32 reads 1.19.6 config and
+imports legacy logins once. Leave both files in place. In Direct mode, read
+config sections, custom providers, API keys, and V1/V2 credential metadata via
+one shared `read_opencode_native_state` snapshot (`vibe/opencode_config.py`)
+backed by `modules/agents/opencode/credentials.py`, without offline
+cross-project alias scanning. Keep namespace-specific writes and strict picker
+checks. Hub import inspects both original sections separately to bind each key,
+destination and cleanup to the consented group. Never use the merged menu view
+to migrate a login or choose a Hub destination.
 
-1. Keep ModelHubRuntimeRouter in modules/agents/model_hub.py authoritative for menu mapping, selected source, credential and gateway metadata. Preserve existing route and usage correlation. Build the version-specific overlay privately without rewriting global or project settings. Check that the managed plugin is active for the current generation and project before any prompt or auxiliary request. Fail closed on missing or failed setup. No stale readiness file reused across generations.
-2. Native deep merge can preserve conflicting URL, headers, credential and body.model. In ten unprotected V2 ACP fixtures all replied but four targeted the wrong server and four failed header checks. Use real HTTP tests for acceptance. Keep the V1 replacement hook. For V2 constrain managed requests at model.request and final http.request, checking effective loopback destination, protocol, headers, route marker and final model against Avibe's projection. Preserve necessary provider headers. Cover primary, title, compaction and child requests. Ensure no unmanaged transport, including a WebSocket path, can bypass Hub. Keep Direct unaffected. Do not solve this by disabling user project configuration or renaming providers alone.
-3. Use the existing Web/controller E2E flows, real owned CLI and local Hub engine with two distinct loopback mock sources. Exercise Responses and Anthropic, plus Chat through supported conversion. Assert exact destination, wire model, synthetic credential category, route identity, expected final reply, no duplicate main request, zero requests to the other source and unchanged schema-bearing user config. Track V1 CLI schema insertion in initially empty config separately. Count auxiliary requests separately. Cover clean config, same-ID provider, model options, stale headers, model body overrides, provider filters, project/global settings and plugin startup failure. Also test Direct and Hub switches on a reused session. Review standalone CLI settings tests separately from serve. Keep the regression runner and global CLI unchanged.
+Verify both JSON orders, V1-only, V2-only, unknown and offline cases. Compare
+file hashes, effective logins (including NULL and zero flags), wire destinations,
+credentials and variants with both CLIs on loopback. Route permission updates
+through atomic full-JSON `_write_opencode_config` (refusing malformed existing
+configs), while keeping targeted JSONC member helpers for MCP hub edits. Verify
+that explicit replacement still retires the old same-ID login after persistence
+and that public scans disclose no destination or embedded credential.
 
-## Delivery and rollback
+[URL-only edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7729054561)
+must preserve a distinct V1 sign-in. A real 1.19.6 server used the config key
+after a URL change, but a fresh 2.0.32 import sent the other login to that new
+address. On confirmed V1 with both a config key and a different native login,
+refuse moving or clearing the destination without an explicit key before any
+write or restart. Check both save routes, unchanged destinations, legacy-only
+moves and explicit replacement. Preserve V2 and unknown-version behavior.
 
-- [x] Reproduce the V2 failure and freeze sanitized contract samples, then run the same checks after the fix. Use temporary HOME, XDG and AVIBE_HOME, loopback-only endpoints and synthetic secrets. Never log raw credentials, native settings or user messages.
-- [ ] Validate both versions for Direct, model changes, authentication, tool permissions, attachments, caller isolation, steer, stop, migration and fork. Reuse RUNTIME-GEN-021 through RUNTIME-GEN-025 and the relevant message delivery, auth and Hub scenarios. Test real interruption, late receipts, controller loss versus explicit stop, upgrade and downgrade. Include a bounded controller loop check.
-- [x] Validate B with both real binaries before claiming complete support. Update user documentation, diagnostics and translations. Track unverified platforms and flows explicitly.
-- [ ] Deliver A and B as separately reviewable commits in one PR with one release gate. Do not land a partial route that silently bypasses Hub. Run changed-file Ruff, applicable builds, exact-head Codex review, CI and resolve all threads. Owner approval is required before merging authentication or credential changes.
-- [ ] Post-merge verify master backstop and scheduled local Incus acceptance per repository policy. Never deploy unmerged code to shared master. Roll back through review while retaining the history guard and old 1.x path. An older Avibe build lacks the continuity guard and must not resume a stale downgraded copy. Do not downgrade user binaries or reset data automatically. Reopen sessions with the version holding the latest history.
+[Mixed provider edits](https://github.com/avibe-bot/avibe/pull/5539#issuecomment-7730138555)
+must inspect each raw destination and key that the writer would touch. The
+merged display can hide a different V1 destination or key. Without an explicit
+key, refuse an address change or clear when the sections disagree. Do this
+before catalog access, writes, login cleanup or restart in both editors.
+When all addresses already match, preserve each key and the login. Exercise
+both section orders, absent and distinct logins, matching V2 credentials,
+aligned edits and explicit replacement with the existing safeguards.
 
-## Review resolutions and implementation checks
+## Fork boundaries
 
-The two pre-implementation reviews required revisions. The history, receipt, single-release and lifecycle constraints above are part of acceptance. Additional integration checks follow.
+Freeze the settled prefix when the fork is requested. On V2 retain the last
+idle marker and use its successor as the exclusive cut, even after queued work
+starts. A missing saved marker invalidates the cut. Only an unbounded fork of
+a verified empty source may create an empty child. For V1 use the original
+start part and poll evidence to avoid splitting a steered turn. Imported
+history without idle markers needs the available older evidence. Repair
+wrapped ordering only for known versions before 1.18.15. Stop must follow
+the repaired session. See [native history reads](../../modules/agents/native_sessions/opencode.py).
 
-- **Credential ownership.** Maintain a version-aware provider view shared by Settings (vibe/api.py), AgentAuthService, picker proofs, launch identity and Hub migration. A 2.x connection may exist without a V1 auth.json entry. Separate static config from active native connections. Prefer authenticated V2 integration/credential APIs and OAuth attempt IDs. For launch invalidation use a bounded, off-loop digest of non-secret connection metadata if needed, never scan or hash the whole live database or extract credential values. Verify renewal vs replacement. Handle a switch to a static key through existing explicit credential actions and proper native disconnect semantics, with failure recovery. Never silently remove unrelated connections. Block an unsupported migration before writes. Test mixed V1 files and V2 OAuth, connected visibility, conflicting-provider cutover, cancellation and an unknown plugin or credential failing closed for picker proof. Recognize only the exact managed plugin for this launch.
-- **Service boundary.** Fix ordering in both _wait_until_ready and _serves_after_restart before the first authenticated probe. Account for owned child listeners under launchers. No authenticated redirects, including independent OAuth clients. Give the leased UI process the protocol and a protected generation-bound way to authenticate, not a password in a public response or general record. Check port loss, unowned listener (zero authenticated requests), stale/malformed credentials, cleanup on failed starts and restart adoption. Scrub both OpenCode password variables at the tool boundary even with no caller binding.
-- **Plugin and policy.** Use supported V2 config and hook shapes. The managed V2 plugin lives as a standalone packaged module (`modules/agents/opencode/v2_plugin.js`) loaded via `importlib.resources` and written per generation. Bootstrap the location before verifying plugin readiness for this generation and canonical directory. Do not install V1 files on V2 startup. Test overlapping V1/V2 generations and leftover V1 plugins. Do not rely on the unrecognized mcp.use rule. Verify effective suppression with a real fixture. V2 prompt lacks per-call system/tools fields. Use a scoped session instruction or context hook, refresh before a new Turn and remove stale instructions. Verify question, skill, managed MCP and the skill catalog from the model's view. Resolve permitted child tools only to a proven active same-generation parent, otherwise omit caller authority. Cover concurrent tools, permission waits, missing context, children and cancellation.
-- **Poll and control.** Read bounded pages in sequence order until the current attempt boundary is covered, keeping the immutable pre-turn read boundary separate from latest continuity evidence (`verify_session_checkpoint_history` in `modules/agents/opencode/session.py`, unified restored-poll session ID in `poll_loop.py`, unified steering boundary in `agent.py`, and newest-usable-page `tail_only` preflight for uncheckpointed histories). Deduplicate overlapping pages. Treat missing evidence as unknown, not complete. Skip control-only events, require fresh terminal evidence after the attempt and no pending input for this Turn. Test a long tool loop with multiple replies and a slow second Turn. Synchronize agent/model only at new Turn start. Verify variant reset against the CLI. Do not switch models or agents on a steer. Report the true version so legacy order repair never forks V2. Prefer structured scoped errors and only use redacted generation/session-specific diagnostics when necessary.
-- **Hub.** Test native providers alongside legacy provider configuration, agent-level body overrides and actual model selection before hooks. Do not depend on a provider transform seeing the final transport. Verify the chosen V2 projection on both protocols. Avoid blanket rewrites of unrelated user configuration. Reject ambiguous mappings before egress.
-- **Probe evidence.** With two identical texts and distinct metadata values, 2.0.32 showed the initial message in history and the queued steer in the inbox when HTTP response bodies were discarded. Both appeared exactly once in history after completion and restart. This does not establish the lost-connection case. Verify a dropped response and controller recovery with the actual implementation.
+## Turn recovery and Stop
+
+[The agent](../../modules/agents/opencode/agent.py) persists poll ownership,
+attempt and baseline before sending, and marks `opencode_v2_touched` before a
+session's first V2 write. Await SQLite work off the controller loop and finish
+outstanding writes before releasing ownership. The
+[poller](../../modules/agents/opencode/poll_loop.py) distinguishes input
+acceptance, a terminal answer and delivery.
+
+- Reattach to owned live work when the original OpenCode generation survives
+  with the same protocol. After a lost steer acknowledgement, check the relevant
+  V2 inbox and fresh history before closing on an earlier answer. Discard reads
+  overtaken by another steer. Keep network reads outside the poll state lock and
+  bound reconciliation failures.
+- After process loss or a protocol switch (for example, an in-flight V1 turn
+  across a 1.x to 2.x upgrade), align with Claude Code and Codex. Check
+  downgrade refusal first. Before retiring a legacy V2 active poll, persist
+  `opencode_v2_touched`. Skip already-terminal turns without emitting a second
+  notice. On V2, cancel only this turn's pending `/inbox` items (initial start
+  plus pending and accepted steers) and confirm zero residual items for this
+  turn while leaving unrelated items untouched; defer on transport failure.
+  Once clean, fail the durable Turn via `fail_restored_backend_turn_async`
+  (retiring unresolved steers as unconfirmed with original text and attachments
+  preserved, no automatic replay), emit one interruption notice via
+  `_report_interrupted_turn`, remove the poll and admit the next input.
+- Serialize Stop with dispatch. Confirm native interruption before reporting
+  success. Keep monitoring a refused stop and preserve natural completion.
+  Recheck ownership before retrying failed poll cleanup so a successor survives.
+
+## Acceptance and limits
+
+Use isolated homes, synthetic credentials and loopback endpoints. Count native
+calls, visible results and settlements separately. Verify the next turn works.
+The reference binaries have been exercised locally. Fixture coverage alone
+does not establish behavior on other operating systems, live accounts or IM.
+
+| Boundary | Regression evidence |
+| --- | --- |
+| Version, project, plugin and child attribution | [HTTP client](../../tests/test_opencode_v2_client.py) and [scope](../../tests/test_opencode_v2_scope_safety.py) |
+| Direct, OAuth, aliases and Hub consent | [Provider tests](../../tests/test_opencode_v2_providers_auth.py), [AUTH-SETUP-944](../../tests/scenarios/auth_setup/catalog.yaml) and [Hub migration](../../tests/test_model_hub_legacy_opencode_migration.py) |
+| Variants, reused sessions and delayed forks | [Reasoning variants](../../tests/test_opencode_reasoning_variants.py), [session manager](../../tests/test_opencode_session_manager.py) and [fork tests](../../tests/test_session_fork.py) |
+| Lost acknowledgements, interrupted streams, restart, SQLite contention and Stop | [Recovery](../../tests/test_opencode_v2_recovery_f3_f6.py), [restore](../../tests/test_opencode_restore_polls.py), [Stop](../../tests/test_opencode_stop_receipt.py) and [MESSAGE-DELIVERY-334](../../tests/scenarios/message_delivery/catalog.yaml) |

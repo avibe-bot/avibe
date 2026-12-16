@@ -8,9 +8,12 @@ publish.workspace = true
 
 [lib]
 # `_lib` keeps the library name distinct from the binary on Windows, as the
-# Tauri v2 scaffold requires.
+# Tauri v2 scaffold requires. Avibe Desktop ships only desktop binaries (iOS is
+# a native Swift app under `ios/`), so omitting mobile-only `staticlib` and
+# `cdylib` avoids archiving and linking the full dependency graph on every
+# `avibe_desktop_lib` compilation.
 name = "avibe_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = []
@@ -40,6 +43,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring"] }
+# Local interface enumeration for on-link prefix detection; already locked through iroh -> netwatch.
+netdev = { version = "0.48.1", default-features = false }
 percent-encoding = "2"
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde.workspace = true

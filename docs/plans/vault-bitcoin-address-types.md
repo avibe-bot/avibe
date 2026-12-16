@@ -123,8 +123,9 @@ failure never changes or deletes the public identities.
 Ordinary keypair responses use the same type tokens/list beside their existing
 signing_addresses fields; protected ordinary keys currently offer only supported
 typed Taproot, not Legacy/Native merely because public formatting can compute
-them. Ed25519 rows offer no BTC types. The UI defaults to p2tr when offered,
-otherwise the first server-listed type. A single type has no switch. If a list is
+them. Ed25519 rows offer no BTC types. The UI defaults to p2wpkh (Native SegWit)
+when offered, otherwise p2tr or the first server-listed type (in p2wpkh → p2tr →
+p2pkh order). A single type has no switch. If a list is
 missing on an older response, show only its existing btc_taproot row when present;
 never infer the other types or retain three BTC rows. The selected display type is
 browser-session preference only, not a persisted default, policy change or CLI

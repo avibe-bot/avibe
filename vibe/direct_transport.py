@@ -117,15 +117,15 @@ class _StreamLogBudget:
         self._arm()
         if self.sampled < 20:
             self.sampled += 1
-            logger.info("direct stream open stream=%d", ordinal)
+            logger.debug("direct stream open stream=%d", ordinal)
             return True
         self.opened += 1
         return False
 
     def close(self, sampled, ordinal, duration_ms, bytes_in, bytes_out):
         if sampled:
-            logger.info("direct stream close stream=%d duration_ms=%d bytes_in=%d bytes_out=%d",
-                        ordinal, duration_ms, bytes_in, bytes_out)
+            logger.debug("direct stream close stream=%d duration_ms=%d bytes_in=%d bytes_out=%d",
+                         ordinal, duration_ms, bytes_in, bytes_out)
             return
         self._arm()  # May close in a later window than it opened.
         self.closed += 1
@@ -201,6 +201,7 @@ class DirectTransportSupervisor:
         self._report_window = 0.0
         self._report_lines = self._report_skipped = 0
         self._report_pairs: set[int] = set()
+        self._report_states: dict[int, tuple[str, str, bool, str]] = {}
         self._path_reports = False
         self._device_reports = False
         self._connections = 0
@@ -498,6 +499,7 @@ class DirectTransportSupervisor:
             if message_type == "ready":
                 self._handle_ready(message)
                 self._report_pairs.clear()
+                self._report_states.clear()
                 self._device_reports = message.get("path_reports_v2") is True
                 self._path_reports = self._device_reports or message.get("path_reports_v1") is True
                 if self._path_reports:
@@ -622,6 +624,13 @@ class DirectTransportSupervisor:
                 "family": selected if ip else None, "rtt_ms": rtt,
             }
             client = self._rendezvous.observe_path(msg["peer"], msg["epoch"], msg["ordinal"], msg["phase"], path)
+        # The class of the selected path's address, as the sidecar classed it:
+        # `local` (private, shared address space, unique-local, link-local)
+        # or `global`; `none` through the relay, for an unknown path, and
+        # from a sidecar that does not say. Never the address.
+        scope = msg.get("scope") if self._device_reports else None
+        scope_label = scope or "none"
+        state = (msg["selected"], scope_label, msg["partial"], client)
         now = asyncio.get_running_loop().time()
         if now >= self._report_window:
             self._report_window = now + 60
@@ -630,25 +639,34 @@ class DirectTransportSupervisor:
         free = 60 - self._report_lines - len(self._report_pairs)
         if phase == "open" and ordinal not in self._report_pairs and free >= 2:
             self._report_pairs.add(ordinal)
+            self._report_states[ordinal] = state
+            log_level = logging.INFO
         elif phase == "close" and ordinal in self._report_pairs:
             self._report_pairs.remove(ordinal)
-        elif phase == "change" and ordinal in self._report_pairs and free >= 1:
-            pass
+            self._report_states.pop(ordinal, None)
+            log_level = logging.INFO
+        elif phase == "change" and ordinal in self._report_pairs:
+            changed = self._report_states.get(ordinal) != state
+            if not changed and not logger.isEnabledFor(logging.DEBUG):
+                return
+            if free < 1:
+                self._report_skipped += 1
+                return
+            if changed:
+                self._report_states[ordinal] = state
+                log_level = logging.INFO
+            else:
+                log_level = logging.DEBUG
         else:
             self._report_skipped += 1
             return
         self._report_lines += 1
-        # The class of the selected path's address, as the sidecar classed it:
-        # `local` (private, shared address space, unique-local, link-local)
-        # or `global`; `none` through the relay, for an unknown path, and
-        # from a sidecar that does not say. Never the address.
-        scope = msg.get("scope") if self._device_reports else None
         # Construct the logged values exclusively from the fixed schema above.
-        logger.info("direct path connection=%d phase=%s selected=%s scope=%s partial=%s suppressed=%d client=%s %s",
-                    msg["ordinal"], msg["phase"], msg["selected"], scope or "none", msg["partial"],
-                    self._report_skipped, client,
-                    " ".join(f"{family}.{k}={row[k]}" for family, row in
-                             zip(("relay", "ipv4", "ipv6", "unknown"), rows) for k in fields))
+        logger.log(log_level, "direct path connection=%d phase=%s selected=%s scope=%s partial=%s suppressed=%d client=%s %s",
+                   msg["ordinal"], msg["phase"], msg["selected"], scope_label, msg["partial"],
+                   self._report_skipped, client,
+                   " ".join(f"{family}.{k}={row[k]}" for family, row in
+                            zip(("relay", "ipv4", "ipv6", "unknown"), rows) for k in fields))
         self._report_skipped = 0
 
     def _handle_peer_closed(self, message: dict[str, Any]) -> None:
