@@ -585,8 +585,11 @@ class SettingsStore:
             self._loaded_state = copy.deepcopy(self.settings)
             self._generation += 1
 
-    def apply(self, mutate: Callable[[SettingsState], None], *, user_context=None) -> None:
+    def apply(self, mutate: Callable[[SettingsState], ChannelSettings | None], *, user_context=None) -> None:
         """Run ``mutate`` on the authoritative settings inside one write transaction.
+
+        The mutation may return the newly enabled room to request the Owner's
+        main Bot default; all other mutations return None.
 
         Unlike ``save``, nothing this store loaded earlier is written back, so an
         edit cannot revert what another writer changed in the meantime. The store
