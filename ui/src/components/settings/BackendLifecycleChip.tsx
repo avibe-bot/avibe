@@ -254,7 +254,7 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
   const upgrade = React.useMemo(() => (
     name === 'opencode' && visual === 'update' && boundRuntime?.current_version && boundRuntime.latest_version
       ? { from: boundRuntime.current_version, to: boundRuntime.latest_version } : undefined
-  ), [name, visual, boundRuntime?.current_version, boundRuntime?.latest_version]);
+  ), [name, visual, boundRuntime]);
   React.useEffect(() => {
     onVisual?.(visual, upgrade);
   }, [visual, upgrade, onVisual]);
