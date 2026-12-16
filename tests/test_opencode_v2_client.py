@@ -2668,3 +2668,80 @@ def test_v2_provider_settings_bundle_fetches_once_and_inherits_alias_auth(tmp_pa
             assert [m["id"] for m in alias_row["model_entries"]] == ["gpt-5"]
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("stays_empty", [False, True])
+def test_v2_provider_catalog_waits_for_cold_async_plugin_load(tmp_path, monkeypatch, stays_empty):
+    """Contract: OpenCodeV2ServerClient polls past OpenCode 2.4+ cold empty catalog responses and terminates cleanly if genuinely empty."""
+    from modules.agents.opencode import v2_client as v2_mod
+    from vibe import api
+
+    _setup_isolated_home(tmp_path, monkeypatch, f"v2_cold_warmup_{stays_empty}")
+    monkeypatch.setattr(v2_mod, "_V2_CATALOG_WARMUP_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(v2_mod, "_V2_CATALOG_WARMUP_TIMEOUT_SECONDS", 0.05 if stays_empty else 1.0)
+    calls = {"model": 0, "provider": 0, "integration": 0}
+
+    def _ready() -> bool:
+        return not stays_empty and calls["integration"] >= 1
+
+    async def handle_model(_req):
+        calls["model"] += 1
+        if not _ready():
+            return web.json_response({"data": []})
+        return web.json_response(
+            {"data": [{"id": "gpt-5-local", "providerID": "openai", "name": "GPT-5 Local", "variants": []}]}
+        )
+
+    async def handle_provider(_req):
+        calls["provider"] += 1
+        if not _ready():
+            return web.json_response({"data": []})
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai", "name": "OpenAI", "integrationID": "openai"},
+                    {"id": "fixture-lab", "name": "Fixture Lab", "integrationID": "fixture-lab"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        calls["integration"] += 1
+        if not _ready():
+            return web.json_response({"data": []})
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "openai", "name": "OpenAI", "methods": [{"id": "key", "type": "key", "label": "Key"}], "connections": []},
+                    {
+                        "id": "fixture-lab",
+                        "name": "Fixture Lab",
+                        "methods": [{"id": "key", "type": "key", "label": "Key"}],
+                        "connections": [{"type": "credential", "id": "cred_1", "method": "key"}],
+                    },
+                ]
+            }
+        )
+
+    routes = [
+        ("GET", "/api/model", handle_model),
+        ("GET", "/api/provider", handle_provider),
+        ("GET", "/api/integration", handle_integration),
+    ]
+
+    async def _run():
+        async with _v2_client_server(routes) as (client, _base_url, _port):
+            providers_raw, auth_raw, config_raw = await client.get_provider_settings_bundle(str(tmp_path))
+            if stays_empty:
+                assert providers_raw["all"] == []
+                assert config_raw["providers"] == []
+                assert calls["model"] >= 2
+                return
+
+            assert calls == {"model": 2, "provider": 2, "integration": 2}
+            conn_map = api._active_v2_connection_map(providers_raw)
+            assert "fixture-lab" in conn_map and conn_map["fixture-lab"]["auth_type"] == "api"
+            assert any(p["id"] == "openai" and "gpt-5-local" in p["models"] for p in config_raw["providers"])
+            assert "fixture-lab" in auth_raw
+
+    asyncio.run(_run())
