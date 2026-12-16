@@ -1,4 +1,4 @@
-// Proposal: bind an IM room (a group, a Telegram topic, a bound DM user) to a Bot instead of an Agent.
+// Approved by the owner 2026-12-16 (「IM 选 A」, frames shown 11:11): bind an IM room (a group, a Telegram topic, a bound DM user) to a Bot instead of an Agent.
 // The shipped groups and direct-message pages draw each room as a card whose body is RoutingConfigPanel;
 // this kit draws the same card with the proposed body. Props only; draft copy inline (zh).
 import clsx from 'clsx';
@@ -17,8 +17,8 @@ export type BindBot = { handle: string; name: string; role: string; avatar: BotA
 
 const label = 'text-xs font-medium uppercase text-muted';
 
-/** 绑定到: two exclusive targets, a Bot first (the recommended one, unmarked), then an Agent. */
-function TargetSwitch({ target, readOnly, botLocked, recommend }: { target: 'bot' | 'agent'; readOnly?: boolean; botLocked?: boolean; recommend?: boolean }) {
+/** 绑定到: two exclusive targets, a Bot first, then an Agent; no 推荐 mark (owner, 12-16). */
+function TargetSwitch({ target, readOnly, botLocked }: { target: 'bot' | 'agent'; readOnly?: boolean; botLocked?: boolean }) {
   return (
     <div className={clsx('inline-flex rounded-lg border border-edge bg-field p-0.5', readOnly && 'opacity-60')}>
       {(['bot', 'agent'] as const).map((each) => (
@@ -32,14 +32,14 @@ function TargetSwitch({ target, readOnly, botLocked, recommend }: { target: 'bot
         >
           {each === 'bot' && botLocked && <Lock size={11} />}
           {each === 'bot' ? '伙伴' : 'Agent'}
-          {each === 'bot' && recommend && (
-            <span className="rounded-full bg-mint-soft px-1.5 py-px text-[10px] font-semibold text-mint-ink">推荐</span>
-          )}
         </span>
       ))}
     </div>
   );
 }
+
+/** The owner's choice (12-16, 「IM 选 A」): what the Bot does for the other people in a room. */
+export const CLAUSE_A = '对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。';
 
 /** The sentence at the binding, true under the room's own switches: who reaches the Bot, then who counts as you. */
 export function bindSentence(o: { length: 's' | 'm'; bot: string; place?: string; bind: boolean; mention: boolean }) {
@@ -121,11 +121,8 @@ export type BindPanelProps = {
   readOnly?: boolean;
   /** A member who is not the owner: an Agent room stays editable with the 伙伴 side locked; a Bot room is locked whole. */
   member?: boolean;
-  /** The small 推荐 mark on the 伙伴 side. */
-  recommend?: boolean;
-  /** The sentence's length (it follows 仅绑定用户 and 需要 @提及), and an optional clause after it. */
+  /** The sentence's length (it follows 仅绑定用户 and 需要 @提及); clause A follows it in a room. */
   length?: 's' | 'm';
-  clause?: string;
   place?: string;
   /** Groups and topics show 需要 @提及 and 仅绑定用户; a DM user has neither. */
   room?: boolean;
@@ -143,14 +140,14 @@ export type BindPanelProps = {
 
 /** The room's settings, choice first: 绑定到 伙伴 | Agent, then who may talk and where it works. */
 export function BindPanel({
-  target, bot = null, bots = [], menuOpen, unavailable, readOnly: lockedProp, member, recommend, length, clause, place, room = true, requireMention = true, requireBind,
+  target, bot = null, bots = [], menuOpen, unavailable, readOnly: lockedProp, member, length, place, room = true, requireMention = true, requireBind,
   bindTurnedOn, sentence, agent = 'vibey', cwd = '/Users/demo/dev/avibe-bot-backend', className = 'border-t border-border/60 px-5 py-4', phone,
 }: BindPanelProps) {
   const isBot = target === 'bot';
   const readOnly = lockedProp || (member && isBot);
   const botLocked = member && !isBot;
   const line = sentence ?? (isBot && bot && length
-    ? bindSentence({ length, bot: bot.name, place, bind: !!requireBind, mention: requireMention }) + (clause ?? '')
+    ? bindSentence({ length, bot: bot.name, place, bind: !!requireBind, mention: requireMention }) + (room ? CLAUSE_A : '')
     : null);
   const phoneRow = (name: string, value: ReactNode, note?: ReactNode) => (
     <div className="py-3">
@@ -164,7 +161,7 @@ export function BindPanel({
       <div className="space-y-1.5">
         <div className="flex items-center gap-3">
           <label className={clsx(label, 'flex items-center gap-1.5')}><BotIcon size={12} />绑定到</label>
-          <TargetSwitch target={target} readOnly={readOnly} botLocked={botLocked} recommend={recommend} />
+          <TargetSwitch target={target} readOnly={readOnly} botLocked={botLocked} />
           {(readOnly || botLocked) && (
             <span className="inline-flex items-center gap-1 text-[12px] text-muted">{!botLocked && <Lock size={12} />}{botLocked ? "绑定伙伴只有所有者能改" : "只有所有者能改"}</span>
           )}

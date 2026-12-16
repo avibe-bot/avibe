@@ -1,4 +1,4 @@
-// Proposal: an IM room (a group, a Telegram topic, a bound DM user) bound to a Bot instead of an Agent
+// Approved by the owner 2026-12-16 (「IM 选 A」; shown 11:11; 「不要「推荐」标」): an IM room (a group, a Telegram topic, a bound DM user) bound to a Bot instead of an Agent
 // (owner, 12-15 19:56: 「按方案做，默认开」). The only new interface is the choice in Settings: 绑定到 伙伴 | Agent,
 // first in the room's settings because it decides what else applies. With a Bot, the Bot's own model, effort
 // and working directory apply (shown as 跟随伙伴, nothing to edit) and the room sees only what the Bot writes
@@ -19,12 +19,6 @@ const research: BindBot = { handle: 'research', name: '市场研究员', role: '
 const ledger: BindBot = { handle: 'ledger', name: '记账员', role: '每月账单', avatar: { kind: 'emoji', emoji: '📒', hue: 120 } };
 const bots = [orange, pm, cso, research];
 
-/** The optional clause after the sentence (one owner decision, the same as the Bot's own clause). */
-export const clauses = {
-  a: '对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
-  b: '对其他人，它只回答，不替他们动手。',
-};
-
 const rest: GroupRow[] = [
   { id: 'C05AIHANDS', name: 'ai-hands', platform: 'discord', enabled: true, meta: 'claude/claude-opus-5-5' },
   { id: 'C01GENERAL', name: 'general', platform: 'slack', enabled: true, meta: '默认 · vibey' },
@@ -37,10 +31,10 @@ const groups = (meta: ReactNode, body: ReactNode, phone = false) =>
 
 const route = '/settings/platforms/groups';
 const fixtures = settingsFixtures();
-const D = { width: 1440, height: 1000, route, fixtures, status: 'proposed' as const };
+const D = { width: 1440, height: 1000, route, fixtures, status: 'approved' as const };
 
-const withBot = (length: 's' | 'm', clause?: string, requireBind = true) =>
-  groups(botMeta(orange), <BindPanel target="bot" bot={orange} requireBind={requireBind} bindTurnedOn={requireBind} length={length} clause={clause} />);
+const withBot = (length: 's' | 'm', requireBind = true) =>
+  groups(botMeta(orange), <BindPanel target="bot" bot={orange} requireBind={requireBind} bindTurnedOn={requireBind} length={length} />);
 
 const conflictKey = 'channelList.routeChangedElsewhere';
 
@@ -50,16 +44,10 @@ const designFrames: FrameSpec[] = frames([
     ...D, name: 'groups-choose', title: '群组 · 选了「伙伴」，还没选是谁：列出你的伙伴（归档的不在里面）',
     render: groups('vibey', <BindPanel target="bot" bot={null} bots={bots} menuOpen requireBind={false} />),
   },
-  {
-    ...D, name: 'groups-choose-recommend', title: '群组 · 同上，「伙伴」一侧带一个小小的「推荐」',
-    render: groups('vibey', <BindPanel target="bot" bot={null} bots={bots} menuOpen recommend requireBind={false} />),
-  },
-  // 2. Bound: the sentence beside the Bot follows the room's 仅绑定用户 and 需要 @提及; 仅绑定用户 turned on by the binding.
+  // 2. Bound: the sentence beside the Bot follows the room's 仅绑定用户 and 需要 @提及, then clause A; 仅绑定用户 turned on by the binding.
   { ...D, name: 'groups-bot-s', title: '群组 · 已绑定伙伴 · 提示句：短', render: withBot('s') },
   { ...D, name: 'groups-bot-m', title: '群组 · 已绑定伙伴 · 提示句：中', render: withBot('m') },
-  { ...D, name: 'groups-bot-m-open', title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：提示句跟着变', render: withBot('m', undefined, false) },
-  { ...D, name: 'groups-bot-m-a', title: '群组 · 提示句：中 + 可选的一句（A：帮忙但不用你的凭据）', render: withBot('m', clauses.a) },
-  { ...D, name: 'groups-bot-m-b', title: '群组 · 提示句：中 + 可选的一句（B：只回答）', render: withBot('m', clauses.b) },
+  { ...D, name: 'groups-bot-m-open', title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：提示句跟着变', render: withBot('m', false) },
   // 3. The Agent side: as today, the choice moved to the top.
   {
     ...D, name: 'groups-agent', title: '群组 · 绑定到 Agent：和今天一样，只是「绑定到」放在最上面',
