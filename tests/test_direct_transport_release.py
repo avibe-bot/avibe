@@ -490,3 +490,75 @@ def test_interrupted_draft_retry_after_backstop_rerun_does_not_replace_assets(pa
     assert receipt["manifest_proposal"]["release_state"] == "published"
     assert receipt["backstop"]["run_attempt"] == 2
     assert mutations == [{"draft": False, "prerelease": False, "make_latest": "false"}]
+
+
+@pytest.mark.parametrize("dispatch_exit", [0, 1])
+def test_direct_transport_release_dispatches_mirror_with_least_privilege(tmp_path, dispatch_exit):
+    import os
+    import sys
+    import yaml
+
+    workflow = yaml.safe_load(
+        (release.ROOT / ".github/workflows/direct-transport-release.yml").read_text(encoding="utf-8")
+    )
+    publish_job = workflow["jobs"]["publish"]
+    dispatch = workflow["jobs"]["dispatch-mirror"]
+    assert publish_job["permissions"] == {"contents": "write", "actions": "read"}
+    assert dispatch["needs"] == "publish"
+    assert dispatch["runs-on"] == "ubuntu-24.04"
+    assert dispatch["permissions"] == {"actions": "write"}
+    assert "environment" not in dispatch
+
+    condition = dispatch["if"]
+    for required in (
+        "!cancelled()",
+        "needs.publish.result == 'success'",
+        "inputs.publish == true",
+        "github.event_name == 'workflow_dispatch'",
+        "github.ref == 'refs/heads/master'",
+        "github.repository == 'avibe-bot/avibe'",
+    ):
+        assert required in condition
+
+    assert len(dispatch["steps"]) == 1
+    step = dispatch["steps"][0]
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert step["shell"] == "bash"
+
+    binary = tmp_path / "gh"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path('dispatch.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "sys.exit(int(os.environ['DISPATCH_EXIT']))\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_REPOSITORY": "fixture/release",
+            "GH_TOKEN": "test-token",
+            "DISPATCH_EXIT": str(dispatch_exit),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert json.loads((tmp_path / "dispatch.json").read_text()) == [
+        "workflow",
+        "run",
+        "release-mirror.yml",
+        "--repo",
+        "fixture/release",
+        "--ref",
+        "master",
+        "-f",
+        "dry_run=false",
+    ]
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("::warning::" in result.stdout) == bool(dispatch_exit)
