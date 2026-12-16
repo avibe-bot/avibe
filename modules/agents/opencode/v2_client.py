@@ -1269,7 +1269,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 continue
             integration_id = str(item.get("integrationID") or pid).strip()
             if pid not in runtime_ids:
-                provider_to_integration.setdefault(pid, integration_id or pid)
+                provider_to_integration[pid] = integration_id or pid
             settings = item.get("settings") if isinstance(item.get("settings"), dict) else {}
             is_public_unauthenticated = (
                 pid == "opencode"

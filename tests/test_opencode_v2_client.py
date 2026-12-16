@@ -2630,7 +2630,13 @@ def test_v2_provider_settings_bundle_fetches_once_and_inherits_alias_auth(tmp_pa
                         "name": "OpenAI",
                         "methods": [{"id": "oauth-main", "type": "oauth", "label": "OpenAI OAuth"}],
                         "connections": [{"type": "credential", "method": "oauth"}],
-                    }
+                    },
+                    {
+                        "id": "openai-alias",
+                        "name": "OpenAI Alias",
+                        "methods": [{"id": "key", "type": "api", "label": "API Key"}],
+                        "connections": [],
+                    },
                 ]
             }
         )
