@@ -971,6 +971,7 @@ def required_rehearsal_job_names(
     *,
     avibe_roles: Sequence[str] = AVIBE_ROLES,
     include_resolve_context: bool = True,
+    include_build_targets: bool = True,
 ) -> frozenset[str]:
     """Exact GitHub Actions job names that must succeed for a channel-eligible rehearsal."""
 
@@ -983,6 +984,8 @@ def required_rehearsal_job_names(
     }
     if include_resolve_context:
         names.add("resolve-context")
+    if include_build_targets:
+        names.update(f"build-target ({platform})" for platform in EXPECTED_PLATFORMS)
     return frozenset(names)
 
 
@@ -1080,9 +1083,11 @@ def run_identity_problems(result: Mapping[str, Any], *, api: Callable[[str], Any
             if reviewed_revision is not None and conclusion != "success":
                 problems.append(f"job {name!r} did not succeed: {conclusion!r}")
         if reviewed_revision is not None:
+            is_legacy_frozen = reviewed_revision in FROZEN_HARNESS_FILES
             expected_jobs = required_rehearsal_job_names(
                 avibe_roles=avibe_roles,
-                include_resolve_context=reviewed_revision not in FROZEN_HARNESS_FILES,
+                include_resolve_context=not is_legacy_frozen,
+                include_build_targets=not is_legacy_frozen,
             )
             for required in sorted(expected_jobs):
                 conclusions = seen_jobs.get(required)

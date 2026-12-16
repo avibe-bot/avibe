@@ -1146,8 +1146,27 @@ def test_candidate_workflow_is_untrusted_and_has_no_authoritative_receipt() -> N
     text = (ROOT / qualification.QUALIFICATION_WORKFLOW_PATH).read_text(encoding="utf-8")
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert workflow["permissions"] == {"contents": "read"}
-    go_setup = next(step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/setup-go@"))
+    build_target = workflow["jobs"]["build-target"]
+    assert build_target["permissions"] == {"contents": "read"}
+    assert build_target["strategy"]["fail-fast"] is True
+    assert set(build_target["strategy"]["matrix"]["platform"]) == set(EXPECTED_PLATFORMS)
+    go_setup = next(step for step in build_target["steps"] if step.get("uses", "").startswith("actions/setup-go@"))
     assert go_setup["with"]["cache"] is False
+    target_upload = next(step for step in build_target["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert target_upload["with"]["retention-days"] == 1 and target_upload["with"]["compression-level"] == 0
+    assert workflow["jobs"]["build"]["needs"] == ["build-target"]
+    assert workflow["jobs"]["build"]["permissions"] == {"contents": "read"}
+    build_download = next(
+        step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert build_download["with"]["pattern"] == "model-hub-engine-untrusted-target-*"
+    assert build_download["with"].get("merge-multiple", False) is False
+    build_run = "\n".join(step.get("run", "") for step in workflow["jobs"]["build"]["steps"])
+    assert "assemble-source" in build_run and "verify" in build_run and "evidence-build" in build_run
+    assert '--artifact-prefix "model-hub-engine-untrusted-target-"' in build_run
+    for job_id, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            assert "${{" not in str(step.get("run", "")), f"unquoted expression in run block of {job_id}"
     assert "model-hub-engine-untrusted-rehearsal" in text
     assert "untrusted_rehearsal" in text
     assert "qualification-receipt" not in text
@@ -1462,6 +1481,12 @@ def _bundled_evidence(candidate: qualification.Candidate, *, include_wire: bool 
 
 EXPECTED_QUALIFICATION_JOBS = [
     "build",
+    "build-target (darwin-arm64)",
+    "build-target (darwin-x64)",
+    "build-target (linux-amd64)",
+    "build-target (linux-arm64)",
+    "build-target (windows-amd64)",
+    "build-target (windows-arm64)",
     "hosted-wire",
     "platform-smoke (darwin-arm64)",
     "platform-smoke (darwin-x64)",
@@ -1499,7 +1524,12 @@ def _workflow_job_names(path: str = qualification.QUALIFICATION_WORKFLOW_PATH) -
     return sorted(names)
 
 
-def _successful_channel_github(revision: str = HEAD, *, include_resolve_context: bool = True) -> GitHub:
+def _successful_channel_github(
+    revision: str = HEAD,
+    *,
+    include_resolve_context: bool = True,
+    include_build_targets: bool = True,
+) -> GitHub:
     github = GitHub()
     github.run["head_sha"] = revision
     github.run["conclusion"] = "success"
@@ -1507,6 +1537,8 @@ def _successful_channel_github(revision: str = HEAD, *, include_resolve_context:
     assert job_names == EXPECTED_QUALIFICATION_JOBS
     if not include_resolve_context:
         job_names = [name for name in job_names if name != "resolve-context"]
+    if not include_build_targets:
+        job_names = [name for name in job_names if not name.startswith("build-target (")]
     github.jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in job_names]
     original_call = github.__call__
 
@@ -1526,7 +1558,7 @@ def test_bundled_qualification_workflow_is_read_only_parallel_and_ineligible_for
 
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert workflow["permissions"] == {"contents": "read"}
-    assert all("permissions" not in job for job in workflow["jobs"].values())
+    assert all(job.get("permissions", workflow["permissions"]) == {"contents": "read"} for job in workflow["jobs"].values())
     for forbidden in (
         "secrets.", "gh release", "s3api", "id-token",
         qualification.UNTRUSTED_REHEARSAL_ARTIFACT,
@@ -1535,10 +1567,30 @@ def test_bundled_qualification_workflow_is_read_only_parallel_and_ineligible_for
     ):
         assert forbidden not in text
 
+    build_target = workflow["jobs"]["build-target"]
+    assert build_target["permissions"] == {"contents": "read"}
+    assert build_target["strategy"]["fail-fast"] is True
+    assert set(build_target["strategy"]["matrix"]["platform"]) == set(EXPECTED_PLATFORMS)
     go_setup = next(
-        step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/setup-go@")
+        step for step in build_target["steps"] if step.get("uses", "").startswith("actions/setup-go@")
     )
     assert go_setup["with"]["cache"] is False
+    target_upload = next(step for step in build_target["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert target_upload["with"]["retention-days"] == 1 and target_upload["with"]["compression-level"] == 0
+
+    assert workflow["jobs"]["build"]["needs"] == ["build-target"]
+    assert workflow["jobs"]["build"]["permissions"] == {"contents": "read"}
+    build_download = next(
+        step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert build_download["with"]["pattern"] == "model-hub-engine-bundled-target-*"
+    assert build_download["with"].get("merge-multiple", False) is False
+    build_run = "\n".join(step.get("run", "") for step in workflow["jobs"]["build"]["steps"])
+    assert "assemble-source" in build_run and "verify" in build_run and "evidence-build" in build_run
+    assert '--artifact-prefix "model-hub-engine-bundled-target-"' in build_run
+    for job_id, job in workflow["jobs"].items():
+        for step in job.get("steps", []):
+            assert "${{" not in str(step.get("run", "")), f"unquoted expression in run block of {job_id}"
 
     smoke_platforms = {row["platform"] for row in workflow["jobs"]["platform-smoke"]["strategy"]["matrix"]["include"]}
     assert smoke_platforms == set(EXPECTED_PLATFORMS)
@@ -1739,6 +1791,16 @@ def test_channel_rehearsal_verifier_rejects_bundled_workflow_and_result_marker(t
             "mandatory job 'resolve-context' is missing",
         ),
         (
+            "skipped_build_target",
+            lambda gh, res: next(j for j in gh.jobs if j["name"] == "build-target (linux-amd64)").update(conclusion="skipped"),
+            "did not succeed",
+        ),
+        (
+            "missing_build_target",
+            lambda gh, res: gh.jobs.remove(next(j for j in gh.jobs if j["name"] == "build-target (darwin-arm64)")),
+            "mandatory job 'build-target \\(darwin-arm64\\)' is missing",
+        ),
+        (
             "non_empty_observations",
             lambda gh, res: res.update(observations=["released_avibe_e2e: failed"]),
             "unresolved observations",
@@ -1766,9 +1828,12 @@ def test_reviewed_rehearsal_verification_fails_closed_on_skipped_or_missing_jobs
         harness_sha256=HARNESS, baselines=BASELINES, avibe=AVIBE, reviewed_revision=HEAD,
     )
 
-    # Legacy frozen H revision still passes without resolve-context, while still requiring all core jobs.
+    # Legacy frozen H revision still passes without resolve-context or build-target, while requiring all core jobs.
     legacy_h = next(iter(qualification.FROZEN_HARNESS_FILES))
-    legacy_gh = _successful_channel_github(legacy_h, include_resolve_context=False)
+    legacy_gh = _successful_channel_github(
+        legacy_h, include_resolve_context=False, include_build_targets=False,
+    )
+    assert len(legacy_gh.jobs) == 11
     legacy_result = {**_result(candidate), "head_sha": legacy_h}
     qualification.verify_untrusted_rehearsal(
         legacy_result, candidate=candidate, api=legacy_gh._call,
