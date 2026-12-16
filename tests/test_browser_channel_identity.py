@@ -10,11 +10,13 @@ import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, contextmanager
+from contextlib import ExitStack, aclosing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from sqlite3 import OperationalError
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -59,9 +61,9 @@ def _encoded(value: bytes) -> str:
 
 
 @pytest.fixture
-def paired_config(monkeypatch, tmp_path):
+def paired_config(monkeypatch, tmp_path, request):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_config(tmp_path, paired=True)
+    config = _save_config(tmp_path, paired=True, instance_kind=getattr(request, "param", "organization"))
     cloud = config.remote_access.vibe_cloud
     cloud.backend_url = cloud.issuer = "https://backend.test"
     cloud.jwks_uri = "https://backend.test/oauth/jwks.json"
@@ -306,7 +308,7 @@ def account_socket(link_assertion, monkeypatch):
     state = SimpleNamespace(
         outcome=None, calls=[], authorization_reads=0, refresh_gate=None, refresh_started=threading.Event(),
         device_request=remote_access._device_json_request, refresh_request=None, live_turns=set(),
-        instance_role="member",
+        instance_role="member", ticket_envelopes=[],
     )
 
     def authority(config, method, suffix, body, *, timeout):
@@ -325,12 +327,15 @@ def account_socket(link_assertion, monkeypatch):
         if state.outcome is not None:
             status, error = state.outcome
             raise remote_access.BackendRequestError(status, {"error": error})
+        organization = {
+            "vibe_organization_id": "fixture-org", "vibe_organization_member_id": "fixture-member",
+            "vibe_organization_role": "member", "vibe_group_ids": ["fixture-group"],
+        } if cloud.instance_kind == "organization" else {}
         return {
             **body, "instance_kind": cloud.instance_kind, "vibe_instance_id": cloud.instance_id,
             "email": "linked@example.test", "vibe_instance_role": state.instance_role,
-            "vibe_instance_access_source": "organization_group", "vibe_authorization_revision": 4,
-            "vibe_organization_id": "fixture-org", "vibe_organization_member_id": "fixture-member",
-            "vibe_organization_role": "member", "vibe_group_ids": ["fixture-group"],
+            "vibe_instance_access_source": "organization_group" if organization else "email",
+            "vibe_authorization_revision": 4, **organization,
         }
 
     monkeypatch.setattr(remote_access, "_device_json_request", authority)
@@ -341,6 +346,8 @@ def account_socket(link_assertion, monkeypatch):
 
     async def request(operation, data):
         state.calls.append((operation, set(data)))
+        if operation == "account-ticket":
+            state.ticket_envelopes.append(data.copy())
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=private), base_url="http://controller") as client:
             response = await client.post(f"/internal/browser-channel/{operation}", json=data)
             return internal_client._browser_channel_response(response, SimpleNamespace(descriptor=None))
@@ -361,6 +368,7 @@ def account_socket(link_assertion, monkeypatch):
     state.key = registration.private_key.public_key().public_bytes_raw()
     state.claims, state.make_token = claims, make_token
     state.service = manager.browser_channel
+    state.request = request
     with TestClient(ui_server.app, base_url="https://127.0.0.1", client=("127.0.0.1", 55123)) as client:
         state.client = client
         yield state
@@ -610,6 +618,135 @@ def test_link_challenge_only_installs_one_browser_link(account_socket):
         assert db.scalar(select(func.count()).select_from(registry.links)) == 1
 
 
+@pytest.mark.parametrize(("edge", "offset", "expected"), [
+    ("issued", 1, "linked"), ("expires", -1, "linked"),
+    ("issued", identity.ASSERTION_CLOCK_LEEWAY_SECONDS + 1, "invalid_assertion"),
+    ("expires", -identity.ASSERTION_CLOCK_LEEWAY_SECONDS - 1, "invalid_assertion"),
+], ids=["clock-behind", "clock-ahead", "too-far-behind", "too-far-ahead"])
+def test_browser_link_install_uses_show_clock_tolerance(account_socket, monkeypatch, edge, offset, expected):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    now = int(time.time())
+
+    class InstanceClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(now, tz=timezone.utc)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", InstanceClock)
+    iat, exp = ((now + offset, now + offset + 60) if edge == "issued" else (now + offset - 60, now + offset))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        client.send({"type": "link_challenge"})
+        challenge = client.receive()["challenge"]
+        assertion = state.make_token({**state.claims, "challenge": challenge, "iat": iat, "exp": exp})
+        client.send({"type": "link", "assertion": assertion, "credential": credential})
+        assert client.receive() == ({"type": "linked"} if expected == "linked" else {"type": "error", "code": expected})
+    with settings_writer() as db:
+        assert db.scalar(select(func.count()).select_from(browser_account_links)) == (expected == "linked")
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "registry", "expired-grant", "retired"])
+def test_browser_attach_refuses_without_discarding_a_usable_link(account_socket, monkeypatch, failure):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    require_connection = browser_channel._require_connection
+    with _connect_http(state) as stream:
+        live = _NoiseClient(stream, state.key)
+        _link(live, state, credential)
+        if failure == "duplicate":
+            live.send({"type": "authenticate", "credential": credential})
+            assert live.receive() == {"type": "ready"}
+        elif failure == "registry":
+            def refuse_attach(*args):
+                raise OperationalError("fixture busy")
+
+            monkeypatch.setattr(browser_channel, "_require_connection", refuse_attach)
+        elif failure == "retired":
+            attach = state.service.attach
+
+            async def retire_before_attach(ticket):
+                async with state.service._lock:
+                    _, admission = state.service._tickets[registry.digest(ticket)]
+                await asyncio.to_thread(browser_account_channel.revoke_browser_link, admission)
+                return await attach(ticket)
+
+            monkeypatch.setattr(state.service, "attach", retire_before_attach)
+        else:
+            attach = state.service.attach
+
+            async def expire_grant_before_attach(ticket):
+                async with state.service._lock:
+                    key = registry.digest(ticket)
+                    deadline, admission = state.service._tickets[key]
+                    state.service._tickets[key] = (
+                        deadline, replace(admission, account=replace(admission.account, expires_at=0)),
+                    )
+                return await attach(ticket)
+
+            monkeypatch.setattr(state.service, "attach", expire_grant_before_attach)
+        with _connect_http(state) as retry:
+            client = _NoiseClient(retry, state.key)
+            client.send({"type": "authenticate", "credential": credential})
+            expected = "invalid_link" if failure == "retired" else "authorization_unavailable"
+            assert client.receive() == {"type": "error", "code": expected}
+            with pytest.raises(EOFError):
+                client.receive()
+    if failure != "retired":
+        monkeypatch.setattr(browser_channel, "_require_connection", require_connection)
+        if failure == "expired-grant":
+            monkeypatch.setattr(state.service, "attach", attach)
+        with _connect_http(state) as retry:
+            client = _NoiseClient(retry, state.key)
+            client.send({"type": "authenticate", "credential": credential})
+            assert client.receive() == {"type": "ready"}
+    with settings_writer() as db:
+        assert (db.execute(select(registry.links.c.revoked_at)).scalar_one() is not None) == (failure == "retired")
+
+
+def test_browser_ipc_reconnect_uses_a_single_use_sealed_credential(account_socket):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        envelope, = state.ticket_envelopes
+        assert set(envelope) == {"binding_id", "key_version", "recipient", "sealed_credential"}
+        assert credential not in envelope.values() and identity.credential_digest(credential) not in envelope.values()
+        with pytest.raises(MobileError, match="authorization_unavailable"):
+            state.client.portal.call(state.request, "account-ticket", envelope)
+        with pytest.raises(MobileError, match="invalid_payload"):
+            state.client.portal.call(state.request, "account-ticket", {
+                "binding_id": state.claims["binding_id"], "key_version": state.claims["key_version"],
+                "digest": identity.credential_digest(credential),
+            })
+
+
+def test_provisional_streams_are_capped_and_idle_noise_does_not_keep_a_slot(account_socket, monkeypatch):
+    state = account_socket
+    monkeypatch.setattr(account_channel, "_MAX_PROVISIONAL_STREAMS", 2)
+    with ExitStack() as stack:
+        active = _NoiseClient(stack.enter_context(_connect_http(state)), state.key)
+        credential = _encoded(bytes(range(32)))
+        _link(active, state, credential)
+        active.send({"type": "authenticate", "credential": credential})
+        assert active.receive() == {"type": "ready"}
+        monkeypatch.setattr(account_channel, "_FRAME_TIMEOUT", 1)
+        idle = stack.enter_context(_connect_http(state))
+        _NoiseClient(idle, state.key)
+        stack.enter_context(_connect_http(state))
+        response = state.client.get(_PATH, headers={"Origin": _ORIGIN})
+        assert response.status_code == 503 and account_channel.STREAM_HEADER not in response.headers
+        active.send({"type": "ping", "seq": 1})
+        assert active.receive() == {"type": "pong", "seq": 1}
+        with pytest.raises(EOFError):
+            idle.receive()
+        with _connect_http(state) as fresh:
+            _NoiseClient(fresh, state.key)
+
+
 def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_socket):
     state = account_socket
     assert state.client.post(TICKET_PATH).status_code == 404
@@ -642,7 +779,8 @@ def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_sock
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "error", "code": "invalid_link"}
     assert state.calls[0] == ("account-install", {"binding_id", "key_version", "assertion", "digest", "challenge"})
-    assert state.calls[1] == ("account-ticket", {"binding_id", "key_version", "digest"})
+    assert state.calls[1] == ("account-recipient", set())
+    assert state.calls[2] == ("account-ticket", {"binding_id", "key_version", "recipient", "sealed_credential"})
 
 
 def _account_caller(state, session_id="ses_browser_account", turn_id="turn-browser-account"):
@@ -685,6 +823,28 @@ def _take_hold(state, client):
     result = _click_offer(client, offer_frame)
     assert result["code"] == "accepted"
     return result["hold_id"]
+
+
+@pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
+@pytest.mark.parametrize("platform", ["avibe", "slack"], ids=["local", "im"])
+def test_local_handover_cannot_target_another_accounts_browser_on_personal_instance(account_socket, platform):
+    state = account_socket
+    caller = _account_caller(state)
+    local_caller = replace(caller, is_remote=False, resource_user_context=None, platform=platform)
+    with settings_writer() as db:
+        _create_session(db, caller.session_id)
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _link(client, state, credential)
+        client.send({"type": "authenticate", "credential": credential})
+        assert client.receive() == {"type": "ready"}
+        with pytest.raises(MobileError, match="account_changed"):
+            _request_handover(state, local_caller)
+        with settings_writer() as db:
+            assert db.scalar(select(func.count()).select_from(browser_handover.requests)) == 0
+        created = _request_handover(state, caller)
+        assert client.receive()["request_id"] == created["request_id"]
 
 
 @pytest.mark.parametrize("can_read", [True, False], ids=["readable", "private"])

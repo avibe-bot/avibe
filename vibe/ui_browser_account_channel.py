@@ -27,6 +27,7 @@ from starlette.responses import StreamingResponse
 
 from core import device_channel_release
 from core.browser_channel_contract import Click, _unique_object
+from core.browser_credential_ipc import seal_credential
 from core.mobile_health_contract import MobileError, object_fields
 from vibe import internal_client
 from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
@@ -39,12 +40,14 @@ EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
 _EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 _BINARY = "application/octet-stream"
 _MAX_STREAMS = 32
+_MAX_PROVISIONAL_STREAMS = 8
 _QUEUE_SIZE = 8
 _FRAME_TIMEOUT = 5
 _CHALLENGE_TTL = 60
 _SILENCE_TIMEOUT = 30
 _BOOTSTRAP_TIMEOUT = 90
 _LINK_ERRORS = {"invalid_assertion", "credential_reused", "authorization_unavailable"}
+_INVALID_ATTACH_LINK = {"account_changed", "target_changed", "invalid_link"}
 
 
 class _ProtectedStream:
@@ -80,7 +83,8 @@ async def _bootstrap(stream: _ProtectedStream, registration) -> str:
     attempted = False
     scope = {"binding_id": registration.binding_id, "key_version": registration.key_version}
     while True:
-        frame = await stream.read()
+        frame = (await asyncio.wait_for(stream.read(), timeout=_FRAME_TIMEOUT)
+                 if challenge is None else await stream.read())
         kind = frame.get("type")
         if kind == "link_challenge" and challenge is None and not attempted:
             object_fields(frame, {"type"})
@@ -99,8 +103,13 @@ async def _bootstrap(stream: _ProtectedStream, registration) -> str:
             await stream.send({"type": "linked"})
         elif kind == "authenticate":
             object_fields(frame, {"type", "credential"})
+            credential = frame["credential"]
+            # Reject malformed input before allocating a one-use recipient.
+            credential_digest(credential)
+            exchange = await internal_client.browser_channel_request("account-recipient", {})
             result = await internal_client.browser_channel_request("account-ticket", {
-                **scope, "digest": credential_digest(frame["credential"]),
+                **scope, "recipient": exchange["recipient"],
+                "sealed_credential": seal_credential(exchange["recipient"], credential),
             })
             return result["ticket"]
         else:
@@ -144,11 +153,21 @@ async def _from_browser(stream, connection_id):
             await stream.send({"type": "error", "code": "invalid_frame"})
 
 
-async def _run_stream(stream, ticket):
+async def _run_stream(stream, ticket, on_ready):
     async with aclosing(internal_client.browser_channel_events(ticket)) as events:
-        ready = await anext(events)
+        try:
+            with fail_after(_FRAME_TIMEOUT):
+                ready = await anext(events)
+        except TimeoutError:
+            raise MobileError("authorization_unavailable", 503) from None
         if ready.get("type") != "ready":
-            raise MobileError("invalid_link", 403)
+            code = ready.get("code") if ready.get("type") == "refused" else None
+            if isinstance(code, str) and code in _INVALID_ATTACH_LINK:
+                raise MobileError("invalid_link", 403)
+            # A duplicate live stream, unavailable registry, or stale internal
+            # ticket says nothing about the browser's saved credential.
+            raise MobileError("authorization_unavailable", 503)
+        on_ready()
         await stream.send({"type": "ready"})
 
         async def from_instance():
@@ -182,6 +201,10 @@ class _HttpTransport:
         self.worker = None
         self.posting = False
         self.closed = False
+        self.ready = False
+
+    def mark_ready(self) -> None:
+        self.ready = True
 
     async def send(self, packet: bytes) -> None:
         with fail_after(_SILENCE_TIMEOUT):
@@ -205,7 +228,7 @@ class _HttpTransport:
         try:
             await asyncio.wait_for(self.handshake.wait(), timeout=_FRAME_TIMEOUT)
             ticket = await asyncio.wait_for(_bootstrap(self.protected, self.registration), timeout=_BOOTSTRAP_TIMEOUT)
-            await _run_stream(self.protected, ticket)
+            await _run_stream(self.protected, ticket, self.mark_ready)
         except MobileError as error:
             code = error.code if error.code in _LINK_ERRORS else "invalid_link"
             if error.status >= 500:
@@ -245,7 +268,7 @@ class _DownlinkResponse(StreamingResponse):
     async def __call__(self, scope, receive, send):
         # Register before sending the response headers. The first POST can
         # arrive as soon as fetch reads X-Avibe-Stream, before any body bytes.
-        if len(self.streams) >= _MAX_STREAMS or self.token in self.streams:
+        if _at_stream_capacity(self.streams) or self.token in self.streams:
             headers = {name: value for name, value in self.headers.items() if name.lower() != STREAM_HEADER.lower()}
             await Response(status_code=503, headers=headers)(scope, receive, send)
             return
@@ -294,6 +317,10 @@ def _allowed_origin(request: Request) -> str | None:
         return None
     allowed = os.environ.get(EXTENSION_ORIGINS_ENV, "").split(",")
     return origins[0] if any(origin.strip() == origins[0] for origin in allowed) else None
+
+
+def _at_stream_capacity(streams: dict[str, _HttpTransport]) -> bool:
+    return len(streams) >= _MAX_STREAMS or sum(not stream.ready for stream in streams.values()) >= _MAX_PROVISIONAL_STREAMS
 
 
 async def _post(request: Request, stream: _HttpTransport) -> int:
@@ -362,7 +389,7 @@ def register_browser_account_channel(app):
                 if stream is None or stream.closed or stream.origin != origin:
                     return Response(status_code=404)
                 return Response(status_code=await _post(request, stream))
-            if len(streams) >= _MAX_STREAMS:
+            if _at_stream_capacity(streams):
                 return Response(status_code=503)
             try:
                 registration = await asyncio.to_thread(load_registered_browser_identity)

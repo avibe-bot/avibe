@@ -14,6 +14,7 @@ from storage import browser_account_links, device_channel_registry as registry
 from vibe.authorization import AuthorizationContext
 from vibe.browser_account_authority import check_browser_account
 from vibe.browser_channel_identity import (
+    ASSERTION_CLOCK_LEEWAY_SECONDS,
     RegisteredBrowserIdentity,
     require_current_registration,
     verify_browser_link_assertion,
@@ -69,7 +70,7 @@ def install_browser_link(
         require_current_registration(registration)
         evidence = browser_account_links.BrowserInstallation(
             proof.subject, proof.instance_id, proof.binding_id, proof.account_session_id,
-            proof.credential_digest, proof.expires_at,
+            proof.credential_digest, proof.expires_at + ASSERTION_CLOCK_LEEWAY_SECONDS,
         )
         browser_account_links.install(db, owner, evidence, now)
 

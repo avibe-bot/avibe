@@ -587,8 +587,10 @@ def _link_change(db, admission, config, now, *, allow_expired_account=False):
 
 def _require_connection(admission, *, allow_expired_account=False):
     with devices._preflight_read() as db:
-        if code := _link_change(db, admission, V2Config.load(), int(time.time()), allow_expired_account=allow_expired_account):
+        if code := _link_change(db, admission, V2Config.load(), int(time.time()), allow_expired_account=True):
             raise MobileError(code, 403)
+        if not allow_expired_account and _account_expired(admission):
+            raise MobileError("authorization_unavailable", 503)
 
 
 def _active_session(db, session_id):
@@ -622,6 +624,9 @@ def _store_offer(admission, caller, values):
             raise MobileError(code, 409)
         if caller.is_remote and (not caller.resource_user_context or
                                  caller.resource_user_context.get("sub") != admission.link.account_id):
+            raise MobileError("account_changed", 403)
+        if (admission.account is not None and not caller.is_remote
+                and admission.owner.subject != admission.link.account_id):
             raise MobileError("account_changed", 403)
         if admission.account is not None and config.remote_access.vibe_cloud.instance_kind == "organization":
             context = caller.resource_user_context or {}

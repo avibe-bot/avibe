@@ -23,6 +23,7 @@ from core.mobile_health_contract import MobileError
 from vibe.account_assertion import verify_rs256_assertion
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
+from vibe.show_identity import ASSERTION_CLOCK_LEEWAY_SECONDS
 
 _ENCODED_32_BYTES = re.compile(r"[A-Za-z0-9_-]{43}")
 _PAIRING_EPOCH = re.compile(r"[a-f0-9]{64}")
@@ -221,6 +222,7 @@ def verify_browser_link_assertion(
             token_type="avibe-browser-link+jwt",
             audience=f"avibe-browser-link:{cloud.instance_id}",
             required_claims=_LINK_CLAIMS,
+            leeway=ASSERTION_CLOCK_LEEWAY_SECONDS,
             strict_audience=True,
         )
         if (

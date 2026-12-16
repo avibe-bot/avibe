@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from core import device_channel_release
 from core.browser_channel_contract import Click
+from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
 from core.handlers.browser_channel import AccountGrant, BrowserChannel
 from core.mobile_health_contract import MobileError, object_fields
@@ -79,6 +80,7 @@ def _agent_caller(manager, env):
 
 def register_browser_channel_ipc(app, manager, read_body):
     service = manager.browser_channel = BrowserChannel(manager.browser_receiving_turn_live)
+    envelopes = CredentialEnvelopes()
 
     async def dispatch(request: Request, operation: str):
         try:
@@ -93,7 +95,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                     raise MobileError("not_found", 404)
                 object_fields(data, {"credential"})
                 return {"ticket": await service.issue_ticket(data["credential"])}
-            if operation in {"account-install", "account-ticket", "account-revoke", "take-back"}:
+            if operation in {"account-install", "account-recipient", "account-ticket", "account-revoke", "take-back"}:
                 if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
                     raise MobileError("not_found", 404)
                 if operation == "account-revoke":
@@ -106,7 +108,10 @@ def register_browser_channel_ipc(app, manager, read_body):
                         raise MobileError("invalid_frame")
                     await service.take_back(data["connection_id"], data["hold_id"], data["reason"])
                     return {"ok": True}
-                return await _account_admission(service, operation, data)
+                if operation == "account-recipient":
+                    object_fields(data, set())
+                    return {"recipient": envelopes.issue()}
+                return await _account_admission(service, envelopes, operation, data)
             if operation == "click":
                 object_fields(data, {"connection_id", "request_id", "target", "decision"})
                 connection_id = data.pop("connection_id")
@@ -137,15 +142,17 @@ def register_browser_channel_ipc(app, manager, read_body):
     app.add_api_route("/internal/browser-channel/{operation}", dispatch, methods=["POST"])
 
 
-async def _account_admission(service, operation, data):
+async def _account_admission(service, envelopes, operation, data):
     import time
 
     from core.handlers.browser_account_channel import authenticate_browser_link, install_browser_link
-    from vibe.browser_channel_identity import load_registered_browser_identity
+    from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
 
-    fields = {"binding_id", "key_version", "digest"}
+    fields = {"binding_id", "key_version"}
     if operation == "account-install":
-        fields |= {"assertion", "challenge"}
+        fields |= {"assertion", "challenge", "digest"}
+    else:
+        fields |= {"recipient", "sealed_credential"}
     object_fields(data, fields)
     registration = await asyncio.to_thread(load_registered_browser_identity)
     if (data["binding_id"] != registration.binding_id
@@ -157,7 +164,8 @@ async def _account_admission(service, operation, data):
         )
         return {"ok": True}
     checked_at = time.monotonic()
-    result = await asyncio.to_thread(authenticate_browser_link, registration, data["digest"])
+    digest = credential_digest(envelopes.open_once(data["recipient"], data["sealed_credential"]))
+    result = await asyncio.to_thread(authenticate_browser_link, registration, digest)
     admission = replace(
         result.admission,
         account=AccountGrant(
