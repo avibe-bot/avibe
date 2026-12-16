@@ -1103,8 +1103,12 @@ class CommandHandlers(BaseHandler):
                 logger.error(f"Failed to send bind error message: {send_error}", exc_info=True)
 
     @agent_room_command
+    async def handle_im_stop(self, context: MessageContext, args: str = ""):
+        """Only an incoming room command is subject to the current room route."""
+        return await self.handle_stop(context, args)
+
     async def handle_stop(self, context: MessageContext, args: str = ""):
-        """Handle /stop command - send interrupt message to the active agent"""
+        """Interrupt the captured Agent turn, even if its room was rebound mid-turn."""
         try:
             im_client = self._get_im_client(context)
             session_handler = self.controller.session_handler

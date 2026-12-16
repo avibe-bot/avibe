@@ -280,7 +280,7 @@ def test_setup_callbacks_gates_work_admission_but_not_runtime_evidence():
         handle_set_cwd=callback,
         handle_resume=callback,
         handle_setup=callback,
-        handle_stop=callback,
+        handle_im_stop=callback,
         handle_bind=callback,
         handle_change_cwd_submission=callback,
     )

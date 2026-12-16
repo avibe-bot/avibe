@@ -155,7 +155,7 @@ def test_inherited_topic_copies_gate_and_conflicting_overrides_are_invalid(store
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "stop", "resume", "new", "settings", "setup"])
+@pytest.mark.parametrize("command", ["start", "routing", "cwd", "set_cwd", "im_stop", "resume", "new", "settings", "setup"])
 async def test_agent_commands_in_bot_room_stop_before_side_effects(store, caplog, tmp_path, command):
     from core.handlers.command_handlers import CommandHandlers
     from core.handlers.settings_handler import SettingsHandler
@@ -170,6 +170,54 @@ async def test_agent_commands_in_bot_room_stop_before_side_effects(store, caplog
         await getattr(handler, f"handle_{command}")(MessageContext("pat", "chat", platform="telegram"), str(target))
     assert caplog.text.count("Skipping Agent command") == 1
     assert not target.exists() and not client.method_calls
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_still_interrupts_the_agent_after_room_rebind(store, tmp_path):
+    from core.controller import Controller
+    from core.handlers.command_handlers import CommandHandlers
+    from core.handlers.session_handler import SessionHandler
+    from core.services.running_agents import _stop_active_agent
+
+    patch(CHANNEL, enabled=True, routing={"agent_name": "pm"}, custom_cwd=str(tmp_path))
+    controller = Controller.__new__(Controller)
+    controller.config = SimpleNamespace(platform="telegram")
+    controller.primary_platform = "telegram"
+    controller.settings_manager = SettingsManager(platform="telegram")
+    controller.platform_settings_managers = {"telegram": controller.settings_manager}
+    controller.session_manager = Mock()
+    controller.bind_context_to_turn_sink = None
+    controller.settle_bound_turn_sink = None
+    controller.claude_sessions = {}
+    controller.receiver_tasks = {}
+    controller.stored_session_mappings = {}
+    controller.im_client = AsyncMock()
+    controller.get_im_client_for_context = lambda context: controller.im_client
+    controller.agent_service = SimpleNamespace(handle_stop=AsyncMock(return_value=True))
+    controller.session_handler = SessionHandler(controller)
+    controller.command_handler = CommandHandlers(controller)
+    controller.vibe_agent_store = VibeAgentStore()
+    try:
+        context = MessageContext("pat", "chat", platform="telegram", platform_specific={})
+        anchor, _, key = controller.session_handler.get_session_info(context)
+        session_id = context.platform_specific["agent_run_target"]["agent_session_id"]
+        assert session_id
+        patch(CHANNEL, agent="pm", routing={"bot_handle": "main"})
+        await controller.command_handler.handle_im_stop(context)
+        controller.agent_service.handle_stop.assert_not_awaited()
+        # Durable cancellation keeps the turn's captured IM context. The
+        # running-agent fallback rebuilds that same target from the Session id.
+        assert await controller.command_handler.handle_stop(context)
+        result = await _stop_active_agent(
+            controller, backend="claude", session_id=session_id, composite_key=key, base_session_id=anchor
+        )
+        assert result["ok"]
+        stops = controller.agent_service.handle_stop.await_args_list
+        assert [(call.args[0], call.args[1].composite_session_id) for call in stops] == [("claude", key)] * 2
+        assert stops[1].args[1].context.platform_specific["agent_session_target"]["id"] == session_id
+        controller.im_client.send_message.assert_not_called()
+    finally:
+        controller.vibe_agent_store.close()
 
 
 def test_task_watch_creation_and_runtime_require_agent_for_bot_room(store, tmp_path, monkeypatch):
