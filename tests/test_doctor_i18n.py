@@ -13,12 +13,13 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from core.install_integrity import IntegrityResult
 from core.tmux_runtime import TmuxRuntimeManager
-from vibe import cli
+from vibe import cli, system_secrets
 from vibe.i18n import get_supported_languages, t
 from vibe.restart_supervisor import RestartState
 
@@ -577,24 +578,9 @@ def test_doctor_projects_nested_repair_details_and_missing_payload_values(
     assert "当前平台" in messages
 
 
-@pytest.mark.parametrize(
-    ("shape", "expected_key"),
-    [
-        ("requests_unavailable", "tunnelQualityRequestsUnavailable"),
-        ("latency", "tunnelQualityLatency"),
-        ("rtt_unavailable", "tunnelQualityRttUnavailable"),
-        ("rtt", "tunnelQualityRtt"),
-    ],
-)
-def test_doctor_tunnel_quality_projects_every_finite_value(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    shape: str,
-    expected_key: str,
-) -> None:
+@pytest.fixture
+def doctor_config(monkeypatch, tmp_path):
     config = v2_config.V2Config.default()
-    config.language = "zh"
-    config.remote_access.vibe_cloud.enabled = True
     config_path = tmp_path / "config.json"
     config_path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(cli.paths, "get_config_path", lambda: config_path)
@@ -615,6 +601,120 @@ def test_doctor_tunnel_quality_projects_every_finite_value(
         "get_logs_dir",
         lambda: tmp_path / "logs",
     )
+    monkeypatch.setattr(cli, "_vault_agent_doctor_items", lambda **_kwargs: [])
+    monkeypatch.setattr(cli, "_stable_launcher_items", lambda **_kwargs: [])
+    monkeypatch.setattr(cli, "_service_generation_items", lambda **_kwargs: [])
+    monkeypatch.setattr(cli, "_scheduled_task_weekday_items", lambda **_kwargs: [])
+    monkeypatch.setattr(cli, "_macos_login_session_doctor_items", lambda **_kwargs: [])
+    monkeypatch.setattr(cli, "_agent_store", lambda: Mock(get_default_agent=lambda: None))
+    return config
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize(
+    ("bot", "app"),
+    [
+        ("inline", "inline"), ("stored", "stored"), ("unreadable", "stored"),
+        ("stored", "unreadable"), ("missing", "missing"), ("inline", "stored"),
+    ],
+)
+def test_doctor_slack_tokens(doctor_config, monkeypatch, caplog, capsys, language, bot, app):
+    caplog.set_level("DEBUG")
+    config = doctor_config
+    config.platforms.enabled = ["slack"]
+    store = system_secrets.SystemSecretStore()
+    monkeypatch.setattr(system_secrets, "_verify", lambda key, value: {})
+    stored, readable = {}, {}
+    for field, state, token in (
+        ("bot_token", bot, "xoxb-doctor-private-bot"),
+        ("app_token", app, "xapp-doctor-private-app"),
+    ):
+        if state == "inline":
+            setattr(config.slack, field, token)
+        elif state != "missing":
+            key = f"sys.im.slack.default.{field}"
+            stored[key] = token
+            if state == "stored":
+                readable[key] = token.encode()
+
+    def unseal(items):
+        return [
+            {"key": key, "ok": True, "plaintext_bytes": readable[key]}
+            if key in readable else {"key": key, "ok": False, "code": "corrupt_envelope"}
+            for key in (item["key"] for item in items)
+        ]
+
+    monkeypatch.setattr(system_secrets, "_unseal", unseal)
+    with store.publishing(None, config, store.prepare(stored)):
+        result = cli._doctor(language=language)
+    items = next(group["items"] for group in result["groups"] if group["name"] == "Slack")
+    expected = [{"status": "pass", "message": t("doctor.item.slackTokenValid", language)}]
+    for name, state in (("Bot", bot), ("App", app)):
+        if state in ("inline", "stored"):
+            expected.append({"status": "pass", "message": t(f"doctor.item.slack{name}Configured", language)})
+        else:
+            key = f"slack{name}{state.title()}"
+            expected.append({
+                "status": "warn",
+                "message": t(f"doctor.item.{key}", language),
+                "action": t(f"doctor.action.{key}", language),
+            })
+    assert items == expected
+    assert "doctor." not in json.dumps(items)
+    assert result["summary"]["warn"] == sum(i["status"] == "warn" for g in result["groups"] for i in g["items"])
+    saved = cli.paths.get_runtime_doctor_path().read_text()
+    assert json.loads(saved) == result
+    assert "doctor-private" not in saved + caplog.text + str(capsys.readouterr())
+
+
+@pytest.mark.parametrize(
+    ("platform", "owner", "field"),
+    [
+        ("discord", v2_config.DiscordConfig, "bot_token"),
+        ("lark", v2_config.LarkConfig, "app_secret"),
+        ("wechat", v2_config.WeChatConfig, "bot_token"),
+        ("telegram", v2_config.TelegramConfig, "bot_token"),
+    ],
+)
+def test_doctor_leaves_unchecked_platforms_alone(doctor_config, monkeypatch, platform, owner, field):
+    config = doctor_config
+    config.platforms.enabled = ["slack", platform]
+    section = owner()
+    setattr(config, platform, section)
+    config.slack.bot_token_ref = "sys.im.slack.default.bot_token"
+    config.slack.bot_token_generation = "b" * 32
+    reads = []
+
+    def record_read(store, item, *args):
+        reads.append(item.key)
+        return None, "envelope_missing"
+
+    monkeypatch.setattr(system_secrets.SystemSecretStore, "_read", record_read)
+    baseline = cli._doctor()
+    reads.clear()
+    setattr(section, field + "_ref", f"sys.im.{platform}.default.{field}")
+    setattr(section, field + "_generation", "a" * 32)
+    assert cli._doctor() == baseline
+    assert reads == ["sys.im.slack.default.bot_token"]
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected_key"),
+    [
+        ("requests_unavailable", "tunnelQualityRequestsUnavailable"),
+        ("latency", "tunnelQualityLatency"),
+        ("rtt_unavailable", "tunnelQualityRttUnavailable"),
+        ("rtt", "tunnelQualityRtt"),
+    ],
+)
+def test_doctor_tunnel_quality_projects_every_finite_value(
+    monkeypatch: pytest.MonkeyPatch,
+    doctor_config: v2_config.V2Config,
+    shape: str,
+    expected_key: str,
+) -> None:
+    doctor_config.language = "zh"
+    doctor_config.remote_access.vibe_cloud.enabled = True
     monkeypatch.setattr(
         "vibe.remote_access.status",
         lambda _config: {

@@ -11525,36 +11525,10 @@ def _doctor(*, deep: bool = False, language: str = "en"):
     # Slack Group
     slack_items = []
     if config:
+        from vibe.system_secrets import consumer_value
+
         try:
             config.slack.validate()
-            _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackTokenValid", language))
-            summary["pass"] += 1
-
-            # Check if tokens are actually set
-            if config.slack.bot_token:
-                _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackBotConfigured", language))
-                summary["pass"] += 1
-            else:
-                _add_doctor_item(
-                    slack_items,
-                    "warn",
-                    i18n_t("doctor.item.slackBotMissing", language),
-                    i18n_t("doctor.action.slackBotMissing", language),
-                )
-                summary["warn"] += 1
-
-            if config.slack.app_token:
-                _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackAppConfigured", language))
-                summary["pass"] += 1
-            else:
-                _add_doctor_item(
-                    slack_items,
-                    "warn",
-                    i18n_t("doctor.item.slackAppMissing", language),
-                    i18n_t("doctor.action.slackAppMissing", language),
-                )
-                summary["warn"] += 1
-
         except Exception as exc:
             _add_doctor_item(
                 slack_items,
@@ -11563,6 +11537,27 @@ def _doctor(*, deep: bool = False, language: str = "en"):
                 i18n_t("doctor.action.slackValidationFailed", language),
             )
             summary["fail"] += 1
+        else:
+            _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackTokenValid", language))
+            summary["pass"] += 1
+            for field, label in (("bot_token", "slackBot"), ("app_token", "slackApp")):
+                # Keep both plaintext and resolver exceptions out of the persisted report.
+                try:
+                    configured = bool(consumer_value(config, f"sys.im.slack.default.{field}"))
+                except Exception:
+                    configured = False
+                if configured:
+                    _add_doctor_item(slack_items, "pass", i18n_t(f"doctor.item.{label}Configured", language))
+                    summary["pass"] += 1
+                else:
+                    reason = "Unreadable" if getattr(config.slack, field + "_ref", None) else "Missing"
+                    _add_doctor_item(
+                        slack_items,
+                        "warn",
+                        i18n_t(f"doctor.item.{label}{reason}", language),
+                        i18n_t(f"doctor.action.{label}{reason}", language),
+                    )
+                    summary["warn"] += 1
     else:
         _add_doctor_item(slack_items, "fail", i18n_t("doctor.item.slackConfigMissing", language))
         summary["fail"] += 1
