@@ -1,4 +1,5 @@
 import {
+  BACKOFF_DELAYS_MS,
   clearStoreRetryTimer,
   currentProbeStore,
   documentLinkStateFor,
@@ -71,7 +72,6 @@ const LINK_HTTP_TIMEOUT_MS = 15_000;
 const APPROVAL_HTTP_TIMEOUT_MS = 15_000;
 const NATIVE_BRIDGE_TIMEOUT_MS = 30_000;
 
-const BACKOFF_DELAYS_MS = [2_000, 5_000, 15_000] as const;
 const TAIL_RETRY_DELAY_MS = 30_000;
 const DEFAULT_THROTTLE_BACKOFF_MS = 15_000;
 const MAX_RETRY_AFTER_SECONDS = 86_400;
