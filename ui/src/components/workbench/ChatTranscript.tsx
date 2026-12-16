@@ -529,6 +529,9 @@ export const Transcript = memo(function Transcript({
       && g.sh === el.scrollHeight
       && g.ch === el.clientHeight;
   }, []);
+  // Ends the chips' hold (see ``carryReader``); set where the hold's state lives, called when the reader returns to
+  // the tail.
+  const releaseCarryRef = useRef<() => void>(() => {});
   const pinWhenSettledRef = useRef(false);
   const setScrollNode = useCallback(
     (node: HTMLDivElement | null) => {
@@ -554,6 +557,10 @@ export const Transcript = memo(function Transcript({
   const setFollowingTail = useCallback(
     (next: boolean, reason: OpenFlagReason) => {
       if (pinnedRef.current !== next) noteOpenFlag(next, reason);
+      // An explicit return to the tail (a send, the way back to the latest message, a chat opening) ends the
+      // wait for rest. Scrolling there by hand does not: the reader is still moving (a drag, momentum, the
+      // rubber band), and the hold ends when they come to rest.
+      if (next && !pinnedRef.current && reason !== 'reached-bottom') releaseCarryRef.current();
       pinnedRef.current = next;
     },
     [pinnedRef],
@@ -1034,16 +1041,32 @@ export const Transcript = memo(function Transcript({
     check();
   }), [isAtRest]);
   // The platform is carrying the reader: hold the chips as drawn until rest (see above).
+  const carryGenRef = useRef(0);
   const carryReader = useCallback(() => {
     // Activity off: no chips will ever come, so nothing is tracked, held or re-rendered on the scroll path.
     if (carriedRef.current || !activityEnabledRef.current) return;
     carriedRef.current = true;
+    const generation = ++carryGenRef.current;
     setHeldChips(drawnChipsRef.current);
     void whenSettled().then(() => {
+      // A hold that was ended meanwhile (the reader came back to the tail, another chat opened) is not this one.
+      if (carryGenRef.current !== generation) return;
       carriedRef.current = false;
       setHeldChips(null);
     });
   }, [whenSettled]);
+  const releaseCarry = useCallback(() => {
+    carryGenRef.current += 1;
+    if (!carriedRef.current) return;
+    carriedRef.current = false;
+    setHeldChips(null);
+  }, []);
+  useLayoutEffect(() => {
+    releaseCarryRef.current = releaseCarry;
+  }, [releaseCarry]);
+  // Agent Activity turns on with the bootstrap, after a chat opened on a saved snapshot: a reader who is
+  // already off the tail and still moving then is carried from this moment, though no scroll event may
+  // follow before the chips come (a finger held still, momentum gone quiet).
 
   // A small downward clamp (e.g. a 1–4 px WebKit aspect-ratio re-measure on
   // ChatImage.onLoad, or sub-pixel DPR rounding) followed by content growth
@@ -1314,7 +1337,7 @@ export const Transcript = memo(function Transcript({
       // A finger on the screen takes over from any rubber band, and from the
       // glide to the latest message.
       if (event.type === 'touchstart') {
-        if (!pinnedRef.current) carryReader();
+        if (!pinnedRef.current && event.target instanceof Node && scrollRef.current?.contains(event.target)) carryReader();
         bottomBounceRef.current = false;
         lastInputAtRef.current = performance.now();
         stopGlideToLatest();
@@ -1409,8 +1432,6 @@ export const Transcript = memo(function Transcript({
     const shrinkClamp = pinnedRef.current && isShrinkClamp(drop, preDistance);
     const person = personDriving();
     if (person && !ownWrite && !shrinkClamp) personScrollAtRef.current = now;
-    // A scroll the page did not write, with the reader off the tail: the platform carries them.
-    if (!ownWrite && !shrinkClamp && !pinnedRef.current) carryReader();
     if (!ownWrite && !shrinkClamp) {
       scrollingRef.current = true;
       pendingWriteScrollEndRef.current = false;
@@ -1514,6 +1535,7 @@ export const Transcript = memo(function Transcript({
     if (!el || !pinnedRef.current || el.scrollHeight <= el.clientHeight + 1) return;
     setFollowingTail(false, 'person-upward-input');
     captureAnchor();
+    // A wheel or key at rest moves nothing yet: the scroll events that follow carry the reader.
     carryReader();
   };
   // What the reader opens (a Harness group, an activity chip) grows from where
@@ -1586,8 +1608,7 @@ export const Transcript = memo(function Transcript({
     pendingWriteScrollEndRef.current = false;
     lastInputAtRef.current = Number.NEGATIVE_INFINITY;
     // Nothing the reader did on the previous chat is theirs on this one, and nothing is held for it.
-    carriedRef.current = false;
-    setHeldChips(null);
+    releaseCarry();
     personInputAtRef.current = Number.NEGATIVE_INFINITY;
     personScrollAtRef.current = Number.NEGATIVE_INFINITY;
     pointerHeldRef.current = 0;
@@ -1609,7 +1630,7 @@ export const Transcript = memo(function Transcript({
       }
     }
     return undefined;
-  }, [session.id, jumpTarget, measureOpen, pinnedRef, scrollToBottom, setFollowingTail, stopGlideToLatest]);
+  }, [session.id, jumpTarget, measureOpen, pinnedRef, releaseCarry, scrollToBottom, setFollowingTail, stopGlideToLatest]);
   useEffect(() => endOpenRecord, []);
 
   // Deep-link jump (P5): once ChatPage has put the target message into
