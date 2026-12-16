@@ -33,6 +33,40 @@ env:
   ASSET_RELEASE_TAG: ${{ inputs.asset_release_tag }}
 
 jobs:
+  # Resolves released Avibe wheels and their bundled manifests without executing
+  # them so hosted-wire can run in parallel with platform-smoke and released-avibe-e2e.
+  resolve-context:
+    name: resolve-context
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve released Avibe context and bundled manifests
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ASSET_RELEASE_TAG" =~ ^model-hub-engine-v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then
+            echo "::error::not an engine release tag"
+            exit 1
+          fi
+          python3 scripts/model_hub_engine_qualification.py trusted-released-context \
+            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
+            --output-dir "$RUNNER_TEMP/context"
+
+      - name: Upload qualification context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: qualification-context
+          path: ${{ runner.temp }}/context
+          if-no-files-found: error
+          retention-days: 3
+
   build:
     name: build
     # A rehearsal has no publish authority. The trusted caller, not a branch
@@ -387,11 +421,12 @@ jobs:
 
   # The hosted passthrough, compared with every engine a machine may be running
   # when the candidate arrives: each release the signed index still lists, and
-  # the engine each qualifying Avibe release bundles.
+  # the engine each qualifying Avibe release bundles. Runs in parallel with
+  # platform-smoke and released-avibe-e2e using the manifests from resolve-context.
   hosted-wire:
     name: hosted-wire
-    needs: [build, released-avibe-e2e]
-    if: always()
+    needs: [build, resolve-context]
+    if: success()
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -420,11 +455,9 @@ jobs:
           path: ${{ runner.temp }}/candidate-assets
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        continue-on-error: true
         with:
-          pattern: qualification-released-*
+          name: qualification-context
           path: ${{ runner.temp }}/released
-          merge-multiple: true
 
       # The engines the published index lists, read through the shipped keys,
       # the engines the qualifying Avibe releases bundle, and the packaged
@@ -509,7 +542,7 @@ jobs:
   # and failed source data easy for the trusted finalizer and owner to see.
   untrusted-rehearsal:
     name: untrusted_rehearsal
-    needs: [build, platform-smoke, released-avibe-e2e, hosted-wire]
+    needs: [resolve-context, build, platform-smoke, released-avibe-e2e, hosted-wire]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -525,6 +558,13 @@ jobs:
           pattern: untrusted-rehearsal-evidence-*
           path: ${{ runner.temp }}/evidence
           merge-multiple: false
+
+      - name: Collect qualification context when available
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        continue-on-error: true
+        with:
+          name: qualification-context
+          path: ${{ runner.temp }}/released
 
       - name: Collect released Avibe context when available
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8

@@ -1149,9 +1149,13 @@ def test_candidate_workflow_is_untrusted_and_has_no_authoritative_receipt() -> N
     assert "qualification-receipt" not in text
     assert "secrets." not in text and "gh release" not in text and "s3api" not in text
     assert workflow["jobs"]["untrusted-rehearsal"]["if"] == "always()"
-    assert workflow["jobs"]["untrusted-rehearsal"]["needs"] == ["build", "platform-smoke", "released-avibe-e2e", "hosted-wire"]
+    assert workflow["jobs"]["untrusted-rehearsal"]["needs"] == [
+        "resolve-context", "build", "platform-smoke", "released-avibe-e2e", "hosted-wire",
+    ]
     hosted_wire_steps = workflow["jobs"]["hosted-wire"]["steps"]
-    assert workflow["jobs"]["hosted-wire"]["if"] == "always()"
+    assert workflow["jobs"]["hosted-wire"]["needs"] == ["build", "resolve-context"]
+    assert workflow["jobs"]["hosted-wire"]["if"] == "success()"
+    assert "resolve-context" in workflow["jobs"]
     released_record = next(step for step in workflow["jobs"]["released-avibe-e2e"]["steps"] if step.get("name") == "Upload the released Avibe record")
     assert released_record["if"] == "always()"
     baseline_upload = next(step for step in hosted_wire_steps if step.get("name") == "Upload the baseline list")
@@ -1418,5 +1422,298 @@ def test_check_junit_fails_closed_on_skips_failures_short_runs_and_missing_repor
     assert qualification.junit_summary(tmp_path / "all_xfail.xml") == {"tests": 9, "failed": 0, "skipped": 0}
 
     assert qualification.main(["check-junit", "--junit", str(tmp_path / "missing.xml"), "--min-tests", "9"]) == 1
+
+
+# ----- bundled-pin split & dynamic-channel fail-closed hardening -------------
+
+
+def _bundled_evidence(candidate: qualification.Candidate, *, include_wire: bool = True) -> list[dict]:
+    bound = {"manifest_sha256": candidate.manifest_sha256}
+    documents = [{"class": "build", **bound, "assets": candidate.identity()["assets"], "reproduced": True}]
+    for archive in candidate.spec.archives:
+        documents.append({
+            "class": "platform_smoke", **bound, "platform": archive.platform,
+            "archive_sha256": archive.sha256, "binary_sha256": archive.binary_sha256,
+            "reported_version": candidate.spec.version, "health": "ok",
+        })
+    if include_wire:
+        documents.append({
+            "class": "hosted_wire", **bound, "baseline_tag": BASELINE,
+            "baseline_manifest_sha256": BASELINE_DIGEST, "cases": ["web_search"], "differences": {},
+        })
+    documents.append({
+        "class": "native_responses", **bound,
+        "junit": {"tests": 9, "failed": 0, "skipped": 0}, "min_tests": 9,
+    })
+    return documents
+
+
+def _successful_channel_github(revision: str = HEAD, *, include_resolve_context: bool = True) -> GitHub:
+    github = GitHub()
+    github.run["head_sha"] = revision
+    github.run["conclusion"] = "success"
+    job_names = sorted(
+        qualification.required_rehearsal_job_names(include_resolve_context=include_resolve_context)
+    )
+    github.jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in job_names]
+    original_call = github.__call__
+
+    def call(path: str):
+        if path == f"/repos/avibe-bot/avibe/actions/runs/{RUN_ID}/attempts/{ATTEMPT}":
+            return github.run
+        return original_call(path)
+
+    github._call = call  # type: ignore[attr-defined]
+    return github
+
+
+def test_bundled_qualification_workflow_is_read_only_parallel_and_ineligible_for_channel() -> None:
+    path = qualification.BUNDLED_QUALIFICATION_WORKFLOW_PATH
+    text = (ROOT / path).read_text(encoding="utf-8")
+    workflow = _workflow(path)
+
+    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert all("permissions" not in job for job in workflow["jobs"].values())
+    for forbidden in (
+        "secrets.", "gh release", "s3api", "id-token",
+        qualification.UNTRUSTED_REHEARSAL_ARTIFACT,
+        qualification.UNTRUSTED_ASSETS_ARTIFACT,
+        qualification.RESULT_NAME,
+    ):
+        assert forbidden not in text
+
+    go_setup = next(
+        step for step in workflow["jobs"]["build"]["steps"] if step.get("uses", "").startswith("actions/setup-go@")
+    )
+    assert go_setup["with"]["cache"] is False
+
+    smoke_platforms = {row["platform"] for row in workflow["jobs"]["platform-smoke"]["strategy"]["matrix"]["include"]}
+    assert smoke_platforms == set(EXPECTED_PLATFORMS)
+    assert workflow["jobs"]["platform-smoke"]["needs"] == ["build"]
+
+    # hosted-wire runs in parallel with platform-smoke (never behind released-avibe-e2e).
+    assert workflow["jobs"]["hosted-wire"]["needs"] == ["build"]
+    assert "released-avibe-e2e" not in workflow["jobs"]
+    wire_scripts = "\n".join(step.get("run", "") for step in workflow["jobs"]["hosted-wire"]["steps"])
+    assert "scripts/model_hub_hosted_wire_gate.py" in wire_scripts
+    assert "--loopback-only" in wire_scripts
+    assert "tests/e2e/qualification_native_responses_e2e.py" in wire_scripts
+    assert "evidence-native-responses" in wire_scripts and "--min-tests 9" in wire_scripts
+
+    assert workflow["jobs"]["bundled-rehearsal"]["needs"] == ["build", "platform-smoke", "hosted-wire"]
+    assert qualification.BUNDLED_REHEARSAL_ARTIFACT in text
+    assert qualification.BUNDLED_ASSETS_ARTIFACT in text
+    assert "assemble-bundled-rehearsal" in json.dumps(workflow["jobs"]["bundled-rehearsal"])
+    assert all(
+        any(step.get("with", {}).get("persist-credentials") is False for step in job["steps"] if "actions/checkout@" in step.get("uses", ""))
+        for job in workflow["jobs"].values()
+    )
+
+
+def test_assemble_bundled_rehearsal_verifies_all_evidence_and_fails_closed(tmp_path) -> None:
+    candidate_dir = _record(tmp_path / "records")
+    candidate = qualification.load_candidate(candidate_dir)
+
+    junit = tmp_path / "native.xml"
+    cases = "".join(f'<testcase classname="e2e" name="case_{i}"/>' for i in range(9))
+    junit.write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>", encoding="utf-8")
+    native_out = tmp_path / "native-responses.json"
+    assert qualification.main([
+        "evidence-native-responses", "--candidate-dir", str(candidate_dir),
+        "--junit", str(junit), "--min-tests", "9", "--output", str(native_out),
+    ]) == 0
+    native_doc = json.loads(native_out.read_text(encoding="utf-8"))
+    assert native_doc == {
+        "class": "native_responses",
+        "manifest_sha256": candidate.manifest_sha256,
+        "junit": {"tests": 9, "failed": 0, "skipped": 0},
+        "min_tests": 9,
+    }
+
+    def write_bundle(dest: Path, docs: list[dict]) -> None:
+        for index, document in enumerate(docs):
+            kind = document["class"]
+            if kind == "build":
+                folder = dest / "bundled-evidence-build"
+            elif kind == "platform_smoke":
+                folder = dest / f"bundled-evidence-platform-smoke-{document['platform']}"
+            else:
+                folder = dest / "bundled-evidence-hosted-wire"
+            _write(folder / f"{index}.json", document)
+
+    evidence_dir = tmp_path / "ev-ok"
+    write_bundle(evidence_dir, _bundled_evidence(candidate))
+    baselines = tmp_path / "baselines.json"
+    baselines.write_text(json.dumps(BASELINES), encoding="utf-8")
+    output = tmp_path / "bundled_rehearsal.json"
+
+    assert qualification.main([
+        "assemble-bundled-rehearsal", "--candidate-dir", str(candidate_dir),
+        "--evidence-dir", str(evidence_dir), "--baselines", str(baselines),
+        "--run-id", str(RUN_ID), "--run-attempt", str(ATTEMPT),
+        "--head-sha", HEAD, "--output", str(output),
+    ]) == 0
+    assembled = json.loads(output.read_text(encoding="utf-8"))
+    assert assembled["result"] == qualification.BUNDLED_RESULT_NAME
+    assert assembled["scope"] == "bundled_pin"
+    assert assembled["channel_eligible"] is False
+    assert assembled["workflow_path"] == qualification.BUNDLED_QUALIFICATION_WORKFLOW_PATH
+    assert assembled["observations"] == []
+
+    # Self-baseline (e.g. dry-run on an already-adopted engine) requires build + 6 smokes + native_responses.
+    self_dir = tmp_path / "ev-self"
+    write_bundle(self_dir, _bundled_evidence(candidate, include_wire=False))
+    self_baselines = tmp_path / "self-baselines.json"
+    self_baselines.write_text(json.dumps({TAG: candidate.manifest_sha256}), encoding="utf-8")
+    assert qualification.main([
+        "assemble-bundled-rehearsal", "--candidate-dir", str(candidate_dir),
+        "--evidence-dir", str(self_dir), "--baselines", str(self_baselines),
+        "--run-id", str(RUN_ID), "--run-attempt", str(ATTEMPT),
+        "--head-sha", HEAD, "--output", str(tmp_path / "self_rehearsal.json"),
+    ]) == 0
+
+    # Fail-closed negative cases: missing build/smoke/wire/native_responses, bad digest, unreviewed wire diff.
+    mutations = [
+        ("missing_build", lambda docs: [d for d in docs if d["class"] != "build"]),
+        ("missing_smoke", lambda docs: [d for d in docs if d.get("platform") != "windows-arm64"]),
+        ("missing_wire", lambda docs: [d for d in docs if d["class"] != "hosted_wire"]),
+        ("missing_native", lambda docs: [d for d in docs if d["class"] != "native_responses"]),
+        ("short_native", lambda docs: [{**d, "junit": {"tests": 8, "failed": 0, "skipped": 0}} if d["class"] == "native_responses" else d for d in docs]),
+        ("skipped_native", lambda docs: [{**d, "junit": {"tests": 9, "failed": 0, "skipped": 1}} if d["class"] == "native_responses" else d for d in docs]),
+        ("unreviewed_diff", lambda docs: [{**d, "differences": {"web_search": ["upstream request bytes"]}} if d["class"] == "hosted_wire" else d for d in docs]),
+        ("wrong_manifest_sha", lambda docs: [{**d, "manifest_sha256": "0" * 64} if d["class"] == "build" else d for d in docs]),
+    ]
+    for label, mutate in mutations:
+        bad_dir = tmp_path / f"ev-{label}"
+        write_bundle(bad_dir, mutate(_bundled_evidence(candidate)))
+        bad_out = tmp_path / f"out-{label}.json"
+        assert qualification.main([
+            "assemble-bundled-rehearsal", "--candidate-dir", str(candidate_dir),
+            "--evidence-dir", str(bad_dir), "--baselines", str(baselines),
+            "--run-id", str(RUN_ID), "--run-attempt", str(ATTEMPT),
+            "--head-sha", HEAD, "--output", str(bad_out),
+        ]) == 1, label
+        recorded = json.loads(bad_out.read_text(encoding="utf-8"))
+        assert recorded["observations"], label
+
+
+def test_channel_rehearsal_verifier_rejects_bundled_workflow_and_result_marker(tmp_path, monkeypatch) -> None:
+    from scripts import model_hub_engine_rehearsal as rehearsal
+
+    candidate = qualification.load_candidate(_record(tmp_path))
+
+    # (a) GitHub API path for bundled-qualification workflow is rejected before artifact download.
+    bundled_run = {
+        "id": RUN_ID, "run_attempt": ATTEMPT, "head_sha": rehearsal.H,
+        "path": qualification.BUNDLED_QUALIFICATION_WORKFLOW_PATH,
+        "event": "workflow_dispatch", "conclusion": "success", "status": "completed",
+    }
+    monkeypatch.setattr(rehearsal, "api", lambda path: bundled_run if path.endswith(f"/attempts/{ATTEMPT}") else {})
+    with pytest.raises(QualificationError, match="not a successful qualification dispatch"):
+        rehearsal.hosted_report(RUN_ID, ATTEMPT)
+
+    # (b) Bundled result JSON is rejected by verify_untrusted_rehearsal both with and without reviewed_revision.
+    bundled_doc = qualification.build_bundled_rehearsal(
+        candidate, _bundled_evidence(candidate), baselines=BASELINES,
+        run_id=RUN_ID, run_attempt=ATTEMPT, head_sha=HEAD,
+    )
+    for reviewed in (None, HEAD):
+        with pytest.raises(QualificationError, match="not an untrusted_rehearsal"):
+            qualification.verify_untrusted_rehearsal(
+                bundled_doc, candidate=candidate, api=GitHub(),
+                harness_sha256=HARNESS, baselines=BASELINES, reviewed_revision=reviewed,
+            )
+
+    # (c) Even an untrusted_rehearsal doc pointing at a bundled-qualification run is rejected by run_identity_problems.
+    github = _successful_channel_github(HEAD)
+    github.run["path"] = qualification.BUNDLED_QUALIFICATION_WORKFLOW_PATH
+    result = _result(candidate)
+    with pytest.raises(QualificationError, match="path"):
+        qualification.verify_untrusted_rehearsal(
+            result, candidate=candidate, api=github._call,
+            harness_sha256=HARNESS, baselines=BASELINES, avibe=AVIBE, reviewed_revision=HEAD,
+        )
+
+
+@pytest.mark.parametrize(
+    ("damage_name", "damage", "match"),
+    [
+        (
+            "skipped_released_e2e_minimum",
+            lambda gh, res: next(j for j in gh.jobs if j["name"] == "released-avibe-e2e (minimum)").update(conclusion="skipped"),
+            "did not succeed",
+        ),
+        (
+            "skipped_released_e2e_current_stable",
+            lambda gh, res: next(j for j in gh.jobs if j["name"] == "released-avibe-e2e (current_stable)").update(conclusion="skipped"),
+            "did not succeed",
+        ),
+        (
+            "skipped_platform_smoke",
+            lambda gh, res: next(j for j in gh.jobs if j["name"] == "platform-smoke (linux-amd64)").update(conclusion="skipped"),
+            "did not succeed",
+        ),
+        (
+            "skipped_hosted_wire",
+            lambda gh, res: next(j for j in gh.jobs if j["name"] == "hosted-wire").update(conclusion="skipped"),
+            "did not succeed",
+        ),
+        (
+            "missing_released_e2e_job",
+            lambda gh, res: gh.jobs.remove(next(j for j in gh.jobs if j["name"] == "released-avibe-e2e (minimum)")),
+            "mandatory job 'released-avibe-e2e \\(minimum\\)' is missing",
+        ),
+        (
+            "missing_resolve_context_for_new_revision",
+            lambda gh, res: gh.jobs.remove(next(j for j in gh.jobs if j["name"] == "resolve-context")),
+            "mandatory job 'resolve-context' is missing",
+        ),
+        (
+            "non_empty_observations",
+            lambda gh, res: res.update(observations=["released_avibe_e2e: failed"]),
+            "unresolved observations",
+        ),
+        (
+            "forged_empty_observations_with_missing_e2e_evidence",
+            lambda gh, res: res.update(
+                observations=[],
+                evidence=[item for item in res["evidence"] if item["class"] != "released_avibe_e2e"],
+            ),
+            "evidence is incomplete or failing",
+        ),
+    ],
+)
+def test_reviewed_rehearsal_verification_fails_closed_on_skipped_or_missing_jobs_and_observations(
+    tmp_path, damage_name, damage, match
+) -> None:
+    candidate = qualification.load_candidate(_record(tmp_path))
+
+    # Baseline clean run passes with reviewed_revision set.
+    clean_gh = _successful_channel_github(HEAD)
+    clean_result = _result(candidate)
+    qualification.verify_untrusted_rehearsal(
+        clean_result, candidate=candidate, api=clean_gh._call,
+        harness_sha256=HARNESS, baselines=BASELINES, avibe=AVIBE, reviewed_revision=HEAD,
+    )
+
+    # Legacy frozen H revision still passes without resolve-context, while still requiring all core jobs.
+    legacy_h = next(iter(qualification.FROZEN_HARNESS_FILES))
+    legacy_gh = _successful_channel_github(legacy_h, include_resolve_context=False)
+    legacy_result = {**_result(candidate), "head_sha": legacy_h}
+    qualification.verify_untrusted_rehearsal(
+        legacy_result, candidate=candidate, api=legacy_gh._call,
+        harness_sha256=HARNESS, baselines=BASELINES, avibe=AVIBE, reviewed_revision=legacy_h,
+    )
+
+    # Each bypass mutation must fail closed.
+    gh = _successful_channel_github(HEAD)
+    result = copy.deepcopy(_result(candidate))
+    damage(gh, result)
+    with pytest.raises(QualificationError, match=match):
+        qualification.verify_untrusted_rehearsal(
+            result, candidate=candidate, api=gh._call,
+            harness_sha256=HARNESS, baselines=BASELINES, avibe=AVIBE, reviewed_revision=HEAD,
+        )
 
 
