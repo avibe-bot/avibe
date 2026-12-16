@@ -124,3 +124,22 @@ jobs:
             ${{ runner.temp }}/published/direct_transport_runtime_manifest.proposal.json
           if-no-files-found: error
           retention-days: 90
+
+  # Dispatch needs Actions write, not the release writer's Contents permission.
+  dispatch-mirror:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch release mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh workflow run release-mirror.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref master \
+            -f dry_run=false || echo '::warning::Mirror dispatch failed; the hourly mirror will retry. Check the public index.'

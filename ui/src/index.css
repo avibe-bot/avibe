@@ -149,6 +149,14 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --spacing-scope-corner: 20px;
   --spacing-scope-search: 240px;
 }
+/* The Vault's Passkey section and its sandbox cards (ui/design: vault/passkey/*): their type ramp. */
+@theme {
+  --text-passkey-title: 15px;
+  --text-passkey-body: 13px;
+  --text-passkey-note: 11.5px;
+  --text-passkey-meta: 11px;
+  --text-passkey-label: 10px;
+}
 /* The Dynamic Island is the hardware's black cut-out in either theme; the iOS Live Activity frames
    draw it and what sits on it (ui/design: ios/live-activity/island). */
 @theme {

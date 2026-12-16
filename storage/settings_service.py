@@ -286,7 +286,7 @@ class SQLiteSettingsService:
         self.db_path = db_path
         self._owns_engine = is_migration_lock_held_by_current_thread(db_path)
         self.engine = (
-            create_sqlite_engine(db_path)
+            create_sqlite_engine(db_path, synchronous_full=True)
             if self._owns_engine
             else get_cached_sqlite_engine(db_path)
         )

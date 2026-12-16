@@ -399,9 +399,25 @@ export const SettingsExperimentalPage: React.FC = () => {
   );
 };
 
+// HookRow renders each script card in Settings › Experimental › Information cocoon › Advanced scripts
+// (ui/design: settings/source-filter/desktop-blocks, settings/source-filter/phone-blocks).
 export const HookRow: React.FC<{ file: string; hook: SourceFilterHook; onOpen: () => void }> = ({ file, hook, onOpen }) => {
   const { t, i18n } = useTranslation();
   const failed = hook.found && hook.last_failure !== null;
+  const lastBlock = hook.found ? (hook.last_block ?? null) : null;
+  const blockReason = lastBlock ? lastBlock.reason.replace(/\s+/g, ' ').trim() : '';
+  const blockText = lastBlock
+    ? (blockReason
+      ? t('settings.experimental.sourceFilter.latestBlockWithReason', {
+        time: formatDayTime(lastBlock.at, i18n.language),
+        tool: lastBlock.tool,
+        reason: blockReason,
+      })
+      : t('settings.experimental.sourceFilter.latestBlock', {
+        time: formatDayTime(lastBlock.at, i18n.language),
+        tool: lastBlock.tool,
+      }))
+    : null;
   return (
     <div
       data-hook={file}
@@ -428,6 +444,11 @@ export const HookRow: React.FC<{ file: string; hook: SourceFilterHook; onOpen: (
         // The reason is the runtime's own wording; the page stays short and keeps it for a hover.
         <span className="text-[11.5px] leading-relaxed text-muted" title={hook.last_failure.reason}>
           {t('settings.experimental.sourceFilter.failure', { time: formatDayTime(hook.last_failure.at, i18n.language) })}
+        </span>
+      )}
+      {blockText && (
+        <span className="line-clamp-3 min-w-0 break-words text-[11.5px] leading-relaxed text-muted" title={blockText}>
+          {blockText}
         </span>
       )}
     </div>

@@ -27,13 +27,12 @@ _T = TypeVar("_T")
 SQLITE_WRITE_RETRY_DELAYS = (0.05, 0.1)
 _SQLITE_BUSY = 5
 #: QueuePool sizing for file-backed SQLite engines. Keep a right-sized warm pool
-#: per engine (4 writable, 2 read-only, 1 binding-read) so normal concurrency
-#: stays hot without pinning excessive per-connection SQLite page caches when
-#: idle (7 * 4 MiB = 28 MiB steady-state ceiling per process across all 3 pools),
-#: while overflow handles burst checkouts (up to 20 writable / 18 read-only /
-#: 17 binding-read concurrent connections) and closes surplus connections cleanly
-#: on checkin.
+#: per engine (4 default writable, 2 full-sync writable, 2 read-only, 1
+#: binding-read) so normal concurrency stays hot without pinning excessive
+#: per-connection SQLite page caches when idle, while overflow handles burst
+#: checkouts and closes surplus connections cleanly on checkin.
 SQLITE_POOL_SIZE = 4
+SQLITE_FULL_SYNC_POOL_SIZE = 2
 SQLITE_READ_ONLY_POOL_SIZE = 2
 SQLITE_BINDING_READ_POOL_SIZE = 1
 SQLITE_MAX_OVERFLOW = 16
@@ -54,9 +53,11 @@ SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 #: Auto-checkpoint threshold (in 4-KiB pages, so 4096 = 16 MiB) on writable
 #: WAL connections. Coalesces 4x more WAL frames before rewriting main-DB
 #: pages than SQLite's 1000-page (4 MiB) default while staying well below
-#: ``SQLITE_JOURNAL_SIZE_LIMIT_BYTES`` (64 MiB). ``PRAGMA synchronous`` is
-#: intentionally left at SQLite's default ``FULL`` (2) so every committed
-#: transaction remains durable across power cuts and kernel panics.
+#: ``SQLITE_JOURNAL_SIZE_LIMIT_BYTES`` (64 MiB). Graded WAL durability: default
+#: writable WAL connections use ``PRAGMA synchronous = NORMAL`` (1), whereas
+#: ``synchronous_full=True`` connections (Vault, migrations, imports, repair)
+#: explicitly execute ``PRAGMA synchronous = FULL`` (2). Non-WAL rollback-journal
+#: databases are never lowered from SQLite's ``FULL`` default.
 SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4096
 
 
@@ -104,13 +105,29 @@ def bind_registry_engine(engine, binding, *, allow_create):
         return binding.open_writer(dialect.connect, allow_create=allow_create, **kwargs)
 
 
-def create_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False) -> Engine:
-    return _create_sqlite_engine(db_path, read_only=read_only)
+def create_sqlite_engine(
+    db_path: Path | None = None,
+    *,
+    read_only: bool = False,
+    synchronous_full: bool = False,
+) -> Engine:
+    return _create_sqlite_engine(db_path, read_only=read_only, synchronous_full=synchronous_full)
 
 
-def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=False) -> Engine:
+def _create_sqlite_engine(
+    db_path,
+    *,
+    read_only,
+    binding=None,
+    binding_read=False,
+    synchronous_full: bool = False,
+) -> Engine:
     """Open normal state, or existing state without creation or journal changes."""
     from core import device_channel_release
+
+    if read_only and synchronous_full:
+        raise ValueError("Read-only SQLite engines cannot set synchronous_full=True")
+    synchronous_full = bool(synchronous_full)
 
     original = db_path or paths.get_sqlite_state_path()
     if binding is None and device_channel_release.SHIPS_V1 and not read_only:
@@ -171,6 +188,8 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
         pool_size = SQLITE_BINDING_READ_POOL_SIZE
     elif read_only:
         pool_size = SQLITE_READ_ONLY_POOL_SIZE
+    elif synchronous_full:
+        pool_size = SQLITE_FULL_SYNC_POOL_SIZE
     else:
         pool_size = SQLITE_POOL_SIZE
     # Every connection is a ``CensusConnection`` so the loop-writer census (#2710)
@@ -219,9 +238,15 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
                     if set_mode_row is not None and set_mode_row[0] is not None
                     else ""
                 )
+            if synchronous_full:
+                # Vault, migration, import, and repair paths explicitly enforce FULL (2)
+                # regardless of journal mode rather than relying on build defaults.
+                cursor.execute("PRAGMA synchronous = FULL")
+            elif journal_mode == "wal":
+                # General WAL runtime writes use NORMAL (1) so routine commits skip
+                # per-commit fsync while remaining crash-safe; non-WAL DBs stay FULL.
+                cursor.execute("PRAGMA synchronous = NORMAL")
             if journal_mode == "wal":
-                # Keep PRAGMA synchronous at SQLite's default FULL (2) so every
-                # committed transaction remains durable across power cuts / kernel panics.
                 cursor.execute(f"PRAGMA wal_autocheckpoint = {SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
             cursor.execute(f"PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         cursor.execute("PRAGMA foreign_keys = ON")
@@ -275,8 +300,8 @@ def retry_sqlite_write(operation: Callable[[], _T]) -> _T:
 
 
 _cached_engine_lock = RLock()
-_cached_engines: dict[tuple[Path, bool, bool, bool], Engine] = {}
-_cached_bindings: dict[tuple[Path, bool, bool, bool], RegistryBinding] = {}
+_cached_engines: dict[tuple[Path, bool, bool, bool, bool], Engine] = {}
+_cached_bindings: dict[tuple[Path, bool, bool, bool, bool], RegistryBinding] = {}
 # Same process-lifetime contract as importer.ensure_sqlite_state. A replacement
 # inode is rechecked; concurrently breaking upgrades require all writers stopped.
 _checked_sqlite_paths: dict[Path, tuple[int, int]] = {}
@@ -306,14 +331,21 @@ def is_migration_lock_held_by_current_thread(db_path: Path | None = None) -> boo
         state.gate.release()
 
 
-def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = False, binding_read: bool = False) -> Engine:
-    """Return a process-local engine with a pool isolated by path and capability.
+def get_cached_sqlite_engine(
+    db_path: Path | None = None,
+    *,
+    read_only: bool = False,
+    binding_read: bool = False,
+    synchronous_full: bool = False,
+) -> Engine:
+    """Return a process-local engine with a pool isolated by path, capability, and durability.
 
     ``create_sqlite_engine`` intentionally remains a fresh-engine factory for
     tests, migrations, and short one-off tools. Controller hot paths use this
     cache so repeated writes and binding-state reads do not allocate an engine
-    and SQLite connection pool each time. Read-only and writable callers never
-    share a pool; both follow the existing process/reset disposal lifecycle.
+    and SQLite connection pool each time. Read-only, default-WAL (``NORMAL``),
+    and ``synchronous_full=True`` (``FULL``) callers never share a pool; all
+    follow the existing process/reset disposal lifecycle.
     """
     from core import device_channel_release
 
@@ -321,18 +353,33 @@ def get_cached_sqlite_engine(db_path: Path | None = None, *, read_only: bool = F
     bound = device_channel_release.SHIPS_V1 and not read_only
     if binding_read and not read_only:
         raise ValueError('Binding admission is read-only')
-    key = (original if bound else resolve_sqlite_path(original), read_only, bound, binding_read)
+    if read_only and synchronous_full:
+        raise ValueError('Read-only SQLite engines cannot set synchronous_full=True')
+    synchronous_full = bool(synchronous_full)
+    key = (original if bound else resolve_sqlite_path(original), read_only, bound, binding_read, synchronous_full)
     with _cached_engine_lock:
         engine = _cached_engines.get(key)
         if engine is None:
             if bound:
-                binding = RegistryBinding(original)
-                engine = _create_sqlite_engine(original, read_only=False, binding=binding)
+                other_key = (original, False, True, False, not synchronous_full)
+                binding = _cached_bindings.get(other_key)
+                if binding is not None:
+                    # Share one checked RegistryBinding across NORMAL and FULL writer
+                    # pools so an alias/inode swap raises instead of splitting databases.
+                    binding.check()
+                else:
+                    binding = RegistryBinding(original)
+                engine = _create_sqlite_engine(
+                    original,
+                    read_only=False,
+                    binding=binding,
+                    synchronous_full=synchronous_full,
+                )
                 _cached_bindings[key] = binding
             elif binding_read:
                 engine = _create_sqlite_engine(key[0], read_only=True, binding_read=True)
             else:
-                engine = create_sqlite_engine(key[0], read_only=read_only)
+                engine = create_sqlite_engine(key[0], read_only=read_only, synchronous_full=synchronous_full)
             _cached_engines[key] = engine
         elif bound:
             _cached_bindings[key].check()
@@ -344,20 +391,24 @@ def sqlite_engine_scope(
     db_path: Path | None = None,
     *,
     read_only: bool = False,
+    synchronous_full: bool = False,
 ) -> Iterator[Engine]:
     """Reuse the process-local pooled engine unless this thread holds the migration lock.
 
     Outside a migration lock, yields ``get_cached_sqlite_engine(...)`` without
     disposing the shared pool on exit. While the calling thread holds the
     migration lock for ``db_path``, yields a private ``create_sqlite_engine(...)``
-    and disposes it in ``finally`` so bootstrap/repair flows leave no cached
-    handles or ``RegistryBinding`` behind.
+    (with ``synchronous_full=not read_only`` so migration/import writes stay on
+    ``FULL``) and disposes it in ``finally`` so bootstrap/repair flows leave no
+    cached handles or ``RegistryBinding`` behind.
     """
+    if read_only and synchronous_full:
+        raise ValueError("Read-only SQLite engines cannot set synchronous_full=True")
     owns_engine = is_migration_lock_held_by_current_thread(db_path)
     engine = (
-        create_sqlite_engine(db_path, read_only=read_only)
+        create_sqlite_engine(db_path, read_only=read_only, synchronous_full=not read_only)
         if owns_engine
-        else get_cached_sqlite_engine(db_path, read_only=read_only)
+        else get_cached_sqlite_engine(db_path, read_only=read_only, synchronous_full=synchronous_full)
     )
     try:
         yield engine
@@ -507,6 +558,7 @@ def prepared_home_writer(home: Path, deadline: float):
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 256)
         try:
             db.execute('PRAGMA foreign_keys=ON')
+            db.execute('PRAGMA synchronous=FULL')
             db.execute(f'PRAGMA busy_timeout={remaining()}')
             db.execute('BEGIN IMMEDIATE')
             check_connection_cut(db, binding.path)
@@ -531,14 +583,20 @@ def try_admitted_sqlite_writer():
     if not _cached_engine_lock.acquire(blocking=False):
         raise TimeoutError('database factory busy')
     try:
-        key = (original if bound else resolve_sqlite_path(original), False, bound, False)
+        base_path = original if bound else resolve_sqlite_path(original)
+        candidates = (
+            (base_path, False, bound, False, False),
+            (base_path, False, bound, False, True),
+        )
+        key = next((candidate for candidate in candidates if candidate in _cached_engines), None)
+        if key is None:
+            raise RuntimeError('database not yet admitted for writes')
         binding = _cached_bindings.get(key)
         if bound and (binding is None or binding.identity is None):
             raise RuntimeError('database not yet admitted for writes')
         path = binding.path if binding is not None else key[0]
         info = binding.check() if binding is not None else path.stat()
-        if (key not in _cached_engines or info is None or
-                _checked_sqlite_paths.get(path) != (info.st_dev, info.st_ino)):
+        if info is None or _checked_sqlite_paths.get(path) != (info.st_dev, info.st_ino):
             raise RuntimeError('database not yet admitted for writes')
     finally:
         _cached_engine_lock.release()
@@ -550,6 +608,7 @@ def try_admitted_sqlite_writer():
         bind_registry_engine(engine, binding, allow_create=False)
     with engine.begin() as conn:
         conn.exec_driver_sql('PRAGMA foreign_keys=ON')
+        conn.exec_driver_sql('PRAGMA synchronous=FULL')
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         from storage.device_migration_target import check_connection_cut
 

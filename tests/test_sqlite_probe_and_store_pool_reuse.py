@@ -471,7 +471,7 @@ def test_core_stores_reuse_symlinked_cached_engine_under_ships_v1(
 
     try:
         rw_engine = sqlite_db.get_cached_sqlite_engine()
-        expected_key = (link_db.expanduser().absolute(), False, True, False)
+        expected_key = (link_db.expanduser().absolute(), False, True, False, False)
         assert list(sqlite_db._cached_engines.keys()) == [expected_key]
 
         stores = [

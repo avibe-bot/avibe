@@ -348,7 +348,7 @@ def _sqlite_engine_scope() -> Iterator[Any]:
     )
 
     owns_engine = is_migration_lock_held_by_current_thread()
-    engine = create_sqlite_engine() if owns_engine else get_cached_sqlite_engine()
+    engine = create_sqlite_engine(synchronous_full=True) if owns_engine else get_cached_sqlite_engine()
     try:
         yield engine
     finally:

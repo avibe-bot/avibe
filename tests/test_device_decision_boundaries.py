@@ -170,7 +170,7 @@ def test_settings_writer_entry_failure_is_not_acknowledged(install,monkeypatch,e
             assert holder.connection.driver_connection is not conn.connection.driver_connection
             conn.exec_driver_sql('PRAGMA busy_timeout=0')
             yield conn  # real competing writer: the boundary's BEGIN IMMEDIATE fails
-    monkeypatch.setattr(registry,'get_cached_sqlite_engine',lambda: SimpleNamespace(begin=enter))
+    monkeypatch.setattr(registry,'get_cached_sqlite_engine',lambda *_a, **_kw: SimpleNamespace(begin=enter))
     if entry == 'schedule':
         response = browser.put('/api/devices/'+target+'/schedule', json={'on':False}, base_url=ORIGIN,
                                headers=csrf_headers(browser,ORIGIN))

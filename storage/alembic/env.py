@@ -95,6 +95,7 @@ def run_migrations_online() -> None:
 
     with connectable.connect() as connection:
         connection.exec_driver_sql("PRAGMA journal_mode = WAL")
+        connection.exec_driver_sql("PRAGMA synchronous = FULL")
         connection.exec_driver_sql("PRAGMA foreign_keys = ON")
         connection.exec_driver_sql("PRAGMA busy_timeout = 5000")
         connection.commit()

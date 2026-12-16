@@ -273,6 +273,39 @@ def response_clock(row_id: str, created_at: str) -> int:
         return 0
 
 
+def is_open_turn(turn: Mapping[str, Any] | None) -> bool:
+    """Whether ``turn`` is a live, non-terminal durable Turn."""
+    state = turn.get("state") if isinstance(turn, Mapping) else None
+    return bool(state) and state != "terminal"
+
+
+def apply_open_call_start_fallback(
+    step: Mapping[str, Any],
+    *,
+    open_turn: bool,
+) -> dict[str, Any]:
+    """Fall back ``started_at`` to ``created_at`` for an open call in an open Turn.
+
+    ``project_response()`` stays pure raw evidence (no fabricated timestamps); read-only
+    diagnostic and Activity surfaces apply this zero-write fallback so a mid-command call
+    whose ``ToolStarted`` did not write SQLite still exposes when the call was issued
+    without altering ``status`` (``pending``) or fabricating timestamps on terminal,
+    settled, or unknown calls.
+    """
+    if not open_turn or step.get("status") != "pending" or step.get("started_at") is not None:
+        return dict(step)
+    fallback = step.get("created_at")
+    if not fallback:
+        return dict(step)
+    updated = {**step, "started_at": fallback}
+    content = step.get("content")
+    if isinstance(content, Mapping):
+        activity = content.get("activity")
+        if isinstance(activity, Mapping):
+            updated["content"] = {**content, "activity": {**activity, "started_at": fallback}}
+    return updated
+
+
 def project_response(
     row: Mapping[str, Any], results: list[dict], turn: Mapping[str, Any] | None = None,
     *, formatters: dict[str, Any] | None = None,

@@ -794,8 +794,11 @@ class ShowPageStore:
 
                 run_migrations(self.db_path)
         self._owns_engine = is_migration_lock_held_by_current_thread(self.db_path)
-        factory = create_sqlite_engine if self._owns_engine else get_cached_sqlite_engine
-        self.engine = factory(self.db_path, read_only=read_only)
+        self.engine = (
+            create_sqlite_engine(self.db_path, read_only=read_only, synchronous_full=not read_only)
+            if self._owns_engine
+            else get_cached_sqlite_engine(self.db_path, read_only=read_only)
+        )
 
     def close(self) -> None:
         if self._owns_engine:
