@@ -54,38 +54,50 @@ def payload_carries_credential_address(payload: Mapping[str, Any]) -> bool:
     return any(_ADDRESSED_ID.match(value) for value in _stored_model_ids(payload))
 
 
+def _object(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _items(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _inventory(payload: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    for source in _items(payload.get("sources")):
+        source_id = _object(source).get("id")
+        if not isinstance(source_id, str):
+            continue
+        for model in _items(source.get("models")):
+            model_id = _object(model).get("id")
+            if isinstance(model_id, str):
+                yield source_id, model_id
+
+
+def _hops(payload: Mapping[str, Any]) -> Iterator[tuple[str, str]]:
+    for agent in _object(payload.get("agents")).values():
+        for route in _object(_object(agent).get("routes")).values():
+            for hop in _items(_object(route).get("hops")):
+                source_id = _object(hop).get("source_id")
+                model_id = _object(hop).get("model_id")
+                if isinstance(source_id, str) and isinstance(model_id, str):
+                    yield source_id, model_id
+
+
 def _stored_model_ids(payload: Mapping[str, Any], source_ids: set[str] | None = None) -> Iterator[str]:
     """Inventory, shared ids, and hops, optionally restricted to the named Sources."""
-
-    for source in payload.get("sources") or []:
-        if not isinstance(source, dict) or (source_ids is not None and source.get("id") not in source_ids):
-            continue
-        for model in source.get("models") or []:
-            if isinstance(model, dict) and isinstance(model.get("id"), str):
-                yield model["id"]
-    for agent in (payload.get("agents") or {}).values():
+    for collection in (_inventory(payload), _hops(payload)):
+        for source_id, model_id in collection:
+            if source_ids is None or source_id in source_ids:
+                yield model_id
+    for agent in _object(payload.get("agents")).values():
         if not isinstance(agent, dict):
             continue
-        for model in agent.get("models") or []:
+        for model in _items(agent.get("models")):
             if isinstance(model, dict) and isinstance(model.get("id"), str):
                 yield model["id"]
-        for value in agent.get("removed_model_ids") or []:
-            if isinstance(value, str):
-                yield value
-        menu = agent.get("menu")
-        if isinstance(menu, dict):
-            for value in menu.get("checked") or []:
-                if isinstance(value, str):
-                    yield value
-        for requested, route in (agent.get("routes") or {}).items():
-            if isinstance(requested, str):
-                yield requested
-            if not isinstance(route, dict):
-                continue
-            for hop in route.get("hops") or []:
-                if isinstance(hop, dict) and isinstance(hop.get("model_id"), str):
-                    if source_ids is None or hop.get("source_id") in source_ids:
-                        yield hop["model_id"]
+        for values in (agent.get("removed_model_ids"), _object(agent.get("menu")).get("checked")):
+            yield from (value for value in _items(values) if isinstance(value, str))
+        yield from (key for key in _object(agent.get("routes")) if isinstance(key, str))
 
 
 @dataclass(frozen=True)
@@ -109,11 +121,24 @@ class AddressRepair:
 
 
 def _google_id(value: str) -> str:
-    return value.removeprefix("models/") or value
+    return (value[7:].strip() or value) if value.startswith("models/") else value
 
 
 def _google_sources(payload: Mapping[str, Any]) -> set[str]:
-    return {source["id"] for source in payload.get("sources", []) if source.get("protocol") == "google"}
+    return {
+        source["id"] for source in _items(payload.get("sources"))
+        if isinstance(source, dict) and source.get("protocol") == "google" and isinstance(source.get("id"), str)
+    }
+
+
+def _google_image(payload: Mapping[str, Any], google: set[str]) -> str | None:
+    # ModelHubHostedToolConfig.default_image is persisted as default_model.
+    tools = _object(payload.get("hosted_tools"))
+    image = _object(_object(tools.get("image_generate")).get("default_model"))
+    source_id, value = image.get("source_id"), image.get("model_id")
+    if isinstance(source_id, str) and source_id in google and isinstance(value, str) and _google_id(value) != value:
+        return _google_id(value)
+    return None
 
 
 def payload_carries_google_model_prefix(payload: Mapping[str, Any]) -> bool:
@@ -121,8 +146,7 @@ def payload_carries_google_model_prefix(payload: Mapping[str, Any]) -> bool:
     google = _google_sources(payload)
     if not google:
         return False
-    image = payload.get("hosted_tools", {}).get("image_generate", {}).get("default_model", {})
-    if image.get("source_id") in google and _google_id(image["model_id"]) != image["model_id"]:
+    if _google_image(payload, google) is not None:
         return True
     return any(_google_id(value) != value for value in _stored_model_ids(payload, google))
 
@@ -139,17 +163,12 @@ def repair_google_model_prefixes(payload: Mapping[str, Any]) -> tuple[AddressRep
         return AddressRepair(dict(payload)), {}
     bare: set[str] = set()
     protected: set[str] = set()
-    for source in payload["sources"]:
-        for model in source.get("models", []):
-            if source["id"] in google:
-                bare.add(_google_id(model["id"]))
-            elif model["id"].startswith("models/"):
-                protected.add(model["id"])
-    for agent in payload.get("agents", {}).values():
-        for route in agent.get("routes", {}).values():
-            for hop in route.get("hops", []):
-                if hop["source_id"] in google:
-                    bare.add(_google_id(hop["model_id"]))
+    for source_id, value in _inventory(payload):
+        if source_id in google:
+            bare.add(_google_id(value))
+        elif value.startswith("models/"):
+            protected.add(value)
+    bare.update(_google_id(value) for source_id, value in _hops(payload) if source_id in google)
     renames = {
         value: identity
         for value in _stored_model_ids(payload, google)
@@ -157,12 +176,10 @@ def repair_google_model_prefixes(payload: Mapping[str, Any]) -> tuple[AddressRep
     }
     repair = _repair_model_ids(payload, {key: _google_id for key in google}, lambda value: renames.get(value, value))
 
-    # ModelHubHostedToolConfig.default_image is persisted as default_model.
-    tools = payload.get("hosted_tools", {})
-    tool = tools.get("image_generate", {})
-    image = tool.get("default_model", {})
-    if image.get("source_id") in google and (identity := _google_id(image["model_id"])) != image["model_id"]:
-        updated = {**tool, "default_model": {**image, "model_id": identity}}
+    if (identity := _google_image(payload, google)) is not None:
+        tools = payload["hosted_tools"]
+        tool = tools["image_generate"]
+        updated = {**tool, "default_model": {**tool["default_model"], "model_id": identity}}
         repair.payload["hosted_tools"] = {**tools, "image_generate": updated}
         repair = replace(repair, image_default=True)
     return repair, renames
@@ -209,7 +226,8 @@ def _repair_model_ids(
     if isinstance(payload.get("sources"), list):
         healed_sources: list[Any] = []
         for source in payload["sources"]:
-            source_rename = source_renames.get(source.get("id")) if isinstance(source, dict) else None
+            source_id = _object(source).get("id")
+            source_rename = source_renames.get(source_id) if isinstance(source_id, str) else None
             models = source.get("models") if isinstance(source, dict) else None
             if source_rename is None or not isinstance(models, list):
                 healed_sources.append(source)
@@ -396,14 +414,15 @@ def _healed_hops(
 
 
 def _merged_hops(held: Any, incoming: Any) -> list[Any]:
-    merged = list(held.get("hops") or []) if isinstance(held, dict) else []
+    merged = list(_items(_object(held).get("hops")))
     present = {
-        (hop.get("source_id"), hop.get("model_id"))
+        (hop["source_id"], hop["model_id"])
         for hop in merged
-        if isinstance(hop, dict)
+        if isinstance(_object(hop).get("source_id"), str) and isinstance(hop.get("model_id"), str)
     }
-    for hop in (incoming.get("hops") or []) if isinstance(incoming, dict) else []:
-        if isinstance(hop, dict) and (hop.get("source_id"), hop.get("model_id")) in present:
-            continue
+    for hop in _items(_object(incoming).get("hops")):
+        if isinstance(_object(hop).get("source_id"), str) and isinstance(hop.get("model_id"), str):
+            if (hop["source_id"], hop["model_id"]) in present:
+                continue
         merged.append(hop)
     return merged

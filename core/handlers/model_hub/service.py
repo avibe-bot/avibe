@@ -111,6 +111,7 @@ from .adapter import (
     validate_source_observation,
 )
 from .address_repair import (
+    AddressRepair,
     payload_carries_credential_address,
     payload_carries_google_model_prefix,
     repair_credential_addresses,
@@ -1556,132 +1557,81 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("source_create_in_progress", status=409)
         self._source_create_nonces.add(client_nonce)
 
-    async def _repair_credential_addresses(self) -> None:
-        """Take a credential's address out of ids an older release stored.
+    async def _credential_addresses(self, config: ModelHubConfig) -> dict[str, str]:
+        """Only the engine can prove which address belongs to which Source."""
+        addresses: dict[str, str] = {}
+        for source in config.sources:
+            if not source.credential_ref:
+                continue
+            try:
+                address = await self.adapter.credential_address(source.credential_ref)
+            except Exception:
+                logger.debug("model hub: no provable address for source %s", source.id)
+                continue
+            if address:
+                addresses[source.id] = address
+        return addresses
 
-        Discovery no longer writes one, but a file written before it stopped
-        can still hold an addressed id, and composition then addresses it a
-        second time — the model the user picked resolves to nothing. Every
-        demand for the engine passes here, so an installation upgrading into
-        this release is repaired the first time it needs a model.
+    async def repair_google_model_prefixes(self) -> None:
+        """At startup only the protocol proof is available; don't demand the engine."""
+        await self._repair_stored_model_ids(startup=True)
 
-        This is the seam because it is the only one where both halves are in
-        hand. The engine state store can prove which address belongs to which
-        Source, so nothing is renamed on the strength of how it is spelled; and
-        the whole config is loaded, so every collection keyed by a model id
-        moves in one write instead of half the joins being left naming
-        something gone. Persisting goes through the same projection owner as
-        any other mutation, so the engine is reconciled with what was written.
+    async def _repair_stored_model_ids(self, *, startup: bool = False) -> bool:
+        """One snapshot and one commit for all the model id joins.
 
-        A stored id reaches past this config, too. A Vibe Agent's model, a
-        channel's routing override, and a session's pin are each a copy of an
-        id the menu once offered, and each is read back to decide what a turn
-        asks for — repairing only the catalog would leave them naming a model
-        that no longer exists under that name. The owner of those rows repairs
-        them through ``repair_model_selections``, against this same proof.
-
-        Best effort by design: an id left alone is exactly the state the
-        previous release was already in, which is not worth failing a demand
-        over. The next demand tries again.
+        On demand unwrap proven credential addresses first: the id underneath
+        can itself be a legacy Google resource name. SQLite must follow that
+        same order before we clear the config witness. A failed write leaves
+        the whole pass retryable; both selection transforms are idempotent.
         """
-
         async with self._mutation_lock:
             config = self.store.load()
             payload = config.to_payload()
-            if not payload_carries_credential_address(payload):
-                return
             addresses: dict[str, str] = {}
-            for source in config.sources:
-                if not source.credential_ref:
-                    continue
-                try:
-                    address = await self.adapter.credential_address(
-                        source.credential_ref
-                    )
-                except Exception:
-                    # An address that cannot be read proves nothing about this
-                    # Source's ids, and a guess is what this design avoids.
-                    logger.debug(
-                        "model hub: no provable address for source %s", source.id
-                    )
-                    continue
-                if address:
-                    addresses[source.id] = address
+            credential = AddressRepair(payload)
+            if not startup and payload_carries_credential_address(payload):
+                addresses = await self._credential_addresses(config)
+                credential = repair_credential_addresses(payload, addresses)
+            google = AddressRepair(credential.payload)
+            renames: dict[str, str] = {}
+            # Store snapshots are immutable until a save or external reload.
+            if (credential.changed or config is not self._google_ids_checked) and payload_carries_google_model_prefix(
+                credential.payload
+            ):
+                google, renames = repair_google_model_prefixes(credential.payload)
+            if not credential.changed and not google.changed:
+                self._google_ids_checked = config
+                return False
+            if renames and self.rename_model_selections is None:
+                # A reader without the SQLite owner must not clear its witness.
+                return False
             try:
-                repair = repair_credential_addresses(payload, addresses)
-                if not repair.changed:
-                    return
-                # Selections move before the config is committed, because the
-                # config is the witness that anything needs repairing at all.
-                # Committing it first would clear that witness while a copy of
-                # one of its ids is still stored as somebody's selection; this
-                # order retries the whole pass instead, and both halves are
-                # idempotent.
-                selections = await self._repair_selections(
-                    frozenset(addresses.values())
-                )
-                await self._commit_synced(
-                    config,
-                    ModelHubConfig.from_payload(repair.payload),
-                )
+                updated = ModelHubConfig.from_payload(google.payload)
+                # Reject recovery and takeover conflicts before either store moves.
+                await asyncio.to_thread(self._ensure_config_writable)
+                await asyncio.to_thread(self._permitted_takeover, updated)
+                selections = 0
+                if credential.changed:
+                    selections += await self._repair_selections(frozenset(addresses.values()))
+                if renames and self.rename_model_selections is not None:
+                    selections += await self.rename_model_selections(renames)
+                # A projection failure must never roll config back over SQLite.
+                # Leave the engine dirty for the demand's ordinary sync below;
+                # at startup that deliberately waits until the first demand.
+                await self._commit_synced(config, updated, defer_sync=True)
             except Exception:
-                logger.warning(
-                    "model hub: could not repair stored credential addresses",
-                    exc_info=True,
-                )
-                return
+                logger.warning("model hub: could not repair stored model ids", exc_info=True)
+                return False
         logger.info(
-            "model hub: removed credential addresses from stored ids "
-            "(%d source models, %d route hops, %d routes, %d agent menu "
-            "entries, %d model selections)",
-            repair.models,
-            repair.hops,
-            repair.routes,
-            repair.menu_entries,
-            selections,
+            "model hub: repaired stored ids (%d source models, %d route hops, %d routes, "
+            "%d agent menu entries, %d model selections)",
+            credential.models + google.models, credential.hops + google.hops,
+            credential.routes + google.routes, credential.menu_entries + google.menu_entries, selections,
         )
-        await self._refresh_repaired_catalogs(repair.backends)
-
-    async def repair_google_model_prefixes(self, *, startup: bool = False) -> None:
-        """Move old Google resource names and their selections before the engine sees them."""
-        async with self._mutation_lock:
-            config = self.store.load()
-            # The store shares immutable snapshots until a save or external
-            # reload. Don't serialize and walk the catalog again on every turn.
-            if config is self._google_ids_checked:
-                return
-            if not any(source.protocol == "google" for source in config.sources):
-                self._google_ids_checked = config
-                return
-            payload = config.to_payload()
-            if not payload_carries_google_model_prefix(payload):
-                self._google_ids_checked = config
-                return
-            try:
-                repair, renames = repair_google_model_prefixes(payload)
-                if not repair.changed:
-                    self._google_ids_checked = config
-                    return
-                if not self._reconcile_store_writable():
-                    return
-                updated = ModelHubConfig.from_payload(repair.payload)
-                # As for credential addresses, keep the config witness until
-                # the owner of SQLite selections has committed the exact map.
-                if renames:
-                    if self.rename_model_selections is None:
-                        return
-                    await self.rename_model_selections(renames)
-                if startup:
-                    # No running consumers yet. Leave projection to first demand.
-                    await self._save_config(updated)
-                    self._engine_synced = False
-                else:
-                    await self._commit_synced(config, updated)
-            except Exception:
-                logger.warning("model hub: could not repair Google model ids", exc_info=True)
-                return
         if not startup:
-            await self._refresh_repaired_catalogs(repair.backends)
+            backends = dict.fromkeys((*credential.backends, *google.backends))
+            await self._refresh_repaired_catalogs(tuple(backends))
+        return True
 
     async def _refresh_repaired_catalogs(self, backends: tuple[str, ...]) -> None:
         # A running backend answers from the catalog it was started with, so
@@ -1723,9 +1673,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         updated: ModelHubConfig,
         *,
         rollback_on_sync_failure: bool = True,
+        defer_sync: bool = False,
         fence_test: str | None = None,
     ) -> None:
-        """Persist the authoritative config before updating its engine projection."""
+        """Persist the authoritative config and reconcile bindings now or on the next demand.
+
+        A cross-store repair defers projection: the config can't roll back
+        independently of selections, and startup must not start the engine.
+        """
 
         updated = ModelHubConfig.from_payload(updated.to_payload())
         previous_bindings = self._bindings(previous)
@@ -1737,7 +1692,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if changed:
             self._engine_synced = False
         await self._save_config(updated, fence_test=fence_test)
-        if not changed:
+        if not changed or defer_sync:
             return
         try:
             await self._sync_sources(updated, force_empty=bool(previous_bindings))
@@ -1862,9 +1817,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     async def _prepare_engine_for_demand(self, *, already_synced: bool = False) -> None:
         try:
             await self._ensure_runtime_dependency()
-            await self._repair_credential_addresses()
-            await self.repair_google_model_prefixes()
-            if already_synced:
+            repaired = await self._repair_stored_model_ids()
+            if already_synced and not repaired:
                 self._engine_preparation_failed = False
                 return
             await self._ensure_engine_synced()

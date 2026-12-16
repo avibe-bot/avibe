@@ -10,6 +10,7 @@ from core.handlers.model_hub.address_repair import (
     payload_carries_google_model_prefix,
     repair_google_model_prefixes,
 )
+from core.handlers.model_hub.service import ModelHubError
 from tests.test_model_hub_api import _assert_valid, _service
 from tests.test_model_hub_l3 import _source
 
@@ -110,7 +111,7 @@ async def test_startup_heals_old_menu_and_selections_after_refresh_without_start
     store.config = ModelHubConfig.from_payload(payload)
     service.rename_model_selections = AsyncMock(return_value=1)
     service.backend_catalog_changed = AsyncMock()
-    await service.repair_google_model_prefixes(startup=True)
+    await service.repair_google_model_prefixes()
     service.rename_model_selections.assert_awaited_once_with({OLD: BARE, "models/unlisted": "unlisted"})
     agent = store.config.agents["opencode"]
     assert [row.id for row in agent.models] == [BARE]
@@ -121,6 +122,62 @@ async def test_startup_heals_old_menu_and_selections_after_refresh_without_start
     service.backend_catalog_changed.assert_not_awaited()
 
 
+@pytest.mark.parametrize("tools", [None, {"image_generate": None}, {"image_generate": {"default_model": None}},
+                                   {"image_generate": {"default_model": _hop([], OLD)}}])
+def test_malformed_neighbors_do_not_block_a_valid_google_rename(tools):
+    padded = f"models/ {BARE}"
+    payload = {
+        "sources": [None, {"id": [], "protocol": "google"}, {"id": RELAY, "models": None}, {
+            "id": GOOGLE, "protocol": "google",
+            "models": [None, {"id": []}, {"id": padded}, {"id": BARE, "display_name": "Kept"}, {"id": "models/"}],
+        }],
+        "agents": {"bad": None, "empty": {"routes": None}, "other": {
+            "models": None, "routes": {"bad": None, "empty": {"hops": None},
+                                       OLD: {"hops": [None, _hop([], OLD), _hop(GOOGLE, {}), _hop(GOOGLE, padded)]}},
+        }},
+        "hosted_tools": tools,
+    }
+    assert payload_carries_google_model_prefix(payload)
+    repair, renames = repair_google_model_prefixes(payload)
+    assert renames == {padded: BARE, OLD: BARE}
+    assert repair.payload["sources"][-1]["models"] == [
+        None, {"id": []}, {"id": BARE, "display_name": "Kept"}, {"id": "models/"},
+    ]
+    assert repair.payload["agents"]["other"]["routes"][BARE]["hops"][-1] == _hop(GOOGLE, BARE)
+    assert repair.payload["hosted_tools"] == tools
+    assert not payload_carries_google_model_prefix(repair.payload)
+
+
+@pytest.mark.asyncio
+async def test_takeover_conflict_blocks_sqlite_before_config(tmp_path, monkeypatch):
+    service, store, adapter = _service(tmp_path)
+    store.config = ModelHubConfig.from_payload(_legacy_payload())
+    before = store.config.to_payload()
+    service.rename_model_selections = AsyncMock(return_value=1)
+    monkeypatch.setattr(service.migration_journal, "load", lambda: {"phase": "exposed", "updated": before})
+    await service.repair_google_model_prefixes()
+    service.rename_model_selections.assert_not_awaited()
+    assert store.config.to_payload() == before and not adapter.synced
+
+
+@pytest.mark.asyncio
+async def test_failed_engine_sync_does_not_roll_config_back_over_sqlite(tmp_path):
+    service, store, adapter = _service(tmp_path)
+    store.config = ModelHubConfig.from_payload(_legacy_payload())
+    service.rename_model_selections = AsyncMock(return_value=1)
+    service.backend_catalog_changed = AsyncMock()
+    adapter.fail_sync = True
+    with pytest.raises(ModelHubError, match="engine_down"):
+        await service._prepare_engine_for_demand()
+    assert store.config.sources[0].models[0].id == BARE
+    assert store.config.agents["opencode"].models[0].id == BARE
+    service.backend_catalog_changed.assert_awaited_once_with("opencode")
+    adapter.fail_sync = False
+    await service._prepare_engine_for_demand()
+    assert [bindings[0].model_ids for bindings in adapter.synced] == [(BARE,), (BARE,)]
+    service.rename_model_selections.assert_awaited_once_with({OLD: BARE})
+
+
 @pytest.mark.asyncio
 async def test_demand_retries_selections_before_config_and_resyncs_bare_failover_chain(tmp_path):
     service, store, adapter = _service(tmp_path)
@@ -129,7 +186,7 @@ async def test_demand_retries_selections_before_config_and_resyncs_bare_failover
     store.config = ModelHubConfig.from_payload(_legacy_payload())
     before = store.config.to_payload()
     service.rename_model_selections = AsyncMock(side_effect=RuntimeError("selection write failed"))
-    await service.repair_google_model_prefixes(startup=True)
+    await service.repair_google_model_prefixes()
     service.rename_model_selections.assert_awaited_once_with({OLD: BARE})
     assert store.config.to_payload() == before
     assert not adapter.synced

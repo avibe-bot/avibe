@@ -5454,8 +5454,8 @@ def test_api_key_setup_does_not_schedule_a_model(
             "openai_chat": "/v1/chat/completions",
         }
         listing_path = "/v1beta/models" if protocol == "google" else "/v1/models"
-        # A Gemini Source keeps the names Google lists; any other Google Source the bare ids.
-        listed_id = "models/relay-model" if vendor == "gemini" else "relay-model"
+        # The Google REST collection is not part of a routing id, regardless of vendor.
+        listed_id = "relay-model"
 
         async def upstream(request):
             body = await request.json() if request.method == "POST" else None

@@ -873,8 +873,7 @@ def bundled_provider_vendors() -> Mapping[str, ProviderVendorOverlay]:
 def provider_overlay_entry(vendor: str, model_id: str) -> ProviderModelOverlay | None:
     """Return the first model family of ``vendor`` that matches ``model_id``.
 
-    Google names a model inside its ``models/`` collection (``models/gemini-4-argon``), the name a Gemini Source keeps;
-    a family matches the model's own id.
+    Match the bare id even for legacy/manual Google resource names (``models/gemini-4-argon``).
     """
 
     from core.handlers.model_hub.identifiers import normalized_model_id

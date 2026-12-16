@@ -3984,7 +3984,7 @@ class Controller:
         # was cached take their limits from it (backfill_models_dev_limits).
         set_models_dev_copy_arrived(self._model_hub_snapshot_refresh_completed)
         try:
-            asyncio.run(self.model_hub_service.repair_google_model_prefixes(startup=True))
+            asyncio.run(self.model_hub_service.repair_google_model_prefixes())
         except Exception:
             logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
         try:
