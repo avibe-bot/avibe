@@ -59,7 +59,7 @@ const Facts = ({ lines }: { lines: string[] }) => (
   <ul className="flex flex-col gap-2.5">
     {lines.map((line) => (
       <li key={line} className="flex items-start gap-2.5 text-[13px] leading-relaxed text-foreground">
-        <span aria-hidden className="mt-[9px] size-1.5 shrink-0 rounded-full bg-mint" />
+        <span aria-hidden className="mt-2 size-1.5 shrink-0 rounded-full bg-mint" />
         {line}
       </li>
     ))}
@@ -266,7 +266,7 @@ export function SandboxCard({ title, step, host, facts, button, phone = false }:
         <span className="font-mono font-medium text-foreground">sandbox.avibe.bot</span>
       </div>
       <div className="flex flex-1 items-center justify-center p-5">
-        <div className={clsx('w-full rounded-2xl border border-edge bg-surface p-6 shadow-elevation-2', phone ? 'max-w-[340px]' : 'max-w-[380px]')}>
+        <div className={clsx('w-full rounded-2xl border border-edge bg-surface p-6 shadow-elevation-2', phone ? 'max-w-xs' : 'max-w-sm')}>
           <span className="text-xs font-medium text-muted">{step}</span>
           <h1 className="mt-1 text-lg font-semibold tracking-tight">{title}</h1>
           <dl className="mt-4 flex flex-col gap-2.5 border-t border-edge pt-3.5">
