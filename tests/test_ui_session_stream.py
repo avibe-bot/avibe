@@ -2463,8 +2463,11 @@ def test_request_stores_borrow_one_pool_without_holding_connections(isolated_sta
     from vibe import api, ui_server
 
     engine = get_cached_sqlite_engine()
+    vault_engine = get_cached_sqlite_engine(synchronous_full=True)
     pool = engine.pool
-    assert ui_server._projects_engine() is api._vault_engine() is engine
+    assert ui_server._projects_engine() is engine
+    assert api._vault_engine() is vault_engine
+    assert vault_engine is not engine
     checked_out = pool.checkedout()
     with ui_server._harness_store() as harness:
         assert harness.engine is engine
