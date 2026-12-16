@@ -842,6 +842,18 @@ class ModelHubRuntimeRouter:
             service = create_default_service()
         self.service = service
         self.turn_gateway = turn_gateway
+        gateway_correlation = getattr(turn_gateway, "correlation", None)
+        gateway_store = getattr(gateway_correlation, "store", None)
+        if (
+            gateway_correlation is not None
+            and gateway_store is not None
+            and getattr(service, "correlation", None) is None
+            and getattr(service, "provenance", None) is gateway_store
+        ):
+            try:
+                service.correlation = gateway_correlation
+            except AttributeError:
+                pass
         self.overlay_path = overlay_path or paths.get_runtime_dir() / "model-hub" / "opencode-overlay.json"
         self._uses_default_native_cli_ready = native_cli_ready is None
         self.native_cli_ready = native_cli_ready or self._default_native_cli_ready
@@ -1238,6 +1250,12 @@ class ModelHubRuntimeRouter:
             blockers=exact_hop_blockers(projection_resolution),
             turn_outcome=turn_outcome,
         )
+
+    def mark_turn_finishing(self, turn_id: str) -> None:
+        correlation = getattr(self.turn_gateway, "correlation", None)
+        mark = getattr(correlation, "mark_turn_finishing", None)
+        if callable(mark):
+            mark(turn_id)
 
     def settle_turn(
         self,

@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
 import android.provider.DocumentsContract
-import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient.FileChooserParams
@@ -122,7 +121,7 @@ internal class DocumentActions(private val activity: Activity) {
     private fun save(download: Download, destination: Uri) {
         val target = download.target
         // Keep the existing WebView session on its exact origin. It is never exposed to the picker or to page script.
-        val cookies = CookieManager.getInstance().getCookie(target.url)
+        val cookies = download.owner.cookies.getCookie(target.url)
         Thread({
             var connection: HttpURLConnection? = null
             val success = runCatching {

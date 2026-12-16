@@ -4,3 +4,10 @@ SHIPS_V1 = True
 
 # The browser connection stays off until the extension channel is ready.
 SHIPS_BROWSER_CONNECTION = False
+
+# Enable the account-linked encrypted channel only after coordinated cutover.
+SHIPS_BROWSER_ACCOUNT_CHANNEL = False
+
+
+def browser_channel_enabled() -> bool:
+    return SHIPS_BROWSER_CONNECTION or SHIPS_BROWSER_ACCOUNT_CHANNEL

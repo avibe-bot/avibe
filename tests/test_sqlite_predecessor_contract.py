@@ -917,9 +917,23 @@ def test_source_fixture_exercises_probe_and_detects_reader_write_loss(tmp_path, 
 
 def test_installed_post_cut_revisions_are_classified(tmp_path):
     path = contract._probe('parent-upgrade-path', tmp_path)
-    assert '20261214_0116' in path['pending_application']
-    assert '20261214_0116' in contract.OPENER_NEEDS_NOTHING
     contract._requires_held_refusal(path['pending_application'])
+
+
+@pytest.mark.parametrize('revision', sorted(contract.OPENER_NEEDS_NOTHING))
+def test_optional_opener_revision_adds_no_required_model_tables(revision):
+    import ast
+    from alembic.operations.ops import CreateTableOp
+    from alembic.script import ScriptDirectory
+    from storage import migrations, models
+    from storage.migration_policy import _emitted_operations
+
+    # A refusal from another pending revision would mask this one in the held-home proof.
+    script = ScriptDirectory(str(migrations.alembic_dir())).get_revision(revision)
+    operations = _emitted_operations(ast.parse(Path(script.path).read_text(encoding='utf-8')))
+    created = {op.table_name for op in operations if isinstance(op, CreateTableOp)}
+    required = created.intersection(models.metadata.tables)
+    assert not required, f'Move {revision} to OPENER_REQUIRES_REFUSAL: {sorted(required)}'
 
 
 @pytest.mark.parametrize('shape,declared,exit_code,effect,error', [

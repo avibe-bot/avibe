@@ -255,8 +255,8 @@ describe('fetchBackendModels in gateway mode', () => {
               effort_menu: { omitted: [], not_on: {}, aliases: { none: 'minimal' } },
             },
             {
-              ...model('gemini-4-neon', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh'] }),
-              effort_menu: { omitted: [], not_on: {}, aliases: { xhigh: 'high' } },
+              ...model('gemini-4-neon', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }),
+              effort_menu: { omitted: [], not_on: {}, aliases: { max: 'xhigh' } },
             },
             {
               ...model('gpt-6-astra', { supports_reasoning: true, reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }),
@@ -275,11 +275,11 @@ describe('fetchBackendModels in gateway mode', () => {
 
     expect(resolveEffortOptions('vibey', 'gemini-4-carbon', result.reasoningOptions)).toEqual(['low', 'medium', 'high']);
     expect(resolveEffortOptions('vibey', 'gemini-4-flash', result.reasoningOptions)).toEqual(['minimal', 'low', 'medium', 'high']);
-    expect(resolveEffortOptions('vibey', 'gemini-4-neon', result.reasoningOptions)).toEqual(['low', 'medium', 'high']);
+    expect(resolveEffortOptions('vibey', 'gemini-4-neon', result.reasoningOptions)).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect(resolveEffortOptions('vibey', 'gpt-6-astra', result.reasoningOptions)).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect(resolveEffortOptions('vibey', 'proto-safe', result.reasoningOptions)).toEqual(['constructor', 'toString', 'high']);
     expect(result.effortMenus?.['gemini-4-carbon']).toEqual({ omitted: [], not_on: {}, aliases: { xhigh: 'high' } });
-    expect(result.effortMenus?.['gemini-4-neon']).toEqual({ omitted: [], not_on: {}, aliases: { xhigh: 'high' } });
+    expect(result.effortMenus?.['gemini-4-neon']).toEqual({ omitted: [], not_on: {}, aliases: { max: 'xhigh' } });
   });
 
   it('tells an unread Model Hub from a confirmed Direct answer, so a Hub answer is replaced only by an answer', async () => {

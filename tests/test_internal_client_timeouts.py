@@ -24,3 +24,11 @@ def test_dependency_poller_outlasts_every_install_transport() -> None:
     assert match, "could not locate dependency install poll deadline"
     budget = int(match.group(1).replace("_", "")) / 1000
     assert SERVICE_SLOW_START_TIMEOUT_SECONDS + MODEL_HUB_RPC_TIMEOUT_SECONDS < budget
+
+
+def test_opencode_major_upgrade_transport_covers_install_poll_budget() -> None:
+    from vibe import api
+    from vibe.internal_client import run_opencode_major_upgrade_sync
+
+    transport = inspect.signature(run_opencode_major_upgrade_sync).parameters["timeout"].default
+    assert transport >= api._AGENT_INSTALL_POLL_TIMEOUT_SECONDS

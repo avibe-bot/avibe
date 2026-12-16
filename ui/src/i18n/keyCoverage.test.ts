@@ -932,6 +932,7 @@ const NON_KEY_LITERALS = [
   'auth.signInWithPasskey',
   'auth.providers',
   'auth.requestOtp',
+  'auth.resume',
   'auth.signInWithPassword',
   'auth.verifyOtp',
   'auth.verifyPasskey',

@@ -436,15 +436,6 @@ function StandardBackendConnectionForm({ backend, provider, initialMethod = 'oau
       }
       if ('notices' in result) surfaceBackendNotices(result.notices, showToast, t);
       if ('partial' in result && result.partial) showToast(result.detail || result.warning || t('onboarding.connection.partial'), 'warning');
-      else if (
-        backend === 'opencode'
-        && 'earlier_sign_in_removed' in result
-        && result.earlier_sign_in_removed
-        && result.restart?.ok === true
-        && !result.restart.apply_on_next_start
-      ) {
-        showToast(result.message || t('settings.backends.opencodeKeyReplacedSignInRemoved'), 'success');
-      }
       await confirm(submitted, result.restart?.ok === false ? result.restart.message || t('onboarding.connection.applyFailed') : '');
     } catch (err) {
       if (lifetime.current.mounted) {

@@ -594,6 +594,258 @@ def test_pack_shared_versions_before_dropping_any_history(resolved_git, monkeypa
     assert int(_platform_git(repo, "rev-list", "--disk-usage", "--objects", "HEAD").stdout) < 256 * 1024
 
 
+def _count_loose_via_git(repo: ShowGitRepository) -> int:
+    for line in _platform_git(repo, "count-objects", "-v").stdout.splitlines():
+        if line.startswith("count: "):
+            return int(line.split(": ", 1)[1].strip())
+    raise AssertionError("missing count line in git count-objects -v")
+
+
+def test_maintain_losslessly_packs_accumulated_loose_objects_under_limits(resolved_git, monkeypatch, tmp_path):
+    """300 incremental HTML/JS/CSS commits under MAX_COMMITS/MAX_GITDIR_BYTES pack losslessly."""
+    session_id = "ses_loose_pack_bench"
+    _workspace(session_id)
+    repo = _repo(session_id, resolved_git)
+    repo._ensure_repository()
+    repo._ensure_platform_config()
+    repo._ensure_empty_hooks_dir()
+    repo._ensure_platform_excludes()
+
+    base_html = (
+        '<!doctype html>\n<html><head><title>Dashboard</title>'
+        '<link rel="stylesheet" href="styles.css"></head><body>\n'
+        + "\n".join(
+            f'<section id="card-{j}"><h2>Metric {j}</h2>'
+            f"<p>Value and explanation for card {j} in the Show Page dashboard layout.</p></section>"
+            for j in range(120)
+        )
+        + '\n<script src="app.js"></script></body></html>\n'
+    )
+    base_css = (
+        "\n".join(
+            f".card-{j} {{ display: flex; padding: {8 + (j % 8)}px; "
+            "border-radius: 8px; background: #1a1b26; color: #c0caf5; }}"
+            for j in range(150)
+        )
+        + "\n"
+    )
+    base_js = (
+        "\n".join(
+            f"function renderCard{j}(state) {{ return `Card {j}: ${{state.v}} (${{state.label}})`; }}"
+            for j in range(150)
+        )
+        + "\n"
+    )
+
+    stream: list[str] = []
+    for index in range(1, 301):
+        html = base_html.replace("<title>Dashboard</title>", f"<title>Dashboard v{index}</title>")
+        css = base_css + (f"/* iter {index} */\n.badge-{index} {{ opacity: 0.9; }}\n" if index % 3 == 0 else "")
+        js = base_js + f"// revision {index}\nwindow.__SHOW_REV = {index};\n"
+        msg = (
+            f"iteration {index}\n\n"
+            f"Avibe-Session: {session_id}\n"
+            f"Avibe-Run: run-{index}\n"
+            "Avibe-Checkpoint: post-turn"
+        )
+        stream.append("commit refs/heads/main\n")
+        stream.append(f"mark :{index}\n")
+        stream.append(f"committer avibe-checkpoint <checkpoint@avibe.local> {1700000000 + index * 60} +0000\n")
+        stream.append(f"data {len(msg.encode('utf-8'))}\n{msg}\n")
+        if index > 1:
+            stream.append(f"from :{index - 1}\n")
+        for filename, content in (("index.html", html), ("styles.css", css), ("app.js", js)):
+            encoded = content.encode("utf-8")
+            stream.append(f"M 100644 inline {filename}\ndata {len(encoded)}\n{content}\n")
+
+    subprocess.run(
+        [str(repo.git.path), f"--git-dir={repo.gitdir}", "fast-import", "--quiet"],
+        input="".join(stream),
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    # Move fast-import packs out and unpack them into loose objects, matching per-turn commits.
+    for pack in list((repo.gitdir / "objects/pack").glob("*.pack")):
+        moved = tmp_path / pack.name
+        shutil.move(str(pack), str(moved))
+        for ext in (".idx", ".rev"):
+            sidecar = pack.with_suffix(ext)
+            if sidecar.exists():
+                sidecar.unlink()
+        with moved.open("rb") as pack_file:
+            subprocess.run(
+                [str(repo.git.path), f"--git-dir={repo.gitdir}", "unpack-objects", "-q"],
+                stdin=pack_file,
+                check=True,
+            )
+
+    repo._record_main_anchor()
+    _platform_git(repo, "tag", "saved-restore-point", "HEAD~250")
+
+    commits_and_trees_before = _platform_git(repo, "rev-list", "--format=%H %T", "refs/heads/main").stdout
+    saved_tag_before = _platform_git(repo, "rev-parse", "saved-restore-point").stdout.strip()
+    anchor_before = _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout.strip()
+    sample_revs = ("HEAD~299", "HEAD~150", "HEAD")
+    sample_files_before = {
+        (rev, name): _platform_git(repo, "show", f"{rev}:{name}").stdout
+        for rev in sample_revs
+        for name in ("index.html", "styles.css", "app.js")
+    }
+
+    stats_before = repo._gitdir_stats()
+    assert stats_before is not None
+    size_before, loose_before = stats_before
+    assert loose_before == _count_loose_via_git(repo)
+    assert loose_before >= show_git.MAX_LOOSE_OBJECTS_BEFORE_PACK
+    assert size_before <= show_git.MAX_GITDIR_BYTES
+    assert _commit_count(repo) == 300
+    assert not list((repo.gitdir / "objects/pack").glob("*.pack"))
+
+    trim_called = []
+    monkeypatch.setattr(repo, "_trim_local_history", lambda: trim_called.append(True) or False)
+
+    repo.maintain()
+
+    assert not trim_called
+    stats_after = repo._gitdir_stats()
+    assert stats_after is not None
+    size_after, loose_after = stats_after
+    assert loose_after == 0
+    assert _count_loose_via_git(repo) == 0
+    assert list((repo.gitdir / "objects/pack").glob("*.pack"))
+    assert list((repo.gitdir / "objects/pack").glob("*.idx"))
+    assert size_after < size_before * 0.5
+
+    assert _platform_git(repo, "rev-list", "--format=%H %T", "refs/heads/main").stdout == commits_and_trees_before
+    assert _platform_git(repo, "rev-parse", "saved-restore-point").stdout.strip() == saved_tag_before
+    assert _platform_git(repo, "rev-parse", "refs/avibe/checkpoint-main").stdout.strip() == anchor_before
+    for (rev, name), expected_text in sample_files_before.items():
+        assert _platform_git(repo, "show", f"{rev}:{name}").stdout == expected_text
+
+    # Subsequent maintain() must be a no-op until loose objects reach threshold again.
+    collect_calls = []
+    monkeypatch.setattr(repo, "_collect_history", lambda **kw: collect_calls.append(kw))
+    repo.maintain()
+    assert not collect_calls
+
+
+def test_maintain_skips_lossless_pack_below_threshold_or_low_disk_space(resolved_git, monkeypatch):
+    workspace = _workspace("ses_loose_guards")
+    repo = _repo("ses_loose_guards", resolved_git)
+    for index in range(4):
+        (workspace / "page.txt").write_text(f"version {index}\n", encoding="utf-8")
+        repo.checkpoint(POST_TURN)
+
+    # Aged unreachable loose object must never be pruned by lossless packing.
+    orphan_payload = "aged unreachable restore artifact\n"
+    orphan_oid = subprocess.run(
+        [str(repo.git.path), f"--git-dir={repo.gitdir}", "hash-object", "-w", "--stdin"],
+        input=orphan_payload,
+        text=True,
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
+    orphan_path = repo.gitdir / "objects" / orphan_oid[:2] / orphan_oid[2:]
+    old_ts = time.time() - 60 * 86400
+    os.utime(orphan_path, (old_ts, old_ts))
+
+    # Non-object temp files under objects/xx/ must not count toward loose objects.
+    temp_fanout = repo.gitdir / "objects" / "ab"
+    temp_fanout.mkdir(parents=True, exist_ok=True)
+    (temp_fanout / "tmp_obj_123abc").write_bytes(b"partial")
+
+    stats = repo._gitdir_stats()
+    assert stats is not None
+    _, loose_count = stats
+    assert loose_count == _count_loose_via_git(repo)
+    assert 0 < loose_count < show_git.MAX_LOOSE_OBJECTS_BEFORE_PACK
+
+    collect_calls = []
+    real_collect = repo._collect_history
+    monkeypatch.setattr(
+        repo,
+        "_collect_history",
+        lambda *, prune: (collect_calls.append(prune), real_collect(prune=prune)),
+    )
+    trim_calls = []
+    monkeypatch.setattr(repo, "_trim_local_history", lambda: trim_calls.append(True) or False)
+
+    # Strictly below threshold: never packs.
+    monkeypatch.setattr(show_git, "MAX_LOOSE_OBJECTS_BEFORE_PACK", loose_count + 1)
+    repo.maintain()
+    assert not collect_calls
+    assert not list((repo.gitdir / "objects/pack").glob("*.pack"))
+
+    # At exact threshold, but insufficient disk headroom: skips packing cleanly.
+    monkeypatch.setattr(show_git, "MAX_LOOSE_OBJECTS_BEFORE_PACK", loose_count)
+    with monkeypatch.context() as limited:
+        limited.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(free=1))
+        repo.maintain()
+    assert not collect_calls
+    assert not list((repo.gitdir / "objects/pack").glob("*.pack"))
+
+    # With normal headroom at exact threshold: packs losslessly without trimming or pruning.
+    head_before = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
+    repo.maintain()
+    assert collect_calls == [False]
+    assert not trim_calls
+    assert list((repo.gitdir / "objects/pack").glob("*.pack"))
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout.strip() == head_before
+    assert _platform_git(repo, "cat-file", "-p", orphan_oid).stdout == orphan_payload
+    assert _commit_count(repo) == 4
+
+
+@pytest.mark.parametrize("mode", ["remote", "merge_over_commit_limit"])
+def test_maintain_losslessly_packs_with_remote_and_non_linear_history(resolved_git, monkeypatch, mode):
+    session_id = f"ses_loose_{mode}"
+    workspace = _workspace(session_id)
+    repo = _repo(session_id, resolved_git)
+    (workspace / "page.txt").write_text("base\n", encoding="utf-8")
+    repo.checkpoint(PRE_TURN)
+
+    if mode == "remote":
+        _platform_git(repo, "config", "remote.backup.url", "https://example.invalid/show.git")
+        for index in range(3):
+            (workspace / "page.txt").write_text(f"remote-{index}\n", encoding="utf-8")
+            repo.checkpoint(POST_TURN)
+    else:
+        _platform_git(repo, "checkout", "-b", "side")
+        (workspace / "side.txt").write_text("branch change\n", encoding="utf-8")
+        _platform_git(repo, "add", "side.txt")
+        _platform_git(
+            repo,
+            "-c", "user.name=t", "-c", "user.email=t@example.test",
+            "commit", "-m", "side commit",
+        )
+        _platform_git(repo, "checkout", "main")
+        (workspace / "page.txt").write_text("main change\n", encoding="utf-8")
+        repo.checkpoint(POST_TURN)
+        _platform_git(
+            repo,
+            "-c", "user.name=t", "-c", "user.email=t@example.test",
+            "merge", "--no-ff", "side", "-m", "merge side",
+        )
+        repo._record_main_anchor()
+        monkeypatch.setattr(show_git, "MAX_COMMITS", 2)
+
+    stats = repo._gitdir_stats()
+    assert stats is not None
+    _, loose_before = stats
+    assert loose_before > 0
+    monkeypatch.setattr(show_git, "MAX_LOOSE_OBJECTS_BEFORE_PACK", loose_before)
+
+    head_before = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
+    count_before = _commit_count(repo)
+
+    repo.maintain()
+
+    assert _count_loose_via_git(repo) == 0
+    assert list((repo.gitdir / "objects/pack").glob("*.pack"))
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout.strip() == head_before
+    assert _commit_count(repo) == count_before
+
+
 @pytest.mark.parametrize("source", ["branch.main.remote", "branch.main.pushRemote", "remote.pushDefault", "tracking", "remotes", "branches"])
 def test_remote_without_named_section_still_protects_history(resolved_git, monkeypatch, source):
     workspace = _workspace()

@@ -28,7 +28,6 @@ export const ACP_ASSISTANT_PRESETS: readonly AcpAssistantPreset[] = [
   { id: 'grok-build', name: 'Grok Build', command: 'grok agent stdio', publisher: 'xAI' },
   { id: 'mistral-vibe', name: 'Mistral Vibe', command: 'vibe-acp', publisher: 'Mistral' },
   // Full ACP registry catalog (alphabetical)
-  { id: 'agoragentic-acp', name: 'Agoragentic', command: 'agoragentic-mcp --acp' },
   { id: 'amp-acp', name: 'Amp', command: 'amp-acp', publisher: 'Sourcegraph' },
   { id: 'auggie', name: 'Auggie CLI', command: 'auggie --acp', publisher: 'Augment' },
   { id: 'autohand', name: 'Autohand Code', command: 'autohand --acp' },

@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import { useApi, type PendingDeviceRequest } from './ApiContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
-import { getLinkedDeviceId, subscribeLinkedDeviceId } from '../lib/deviceLink';
+import { getLinkedDeviceId, subscribeLinkedDeviceId } from '../lib/deviceLinkState';
 
 /**
  * Pending alarm / reminder creation requests for the current viewer's own linked devices, shown

@@ -4,9 +4,8 @@ import { useTranslation } from 'react-i18next';
 
 import { MODEL_HUB_SETTINGS_PATH } from '../models/modelHubRoutes';
 
-export function HubOwnedAuthNotice({ onNavigate, detail }: { onNavigate?: () => void; detail?: string }) {
+export function HubOwnedAuthNotice({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useTranslation();
-  const detailText = detail?.trim();
 
   return (
     <div
@@ -18,11 +17,6 @@ export function HubOwnedAuthNotice({ onNavigate, detail }: { onNavigate?: () => 
         <p className="text-[12px] leading-relaxed text-foreground">
           {t('settings.backends.nativeAuthHubOwned')}
         </p>
-        {detailText && (
-          <p className="text-[11px] leading-relaxed text-muted">
-            {detailText}
-          </p>
-        )}
         <Link
           to={MODEL_HUB_SETTINGS_PATH}
           onClick={onNavigate}

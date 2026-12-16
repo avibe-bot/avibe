@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import logoImg from '../assets/logo.png';
 import { MobileBrandHeader } from './MobileChrome';
 import { Skeleton, SkeletonShimmer } from './ui/skeleton';
-import { MobileProjectCardsSkeleton } from './workbench/listSkeletons';
+import { MobileProjectCardsSkeleton } from './workbench/mobileProjectCardsSkeleton';
 
 // What the app draws while the route guard re-checks the session on a cold start
 // (ui/design: system/skeleton/boot-*): the shell's outline in place of a centered

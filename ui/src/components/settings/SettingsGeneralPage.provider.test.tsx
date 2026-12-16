@@ -159,7 +159,7 @@ describe('General settings — language through the real ApiProvider', () => {
     // Chinese — and every consumer still holds the api it had. An api replaced by
     // a language change re-runs every effect keyed on it: AuthGuard's setup check
     // did, and unmounted the setup wizard back to its first screen.
-    expect(server.sent()).toEqual(['zh']);
+    await waitFor(() => expect(server.sent()).toEqual(['zh']));
     expect(new Set(handedOut).size).toBe(beforeAnyPick);
 
     view.leave();

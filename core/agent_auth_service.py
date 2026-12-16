@@ -3789,7 +3789,6 @@ class AgentAuthService:
                 "ok": False,
                 "error": "native_auth_hub_owned",
                 "reauth_channel": "hub",
-                "detail": self._t("command.setup.opencodeProviderTestRequiresDirect"),
             }
         directory = os.path.expanduser("~")
         # On a fresh install the first request for a directory waits while

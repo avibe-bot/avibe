@@ -362,17 +362,65 @@ def test_create_vault_secret_publishes_update_event(monkeypatch):
     assert bridged[0][0][1]["_event_id"]
 
 
-def test_standard_rest_create_rejects_plaintext_value(monkeypatch):
+@pytest.mark.parametrize("mode", ["standard", "protected", "temporary"])
+def test_create_single_value_totp(monkeypatch, mode):
+    monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
+    payload = {"name": "LOGIN", "default_field": "value", "field_types": {"value": "totp"}}
+    if mode == "protected":
+        payload.update(protection="protected", sealed={"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"})
+    else:
+        payload["blind_box"] = _agent_dek_blindbox()
+    if mode == "temporary":
+        with api._vault_engine().begin() as conn:
+            provision = vault_service.create_provision_request(conn, "LOGIN", temporary_minutes=15)
+        payload["provision_request_id"] = provision["id"]
+
+    created = api.create_vault_secret(payload)
+    assert created["secret"]["field_types"] == {"value": "totp"}
+    with api._vault_engine().connect() as conn:
+        assert vault_service.get_secret_meta(conn, "LOGIN")["field_types"] == {"value": "totp"}
+
+
+def test_update_single_value_field_type(monkeypatch):
+    monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
+    result = api.create_vault_secret({"name": "LOGIN", "blind_box": _agent_dek_blindbox()})
+    for field_type, expected in [("totp", {"value": "totp"}), ("secret", {})]:
+        result = api.update_vault_secret_fields(
+            "LOGIN",
+            {"expected_updated_at": result["secret"]["updated_at"], "field_types": {"value": field_type}},
+        )
+        assert result["secret"].get("field_types", {}) == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"value": "secret"},
+        {"fields": [{"name": "a", "value": "secret"}]},
+        {"field_types": {"value": {"value": "secret"}}},
+        {"field_types": [{"value": "secret"}]},
+        {"nested": {"field_types": {"value": "totp"}}},
+        {"public_meta": {"field_types": {"value": "totp"}}},
+        {"policy": {"value": "secret"}},
+    ],
+)
+def test_standard_rest_create_rejects_plaintext_value(monkeypatch, payload):
     from unittest.mock import Mock
 
     blind_box = Mock()
     monkeypatch.setattr(api, "avault_seal_blind_box", blind_box)
 
     with pytest.raises(api.VaultApiError) as exc:
-        api.create_vault_secret({"name": "OPENAI_API_KEY", "value": "secret"})
+        api.create_vault_secret({"name": "OPENAI_API_KEY", **payload})
 
     assert exc.value.code == "plaintext_value_rejected"
     blind_box.assert_not_called()
+
+
+def test_single_field_update_does_not_accept_field_type_labels():
+    with pytest.raises(api.VaultApiError) as exc:
+        api.update_vault_secret_field("LOGIN", "value", {"field_types": {"value": "totp"}})
+    assert exc.value.code == "plaintext_value_rejected"
 
 
 def test_create_rejects_plaintext_value_even_with_sealed_payload(monkeypatch):

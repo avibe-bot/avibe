@@ -11,6 +11,14 @@ bootstrap holds the newest 50 rows; older pages are served from memory after a
 configurable delay; a live row can be pushed over the event stream. No request
 leaves the page, and no Avibe backend, credentials, or persisted state is used.
 
+Fixture options beyond the defaults (the list is at the top of `fixture.tsx`):
+`harnessTail` makes the newest rows Harness inputs, as a busy Session's tail is;
+`entry=inbox` starts on the Inbox page, with `cardLag` rows between the card's
+message and the newest, so a chat opens the way a tapped card opens it; `running=1`
+starts with a turn running; `liveBootstrap=1` makes a later open read what the
+page was told since; `showPage=1` remembers the Show Page as the chat's view; a
+page can be given real-shaped rows through `window.__realRows` (an init script).
+
 `recorder.ts` logs every frame (scrollTop, scrollHeight, where a reference row
 sits in the viewport and in the content) and every programmatic scroll of the
 transcript, with the function that made it. It changes nothing the product does.
@@ -29,6 +37,14 @@ to move under the reader:
   reader sees.
 - An image that lands above the reader while they scroll is compensated. It is
   not taken for the reader's own position.
+- Following the latest message ends on the reader's own scroll (a finger, the
+  wheel, a key, a held pointer, or the momentum after them), or on an input-less
+  scroll of a settled page (2 s after the open) whose geometry has not moved for
+  600 ms: that is assistive scrolling (VoiceOver, Switch Control, Voice Control,
+  Full Keyboard Access), which sends none of those events and must still be able
+  to read history. An input-less scroll while the open settles, or with the
+  geometry moving, is a layout shift or a late delivery and never leaves the
+  bottom, however far up it looks (`open.spec.ts`).
 - The reader's own scroll is not written back when a row commits before that
   scroll's event (asynchronous scrolling on iOS and WebKit).
 - A reader starting to scroll up is not pulled back to a tail that is still

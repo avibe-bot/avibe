@@ -74,7 +74,10 @@ def identify_repair_source(
     try:
         target = original.resolve()
         package = PACKAGES[backend]
-        if package is not None:
+        packages = (package, "@opencode/cli") if backend == "opencode" else (package,)
+        for package in packages:
+            if package is None:
+                continue
             package_parts = Path(package).parts
             if os.name == "nt" and original.name.lower() == backend + ".cmd":
                 manifest = original.parent / "node_modules" / package / "package.json"

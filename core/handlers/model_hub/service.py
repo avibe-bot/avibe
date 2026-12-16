@@ -111,8 +111,11 @@ from .adapter import (
     validate_source_observation,
 )
 from .address_repair import (
+    AddressRepair,
     payload_carries_credential_address,
+    payload_carries_google_model_prefix,
     repair_credential_addresses,
+    repair_google_model_prefixes,
 )
 from .async_owner import await_owned_task, run_owned_in_thread
 from .catalog_admission import (
@@ -234,12 +237,14 @@ from . import card_action
 from .card_fences import CardFences
 from .quota import QuotaSourceRef, SubscriptionQuotaCache, SubscriptionQuotaError
 from .provenance import (
+    PROVENANCE_WRITE_COALESCE_SECONDS,
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     BoundedProvenanceStore,
     ENGINE_DOWN_TURN_OUTCOME,
     ExactHopBlocker,
     HopOrigin,
     ServedHopHeaderTooLarge,
+    TurnCorrelationRegistry,
     TurnOutcomeProjectionInput,
     TurnUpstreamFailure,
     exact_hop_blockers,
@@ -278,6 +283,7 @@ from .retry import (
     RecoveryPolicy,
     RecoveryRequest,
     RETRY_DELAYS,
+    quota_notice,
     source_identity,
 )
 from .usage import (
@@ -936,6 +942,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         adapter: EngineAdapter,
         events: BoundedEventLog,
         provenance: Optional[BoundedProvenanceStore] = None,
+        correlation: Optional[TurnCorrelationRegistry] = None,
         usage: Optional[BoundedUsageLedger] = None,
         native_oauth_adapter: Optional[NativeOAuthAdapter] = None,
         oauth_flows: Optional[OAuthFlowRegistry] = None,
@@ -964,6 +971,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         repair_model_selections: Optional[
             Callable[[frozenset[str]], Awaitable[int]]
         ] = None,
+        rename_model_selections: Optional[Callable[[Mapping[str, str]], Awaitable[int]]] = None,
         now: Callable[[], datetime] = _utc_now,
         recovery: RecoveryPolicy | None = None,
         price_table: Callable[[], PriceTable] | None = None,
@@ -977,6 +985,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.provenance = provenance or BoundedProvenanceStore(
             paths.get_state_dir() / "model_hub_turn_provenance.json"
         )
+        self.correlation: Optional[TurnCorrelationRegistry] = correlation
         self.usage = usage or BoundedUsageLedger(
             paths.get_state_dir() / "model_hub_usage.json",
             now=now,
@@ -1039,6 +1048,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.cli_presence_refresh = cli_presence_refresh
         self.backend_catalog_changed = backend_catalog_changed
         self.repair_model_selections = repair_model_selections
+        self.rename_model_selections = rename_model_selections
+        self._google_ids_checked: ModelHubConfig | None = None
         self.now = now
         self.recovery = recovery or RecoveryPolicy(now=lambda: self.now())
         self.native_source_ready: Callable[[BackendName, ModelHubSourceConfig], bool] = (
@@ -1546,94 +1557,87 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("source_create_in_progress", status=409)
         self._source_create_nonces.add(client_nonce)
 
-    async def _repair_credential_addresses(self) -> None:
-        """Take a credential's address out of ids an older release stored.
+    async def _credential_addresses(self, config: ModelHubConfig) -> dict[str, str]:
+        """Only the engine can prove which address belongs to which Source."""
+        addresses: dict[str, str] = {}
+        for source in config.sources:
+            if not source.credential_ref:
+                continue
+            try:
+                address = await self.adapter.credential_address(source.credential_ref)
+            except Exception:
+                logger.debug("model hub: no provable address for source %s", source.id)
+                continue
+            if address:
+                addresses[source.id] = address
+        return addresses
 
-        Discovery no longer writes one, but a file written before it stopped
-        can still hold an addressed id, and composition then addresses it a
-        second time — the model the user picked resolves to nothing. Every
-        demand for the engine passes here, so an installation upgrading into
-        this release is repaired the first time it needs a model.
+    async def repair_google_model_prefixes(self) -> None:
+        """At startup only the protocol proof is available; don't demand the engine."""
+        await self._repair_stored_model_ids(startup=True)
 
-        This is the seam because it is the only one where both halves are in
-        hand. The engine state store can prove which address belongs to which
-        Source, so nothing is renamed on the strength of how it is spelled; and
-        the whole config is loaded, so every collection keyed by a model id
-        moves in one write instead of half the joins being left naming
-        something gone. Persisting goes through the same projection owner as
-        any other mutation, so the engine is reconciled with what was written.
+    async def _repair_stored_model_ids(self, *, startup: bool = False) -> bool:
+        """One snapshot and one commit for all the model id joins.
 
-        A stored id reaches past this config, too. A Vibe Agent's model, a
-        channel's routing override, and a session's pin are each a copy of an
-        id the menu once offered, and each is read back to decide what a turn
-        asks for — repairing only the catalog would leave them naming a model
-        that no longer exists under that name. The owner of those rows repairs
-        them through ``repair_model_selections``, against this same proof.
-
-        Best effort by design: an id left alone is exactly the state the
-        previous release was already in, which is not worth failing a demand
-        over. The next demand tries again.
+        On demand unwrap proven credential addresses first: the id underneath
+        can itself be a legacy Google resource name. SQLite must follow that
+        same order before we clear the config witness. A failed write leaves
+        the whole pass retryable; both selection transforms are idempotent.
         """
-
         async with self._mutation_lock:
             config = self.store.load()
             payload = config.to_payload()
-            if not payload_carries_credential_address(payload):
-                return
             addresses: dict[str, str] = {}
-            for source in config.sources:
-                if not source.credential_ref:
-                    continue
-                try:
-                    address = await self.adapter.credential_address(
-                        source.credential_ref
-                    )
-                except Exception:
-                    # An address that cannot be read proves nothing about this
-                    # Source's ids, and a guess is what this design avoids.
-                    logger.debug(
-                        "model hub: no provable address for source %s", source.id
-                    )
-                    continue
-                if address:
-                    addresses[source.id] = address
+            credential = AddressRepair(payload)
+            if not startup and payload_carries_credential_address(payload):
+                addresses = await self._credential_addresses(config)
+                credential = repair_credential_addresses(payload, addresses)
+            google = AddressRepair(credential.payload)
+            renames: dict[str, str] = {}
+            # Store snapshots are immutable until a save or external reload.
+            if (credential.changed or config is not self._google_ids_checked) and payload_carries_google_model_prefix(
+                credential.payload
+            ):
+                google, renames = repair_google_model_prefixes(credential.payload)
+            if not credential.changed and not google.changed:
+                self._google_ids_checked = config
+                return False
+            if renames and self.rename_model_selections is None:
+                # A reader without the SQLite owner must not clear its witness.
+                return False
             try:
-                repair = repair_credential_addresses(payload, addresses)
-                if not repair.changed:
-                    return
-                # Selections move before the config is committed, because the
-                # config is the witness that anything needs repairing at all.
-                # Committing it first would clear that witness while a copy of
-                # one of its ids is still stored as somebody's selection; this
-                # order retries the whole pass instead, and both halves are
-                # idempotent.
-                selections = await self._repair_selections(
-                    frozenset(addresses.values())
-                )
-                await self._commit_synced(
-                    config,
-                    ModelHubConfig.from_payload(repair.payload),
-                )
+                updated = ModelHubConfig.from_payload(google.payload)
+                # Reject recovery and takeover conflicts before either store moves.
+                await asyncio.to_thread(self._ensure_config_writable)
+                await asyncio.to_thread(self._permitted_takeover, updated)
+                selections = 0
+                if credential.changed:
+                    selections += await self._repair_selections(frozenset(addresses.values()))
+                if renames and self.rename_model_selections is not None:
+                    selections += await self.rename_model_selections(renames)
+                # A projection failure must never roll config back over SQLite.
+                # Leave the engine dirty for the demand's ordinary sync below;
+                # at startup that deliberately waits until the first demand.
+                await self._commit_synced(config, updated, defer_sync=True)
             except Exception:
-                logger.warning(
-                    "model hub: could not repair stored credential addresses",
-                    exc_info=True,
-                )
-                return
+                logger.warning("model hub: could not repair stored model ids", exc_info=True)
+                return False
         logger.info(
-            "model hub: removed credential addresses from stored ids "
-            "(%d source models, %d route hops, %d routes, %d agent menu "
-            "entries, %d model selections)",
-            repair.models,
-            repair.hops,
-            repair.routes,
-            repair.menu_entries,
-            selections,
+            "model hub: repaired stored ids (%d source models, %d route hops, %d routes, "
+            "%d agent menu entries, %d model selections)",
+            credential.models + google.models, credential.hops + google.hops,
+            credential.routes + google.routes, credential.menu_entries + google.menu_entries, selections,
         )
+        if not startup:
+            backends = dict.fromkeys((*credential.backends, *google.backends))
+            await self._refresh_repaired_catalogs(tuple(backends))
+        return True
+
+    async def _refresh_repaired_catalogs(self, backends: tuple[str, ...]) -> None:
         # A running backend answers from the catalog it was started with, so
         # reconciling the engine leaves it offering the ids that were just
         # renamed. Same follow-up any other catalog mutation makes.
-        for backend in repair.backends:
+        for backend in backends:
             try:
                 await self._refresh_backend_catalog(cast(BackendName, backend))
             except Exception:
@@ -1669,9 +1673,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         updated: ModelHubConfig,
         *,
         rollback_on_sync_failure: bool = True,
+        defer_sync: bool = False,
         fence_test: str | None = None,
     ) -> None:
-        """Persist the authoritative config before updating its engine projection."""
+        """Persist the authoritative config and reconcile bindings now or on the next demand.
+
+        A cross-store repair defers projection: the config can't roll back
+        independently of selections, and startup must not start the engine.
+        """
 
         updated = ModelHubConfig.from_payload(updated.to_payload())
         previous_bindings = self._bindings(previous)
@@ -1683,7 +1692,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if changed:
             self._engine_synced = False
         await self._save_config(updated, fence_test=fence_test)
-        if not changed:
+        if not changed or defer_sync:
             return
         try:
             await self._sync_sources(updated, force_empty=bool(previous_bindings))
@@ -1808,8 +1817,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     async def _prepare_engine_for_demand(self, *, already_synced: bool = False) -> None:
         try:
             await self._ensure_runtime_dependency()
-            await self._repair_credential_addresses()
-            if already_synced:
+            repaired = await self._repair_stored_model_ids()
+            if already_synced and not repaired:
                 self._engine_preparation_failed = False
                 return
             await self._ensure_engine_synced()
@@ -1852,6 +1861,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             task.cancel()
         await asyncio.gather(*retiring, return_exceptions=True)
         await self.quota.close()
+        close_provenance = getattr(self.provenance, "close", None)
+        if callable(close_provenance):
+            await asyncio.to_thread(close_provenance)
         async with self._runtime_lifecycle_lock:
             await self.adapter.stop()
 
@@ -8027,12 +8039,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         detail_key: Optional[str] = None,
         settlement_generation: Optional[int] = None,
         outcome: RawCallOutcome | None = None,
+        recovery_request: RecoveryRequest | None = None,
     ) -> tuple[EventReason, bool]:
         """Persist one fallback-class Source result before the turn settles."""
 
         if decision.reason is None:
             raise AssertionError("fallback-class outcome must retain its Source reason")
         event_reason = cast(EventReason, decision.reason)
+        quota = quota_notice(source.display_name, decision, outcome)
+        if recovery_request is not None:
+            recovery_request.quota = quota
         if decision.reason in {"request_refused", "model_unavailable"}:
             # No health verdict or retry timer. Give a half-open slot back.
             self.recovery.release(source.id, settlement_generation)
@@ -8077,7 +8093,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if current.supply_channel == "hub":
                     retry_at, changed = self.recovery.failed(
                         current, event_reason,
-                        generation=generation,
+                        generation=generation, quota=quota,
                         retry_after=outcome.retry_after if outcome is not None else None,
                         retry_after_ms=getattr(outcome, "retry_after_ms", None) if outcome is not None else None,
                         response_received_at=outcome.response_received_at if outcome is not None else None,
@@ -9559,6 +9575,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=model_id,
                     settlement_generation=settlement_generation,
                     outcome=outcome,
+                    recovery_request=recovery_request,
                 )
                 if event_reason == "model_unavailable":
                     # Another model on the same Source remains eligible for this request.
@@ -9696,6 +9713,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         break
                     pending.start()
                     pending.reason = "server_error"
+                    pending.quota = None
                     pending.last_upstream_failure = self._upstream_failure(
                         resolved.source_label, retry_outcome, source_id=resolved.source_id,
                         model_id=resolved.model_id, inventory_member=resolved.inventory_member,
@@ -9714,7 +9732,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise
                     pending.start()
                     if pending.expired:
-                        raise self._recovery_exhausted(exc, pending.reason) from exc
+                        raise self._recovery_exhausted(exc, pending) from exc
                     config = self.store.load()
                     resolution = self._invocation_resolution(
                         config, kwargs["backend"], kwargs["model_id"], supply_channel,
@@ -9750,10 +9768,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     pending.source_id = hop.source_id
                     annotation = annotations.get(hop.source_id)
                     pending.reason = annotation.reason if annotation else pending.reason
+                    pending.quota = self.recovery.waiting_quota(hop.source)
                     if delay >= pending.remaining - RECOVERY_ADMISSION_MARGIN_SECONDS:
                         # Another admitted owner can still wake this request early.
                         if not any(hop.recovery == "in_flight" for hop in waitable):
-                            raise self._recovery_exhausted(exc, pending.reason) from exc
+                            raise self._recovery_exhausted(exc, pending) from exc
                         delay = pending.remaining
                     changed = self.recovery.changed
                     pending.publish("waiting", next_eligible_at=hop.retry_at)
@@ -9761,7 +9780,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if pending.expired:
                         # Preserve this request's admission-expiry cause even
                         # if an owner succeeded or configuration changed on wake.
-                        raise self._recovery_exhausted(exc, pending.reason) from exc
+                        raise self._recovery_exhausted(exc, pending) from exc
             # Outside the recovery walk: this one exact re-admission must never
             # turn into a wait, failover, or third send if the replacement fails.
             pending.resending = True
@@ -9782,14 +9801,24 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         finally:
             pending.clear()
 
-    @staticmethod
-    def _recovery_exhausted(error: ModelHubError, reason: str | None) -> ModelHubError:
+    def _recovery_exhausted(self, error: ModelHubError, pending: RecoveryRequest) -> ModelHubError:
         # The walk's own failure is the most recent one; otherwise the reason the request was waiting out.
+        data = error.data if error.code == RECOVERY_EXHAUSTED_CODE and error.data else _recovery_cause(pending.reason)
+        projection = error.turn_outcome
+        quota = pending.quota
+        if quota is not None and projection is not None:
+            # A quota wait must not mask a stronger blocker that needs action.
+            # Keep the attempts in provenance, not provider prose in the notice.
+            if projection.supply_facts is not None and projection.supply_facts.supply_state == "waiting":
+                if quota.reset_at is not None and quota.reset_at <= self.now():
+                    quota = replace(quota, reset_at=None)
+                projection = replace(projection, quota_notice=quota)
+            else:
+                projection = replace(projection, last_upstream_failure=None)
         return ModelHubError(
             RECOVERY_EXHAUSTED_CODE, status=error.status,
             supply_state=error.supply_state, blockers=error.blockers,
-            data=error.data if error.code == RECOVERY_EXHAUSTED_CODE and error.data else _recovery_cause(reason),
-            turn_outcome=error.turn_outcome,
+            data=data, turn_outcome=projection,
         )
 
 
@@ -9822,6 +9851,7 @@ def create_default_service(
     repair_model_selections: Optional[
         Callable[[frozenset[str]], Awaitable[int]]
     ] = None,
+    rename_model_selections: Optional[Callable[[Mapping[str, str]], Awaitable[int]]] = None,
 ) -> ModelHubService:
     if adapter is None:
         from vibe.model_hub_runtime import get_model_hub_engine_adapter
@@ -9864,6 +9894,10 @@ def create_default_service(
         store=V2ModelHubConfigStore(),
         adapter=adapter,
         events=BoundedEventLog(paths.get_state_dir() / "model_hub_resolution_events.json"),
+        provenance=BoundedProvenanceStore(
+            paths.get_state_dir() / "model_hub_turn_provenance.json",
+            coalesce_seconds=PROVENANCE_WRITE_COALESCE_SECONDS,
+        ),
         usage=BoundedUsageLedger(paths.get_state_dir() / "model_hub_usage.json"),
         native_oauth_adapter=native_oauth_adapter,
         oauth_flows=OAuthFlowRegistry(paths.get_state_dir() / "model_hub_oauth_flows.json"),
@@ -9878,4 +9912,5 @@ def create_default_service(
         cli_presence_refresh=cli_presence_refresh,
         backend_catalog_changed=backend_catalog_changed,
         repair_model_selections=repair_model_selections,
+        rename_model_selections=rename_model_selections,
     )

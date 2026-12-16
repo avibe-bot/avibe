@@ -102,18 +102,18 @@ def _site_names() -> set[str]:
 
 
 def test_sqlite_cache_size_pragma_on_writable_and_readonly_connections(isolated_loop_census) -> None:
-    """PRAGMA cache_size = -16384 applies to rw and ro engines without loop-writer accounting."""
+    """PRAGMA cache_size = -4096 applies to rw and ro engines without loop-writer accounting."""
     _tmp_path, rw_engine = isolated_loop_census
     loop_writers._totals.clear()
 
     with rw_engine.connect() as conn:
-        assert conn.exec_driver_sql("PRAGMA cache_size").scalar_one() == SQLITE_CACHE_SIZE_PRAGMA == -16384
+        assert conn.exec_driver_sql("PRAGMA cache_size").scalar_one() == SQLITE_CACHE_SIZE_PRAGMA == -4096
 
     ro_engine = create_sqlite_engine(read_only=True)
     try:
         with ro_engine.connect() as conn:
             assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
-            assert conn.exec_driver_sql("PRAGMA cache_size").scalar_one() == -16384
+            assert conn.exec_driver_sql("PRAGMA cache_size").scalar_one() == -4096
     finally:
         ro_engine.dispose()
 

@@ -56,15 +56,21 @@ def test_opencode_variants_mirror_the_unified_vocabulary() -> None:
         ("anthropic", "claude-sonnet-4-6", {"high": {"thinking": {"type": "adaptive"}, "effort": "high"}}),
     ],
 )
-def test_v2_custom_model_keeps_provider_settings_for_each_variant(
-    tmp_path: Path, package: str, model_id: str, settings: dict
+@pytest.mark.parametrize("section", ["provider", "providers"])
+def test_custom_model_keeps_provider_settings_for_each_variant(
+    tmp_path: Path, section: str, package: str, model_id: str, settings: dict
 ) -> None:
     path = get_opencode_config_paths(tmp_path)[0]
     path.parent.mkdir(parents=True, exist_ok=True)
     relay = {"package": f"@ai-sdk/{package}", "settings": {"baseURL": "http://127.0.0.1:9/v1"}}
-    path.write_text(json.dumps({"providers": {"relay": relay}}))
+    if section == "provider":
+        relay = {"npm": relay["package"], "options": relay["settings"]}
+    path.write_text(json.dumps({section: {"relay": relay}}))
     upsert_opencode_provider_model("relay", model_id, reasoning_efforts=list(settings), home=tmp_path)
-    model = json.loads(path.read_text())["providers"]["relay"]["models"][model_id]
+    model = json.loads(path.read_text())[section]["relay"]["models"][model_id]
+    if section == "provider":
+        assert model["variants"] == settings
+        return
     assert model["variants"] == [{"id": effort, "settings": value} for effort, value in settings.items()]
 
 
@@ -76,7 +82,7 @@ def test_v2_custom_model_keeps_provider_settings_for_each_variant(
             {"npm": "@ai-sdk/anthropic"},
             "openai-compatible",
             None,
-            {"thinking": {"type": "enabled", "effort": "high"}},
+            {"thinking": {"type": "enabled", "budgetTokens": 16384}},
             {"reasoningEffort": "high"},
         ),
         ({}, "anthropic", "openai-compatible", {"reasoningEffort": "high"}, {"reasoningEffort": "high"}),
@@ -121,8 +127,9 @@ def test_every_vocabulary_tier_projects_to_an_anthropic_variant(tmp_path: Path) 
         home=tmp_path,
     )
 
+    budgets = {"minimal": 1024, "low": 2048, "medium": 8192}
     assert _written_model(tmp_path, "anthropic", "relay-model")["variants"] == {
-        effort: {"thinking": {"type": "enabled", "effort": effort}}
+        effort: {"thinking": {"type": "enabled", "budgetTokens": budgets.get(effort, 16384)}}
         for effort in OPENCODE_REASONING_VARIANTS
         if effort != "none"
     } | {"none": {"thinking": {"type": "disabled"}}}

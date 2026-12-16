@@ -13,6 +13,9 @@ properties through the CLI with the full history fetched.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import hashlib
 import inspect
 import io
 import itertools
@@ -1774,11 +1777,163 @@ def test_release_proof_with_additive_successor(successor, monkeypatch, broken_fr
         check_openers(home)
 
 
+def _pre_cut_versions_digest(sources: dict[str, str]) -> str | None:
+    """Hash every file that can run before ``DEVICE_CUT_REVISION``, or ``None`` if not separable."""
+    if guard.ungraphable_sources(sources):
+        return None
+    graph = guard.revision_graph(sources)
+    cut = graph.get(guard.DEVICE_CUT_REVISION)
+    if cut is None:
+        return None
+    cut_edges = cut[1]
+    if cut_edges["down_revision"] != ("20261201_0106",) or cut_edges["depends_on"] != ():
+        return None
+
+    # Only exclude revisions strictly on or downstream of DEVICE_CUT_REVISION whose
+    # parents and dependencies stay within that post-cut subgraph. Any sibling branch
+    # off 0106 or earlier (or any merge back into pre-cut history) stays hashed into
+    # the digest so it never reuses a 0106 template built without it.
+    post_cut_revisions = {guard.DEVICE_CUT_REVISION}
+    while True:
+        added = False
+        for rev, (_name, edges) in graph.items():
+            if rev in post_cut_revisions:
+                continue
+            parents = edges["down_revision"]
+            deps = edges["depends_on"]
+            if (
+                parents
+                and all(parent in post_cut_revisions for parent in parents)
+                and all(dep in post_cut_revisions for dep in deps)
+            ):
+                post_cut_revisions.add(rev)
+                added = True
+        if not added:
+            break
+
+    for rev, (_name, edges) in graph.items():
+        if rev not in post_cut_revisions and any(
+            edge in post_cut_revisions for edge in (*edges["down_revision"], *edges["depends_on"])
+        ):
+            return None
+
+    post_cut_files = {graph[rev][0] for rev in post_cut_revisions}
+    digest = hashlib.sha256()
+    for name, content in sorted(sources.items()):
+        if name in post_cut_files:
+            continue
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(content.encode("utf-8"))
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def _distinct_post_cut_released_graphs() -> list[tuple[str, str | None, str, dict[str, str]]]:
+    """Return ``(tag, versions_tree_oid, entry, sources)`` once per distinct shipped post-cut graph."""
+    tags = guard.released_graphs()
+    if not tags:
+        return []
+    tree_ids = guard._tree_ids_at(tags, guard.VERSIONS_PATH)
+    unique_tree_oids = list(dict.fromkeys(oid for oid in tree_ids.values() if oid is not None))
+    trees = guard._read_git_trees(unique_tree_oids) if unique_tree_oids else {}
+    selected: list[tuple[str, str | None, str, dict[str, str]]] = []
+    seen_tree_oids: set[str] = set()
+    for tag in tags:
+        tree_oid = tree_ids.get(tag)
+        if tree_oid is not None:
+            if tree_oid in seen_tree_oids:
+                continue
+            seen_tree_oids.add(tree_oid)
+            sources = guard._sources_from_tree_entries(trees[tree_oid], tag)
+        else:
+            sources = guard.released_sources(tag)
+        if guard.DEVICE_CUT_REVISION not in guard.revision_graph(sources):
+            continue
+        entry = guard._released_entry(sources)
+        selected.append((tag, tree_oid, entry, sources))
+    return selected
+
+
+def _copy_sqlite_db(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(src)) as source_conn, closing(sqlite3.connect(dst)) as dest_conn:
+        source_conn.backup(dest_conn)
+
+
+def test_post_cut_refusal_deduplication_and_pre_cut_digest_invariants(monkeypatch):
+    """Deduplication keeps every distinct post-cut tree/entry and pre-cut digest invalidates on any pre-cut change."""
+    pre_cut = {
+        "20261201_0106_pre.py": _revision_file("20261201_0106", "None"),
+    }
+    rc1_cut = (
+        _revision_file(guard.DEVICE_CUT_REVISION, '"20261201_0106"')
+        + "from storage.device_empty_move import seal_empty\n"
+    )
+    service_cut = (
+        _revision_file(guard.DEVICE_CUT_REVISION, '"20261201_0106"')
+        + "from vibe.runtime import service_preparation_owns\n"
+    )
+    post_child = _revision_file("20261209_0108", f'"{guard.DEVICE_CUT_REVISION}"')
+    sibling_off_0106 = _revision_file("20261209_0108", '"20261201_0106"')
+
+    sources_rc1 = pre_cut | {"20261201_0107_cut.py": rc1_cut}
+    sources_rc2 = pre_cut | {"20261201_0107_cut.py": service_cut}
+    sources_rc10 = sources_rc2 | {"20261209_0108_child.py": post_child}
+    sources_edited_pre = {"20261201_0106_pre.py": pre_cut["20261201_0106_pre.py"] + "# edit\n"} | {
+        "20261201_0107_cut.py": service_cut
+    }
+    sources_sibling = sources_rc2 | {"20261209_0108_sibling.py": sibling_off_0106}
+    sources_bad_parent = pre_cut | {
+        "20261201_0107_cut.py": _revision_file(guard.DEVICE_CUT_REVISION, '"20261201_0105"')
+        + "from vibe.runtime import service_preparation_owns\n"
+    }
+
+    digest_rc1 = _pre_cut_versions_digest(sources_rc1)
+    assert digest_rc1 is not None
+    assert _pre_cut_versions_digest(sources_rc2) == digest_rc1
+    assert _pre_cut_versions_digest(sources_rc10) == digest_rc1
+    assert _pre_cut_versions_digest(sources_edited_pre) != digest_rc1
+    assert _pre_cut_versions_digest(sources_sibling) != digest_rc1
+    assert _pre_cut_versions_digest(sources_bad_parent) is None
+
+    fake_tags = ["v3.2.11", "gh-v3.2.12rc1", "gh-v3.2.12rc2", "gh-v3.2.12rc3", "gh-v3.2.12rc10", "gh-v3.2.12rc11", "gh-v3.2.12rc99"]
+    fake_tree_ids = {
+        "v3.2.11": "0" * 40,
+        "gh-v3.2.12rc1": "1" * 40,
+        "gh-v3.2.12rc2": "2" * 40,
+        "gh-v3.2.12rc3": "2" * 40,  # duplicate versions tree of rc2
+        "gh-v3.2.12rc10": "3" * 40,
+        "gh-v3.2.12rc11": "3" * 40,  # duplicate versions tree of rc10
+        "gh-v3.2.12rc99": None,  # missing tree OID must never be coalesced
+    }
+    sources_by_tree = {
+        "0" * 40: pre_cut,
+        "1" * 40: sources_rc1,
+        "2" * 40: sources_rc2,
+        "3" * 40: sources_rc10,
+    }
+    monkeypatch.setattr(guard, "released_graphs", lambda: fake_tags)
+    monkeypatch.setattr(guard, "_tree_ids_at", lambda tags, path: {tag: fake_tree_ids[tag] for tag in tags})
+    monkeypatch.setattr(guard, "_read_git_trees", lambda oids: {oid: ((oid.encode("ascii"), "100644", "blob", oid),) for oid in oids})
+    monkeypatch.setattr(guard, "_sources_from_tree_entries", lambda entries, tag: sources_by_tree[entries[0][3]])
+    monkeypatch.setattr(guard, "released_sources", lambda tag: sources_rc10 if tag == "gh-v3.2.12rc99" else pytest.fail(f"unexpected released_sources({tag})"))
+
+    selected = _distinct_post_cut_released_graphs()
+    assert [(tag, tree_oid, entry) for tag, tree_oid, entry, _ in selected] == [
+        ("gh-v3.2.12rc1", "1" * 40, "locked run_migrations(move_empty=True)"),
+        ("gh-v3.2.12rc2", "2" * 40, "service preparation"),
+        ("gh-v3.2.12rc10", "3" * 40, "service preparation"),
+        ("gh-v3.2.12rc99", None, "service preparation"),
+    ]
+
+
 def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
     from storage.device_cutover_admission import CutoverNotReady
 
-    def check_plain(versions, sources, db):
-        if guard._released_entry(sources) == 'service preparation':
+    def check_plain(versions, sources, db, *, entry: str | None = None):
+        resolved_entry = guard._released_entry(sources) if entry is None else entry
+        if resolved_entry == 'service preparation':
             error, reason = RuntimeError, 'Only the preparing service can advance its registry epoch'
         else:
             error, reason = CutoverNotReady, 'migration lock or service handoff'
@@ -1787,14 +1942,35 @@ def test_post_cut_released_graph_refuses_plain_alembic(tmp_path):
         assert guard.stamped_revision(db) == '20261201_0106'
 
     # Exercise each distinct shipped cut rather than replacing rc1's refusal
-    # when a newer tag appears. A shallow job still checks the checkout's cut.
+    # when a newer tag appears, deduplicating tags that share a byte-identical
+    # versions tree and entry mode. A shallow job still checks the checkout's cut.
     checked = False
-    for tag in guard.released_graphs():
-        sources = guard.released_sources(tag)
-        if guard.DEVICE_CUT_REVISION not in guard.revision_graph(sources):
-            continue
+    full_from_empty_proved: set[tuple[str, str]] = set()
+    pre_cut_templates: dict[str, Path] = {}
+    for tag, _tree_oid, entry, sources in _distinct_post_cut_released_graphs():
         versions = guard.extract_released_versions(tag, tmp_path / tag)
-        check_plain(versions, sources, tmp_path / tag / 'state.sqlite')
+        db = tmp_path / tag / 'state.sqlite'
+        has_only_py_files = all(
+            path.is_file() and path.suffix == '.py'
+            for path in versions.iterdir()
+            if path.name != '__pycache__'
+        )
+        pre_cut_digest = _pre_cut_versions_digest(sources) if has_only_py_files else None
+        if pre_cut_digest is None or (pre_cut_digest, entry) not in full_from_empty_proved:
+            # Prove the full empty -> 20261201_0106 -> refuse 0107 path at least once
+            # for every distinct (pre-cut migration set, refusal entry mode).
+            check_plain(versions, sources, db, entry=entry)
+            if pre_cut_digest is not None:
+                full_from_empty_proved.add((pre_cut_digest, entry))
+        else:
+            template_db = pre_cut_templates.get(pre_cut_digest)
+            if template_db is None:
+                template_db = tmp_path / f'pre-cut-{pre_cut_digest[:16]}.sqlite'
+                guard.command.upgrade(guard._alembic_config(template_db, versions), '20261201_0106')
+                assert guard.stamped_revision(template_db) == '20261201_0106'
+                pre_cut_templates[pre_cut_digest] = template_db
+            _copy_sqlite_db(template_db, db)
+            check_plain(versions, sources, db, entry=entry)
         checked = True
     if not checked:
         check_plain(guard.REPO_ROOT / guard.VERSIONS_PATH, guard.working_tree_sources(), tmp_path / 'state.sqlite')
@@ -1852,30 +2028,129 @@ def test_upgrade_window_rolls_forward_without_coalescing_same_commit_tags(tmp_pa
     ]
 
 
+def _build_pretag_fixture_origin(origin: Path) -> None:
+    """Create a bare test-owned origin from tracked HEAD trees plus a canary test file."""
+    subprocess.run(['git', 'init', '--bare', '--quiet', str(origin)], check=True)
+    raw_common = _scratch_git(guard.REPO_ROOT, 'rev-parse', '--git-common-dir')
+    common_dir = (guard.REPO_ROOT / raw_common).resolve()
+    alternates: list[str] = []
+    pending_obj_dirs = [common_dir / 'objects']
+    visited_obj_dirs: set[Path] = set()
+    while pending_obj_dirs:
+        obj_dir = pending_obj_dirs.pop(0).resolve()
+        if obj_dir in visited_obj_dirs:
+            continue
+        visited_obj_dirs.add(obj_dir)
+        alternates.append(str(obj_dir))
+        alt_source = obj_dir / 'info' / 'alternates'
+        if alt_source.is_file():
+            for line in alt_source.read_text(encoding='utf-8').splitlines():
+                entry = line.strip()
+                if entry and not entry.startswith('#'):
+                    alt_path = Path(entry)
+                    if not alt_path.is_absolute():
+                        alt_path = (obj_dir / alt_path).resolve()
+                    pending_obj_dirs.append(alt_path)
+    alt_file = origin / 'objects' / 'info' / 'alternates'
+    alt_file.parent.mkdir(parents=True, exist_ok=True)
+    alt_file.write_text('\n'.join(alternates) + '\n', encoding='utf-8')
+
+    # Only tracked sources belong in the fixture; never copy a developer's
+    # untracked scripts or caches into a Git repository.
+    tracked_paths = (*guard._SERVICE_INPUTS, 'scripts')
+    root_entries = subprocess.run(
+        ['git', 'ls-tree', 'HEAD', *tracked_paths],
+        cwd=guard.REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    listed_names = {line.split('\t', 1)[1] for line in root_entries.splitlines() if '\t' in line}
+    assert listed_names == set(tracked_paths), (listed_names, tracked_paths)
+
+    canary_oid = subprocess.run(
+        ['git', 'hash-object', '-w', '--stdin'],
+        cwd=origin,
+        input='def test_canary(): pass\n',
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    tests_tree = subprocess.run(
+        ['git', 'mktree'],
+        cwd=origin,
+        input=f'100644 blob {canary_oid}\ttest_migration_release_guard.py\n',
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    root_tree = subprocess.run(
+        ['git', 'mktree'],
+        cwd=origin,
+        input=root_entries + f'040000 tree {tests_tree}\ttests\n',
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    commit_env = {
+        **os.environ,
+        'GIT_AUTHOR_NAME': 'Fixture',
+        'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+        'GIT_COMMITTER_NAME': 'Fixture',
+        'GIT_COMMITTER_EMAIL': 'test@example.invalid',
+    }
+    commit_oid = subprocess.run(
+        ['git', '-c', 'commit.gpgsign=false', 'commit-tree', root_tree, '-m', 'fixture'],
+        cwd=origin,
+        env=commit_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    _scratch_git(origin, 'update-ref', 'refs/heads/main', commit_oid)
+    _scratch_git(origin, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    _scratch_git(origin, '-c', 'tag.gpgsign=false', 'tag', 'v8.0.0', commit_oid)
+
+
 def test_documented_pretag_command_refuses_unselected_candidate(tmp_path):
     # A published tag appears on a test-owned origin only AFTER the checkout.
     # Use the real guard. A passing canary stands in for the nested pytest so
     # running the wrong tag would actually return green, not recurse.
-    origin, checkout = tmp_path / 'origin', tmp_path / 'checkout'
-    guard._released_tree('HEAD', origin, service=True)
-    # Only tracked sources belong in the fixture; never copy a developer's
-    # untracked scripts or caches into a Git repository.
-    archive = subprocess.run(['git', 'archive', 'HEAD', 'scripts'], cwd=guard.REPO_ROOT,
-                             check=True, capture_output=True).stdout
-    subprocess.run(['tar', '-x', '-C', str(origin)], input=archive, check=True)
-    (origin / 'tests').mkdir()
-    (origin / 'tests/test_migration_release_guard.py').write_text('def test_canary(): pass\n')
-    _scratch_git(origin, 'init')
-    _scratch_git(origin, 'add', '.')
-    _scratch_git(origin, 'commit', '-m', 'fixture')
-    _scratch_git(origin, 'tag', 'v8.0.0')
-    _scratch_git(tmp_path, 'clone', '--quiet', str(origin), str(checkout))
-    _scratch_git(origin, 'tag', 'v9.0.0')
+    origin = tmp_path / 'origin.git'
+    _build_pretag_fixture_origin(origin)
+    tags = ('gh-v8.1.0rc1', 'not-a-release')
+    checkouts = {tag: tmp_path / f'checkout-{index}' for index, tag in enumerate(tags)}
+
+    def clone_checkout(checkout: Path) -> None:
+        _scratch_git(tmp_path, 'clone', '--quiet', '--shared', str(origin), str(checkout))
+
+    with ThreadPoolExecutor(max_workers=len(tags)) as pool:
+        list(pool.map(clone_checkout, checkouts.values()))
+    _scratch_git(origin, '-c', 'tag.gpgsign=false', 'tag', 'v9.0.0', 'refs/heads/main')
     command = textwrap.dedent(guard.__doc__.split('dependencies installed:\n\n', 1)[1].split('\n\n', 1)[0])
-    for tag in ('gh-v8.1.0rc1', 'not-a-release'):
-        proc = subprocess.run(['sh', '-ec', command], cwd=checkout, text=True, capture_output=True,
-                              env={**os.environ, 'CANDIDATE_TAG': tag, 'TMPDIR': str(tmp_path),
-                                   'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']})
+
+    def run_pretag(index_tag: tuple[int, str]) -> tuple[str, subprocess.CompletedProcess[str]]:
+        index, tag = index_tag
+        run_tmp = tmp_path / f'tmp-{index}'
+        run_tmp.mkdir()
+        proc = subprocess.run(
+            ['sh', '-ec', command],
+            cwd=checkouts[tag],
+            text=True,
+            capture_output=True,
+            env={
+                **os.environ,
+                'CANDIDATE_TAG': tag,
+                'TMPDIR': str(run_tmp),
+                'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+            },
+        )
+        return tag, proc
+
+    with ThreadPoolExecutor(max_workers=len(tags)) as pool:
+        results = list(pool.map(run_pretag, enumerate(tags)))
+
+    for tag, proc in results:
         assert proc.returncode != 0, proc.stdout
         assert 'migration release guard passed (baseline v9.0.0)' in proc.stdout, proc.stderr
         assert f'{tag} is not the selected latest release (v9.0.0)' in proc.stderr
@@ -1889,7 +2164,13 @@ def test_unpublished_tag_in_a_scratch_clone_reaches_head(tmp_path, monkeypatch):
     tag = 'gh-v999.0.0rc1'
     subprocess.run(['git', 'tag', tag, 'HEAD'], cwd=repo, check=True)
     subprocess.run(['git', 'checkout', 'HEAD', '--', guard.VERSIONS_PATH], cwd=repo, check=True)
+    warm_ok = guard._can_use_warm_prepare_head()
     monkeypatch.setattr(guard, 'REPO_ROOT', repo)
+    if warm_ok:
+        # `prepare_fixture_head` always targets the current checkout (`current=True`),
+        # independent of `guard.REPO_ROOT`, so keeping the warm worker avoids two cold
+        # Python startups without altering the tagged service preparation probe.
+        monkeypatch.setattr(guard, '_can_use_warm_prepare_head', lambda: guard.run_probe is guard._ORIGINAL_RUN_PROBE)
     assert guard.latest_released_tag() == tag
     assert tag in guard.upgrade_window()[0]
     assert guard.main(['--skip-upgrade']) == 0
