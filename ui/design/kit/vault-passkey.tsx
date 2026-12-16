@@ -42,7 +42,7 @@ function Head({ icon: Icon = ShieldCheck, title, sub, step }: { icon?: typeof Sh
           <Icon className="size-5" />
         </span>
         <div className="flex flex-col gap-0.5">
-          <span className="text-[15px] font-semibold text-foreground">{title}</span>
+          <span className="text-passkey-title font-semibold text-foreground">{title}</span>
           {sub && <span className="text-xs text-muted">{sub}</span>}
         </div>
       </div>
@@ -58,7 +58,7 @@ const Section = ({ children, className }: { children: React.ReactNode; className
 const Facts = ({ lines }: { lines: string[] }) => (
   <ul className="flex flex-col gap-2.5">
     {lines.map((line) => (
-      <li key={line} className="flex items-start gap-2.5 text-[13px] leading-relaxed text-foreground">
+      <li key={line} className="flex items-start gap-2.5 text-passkey-body leading-relaxed text-foreground">
         <span aria-hidden className="mt-2 size-1.5 shrink-0 rounded-full bg-mint" />
         {line}
       </li>
@@ -84,7 +84,7 @@ function PasskeyRow({ state, note }: { state: PasskeyState; note?: RowNote }) {
           <KeyRound className="size-4" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="flex items-center gap-2 text-[13px] font-semibold text-foreground">
+          <span className="flex items-center gap-2 text-passkey-body font-semibold text-foreground">
             通行密钥
             {note === 'reset' && <Badge variant="success" className="px-1.5 py-0 text-2xs"><Check className="size-2.5" />已重置</Badge>}
             {note === 'changed' && <Badge variant="success" className="px-1.5 py-0 text-2xs"><Check className="size-2.5" />已更换</Badge>}
@@ -111,7 +111,7 @@ export function PasskeySettings({ state, note }: { state: PasskeyState; note?: R
       <Head title="保护档设置" sub="保险库保持解锁的时长、授权的严格程度和通行密钥。" />
       <Section>
         <div className="flex flex-col gap-1.5">
-          <span className="text-[13px] font-medium text-foreground">解锁窗口</span>
+          <span className="text-passkey-body font-medium text-foreground">解锁窗口</span>
           <SegmentedRadio<'300' | '600' | '1800'>
             value="600"
             onChange={noop}
@@ -122,14 +122,14 @@ export function PasskeySettings({ state, note }: { state: PasskeyState; note?: R
               { id: '1800', label: '30 分钟' },
             ]}
           />
-          <span className="text-[11px] text-muted">解锁后保险库在此浏览器中保持解锁的时长。下次解锁时生效。</span>
+          <span className="text-passkey-meta text-muted">解锁后保险库在此浏览器中保持解锁的时长。下次解锁时生效。</span>
         </div>
       </Section>
       <Section>
         <div className="flex items-start gap-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="text-[13px] font-semibold text-foreground">严格授权</span>
-            <span className="text-[11.5px] leading-snug text-muted">每次授权和查看都要求通行密钥，而不仅是沙箱内确认。</span>
+            <span className="text-passkey-body font-semibold text-foreground">严格授权</span>
+            <span className="text-passkey-note leading-snug text-muted">每次授权和查看都要求通行密钥，而不仅是沙箱内确认。</span>
           </div>
           <Switch checked={false} onCheckedChange={noop} label="严格授权" />
         </div>
@@ -205,7 +205,7 @@ export function ChangeConfirming() {
     <Shell title="更换通行密钥">
       <Head icon={KeyRound} title="更换通行密钥" step="第 2 步，共 2 步" />
       <Section>
-        <div role="status" className="flex items-center gap-2.5 text-[13px] text-foreground">
+        <div role="status" className="flex items-center gap-2.5 text-passkey-body text-foreground">
           <Loader2 className="size-4 animate-spin text-mint-ink" />
           正在确认结果…
         </div>
@@ -271,13 +271,13 @@ export function SandboxCard({ title, step, host, facts, button, phone = false }:
           <h1 className="mt-1 text-lg font-semibold tracking-tight">{title}</h1>
           <dl className="mt-4 flex flex-col gap-2.5 border-t border-edge pt-3.5">
             <div className="flex flex-col gap-0.5">
-              <dt className="text-[10px] font-semibold tracking-wider text-muted">保险库</dt>
-              <dd className="font-mono text-[13px] text-foreground">{host}</dd>
+              <dt className="text-passkey-label font-semibold tracking-wider text-muted">保险库</dt>
+              <dd className="font-mono text-passkey-body text-foreground">{host}</dd>
             </div>
             {facts.map((f) => (
               <div key={f.label} className="flex flex-col gap-0.5">
-                <dt className="text-[10px] font-semibold tracking-wider text-muted">{f.label}</dt>
-                <dd className="text-[13px] text-foreground">{f.value}</dd>
+                <dt className="text-passkey-label font-semibold tracking-wider text-muted">{f.label}</dt>
+                <dd className="text-passkey-body text-foreground">{f.value}</dd>
               </div>
             ))}
           </dl>
@@ -296,7 +296,7 @@ export function LostLinkUnder({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex flex-col items-center">
       <div className="w-full">{children}</div>
-      <span className="mt-10 w-fit cursor-pointer text-[13px] font-medium text-cyan-ink hover:underline">通行密钥丢了？</span>
+      <span className="mt-10 w-fit cursor-pointer text-passkey-body font-medium text-cyan-ink hover:underline">通行密钥丢了？</span>
     </div>
   );
 }
