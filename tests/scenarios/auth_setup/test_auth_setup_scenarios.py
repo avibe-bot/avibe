@@ -141,6 +141,217 @@ def _guard_native_auth_boundaries(monkeypatch, _arrange_auth_storage):
     CliCommandObservations().bind(monkeypatch)
 
 
+@pytest.mark.skipif(os.environ.get("AVIBE_ANDROID_ACCOUNT_SCENARIO") != "1", reason="needs the isolated API 35 fixture")
+@pytest.mark.parametrize("variant", ["password", "code", "mfa", "totp", "recovery", "lost-proof", "lost-code", "enroll", "normal", "stale"])
+def test_android_onboarding_authenticates_before_opening_workbench(variant):
+    """AUTH-SETUP-947: retry a failed discovery and honor MFA before selecting a Workbench."""
+    from websockets.sync.client import connect
+
+    devtools = "127.0.0.1:19235"
+    mobile = "https://appassets.androidplatform.net/mobile/mobile.html"
+    instance = "http://127.0.0.1:48651/"
+    observations = "http://127.0.0.1:48652/__fixture/observations"
+
+    def wait_for(probe, description):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            result = probe()
+            if result:
+                return result
+            time.sleep(0.1)
+        pytest.fail(f"Timed out waiting for {description}")
+
+    with httpx.Client(trust_env=False, timeout=3) as inspector:
+        def observed():
+            return inspector.get(observations).raise_for_status().json()
+
+        before = observed()
+        account_kind = "normal" if variant == "stale" else variant
+
+        def target(url):
+            pages = inspector.get(f"http://{devtools}/json/list").raise_for_status().json()
+            return next(
+                (
+                    page["id"] for page in pages
+                    if page["type"] == "page"
+                    and page["url"].split("#", 1)[0] == url
+                    and re.fullmatch(r"[A-Za-z0-9_-]+", page["id"])
+                ),
+                None,
+            )
+
+        def evaluate(socket, script):
+            socket.send(json.dumps({
+                "id": 1, "method": "Runtime.evaluate",
+                "params": {"expression": script, "awaitPromise": True, "returnByValue": True},
+            }))
+            while (reply := json.loads(socket.recv(timeout=4))).get("id") != 1:
+                pass
+            if "error" in reply or "exceptionDetails" in reply["result"]:
+                pytest.fail("The isolated WebView failed to evaluate a scenario assertion")
+            return reply["result"]["result"].get("value")
+
+        mobile_id = wait_for(lambda: target(mobile), "bundled account WebView")
+        with connect(f"ws://{devtools}/devtools/page/{mobile_id}", proxy=None) as socket:
+            def press(label, *, prefix=False):
+                name = json.dumps(label)
+                match = f".startsWith({name})" if prefix else f" === {name}"
+                wait_for(lambda: evaluate(socket, f"""(() => {{
+                    const button = Array.from(document.querySelectorAll('button'))
+                        .find(item => item.textContent.trim(){match});
+                    if (!button || button.disabled) return false;
+                    button.click();
+                    return true;
+                }})()"""), label)
+
+            def fill(selector, value):
+                wait_for(lambda: evaluate(socket, f"""(() => {{
+                    const field = document.querySelector({json.dumps(selector)});
+                    if (!field) return false;
+                    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+                        .set.call(field, {json.dumps(value)});
+                    field.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    return true;
+                }})()"""), selector)
+
+            def verify_no_access():
+                assert evaluate(socket, "!document.body.innerText.includes('Personal workstation')")
+                assert inspector.get(instance + "api/session").status_code == 401
+                assert target(instance) is None
+
+            def showing(text):
+                return evaluate(socket, f"document.body.innerText.includes({json.dumps(text)})")
+
+            def uncertain():
+                wait_for(lambda: showing("couldn’t confirm the result"), "uncertain sign-in result")
+                assert evaluate(socket, "[...document.querySelectorAll('#mobile-login-password, #mobile-login-code, #mobile-recovery-code')].every(input => !input.value)")
+
+            def resume_once():
+                previous = observed()
+                press("Retry")
+                wait_for(lambda: observed()["reads"] == previous["reads"] + 1, "single discovery on retry")
+                return previous
+
+            wait_for(lambda: evaluate(socket, "window.avibeMobile?.authResume === true && !window.avibeNative"),
+                     "native Android account bridge")
+            if variant == "stale":
+                # Hold the successful write's JS reply until after sign-out. Shorten
+                # only the bridge deadline to avoid a real 90-second wait.
+                assert evaluate(socket, """(() => {
+                    window.crypto.randomUUID = () => '00000000-0000-4000-8000-000000000947';
+                    const schedule = window.setTimeout.bind(window);
+                    window.setTimeout = (fn, delay, ...args) => schedule(fn, delay === 90000 ? 1500 : delay, ...args);
+                    const port = window.avibeMobilePort;
+                    const deliver = port.onmessage;
+                    port.onmessage = (event) => {
+                        if (JSON.parse(event.data).result?.status === 'signedIn' && !window.fixtureDeliver) {
+                            window.fixtureDeliver = () => deliver(event);
+                        } else {
+                            deliver(event);
+                        }
+                    };
+                    return true;
+                })()""")
+            press("Continue with email")
+            fill("#mobile-login-email", f"{account_kind}@example.test")
+            if account_kind in {"code", "lost-code"}:
+                press("Send verification code")
+                fill("#mobile-login-code", "123456")
+            else:
+                press("Sign in with password")
+                fill("#mobile-login-password", "fixture-password")
+                press("Sign in")
+
+            if variant in {"password", "code", "mfa", "enroll", "lost-code", "stale"}:
+                uncertain()
+                verify_no_access()
+                assert observed()["grants"] == before["grants"] + 1
+                assert observed()["callbacks"] == before["callbacks"] + 1
+                if variant in {"password", "mfa"}:
+                    previous = observed()
+                    fill("#mobile-login-email", "normal@example.test")
+                    press("Retry")
+                    wait_for(lambda: showing("Enter the email you used for this sign-in"), "rejection before discovery")
+                    assert observed() == previous
+                    verify_no_access()
+                    fill("#mobile-login-email", f"{account_kind}@example.test")
+                if variant == "stale":
+                    assert evaluate(socket, "window.avibeMobile.call('session.logout').then(value => value.status === 'signedOut')")
+                    previous = observed()
+                    assert evaluate(socket, "(window.fixtureDeliver(), true)")
+                    assert evaluate(socket, "window.avibeMobile.call('auth.resume', {attemptId: '00000000-0000-4000-8000-000000000947', email: 'normal@example.test'}).then(() => false, error => error.code === 'stale_session')")
+                    assert observed() == previous
+                    verify_no_access()
+                    return
+                previous = resume_once()
+                if variant == "code":
+                    uncertain()
+                    assert observed() == {**previous, "reads": previous["reads"] + 1, "discoveryFailures": previous["discoveryFailures"] + 1}
+                    previous = resume_once()
+                if variant == "lost-code":
+                    wait_for(lambda: showing("Request a new email code"), "new code guidance after signed-out discovery")
+                    assert observed() == {**previous, "reads": previous["reads"] + 1}
+                    verify_no_access()
+                    press("Resend")
+                    wait_for(lambda: observed()["sends"] == before["sends"] + 2, "new email code request")
+                    assert observed()["grants"] == before["grants"] + 1
+                    return
+                if variant == "enroll":
+                    wait_for(lambda: showing("Turn on two-step verification first"), "required enrollment")
+                    assert observed() == {**previous, "reads": previous["reads"] + 1}
+                    verify_no_access()
+                    return
+                if variant in {"password", "code"}:
+                    wait_for(lambda: showing("Organization lab"), "authorized instance list after retry")
+                    assert observed() == {**previous, "reads": previous["reads"] + 1}
+
+            if variant in {"mfa", "totp", "recovery", "lost-proof"}:
+                wait_for(lambda: showing("Confirm it’s you"), "authenticator challenge")
+                verify_no_access()
+                recovery = variant in {"recovery", "lost-proof"}
+                if recovery:
+                    press("Use a recovery code")
+                    fill("#mobile-recovery-code", "fixture-recovery")
+                    press("Verify")
+                else:
+                    fill("#mobile-login-code", "654321")
+                if variant in {"totp", "recovery", "lost-proof"}:
+                    uncertain()
+                    verify_no_access()
+                    previous = resume_once()
+                    if variant == "lost-proof":
+                        wait_for(lambda: showing("Enter a new code to continue"), "challenge remains without the proof cookie")
+                        assert evaluate(socket, "document.querySelector('#mobile-recovery-code')?.value === ''")
+                        assert observed() == {**previous, "reads": previous["reads"] + 1}
+                        verify_no_access()
+                        # The synthetic service has already consumed the code. An explicit
+                        # submission of that same code fails and cannot create proof.
+                        fill("#mobile-recovery-code", "fixture-recovery")
+                        press("Verify")
+                        wait_for(lambda: observed()["factorPosts"] == before["factorPosts"] + 2, "explicit replay rejected")
+                        wait_for(lambda: evaluate(socket, "!!document.querySelector('[role=alert]')"), "invalid recovery code")
+                        verify_no_access()
+                        return
+                    wait_for(lambda: showing("Organization lab"), "verified account after retry")
+                    assert observed() == {**previous, "reads": previous["reads"] + 1}
+            wait_for(lambda: showing("Organization lab"), "authorized instance list")
+            press("Personal workstation", prefix=True)
+
+        runtime_id = wait_for(lambda: target(instance), "selected Workbench WebView")
+        with connect(f"ws://{devtools}/devtools/page/{runtime_id}", proxy=None) as socket:
+            wait_for(lambda: evaluate(socket, """(async () => {
+                if (!window.avibeNative || window.avibeMobile) return false;
+                const session = await fetch('/api/session');
+                return session.ok && (await session.json()).authorization_state === 'current';
+            })()"""), "authorized Workbench session with the instance bridge")
+            wait_for(lambda: evaluate(socket, "!!document.querySelector('[contenteditable=true], textarea')"),
+                     "Workbench composer")
+        final = observed()
+        assert final["grants"] == before["grants"] + 1
+        assert final["callbacks"] == before["callbacks"] + 1
+        assert final["factorPosts"] == before["factorPosts"] + (variant in {"mfa", "totp", "recovery"})
+
+
 def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_browser, service_adoptions):
     """AUTH-SETUP-914: browser return, subject acceptance, key redemption and local publication.
 

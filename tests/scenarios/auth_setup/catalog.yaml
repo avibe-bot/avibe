@@ -1905,4 +1905,14 @@ scenarios:
       Noise handshake POST. The client verifies the pinned instance key, redeems
       a signed assertion tied to the connection challenge, authenticates the
       locally stored link, and reconnects after an account-service outage.
+  - id: AUTH-SETUP-947
+    name: Android onboarding recovers an established session and honors second factors before instance discovery
+    status: covered
+    kind: happy_path
+    layer: scenario
+    surface: mobile
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench
+    supporting_tests:
+      - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 offers Android the authenticator and recovery paths without a passkey action
+      - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 gives Android passkey-only and enrollment accounts a way to continue
 next_priority: []
