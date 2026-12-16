@@ -531,17 +531,30 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
     return source
 
 
+def _model_uses_own_source_google_search(model_id: str | None) -> bool:
+    """Whether this turn's model takes its Antigravity Source's own Google Search first.
+
+    Product scope (2026-12-17): every model an Antigravity subscription Source serves (Gemini and Claude alike).
+    Narrowing this to ``gemini-*`` is this one condition.
+    """
+
+    return bool(model_id and model_id.strip())
+
+
 def _own_source_google_executor(
-    candidates: tuple[ExecutorCandidate, ...], source_id: str | None,
+    candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None,
 ) -> Optional[ExecutorCandidate]:
     """The turn's own Source Google Search executor, or None for a Source that has none."""
 
-    if source_id is None:
+    if source_id is None or not _model_uses_own_source_google_search(primary_model_id):
         return None
     for candidate in candidates:
         if (
             candidate.source.id == source_id
             and candidate.kind == "model"
+            and candidate.source.vendor.strip().lower() == "gemini"
+            and candidate.source.protocol == "openai_chat"
+            and candidate.source.kind == "subscription"
             and (candidate.settings or {}).get("enabled", True)
             and executor_wire_protocol(
                 candidate.source.vendor, candidate.source.protocol, candidate.source.kind, candidate.model_id,
@@ -554,6 +567,7 @@ def _own_source_google_executor(
 def freeze_turn_tools(
     config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup, source_filter: bool = False,
     rewrite: RewriteRunner | None = None, primary_source_id: str | None = None,
+    primary_model_id: str | None = None,
 ) -> TurnHostedTools:
     """What a Vibey turn's first resolution freezes (§3.4). With no image model, ``image_generate`` is not declared."""
 
@@ -569,7 +583,7 @@ def freeze_turn_tools(
             continue
         candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
         preferred = (
-            _own_source_google_executor(candidates, primary_source_id)
+            _own_source_google_executor(candidates, primary_source_id, primary_model_id)
             if tool == "web_search" and prefer_native
             else None
         )

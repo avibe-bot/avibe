@@ -1139,7 +1139,7 @@ class _ModelHubHostedToolsMixin:
 
     def freeze_turn_hosted_tools(
         self, config: ModelHubConfig, *, session_id: str | None = None, turn_id: str | None = None,
-        primary_source_id: str | None = None,
+        primary_source_id: str | None = None, primary_model_id: str | None = None,
     ) -> TurnHostedTools:
         """First-resolution snapshot; a Session lookup is needed only when the policy includes it."""
         from core.services.sessions import source_filter_session_eligible
@@ -1154,7 +1154,7 @@ class _ModelHubHostedToolsMixin:
             rewrite = RewriteRunner(policy.simple, session_id, turn_id, self.source_filter_hooks.gateway)
         return freeze_turn_tools(
             config, evidence=self.hosted_evidence(), spec_for=_service().hosted_tool_spec, source_filter=active,
-            rewrite=rewrite, primary_source_id=primary_source_id,
+            rewrite=rewrite, primary_source_id=primary_source_id, primary_model_id=primary_model_id,
         )
 
     def hosted_tools_for_hop(
