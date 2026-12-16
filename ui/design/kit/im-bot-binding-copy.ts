@@ -22,3 +22,8 @@ export function bindSentence(o: { length: 's' | 'm'; bot: string; place?: string
     ? `${who} @ ${bot}的话，都进它的同一个对话；标为管理员的用户会被当作你本人。`
     : `${who}说的话，都进${bot}的同一个对话；标为管理员的用户会被当作你本人。`;
 }
+
+/** The bind-code card's fact (owner, 12-16 18:21, 「用 1：一行」), with the main Bot's name. */
+export function bindCodeSentence(mainBot: string) {
+  return `用这个码绑定的人，私聊会进${mainBot}的同一个对话。`;
+}

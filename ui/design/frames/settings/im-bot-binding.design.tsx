@@ -12,7 +12,7 @@ import { UserList } from '@/components/steps/UserList';
 
 import { frames, type FrameSpec } from '../../frame';
 import { BindPanel, BotMeta, GroupsPage, UsersPage, type BindBot, type GroupRow } from '../../kit/im-bot-binding';
-import { dmSentence } from '../../kit/im-bot-binding-copy';
+import { bindCodeSentence, dmSentence } from '../../kit/im-bot-binding-copy';
 import { bindCodesApi, scopeSettingsApi, settingsFixtures, settingsPage, usersApi } from './fixtures';
 
 const orange: BindBot = { handle: 'main', name: '阿橙', role: '你的第一个伙伴', avatar: { kind: 'emoji', emoji: '🍊', hue: 30 } };
@@ -40,12 +40,12 @@ const justEnabled = (body: ReactNode) =>
     { id: 'C04AIBOTS', name: 'ai-bots', platform: 'slack', enabled: true, meta: 'vibey' },
   ]} />);
 
-/** The bind-code card's description: the shipped first half, then the fact in one of three lengths. */
-const bindCodeLead = '生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。';
-const bindCodeLines = {
-  s: '用这个码绑定的人，私聊会进阿橙的对话。',
-  m: '用这个码绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
-  l: '谁拿到这个码都能用它绑定；绑定的人，私聊会进阿橙的同一个对话，可以在下方改。',
+/** The bind-code card's description: the shipped first sentence, then the fact the owner chose (12-16 18:21). */
+const bindCodeCopy = {
+  'bindCode.inviteDescription': {
+    zh: `生成一个一次性绑定码，让用户从 Slack/Discord/Telegram 等平台私信机器人发送该码。${bindCodeSentence('阿橙')}`,
+    en: "Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc. Whoever binds with this code reaches 阿橙's one ongoing conversation.",
+  },
 };
 
 const route = '/settings/platforms/groups';
@@ -169,16 +169,14 @@ const designFrames: FrameSpec[] = frames([
       ]} />
     )),
   },
-  // 8c. Where the owner creates a bind code (owner, 12-16 12:09): the shipped card says, as a fact, where a person
-  //     bound with the code is heard, in three lengths for him. The shipped description's 「即可按照下方路由规则绑定到此
-  //     Avibe 实例」 gives way to it; nothing else on the card changes. PROPOSED until he picks a length.
-  ...(Object.entries(bindCodeLines) as ['s' | 'm' | 'l', string][]).map(([length, line]) => ({
-    ...D, status: 'proposed' as const, name: `dm-bind-code-${length}`,
-    title: `私聊 · 绑定码卡片上的一句（${{ s: '短', m: '中', l: '长' }[length]}）`,
+  // 8c. Where the owner creates a bind code (owner, 12-16 18:21, 「用 1：一行」): the shipped card states, as a fact,
+  //     where a person bound with the code is heard, on one line at 390. The shipped description's 「即可按照下方路由
+  //     规则绑定到此 Avibe 实例」 gives way to it; nothing else on the card changes.
+  ...([['dm-bind-code', 1440, 1000], ['phone-dm-bind-code', 390, 844]] as const).map(([name, width, height]) => ({
+    ...D, name, width, height,
+    title: `私聊 · 绑定码卡片：用这个码绑定的人到哪里${width === 390 ? ' · 手机' : ''}`,
     route: '/settings/platforms/users',
-    fixtures: settingsFixtures({ ...scopeSettingsApi, ...usersApi, ...bindCodesApi }, {
-      copy: { 'bindCode.inviteDescription': { zh: `${bindCodeLead}${line}`, en: 'Generate a one-time code. They DM your bot the code from Slack/Discord/Telegram/etc.' } },
-    }),
+    fixtures: settingsFixtures({ ...scopeSettingsApi, ...usersApi, ...bindCodesApi }, { copy: bindCodeCopy }),
     render: settingsPage('platforms/users', <UserList />),
   })),
   // 9. Phone: the same panel stacked.
