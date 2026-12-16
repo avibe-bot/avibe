@@ -3,6 +3,8 @@ import type { InstancePin } from './manifest-trust';
 import { ChannelError, type Frame } from './secure-frame';
 
 let creating: Promise<void> | undefined;
+const channels = new Map<string, BrowserChannel>();
+let restoring: Map<string, ChannelEvent[]> | undefined;
 
 async function ensureOffscreen() {
   creating ??= (async () => {
@@ -25,8 +27,33 @@ export class BrowserChannel {
   private buffered: Frame[] = [];
 
   private constructor(readonly id: string) {
-    chrome.runtime.onMessage.addListener(this.onMessage);
+    channels.set(id, this);
   }
+
+  static beginRestore() {
+    restoring = new Map();
+    chrome.runtime.onMessage.addListener((message: OffscreenEvent, sender) => {
+      if (message?.to !== 'avibe-background' || sender.id !== chrome.runtime.id ||
+          sender.url !== chrome.runtime.getURL(offscreenPage)) return;
+      const { channelId, event } = message;
+      const channel = channels.get(channelId);
+      if (channel) { channel.dispatch(event); return; }
+      if (!restoring) return;
+      let events = restoring.get(channelId);
+      if (!events) {
+        if (restoring.size >= 32) return;
+        events = [];
+        restoring.set(channelId, events);
+      }
+      if (events[0]?.type === 'closed') return;
+      if (events.length >= 8) {
+        // An incomplete event history cannot safely restore the channel.
+        restoring.set(channelId, [{ type: 'closed', code: 'receive_queue_full' }]);
+      } else events.push(event);
+    });
+  }
+
+  static finishRestore() { restoring = undefined; }
 
   static async open(pin: InstancePin) {
     await ensureOffscreen();
@@ -53,7 +80,13 @@ export class BrowserChannel {
     return await chrome.runtime.sendMessage({ to: 'avibe-offscreen', command: { type: 'list' } } satisfies OffscreenRequest) ?? [];
   }
 
-  static adopt(id: string) { return new BrowserChannel(id); }
+  static adopt(id: string) {
+    const channel = new BrowserChannel(id);
+    const events = restoring?.get(id) ?? [];
+    restoring?.delete(id);
+    for (const event of events) channel.dispatch(event);
+    return channel.stopped ? undefined : channel;
+  }
 
   listen(receive: (frame: Frame) => void, closed: () => void) {
     this.receive = receive;
@@ -90,7 +123,7 @@ export class BrowserChannel {
     this.stopped = true;
     this.opening?.reject(new ChannelError(code));
     this.pending?.reject(new ChannelError(code));
-    chrome.runtime.onMessage.removeListener(this.onMessage);
+    channels.delete(this.id);
     void this.command({ type: 'close' }).catch(() => {});
     this.disconnected?.();
   }
@@ -100,10 +133,8 @@ export class BrowserChannel {
     if (accepted !== true) throw new ChannelError('connection_closed');
   }
 
-  private onMessage = (message: OffscreenEvent, sender: chrome.runtime.MessageSender) => {
-    if (message?.to !== 'avibe-background' || message.channelId !== this.id || sender.id !== chrome.runtime.id ||
-        sender.url !== chrome.runtime.getURL(offscreenPage)) return;
-    const { event } = message;
+  private dispatch(event: ChannelEvent) {
+    if (this.stopped) return;
     if (event.type === 'open') this.opening?.resolve();
     else if (event.type === 'closed') this.close(event.code);
     else {
@@ -114,5 +145,5 @@ export class BrowserChannel {
       else if (this.buffered.length < 8) this.buffered.push(frame);
       else this.close('receive_queue_full');
     }
-  };
+  }
 }

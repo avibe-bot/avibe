@@ -78,8 +78,29 @@ try {
   await expect.poll(async () => (await control()).connections, { timeout: 20_000 }).toBe(1);
   await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
   console.log('Signed manifest, Noise handshake, and authenticated link passed');
-  async function accept() {
-    await control({ create: true });
+  async function stopBackground() {
+    const session = await browser.newCDPSession(page);
+    try {
+      const active = (await session.send('Target.getTargets')).targetInfos.find(
+        (target) => target.type === 'service_worker' && target.url === worker.url(),
+      );
+      assert.ok(active, 'The extension service worker was not running');
+      assert.equal((await session.send('Target.closeTarget', { targetId: active.targetId })).success, true);
+      await expect.poll(async () => (await session.send('Target.getTargets')).targetInfos.some(
+        ({ targetId }) => targetId === active.targetId,
+      )).toBe(false);
+    } finally { await session.detach(); }
+  }
+  async function duringRestore(action) {
+    await control({ pause_manifest: true });
+    await stopBackground();
+    try {
+      await control(action);
+      await expect.poll(async () => (await control()).manifest_waiting).toBe(true);
+    } finally { await control({ release_manifest: true }); }
+  }
+  async function accept(create = true) {
+    if (create) await control({ create: true });
     const handover = popup.getByRole('button', { name: 'Hand over this tab' }).first();
     await expect(handover).toBeVisible({ timeout: 12_000 });
     await expect(handover).toBeEnabled();
@@ -102,6 +123,18 @@ try {
   async function snapshot(hold) {
     return control({ snapshot: hold });
   }
+  const startupStream = (await control()).gets;
+  await duringRestore({ create: true });
+  await popup.reload();
+  await accept(false);
+  await duringRestore({ end_active: true });
+  await popup.reload();
+  await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
+  assert.equal((await control()).gets, startupStream, 'Service worker suspension must keep the existing instance stream');
+  const endedPopup = popup.waitForEvent('close');
+  await popup.getByRole('button', { name: 'Done', exact: true }).click();
+  await endedPopup;
+  popup = await openPopup();
   const firstHold = await accept();
   if (evidence) await popup.screenshot({ path: join(evidence, 'encrypted-handover.png') });
   if (snapshotMode === '1') {
@@ -159,6 +192,7 @@ try {
   assert.ok(admitted.every((request) => request.origin === extensionOrigin && !request.cookie && !request.authorization && !request.query));
   const result = { reconnectMs, streamGets: final.gets, admittedPosts: final.posts, silenceMs: final.silence_ms,
     previousHoldEnded: true, activeHolds: final.active.length, deniedOriginAndCredentials: true,
+    offerAndEndedSurvivedBackgroundRestore: true,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
   console.log(JSON.stringify(result));
   if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests }, null, 2) + '\n');

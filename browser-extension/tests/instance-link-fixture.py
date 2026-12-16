@@ -1,5 +1,6 @@
 """Run the avibe instance channel against the Chromium extension on loopback TLS."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -63,6 +64,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     live_stream = None
     silence_started = None
     silence_ended = None
+    manifest_gate = None
+    manifest_waiting = False
     evidence_path = os.environ.get("AVIBE_LINK_FIXTURE_EVIDENCE")
     control = secrets.token_urlsafe(32)
     state = account_socket
@@ -88,7 +91,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         claims = state.claims
 
         async def fixture(request):
-            nonlocal origin, stalled_stream, silence_started
+            nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting
             params = request.query_params
             path = request.url.path
             if path == "/fixture/control":
@@ -99,6 +102,17 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     origin = action["origin"]
                     assert re.fullmatch(r"chrome-extension://[a-p]{32}", origin)
                     monkeypatch.setenv(EXTENSION_ORIGINS_ENV, origin)
+                if action.get("pause_manifest"):
+                    assert manifest_gate is None
+                    manifest_gate = asyncio.Event()
+                if action.get("release_manifest"):
+                    assert manifest_gate is not None
+                    manifest_gate.set()
+                    manifest_gate = None
+                if action.get("end_active"):
+                    conn, = state.service._by_device.values()
+                    assert conn.hold is not None
+                    await state.service.take_back(conn.id, conn.hold.id, "taken_back")
                 if action.get("create"):
                     device_id, = state.service._by_device
                     return JSONResponse(await state.service.create(caller, device_id))
@@ -120,7 +134,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     "connections": len(state.service._by_device), "gets": stream_gets, "posts": posts,
                     "active": [connection.hold.id for connection in state.service._by_device.values() if connection.hold],
                     "ended": [event.reason for event in state.service.holds._ended.values()],
-                    "requests": requests,
+                    "requests": requests, "manifest_waiting": manifest_waiting,
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })
             if path == "/fixture/seed":
@@ -162,6 +176,12 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     "relationship": "owner", "available": True, "browser_linkable": True,
                 }]})
             if path == PREFIX + "/manifest":
+                if manifest_gate is not None:
+                    manifest_waiting = True
+                    try:
+                        await asyncio.wait_for(manifest_gate.wait(), 8)
+                    finally:
+                        manifest_waiting = False
                 now = int(time.time())
                 fields = {"v": 1, "iss": account_origin, "aud": CID, "sub": ACCOUNT["id"], "iat": now, "exp": now + 300,
                           "instances": [{"instance_id": claims["instance_id"], "origin": instance_origin,

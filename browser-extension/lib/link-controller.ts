@@ -47,12 +47,15 @@ export class LinkController {
   }
 
   start() {
+    BrowserChannel.beginRestore();
     void this.enqueue(async () => {
-      await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
-      this.saved = (await chrome.storage.local.get<{ avibeBrowserAccount?: SavedAccount }>('avibeBrowserAccount')).avibeBrowserAccount ?? blank();
-      await chrome.alarms.create(refreshAlarm, { periodInMinutes: 0.5 });
-      await this.refresh(false);
-      await this.restore();
+      try {
+        await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+        this.saved = (await chrome.storage.local.get<{ avibeBrowserAccount?: SavedAccount }>('avibeBrowserAccount')).avibeBrowserAccount ?? blank();
+        await chrome.alarms.create(refreshAlarm, { periodInMinutes: 0.5 });
+        await this.refresh(false);
+        await this.restore();
+      } finally { BrowserChannel.finishRestore(); }
       await this.refresh();
     }).catch(() => this.changed());
     chrome.alarms.onAlarm.addListener(({ name }) => {
@@ -102,6 +105,7 @@ export class LinkController {
     const saved = await chrome.storage.session.get<{ encryptedHandover?: Handover }>('encryptedHandover');
     for (const item of await BrowserChannel.existing()) {
       const channel = BrowserChannel.adopt(item.channelId);
+      if (!channel) continue;
       const current = this.pins.get(item.pin.id);
       const link = Object.hasOwn(this.saved.links, item.pin.id) && this.saved.links[item.pin.id];
       if (!current || !matchesPin(current, item.pin) || !link || link.bindingId !== current.bindingId || this.live.has(current.id)) {
