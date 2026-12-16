@@ -1,8 +1,9 @@
 name: desktop-cache-maintenance
 
 # The package workflow is the only writer of release caches. After a successful
-# master warm-up this workflow keeps only the newest entry for each target and
-# removes the old desktop-shell namespace, whose PR writers are now disabled.
+# master warm-up this workflow keeps only the configured newest entries for each
+# target and removes the old desktop-shell namespace, whose PR writers are now
+# disabled.
 # A failed push/schedule warm-up is retried once through workflow_dispatch so a
 # lost runner does not leave the Intel signal absent until the next nightly run.
 # Neither maintenance job is on the release path: a release still rebuilds on
@@ -104,9 +105,11 @@ jobs:
       - name: Retain only current release cache entries
         env:
           GH_TOKEN: ${{ github.token }}
-          # Budget for the 7-entry master release cache set (~1,397 MB prior
-          # 6 entries + Windows Cua Driver security-test dependency cache),
-          # 20% of GitHub's 10 GB repository cache limit.
+          # Budget for the master release cache set (newest 3 per ~11-12 MB
+          # prepared Cua Driver target, newest 2 for the ~275 MB Windows Cua
+          # Driver security-test Rust cache, newest 1 per ~365 MB desktop Rust
+          # target: ~1,764 MB worst case), 20% of GitHub's 10 GB repository
+          # cache limit.
           RELEASE_CACHE_BUDGET: "2000000000"
         shell: bash
         run: |
@@ -122,15 +125,22 @@ jobs:
           }
 
           # A changed lockfile, toolchain, SDK, target, or Cua source creates a
-          # new key. Keep the newest entry for each target and remove the old
-          # one only after the package workflow has saved the replacement.
+          # new key. Keep the newest N entries for each prefix and remove older
+          # ones only after the package workflow has saved the replacement:
+          # retaining 3 tiny prepared Cua Driver binaries and 2 Windows test
+          # caches keeps an in-flight RC and coexisting Windows runner images
+          # warm without exceeding RELEASE_CACHE_BUDGET.
           keep_newest_for_prefix() {
-            local prefix="$1" kept=false id key size
+            local prefix="$1" keep_count="${2:-1}" kept=0 id key size
+            [[ "$keep_count" =~ ^[1-9][0-9]*$ ]] || {
+              echo "Refusing invalid keep_count for $prefix: $keep_count" >&2
+              exit 1
+            }
             while IFS=$'\t' read -r id key size; do
               [ -n "$id" ] || continue
-              if [ "$kept" = false ]; then
-                kept=true
-                echo "Keeping $key (${size} bytes)"
+              if (( kept < keep_count )); then
+                kept=$((kept + 1))
+                echo "Keeping $key (${size} bytes) [${kept}/${keep_count}]"
               else
                 echo "Deleting superseded $key (${size} bytes)"
                 delete_cache "$id"
@@ -145,12 +155,15 @@ jobs:
           for prefix in \
             cua-driver-aarch64-apple-darwin- \
             cua-driver-x86_64-apple-darwin- \
-            cua-driver-x86_64-pc-windows-msvc- \
-            cua-driver-test-target-x86_64-pc-windows-msvc- \
+            cua-driver-x86_64-pc-windows-msvc-; do
+            keep_newest_for_prefix "$prefix" 3
+          done
+          keep_newest_for_prefix "cua-driver-test-target-x86_64-pc-windows-msvc-" 2
+          for prefix in \
             macOS-aarch64-apple-darwin-desktop-package- \
             macOS-x86_64-apple-darwin-desktop-package- \
             Windows-x86_64-pc-windows-msvc-desktop-package-; do
-            keep_newest_for_prefix "$prefix"
+            keep_newest_for_prefix "$prefix" 1
           done
 
           # desktop-shell used to save a large cache for every PR. It is now
