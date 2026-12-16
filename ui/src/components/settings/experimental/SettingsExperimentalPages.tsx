@@ -529,7 +529,7 @@ export const HookRow: React.FC<{ file: string; hook: SourceFilterHook; onOpen: (
         </span>
       )}
       {blockText && (
-        <span className="min-w-0 truncate text-[11.5px] leading-relaxed text-muted" title={blockText}>
+        <span className="line-clamp-3 min-w-0 break-words text-[11.5px] leading-relaxed text-muted" title={blockText}>
           {blockText}
         </span>
       )}

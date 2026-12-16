@@ -86,7 +86,7 @@ const withBlocks: SourceFilterStatus = {
       last_block: {
         tool: 'web_search',
         at: new Date(DESIGN_NOW - 12 * 60_000).toISOString(),
-        reason: '命中屏蔽域名列表，已拦截本次外部搜索请求（规则 #3）',
+        reason: '命中屏蔽域名列表（规则 #3）：当前查询包含未授权的内部竞品文档域名，且未命中白名单豁免条件，已按本地策略拦截本次外部搜索请求，请在脚本配置中核对允许访问的来源后再试',
       },
     },
     after_search: { found: true, last_failure: null, last_block: null },
@@ -97,7 +97,7 @@ const withBlocks: SourceFilterStatus = {
       last_block: {
         tool: 'web_fetch',
         at: new Date(DESIGN_NOW - 45 * 60_000).toISOString(),
-        reason: '页面包含未授权的内网文档片段',
+        reason: '页面含未授权内网片段',
       },
     },
     after_read: {
@@ -158,7 +158,7 @@ const designFrames = frames([
     name: 'desktop-blocks',
   },
   {
-    ...page('phone', withBlocks, '手机 · 实验性 › 信息茧房 · 脚本卡片：最近一次拦截（有原因、无原因、同时失败、无记录）', 1660),
+    ...page('phone', withBlocks, '手机 · 实验性 › 信息茧房 · 脚本卡片：最近一次拦截（有原因、无原因、同时失败、无记录）', 1720),
     name: 'phone-blocks',
   },
 ]);

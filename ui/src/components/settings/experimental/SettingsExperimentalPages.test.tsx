@@ -419,7 +419,7 @@ describe.each([
     failureSuffix: '那次调用已拦下',
   },
 ])('HookRow latest block line ($lng)', ({ lng, foundBadge, lastFailedBadge, prefix, colon, failureSuffix }) => {
-  it('renders latest block with reason on one truncated line with full text in title, without turning the card red', async () => {
+  it('renders latest block with reason wrapped up to 3 lines with full text in title, without turning the card red', async () => {
     const reason = 'blocked domain policy violation for external research query';
     const { container } = await renderHookRow(lng, {
       found: true,
@@ -432,12 +432,14 @@ describe.each([
     expect(within(row as HTMLElement).getByText(foundBadge)).toBeTruthy();
     expect(within(row as HTMLElement).queryByText(lastFailedBadge)).toBeNull();
 
-    const line = container.querySelector('span.truncate.text-muted') as HTMLSpanElement | null;
+    const line = container.querySelector('[data-hook="after_fetch.py"] > span.text-muted') as HTMLSpanElement | null;
     expect(line).not.toBeNull();
     expect(line!.textContent).toMatch(new RegExp(`^${prefix}.+ · web_fetch${colon}${reason}$`));
     expect(line!.textContent).not.toContain('2026-12-16T10:15:00Z');
     expect(line!.getAttribute('title')).toBe(line!.textContent);
-    expect(line!.className).toContain('truncate');
+    expect(line!.className).toContain('line-clamp-3');
+    expect(line!.className).toContain('break-words');
+    expect(line!.className).not.toContain('truncate');
     expect(line!.className).toContain('text-[11.5px]');
   });
 
@@ -450,7 +452,7 @@ describe.each([
 
     const row = container.querySelector('[data-hook="after_bash.py"]')!;
     expect(row.className).not.toContain('bg-destructive');
-    const line = container.querySelector('span.truncate.text-muted') as HTMLSpanElement | null;
+    const line = container.querySelector('[data-hook="after_bash.py"] > span.text-muted') as HTMLSpanElement | null;
     expect(line).not.toBeNull();
     expect(line!.textContent).toMatch(new RegExp(`^${prefix}.+ · bash$`));
     expect(line!.textContent).not.toContain(colon);
