@@ -15,18 +15,43 @@ export const CHANNEL_SCOPE_FIELDS = [
 
 export const USER_SCOPE_FIELDS = ['display_name', 'enabled', 'show_message_types', 'custom_cwd'] as const;
 
+export interface ScopeRoutingSettings {
+  agent_name?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  opencode_agent?: string | null;
+  claude_agent?: string | null;
+  codex_agent?: string | null;
+  antigravity_agent?: string | null;
+  bot_handle?: string | null;
+}
+
+export interface ScopeSettingsSnapshot {
+  routing?: ScopeRoutingSettings | null;
+  expected_agent_name?: string | null;
+  expected_bot_handle?: string | null;
+  bot_available?: boolean;
+}
+
 type Routing = Record<string, string | null | undefined>;
 
 export interface ScopeSettingsChange {
   changes: Record<string, unknown>;
   /** The Agent the edited view's routing was based on; sent with any routing change. */
   expected_agent_name?: string | null;
+  /** The Bot handle the edited view's routing was based on; sent with any routing change. */
+  expected_bot_handle?: string | null;
 }
 
 const same = (left: unknown, right: unknown) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
 
+const expectedBinding = (
+  fromRouting: string | null | undefined,
+  fromSnapshot: string | null | undefined,
+): string | null => (fromRouting !== undefined ? fromRouting ?? null : fromSnapshot ?? null);
+
 /** The fields `next` changes on `base`, or null when it changes nothing. */
-export function scopeSettingsChange<Row extends { routing?: object | null }>(
+export function scopeSettingsChange<Row extends ScopeSettingsSnapshot>(
   base: Row,
   next: Row,
   fields: readonly string[],
@@ -46,7 +71,8 @@ export function scopeSettingsChange<Row extends { routing?: object | null }>(
   const result: ScopeSettingsChange = { changes };
   if (Object.keys(routing).length) {
     changes.routing = routing;
-    result.expected_agent_name = before.agent_name ?? null;
+    result.expected_agent_name = expectedBinding(before.agent_name, base.expected_agent_name);
+    result.expected_bot_handle = expectedBinding(before.bot_handle, base.expected_bot_handle);
   }
   return Object.keys(changes).length ? result : null;
 }
