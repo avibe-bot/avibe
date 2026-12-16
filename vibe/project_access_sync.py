@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import ssl
 import threading
 import time
 from typing import Any, Mapping
@@ -29,6 +30,35 @@ _WORKER_STARTED = False
 
 class ProjectAccessSyncError(RuntimeError):
     pass
+
+
+def _transient_cause(error: BaseException | None) -> BaseException | None:
+    # Requests and urllib3 wrap socket errors, sometimes as the last argument.
+    seen = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        if isinstance(error, (requests.Timeout, TimeoutError, ConnectionResetError, ssl.SSLEOFError, EOFError)):
+            return error
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__ or (error.args[-1] if error.args else None)
+    return None
+
+
+class _PollAdapter(requests.adapters.HTTPAdapter):
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        # Retry only before a response arrives, never while reading its body or sending an ACK.
+        try:
+            return super().send(request, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if request.method not in ("GET", "PUT") or error.response is not None or _transient_cause(error) is None:
+                raise
+        time.sleep(0.25)
+        return super().send(request, **kwargs)
+
+
+# _SYNC_LOCK serializes the poller's use of this connection pool.
+_SESSION = requests.Session()
+_SESSION.mount("https://", _PollAdapter())
+_SESSION.mount("http://", _PollAdapter())
 
 
 def _metadata_revision(value: Any) -> int:
@@ -85,7 +115,7 @@ def _request_json(
     timeout: float = 20.0,
 ) -> dict[str, Any]:
     try:
-        response = requests.request(
+        response = _SESSION.request(
             method,
             url,
             json=dict(payload) if payload is not None else None,
@@ -100,6 +130,9 @@ def _request_json(
         )
     except requests.RequestException as error:
         raise ProjectAccessSyncError("project_access_sync_unreachable") from error
+    finally:
+        # Reuse connections, not server-supplied cookies, across requests.
+        _SESSION.cookies.clear()
     if 300 <= response.status_code < 400:
         raise ProjectAccessSyncError("project_access_sync_redirect_blocked")
     try:
@@ -252,6 +285,12 @@ def _worker_loop(initial_config: V2Config | None) -> None:
         try:
             result = sync_project_access_once(config)
             delay = int(result.get("poll_after_seconds") or DEFAULT_POLL_SECONDS)
+        except ProjectAccessSyncError as error:
+            cause = _transient_cause(error.__cause__) or error
+            logger.warning(
+                "Project access sync failed: %s: %.200s", type(cause).__name__, " ".join(str(cause).splitlines())
+            )
+            delay = DEFAULT_POLL_SECONDS
         except Exception:
             logger.warning("Project access sync failed", exc_info=True)
             delay = DEFAULT_POLL_SECONDS

@@ -1110,10 +1110,10 @@
       "hubOwned": "Manage {backend} authentication in Model Hub.",
       "opencodeMixedSettings": "OpenCode has conflicting settings for this provider. Save the Base URL and API key together.",
       "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new Base URL and API key together.",
-      "opencodeCleanupFailed": "OpenCode saved the new settings but could not confirm removal of the previous login. Check the provider before retrying.",
+      "opencodeCleanupFailed": "New settings saved. Removal of the previous OpenCode login not confirmed. Check the provider before retrying.",
       "opencodeDisabled": "OpenCode is disabled in your settings.",
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
-      "opencodeDisconnectUnconfirmed": "OpenCode could not confirm that the saved login was removed. Check the provider and try again.",
+      "opencodeDisconnectUnconfirmed": "OpenCode login removal not confirmed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
@@ -1346,6 +1346,7 @@
     "backendUpgrade": "This Codex backend belongs to an older Avibe desktop Runtime and cannot be updated in place. Reopen the current desktop app to install it privately."
   },
   "cliHealth": {
+    "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
     "installReadbackFailed": "The installer finished, but the selected CLI is missing or cannot run. Installation was not verified; repair it and try again.",
     "repairUnavailable": "Avibe could not safely identify a supported repair source for {backend}. Reinstall it with its original installer or select the correct CLI path; no installation was changed.",
     "repairPathConflict": "Another OpenCode command is still visible in the repair environment. Repair was not started. Remove the conflicting PATH entry or reinstall OpenCode with its original installer."
@@ -1353,6 +1354,8 @@
   "agentInstall": {
     "installFailed": "Could not install {backend}.",
     "upgradeFailed": "Could not upgrade {backend}.",
+    "opencodeMajorUpgradeBusy": "OpenCode is running an active task. Wait for it to finish, then upgrade to 2.x again.",
+    "opencodeMajorUpgradeUnavailable": "Could not reach the running Avibe service to coordinate the OpenCode 2.x upgrade. Try again in a moment.",
     "hint": {
       "npmLeftoverDirectory": "npm left a temporary folder behind from an earlier interrupted update: {path}. Delete that folder, then try again.",
       "permissionDenied": "The installer is not allowed to write to {path}. Make sure your user account can write to that folder, then try again.",
@@ -1442,8 +1445,8 @@
       "upstream_error": "The provider returned an error."
     },
     "sourceFilter": {
-      "blocked": "Blocked by the information cocoon: {reason}",
-      "blockedNoReason": "Blocked by the information cocoon.",
+      "blocked": "This result is unavailable.",
+      "blockedNoReason": "This result is unavailable.",
       "rewriteReason": {
         "timeout": "timed out",
         "refused": "model refused",
@@ -1451,10 +1454,10 @@
         "unavailable": "model unavailable",
         "request_failed": "request failed"
       },
-      "rewriteFailed": "Information cocoon: the rewrite did not finish ({reason}); the original result was withheld.",
-      "failed": "The information cocoon script {hook} failed, so this call was blocked: {reason}.",
-      "refused": "The arguments the information cocoon wrote were refused ({code}).",
-      "interrupted": "The information cocoon result was interrupted. The original output was withheld; the command was not run again."
+      "rewriteFailed": "This result is unavailable.",
+      "failed": "This result is unavailable.",
+      "refused": "This call could not be run.",
+      "interrupted": "The output of this command is unavailable. The command was not run again."
     },
     "hostedTools": {
       "noExecutor": {

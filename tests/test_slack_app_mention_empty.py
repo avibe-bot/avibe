@@ -59,6 +59,23 @@ class SlackAppMentionEmptyTests(unittest.IsolatedAsyncioTestCase):
         )
         slack.sessions.mark_thread_active.assert_called_once_with("U123", "C123", "1710000000.000700")
 
+    async def test_app_mention_keeps_bind_codes_out_of_logs(self):
+        slack = SlackBot(SlackConfig(bot_token="xoxb-test"))
+        bind, message = AsyncMock(), AsyncMock()
+        slack.register_callbacks(on_command={"bind": bind}, on_message=message)
+        slack._get_bot_user_id = AsyncMock(return_value="U_BOT")
+        slack._extract_shared_message_content = AsyncMock(return_value=None)
+        code = "vr-TEST123456"
+        with self.assertLogs("modules.im.slack", level="INFO") as logs:
+            for ts, text in enumerate((f"/bind {code}", code), 1):
+                await slack._handle_event({"event": {
+                    "type": "app_mention", "channel": "C123", "user": "U123",
+                    "text": f"<@U_BOT> {text}", "ts": str(ts),
+                }})
+        self.assertEqual(bind.await_args.args[1], code)
+        self.assertEqual(message.await_args.args[1], f"<@U_BOT> {code}")
+        self.assertNotIn(code, "\n".join(logs.output))
+
     async def test_app_mention_normalized_user_text_retains_shared_content(self):
         slack = SlackBot(SlackConfig(bot_token="xoxb-test"))
         received = {}

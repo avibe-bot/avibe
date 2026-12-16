@@ -182,13 +182,43 @@ def verify_archive(path, target, source, run_id, attempt, external=None):
         return manifest
 
 
-def prepare(tag, source, run_id, attempt, output):
-    version = identity(tag, source)
-    require(attempt > 0 and str(run_id).isdigit() and int(run_id) > 0, "invalid run/attempt")
-    require(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() == source,
-            "checkout must equal immutable release source")
-    gh = backstop.GitHubApi(REPO, os.environ.get("GH_TOKEN", ""))
+def require_master_dispatch():
+    require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_REF") == "refs/heads/master",
+            "sidecar release requires a master workflow dispatch")
+
+
+def checkout_source_inputs(gh, source):
+    require_master_dispatch()
+    revision = os.environ.get("GITHUB_SHA", "")
+    require(re.fullmatch(r"[0-9a-f]{40}", source), "source must be a full lowercase commit SHA")
+    require(re.fullmatch(r"[0-9a-f]{40}", revision)
+            and subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() == revision,
+            "trusted checkout must match the master dispatch revision")
+    # A later live master could include commits that were NOT ancestors at dispatch.
+    if source != revision:
+        comparison = gh.get(f"compare/{source}...{revision}", query={"per_page": 1})
+        require(comparison.get("status") == "ahead" and (comparison.get("merge_base_commit") or {}).get("sha") == source,
+                "source must be an ancestor of the master dispatch revision")
     backstop._require_on_master(gh, source)
+    if source == revision:
+        return
+    # Keep HEAD and every executable at the trusted revision. Check out only the
+    # data read by identity(), verify_archive() and the notice policy composer.
+    paths = ("direct-transport/Cargo.toml", "direct-transport/Cargo.lock", "direct-transport/rust-toolchain.toml",
+             "direct-transport/license-policy-overlay.json", "packaging/iroh-apple/license-sources.json")
+    if subprocess.run(["git", "cat-file", "-e", f"{source}^{{commit}}"], cwd=ROOT, capture_output=True).returncode:
+        subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", source], cwd=ROOT, check=True)
+    subprocess.run(["git", "restore", "--source", source, "--worktree", "--", *paths], cwd=ROOT, check=True)
+    require(all((ROOT / path).is_file() and (ROOT / path).resolve() == ROOT / path for path in paths),
+            "missing or linked release input")
+
+
+def prepare(tag, source, run_id, attempt, output):
+    require(attempt > 0 and str(run_id).isdigit() and int(run_id) > 0, "invalid run/attempt")
+    gh = backstop.GitHubApi(REPO, os.environ.get("GH_TOKEN", ""))
+    checkout_source_inputs(gh, source)
+    version = identity(tag, source)
     full = backstop.prove_backstop_sha(gh, source_sha=source)
     run = qualified_run(source, run_id, attempt)
     require(not output.exists(), "output must not already exist")
@@ -313,9 +343,8 @@ def publish(tag, source, directory, confirmation):
     record = json.loads((directory / RECORD).read_text())
     expected = f"publish {tag} {source} {record['qualification_run_id']}/{record['qualification_attempt']}"
     require(confirmation == expected, "exact publication confirmation required")
-    require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            and os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_REF") == "refs/heads/master"
-            and os.environ.get("GITHUB_SHA") == source, "publication is only allowed from exact-source master workflow dispatch")
+    require_master_dispatch()
+    require(record.get("source_sha") == source, "publication must match the prepared source")
     # Reconstruct the complete packet from authenticated, exact-attempt artifacts;
     # no caller-supplied candidate file or fixture can authorize its own hashes.
     with tempfile.TemporaryDirectory(prefix="sidecar-reprove-") as temp:

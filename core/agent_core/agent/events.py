@@ -83,6 +83,8 @@ class ToolStarted:
     name: str
     preview: str
     job_id: Optional[str] = None
+    started_at: Optional[str] = None
+    started_at_committed: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ class ToolFinished:
     event_id: str
     is_error: bool
     watch_id: Optional[str] = None
+    display_facts_committed: bool = False
 
 
 @dataclass(frozen=True)

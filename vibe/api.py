@@ -82,6 +82,7 @@ from vibe.desktop_backends import (
     DesktopBackendError,
     desktop_backend_toolchain,
     install_desktop_backend,
+    private_opencode_version,
     is_desktop_backend_path,
 )
 from vibe.desktop_runtime import is_private_desktop_runtime_path
@@ -7710,7 +7711,7 @@ def get_settings(platform: Optional[str] = None, *, user_context: Any = None) ->
     target_platform = platform or _current_platform()
     if target_platform == "discord":
         _migrate_discord_guild_scope_from_config(store)
-    payload = _settings_to_payload(store, platform=target_platform)
+    payload = _settings_to_payload(store, platform=target_platform, user_context=user_context)
     payload["agent_catalog"] = get_vibe_agents(
         include_archived=True,
         user_context=user_context,
@@ -7748,7 +7749,7 @@ def save_settings(payload: dict, *, user_context: Any = None) -> dict:
             guilds, default_enabled = _guild_scope_update_from_settings_payload(store, platform, payload)
             store.set_guilds_for_platform(platform, guilds, default_enabled=default_enabled)
         store.save(user_context=user_context)
-        return _settings_to_payload(store, platform=platform)
+        return _settings_to_payload(store, platform=platform, user_context=user_context)
 
 
 def save_thread_settings(payload: dict, *, user_context: Any = None) -> dict:
@@ -9031,7 +9032,11 @@ def _agent_binding_expectation(settings: ChannelSettings | UserSettings) -> Opti
     return expected_agent_name
 
 
-def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
+def _settings_to_payload(store: SettingsStore, platform: str, *, user_context: Any) -> dict:
+    from collections.abc import Mapping
+
+    from vibe.authorization import AuthorizationContext, context_from_session_payload
+
     payload: dict = {
         "channels": {},
         "threads": {},
@@ -9064,6 +9069,11 @@ def _settings_to_payload(store: SettingsStore, platform: str) -> dict:
         *payload["channels"].values(), *payload["users"].values(),
         *(row for topics in payload["threads"].values() for row in topics.values()),
     ])
+    # Match the bind-code routes without defaulting a missing context to local Owner.
+    if isinstance(user_context, Mapping):
+        user_context = context_from_session_payload(user_context)
+    if not isinstance(user_context, AuthorizationContext) or not user_context.can_manage_access_members:
+        return payload
     for bc in store.settings.bind_codes:
         payload["bind_codes"].append(
             {
@@ -10692,7 +10702,72 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         return None
 
 
-def start_agent_install_job(name: str) -> dict:
+def _is_opencode_major_upgrade_request(name: str, upgrade: dict | None) -> bool:
+    return (
+        name == "opencode"
+        and isinstance(upgrade, dict)
+        and isinstance(upgrade.get("from"), str)
+        and isinstance(upgrade.get("to"), str)
+        and upgrade["from"].startswith("1.")
+        and upgrade["to"].startswith("2.")
+    )
+
+
+def _run_opencode_major_upgrade_via_controller(upgrade: dict) -> tuple[dict, bool]:
+    """Coordinate a manual OpenCode 1.x -> 2.x upgrade through the running controller."""
+    from vibe import internal_client, runtime
+
+    lang = _configured_backend_language()
+    try:
+        response = internal_client.run_opencode_major_upgrade_sync(
+            upgrade,
+            timeout=float(_AGENT_INSTALL_POLL_TIMEOUT_SECONDS),
+        )
+    except internal_client.InternalServerUnavailable:
+        if not runtime.service_process_running():
+            return install_agent("opencode", upgrade=upgrade), False
+        return {
+            "ok": False,
+            "code": "controller_unavailable",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+    except internal_client.InternalServerTimeout:
+        return {
+            "ok": False,
+            "code": "controller_timeout",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+            "output": None,
+        }, False
+
+    status_code = response.get("status_code")
+    body = response.get("body") if isinstance(response.get("body"), dict) else {}
+    if status_code == 200 and isinstance(body.get("result"), dict):
+        return body["result"], bool(body.get("refreshed"))
+    if status_code == 409 or body.get("code") == "backend_busy":
+        return {
+            "ok": False,
+            "code": "backend_busy",
+            "message": backend_t("agentInstall.opencodeMajorUpgradeBusy", lang),
+            "output": None,
+        }, False
+    error_code = str(body.get("code") or body.get("error") or "controller_error")
+    raw_detail = body.get("message") or body.get("error") or error_code
+    logger.warning(
+        "OpenCode major upgrade controller call failed: status=%s code=%s detail=%s",
+        status_code,
+        error_code,
+        raw_detail,
+    )
+    return {
+        "ok": False,
+        "code": error_code,
+        "message": backend_t("agentInstall.opencodeMajorUpgradeUnavailable", lang),
+        "output": None,
+    }, False
+
+
+def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
     """Start backend CLI install/upgrade in a background job.
 
     The UI request path must not run package-manager subprocesses directly:
@@ -10731,7 +10806,12 @@ def start_agent_install_job(name: str) -> dict:
         try:
             refresh_supported = supports_runtime_refresh(name)
             runtime_before = _agent_runtime_fingerprint(name) if refresh_supported else None
-            result = install_agent(name)
+            if _is_opencode_major_upgrade_request(name, upgrade):
+                assert isinstance(upgrade, dict)
+                result, coordinated_refresh = _run_opencode_major_upgrade_via_controller(upgrade)
+            else:
+                coordinated_refresh = False
+                result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
             verified = result.get("detection")
             if result.get("ok") and (not isinstance(verified, dict) or verified.get("status") != "ok"
                                      or not verified.get("version") or verified.get("path") != result.get("path")):
@@ -10739,21 +10819,25 @@ def start_agent_install_job(name: str) -> dict:
                           "message": backend_t("cliHealth.installReadbackFailed", _configured_backend_language())}
             if result.get("ok") and refresh_supported:
                 try:
-                    runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
-                    if runtime_before is None or runtime_before != runtime_after:
-                        result["restart"] = restart_backend(
-                            name,
-                            metadata={"reason": "agent_install_job", "source": "ui_api"},
-                        )
+                    if coordinated_refresh:
+                        result["restart"] = {"ok": True}
+                        record_backend_apply_receipt(name, result["restart"])
                     else:
-                        logger.info(
-                            "Skipping %s backend refresh after install: effective CLI runtime unchanged",
-                            name,
-                        )
-                        result["restart"] = {
-                            "ok": True,
-                            "skipped": True,
-                        }
+                        runtime_after = _agent_runtime_fingerprint(name, result.get("detection"))
+                        if runtime_before is None or runtime_before != runtime_after:
+                            result["restart"] = restart_backend(
+                                name,
+                                metadata={"reason": "agent_install_job", "source": "ui_api"},
+                            )
+                        else:
+                            logger.info(
+                                "Skipping %s backend refresh after install: effective CLI runtime unchanged",
+                                name,
+                            )
+                            result["restart"] = {
+                                "ok": True,
+                                "skipped": True,
+                            }
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Backend refresh after %s install job failed: %s",
@@ -11032,7 +11116,7 @@ def _run_desktop_backend_install(name: str, truncate_output, *, version: str | N
     }
 
 
-def install_agent(name: str, *, version: str | None = None) -> dict:
+def install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool, one install per backend at a time.
 
     Settings runs this in the UI process and backend auto-update in the
@@ -11056,6 +11140,8 @@ def install_agent(name: str, *, version: str | None = None) -> dict:
             "path": None,
         }
     try:
+        if name == "opencode":
+            return _install_agent(name, version=version, upgrade=upgrade, restore=restore)
         return _install_agent(name, version=version)
     finally:
         lock.release()
@@ -11077,6 +11163,8 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         return _cli_repair_refusal(name)
     command_env = _command_env_for(selected)
     if source.kind == "npm":
+        if name == "opencode" and version and version[0] != ("1" if source.package == "opencode-ai" else "2"):
+            return _cli_repair_refusal(name)
         npm = resolve_cli_path("npm")
         if not npm:
             return _cli_repair_refusal(name)
@@ -11102,7 +11190,11 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         # Check before network activity, then in the actual non-login bootstrap
         # shell. No startup hook/imported function can restore the old PATH.
         consumer = [bash, "--noprofile", "--norc", "-s", "--", "--no-modify-path"]
-        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
+        if not version:
+            return _cli_repair_refusal(name)
+        consumer.extend(["--version", version])
+        url = "https://opencode.ai/v2/install" if version.startswith("2.") else "https://opencode.ai/install"
+        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), url])
         # Prefix the guard to the streamed script rather than sourcing a pipe
         # through /dev/stdin (macOS bash may see an empty source before data arrives).
         script = "set -euo pipefail; " + guard + "{ printf '%s\\n' " + shlex.quote(guard) + "; " + download + "; } | " + shlex.join(consumer)
@@ -11135,7 +11227,9 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     else:
         return _cli_repair_refusal(name)
-    return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env, expected_path=source.destination)
+    expected = version or ("1" if source.package == "opencode-ai" else "2")
+    return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env,
+                                expected_path=source.destination, expected_version=expected if name == "opencode" else None)
 
 
 def _native_vendor_install_target(name: str) -> str | None:
@@ -11143,7 +11237,17 @@ def _native_vendor_install_target(name: str) -> str | None:
     return str(target) if target is not None else None
 
 
-def _install_agent(name: str, *, version: str | None = None) -> dict:
+_OPENCODE_VERSION_RE = re.compile(r"[12]\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+
+
+def _opencode_supports_pinned_update(selected: str) -> bool:
+    if is_desktop_backend_path(selected):
+        return True
+    source = identify_repair_source("opencode", selected)
+    return bool(source and source.kind in {"npm", "native"})
+
+
+def _install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool.
 
     Existing installations keep their install method and their selected
@@ -11211,6 +11315,53 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             return existing_path
         return None
 
+    health = None
+    major_upgrade = False
+    if name == "opencode":
+        # Check the selected launcher under the install lock, including private
+        # generations. A background pin alone never authorizes a major change.
+        if existing_path is None and configured_path == name and is_desktop_managed_runtime():
+            if upgrade is not None or version or restore:
+                return _cli_repair_refusal(name)
+            return _run_desktop_backend_install(name, _truncate_output)
+        health = detect_cli(configured_path, name)
+        current = health.get("version")
+        if upgrade is not None:
+            if not isinstance(upgrade, dict) or not current or upgrade.get("from") != current:
+                return _cli_repair_refusal(name)
+            version = upgrade.get("to")
+            if not version:
+                return _cli_repair_refusal(name)
+        if version is not None and (not isinstance(version, str) or not _OPENCODE_VERSION_RE.fullmatch(version)):
+            return _cli_repair_refusal(name)
+        if current:
+            if not current.startswith(("1.", "2.")) or restore:
+                return _cli_repair_refusal(name)
+            if version:
+                major_upgrade = upgrade is not None and current.startswith("1.") and version.startswith("2.")
+                if not _compare_versions(current, version) or (version[0] != current[0] and not major_upgrade):
+                    return _cli_repair_refusal(name)
+        elif health["status"] == "missing" and configured_path == name and not restore:
+            if version or os.path.lexists(_native_vendor_install_target(name)):
+                return _cli_repair_refusal(name)
+        elif health["status"] == "unknown":
+            return _cli_repair_refusal(name)
+
+        private = _owned_path(is_desktop_backend_path)
+        if private:
+            if not current:
+                current = private_opencode_version(private)
+                if not current or (version and version[0] != current[0]):
+                    return _cli_repair_refusal(name)
+            if not version:
+                version = current
+        elif not current and (health["status"] != "missing" or configured_path != name or restore):
+            selected = health["path"] or (_native_vendor_install_target(name) if configured_path == name else configured_path)
+            source = identify_repair_source(name, selected)
+            if not source or source.kind == "brew" or (source.kind == "native" and not (restore and version)):
+                return _cli_repair_refusal(name)
+            return _repair_broken_cli(name, selected, _truncate_output, version=version)
+
     desktop_version_kw = {"version": version} if version is not None else {}
     if _owned_path(is_desktop_backend_path) is not None:
         return _run_desktop_backend_install(name, _truncate_output, **desktop_version_kw)
@@ -11232,7 +11383,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
     # repair planner can discover a non-executable user installation.
     if existing_path is None and is_desktop_managed_runtime():
         return _run_desktop_backend_install(name, _truncate_output, **desktop_version_kw)
-    health = detect_cli(configured_path, name)
+    health = health or detect_cli(configured_path, name)
     default_cli = default_cli_for_backend(name) or name
     if health["status"] in {"broken", "unknown"} or (
         health["status"] == "missing" and configured_path not in {name, default_cli}
@@ -11243,6 +11394,8 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
     existing_path = health["path"]
     if existing_path:
         readback_validator = None
+        expected_opencode_version: str | None = None
+        require_newer_than: str | None = None
         if name == "codex":
             brew_path = resolve_cli_path("brew")
             homebrew_target = _homebrew_codex_target(brew_path, existing_path) if brew_path else None
@@ -11254,11 +11407,41 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             cmd = [existing_path, "update"]
             command_env = None
         elif name == "opencode":
-            # ``opencode upgrade`` auto-detects the install method; we
-            # don't pass ``--method`` so the user's bootstrap choice
-            # wins (curl on our Dockerfile, brew/npm/bun on user machines).
             cmd = [existing_path, "upgrade"]
-            command_env = None
+            if major_upgrade:
+                cmd.append("--major")
+            elif version:
+                cmd.append(version)
+            command_env = _command_env_for(existing_path)
+            source = identify_repair_source(name, existing_path)
+            pinned_source = bool(source and source.kind in {"npm", "native"})
+            if upgrade is None and version and not pinned_source:
+                return {
+                    "ok": False,
+                    "code": "pinned_version_unsupported",
+                    "message": backend_t(
+                        "cliHealth.repairUnavailable",
+                        _configured_backend_language(),
+                        backend=display_name_for_backend(name),
+                    ),
+                    "output": None,
+                }
+            if source and source.kind == "npm":
+                command_env["npm_config_prefix"] = str(source.prefix)
+                cmd.extend(["--method", "npm"])
+            elif source and source.kind == "native":
+                cmd.extend(["--method", "curl"])
+                if major_upgrade:
+                    command_env["VERSION"] = version
+            if major_upgrade:
+                expected_opencode_version = version if (source and source.kind == "native") else "2"
+                require_newer_than = None
+            elif version and upgrade is not None and not pinned_source:
+                expected_opencode_version = version[0]
+                require_newer_than = current
+            else:
+                expected_opencode_version = version
+                require_newer_than = None
         elif name == "codex":
             upgrade = _codex_upgrade_command(existing_path, version=version)
             if isinstance(upgrade, dict):
@@ -11284,6 +11467,8 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
                 expected_path=declared_target or existing_path,
                 preserve_selected_path=existing_path if declared_target else None,
                 readback_validator=readback_validator,
+                expected_version=expected_opencode_version if name == "opencode" else None,
+                require_newer_than=require_newer_than if name == "opencode" else None,
             )
 
     # A damaged private toolchain must fail closed. Falling through here would
@@ -11309,7 +11494,9 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             if error:
                 return {"ok": False, "message": error, "output": None}
         # Use pipefail to ensure curl failures are detected
-        cmd = _curl_installer_command("https://opencode.ai/install", "bash")
+        cmd = _curl_installer_command("https://opencode.ai/v2/install", "bash -s -- --no-modify-path")
+        command_env = native_bootstrap_env(_command_env_for(None))
+        command_env.pop("VERSION", None)
         expected_path = _native_vendor_install_target(name)
     elif name == "claude":
         # Claude Code: platform-specific installer
@@ -11376,7 +11563,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
 
     return _run_install_command(
         name, cmd, _truncate_output, mode="install", env=command_env,
-        expected_path=expected_path,
+        expected_path=expected_path, expected_version="2" if name == "opencode" else None,
     )
 
 
@@ -11547,6 +11734,8 @@ def _run_install_command(
     expected_path: str | None = None,
     preserve_selected_path: str | None = None,
     readback_validator: Callable[[str], bool] | None = None,
+    expected_version: str | None = None,
+    require_newer_than: str | None = None,
 ) -> dict:
     """Shared subprocess + post-success bookkeeping for install / upgrade.
 
@@ -11605,6 +11794,23 @@ def _run_install_command(
             if is_native_cli_backend(name):
                 health = detect_cli(selected, name) if selected else CliHealth(False, None, "missing", reason="not_found").payload()
             installed_path = health["path"] if health is not None else selected
+            observed = (health or {}).get("version") or ""
+            version_ok = not expected_version or (
+                observed == expected_version if "." in expected_version else observed.startswith(expected_version + ".")
+            )
+            if version_ok and require_newer_than:
+                version_ok = _compare_versions(require_newer_than, observed)
+            if health is not None and health["status"] == "ok" and not version_ok:
+                expected_label = expected_version if "." in expected_version else f"{expected_version}.x"
+                return {
+                    "ok": False,
+                    "code": "version_mismatch",
+                    "message": backend_t("cliHealth.versionMismatch", _configured_backend_language(),
+                                         expected=expected_label, actual=observed),
+                    "path": installed_path,
+                    "output": output,
+                    "detection": health,
+                }
             if health is not None and health["status"] != "ok":
                 return {
                     **({"install_failure": "enospc"} if installer_no_space(raw_output) else {}),
@@ -11640,7 +11846,7 @@ def _run_install_command(
 
             return {
                 "ok": True,
-                "message": f"{name} {mode}d successfully" if mode == "install" else f"{name} upgraded successfully",
+                "message": f"{name} installed successfully" if mode == "install" else f"{name} upgraded successfully",
                 "path": installed_path,
                 "output": output,
                 "detection": health,
@@ -15174,7 +15380,7 @@ def _fetch_github_latest_release_version(repo: str, *, user_agent: str = _BACKEN
 
 def _fetch_latest_version(name: str) -> str | None:
     """Best-effort upstream lookup. Returns ``None`` on any failure."""
-    probe = latest_probe_for_backend(name)
+    probe = ("npm", "opencode-ai") if name == "opencode-v1" else latest_probe_for_backend(name)
     if not probe:
         return None
     kind, ident = probe
@@ -15196,8 +15402,33 @@ def _fetch_latest_version(name: str) -> str | None:
     return raw.lstrip("v").strip() or None
 
 
+def opencode_auto_update_target(runtime: dict) -> str | None:
+    """Choose a release independently of the manual major upgrade offer."""
+    current = runtime.get("current_version")
+    if runtime.get("status") == "broken":
+        selected = runtime.get("resolved_path")
+        if not selected:
+            return None
+        if is_desktop_backend_path(selected):
+            return private_opencode_version(selected)
+        source = identify_repair_source("opencode", selected)
+        if not source or source.kind != "npm":
+            return None
+        return _cached_latest("opencode-v1" if source.package == "opencode-ai" else "opencode")
+    if not current or not current.startswith(("1.", "2.")):
+        return None
+    selected = runtime.get("resolved_path")
+    if selected and not _opencode_supports_pinned_update(selected):
+        return None
+    latest = _cached_latest("opencode-v1") if current.startswith("1.") else runtime.get("latest_version")
+    if latest and latest.startswith(current[0] + ".") and _compare_versions(current, latest):
+        return latest
+    return None
+
+
 def _cached_latest(name: str) -> str | None:
-    return latest_version_cache.cached_latest(name, lambda: _fetch_latest_version(name))
+    key = "opencode-v2" if name == "opencode" else name
+    return latest_version_cache.cached_latest(key, lambda: _fetch_latest_version(name))
 
 
 def _is_comparable_version(value: str | None) -> bool:

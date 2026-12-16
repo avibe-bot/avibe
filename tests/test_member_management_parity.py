@@ -942,6 +942,44 @@ def test_unauthenticated_remote_management_is_denied(management_http):
     assert response.status_code in {401, 403}
 
 
+@pytest.mark.parametrize("role", ["member", "owner"])
+def test_settings_bind_codes_require_instance_owner(management_http, role):
+    """PERMISSIONS-013: read and save replies keep the same access-administration boundary."""
+    record = {
+        "code": "fixture-code", "type": "expiring", "created_at": "2026-01-01",
+        "expires_at": "2099-01-01", "is_active": True, "used_by": ["telegram::prior"],
+    }
+    store = SettingsStore.get_instance()
+    store.settings.bind_codes = [BindCode(**record)]
+    store.save()
+    request = management_http(role, organization_role="owner" if role == "member" else "member")
+    read = request("GET", "/api/settings?platform=telegram")
+    bulk = request("POST", "/api/settings", payload={"platform": "telegram", "channels": {"chat": {}}})
+    single = request("PATCH", "/api/settings/scope", payload={
+        "platform": "telegram", "scope": "channel", "id": "chat", "changes": {"require_mention": True},
+    })
+    for response in (read, bulk):
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["bind_codes"] == ([record] if role == "owner" else [])
+        if role != "owner":
+            assert record["code"] not in json.dumps(response.get_json())
+    assert single.status_code == 200, single.get_json()
+    assert single.get_json()["settings"]["require_mention"] is True
+    assert record["code"] not in json.dumps(single.get_json())
+
+    owner = management_http("owner")
+    assert owner("GET", "/api/bind-codes").get_json()["bind_codes"] == [record]
+    assert owner("GET", "/api/setup/first-bind-code").get_json()["code"] == record["code"]
+
+
+def test_settings_without_explicit_context_omit_bind_codes(management_http):
+    store = SettingsStore.get_instance()
+    store.settings.bind_codes = [BindCode("fixture-code", "one_time", "2026-01-01")]
+    store.save()
+    assert api.get_settings("telegram")["bind_codes"] == []
+    assert api.save_settings({"platform": "telegram"})["bind_codes"] == []
+
+
 def test_member_channel_and_dm_preferences_preserve_access_state(management_http):
     """PERMISSIONS-013: Instance Member manages settings while preserving access administration."""
 

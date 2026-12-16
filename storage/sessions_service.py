@@ -4,7 +4,11 @@ import json
 import logging
 import re
 import secrets
+import threading
 import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from threading import RLock
@@ -363,6 +367,13 @@ def _session_db_bootstrap_identity(db_path: Path) -> tuple[Path, int, int, float
     return (resolved, st.st_dev, st.st_ino, getattr(st, "st_birthtime", None))
 
 
+@dataclass
+class _BulkPublishTarget:
+    callback: Callable[[SessionState], None]
+    handled: bool = False
+    published: bool = False
+
+
 class SQLiteSessionsService:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -415,16 +426,37 @@ class SQLiteSessionsService:
         self._external_write_epoch = 0
         self._bulk_seen_epoch: int | None = None
         self._lookup_seen_epoch: int | None = None
+        self._bulk_load_generation = 0
+        self._bulk_acknowledged_generation = 0
+        self._bulk_publish_local = threading.local()
 
     def close(self) -> None:
         with self._probe_lock:
             probe, self._probe = self._probe, None
             self._bulk_seen_epoch = None
             self._lookup_seen_epoch = None
+            self._bulk_acknowledged_generation = self._bulk_load_generation
         if probe is not None:
             probe.close()
         if self._owns_engine:
             self.engine.dispose()
+
+    @contextmanager
+    def _bulk_publish_target(
+        self, callback: Callable[[SessionState], None]
+    ) -> Iterator[_BulkPublishTarget]:
+        target = _BulkPublishTarget(callback=callback)
+        previous = getattr(self._bulk_publish_local, "target", None)
+        self._bulk_publish_local.target = target
+        try:
+            yield target
+        finally:
+            self._bulk_publish_local.target = previous
+
+    def mark_bulk_state_stale(self) -> None:
+        """Reset the bulk invalidation cursor so the next maybe_reload() retries."""
+        with self._probe_lock:
+            self._bulk_seen_epoch = None
 
     def _poll_external_write_epoch_locked(self) -> int:
         if self._probe is None:
@@ -1790,9 +1822,14 @@ class SQLiteSessionsService:
         return deleted
 
     def load_state(self) -> SessionState:
+        target: _BulkPublishTarget | None = getattr(self._bulk_publish_local, "target", None)
+        if target is not None:
+            self._bulk_publish_local.target = None
         with self._probe_lock:
-            epoch = self._poll_external_write_epoch_locked()
+            pre_read_epoch = self._poll_external_write_epoch_locked()
             probe = self._probe
+            self._bulk_load_generation += 1
+            load_generation = self._bulk_load_generation
         with self.engine.connect() as conn:
             state = SessionState(
                 session_mappings=self._load_session_mappings(conn),
@@ -1802,10 +1839,17 @@ class SQLiteSessionsService:
                 last_activity=self._load_last_activity(conn),
             )
         with self._probe_lock:
-            if self._probe is probe and (
-                self._bulk_seen_epoch is None or self._bulk_seen_epoch < epoch
+            if target is not None:
+                target.handled = True
+            if (
+                self._probe is probe
+                and load_generation > self._bulk_acknowledged_generation
             ):
-                self._bulk_seen_epoch = epoch
+                if target is not None:
+                    target.callback(state)
+                    target.published = True
+                self._bulk_acknowledged_generation = load_generation
+                self._bulk_seen_epoch = pre_read_epoch
         return state
 
     def processed_message_exists(

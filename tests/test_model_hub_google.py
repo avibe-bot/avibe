@@ -78,18 +78,18 @@ async def _server(handler):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "target,supports_reasoning,level",
+    "target,supports_reasoning,expected_efforts,expected_aliases,level",
     [
-        ("models/gemini-4-neon", True, "high"),
-        ("models/gemini-4-hydrogen", True, "high"),
-        ("models/gemini-4-carbon", True, "high"),
-        ("models/gemini-4-neon", None, None),
+        ("models/gemini-4-neon", True, ["low", "high", "xhigh"], None, "xhigh"),
+        ("models/gemini-4-hydrogen", True, ["low", "high", "xhigh"], None, "xhigh"),
+        ("models/gemini-4-carbon", True, ["low", "high"], {"xhigh": "high"}, "high"),
+        ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, None),
     ],
 )
 async def test_public_key_inherited_effort_survives_projection_and_launch(
-    tmp_path, monkeypatch, target, supports_reasoning, level, engine, session,
+    tmp_path, monkeypatch, target, supports_reasoning, expected_efforts, expected_aliases, level, engine, session,
 ):
-    """Hide the duplicate without rewriting the inherited effort or enabling a new wire control."""
+    """Offer distinct xhigh on Neon/Hydrogen and deduplicate equivalent xhigh on Carbon without mutating saved intent."""
     from core.handlers.message_handler import MessageHandler
     from modules.agents.vibey.models import registry_providers
     from tests.test_message_handler_typing import _StubController
@@ -114,8 +114,8 @@ async def test_public_key_inherited_effort_survives_projection_and_launch(
     try:
         async with loopback_engine(tmp_path, service, respond):
             [entry] = _hub_route_menu(service.get_agent_sources("vibey"))
-            assert entry["reasoning_efforts"] == ["low", "high"]
-            assert entry["effort_aliases"] == {"xhigh": "high"}
+            assert entry["reasoning_efforts"] == expected_efforts
+            assert entry.get("effort_aliases") == expected_aliases
             owner = _StubController(platform="avibe", ack_mode="reaction", typing_result=True)
             owner.model_hub_service = service
             effort = await MessageHandler(owner)._inherited_effort_for_model("vibey", model.id, "xhigh")
@@ -481,23 +481,22 @@ async def test_google_observation_uses_paginated_credential_witness_without_infe
         else:
             assert observed.outcome == ObservationOutcome.OBSERVED
             assert [model.id for model in observed.models] == ["gemini-first", "gemini-second"]
-        models = await probe_models(vendor="custom", protocol="google", base_url=base, secret="synthetic-key")
-        assert [model.id for model in models] == ["gemini-first", "gemini-second"]
-        # A Gemini Source keeps the names Google lists, as its OpenAI-compatible listing always named them, so a
-        # Source moved to this protocol keeps every saved route and session.
-        models = await probe_models(vendor="gemini", protocol="google", base_url=base, secret="synthetic-key")
-        assert [model.id for model in models] == ["models/gemini-first", "models/gemini-second"]
+        for vendor in ("custom", "gemini"):
+            models = await probe_models(vendor=vendor, protocol="google", base_url=base, secret="synthetic-key")
+            assert [model.id for model in models] == ["gemini-first", "gemini-second"]
     assert all(method == "GET" for method, *_ in requests)
     assert all(query.keys() <= {"pageToken"} for _, _, query, _ in requests)
 
 
+@pytest.mark.parametrize("vendor", ["custom", "gemini"])
 @pytest.mark.parametrize("bad_page", [
+    b'{"models":[{"name":"models/"}]}',
     b'{}', b'{"models":[null]}', b'{"models":[{"name":"gemini-invalid"}]}',
     b'{"models":[{"name":"models/good","name":null}]}',
     b'{"models":[],"nextPageToken":42}',
     b'{"models":[],"nextPageToken":"repeat"}',
 ])
-async def test_google_discovery_never_publishes_partial_or_repeated_inventory(bad_page):
+async def test_google_discovery_never_publishes_partial_or_repeated_inventory(bad_page, vendor):
     """A bad continuation must not replace saved inventory with its first page."""
     calls = 0
 
@@ -510,7 +509,7 @@ async def test_google_discovery_never_publishes_partial_or_repeated_inventory(ba
 
     async with _server(handle) as root:
         with pytest.raises(EngineClientError):
-            await probe_models(vendor="custom", protocol="google", base_url=root, secret="synthetic-key")
+            await probe_models(vendor=vendor, protocol="google", base_url=root, secret="synthetic-key")
     assert calls == 2
 
 

@@ -116,6 +116,8 @@ def _arrange_auth_storage(request, _isolate_vibe_remote_home):
         request.getfixturevalue('_auth_released_enrollment')
     if 'phones' in request.fixturenames:
         request.getfixturevalue('phones')  # starts the isolated device-seed writer before the process guard
+    if '_ios_sign_in_fixture_result' in request.fixturenames:
+        request.getfixturevalue('_ios_sign_in_fixture_result')
 
 
 @pytest.fixture(autouse=True)
@@ -350,6 +352,53 @@ def test_android_onboarding_authenticates_before_opening_workbench(variant):
         assert final["grants"] == before["grants"] + 1
         assert final["callbacks"] == before["callbacks"] + 1
         assert final["factorPosts"] == before["factorPosts"] + (variant in {"mfa", "totp", "recovery"})
+
+
+@pytest.fixture
+def _ios_sign_in_fixture_result(tmp_path):
+    """Run the native scenario in a prebuilt simulator fixture before the process guard."""
+    import subprocess
+    from uuid import UUID
+
+    xctestrun = Path(os.environ["AVIBE_IOS_AUTH_SCENARIO_XCTESTRUN"]).resolve(strict=True)
+    simulator = str(UUID(os.environ["AVIBE_IOS_AUTH_SCENARIO_SIMULATOR"])).upper()
+    result = tmp_path / "ios-sign-in.xcresult"
+    methods = (
+        "testAcceptedCredentialsResumeWithOnlyOneSessionReadPerRetry",
+        "testBundledRecoveryRetryKeepsTheChallengeWhenProofNeverReachesTheStore",
+        "testReadbackRoutesOnlyTheBoundAccountsServerStage",
+    )
+    log = tmp_path / "xcodebuild.log"
+    with log.open("w") as output:
+        run = subprocess.run(
+            [
+                "xcodebuild", "test-without-building", "-xctestrun", str(xctestrun),
+                "-destination", f"platform=iOS Simulator,id={simulator}",
+                "-parallel-testing-enabled", "NO", "-testLanguage", "en",
+                "-resultBundlePath", str(result),
+                *(f"-only-testing:AvibeTests/MobileAuthTransportIntegrationTests/{method}" for method in methods),
+            ],
+            cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, timeout=600, check=False,
+        )
+    if run.returncode:
+        pytest.fail(f"The iOS sign-in fixture failed. See {log} and {result}")
+    summary = subprocess.run(
+        ["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(result), "--format", "json"],
+        cwd=ROOT, capture_output=True, text=True, timeout=30, check=True,
+    )
+    return json.loads(summary.stdout), len(methods)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin"
+    or not all(os.environ.get(key) for key in ("AVIBE_IOS_AUTH_SCENARIO_XCTESTRUN", "AVIBE_IOS_AUTH_SCENARIO_SIMULATOR")),
+    reason="needs the prebuilt iOS test bundle and an isolated simulator",
+)
+def test_ios_onboarding_resumes_the_bound_sign_in(_ios_sign_in_fixture_result):
+    """AUTH-SETUP-948: submit real fixture credentials and retry the same session through WebKit."""
+    summary, expected = _ios_sign_in_fixture_result
+    assert summary["result"] == "Passed"
+    assert summary["passedTests"] == summary["totalTestCount"] == expected
 
 
 def test_personal_claim_redirect_through_pairing_journal(claim_peer, owner_browser, service_adoptions):
@@ -5405,8 +5454,8 @@ def test_api_key_setup_does_not_schedule_a_model(
             "openai_chat": "/v1/chat/completions",
         }
         listing_path = "/v1beta/models" if protocol == "google" else "/v1/models"
-        # A Gemini Source keeps the names Google lists; any other Google Source the bare ids.
-        listed_id = "models/relay-model" if vendor == "gemini" else "relay-model"
+        # The Google REST collection is not part of a routing id, regardless of vendor.
+        listed_id = "relay-model"
 
         async def upstream(request):
             body = await request.json() if request.method == "POST" else None

@@ -255,8 +255,8 @@ class _Run:
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
-    # When each tool call started (monotonic), for a proxied hosted call's duration.
-    tool_started: dict[str, float] = field(default_factory=dict)
+    # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
+    tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
     # Images the run's hosted calls generated, as (path, label), attached to its final reply.
     hosted_images: list[tuple[str, str]] = field(default_factory=list)
 
@@ -1572,29 +1572,57 @@ class VibeyAgent(BaseAgent):
         elif isinstance(event, ToolStarted):
             if event.name == "reply":
                 return
-            run.tool_started[event.tool_call_id] = time.monotonic()
+            started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
+            run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)
+            await self._emit_tool_started(run, event)
             response_id = run.tool_responses.get(event.tool_call_id)
             if response_id:
-                await self.controller.message_dispatcher.publish_tool_projection(
-                    run.request.context, response_id, call_id=event.tool_call_id,
-                    facts={"started_at": datetime.now(timezone.utc).isoformat()}, unhosted_only=True,
+                response_msg = run.responses.get(response_id)
+                persist_start = (
+                    response_msg is not None
+                    and response_msg.stop_reason in ("error", "aborted")
+                    and not event.started_at_committed
                 )
-            await self._emit_tool_started(run, event)
+                if persist_start:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        facts={"started_at": started_iso}, unhosted_only=True,
+                    )
+                else:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        live_facts={"started_at": started_iso}, unhosted_only=True,
+                    )
         elif isinstance(event, ToolFinished):
-            if (call := run.tool_calls.get(event.tool_call_id)) is not None and call.name == "reply":
+            call = run.tool_calls.get(event.tool_call_id)
+            if call is not None and call.name == "reply":
                 return
             started = run.tool_started.pop(event.tool_call_id, None)
-            duration = int((time.monotonic() - started) * 1000) if started is not None else None
+            started_mono, started_iso = started if started is not None else (None, None)
+            duration = int((time.monotonic() - started_mono) * 1000) if started_mono is not None else None
             response_id = run.tool_responses.get(event.tool_call_id)
-            if response_id:
-                await self.controller.message_dispatcher.publish_tool_projection(
-                    run.request.context, response_id, call_id=event.tool_call_id,
-                    facts={"duration_ms": duration, "ended_at": datetime.now(timezone.utc).isoformat()}, publish=False,
-                )
-            await self._emit_proxy_hosted(run, event, duration=duration)
-            call = run.tool_calls.get(event.tool_call_id)
-            if response_id and (call is None or call.name not in HOSTED_RESULT_TOOLS):
-                await self.controller.message_dispatcher.publish_tool_projection(run.request.context, response_id, call_id=event.tool_call_id)
+            is_hosted = call is not None and call.name in HOSTED_RESULT_TOOLS
+            if event.display_facts_committed:
+                if is_hosted:
+                    await self._emit_proxy_hosted(run, event, duration=duration)
+                elif response_id:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                    )
+            else:
+                fallback_facts: dict[str, Any] = {
+                    "duration_ms": duration,
+                    "ended_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if started_iso is not None:
+                    fallback_facts["started_at"] = started_iso
+                if is_hosted:
+                    await self._emit_proxy_hosted(run, event, duration=duration, extra_facts=fallback_facts)
+                elif response_id:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        facts=fallback_facts, publish=True,
+                    )
         elif isinstance(event, AgentError):
             run.errors.append(event)
         elif isinstance(event, RunEnded):
@@ -2613,17 +2641,29 @@ class VibeyAgent(BaseAgent):
         for activity in activities:
             await self._emit_hosted(run, activity)
 
-    async def _emit_proxy_hosted(self, run: _Run, event: ToolFinished, *, duration: int | None = None) -> None:
+    async def _emit_proxy_hosted(
+        self,
+        run: _Run,
+        event: ToolFinished,
+        *,
+        duration: int | None = None,
+        extra_facts: dict[str, Any] | None = None,
+    ) -> None:
         """A proxied hosted call, once its result is committed: the record its executor returned."""
         call = run.tool_calls.get(event.tool_call_id)
         if call is None or call.name not in HOSTED_RESULT_TOOLS:
             return
+        response_id = run.tool_responses.get(call.id)
         try:
             result = await asyncio.to_thread(self._committed_tool_result, event.event_id)
         except Exception:
             logger.exception("Vibey could not read hosted result %s", event.event_id)
             result = None
         if result is None or result.hosted is None:
+            if response_id and extra_facts:
+                await self.controller.message_dispatcher.publish_tool_projection(
+                    run.request.context, response_id, call_id=call.id, facts=extra_facts, publish=False,
+                )
             # A hosted-named call that ended without a record (a plain error result):
             # it still shows, as the tool line its start would have drawn.
             await self._emit_tool_line(run, call.name, dict(call.arguments), call_id=call.id)
@@ -2633,16 +2673,19 @@ class VibeyAgent(BaseAgent):
             call, result.hosted, source_names=names.get, source_state=states.get if states is not None else None,
             duration_ms=duration,
         )
-        response_id = run.tool_responses.get(call.id)
         if response_id:
             source_ids = {
                 activity.source_id, activity.fallback_source_id,
                 *(attempt.source_id for attempt in activity.attempts or ()),
             } - {None}
-            await self.controller.message_dispatcher.publish_tool_projection(run.request.context, response_id, call_id=call.id, facts={
+            facts: dict[str, Any] = {
+                **(extra_facts or {}),
                 "source_names": {key: names[key] for key in source_ids if key in names},
                 "source_states": {key: states[key] for key in source_ids if key in states} if states is not None else None,
-            }, publish=False)
+            }
+            await self.controller.message_dispatcher.publish_tool_projection(
+                run.request.context, response_id, call_id=call.id, facts=facts, publish=False,
+            )
         await self._emit_hosted(run, activity)
 
     def _committed_tool_result(self, event_id: str) -> Optional[ToolResultMessage]:

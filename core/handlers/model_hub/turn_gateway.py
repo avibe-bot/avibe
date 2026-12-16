@@ -40,6 +40,7 @@ from .provenance import (
     ENGINE_DOWN_TURN_OUTCOME,
     GatewayTurnTerminalizer,
     HopOrigin,
+    PROVENANCE_WRITE_COALESCE_SECONDS,
     PreparedGatewayRouteConflict,
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     TurnOutcomeProjectionInput,
@@ -497,13 +498,16 @@ class ModelHubTurnGateway:
         # service clock gets deterministic usage days without a second injection.
         self._now = now or getattr(service, "now", None) or _gateway_utc_now
         self._resource_leak_records: deque[tuple[str, str | None]] = deque(maxlen=100)
-        self.correlation = correlation or TurnCorrelationRegistry(
-            getattr(
-                service,
-                "provenance",
-                BoundedProvenanceStore(paths.get_state_dir() / "model_hub_turn_provenance.json"),
-            )
-        )
+        if correlation is not None:
+            self.correlation = correlation
+        else:
+            provenance_store = getattr(service, "provenance", None)
+            if provenance_store is None:
+                provenance_store = BoundedProvenanceStore(
+                    paths.get_state_dir() / "model_hub_turn_provenance.json",
+                    coalesce_seconds=PROVENANCE_WRITE_COALESCE_SECONDS,
+                )
+            self.correlation = TurnCorrelationRegistry(provenance_store)
         self.usage = (
             usage
             or getattr(service, "usage", None)
@@ -809,6 +813,10 @@ class ModelHubTurnGateway:
                 "Model Hub usage metering left %d write(s) unfinished at shutdown",
                 unfinished,
             )
+        provenance_store = getattr(self.correlation, "store", None)
+        close_provenance = getattr(provenance_store, "close", None)
+        if callable(close_provenance):
+            await asyncio.to_thread(close_provenance)
 
     async def _ensure_started(self) -> None:
         if self._runner is not None:

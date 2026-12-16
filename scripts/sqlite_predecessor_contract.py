@@ -64,6 +64,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261213_0114',  # Covering index on session_turns for interrupted Vibey recovery; no required schema.
     '20261213_0115',  # Covering index on messages for unread_counts() scope aggregation; no required schema.
     '20261214_0117',  # Browser handovers belong to the optional browser connection.
+    '20261216_0120',  # Covering index on agent_runs for recall sessions parent_session_id lookup; no required schema.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

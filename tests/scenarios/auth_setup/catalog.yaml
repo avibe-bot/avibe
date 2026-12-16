@@ -1907,12 +1907,34 @@ scenarios:
       locally stored link, and reconnects after an account-service outage.
   - id: AUTH-SETUP-947
     name: Android onboarding recovers an established session and honors second factors before instance discovery
-    status: covered
+    status: partial
     kind: happy_path
     layer: scenario
     surface: mobile
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_android_onboarding_authenticates_before_opening_workbench
+    reason: >-
+      CI runs the bundled Android onboarding Vitest cases in supporting_tests; the
+      closed-loop scenario test above requires AVIBE_ANDROID_ACCOUNT_SCENARIO=1
+      against the isolated API 35 Android emulator fixture (android/README.md) and
+      skips on ordinary CI runners.
     supporting_tests:
       - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 offers Android the authenticator and recovery paths without a passkey action
       - ui/src/mobile/MobileOnboarding.test.tsx::AUTH-SETUP-947 gives Android passkey-only and enrollment accounts a way to continue
+  - id: AUTH-SETUP-948
+    name: iOS sign-in resumes the same account session after an accepted credential submission
+    status: partial
+    kind: recovery
+    layer: scenario
+    surface: mobile
+    backend: ios
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_ios_onboarding_resumes_the_bound_sign_in
+    reason: >-
+      The closed-loop scenario test above requires macOS with a prebuilt iOS test
+      bundle (AVIBE_IOS_AUTH_SCENARIO_XCTESTRUN) and an isolated iOS simulator
+      (AVIBE_IOS_AUTH_SCENARIO_SIMULATOR), so it skips on ordinary CI runners.
+    notes: >-
+      Run on macOS with AVIBE_IOS_AUTH_SCENARIO_XCTESTRUN pointing to the
+      Avibe build-for-testing product and AVIBE_IOS_AUTH_SCENARIO_SIMULATOR
+      set to the isolated simulator UUID. The loopback server records writes
+      and reads, and the bundled WebView exercises the real native bridge.
 next_priority: []

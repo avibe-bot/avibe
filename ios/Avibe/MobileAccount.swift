@@ -185,19 +185,28 @@ enum MobileSessionState: Equatable {
     }
 }
 
+struct MobileSignInEvidence: Equatable {
+    let accepted: Bool
+    let accountCreated: Bool
+    let weakPasswordReasons: [MobileWeakPasswordReason]?
+}
+
 struct MobileAccountError: Error, Equatable {
     let code: String
     let message: String
     let retryAfterSeconds: Int?
+    let signInEvidence: MobileSignInEvidence?
 
     init(
         code: String,
         message: String,
-        retryAfterSeconds: Int? = nil
+        retryAfterSeconds: Int? = nil,
+        signInEvidence: MobileSignInEvidence? = nil
     ) {
         self.code = code
         self.message = message
         self.retryAfterSeconds = retryAfterSeconds
+        self.signInEvidence = signInEvidence
     }
 
     var jsonObject: [String: Any] {
@@ -226,6 +235,18 @@ struct MobileAccountError: Error, Equatable {
     static let network = MobileAccountError(
         code: "network",
         message: "The control plane could not be reached."
+    )
+    static let resultUncertain = MobileAccountError(
+        code: "result_uncertain",
+        message: "The sign-in result could not be confirmed. Check the session again."
+    )
+    static let resumeAccountMismatch = MobileAccountError(
+        code: "resume_account_mismatch",
+        message: "Enter the email you used for this sign-in, then try again."
+    )
+    static let staleSession = MobileAccountError(
+        code: "stale_session",
+        message: "The result belongs to an older account session."
     )
     static let signedOut = MobileAccountError(
         code: "signed_out",
@@ -833,6 +854,30 @@ final class MobileSessionCoordinator {
     /// The email typed for the sign-in that now owes a second factor, shown
     /// when the backend's answer does not name the account.
     private var secondFactorEmail: String?
+    private var secondFactorRequirement: MobileSecondFactorRequirement?
+
+    private final class SignInAttempt {
+        let id: UUID
+        let generation: Int
+        let store: UUID
+        var email: String?
+        let formEmail: String?
+        let isSecondFactor: Bool
+        var evidence: MobileSignInEvidence?
+        var needsReconciliation = false
+        var accountID: String?
+
+        init(id: UUID, generation: Int, store: UUID, email: String?, isSecondFactor: Bool) {
+            self.id = id
+            self.generation = generation
+            self.store = store
+            self.email = email
+            self.formEmail = email
+            self.isSecondFactor = isSecondFactor
+        }
+    }
+
+    private var signInAttempt: SignInAttempt?
     private var generation = 0
     private var phase = Phase.ready
     /// The account page that currently owns the hidden account transport.
@@ -1075,6 +1120,9 @@ final class MobileSessionCoordinator {
             // Old internal account data may still be needed by push cleanup.
             return .signedOut
         }
+        if let attempt = signInAttempt, snapshot == nil {
+            return try await resumeSignIn(id: attempt.id, email: attempt.formEmail).state
+        }
         if let snapshot {
             guard keepsSelection else {
                 throw MobileAccountError.busy
@@ -1149,40 +1197,34 @@ final class MobileSessionCoordinator {
         }
     }
 
-    func verifyOTP(email: String, code: String) async throws -> MobileSessionState {
+    func verifyOTP(email: String, code: String, attemptID: UUID? = nil) async throws -> MobileSessionState {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidEmail(normalizedEmail), code.range(of: #"^\d{6}$"#, options: .regularExpression) != nil else {
             throw MobileAccountError.invalidRequest
         }
         return try await runExclusive {
-            let loginGeneration = self.beginAccountTransition(
-                clearSelection: true
-            )
+            let attempt = try await self.beginFirstFactor(id: attemptID, email: normalizedEmail)
+            let loginGeneration = self.generation
             do {
                 let verification = try await self.requireTransport().verifyOTP(
                     email: normalizedEmail,
                     code: code
                 )
                 try self.requireCurrentGeneration(loginGeneration)
+                attempt?.evidence = MobileSignInEvidence(
+                    accepted: true, accountCreated: verification.accountCreated, weakPasswordReasons: nil
+                )
+                try self.requireMatchingDiscovery(verification.discovery, attempt: attempt)
                 #if DEBUG
                 self.cookieProbeAfterSessionRead(verification.discovery, generation: loginGeneration)
                 #endif
-                // The code is spent by now: the guard cannot repeat this sign-in.
                 try await self.guardSignIn(verification.discovery, generation: loginGeneration)
-                try await self.settleKeptPush(
-                    for: verification.discovery, generation: loginGeneration
+                return try await self.adoptSignInDiscovery(
+                    verification.discovery, email: normalizedEmail, accountCreated: verification.accountCreated,
+                    generation: loginGeneration, isSecondFactor: false
                 )
-                self.clearStoredSelection()
-                self.signedOutStoreIsFresh = false
-                self.secondFactorEmail = normalizedEmail
-                if verification.accountCreated, case .signedIn = verification.discovery {
-                    self.accountCreatedGeneration = loginGeneration
-                }
-                return try self.state(for: verification.discovery)
             } catch {
-                if self.generation == loginGeneration {
-                    try await self.replaceWithFreshSignedOutStore(generation: loginGeneration)
-                }
+                try await self.handleFirstFactorFailure(error, attempt: attempt, generation: loginGeneration)
                 throw error
             }
         }
@@ -1387,68 +1429,208 @@ final class MobileSessionCoordinator {
     }
 
     /// Signs in with the account's avibe.bot password. The answer is the same
-    /// as `verifyOTP`'s, so it may owe the second factor. Every failed attempt
-    /// rotates to a fresh store; the session's `401` is the explicit
-    /// signed-out answer.
+    /// as `verifyOTP`'s, so it may owe the second factor.
     func signInWithPassword(
         email: String,
-        password: String
+        password: String,
+        attemptID: UUID? = nil
     ) async throws -> MobilePasswordSignInResult {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidEmail(normalizedEmail), !password.isEmpty else {
             throw MobileAccountError.invalidRequest
         }
         return try await runExclusive {
-            let loginGeneration = self.beginAccountTransition(
-                clearSelection: true
-            )
+            let attempt = try await self.beginFirstFactor(id: attemptID, email: normalizedEmail)
+            let loginGeneration = self.generation
             do {
                 var result = try await self.requireTransport().signInWithPassword(
                     email: normalizedEmail,
                     password: password
                 )
                 try self.requireCurrentGeneration(loginGeneration)
+                attempt?.evidence = MobileSignInEvidence(
+                    accepted: true, accountCreated: false, weakPasswordReasons: result.weakPasswordReasons
+                )
+                try self.requireMatchingDiscovery(result.discovery, attempt: attempt)
                 #if DEBUG
                 self.cookieProbeAfterSessionRead(result.discovery, generation: loginGeneration)
                 #endif
-                // The password is still in this call (nothing else keeps it), so the guard may
-                // repeat the sign-in once, on a transport bound to the current store.
                 if case .signedIn = result.discovery {
                     result = try await self.guardPasswordSignIn(
                         result, email: normalizedEmail, password: password, generation: loginGeneration
                     )
-                }
-                try await self.settleKeptPush(
-                    for: result.discovery, generation: loginGeneration
-                )
-                self.clearStoredSelection()
-                self.signedOutStoreIsFresh = false
-                self.secondFactorEmail = normalizedEmail
-                // Password sign-in only authenticates an existing account; it
-                // never sets `accountCreatedGeneration`.
-                return MobilePasswordSignInResult(
-                    state: try self.state(for: result.discovery),
-                    weakPasswordReasons: result.weakPasswordReasons
-                )
-            } catch {
-                guard self.generation == loginGeneration else {
-                    throw error
-                }
-                try await self.replaceWithFreshSignedOutStore(generation: loginGeneration)
-                if (error as? MobileAccountError)?.code
-                    == MobileAccountError.signedOut.code
-                {
-                    return MobilePasswordSignInResult(
-                        state: .signedOut,
-                        weakPasswordReasons: nil
+                    try self.requireMatchingDiscovery(result.discovery, attempt: attempt)
+                    attempt?.evidence = MobileSignInEvidence(
+                        accepted: true, accountCreated: false, weakPasswordReasons: result.weakPasswordReasons
                     )
+                }
+                let state = try await self.adoptSignInDiscovery(
+                    result.discovery, email: normalizedEmail, accountCreated: false,
+                    generation: loginGeneration, isSecondFactor: false
+                )
+                return MobilePasswordSignInResult(state: state, weakPasswordReasons: result.weakPasswordReasons)
+            } catch {
+                try await self.handleFirstFactorFailure(error, attempt: attempt, generation: loginGeneration)
+                if (error as? MobileAccountError)?.code == MobileAccountError.signedOut.code {
+                    return MobilePasswordSignInResult(state: .signedOut, weakPasswordReasons: nil)
                 }
                 throw error
             }
         }
     }
 
+    private func beginFirstFactor(id: UUID?, email: String) async throws -> SignInAttempt? {
+        if let id, signInAttempt?.id == id {
+            throw MobileAccountError.resultUncertain
+        }
+        // A new first factor must never reconcile against the previous account or challenge.
+        let replaceStore = signInAttempt != nil || (id != nil && !signedOutStoreIsFresh)
+        let loginGeneration = beginAccountTransition(clearSelection: true)
+        if replaceStore {
+            try await replaceWithFreshSignedOutStore(generation: loginGeneration)
+        }
+        guard let id else { return nil }
+        let attempt = SignInAttempt(
+            id: id, generation: loginGeneration, store: websiteDataStore.identifier,
+            email: email, isSecondFactor: false
+        )
+        signInAttempt = attempt
+        signedOutStoreIsFresh = false
+        return attempt
+    }
+
+    private func handleFirstFactorFailure(
+        _ error: Error, attempt: SignInAttempt?, generation: Int
+    ) async throws {
+        try requireCurrentGeneration(generation)
+        if let attempt, markUncertain(error, attempt: attempt) {
+            throw MobileAccountError.resultUncertain
+        }
+        try await replaceWithFreshSignedOutStore(generation: generation)
+    }
+
+    private func markUncertain(_ error: Error, attempt: SignInAttempt) -> Bool {
+        guard let error = error as? MobileAccountError else { return false }
+        if let evidence = error.signInEvidence {
+            attempt.evidence = evidence
+        }
+        guard error.code == MobileAccountError.network.code
+                || (error.code == MobileAccountError.signedOut.code && error.signInEvidence?.accepted == true)
+        else { return false }
+        attempt.needsReconciliation = true
+        return true
+    }
+
+    func resumeSignIn(id: UUID, email: String?) async throws -> MobilePasswordSignInResult {
+        try await runExclusive {
+            guard let attempt = self.signInAttempt, attempt.id == id else {
+                throw MobileAccountError.staleSession
+            }
+            try self.requireCurrentAttempt(attempt)
+            guard Self.sameEmail(email?.trimmingCharacters(in: .whitespacesAndNewlines), attempt.formEmail) else {
+                throw MobileAccountError.resumeAccountMismatch
+            }
+            let discovery: MobileSessionDiscovery?
+            do {
+                discovery = try await self.requireTransport().fetchSession()
+            } catch {
+                try self.requireCurrentAttempt(attempt)
+                attempt.needsReconciliation = true
+                throw MobileAccountError.resultUncertain
+            }
+            try self.requireCurrentAttempt(attempt)
+            guard let discovery else {
+                return try await self.endResumedSignIn(attempt)
+            }
+            if case .secondFactorRequired(let requirement) = discovery,
+               requirement.email == nil, !attempt.isSecondFactor, attempt.evidence?.accepted != true {
+                return try await self.endResumedSignIn(attempt)
+            }
+            try self.requireMatchingDiscovery(discovery, attempt: attempt)
+            do {
+                try await self.guardSignIn(discovery, generation: attempt.generation)
+            } catch {
+                try self.requireCurrentAttempt(attempt)
+                attempt.needsReconciliation = true
+                throw MobileAccountError.resultUncertain
+            }
+            let state = try await self.adoptSignInDiscovery(
+                discovery, email: attempt.email, accountCreated: attempt.evidence?.accountCreated == true,
+                generation: attempt.generation, isSecondFactor: attempt.isSecondFactor
+            )
+            attempt.needsReconciliation = false
+            return MobilePasswordSignInResult(state: state, weakPasswordReasons: attempt.evidence?.weakPasswordReasons)
+        }
+    }
+
+    private func requireCurrentAttempt(_ attempt: SignInAttempt) throws {
+        guard signInAttempt === attempt, generation == attempt.generation,
+              websiteDataStore.identifier == attempt.store else {
+            throw MobileAccountError.staleSession
+        }
+    }
+
+    private func endResumedSignIn(_ attempt: SignInAttempt) async throws -> MobilePasswordSignInResult {
+        let state: MobileSessionState
+        if attempt.isSecondFactor || snapshot != nil {
+            state = try await expireSignIn(generation: attempt.generation)
+        } else {
+            try await replaceWithFreshSignedOutStore(generation: attempt.generation)
+            state = .signedOut
+        }
+        return MobilePasswordSignInResult(state: state, weakPasswordReasons: nil)
+    }
+
+    private func requireMatchingDiscovery(_ discovery: MobileSessionDiscovery, attempt: SignInAttempt?) throws {
+        guard let attempt else { return }
+        // A second factor may start from an email-less challenge already read in this store.
+        // The challenge and proof stay on this generation, and the first named result binds it.
+        let discoveredEmail: String?
+        switch discovery {
+        case .signedIn(let fresh):
+            if let accountID = attempt.accountID, accountID != fresh.account.id {
+                throw MobileAccountError.resumeAccountMismatch
+            }
+            discoveredEmail = fresh.account.email
+        case .secondFactorRequired(let requirement):
+            discoveredEmail = requirement.email
+        }
+        if let discoveredEmail {
+            if let email = attempt.email, !Self.sameEmail(discoveredEmail, email) {
+                throw MobileAccountError.resumeAccountMismatch
+            }
+            attempt.email = discoveredEmail
+        }
+        if case .signedIn(let fresh) = discovery {
+            attempt.accountID = fresh.account.id
+        }
+    }
+
+    private static func sameEmail(_ left: String?, _ right: String?) -> Bool {
+        guard let left, let right else { return left == nil && right == nil }
+        return left.caseInsensitiveCompare(right) == .orderedSame
+    }
+
+    private func adoptSignInDiscovery(
+        _ discovery: MobileSessionDiscovery, email: String?, accountCreated: Bool,
+        generation: Int, isSecondFactor: Bool
+    ) async throws -> MobileSessionState {
+        try await settleKeptPush(for: discovery, generation: generation)
+        if !isSecondFactor, snapshot == nil { clearStoredSelection() }
+        if let email { secondFactorEmail = email }
+        signedOutStoreIsFresh = false
+        if accountCreated, case .signedIn = discovery {
+            accountCreatedGeneration = generation
+        } else {
+            accountCreatedGeneration = nil
+        }
+        return try state(for: discovery)
+    }
+
     func refresh() async throws -> MobileSessionState {
+        if let attempt = signInAttempt, snapshot == nil {
+            return try await resumeSignIn(id: attempt.id, email: attempt.formEmail).state
+        }
         let keepsRuntime = snapshot != nil
         return try await runExclusive(keepingSelection: keepsRuntime) {
             // Refresh is also called by native runtime consumers after the
@@ -1539,7 +1721,9 @@ final class MobileSessionCoordinator {
     /// first-factor session either way.
     func verifySecondFactor(
         method: MobileSecondFactorCodeMethod,
-        code: String
+        code: String,
+        attemptID: UUID? = nil,
+        email: String? = nil
     ) async throws -> MobileSessionState {
         let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines)
         switch method {
@@ -1554,12 +1738,25 @@ final class MobileSessionCoordinator {
         }
         return try await runExclusive {
             let requestGeneration = self.generation
-            return try await self.completeSecondFactor(
-                generation: requestGeneration
-            ) {
-                try await self.requireTransport().verifySecondFactor(
-                    .code(method, normalized)
+            var attempt: SignInAttempt?
+            if let id = attemptID {
+                if self.signInAttempt?.id == id { throw MobileAccountError.resultUncertain }
+                if self.signInAttempt?.needsReconciliation == true { throw MobileAccountError.resultUncertain }
+                guard let requirement = self.secondFactorRequirement, requirement.gate == .challenge else {
+                    throw MobileAccountError.secondFactorInvalid
+                }
+                guard Self.sameEmail(requirement.email, email?.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    throw MobileAccountError.resumeAccountMismatch
+                }
+                attempt = SignInAttempt(
+                    id: id, generation: requestGeneration, store: self.websiteDataStore.identifier,
+                    email: requirement.email, isSecondFactor: true
                 )
+                attempt?.accountID = self.signInAttempt?.accountID
+                self.signInAttempt = attempt
+            }
+            return try await self.completeSecondFactor(generation: requestGeneration, attempt: attempt) {
+                try await self.requireTransport().verifySecondFactor(.code(method, normalized))
             }
         }
     }
@@ -1664,6 +1861,10 @@ final class MobileSessionCoordinator {
     ) async throws -> MobileSessionState {
         try await runExclusive {
             let requestGeneration = self.generation
+            if self.signInAttempt?.needsReconciliation == true {
+                throw MobileAccountError.resultUncertain
+            }
+            self.signInAttempt = nil
             return try await self.completeSecondFactor(
                 generation: requestGeneration
             ) {
@@ -1922,35 +2123,42 @@ final class MobileSessionCoordinator {
 
     private func completeSecondFactor(
         generation requestGeneration: Int,
+        attempt: SignInAttempt? = nil,
         _ operation: () async throws -> MobileSessionDiscovery
     ) async throws -> MobileSessionState {
         do {
             let discovery = try await operation()
             try requireCurrentGeneration(requestGeneration)
-            // As a rejected code does, a failure here keeps the first-factor store.
+            try requireMatchingDiscovery(discovery, attempt: attempt)
             try await guardSignIn(discovery, generation: requestGeneration)
-            try await settleKeptPush(for: discovery, generation: requestGeneration)
-            signedOutStoreIsFresh = false
-            // Completing a second factor never creates an account; do not
-            // carry a new-account hint across it.
-            accountCreatedGeneration = nil
-            return try state(for: discovery)
-        } catch let error as MobileAccountError
-            where error.code == MobileAccountError.signedOut.code
-        {
-            // The first-factor session ended while it owed the second factor:
-            // an explicit signed-out answer, like a session read's `401`.
-            try requireCurrentGeneration(requestGeneration)
-            healthAuthorizationAvailable = false
-            onHealthAccountEvent(.signedOut(explicit: false))
-            try await preparePushLogout(
-                publishing: .signedOut, generation: requestGeneration,
-                reason: .sessionExpired
+            return try await adoptSignInDiscovery(
+                discovery, email: attempt?.email, accountCreated: false, generation: requestGeneration, isSecondFactor: true
             )
-            let transitionGeneration = beginAccountTransition(clearSelection: true)
-            try await replaceWithFreshSignedOutStore(generation: transitionGeneration)
-            return .signedOut
+        } catch {
+            try requireCurrentGeneration(requestGeneration)
+            if let attempt {
+                if markUncertain(error, attempt: attempt) || error as? MobileAccountError == .resumeAccountMismatch {
+                    attempt.needsReconciliation = true
+                    throw MobileAccountError.resultUncertain
+                }
+                signInAttempt = nil
+            }
+            if (error as? MobileAccountError)?.code == MobileAccountError.signedOut.code {
+                return try await expireSignIn(generation: requestGeneration)
+            }
+            throw error
         }
+    }
+
+    private func expireSignIn(generation requestGeneration: Int) async throws -> MobileSessionState {
+        healthAuthorizationAvailable = false
+        onHealthAccountEvent(.signedOut(explicit: false))
+        try await preparePushLogout(
+            publishing: .signedOut, generation: requestGeneration, reason: .sessionExpired
+        )
+        let transitionGeneration = beginAccountTransition(clearSelection: true)
+        try await replaceWithFreshSignedOutStore(generation: transitionGeneration)
+        return .signedOut
     }
 
     private func detachScheduleOwner(
@@ -2153,7 +2361,6 @@ final class MobileSessionCoordinator {
                     message: "Avibe can't read its saved alarm and reminder records on this iPhone. Update Avibe, then try again."
                 )
             }
-            secondFactorEmail = nil
             let nextState = state(for: fresh)
             sessionWasConfirmed()
             pushAccountID = fresh.account.id
@@ -2165,13 +2372,15 @@ final class MobileSessionCoordinator {
             healthAuthorizationAvailable = false
             onHealthAccountEvent(.authorizationUnavailable)
             snapshot = nil
-            return .twoFactorRequired(
-                requirement.withEmail(fallback: secondFactorEmail)
-            )
+            let boundRequirement = requirement.withEmail(fallback: secondFactorEmail)
+            secondFactorRequirement = boundRequirement
+            return .twoFactorRequired(boundRequirement)
         }
     }
 
     private func state(for snapshot: MobileSessionSnapshot) -> MobileSessionState {
+        secondFactorEmail = nil
+        secondFactorRequirement = nil
         guard
             let selection = storedSelection(),
             selection.accountID == snapshot.account.id,
@@ -2478,6 +2687,8 @@ final class MobileSessionCoordinator {
         clearSelection: Bool
     ) -> Int {
         generation += 1
+        signInAttempt = nil
+        secondFactorRequirement = nil
         verifiedPasskeyGeneration = nil
         // A sign-in window or sheet still open belongs to the generation that just ended.
         webAuthenticator.cancel()
@@ -2518,6 +2729,8 @@ final class MobileSessionCoordinator {
         let token = UUID()
         phase = .resetting(token)
         generation += 1
+        signInAttempt = nil
+        secondFactorRequirement = nil
         // A sign-in window or sheet still open belongs to the generation that just ended.
         webAuthenticator.cancel()
         appleAuthorizer.cancel()
@@ -2540,10 +2753,7 @@ final class MobileSessionCoordinator {
 
     private func requireCurrentGeneration(_ expected: Int) throws {
         guard generation == expected else {
-            throw MobileAccountError(
-                code: "stale_session",
-                message: "The result belongs to an older account session."
-            )
+            throw MobileAccountError.staleSession
         }
     }
 
@@ -2588,6 +2798,8 @@ final class MobileSessionCoordinator {
             }
         }
         releaseTransportPreservingSurfaceLease()
+        signInAttempt = nil
+        secondFactorRequirement = nil
         snapshot = nil
         secondFactorEmail = nil
         clearStoredSelection()

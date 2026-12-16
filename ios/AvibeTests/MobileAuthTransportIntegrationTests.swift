@@ -2239,6 +2239,224 @@ final class MobileAuthTransportIntegrationTests: XCTestCase {
         XCTAssertNil(cookie(named: "late_generation", in: newCookies))
     }
 
+    // AUTH-SETUP-948: all credential writes use the same read-only recovery path.
+    func testAcceptedCredentialsResumeWithOnlyOneSessionReadPerRetry() async throws {
+        for step in SignInRetryFixture.Step.allCases {
+            // A cold iOS launch can find a challenge that doesn't name its account.
+            let coldChallenge = step == .totp
+            let fixture = SignInRetryFixture(step: step, session: Self.sessionJSON, coldChallenge: coldChallenge)
+            let (coordinator, store) = try await makeSignInRetryCoordinator(fixture, coldChallenge: coldChallenge)
+            let attempt = UUID()
+            let formEmail = "alex@example.com"
+            if step.isSecondFactor, !coldChallenge {
+                let requirement = try await coordinator.verifyOTP(email: formEmail, code: "123456", attemptID: UUID())
+                guard case .twoFactorRequired = requirement else { return XCTFail("Expected the first factor to leave a challenge") }
+            }
+            let storeBefore = store.identifier
+            do {
+                switch step {
+                case .password:
+                    _ = try await coordinator.signInWithPassword(email: formEmail, password: "fixture-password", attemptID: attempt)
+                case .emailCode:
+                    _ = try await coordinator.verifyOTP(email: formEmail, code: "123456", attemptID: attempt)
+                case .totp, .recovery:
+                    _ = try await coordinator.verifySecondFactor(
+                        method: step == .totp ? .totp : .recovery, code: step == .totp ? "287082" : "fixture-recovery",
+                        attemptID: attempt, email: coldChallenge ? nil : formEmail
+                    )
+                }
+                XCTFail("Expected an uncertain \(step) result")
+            } catch let error as MobileAccountError {
+                XCTAssertEqual(error, .resultUncertain, "\(step)")
+            }
+            XCTAssertEqual(store.identifier, storeBefore, "\(step)")
+            XCTAssertNil(coordinator.currentAccount)
+            let beforeRetry = fixture.state.requests().count
+            do {
+                _ = try await coordinator.resumeSignIn(id: attempt, email: "other@example.com")
+                XCTFail("A changed form email cannot resume this attempt")
+            } catch let error as MobileAccountError {
+                XCTAssertEqual(error, .resumeAccountMismatch)
+            }
+            XCTAssertEqual(fixture.state.requests().count, beforeRetry)
+            if step == .password {
+                do {
+                    _ = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
+                    XCTFail("The second unavailable read should keep the attempt")
+                } catch let error as MobileAccountError {
+                    XCTAssertEqual(error, .resultUncertain)
+                }
+                XCTAssertNil(coordinator.currentAccount)
+                fixture.sessionEmail = "other@example.com"
+                do {
+                    _ = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
+                    XCTFail("A signed-in response from another account must not be published")
+                } catch let error as MobileAccountError {
+                    XCTAssertEqual(error, .resumeAccountMismatch)
+                }
+                XCTAssertNil(coordinator.currentAccount)
+                fixture.sessionEmail = formEmail
+            }
+            let recovered = try await coordinator.resumeSignIn(id: attempt, email: coldChallenge ? nil : "ALEX@example.com")
+            guard case .signedIn(let snapshot, _) = recovered.state else { return XCTFail("Expected to resume \(step)") }
+            XCTAssertEqual(snapshot.account.id, "account-1")
+            XCTAssertEqual(recovered.weakPasswordReasons, step == .password ? [.length] : nil)
+            XCTAssertEqual(store.identifier, storeBefore)
+            let retry = Array(fixture.state.requests().dropFirst(beforeRetry))
+            XCTAssertEqual(retry.count, step == .password ? 3 : 1)
+            XCTAssertTrue(retry.allSatisfy { $0.method == "GET" && $0.path == "/api/mobile/session" })
+            let writes: [String]
+            switch step {
+            case .password: writes = ["/auth/v1/token", "/auth/callback"]
+            case .emailCode: writes = ["/auth/v1/verify", "/auth/callback"]
+            case .totp: writes = ["/api/two-factor/verify"]
+            case .recovery: writes = ["/auth/v1/verify", "/auth/callback", "/api/two-factor/verify"]
+            }
+            fixture.assertWrites(writes)
+            _ = try await coordinator.logout()
+            do {
+                _ = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
+                XCTFail("Signing out retires the attempt")
+            } catch let error as MobileAccountError {
+                XCTAssertEqual(error, .staleSession)
+            }
+        }
+    }
+
+    // AUTH-SETUP-948: exercise the bundled form, the real WK message handler, and the HTTP cookie store.
+    func testBundledRecoveryRetryKeepsTheChallengeWhenProofNeverReachesTheStore() async throws {
+        let fixture = SignInRetryFixture(step: .recovery, session: Self.sessionJSON, dropProof: true)
+        let (coordinator, store) = try await makeSignInRetryCoordinator(fixture)
+        _ = try await coordinator.verifyOTP(email: "alex@example.com", code: "123456", attemptID: UUID())
+        let storeBefore = store.identifier
+        let controller = MobileOnboardingViewController(coordinator: coordinator)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.beginAppearanceTransition(true, animated: false)
+        controller.endAppearanceTransition()
+        defer { window.isHidden = true }
+        let webView = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
+        try await waitForSignInPage(webView, condition: "document.querySelector('#mobile-login-code') !== null")
+        let recoverySelector = "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Use a recovery code')"
+        _ = try await webView.evaluateJavaScript("(\(recoverySelector))?.click(); true")
+        try await waitForSignInPage(webView, condition: "document.querySelector('#mobile-recovery-code') !== null")
+        let entered = try await webView.callAsyncJavaScript(
+            """
+            const input = document.querySelector('#mobile-recovery-code');
+            input.focus();
+            return document.execCommand('insertText', false, 'fixture-recovery');
+            """, arguments: [:], in: nil, contentWorld: .page
+        ) as? Bool
+        XCTAssertEqual(entered, true)
+        _ = try await webView.evaluateJavaScript("document.querySelector('form button[type=submit]').click(); true")
+        let retry = "Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === 'Retry' && !button.disabled)"
+        try await waitForSignInPage(webView, condition: "Boolean(\(retry))")
+        let beforeRetry = fixture.state.requests().count
+        _ = try await webView.evaluateJavaScript("(\(retry))?.click(); true")
+        try await waitForSignInPage(webView, condition: "document.body.textContent.includes('Enter a new code to continue')")
+        let recoveryInputWasCleared = try await webView.evaluateJavaScript(
+            "document.querySelector('#mobile-recovery-code')?.value === ''"
+        ) as? Bool
+        XCTAssertEqual(recoveryInputWasCleared, true)
+        XCTAssertNil(coordinator.currentAccount)
+        XCTAssertTrue(coordinator.currentInstances.isEmpty)
+        XCTAssertEqual(store.identifier, storeBefore)
+        XCTAssertEqual(fixture.state.requests().dropFirst(beforeRetry).map(\.path), ["/api/mobile/session"])
+        fixture.assertWrites(["/auth/v1/verify", "/auth/callback", "/api/two-factor/verify"])
+    }
+
+    // AUTH-SETUP-948: readback verifies the server's identity before adopting a challenge or account.
+    func testReadbackRoutesOnlyTheBoundAccountsServerStage() async throws {
+        let formEmail = "alex@example.com"
+        for gate in [MobileSecondFactorGate.challenge, .enroll] {
+            let fixture = SignInRetryFixture(step: .emailCode, session: Self.sessionJSON, gate: gate)
+            let (coordinator, store) = try await makeSignInRetryCoordinator(fixture)
+            let attempt = UUID()
+            fixture.sessionEmail = "other@example.com"
+            do {
+                _ = try await coordinator.verifyOTP(email: formEmail, code: "123456", attemptID: attempt)
+                XCTFail("Expected the session read to fail after the callback")
+            } catch let error as MobileAccountError {
+                XCTAssertEqual(error, .resultUncertain)
+            }
+            let storeBefore = store.identifier
+            do {
+                _ = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
+                XCTFail("The server's challenge belongs to a different email")
+            } catch let error as MobileAccountError {
+                XCTAssertEqual(error, .resumeAccountMismatch)
+            }
+            fixture.sessionEmail = nil
+            let outcome = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
+            XCTAssertEqual(outcome.state, .twoFactorRequired(.init(email: formEmail, gate: gate, methods: [.totp])))
+            XCTAssertNil(coordinator.currentAccount)
+            XCTAssertTrue(coordinator.currentInstances.isEmpty)
+            XCTAssertEqual(store.identifier, storeBefore)
+            fixture.assertWrites(["/auth/v1/verify", "/auth/callback"])
+        }
+
+        let discarded = SignInRetryFixture(step: .emailCode, session: Self.sessionJSON, dropProof: true)
+        let (coordinator, store) = try await makeSignInRetryCoordinator(discarded)
+        let attempt = UUID()
+        do {
+            _ = try await coordinator.verifyOTP(email: formEmail, code: "123456", attemptID: attempt)
+            XCTFail("Expected an uncertain result for the consumed email code")
+        } catch let error as MobileAccountError {
+            XCTAssertEqual(error, .resultUncertain)
+        }
+        let storeBefore = store.identifier
+        let readback = try await coordinator.resumeSignIn(id: attempt, email: formEmail)
+        XCTAssertEqual(readback.state, .signedOut)
+        XCTAssertNotEqual(store.identifier, storeBefore)
+        _ = try await coordinator.requestOTP(email: formEmail)
+        discarded.assertWrites(["/auth/v1/verify", "/auth/v1/otp"])
+    }
+
+    private func makeSignInRetryCoordinator(
+        _ fixture: SignInRetryFixture, coldChallenge: Bool = false
+    ) async throws -> (MobileSessionCoordinator, AccountWebsiteDataStore) {
+        let server = try LocalHTTPServer(handler: fixture.response)
+        addTeardownBlock { server.stop() }
+        let url = try await server.start()
+        fixture.state.baseURL = url
+        let defaults = makeDefaults()
+        let store = AccountWebsiteDataStore(
+            defaults: defaults,
+            operations: AccountWebsiteDataStoreOperations(
+                makeDataStore: { _ in .nonPersistent() },
+                removeIdentifier: { _ in nil },
+                listIdentifiers: { [] }
+            )
+        )
+        let coordinator = MobileSessionCoordinator(
+            defaults: defaults,
+            controlPlane: MobileControlPlaneConfiguration(testBaseURL: url),
+            websiteDataStore: store,
+            transportFactory: {
+                MobileAuthTransport(controlPlaneURL: $0, websiteDataStore: $1, storeIdentifier: $2, deadlines: Self.readyAfterWebContentLaunch)
+            },
+            onOpenRuntime: { _ in XCTFail("Sign-in cannot open an instance on its own") },
+            onPrepareAccountTransition: { [] }
+        )
+        addTeardownBlock { @MainActor in coordinator.deactivateAccountSurface() }
+        coordinator.activateAccountSurface()
+        let state = try await coordinator.bootstrap()
+        let expected: MobileSessionState = coldChallenge
+            ? .twoFactorRequired(.init(email: nil, gate: .challenge, methods: [.totp])) : .signedOut
+        XCTAssertEqual(state, expected)
+        return (coordinator, store)
+    }
+
+    private func waitForSignInPage(_ webView: WKWebView, condition: String) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(Self.fixtureEventTimeout))
+        while ContinuousClock.now < deadline {
+            if (try? await webView.evaluateJavaScript(condition) as? Bool) == true { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw FixtureReadinessError(description: "Bundled sign-in page never reached \(condition)")
+    }
+
     private static let sessionJSON = """
     {
       "account": {
@@ -2602,6 +2820,99 @@ private final class PasswordGrantFixture: @unchecked Sendable {
             storedCallback = callback
             storedSession = session
         }
+    }
+}
+
+private final class SignInRetryFixture: @unchecked Sendable {
+    enum Step: CaseIterable {
+        case password, emailCode, totp, recovery
+
+        var isSecondFactor: Bool { self == .totp || self == .recovery }
+    }
+
+    let state = HTTPFixtureState()
+    private let lock = NSLock()
+    private let step: Step
+    private let session: String
+    private let gate: MobileSecondFactorGate?
+    private let dropProof: Bool
+    private var unavailableReads = 0
+    private var seedChallenge: Bool
+    private var storedEmail: String? = "alex@example.com"
+
+    var sessionEmail: String? {
+        get { lock.withLock { storedEmail } }
+        set { lock.withLock { storedEmail = newValue } }
+    }
+
+    init(
+        step: Step, session: String, gate: MobileSecondFactorGate? = nil,
+        dropProof: Bool = false, coldChallenge: Bool = false
+    ) {
+        self.step = step
+        self.session = session
+        self.gate = gate
+        self.dropProof = dropProof
+        seedChallenge = coldChallenge
+    }
+
+    func response(_ request: LocalHTTPRequest) -> LocalHTTPResponse {
+        lock.withLock {
+            state.record(request)
+            let cookie = request.headers["cookie"] ?? ""
+            switch (request.method, request.path) {
+            case ("GET", "/api/config/auth"):
+                let headers = seedChallenge ? sessionCookie("anonymous-challenge") : []
+                seedChallenge = false
+                return .json(#"{"supabase_url":"\#(state.baseURL!.absoluteString)","supabase_anon_key":"fixture"}"#, headers: headers)
+            case ("POST", "/auth/v1/otp"):
+                return .json("{}")
+            case ("POST", "/auth/v1/token"), ("POST", "/auth/v1/verify"):
+                guard state.requests().filter({ $0.path == request.path }).count == 1 else { return .status(400) }
+                if dropProof && !step.isSecondFactor { return .status(503) }
+                return .json(#"{"access_token":"fixture","refresh_token":"fixture","weak_password":{"reasons":["length"]}}"#)
+            case ("POST", "/auth/callback"):
+                if !step.isSecondFactor { unavailableReads = step == .password ? 2 : 1 }
+                return .json("{}", headers: sessionCookie(step.isSecondFactor || gate != nil ? "first-factor" : "proved"))
+            case ("POST", "/api/two-factor/verify"):
+                // The proof is consumed on the first POST, including when the cookie never arrives.
+                guard cookie.contains("avibe_session=first-factor") || cookie.contains("avibe_session=anonymous-challenge"),
+                      state.requests().filter({ $0.path == request.path }).count == 1 else { return .status(400) }
+                if dropProof { return .status(503) }
+                unavailableReads = 1
+                return .json(#"{"ok":true}"#, headers: sessionCookie("proved"))
+            case ("GET", "/api/mobile/session"):
+                if unavailableReads > 0 {
+                    unavailableReads -= 1
+                    return .status(503)
+                }
+                if cookie.contains("avibe_session=proved") {
+                    return .json(session.replacingOccurrences(of: "alex@example.com", with: storedEmail ?? ""))
+                }
+                let anonymousChallenge = cookie.contains("avibe_session=anonymous-challenge")
+                if anonymousChallenge || cookie.contains("avibe_session=first-factor") {
+                    let email = (anonymousChallenge ? nil : storedEmail).map { #""\#($0)""# } ?? "null"
+                    let body = #"{"error":"two_factor_required","email":\#(email),"gate":"\#((gate ?? .challenge).rawValue)","methods":["totp"]}"#
+                    return LocalHTTPResponse(status: 403, headers: [("Content-Type", "application/json")], body: Data(body.utf8))
+                }
+                return .status(401)
+            case ("DELETE", "/api/mobile/session"):
+                return .json("{}")
+            default:
+                return .status(404)
+            }
+        }
+    }
+
+    private func sessionCookie(_ value: String) -> [(String, String)] {
+        [
+            ("Set-Cookie", "avibe_session=\(value); Path=/; HttpOnly"),
+            ("Set-Cookie", "sb-fixture-auth-token=fixture; Path=/; HttpOnly"),
+        ]
+    }
+
+    func assertWrites(_ expected: [String], file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(state.requests().filter { $0.method == "POST" }.map(\.path), expected, file: file, line: line)
     }
 }
 

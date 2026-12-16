@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+import ssl
+from unittest.mock import Mock, call
 
 import pytest
 import requests
@@ -129,7 +132,7 @@ def test_sync_publishes_applies_and_acks_exact_revision(monkeypatch, tmp_path) -
             )
         return _Response({"project": {}})
 
-    monkeypatch.setattr(project_access_sync.requests, "request", request)
+    monkeypatch.setattr(project_access_sync._SESSION, "request", request)
     result = project_access_sync.sync_project_access_once(_config())
 
     assert result == {
@@ -162,7 +165,7 @@ def test_project_sync_rejects_redirects_without_forwarding_device_secret(monkeyp
         assert kwargs["allow_redirects"] is False
         return _Response({}, status_code=307)
 
-    monkeypatch.setattr(project_access_sync.requests, "request", request)
+    monkeypatch.setattr(project_access_sync._SESSION, "request", request)
 
     with pytest.raises(
         project_access_sync.ProjectAccessSyncError,
@@ -178,9 +181,13 @@ def test_project_sync_rejects_redirects_without_forwarding_device_secret(monkeyp
 def test_lost_ack_retries_without_reapplying_policy(monkeypatch, tmp_path) -> None:
     engine, project = _create_project(tmp_path)
     ack_attempts = 0
+    sessions = set()
 
-    def request(method, url, **kwargs):
+    def request(session, method, url, **kwargs):
         nonlocal ack_attempts
+        sessions.add(session)
+        assert not session.cookies
+        session.cookies.set("from-server", "discard-me")
         if url.endswith("/project-index"):
             return _Response({"poll_after_seconds": 30, "projects": []})
         if url.endswith("/project-access-intents"):
@@ -202,11 +209,12 @@ def test_lost_ack_retries_without_reapplying_policy(monkeypatch, tmp_path) -> No
             raise requests.ConnectionError("lost response")
         return _Response({"project": {}})
 
-    monkeypatch.setattr(project_access_sync.requests, "request", request)
+    monkeypatch.setattr(requests.Session, "request", request)
 
     first = project_access_sync.sync_project_access_once(_config())
     second = project_access_sync.sync_project_access_once(_config())
 
+    assert len(sessions) == 1
     assert first["ack_errors"] == 1
     assert second["ack_errors"] == 0
     assert ack_attempts == 2
@@ -240,7 +248,7 @@ def test_invalid_intent_is_rejected_with_exact_ack(monkeypatch, tmp_path) -> Non
         ack_payloads.append(kwargs["json"])
         return _Response({"project": {}})
 
-    monkeypatch.setattr(project_access_sync.requests, "request", request)
+    monkeypatch.setattr(project_access_sync._SESSION, "request", request)
     result = project_access_sync.sync_project_access_once(_config())
 
     assert result["rejected"] == 1
@@ -286,7 +294,7 @@ def test_malformed_wire_revisions_are_rejected_without_ack(monkeypatch, tmp_path
         ack_payloads.append(kwargs["json"])
         return _Response({"project": {}})
 
-    monkeypatch.setattr(project_access_sync.requests, "request", request)
+    monkeypatch.setattr(project_access_sync._SESSION, "request", request)
     result = project_access_sync.sync_project_access_once(_config())
 
     assert result["rejected"] == 3
@@ -328,7 +336,7 @@ def test_stale_intent_does_not_revert_or_ack(monkeypatch, tmp_path) -> None:
         acked = True
         return _Response({"project": {}})
 
-    monkeypatch.setattr(project_access_sync.requests, "request", request)
+    monkeypatch.setattr(project_access_sync._SESSION, "request", request)
     result = project_access_sync.sync_project_access_once(_config())
 
     assert result["stale"] == 1
@@ -340,9 +348,78 @@ def test_stale_intent_does_not_revert_or_ack(monkeypatch, tmp_path) -> None:
     assert policy["last_applied_control_plane_revision"] == 3
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        requests.ConnectionError(ConnectionResetError("reset")),
+        requests.exceptions.SSLError(ssl.SSLEOFError("unexpected EOF")),
+        requests.ReadTimeout("timed out"),
+    ],
+)
+def test_poll_recovers_from_transient_transport_failure(monkeypatch, failure) -> None:
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b'{"intents": []}'
+    send = Mock(side_effect=[failure, response])
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    clock = Mock()
+    monkeypatch.setattr(project_access_sync, "time", clock)
+
+    result = project_access_sync._request_json("GET", "https://control.example/intents", device_secret="test")
+
+    assert result == {"intents": []}
+    assert send.call_count == 2
+    clock.sleep.assert_called_once_with(0.25)
+
+
+def test_poll_does_not_retry_http_error(monkeypatch) -> None:
+    response = requests.Response()
+    response.status_code = 503
+    response.headers["Retry-After"] = "1"
+    response._content = b'{"error": "unavailable"}'
+    send = Mock(return_value=response)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(project_access_sync.ProjectAccessSyncError, match="unavailable"):
+        project_access_sync._request_json("PUT", "https://control.example/index", device_secret="test")
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("method", "failure"),
+    [("GET", requests.exceptions.SSLError(ssl.SSLCertVerificationError("bad cert"))), ("POST", requests.ReadTimeout())],
+)
+def test_no_retry_for_certificate_failure_or_ack(monkeypatch, method, failure) -> None:
+    send = Mock(side_effect=failure)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with pytest.raises(project_access_sync.ProjectAccessSyncError, match="unreachable"):
+        project_access_sync._request_json(method, "https://control.example/sync", device_secret="test")
+    send.assert_called_once()
+
+
+def test_worker_warns_once_after_exhausted_poll(monkeypatch, caplog) -> None:
+    send = Mock(side_effect=requests.ReadTimeout("timed out\non read"))
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr(project_access_sync, "project_index_descriptors", lambda: [])
+
+    clock = Mock()
+    clock.sleep.side_effect = [None, StopIteration]
+    monkeypatch.setattr(project_access_sync, "time", clock)
+
+    with pytest.raises(StopIteration):
+        project_access_sync._worker_loop(_config())
+
+    assert caplog.record_tuples == [
+        (project_access_sync.__name__, logging.WARNING, "Project access sync failed: ReadTimeout: timed out on read")
+    ]
+    assert caplog.records[0].exc_info is None
+    assert send.call_count == 2
+    assert clock.sleep.call_args_list == [call(0.25), call(30)]
+
+
 def test_unconfigured_sync_is_a_noop(monkeypatch) -> None:
     monkeypatch.setattr(
-        project_access_sync.requests,
+        project_access_sync._SESSION,
         "request",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("network called")),
     )

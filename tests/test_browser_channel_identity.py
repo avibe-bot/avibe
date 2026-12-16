@@ -45,7 +45,7 @@ from tests.browser_noise_peer import NoiseInitiator
 from tests.device_channel_fixture import accept_instance_account
 from tests.ui_server_test_helpers import _save_config
 from vibe import browser_channel_identity as identity, remote_access
-from vibe import internal_client, ui_server
+from vibe import cli, cli_device_channel, internal_client, ui_server
 from vibe.browser_account_authority import check_browser_account
 from vibe.browser_noise import SUBPROTOCOL
 from vibe import ui_browser_account_channel as account_channel
@@ -367,6 +367,7 @@ def account_socket(link_assertion, monkeypatch):
     router.routes[:] = [*router.routes[len(existing_routes):], *existing_routes]
     state.key = registration.private_key.public_key().public_bytes_raw()
     state.claims, state.make_token = claims, make_token
+    state.manager = manager
     state.service = manager.browser_channel
     state.request = request
     with TestClient(ui_server.app, base_url="https://127.0.0.1", client=("127.0.0.1", 55123)) as client:
@@ -815,6 +816,216 @@ def _take_hold(state, client):
     result = _click_offer(client, offer_frame)
     assert result["code"] == "accepted"
     return result["hold_id"]
+
+
+def _start_snapshot_turn(state, caller):
+    subject = caller.resource_user_context["sub"]
+    context = SimpleNamespace(
+        platform="avibe", user_id=f"remote:{subject}",
+        platform_specific={
+            "agent_session_id": caller.session_id, "task_execution_id": caller.run_id,
+            "message_metadata": {"resource_user_context": caller.resource_user_context},
+        },
+    )
+    state.manager.in_flight[caller.session_id] = SimpleNamespace(
+        task=SimpleNamespace(done=lambda: False), context=context, logical_turn_id=caller.turn_id,
+    )
+    state.live_turns.add((caller.session_id, caller.turn_id))
+
+
+def _snapshot_call(state, caller, hold_id):
+    return state.request("agent", {"verb": "snapshot", "target": hold_id, "caller_env": caller.to_env()})
+
+
+def _snapshot_reply(read, code, **fields):
+    return {
+        "type": "browser.result", "operation_id": read["operation_id"], "hold_id": read["hold_id"],
+        "code": code, **fields,
+    }
+
+
+def _activate_snapshot_hold(state, client):
+    credential = _encoded(bytes(range(32)))
+    _link(client, state, credential)
+    client.send({"type": "authenticate", "credential": credential})
+    assert client.receive() == {"type": "ready"}
+    hold_id = _take_hold(state, client)
+    caller = replace(_account_caller(state), run_id="fixture-active-run")
+    _start_snapshot_turn(state, caller)
+    return caller, hold_id
+
+
+@pytest.mark.parametrize("code", ["ok", "user_turn"])
+def test_snapshot_command_round_trips_through_the_protected_channel(account_socket, monkeypatch, capsys, code):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        args = cli.build_parser().parse_args(["device", "tab", "snapshot", hold_id])
+        for key, value in caller.to_env().items():
+            monkeypatch.setenv(key, value)
+
+        controller_loop = state.client.portal.call(asyncio.get_running_loop)
+
+        async def request(operation, data):
+            if asyncio.get_running_loop() is controller_loop:
+                return await state.request(operation, data)
+            return await asyncio.to_thread(state.client.portal.call, state.request, operation, data)
+
+        monkeypatch.setattr(internal_client, "browser_channel_request", request)
+        with ThreadPoolExecutor(max_workers=1) as commands:
+            call = commands.submit(cli_device_channel.cmd_device, args)
+            read = client.receive()
+            assert read == {
+                "type": "browser.read", "hold_id": hold_id, "kind": "snapshot", "operation_id": read["operation_id"],
+            }
+            # Large enough to cross the ordinary IPC body limit, with multibyte
+            # content to catch byte-counting and transport serialization errors.
+            snapshot = "Example invoice café\n" * 1600
+            client.send(_snapshot_reply(read, code, **({"snapshot": snapshot} if code == "ok" else {})))
+            assert call.result(timeout=4) == (0 if code == "ok" else 1)
+        output = capsys.readouterr()
+        if code == "ok":
+            assert json.loads(output.out) == {
+                "schema_version": 1, "ok": True, "kind": "browser_snapshot", "hold_id": hold_id,
+                "code": "ok", "snapshot": snapshot,
+            }
+            assert not output.err
+        else:
+            failure = json.loads(output.err)
+            assert failure["code"] == code and not failure["ok"] and "snapshot" not in failure
+            assert not output.out
+
+
+def test_snapshot_refuses_other_runs_and_user_wait(account_socket):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+
+        async def refused(other, code):
+            with pytest.raises(MobileError, match=code):
+                await _snapshot_call(state, other, hold_id)
+
+        state.client.portal.call(refused, replace(caller, run_id="finished-run"), "active_turn_required")
+        foreign = replace(caller, session_id="ses_other")
+        state.client.portal.call(_start_snapshot_turn, state, foreign)
+        state.client.portal.call(refused, foreign, "hold_inactive")
+        state.client.portal.call(_start_snapshot_turn, state, replace(caller, turn_id="other-turn"))
+        state.client.portal.call(refused, caller, "hold_inactive")
+        wrong_account = replace(caller, resource_user_context={**caller.resource_user_context, "sub": "other-account"})
+        state.client.portal.call(_start_snapshot_turn, state, wrong_account)
+        state.client.portal.call(refused, caller, "account_changed")
+        state.client.portal.call(_start_snapshot_turn, state, caller)
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+        assert client.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+        state.client.portal.call(refused, caller, "user_turn")
+
+
+def test_snapshot_result_must_match_the_pending_operation(account_socket):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+
+        async def call_snapshot():
+            return await _snapshot_call(state, caller, hold_id)
+
+        first = state.client.portal.start_task_soon(call_snapshot)
+        read_first = client.receive()
+        with pytest.raises(MobileError, match="busy"):
+            state.client.portal.call(call_snapshot)
+        client.send(_snapshot_reply(read_first, "ok", snapshot="first"))
+        assert first.result(timeout=4)["snapshot"] == "first"
+
+        second = state.client.portal.start_task_soon(call_snapshot)
+        read_second = client.receive()
+        assert read_first["operation_id"] != read_second["operation_id"]
+        result = _snapshot_reply(read_second, "ok", snapshot="wrong")
+        client.send(_snapshot_reply(read_first, "ok", snapshot="duplicate"))
+        client.send({**result, "hold_id": "bhold_" + "1" * 32})
+        state.client.portal.call(state.request, "snapshot-result", {
+            "connection_id": "wrong-connection", "frame": result,
+        })
+        client.send(_snapshot_reply(read_second, "user_turn", snapshot="malformed"))
+        assert client.receive() == {"type": "error", "code": "invalid_frame"}
+        assert not second.done()
+        client.send(_snapshot_reply(read_second, "ok", snapshot="second"))
+        assert second.result(timeout=4)["snapshot"] == "second"
+
+
+def test_snapshot_refuses_stale_authority_at_request_and_delivery(account_socket):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        admission = connection.admission
+
+        def expire_grant():
+            connection.admission = replace(admission, account=replace(admission.account, expires_at=0))
+
+        async def call_snapshot():
+            return await _snapshot_call(state, caller, hold_id)
+
+        state.client.portal.call(expire_grant)
+        with pytest.raises(MobileError, match="authorization_unavailable"):
+            state.client.portal.call(call_snapshot)
+        state.client.portal.call(setattr, connection, "admission", admission)
+        pending = state.client.portal.start_task_soon(call_snapshot)
+        read = client.receive()
+        state.client.portal.call(expire_grant)
+        client.send(_snapshot_reply(read, "ok", snapshot="must not escape after expiry"))
+        with pytest.raises(MobileError, match="authorization_unavailable"):
+            pending.result(timeout=4)
+        assert connection.snapshot is None
+
+
+@pytest.mark.parametrize("end", ["take-back", "turn-finish", "disconnect", "wait", "timeout"])
+def test_snapshot_pending_read_ends_with_its_hold_or_deadline(account_socket, monkeypatch, end):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        if end == "timeout":
+            monkeypatch.setattr(browser_channel, "SNAPSHOT_TIMEOUT", 0.25)
+
+        async def call_snapshot():
+            return await _snapshot_call(state, caller, hold_id)
+
+        pending = state.client.portal.start_task_soon(call_snapshot)
+        read = client.receive()
+        if end == "take-back":
+            client.send({"type": "hold.take_back", "hold_id": hold_id, "reason": "taken_back"})
+            assert client.receive() == {"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
+        elif end == "turn-finish":
+            state.client.portal.call(state.service.finish_turn, caller)
+        elif end == "disconnect":
+            state.client.portal.call(stream.disconnected.set)
+        elif end == "wait":
+            state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+        code = {"wait": "user_turn", "timeout": "operation_timeout"}.get(end, "hold_inactive")
+        with pytest.raises(MobileError, match=code):
+            pending.result(timeout=4)
+        assert connection.snapshot is None
+        if end == "timeout":
+            monkeypatch.setattr(browser_channel, "SNAPSHOT_TIMEOUT", 10.0)
+            current = state.client.portal.start_task_soon(call_snapshot)
+            new_read = client.receive()
+            client.send(_snapshot_reply(read, "ok", snapshot="late"))
+            client.send(_snapshot_reply(new_read, "ok", snapshot="current"))
+            assert current.result(timeout=4)["snapshot"] == "current"
+        if end == "take-back":
+            with pytest.raises(MobileError, match="hold_inactive"):
+                state.client.portal.call(call_snapshot)
+    if end == "disconnect":
+        with _connect_http(state) as stream:
+            client = _NoiseClient(stream, state.key)
+            client.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
+            assert client.receive() == {"type": "ready"}
+            with pytest.raises(MobileError, match="hold_inactive"):
+                state.client.portal.call(call_snapshot)
 
 
 @pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
