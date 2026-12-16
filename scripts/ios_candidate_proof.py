@@ -2765,7 +2765,7 @@ def _prove_ios_ancestor(
             if type(run_id) is int and run_id >= 1:
                 green_by_id[run_id] = run
 
-    rediscovered_exact_runs: list[dict[str, Any]] = []
+    rediscovered_exact_by_id: dict[int, dict[str, Any]] = {}
     candidate_runs: list[tuple[str, dict[str, Any]]] = []
     seen_candidate_shas: set[str] = set()
     for run_id in sorted(green_by_id, reverse=True):
@@ -2774,7 +2774,7 @@ def _prove_ios_ancestor(
         if cand_sha is None:
             continue
         if cand_sha == source_sha:
-            rediscovered_exact_runs.append(run)
+            rediscovered_exact_by_id[run_id] = run
             continue
         if cand_sha in seen_candidate_shas or len(candidate_runs) >= MAX_ANCESTOR_CANDIDATES:
             continue
@@ -2784,7 +2784,8 @@ def _prove_ios_ancestor(
     # Step 2: Query all completed RC runs using only documented GitHub REST 2022-11-28 parameters
     # (status=completed, no created filter so reruns of older runs are never hidden) up to
     # MAX_NEGATIVE_RUNS_SCANNED. Classify every conclusion != "success" locally (covering failure,
-    # cancelled, timed_out, action_required, stale, startup_failure, neutral, skipped, or missing).
+    # cancelled, timed_out, action_required, stale, startup_failure, neutral, skipped, or missing),
+    # and also merge any exact-SHA green RC runs found beyond status=success's 200-run window.
     non_green_by_sha: dict[str, dict[int, dict[str, Any]]] = {}
     total_completed_scanned = 0
     for event in sorted(AUTHORIZED_RC_EVENTS):
@@ -2803,13 +2804,21 @@ def _prove_ios_ancestor(
                 f"(event={event}, status=completed)"
             )
         for run in batch:
+            success_sha = _extract_rc_run_sha(run, require_success=True)
+            if success_sha == source_sha:
+                rediscovered_exact_by_id[run["id"]] = run
+                continue
             run_sha = _extract_rc_run_sha(run, require_success=False)
             if run_sha is None:
                 continue
             non_green_by_sha.setdefault(run_sha, {})[run["id"]] = run
 
-    # Never silently discard an exact-SHA green run evicted past Phase 1's window: verify it first
-    # (returning proof_mode="exact" if valid) and fail closed if it fails verification.
+    # Never silently discard an exact-SHA green run evicted past Phase 1's or status=success's window:
+    # verify all rediscovered exact runs newest-first (returning proof_mode="exact" if valid) and
+    # fail closed if they fail verification.
+    rediscovered_exact_runs = [
+        rediscovered_exact_by_id[rid] for rid in sorted(rediscovered_exact_by_id, reverse=True)
+    ]
     if rediscovered_exact_runs:
         exact_prior_non_green = [
             f"run {rid} attempt {r.get('run_attempt', '?')} ({r.get('conclusion') or 'unknown'})"

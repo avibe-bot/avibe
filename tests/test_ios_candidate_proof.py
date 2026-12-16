@@ -2476,6 +2476,43 @@ def test_evicted_exact_sha_runs_and_older_created_reruns_are_never_bypassed() ->
         if p == "actions/workflows/ios-gate.yml/runs"
     )
 
+    # Regression (Round-3 GPT P2): 205 newer successful drill runs push an exact-SHA green run past
+    # BOTH Phase 1's 200-run window AND Phase 2 status=success's 200-run window onto status=completed page 3.
+    # Valid exact run MUST be rediscovered as proof_mode="exact"; broken exact run MUST fail closed!
+    newer_success_drills = [
+        {
+            **_rc_run(
+                3000 + i,
+                conclusion="success",
+                display_title=ios_proof.expected_drill_run_name(f"{8000 + i:040x}"),
+            ),
+            "created_at": "2026-12-16T13:00:00Z",
+            "updated_at": "2026-12-16T13:10:00Z",
+        }
+        for i in range(205)
+    ]
+    api_page3_valid = AncestorFakeApi(
+        ios_runs=[*newer_success_drills, valid_exact_run],
+        ios_artifacts={702: valid_exact_arts},
+        ios_jobs=dict(valid_exact_jobs),
+        artifact_bytes=dict(valid_exact_zips),
+        compare_pages={},
+    )
+    proof_page3 = ios_proof.prove_ios_candidate(api_page3_valid, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+    assert proof_page3.proof_mode == "exact"
+    assert proof_page3.proof_sha == SOURCE_SHA
+    assert proof_page3.run_id == 702
+
+    api_page3_broken = AncestorFakeApi(
+        ios_runs=[*newer_success_drills, broken_exact_run, anc_run],
+        ios_artifacts={700: anc_arts, 701: []},
+        ios_jobs={**anc_jobs, **exact_jobs},
+        artifact_bytes=dict(anc_zips),
+        compare_pages=compare_pages,
+    )
+    with pytest.raises(ios_proof.IosCandidateProofError, match="missing ios-gate-rc-proof-1.*refusing ancestor fallback"):
+        ios_proof.prove_ios_candidate(api_page3_broken, repository=REPO, source_sha=SOURCE_SHA, now_utc=NOW_UTC)
+
 
 def test_threat_6_truncated_negative_scan_and_no_skip_past_invalidated_newest_ancestor() -> None:
     # Negative-evidence scan truncated at MAX_NEGATIVE_RUNS_SCANNED -> fails closed!

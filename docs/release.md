@@ -91,10 +91,11 @@ Require **both**:
    `ios_gate_trigger_list_sha256` to stdout, `GITHUB_OUTPUT`, and (for ancestor
    proofs) `GITHUB_STEP_SUMMARY`; `release_ai.yml` does not automate shadow
    dispatches or release-notes edits. The **release operator** records
-   `proof_mode` and `proof_sha` in internal release notes and, for the first
-   two candidates tagged on an ancestor proof, dispatches a non-blocking
-   exact-SHA `ios-gate` beside the candidate (any disagreement escalates to
-   Product and turns ancestor mode off until explained).
+   `proof_mode` (`exact` or `ancestor`) and `proof_sha` in both the release
+   receipt and internal release notes and, for the first two candidates tagged
+   on an ancestor proof, dispatches a non-blocking exact-SHA `ios-gate` beside
+   the candidate (any disagreement escalates to Product and turns ancestor mode
+   off until explained).
    Manual optional PR runs live in a physically separate workflow
    (`.github/workflows/ios-optional-pr.yml`) and are never queried or accepted
    as RC proof; a green non-iOS `master-full-backstop` without an `ios-gate.yml`
@@ -277,8 +278,9 @@ remain mandatory.
   `ios-gate` before the dry run, not beside it). As noted above, `release_ai.yml`
   reports `ios_gate_proof_mode` and `ios_gate_proof_sha` in `release-backstop`
   stdout, step outputs, and (for ancestor proofs) `GITHUB_STEP_SUMMARY`, while
-  the release operator owns the rollout shadow `ios-gate` dispatch and internal
-  release-note record. A green dry run means the notes
+  the release operator owns the rollout shadow `ios-gate` dispatch and
+  recording `proof_mode`/`proof_sha` in the release receipt and internal
+  release notes. A green dry run means the notes
   provider probe and the build and verification jobs (`release-backstop`, Show
   Runtime resolution/build, and `build-assets`) pass, the `release` job shows as
   skipped, the run summary's first line is `DRY RUN: nothing published.`, and the
