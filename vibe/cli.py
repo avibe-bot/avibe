@@ -11285,6 +11285,26 @@ def _macos_login_session_doctor_items(*, language: str = "en") -> list[dict]:
     }]
 
 
+def _doctor_token_present(config: V2Config, key: str) -> bool:
+    """Check storage only. Unsealing can start avault and change the same report."""
+    from config.credential_fields import BY_KEY
+    from vibe.system_secrets import SystemSecretStore
+
+    item = BY_KEY[key]
+    owner = item.owner(config)
+    ref = getattr(owner, item.field + "_ref", None)
+    if not ref:
+        return bool(getattr(owner, item.field, None))
+    try:
+        path = SystemSecretStore().reference_path(item, ref, getattr(owner, item.field + "_generation", None))
+        if path is None:
+            return False
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
 def _doctor(*, deep: bool = False, language: str = "en"):
     """Run diagnostic checks and return results in UI-compatible format.
 
@@ -11524,37 +11544,9 @@ def _doctor(*, deep: bool = False, language: str = "en"):
 
     # Slack Group
     slack_items = []
-    if config:
+    if config and "slack" in config.platforms.enabled:
         try:
             config.slack.validate()
-            _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackTokenValid", language))
-            summary["pass"] += 1
-
-            # Check if tokens are actually set
-            if config.slack.bot_token:
-                _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackBotConfigured", language))
-                summary["pass"] += 1
-            else:
-                _add_doctor_item(
-                    slack_items,
-                    "warn",
-                    i18n_t("doctor.item.slackBotMissing", language),
-                    i18n_t("doctor.action.slackBotMissing", language),
-                )
-                summary["warn"] += 1
-
-            if config.slack.app_token:
-                _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackAppConfigured", language))
-                summary["pass"] += 1
-            else:
-                _add_doctor_item(
-                    slack_items,
-                    "warn",
-                    i18n_t("doctor.item.slackAppMissing", language),
-                    i18n_t("doctor.action.slackAppMissing", language),
-                )
-                summary["warn"] += 1
-
         except Exception as exc:
             _add_doctor_item(
                 slack_items,
@@ -11563,11 +11555,28 @@ def _doctor(*, deep: bool = False, language: str = "en"):
                 i18n_t("doctor.action.slackValidationFailed", language),
             )
             summary["fail"] += 1
-    else:
+        else:
+            _add_doctor_item(slack_items, "pass", i18n_t("doctor.item.slackTokenValid", language))
+            summary["pass"] += 1
+            for field, label in (("bot_token", "slackBot"), ("app_token", "slackApp")):
+                if _doctor_token_present(config, f"sys.im.slack.default.{field}"):
+                    _add_doctor_item(slack_items, "pass", i18n_t(f"doctor.item.{label}Configured", language))
+                    summary["pass"] += 1
+                else:
+                    reason = "NotFound" if getattr(config.slack, field + "_ref", None) else "Missing"
+                    _add_doctor_item(
+                        slack_items,
+                        "warn",
+                        i18n_t(f"doctor.item.{label}{reason}", language),
+                        i18n_t(f"doctor.action.{label}Missing", language),
+                    )
+                    summary["warn"] += 1
+    elif not config:
         _add_doctor_item(slack_items, "fail", i18n_t("doctor.item.slackConfigMissing", language))
         summary["fail"] += 1
 
-    groups.append({"name": i18n_t("doctor.group.slack", language), "items": slack_items})
+    if slack_items:
+        groups.append({"name": i18n_t("doctor.group.slack", language), "items": slack_items})
 
     # Agent Backends Group
     agent_items = []
