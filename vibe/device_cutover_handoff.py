@@ -47,6 +47,9 @@ class _WaitReason:
     code: str = 'unknown'
     subject: processes.Blocker | processes.Generation | None = None
     settled: bool = False
+    source: str = ''
+    holder_pid: int | None = None
+    holder_role: str = 'unknown'
 
     def fields(self):
         # Only closed codes, a class label and a PID. Never render the subject itself (birth included).
@@ -55,7 +58,45 @@ class _WaitReason:
             pid, label = self.subject.pid, self.subject.label
             if type(pid) is int and 0 < pid < 2**32 and label in processes._LABELS:
                 fields += f' pid={pid} label="{label}"'
+        if self.source == 'sqlite':
+            fields += ' source=sqlite'
+        elif self.source == 'file':
+            fields += f' source=file holder_pid={self.holder_pid or "unknown"} holder_role={self.holder_role}'
         return fields + (' settle=exhausted' if self.settled else '')
+
+
+def _holder_role(pid):
+    # Advisory only. Stay on the bounded helper thread; never enumerate processes.
+    try:
+        birth = runtime.process_start_token(pid)
+        if birth:
+            service = runtime.read_service_instance_lock_record() or {}
+            if service.get('pid') == pid and service.get('start_token') == birth:
+                return 'service'
+            page = runtime.read_json(paths.get_runtime_dir() / 'device-page.json') or {}
+            if page.get('pid') == pid and page.get('birth') == birth:
+                return 'page'
+            return 'other'
+    except Exception:
+        pass
+    return 'unknown'
+
+
+def _worker_reason(detail):
+    """Parse only the closed worker vocabulary, never forward arbitrary worker text."""
+    if detail in _WORKER_REASONS:
+        return _WaitReason(detail)
+    if detail in ('lock_held sqlite', 'address_cutoff_pending sqlite'):
+        return _WaitReason(detail.split()[0], source='sqlite')
+    if detail.startswith('lock_held file '):
+        raw = detail.removeprefix('lock_held file ')
+        if raw == '-':
+            return _WaitReason('lock_held', source='file')
+        if (0 < len(raw) <= 10 and raw.isascii() and raw.isdecimal()
+                and not raw.startswith('0') and int(raw) < 2**32):
+            pid = int(raw)
+            return _WaitReason('lock_held', source='file', holder_pid=pid, holder_role=_holder_role(pid))
+    return None
 
 
 def _ignore_reason(reason):
@@ -249,17 +290,16 @@ def _bounded_prepare(previous, missing_main, deadline):
                 word, detail = '', ''
                 while not cancelled.is_set() and process.stdout.read(4096):
                     pass
-            if detail and not (word in ('waiting', 'quiet') and detail in _WORKER_REASONS):
-                word, detail = '', ''  # Junk after a valid prefix is not a valid state reply.
+            waiting = word in ('waiting', 'quiet')
+            parsed = _worker_reason(detail) if waiting and detail else None
+            if detail and parsed is None:
+                word = ''  # Junk after a valid prefix is not a valid state reply.
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             if not code and not cancelled.is_set():
                 state = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(word, WAITING)
-                reason = _WaitReason()
-                if word in ('waiting', 'quiet') and detail in _WORKER_REASONS:
-                    if detail == 'census':
-                        reason = census_notes[-1] if census_notes else reason
-                    else:
-                        reason = _WaitReason(detail)
+                reason = parsed or _WaitReason()
+                if reason.code == 'census' and census_notes:
+                    reason = census_notes[-1]
                 result[0] = state, reason
             elif time.monotonic() >= deadline:
                 result[0] = WAITING, _WaitReason('budget_exhausted')
@@ -364,6 +404,30 @@ def _parent(deadline):
     return pid, record['start_token']
 
 
+@contextmanager
+def _main_lock(main, deadline):
+    """Let a queued opener finish, without borrowing the cut's time or another lock."""
+    migration = MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0)
+    stop = min(time.monotonic() + 2., deadline - 7.5)
+    waited = False
+    while True:
+        try:
+            migration.acquire()  # Always one try, even with no wait window.
+            break
+        except MigrationLockTimeout:
+            remaining = stop - time.monotonic()
+            if remaining <= 0:
+                raise
+            waited = True
+            time.sleep(min(.05, remaining))
+            if time.monotonic() >= stop:
+                raise
+    try:
+        yield waited
+    finally:
+        migration.release()
+
+
 def _attempt(main, deadline, missing_main, script_location=None, *, binding=None, census=None, note=_ignore_reason):
     from storage import device_cutover as cut, device_empty_move as empty
     from storage.device_detach import DetachUnavailable, owned_parent
@@ -381,7 +445,15 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
     except DetachUnavailable:
         # Do not write a diagnostic into another home's physical registry.
         return UNUSABLE
-    with MigrationFileLock(migration_lock_path_for(main), timeout_seconds=0):
+    with _main_lock(main, deadline) as waited:
+        if waited:
+            if _parent(deadline) != parent:
+                raise admission.CutoverBusy('Starting service changed while waiting')
+            binding.check()
+            try:
+                owned_parent(paths.get_state_dir(), main)
+            except DetachUnavailable:
+                return UNUSABLE
         with closing(sqlite3.connect(main.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
             db.execute('BEGIN')
             if db.execute('SELECT 1 FROM state_meta WHERE key IN (?,?,?) LIMIT 1',
@@ -432,10 +504,11 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
         try:
             with _marker_writer(binding, deadline) as reg:
                 device_health_address.settle(reg)
-        except Exception:
+        except Exception as exc:
             # The cutoff belongs to the unfinished rename cleanup, not a diagnosis
             # of the phone. A later admitted start retries the same cutoff.
-            note('address_cutoff_pending')
+            busy = _exception_reason(exc) == 'lock_held sqlite'
+            note('address_cutoff_pending sqlite' if busy else 'address_cutoff_pending')
             return WAITING
         if verified and verified[0] != cached:
             _meta(binding, deadline, BASELINE_KEY, verified[0])
@@ -515,8 +588,10 @@ def _worker_result(deadline, census):
 
 def _exception_reason(exc):
     for error in (exc, exc.__cause__, exc.__context__):
-        if isinstance(error, MigrationLockTimeout) or admission.sqlite_contention(error):
-            return 'lock_held'
+        if isinstance(error, MigrationLockTimeout):
+            return f'lock_held file {error.holder_pid or "-"}'
+        if admission.sqlite_contention(error):
+            return 'lock_held sqlite'
         if isinstance(error, (OSError, sqlite3.Error)):
             return 'transient_io'
     return 'handoff_unavailable' if isinstance(exc, admission.CutoverNotReady) else 'unknown'
