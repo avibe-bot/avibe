@@ -1,0 +1,279 @@
+"""Contracts for writable SQLite WAL synchronous=FULL and wal_autocheckpoint=4096 tuning."""
+
+from __future__ import annotations
+
+import sqlite3
+import struct
+from contextlib import closing
+from pathlib import Path
+
+from sqlalchemy import event
+
+from storage import db as sqlite_db
+from storage import loop_writers
+from storage.migrations import run_migrations
+
+
+def test_writable_wal_engine_keeps_synchronous_full_and_sets_wal_autocheckpoint_4096(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Writable WAL engines keep synchronous=FULL (2) and set wal_autocheckpoint=4096 on new and existing DBs."""
+    assert sqlite_db.SQLITE_WAL_AUTOCHECKPOINT_PAGES == 4096
+
+    db_path = tmp_path / "wal_tuned.sqlite"
+
+    monkeypatch.setattr(loop_writers, "_totals", {})
+    monkeypatch.setattr(loop_writers, "_changed_since_summary", False)
+    monkeypatch.setattr(loop_writers, "_last_summary_at", float("inf"))
+    monkeypatch.setattr(loop_writers, "_loop_thread", None)
+    loop_writers.bind_loop_thread()
+
+    # 1. Brand-new database transitions into WAL, keeps synchronous=FULL (2), and raises wal_autocheckpoint.
+    first_traced_sql: list[str] = []
+    first = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+
+    @event.listens_for(first, "connect", insert=True)
+    def _trace_first(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(first_traced_sql.append)
+
+    try:
+        with first.connect() as conn:
+            first_connect_sql = list(first_traced_sql)
+            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+            assert (
+                conn.exec_driver_sql("PRAGMA journal_size_limit").scalar_one()
+                == sqlite_db.SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+                == 64 * 1024 * 1024
+            )
+    finally:
+        first.dispose()
+
+    assert not any("synchronous" in stmt.lower() for stmt in first_connect_sql), first_connect_sql
+
+    def _pragma_writes() -> int:
+        return sum(
+            int(totals[0])
+            for site, totals in loop_writers._totals.items()
+            if site and site[0][0].endswith("storage/db.py") and site[0][2] == "_set_sqlite_pragmas"
+        )
+
+    assert _pragma_writes() == 1
+
+    # 2. Already-WAL database applies wal_autocheckpoint=4096 with zero additional tracked connect writes
+    #    and never lowers PRAGMA synchronous.
+    second_traced_sql: list[str] = []
+    second = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+
+    @event.listens_for(second, "connect", insert=True)
+    def _trace_second(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(second_traced_sql.append)
+
+    try:
+        with second.connect() as conn:
+            second_connect_sql = list(second_traced_sql)
+            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+    finally:
+        second.dispose()
+
+    assert not any("synchronous" in stmt.lower() for stmt in second_connect_sql), second_connect_sql
+    assert _pragma_writes() == 1
+
+
+def test_readonly_engine_skips_write_side_wal_tuning_pragmas_and_keeps_query_only(
+    tmp_path: Path,
+) -> None:
+    """Read-only engines keep query_only=1 and never issue synchronous or wal_autocheckpoint mutations."""
+    db_path = tmp_path / "readonly.sqlite"
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    traced_sql: list[str] = []
+    ro_engine = sqlite_db.create_sqlite_engine(db_path, read_only=True)
+
+    @event.listens_for(ro_engine, "connect", insert=True)
+    def _attach_trace(dbapi_connection, _connection_record) -> None:
+        dbapi_connection.set_trace_callback(traced_sql.append)
+
+    try:
+        with ro_engine.connect() as conn:
+            connect_sql = list(traced_sql)
+            assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+            # SQLite defaults remain untouched on read-only handles.
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 1000
+            assert conn.exec_driver_sql("PRAGMA journal_size_limit").scalar_one() == -1
+    finally:
+        ro_engine.dispose()
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    lowered = [stmt.lower() for stmt in connect_sql]
+    assert not any("synchronous" in stmt for stmt in lowered), connect_sql
+    assert not any("wal_autocheckpoint" in stmt for stmt in lowered), connect_sql
+    assert not any("journal_size_limit" in stmt for stmt in lowered), connect_sql
+    assert any("query_only" in stmt for stmt in lowered), connect_sql
+
+
+def test_non_wal_fallback_never_sets_synchronous_normal_or_wal_autocheckpoint(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """If PRAGMA journal_mode = WAL does not yield 'wal', synchronous stays FULL (2) and autocheckpoint stays 1000."""
+    db_path = tmp_path / "delete_mode.sqlite"
+    with closing(sqlite3.connect(db_path)) as raw:
+        raw.execute("CREATE TABLE probe (id INTEGER PRIMARY KEY)")
+        assert raw.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
+        raw.commit()
+
+    class _RefuseWalCursor(sqlite3.Cursor):
+        def execute(self, sql: str, *args, **kwargs):
+            if sql.strip().lower() == "pragma journal_mode = wal":
+                return super().execute("PRAGMA journal_mode")
+            return super().execute(sql, *args, **kwargs)
+
+    class _RefuseWalConnection(loop_writers.CensusConnection):
+        def cursor(self, factory=_RefuseWalCursor):
+            return super().cursor(factory)
+
+    monkeypatch.setattr(loop_writers, "CensusConnection", _RefuseWalConnection)
+
+    engine = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "delete"
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 1000
+    finally:
+        engine.dispose()
+
+
+def test_explicit_caller_wal_autocheckpoint_zero_override_is_preserved(tmp_path: Path) -> None:
+    """Callers can still override PRAGMA wal_autocheckpoint = 0 on a connection for snapshot/backup flows."""
+    db_path = tmp_path / "override.sqlite"
+    engine = sqlite_db.create_sqlite_engine(db_path, read_only=False)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+            conn.exec_driver_sql("PRAGMA wal_autocheckpoint = 0")
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 0
+
+            conn.exec_driver_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+            conn.exec_driver_sql("INSERT INTO items (id, body) VALUES (1, ?)", ("x" * 2048,))
+            conn.commit()
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 0
+
+            wal_path = Path(f"{db_path}-wal")
+            assert wal_path.exists() and wal_path.stat().st_size > 0
+    finally:
+        engine.dispose()
+
+
+def test_wal_full_durability_survives_checkpoint_and_engine_reopen(tmp_path: Path) -> None:
+    """Committed rows under synchronous=FULL and wal_autocheckpoint=4096 survive checkpoint and reopen."""
+    db_path = tmp_path / "durability.sqlite"
+    wal_path = Path(f"{db_path}-wal")
+    run_migrations(db_path)
+    sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    engine = sqlite_db.get_cached_sqlite_engine(db_path, read_only=False)
+    try:
+        with engine.begin() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+            conn.exec_driver_sql("CREATE TABLE durable_rows (id INTEGER PRIMARY KEY, payload TEXT)")
+            for idx in range(64):
+                conn.exec_driver_sql(
+                    "INSERT INTO durable_rows (id, payload) VALUES (?, ?)",
+                    (idx, f"row-{idx}-" + ("v" * 2048)),
+                )
+
+        assert wal_path.exists() and wal_path.stat().st_size >= 32 * 1024
+        stats = sqlite_db.checkpoint_sqlite_wal(db_path, min_wal_bytes=32 * 1024, busy_timeout_ms=250)
+        assert stats is not None
+        assert stats["busy"] == 0
+        assert stats["truncated"] is True
+        assert stats["wal_bytes_after"] == 0
+
+        # Write another batch after truncation, then dispose cleanly without explicit checkpoint.
+        with engine.begin() as conn:
+            for idx in range(64, 128):
+                conn.exec_driver_sql(
+                    "INSERT INTO durable_rows (id, payload) VALUES (?, ?)",
+                    (idx, f"row-{idx}-" + ("w" * 512)),
+                )
+    finally:
+        sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    with closing(sqlite3.connect(db_path)) as verify:
+        assert verify.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert verify.execute("SELECT COUNT(*) FROM durable_rows").fetchone() == (128,)
+        assert verify.execute("SELECT payload FROM durable_rows WHERE id = 0").fetchone()[0].startswith("row-0-")
+        assert verify.execute("SELECT payload FROM durable_rows WHERE id = 127").fetchone()[0].startswith("row-127-")
+
+
+def _read_wal_checkpoint_seq(wal_path: Path) -> int:
+    """Read SQLite's WAL header checkpoint sequence number (bytes 12..16, big-endian uint32)."""
+    if not wal_path.exists() or wal_path.stat().st_size < 16:
+        return 0
+    with wal_path.open("rb") as fh:
+        header = fh.read(16)
+    if len(header) < 16:
+        return 0
+    return struct.unpack(">I", header[12:16])[0]
+
+
+def test_higher_wal_autocheckpoint_reduces_auto_checkpoint_cycles_on_hot_updates(tmp_path: Path) -> None:
+    """4096-page autocheckpoint triggers far fewer WAL checkpoint cycles than SQLite's 1000-page default."""
+    tx_count = 1600
+    payload = "p" * 2500
+
+    # Baseline: SQLite defaults (synchronous=FULL, wal_autocheckpoint=1000).
+    baseline_db = tmp_path / "baseline_full_1000.sqlite"
+    baseline_wal = Path(f"{baseline_db}-wal")
+    with closing(sqlite3.connect(baseline_db)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA wal_autocheckpoint = 1000")
+        conn.execute("CREATE TABLE hot (id INTEGER PRIMARY KEY, seq INTEGER, payload TEXT)")
+        conn.execute("INSERT INTO hot (id, seq, payload) VALUES (1, 0, ?)", (payload,))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        baseline_seq_start = _read_wal_checkpoint_seq(baseline_wal)
+        for seq in range(1, tx_count + 1):
+            conn.execute("UPDATE hot SET seq = ?, payload = ? WHERE id = 1", (seq, f"{seq:06d}:{payload}"))
+            conn.commit()
+        baseline_checkpoints = _read_wal_checkpoint_seq(baseline_wal) - baseline_seq_start
+        assert conn.execute("SELECT seq FROM hot WHERE id = 1").fetchone() == (tx_count,)
+
+    # Tuned production engine: synchronous=FULL, wal_autocheckpoint=4096.
+    tuned_db = tmp_path / "tuned_full_4096.sqlite"
+    tuned_wal = Path(f"{tuned_db}-wal")
+    engine = sqlite_db.create_sqlite_engine(tuned_db, read_only=False)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+            assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
+            conn.exec_driver_sql("CREATE TABLE hot (id INTEGER PRIMARY KEY, seq INTEGER, payload TEXT)")
+            conn.exec_driver_sql("INSERT INTO hot (id, seq, payload) VALUES (1, 0, ?)", (payload,))
+            conn.commit()
+            conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+            tuned_seq_start = _read_wal_checkpoint_seq(tuned_wal)
+            for seq in range(1, tx_count + 1):
+                conn.exec_driver_sql(
+                    "UPDATE hot SET seq = ?, payload = ? WHERE id = 1",
+                    (seq, f"{seq:06d}:{payload}"),
+                )
+                conn.commit()
+            tuned_checkpoints = _read_wal_checkpoint_seq(tuned_wal) - tuned_seq_start
+            assert conn.exec_driver_sql("SELECT seq FROM hot WHERE id = 1").scalar_one() == tx_count
+    finally:
+        engine.dispose()
+
+    # 1,600 commits writing ~2 pages each (~3,200 WAL frames) trigger multiple auto-checkpoints
+    # at the 1,000-page default, while 4,096-page autocheckpoint coalesces them with fewer resets.
+    assert baseline_checkpoints >= 2
+    assert tuned_checkpoints < baseline_checkpoints

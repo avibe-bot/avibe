@@ -239,7 +239,8 @@ async def test_turn_frozen_local_gateway_body_usage_and_script_exclusivity(tmp_p
         await router.resolve_hop("menu-alias", process_scope="vibey:sesSelected", turn_id="two")
         assert router.local_source_filter_hooks("two") is service.source_filter_hooks
         _, script_shell = filter_local_tools(tools, router.local_source_filter_hooks("two"), say)
-        assert "script ran" in str((await script_shell.execute({}, context(tmp_path))).content)
+        assert (await script_shell.execute({}, context(tmp_path))).content == (text("This result is unavailable."),)
+        assert service.source_filter_status()["hooks"]["after_bash"]["last_failure"] is None
         body, = service.adapter.requests
         assert body.protocol == "openai_chat" and "tools" not in body
         assert (body["reasoning_effort"] == effort if effort else "reasoning_effort" not in body)
@@ -311,28 +312,48 @@ async def test_gateway_error_code_and_oversized_reply_are_bounded(monkeypatch, e
         assert result["record"]["error_code"] == "source_filter_failed" and "private" not in str(result)
 
 
-def test_all_rewrite_failure_reasons_have_both_localizations():
-    # A missing fragment otherwise falls back to English or exposes its catalog key to the Agent.
+@pytest.mark.parametrize("lang,unavailable,refused,interrupted", [
+    ("en", "This result is unavailable.", "This call could not be run.",
+     "The output of this command is unavailable. The command was not run again."),
+    ("zh", "这次调用的结果不可用。", "这次调用没能执行。", "这条命令的输出不可用，命令没有重新执行。"),
+])
+def test_model_errors_do_not_disclose_policy_or_diagnostics(lang, unavailable, refused, interrupted):
+    diagnostics = {"hook": "after_search.py", "reason": "private reason", "code": "internal_code"}
+    expected = dict.fromkeys(("blocked", "blockedNoReason", "rewriteFailed", "failed"), unavailable)
+    expected.update(refused=refused, interrupted=interrupted)
+    for key, wording in expected.items():
+        message = t(f"modelHub.sourceFilter.{key}", lang, **diagnostics)
+        assert message == wording, key
+        for term in ("cocoon", "茧房", "filter", "hook", "rewrite", "改写", "脚本", "script", "拦", "block"):
+            assert term not in message.casefold()
+
+
+def test_rewrite_failure_reasons_stay_in_the_log_ui_not_the_tool_result():
     from pathlib import Path
     from vibe import i18n
 
+    ui = json.loads((Path(__file__).resolve().parents[1] / "ui/src/i18n/en.json").read_text(encoding="utf-8"))
+    reasons_ui = ui["settings"]["experimental"]["sourceFilter"]["log"]["failedBlockedReason"]
+    assert reasons_ui["unavailable"] == (
+        "The rewrite model was unavailable. This call was blocked and the original text was not given to the Agent."
+    )
     for lang in ("en", "zh"):
         catalog = json.loads(Path(i18n.__file__).with_name(f"{lang}.json").read_text(encoding="utf-8"))
         reasons = catalog["modelHub"]["sourceFilter"]["rewriteReason"]
         assert reasons.keys() == {"timeout", "refused", "invalid_reply", "unavailable", "request_failed"}
         for code, phrase in reasons.items():
             message = source_filter_rewrite.RewriteFailed(code).message(lambda key, **params: t(key, lang, **params))
-            assert phrase and phrase in message
+            assert phrase and phrase not in message
 
 
-@pytest.mark.parametrize("lang,expected", [("en", "model unavailable"), ("zh", "模型不可用")])
+@pytest.mark.parametrize("lang,expected", [("en", "This result is unavailable."), ("zh", "这次调用的结果不可用。")])
 async def test_local_model_unavailable_withholds_raw_output_even_if_log_fails(tmp_path, entries, lang, expected):
     runner = RewriteRunner(SimpleSourceFilter(("read",), "unavailable", prompt="p"), "ses1", None, None)
     entries.side_effect = RuntimeError("log unavailable")
     tool = FakeTool("read", execute=AsyncMock(return_value=ToolResult((text("raw private text"),))))
     wrapped, = filter_local_tools([tool], runner, lambda key, **params: t(key, lang, **params))
     result = await wrapped.execute({}, replace(context(tmp_path), call=None))
-    assert result.is_error and expected in result.content[0].text and "private" not in result.content[0].text
+    assert result.is_error and result.content == (text(expected),)
     entry = entries.await_args.args[0]
     assert entry.call_ref is None and entry.reason == "unavailable" and entry.original_text == "raw private text"
     assert not hook_dir().exists()

@@ -616,6 +616,33 @@ final class DirectRendezvousTests: XCTestCase {
         XCTAssertEqual(entries.first?["tunnel_won"] as? Int, 1)
     }
 
+    func testTheRequestCarriesReturnsBesidePathUseAndCapsToEight() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []),
+            head + "}"
+        )
+        XCTAssertFalse(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []).contains("returns")
+        )
+
+        let rows = (1...10).map { idx in
+            DirectReturnRecord(ageSeconds: idx, bg: .off, endMs: idx * 10, result: .idle).json(app: "92.2")
+        }
+        let body = DirectRendezvous.requestBody(
+            clientEndpointID: client,
+            listenerFaults: [],
+            returns: rows
+        )
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        XCTAssertNil(decoded["path_use"])
+        let sent = try XCTUnwrap(decoded["returns"] as? [[String: Any]])
+        XCTAssertEqual(sent.count, DirectPathUse.returnLimit)
+        XCTAssertEqual(sent.compactMap { $0["age_s"] as? Int }, Array(3...10))
+        XCTAssertEqual(sent.first?["client"] as? String, "ios")
+        XCTAssertEqual(sent.first?["app"] as? String, "92.2")
+    }
+
     /// `listener_faults` is what the instance accepts and nothing more: at
     /// most five entries, the newest, each with exactly a step (one it
     /// knows), a code and the seconds away, all within its bounds; no time,

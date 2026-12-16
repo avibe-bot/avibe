@@ -1806,3 +1806,35 @@ def test_backend_auto_update_skips_antigravity_when_auto_update_unsupported(
     assert admissions == []
     assert install_calls == []
     assert checker.state.backend_auto_update_attempts == {}
+
+
+def test_opencode_auto_update_settles_same_series_despite_major_offer(monkeypatch, tmp_path, sqlite_schema_db_factory):
+    class Coordinator:
+        async def run_when_idle(self, backend, operation):
+            return await operation()
+
+    installs = []
+    runtime = {
+        "auto_update": True,
+        "has_update": True,
+        "latest_version": "2.5.1",
+        "current_version": "1.19.5",
+        "status": "ok",
+    }
+    checker = _backend_auto_update_checker(
+        monkeypatch,
+        tmp_path,
+        sqlite_schema_db_factory,
+        Coordinator(),
+        {
+            name: runtime if name == "opencode" else {"auto_update": False}
+            for name in ("codex", "claude", "opencode", "antigravity")
+        },
+        lambda name, version: installs.append((name, version)) or {"ok": True},
+    )
+    monkeypatch.setattr("vibe.api._cached_latest", lambda name: "1.19.6" if name == "opencode-v1" else "2.5.1")
+    asyncio.run(checker._do_check())
+    assert not installs and checker.state.backend_releases_seen["opencode"]["version"] == "1.19.6"
+    _settled(checker, opencode="1.19.6")
+    asyncio.run(checker._do_check())
+    assert installs == [("opencode", "1.19.6")]

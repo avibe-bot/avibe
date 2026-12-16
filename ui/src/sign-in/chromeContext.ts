@@ -10,7 +10,7 @@ export type SignInFrameProps = {
 export type SignInChromeValue = {
   Frame: (props: SignInFrameProps) => ReactNode;
   /** Where the steps run: it picks the few lines that name the device's own tools. */
-  platform: 'ios' | 'desktop';
+  platform: 'ios' | 'android' | 'desktop';
 };
 
 export const SignInChromeContext = createContext<SignInChromeValue | null>(null);

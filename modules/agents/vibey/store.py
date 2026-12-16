@@ -186,16 +186,61 @@ class AdapterTranscriptStore:
         self._on_response(session_id, entry.row_id, message, replied, tuple(images))
         return entry
 
-    async def append_tool_result(
-        self, session_id: str, message: ToolResultMessage, *, details: Mapping[str, Any]
+    async def _append_tool_result(
+        self,
+        session_id: str,
+        message: ToolResultMessage,
+        *,
+        details: Mapping[str, Any],
+        display_facts: Optional[tuple[str, Mapping[str, Any]]] = None,
     ) -> ContextEntry:
         receipt = details.get("file_write")
         if (not message.is_error and self._file_write is not None and isinstance(receipt, Mapping)
                 and isinstance(receipt.get("path"), str) and isinstance(receipt.get("revision"), str)):
             await to_thread_joined(self._file_write, session_id, receipt["path"], receipt["revision"])
         return await self._store.append_tool_result(
-            session_id, message, details=details, agent_name=self._agents.get(session_id),
+            session_id,
+            message,
+            details=details,
+            agent_name=self._agents.get(session_id),
             turn_id=self._turns.get(session_id),
+            display_facts=display_facts,
+        )
+
+    async def append_tool_result(
+        self, session_id: str, message: ToolResultMessage, *, details: Mapping[str, Any]
+    ) -> ContextEntry:
+        return await self._append_tool_result(session_id, message, details=details)
+
+    async def append_tool_result_with_display_facts(
+        self,
+        session_id: str,
+        message: ToolResultMessage,
+        *,
+        details: Mapping[str, Any],
+        response_id: str,
+        display_facts: Mapping[str, Any],
+    ) -> ContextEntry:
+        return await self._append_tool_result(
+            session_id,
+            message,
+            details=details,
+            display_facts=(response_id, display_facts),
+        )
+
+    async def record_tool_started(
+        self,
+        session_id: str,
+        *,
+        response_id: str,
+        call_id: str,
+        started_at: str,
+    ) -> bool:
+        return await self._store.record_tool_started(
+            session_id,
+            response_id=response_id,
+            call_id=call_id,
+            started_at=started_at,
         )
 
     async def append_payload(

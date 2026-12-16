@@ -69,6 +69,8 @@ export type MobileBridgeError = {
 
 interface AvibeMobile {
   readonly contract: 1;
+  readonly platform?: 'android' | 'ios';
+  readonly authResume?: true;
   call<T>(method: string, params?: Record<string, unknown>): Promise<T>;
 }
 
@@ -85,6 +87,11 @@ const bridge = (): AvibeMobile | null => {
   if (candidate?.contract !== 1 || typeof candidate.call !== 'function') return null;
   return candidate;
 };
+
+export const mobilePlatform = (): 'ios' | 'android' =>
+  bridge()?.platform === 'android' ? 'android' : 'ios';
+
+export const canResumeMobileSignIn = (): boolean => bridge()?.authResume === true;
 
 const unavailable = (): MobileBridgeError => ({
   code: 'unavailable',
@@ -128,8 +135,9 @@ export const requestMobileOtp = (
 export const verifyMobileOtp = (
   email: string,
   code: string,
+  attemptId?: string,
 ): Promise<MobileSessionState> =>
-  call('auth.verifyOtp', { email, code });
+  call('auth.verifyOtp', { email, code, ...(attemptId ? { attemptId } : {}) });
 
 /**
  * Signs in with the account's avibe.bot password. Errors:
@@ -139,8 +147,9 @@ export const verifyMobileOtp = (
 export const signInMobileWithPassword = (
   email: string,
   password: string,
+  attemptId?: string,
 ): Promise<MobilePasswordSignInResult> =>
-  call('auth.signInWithPassword', { email, password });
+  call('auth.signInWithPassword', { email, password, ...(attemptId ? { attemptId } : {}) });
 
 /**
  * Google or GitHub in the system sign-in window, or Sign in with Apple's sheet, then the backend's
@@ -182,8 +191,16 @@ export const refreshMobileSession = (): Promise<MobileSessionState> =>
 export const verifyMobileSecondFactor = (
   method: 'totp' | 'recovery',
   code: string,
+  attemptId?: string,
+  email?: string | null,
 ): Promise<MobileSessionState> =>
-  call('auth.verifySecondFactor', { method, code });
+  call('auth.verifySecondFactor', { method, code, ...(attemptId ? { attemptId, email: email ?? null } : {}) });
+
+export const resumeMobileSignIn = (
+  attemptId: string,
+  email: string | null,
+): Promise<MobilePasswordSignInResult> =>
+  call('auth.resume', { attemptId, email });
 
 /**
  * Runs the system passkey sheet natively. Errors: `passkey_cancelled`,

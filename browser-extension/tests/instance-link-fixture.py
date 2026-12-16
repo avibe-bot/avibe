@@ -1,0 +1,267 @@
+"""Run the avibe instance channel against the Chromium extension on loopback TLS."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+import uvicorn
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import Request, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+from config.v2_config import V2Config
+from core.mobile_health_contract import MobileError
+from storage.device_channel_registry import settings_writer
+from tests.test_browser_channel_identity import (
+    _account_caller,
+    _create_session,
+    account_socket,
+    link_assertion,
+    paired_config,
+)
+from vibe import browser_channel_identity, ui_server
+from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV
+
+ROOT = Path(__file__).resolve().parents[2]
+PREFIX = "/api/browser-extension"
+CID = "avibe-browser-fixture"
+ACCOUNT = {"id": "linked-account", "email": "linked@example.test"}
+
+
+def encode(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+@pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
+def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
+    assert os.environ.get("AVIBE_HOME") == str(tmp_path)
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:instance.fixture.test,DNS:page.fixture.test",
+        "-keyout", str(key), "-out", str(cert),
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    manifest_signer = Ed25519PrivateKey.generate()
+    code_store = {}
+    bearer = secrets.token_urlsafe(32)
+    origin = None
+    stream_gets = 0
+    requests = []
+    posts = 0
+    stalled_stream = None
+    live_stream = None
+    silence_started = None
+    silence_ended = None
+    manifest_gate = None
+    manifest_waiting = False
+    evidence_path = os.environ.get("AVIBE_LINK_FIXTURE_EVIDENCE")
+    control = secrets.token_urlsafe(32)
+    state = account_socket
+    assert browser_channel_identity.load_registered_browser_identity().private_key.public_key().public_bytes_raw() == state.key
+    caller = _account_caller(state, "ses_extension_chromium_fixture")
+    if os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1":
+        from tests.test_browser_channel_identity import _start_snapshot_turn
+
+        state.client.portal.call(_start_snapshot_turn, state, caller)
+    with settings_writer() as db:
+        _create_session(db, caller.session_id, title="Read the sample page")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        account_origin = f"https://127.0.0.1:{port}"
+        instance_origin = f"https://instance.fixture.test:{port}"
+        page_origin = f"https://page.fixture.test:{port}"
+        config = V2Config.load()
+        config.remote_access.vibe_cloud.public_url = instance_origin
+        config.save()
+        assert browser_channel_identity.register_browser_identity().private_key.public_key().public_bytes_raw() == state.key
+        claims = state.claims
+
+        async def fixture(request):
+            nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting
+            params = request.query_params
+            path = request.url.path
+            if path == "/fixture/control":
+                if request.headers.get("X-Fixture-Control") != control:
+                    return Response(status_code=403)
+                action = (await request.json())
+                if "origin" in action:
+                    origin = action["origin"]
+                    assert re.fullmatch(r"chrome-extension://[a-p]{32}", origin)
+                    monkeypatch.setenv(EXTENSION_ORIGINS_ENV, origin)
+                if action.get("pause_manifest"):
+                    assert manifest_gate is None
+                    manifest_gate = asyncio.Event()
+                if action.get("release_manifest"):
+                    assert manifest_gate is not None
+                    manifest_gate.set()
+                    manifest_gate = None
+                if action.get("end_active"):
+                    conn, = state.service._by_device.values()
+                    assert conn.hold is not None
+                    await state.service.take_back(conn.id, conn.hold.id, "taken_back")
+                if action.get("create"):
+                    device_id, = state.service._by_device
+                    return JSONResponse(await state.service.create(caller, device_id))
+                if action.get("snapshot"):
+                    try:
+                        return JSONResponse(await state.request("agent", {
+                            "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
+                        }))
+                    except MobileError as error:
+                        return JSONResponse({"code": error.code})
+                if action.get("silence"):
+                    assert live_stream is not None
+                    stalled_stream = live_stream
+                    silence_started = time.monotonic()
+                if action.get("disconnect"):
+                    conn, = state.service._by_device.values()
+                    await state.service.detach(conn)
+                return JSONResponse({
+                    "connections": len(state.service._by_device), "gets": stream_gets, "posts": posts,
+                    "active": [connection.hold.id for connection in state.service._by_device.values() if connection.hold],
+                    "ended": [event.reason for event in state.service.holds._ended.values()],
+                    "requests": requests, "manifest_waiting": manifest_waiting,
+                    "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
+                })
+            if path == "/fixture/seed":
+                res = HTMLResponse("<!doctype html><h1>Fixture web session</h1>")
+                res.set_cookie("__Host-vibe_remote_session", "synthetic-lax", secure=True, httponly=True, samesite="lax")
+                res.set_cookie("fixture_cross_site", "synthetic-none", secure=True, httponly=True, samesite="none")
+                return res
+            if path == "/fixture/page":
+                return HTMLResponse('<!doctype html><html lang="en"><title>Example invoice</title><body>Example invoice café</body></html>')
+            if path == "/fixture/sensitive":
+                return HTMLResponse('''<!doctype html><title>Sensitive fixture</title><h1>Visible fixture receipt</h1>
+                    <input type="password" value="synthetic-password-marker">
+                    <input autocomplete="cc-number" value="synthetic-card-marker">
+                    <input name="cvv" value="synthetic-cvv-marker">
+                    <p>synthetic-password-marker synthetic-card-marker synthetic-cvv-marker</p>''')
+            if path == "/fixture/uncertain":
+                return HTMLResponse('''<!doctype html><title>Uncertain fixture</title>
+                    <div contenteditable aria-label="Payment details">synthetic-unknown-field</div>''')
+            if path == "/favicon.ico":
+                return Response(status_code=204)
+            redirect = origin.replace("chrome-extension://", "https://") + ".chromiumapp.org/account"
+            if path == PREFIX + "/auth/authorize":
+                assert params["client_id"] == CID and params["redirect_uri"] == redirect
+                assert params["response_type"] == "code" and params["code_challenge_method"] == "S256"
+                code = secrets.token_urlsafe(16)
+                code_store[code] = params["code_challenge"]
+                assert re.fullmatch(r"[\w-]{43}", params["state"])
+                return RedirectResponse(f"{redirect}?code={code}&state={params['state']}")
+            if path == PREFIX + "/auth/exchange":
+                body = await request.json()
+                assert request.method == "POST" and body["redirect_uri"] == redirect and body["client_id"] == CID
+                assert code_store.pop(body["code"]) == encode(hashlib.sha256(body["code_verifier"].encode()).digest())
+                return JSONResponse({"access_token": bearer, "token_type": "Bearer", "expires_in": 300, "account": ACCOUNT})
+            if request.headers.get("Authorization") != f"Bearer {bearer}" or "cookie" in request.headers:
+                return Response(status_code=401)
+            if path == PREFIX + "/session":
+                return JSONResponse({"account": ACCOUNT, "instances": [{
+                    "id": claims["instance_id"], "name": "Local café", "origin": instance_origin,
+                    "relationship": "owner", "available": True, "browser_linkable": True,
+                }]})
+            if path == PREFIX + "/manifest":
+                if manifest_gate is not None:
+                    manifest_waiting = True
+                    try:
+                        await asyncio.wait_for(manifest_gate.wait(), 8)
+                    finally:
+                        manifest_waiting = False
+                now = int(time.time())
+                fields = {"v": 1, "iss": account_origin, "aud": CID, "sub": ACCOUNT["id"], "iat": now, "exp": now + 300,
+                          "instances": [{"instance_id": claims["instance_id"], "origin": instance_origin,
+                                         "binding_id": claims["binding_id"], "key_version": claims["key_version"],
+                                         "public_key": encode(state.key)}]}
+                head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": CID}
+                signed = ".".join(encode(json.dumps(part).encode()) for part in (head, fields))
+                return JSONResponse({"manifest": signed + "." + encode(manifest_signer.sign(signed.encode()))})
+            if path == PREFIX + f"/instances/{claims['instance_id']}/assertion":
+                body = await request.json()
+                assert request.method == "POST" and body["binding_id"] == claims["binding_id"]
+                assert body["key_version"] == claims["key_version"]
+                now = int(time.time())
+                new_claims = {**claims, "challenge": body["challenge"], "credential_digest": body["credential_digest"],
+                              "iat": now, "exp": now + 60, "jti": secrets.token_urlsafe(16)}
+                return JSONResponse({"assertion": state.make_token(new_claims), "expires_in": 60})
+            return Response(status_code=404)
+
+        async def application(scope, receive, send):
+            nonlocal stream_gets, posts, live_stream, silence_ended
+            if scope["path"] != CONNECTION_PATH:
+                result = await fixture(Request(scope, receive))
+                return await result(scope, receive, send)
+            method = scope["method"]
+            headers = dict(scope["headers"])
+            trace = {"method": method, "cookie": b"cookie" in headers, "authorization": b"authorization" in headers,
+                     "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"])}
+            requests.append(trace)
+            if method == "POST" and stalled_stream is not None and headers.get(b"x-avibe-stream") == stalled_stream:
+                # Simulate a lost uplink after TLS. The browser still receives HTTP acknowledgments.
+                trace["dropped"] = True
+                await Request(scope, receive).body()
+                response = Response(status_code=204, headers={"Access-Control-Allow-Origin": origin})
+                return await response(scope, receive, send)
+            stream_id = None
+
+            async def observe(message):
+                nonlocal stream_gets, posts, live_stream, stream_id
+                if message["type"] == "http.response.start":
+                    status = message["status"]
+                    trace["status"] = status
+                    if method == "GET" and status == 200:
+                        stream_gets += 1
+                        live_stream = stream_id = dict(message["headers"])[b"x-avibe-stream"]
+                    posts += method == "POST" and status == 204
+                await send(message)
+
+            try:
+                await ui_server.app(scope, receive, observe)
+            finally:
+                if stream_id is not None and stream_id == stalled_stream and silence_ended is None:
+                    silence_ended = time.monotonic()
+
+        server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None, access_log=False,
+                                              ssl_keyfile=str(key), ssl_certfile=str(cert)))
+        portal = state.client.portal
+        task = portal.start_task_soon(server.serve, [listener])
+        try:
+            with httpx.Client(verify=ssl.create_default_context(cafile=cert), trust_env=False) as client:
+                for _ in range(200):
+                    try:
+                        if client.get(account_origin + "/fixture/page").status_code == 200:
+                            break
+                    except httpx.ConnectError:
+                        time.sleep(.02)
+                else:
+                    pytest.fail("The loopback TLS instance did not start")
+                assert int(subprocess.check_output(["df", "-Pk", str(ROOT)], text=True).splitlines()[1].split()[3]) >= 20 * 1024**2
+            env = {**os.environ, "AVIBE_LINK_FIXTURE_ACCOUNT_ORIGIN": account_origin,
+                   "AVIBE_LINK_FIXTURE_PAGE_ORIGIN": page_origin, "AVIBE_LINK_FIXTURE_INSTANCE_ORIGIN": instance_origin,
+                   "AVIBE_LINK_FIXTURE_MANIFEST_ROOT": encode(manifest_signer.public_key().public_bytes_raw()),
+                   "AVIBE_LINK_FIXTURE_TLS_CERT": str(cert), "AVIBE_LINK_FIXTURE_CONTROL": control,
+                   "AVIBE_LINK_FIXTURE_TMP": str(tmp_path),
+                   "AVIBE_LINK_FIXTURE_TEST_SNAPSHOT": os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT", "0")}
+            if evidence_path:
+                output = Path(evidence_path)
+                output.mkdir(parents=True, exist_ok=True)
+                env["AVIBE_LINK_FIXTURE_EVIDENCE"] = str(output.resolve())
+            subprocess.run(["npm", "run", "build"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=180)
+            subprocess.run(["node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=120)
+        finally:
+            server.should_exit = True
+            task.result(timeout=10)

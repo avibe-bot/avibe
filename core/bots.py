@@ -630,11 +630,68 @@ class BotService:
 
     # the Bot's Session and directory
 
+    def _read_only_engine(self):
+        from storage.db import (
+            get_cached_sqlite_engine,
+            is_migration_lock_held_by_current_thread,
+            resolve_sqlite_path,
+        )
+
+        db_path = getattr(self.store, "db_path", None)
+        url = getattr(self.engine, "url", None)
+        if (
+            isinstance(db_path, Path)
+            and not getattr(self.store, "_owns_engine", False)
+            and not is_migration_lock_held_by_current_thread(db_path)
+            and url is not None
+            and url.query.get("mode") != "ro"
+            and url.database
+            and url.database != ":memory:"
+        ):
+            try:
+                if Path(url.database).resolve() == resolve_sqlite_path(db_path).resolve():
+                    return get_cached_sqlite_engine(db_path, read_only=True)
+            except OSError:
+                pass
+        return self.engine
+
     def ensure_home(self, bot: Bot, *, authorization_context: Any = None) -> dict[str, Any]:
         """Prepare the Bot's directory and Session, creating what is missing; returns the Session payload."""
         from storage import workbench_sessions_service
 
         context = require_instance_role(authorization_context, "owner")
+        directory = bot_directory(bot.handle)
+        if (
+            directory.is_dir()
+            and (directory / ".git").exists()
+            and workbench_sessions_service.desktop_mini_owner_key(context) is not None
+        ):
+            with self._read_only_engine().connect() as conn:
+                row = conn.execute(
+                    select(agent_sessions).where(agent_sessions.c.id == bot.session_id)
+                ).mappings().first()
+                if row is not None:
+                    try:
+                        needs_repair = workbench_sessions_service._bot_session_repairs(
+                            row,
+                            session_id=bot.session_id,
+                            agent={"id": bot.agent.id, "name": bot.agent.name},
+                            workdir=str(directory),
+                            location=None,
+                            legacy_builtin=False,
+                        )
+                    except (
+                        workbench_sessions_service.MainSessionArchivedError,
+                        workbench_sessions_service.MainSessionInvariantError,
+                    ):
+                        needs_repair = True
+                    if not needs_repair:
+                        try:
+                            return workbench_sessions_service.get_session(
+                                conn, bot.session_id, authorization_context=context
+                            )
+                        except LookupError:
+                            pass
         directory = ensure_bot_directory(bot.handle)
         with self.engine.begin() as conn:
             return workbench_sessions_service.ensure_bot_session(

@@ -514,6 +514,19 @@ agent_runs = Table(
     Index("ix_agent_runs_callback_session", "callback_session_id"),
     Index("ix_agent_runs_source_actor", "source_kind", "source_actor"),
     Index("ix_agent_runs_source_session", "source_kind", "session_id", "source_actor"),
+    # Covering index for RECALL_VIEWS["sessions"] parent_session_id lookup (migration 0120):
+    # leading source_kind clusters 'agent' rows together, (created_at, id) satisfies
+    # ORDER BY without a temp B-tree, and trailing (session_policy, source_actor) avoids
+    # heap lookups while keeping the migration mechanically additive (non-partial).
+    Index(
+        "ix_agent_runs_session_parent_lookup",
+        "source_kind",
+        "session_id",
+        "created_at",
+        "id",
+        "session_policy",
+        "source_actor",
+    ),
     Index(
         "uq_agent_runs_delivery",
         "delivery_id",
@@ -1528,6 +1541,13 @@ device_channel_link_kinds = Table(
     Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),
     Column("device_id", String, primary_key=True), Column("link_epoch", String, nullable=False),
     Column("device_kind", String, nullable=False),
+)
+
+browser_account_links = Table(
+    "browser_account_links", metadata,
+    Column("link_epoch", String, primary_key=True),
+    Column("binding_id", String, nullable=False),
+    Column("account_session_id", String, nullable=False),
 )
 
 device_channel_digests = Table(

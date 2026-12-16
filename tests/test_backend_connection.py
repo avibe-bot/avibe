@@ -134,8 +134,18 @@ def test_keychain_uncertainty_and_disabled_backend_are_not_ready(connection, mon
 
 def test_opencode_permission_does_not_gate_another_backend_or_launch_daemon(connection, monkeypatch):
     from vibe import opencode_config
-    monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value={"provider"}))
-    monkeypatch.setattr(opencode_config, "read_opencode_provider_auth_entries", lambda **_: {})
+    monkeypatch.setattr(
+        api,
+        "read_opencode_native_state",
+        lambda **_kw: opencode_config.OpenCodeNativeState(
+            probe=opencode_config.OpenCodeConfigProbeResult(),
+            providers={},
+            config_api_key_ids={"provider"},
+            custom_provider_ids=set(),
+            auth_entries={},
+            v2_credentials=[],
+        ),
+    )
     monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": False})
     daemon = AsyncMock(side_effect=AssertionError("readiness must not lease an OpenCode server"))
     monkeypatch.setattr(api, "_opencode_lease", daemon)
@@ -191,8 +201,18 @@ def test_install_job_applies_persisted_path_before_admitting_connection(monkeypa
     ))
     monkeypatch.setattr(api, "install_agent", lambda name: api._run_install_command(name, ["fixture-installer"], lambda value: value))
     monkeypatch.setattr(api, "get_codex_auth", lambda: {"ok": True, "active_auth_mode": "api_key"})
-    monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value={"fixture"}))
-    monkeypatch.setattr(opencode_config, "read_opencode_provider_auth_entries", lambda **_: {})
+    monkeypatch.setattr(
+        api,
+        "read_opencode_native_state",
+        lambda **_kw: opencode_config.OpenCodeNativeState(
+            probe=opencode_config.OpenCodeConfigProbeResult(),
+            providers={},
+            config_api_key_ids={"fixture"},
+            custom_provider_ids=set(),
+            auth_entries={},
+            v2_credentials=[],
+        ),
+    )
     monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": True})
     monkeypatch.setattr(runtime, "service_process_running", lambda: application != "stopped")
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **_: 123 if application != "stopped" else None)
@@ -331,8 +351,11 @@ def test_disabled_applied_configuration_stays_saved_without_readiness(monkeypatc
         monkeypatch.setattr(api, "_request_controller_restart", marker)
         payload = {"auth_mode": "api_key", "api_key": "fixture-saved-key"}
         if backend == "opencode":
+            from vibe import opencode_config
+
             result = await asyncio.to_thread(lambda: asyncio.run(api.save_opencode_provider_auth_async("fixture", payload)))
-            assert await api._read_opencode_config_api_key("fixture") == "fixture-saved-key"
+            providers = opencode_config.load_first_opencode_user_config().providers
+            assert opencode_config.opencode_provider_settings(providers.get("fixture")).get("apiKey") == "fixture-saved-key"
         else:
             save = api.save_claude_auth if backend == "claude" else api.save_codex_auth
             result = await asyncio.to_thread(save, payload)
@@ -385,7 +408,6 @@ def test_permission_read_policy_consumes_real_file_without_overwriting(connectio
     auth_path = get_opencode_auth_path()
     auth_path.parent.mkdir(parents=True, exist_ok=True)
     auth_path.write_text('{"fixture":{"type":"api","key":"fixture-only-key"}}')
-    monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(return_value=set()))
     result = asyncio.run(api.get_backend_connection("opencode"))
     assert result["permission_required"] is required
     assert result["ready"] is (not required)
@@ -413,7 +435,7 @@ def hub_connection(connection, monkeypatch):
     connection.native_read = Mock(side_effect=native_read)
     monkeypatch.setattr(api, "get_claude_auth", connection.native_read)
     monkeypatch.setattr(api, "get_codex_auth", connection.native_read)
-    monkeypatch.setattr(api, "_read_opencode_config_api_key_provider_ids", AsyncMock(side_effect=native_read))
+    monkeypatch.setattr(api, "read_opencode_native_state", connection.native_read)
     monkeypatch.setattr(api, "opencode_permission_status", lambda **_kw: {"ok": True, "permission_allowed": True})
     return connection
 

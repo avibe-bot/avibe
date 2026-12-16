@@ -142,6 +142,37 @@ system-browser handoff endpoints in the iOS plan exist. When those endpoints
 ship, Android uses a Custom Tab and an app callback rather than inventing a
 second authentication protocol.
 
+### Account entry and instance discovery
+
+First open uses the bundled `MobileOnboarding` React page. Its account bridge
+is confined to that page's exact package origin, main frame, and owning WebView.
+The bridge accepts a listed instance ID. Native resolves the current account's
+available instance from `GET /api/mobile/session` before opening a WebView.
+Fresh launch rechecks the remembered account, instance ID, origin, and
+availability. When the last instance is offline, Android shows the instance
+list. The list puts the current instance first, then follows that account's
+order of recent use on this device. An empty account uses the shared
+installation and pairing guide. When opened from a populated instance list,
+the guide has a Back action on both platforms.
+
+Native reuses the existing email, password, TOTP, and recovery-code endpoints.
+The current WebView profile holds the control plane and runtime cookies. Logout
+retires that profile locally, even if the server cannot be reached. Android
+requires support for isolated WebView profiles. This Android onboarding slice
+shows email and password sign-in. It omits provider and primary passkey
+sign-in. A passkey-only account can use a recovery code or add an authenticator
+from account settings. An enrollment gate directs the user to set up two-step
+verification in Avibe on a computer. Android uses browser wording on password
+help and offers Back from the second factor and weak-password notice.
+
+Workbench's avatar opens Account, and its instance name opens the instance
+switcher. Android presents these as full pages over the current Workbench.
+Account and data opens the fixed privacy and account deletion pages in a
+Custom Tab when the browser supports it. The browser uses its own session and
+may request sign-in again. After the browser closes, the app rechecks the
+account session. Android Back at the start of the Workbench returns to the
+instance list, and Android Back at the account flow's root exits the app.
+
 ### Microphone, files, downloads, and back
 
 The shell requests Android's `RECORD_AUDIO` runtime permission when the selected

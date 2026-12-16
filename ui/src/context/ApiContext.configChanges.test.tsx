@@ -156,4 +156,33 @@ describe('ApiProvider config convergence', () => {
     unrelatedResponse.resolve(response({ language: 'zh' }));
     await unrelated;
   });
+
+  it('holds the Agent Activity fence immediately when called synchronously after mutateConfig', async () => {
+    const saveResponse = deferred<Response>();
+    render(<ApiProvider><CaptureApi /></ApiProvider>);
+    await waitFor(() => expect(capturedApi).not.toBeNull());
+    apiFetch.mockImplementationOnce(() => saveResponse.promise);
+
+    // Before any mutation, the fence resolves immediately on microtasks alone.
+    await expect(capturedApi!.waitForAgentActivityConfigMutations()).resolves.toBeUndefined();
+
+    // Immediately after invoking mutateConfig (even before the deferred settingsApi
+    // chunk or network request resolves), waitForAgentActivityConfigMutations must
+    // wait for that mutation to settle.
+    const mutation = capturedApi!.mutateConfig([
+      setConfigField(['ui', 'show_agent_activity'], true),
+    ]);
+    let fenceSettled = false;
+    const fence = capturedApi!.waitForAgentActivityConfigMutations().then(() => {
+      fenceSettled = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fenceSettled).toBe(false);
+
+    saveResponse.resolve(response({ ui: { show_agent_activity: true } }));
+    await mutation;
+    await fence;
+    expect(fenceSettled).toBe(true);
+  });
 });

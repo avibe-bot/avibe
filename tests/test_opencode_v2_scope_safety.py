@@ -15,11 +15,10 @@ import pytest
 from aiohttp import web
 
 from modules.agents.opencode.client_manager import OpenCodeServerLease
-from modules.agents.opencode.server import OpenCodeGeneration
+from modules.agents.opencode.server import OpenCodeGeneration, PROTOCOL_V2
 from modules.agents.opencode.v2_client import (
     OpenCodePluginNotReadyError,
     OpenCodeSessionDirectoryMismatchError,
-    OpenCodeV2Generation,
     OpenCodeV2ServerClient,
     V2_PLUGIN_ID,
     V2_PLUGIN_SOURCE,
@@ -210,7 +209,7 @@ def test_v2_location_and_picker_path_verify_actual_directory_and_canonical_serve
         ) as (client, _base_url, port):
             with pytest.raises(OpenCodeSessionDirectoryMismatchError):
                 await client.ensure_directory_ready(str(work_a))
-            assert await client.direct_picker_get("/path", str(work_a)) == {
+            assert await client.direct_picker_path(str(work_a)) == {
                 "directory": os.path.realpath(str(wrong_dir))
             }
 
@@ -218,19 +217,20 @@ def test_v2_location_and_picker_path_verify_actual_directory_and_canonical_serve
             location_payload[0] = {}
             with pytest.raises(OpenCodeSessionDirectoryMismatchError):
                 await client.ensure_directory_ready(str(work_a))
-            assert await client.direct_picker_get("/path", str(work_a)) == {"directory": ""}
+            assert await client.direct_picker_path(str(work_a)) == {"directory": ""}
 
             # Real 2.0.32 top-level shape with symlink resolves canonically and records canonical served path.
             location_payload[0] = {
                 "directory": str(work_a_link),
                 "project": {"canonical": os.path.realpath(str(work_a))},
             }
-            v2_gen = OpenCodeV2Generation(
+            v2_gen = OpenCodeGeneration(
                 generation_id="ocg_v2_sym",
                 pid=os.getpid(),
                 port=port,
                 spec_digest="d",
                 process_created_at=None,
+                protocol=PROTOCOL_V2,
                 auth_secret="test-secret",
             )
             v1_gen = OpenCodeGeneration(
@@ -244,7 +244,7 @@ def test_v2_location_and_picker_path_verify_actual_directory_and_canonical_serve
                 await v2_gen.ensure_directory_ready(str(work_a_link))
                 assert v2_gen.has_served_directory(os.path.realpath(str(work_a))) is True
                 assert v2_gen.has_served_directory(str(work_a_link)) is True
-                assert await v2_gen.direct_picker_get("/path", str(work_a_link)) == {
+                assert await v2_gen.direct_picker_path(str(work_a_link)) == {
                     "directory": os.path.realpath(str(work_a))
                 }
 

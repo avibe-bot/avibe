@@ -85,14 +85,16 @@ export type SignInMethods = {
  * result that an account change already retired.
  */
 export interface SignInAdapter<Session> {
-  readonly platform: 'ios' | 'desktop';
+  readonly platform: 'ios' | 'android' | 'desktop';
   readonly methods: SignInMethods;
   requestCode(email: string): Promise<{ cooldown_seconds: number }>;
-  verifyCode(email: string, code: string): Promise<SignInOutcome<Session>>;
-  signInWithPassword(email: string, password: string): Promise<SignInOutcome<Session>>;
+  verifyCode(email: string, code: string, attemptId?: string): Promise<SignInOutcome<Session>>;
+  signInWithPassword(email: string, password: string, attemptId?: string): Promise<SignInOutcome<Session>>;
   signInWithProvider(provider: SignInProvider): Promise<SignInOutcome<Session>>;
   signInWithPasskey(): Promise<SignInOutcome<Session>>;
-  verifySecondFactor(method: 'totp' | 'recovery', code: string): Promise<SignInOutcome<Session>>;
+  verifySecondFactor(method: 'totp' | 'recovery', code: string, attemptId?: string, email?: string | null): Promise<SignInOutcome<Session>>;
+  /** Read the session associated with a submitted attempt without sending credentials again. */
+  resume?(attemptId: string, email: string | null): Promise<SignInOutcome<Session>>;
   verifySecondFactorPasskey(): Promise<SignInOutcome<Session>>;
   /** Reads the session again: after the account turned two-step verification on elsewhere. */
   refresh?(): Promise<SignInOutcome<Session>>;

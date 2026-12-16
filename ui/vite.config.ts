@@ -177,6 +177,21 @@ export default defineConfig({
               includeDependenciesRecursively: false,
               priority: 1,
             },
+            // Lightweight shared app helpers statically imported by BOTH Chat and
+            // the desktop sidebar (excluding dynamic entries and heavy lazy libs)
+            // fold into one chunk instead of tiny 0.5–4 KiB fragments.
+            {
+              debugName: 'workbench-shared',
+              name: (id, ctx) => {
+                if (/[\\/]node_modules[\\/]/.test(id) || id.startsWith('\0')) return null
+                const { chatIds, sidebarIds, dynamicEntries, heavyLazyIds } = getChatClosure(ctx)
+                if (!chatIds.has(id) || !sidebarIds.has(id) || dynamicEntries.has(id) || heavyLazyIds.has(id)) return null
+                return 'workbench-shared'
+              },
+              minShareCount: 2,
+              includeDependenciesRecursively: false,
+              priority: 1,
+            },
             // Lightweight shared app helpers statically imported by Chat (excluding
             // dynamic entry modules, sidebar helpers, and anything pulling in heavy
             // lazy libraries like Markdown/remark or @noble/hashes) fold into one

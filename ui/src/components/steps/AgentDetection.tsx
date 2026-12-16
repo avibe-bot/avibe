@@ -390,6 +390,7 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
   const [detectionErrors, setDetectionErrors] = useState<Record<string, string>>({});
   // The lifecycle the each card's chip derives, reported up so the card can draw
   // the action the pill offers — update or upgrade-in-flight — on its state row.
+  const opencodeUpgrade = useRef<{ from: string; to: string } | undefined>(undefined);
   const [visuals, setVisuals] = useState<Partial<Record<string, BackendLifecycleVisual>>>({});
   const [refreshingAgents, setRefreshingAgents] = useState<Record<string, boolean>>({});
   const [chipRefresh, setChipRefresh] = useState<Record<string, number>>({});
@@ -644,7 +645,8 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
     let installedPath: string | null = null;
     let failure: InstallOutcomeResult | null = null;
     try {
-      const result = await api.installAgent(name);
+      const upgrade = name === 'opencode' ? opencodeUpgrade.current : undefined;
+      const result = upgrade ? await api.installAgent(name, upgrade) : await api.installAgent(name);
       if (result.ok) {
         showToast(t('backendLifecycle.upgradeSuccess'), 'success');
         const path = typeof result.path === 'string' && result.path ? result.path : null;
@@ -1122,7 +1124,10 @@ export const AgentDetection: React.FC<AgentDetectionProps> = ({ data, onNext, on
             refreshKey={chipRefresh[name]}
             externallyBusy={!!refreshingAgents[name] || !!pendingWrites[name]}
             popoverAlign="left"
-            onVisual={(visual) => setVisuals((current) => (current[name] === visual ? current : { ...current, [name]: visual }))}
+            onVisual={(visual, upgrade) => {
+              if (name === 'opencode') opencodeUpgrade.current = upgrade;
+              setVisuals((current) => (current[name] === visual ? current : { ...current, [name]: visual }));
+            }}
             onOperationChange={(pending) => {
               setPendingWrites((current) => ({ ...current, [name]: pending }));
               if (!pending) void refreshConnection(name);

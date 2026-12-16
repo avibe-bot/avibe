@@ -2562,6 +2562,58 @@ def _epoch_seconds(value: Any) -> Any:
     return cast(func.strftime("%s", value), Integer)
 
 
+def _agent_activity_touch_where(session_id: str, now: str) -> tuple[Any, ...]:
+    stored_epoch = _epoch_seconds(agent_sessions.c.last_active_at)
+    return (
+        agent_sessions.c.id == session_id,
+        # Archive is terminal, and this is the one session write with no entry
+        # point to guard: ``touch_session``'s callers reject an archived target
+        # up front (``ui_server`` and ``show_session_events`` both consult
+        # ``is_session_archived``) because a *user* action arrives at a request
+        # boundary. Agent output does not — ``archive_session`` commits the
+        # archive first and cancels the in-flight turn best-effort afterwards,
+        # so a turn keeps emitting into a row that is already archived. The
+        # predicate belongs in the UPDATE for the same reason it does at the
+        # PATCH above: a read-then-write check reserves nothing, and an archive
+        # committing in that window is exactly the case being guarded.
+        agent_sessions.c.status != "archived",
+        # A parsed comparison rather than a text one because the column holds
+        # more than one ISO shape: second-granularity ``…Z`` from
+        # ``_utc_now_iso`` here and in ``agent_session_rows`` alongside
+        # ``…+00:00`` rows from ``sessions_service``'s ``isoformat()``, which
+        # compare wrongly as text at the same instant. ``strftime('%s')``
+        # yields NULL for a NULL or undatable stamp, and that arm has to bump —
+        # a row we cannot date is a row whose rank would otherwise freeze
+        # forever.
+        or_(
+            stored_epoch.is_(None),
+            _epoch_seconds(now) - stored_epoch >= AGENT_ACTIVITY_RANK_INTERVAL_SECONDS,
+        ),
+    )
+
+
+def needs_session_agent_activity_touch(conn: Connection, session_id: str) -> bool:
+    """Read-only check matching :func:`touch_session_agent_activity`'s write predicate.
+
+    Lets read-only projection and mirror fast paths avoid opening a write
+    transaction when the 60s throttle or archive guard would turn the UPDATE
+    into a 0-row no-op. Callers that receive ``True`` still invoke
+    :func:`touch_session_agent_activity` in a write transaction so the write
+    remains atomic against concurrent archives and touches.
+    """
+
+    now = _utc_now_iso()
+    return (
+        conn.execute(
+            select(literal(1))
+            .select_from(agent_sessions)
+            .where(*_agent_activity_touch_where(session_id, now))
+            .limit(1)
+        ).scalar_one_or_none()
+        is not None
+    )
+
+
 def touch_session_agent_activity(conn: Connection, session_id: str) -> bool:
     """Rank a session as recently active because its own agent produced output.
 
@@ -2588,35 +2640,9 @@ def touch_session_agent_activity(conn: Connection, session_id: str) -> bool:
     """
 
     now = _utc_now_iso()
-    stored_epoch = _epoch_seconds(agent_sessions.c.last_active_at)
     result = conn.execute(
         update(agent_sessions)
-        .where(
-            agent_sessions.c.id == session_id,
-            # Archive is terminal, and this is the one session write with no entry
-            # point to guard: ``touch_session``'s callers reject an archived target
-            # up front (``ui_server`` and ``show_session_events`` both consult
-            # ``is_session_archived``) because a *user* action arrives at a request
-            # boundary. Agent output does not — ``archive_session`` commits the
-            # archive first and cancels the in-flight turn best-effort afterwards,
-            # so a turn keeps emitting into a row that is already archived. The
-            # predicate belongs in the UPDATE for the same reason it does at the
-            # PATCH above: a read-then-write check reserves nothing, and an archive
-            # committing in that window is exactly the case being guarded.
-            agent_sessions.c.status != "archived",
-            # A parsed comparison rather than a text one because the column holds
-            # more than one ISO shape: second-granularity ``…Z`` from
-            # ``_utc_now_iso`` here and in ``agent_session_rows`` alongside
-            # ``…+00:00`` rows from ``sessions_service``'s ``isoformat()``, which
-            # compare wrongly as text at the same instant. ``strftime('%s')``
-            # yields NULL for a NULL or undatable stamp, and that arm has to bump —
-            # a row we cannot date is a row whose rank would otherwise freeze
-            # forever.
-            or_(
-                stored_epoch.is_(None),
-                _epoch_seconds(now) - stored_epoch >= AGENT_ACTIVITY_RANK_INTERVAL_SECONDS,
-            ),
-        )
+        .where(*_agent_activity_touch_where(session_id, now))
         .values(last_active_at=now, updated_at=now)
     )
     return result.rowcount == 1

@@ -80,9 +80,10 @@ a per-Source call. Three pieces:
 - `core/handlers/model_hub/address_repair.py` is pure: given a `model_hub`
   payload and `{source_id: proven_address}`, it returns the repaired payload and
   the counts. It resolves nothing and writes nothing.
-- `ModelHubService._repair_credential_addresses` joins the two under the
-  mutation lock and persists through `_commit_synced`, the same projection owner
-  every other mutation uses, so the engine is reconciled with what was written.
+- `ModelHubService._repair_stored_model_ids` joins the two under the
+  mutation lock, then checks the result for legacy Google resource names. It
+  persists through `_commit_synced` with deferred projection: the demand syncs
+  the engine from the saved file, without rolling it back over SQLite on error.
 
 **Divergence from the first draft.** The draft had the repair take a
 `source_id`. It takes none: a route key, a menu row, a hidden-model entry and a

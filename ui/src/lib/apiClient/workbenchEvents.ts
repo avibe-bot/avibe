@@ -2,7 +2,7 @@ import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '.
 import { rememberAddressReceipt, setAddressStreamProbe } from '../addressRetired';
 import { apiFetch, recoverRemoteAuthFromSessionProbe } from '../apiFetch';
 import { isAuthorizationSensitiveReadPath } from '../authorizationCache';
-import { reprobeDeviceChannelOnStreamReconnect } from '../deviceLink';
+import { shouldReprobeDeviceChannelOnStreamReconnect } from '../deviceLinkState';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
 import { setLiveStreamVia } from '../liveStreamVia';
@@ -156,7 +156,11 @@ export function createWorkbenchEventsController(
     clearLiveSessionTitles();
     if (remoteReader) void readAuthSession({ quiet: true }).catch(() => undefined);
     void refreshVoiceConsent();
-    void reprobeDeviceChannelOnStreamReconnect(apiFetch);
+    if (shouldReprobeDeviceChannelOnStreamReconnect()) {
+      void import('../deviceLink')
+        .then((mod) => mod.reprobeDeviceChannelOnStreamReconnect(apiFetch))
+        .catch(() => undefined);
+    }
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
   };
 
