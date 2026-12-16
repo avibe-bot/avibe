@@ -842,11 +842,11 @@ def test_qualification_and_its_rehearsal_run_the_same_action_and_only_qualificat
     assert "qualification-context" in json.dumps(qualify)
     assert "released-avibe " not in json.dumps(qualify)
     assert "evidence-released-e2e" in json.dumps(qualify)
-    # Rehearse each suite against a published wheel implementing its contract.
+    # Rehearse the pinned released wheel against its own tag tests.
     (rehearsal_inputs,) = shared(rehearsal)
-    assert rehearsal_inputs["tests-source"] == "${{ matrix.tests == 'tag' && 'released-src' || '.' }}"
+    assert rehearsal_inputs["tests-source"] == "released-src"
     pins = rehearsal['strategy']['matrix']['include']
-    assert [(pin['tests'], pin['version']) for pin in pins] == [('tag', '3.2.8'), ('head', '3.2.10')]
+    assert [(pin['tests'], pin['version']) for pin in pins] == [('tag', '3.2.8')]
     assert all(len(pin['commit']) == 40 and len(pin['sha256']) == 64 for pin in pins)
     scripts = "\n".join(step.get("run", "") for step in rehearsal["steps"])
     for forbidden in ("released-avibe ", "evidence-", "receipt", "model_hub_engine_channel.py"):
