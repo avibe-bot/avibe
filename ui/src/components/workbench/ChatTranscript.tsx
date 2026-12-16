@@ -557,8 +557,10 @@ export const Transcript = memo(function Transcript({
   const setFollowingTail = useCallback(
     (next: boolean, reason: OpenFlagReason) => {
       if (pinnedRef.current !== next) noteOpenFlag(next, reason);
-      // Back on the tail the reader follows what arrives: nothing waits for rest any more.
-      if (next && !pinnedRef.current) releaseCarryRef.current();
+      // An explicit return to the tail (a send, the way back to the latest message, a chat opening) ends the
+      // wait for rest. Scrolling there by hand does not: the reader is still moving (a drag, momentum, the
+      // rubber band), and the hold ends when they come to rest.
+      if (next && !pinnedRef.current && reason !== 'reached-bottom') releaseCarryRef.current();
       pinnedRef.current = next;
     },
     [pinnedRef],

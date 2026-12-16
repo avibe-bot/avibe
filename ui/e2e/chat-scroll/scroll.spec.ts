@@ -635,9 +635,10 @@ test('chips that arrive after Agent Activity turns on under a held finger wait f
   expect(Math.abs((await page.evaluate(() => window.__scrollLab.refTop()))! - reference!)).toBeLessThanOrEqual(1);
 });
 
-// The hold ends with the follow: a reader who comes back to the latest message gets the chips at once, without
-// waiting for the transcript to come to rest (scroll events here keep coming, as a long glide's do).
-test('chips held while the reader is carried are drawn the moment they are back at the latest message', async ({ page }) => {
+// The hold ends with an explicit return to the tail: a reader who sends a message, or goes back to the latest
+// one, gets the chips at once, without waiting for the transcript to come to rest (scroll events here keep
+// coming every frame, as during a long drag, so rest never arrives).
+test('chips held while the reader is carried are drawn the moment they send a message', async ({ page }) => {
   await open(page, 'delay=0&images=0&activity=1&records=1&summaryHold=1&count=400');
   await page.evaluate(() => window.__scrollLab.reader());
   await transcript(page).evaluate((el) => {
@@ -654,19 +655,20 @@ test('chips held while the reader is carried are drawn the moment they are back 
   await page.evaluate(() => window.__scrollLab.releaseSummary());
   await page.waitForTimeout(500);
   expect(await transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBe(0);
-  // The reader turns round and runs down to the latest message; the platform's scroll events keep coming.
+  // The movement stops, but the platform's scroll events keep coming.
   await transcript(page).evaluate((el) => {
     (window as unknown as { fling: { stop: boolean } }).fling.stop = true;
-    window.__scrollLab.reader();
-    const down = () => {
-      const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
-      el.scrollTop += Math.min(gap, 120);
+    const tick = () => {
       el.dispatchEvent(new Event('scroll'));
-      requestAnimationFrame(down);
+      requestAnimationFrame(tick);
     };
-    requestAnimationFrame(down);
+    requestAnimationFrame(tick);
   });
+  await page.waitForTimeout(400);
+  expect(await transcript(page).locator('[data-transcript-key^="activity:"]').count()).toBe(0);
+  await page.locator('[contenteditable="true"]').first().click();
+  await page.keyboard.type('hello');
+  await page.keyboard.press('Enter');
   await expect.poll(() => fromBottom(page)).toBeLessThan(2);
-  // Well inside the quiet a rest needs (a scroll every frame never lets it come), the chips are there.
-  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count(), { timeout: 1000 }).toBeGreaterThan(0);
+  await expect.poll(() => transcript(page).locator('[data-transcript-key^="activity:"]').count(), { timeout: 1500 }).toBeGreaterThan(0);
 });
