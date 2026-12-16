@@ -845,3 +845,135 @@ async def test_malformed_call_recovery_persists_tool_start_before_execution_for_
         sibling_release.set()
         turn_task.cancel()
         await asyncio.gather(turn_task, return_exceptions=True)
+
+
+async def test_error_partial_narration_and_record_tool_started_preserve_reset_steer_guard(
+    engine, session, tmp_path, monkeypatch,
+):
+    """P1+P2 regression for #5656/#5658: narration on a malformed-call recovery
+    (``stop_reason='error'``) partial response must hold SQLite's write lock across
+    ``_write_committed_row`` so it cannot clobber ``record_tool_started``'s durable
+    ``started_at`` and cause ``reset_bot_conversation`` to replay an already-handled steer."""
+    import threading
+    from sqlalchemy import event
+
+    from core.agent_core.agent.events import ToolStarted
+    from core.agent_core.ai.provider import MalformedToolCall
+    from tests.agent_core.fakes import FakeTool
+
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    monkeypatch.setattr("core.message_mirror.get_cached_sqlite_engine", lambda *a, **kw: engine)
+
+    began, go, ran, mirrored = (asyncio.Event() for _ in range(4))
+    narration_read = asyncio.Event()
+    sibling_running = threading.Event()
+    loop = asyncio.get_running_loop()
+    observed: list[tuple[str, bool]] = []
+
+    def interleave(conn, _cursor, statement, _parameters, _context, _many):
+        sql = " ".join(statement.upper().split())
+        if not observed and sql.startswith("UPDATE MESSAGES SET") and "CONTENT_JSON" in sql and "METADATA_JSON" in sql:
+            # Narration just read its copy of the error response. A writer reservation
+            # serializes this update with record_tool_started and closes the race.
+            in_tx = bool(conn.connection.driver_connection.in_transaction)
+            observed.append(("narration_holds_transaction", in_tx))
+            loop.call_soon_threadsafe(narration_read.set)
+            if not in_tx:
+                observed.append(("sibling_started_before_narration_update", sibling_running.wait(4)))
+
+    event.listen(engine, "before_cursor_execute", interleave)
+
+    async def action(_arguments, ctx):
+        if ctx.tool_call_id == "initial":
+            began.set()
+            await go.wait()
+            return ToolResult((text("ok"),))
+        assert ctx.tool_call_id == "valid"
+        sibling_running.set()
+        ran.set()
+        await asyncio.Future()
+
+    initial = ToolCallBlock("initial", "echo", {})
+    valid = ToolCallBlock("valid", "echo", {"id": "1"})
+    invalid = ToolCallBlock("invalid", "echo", {})
+    err = ProviderError(
+        "invalid_request",
+        "malformed tool arguments",
+        False,
+        partial=assistant("Looking now.", calls=(valid, invalid), stop_reason="error"),
+        continuable=True,
+        malformed_tool_calls=(MalformedToolCall(id="invalid", name="echo"),),
+    )
+    fake = FakeTool("echo", execute=action)
+    bot = _Harness(
+        engine,
+        tmp_path,
+        "avibe",
+        [[Done(assistant("", calls=(initial,)))], [err], [Done(assistant("post reset"))]],
+        tools=[fake],
+        session_id=bot_id,
+    )
+    record = bot.agent.store.record_tool_started
+
+    async def schedule(*args, **kwargs):
+        await asyncio.wait_for(narration_read.wait(), 4)
+        return await record(*args, **kwargs)
+
+    monkeypatch.setattr(bot.agent.store, "record_tool_started", schedule)
+
+    req = bot.request("old input")
+    tid = req.context.platform_specific["turn_token"]
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    manager = SessionTurnManager(controller, build_context=_context)
+    manager._engine = engine
+    manager._resume_post_terminal = AsyncMock()
+
+    async def stop(_context):
+        return await bot.agent.handle_stop(replace(req, message="stop"))
+
+    controller.command_handler.handle_stop = AsyncMock(side_effect=stop)
+    original = bot.agent._on_event
+
+    async def observe_event(run, ev):
+        await original(run, ev)
+        if isinstance(ev, ToolStarted) and ev.tool_call_id == "valid":
+            mirrored.set()
+
+    monkeypatch.setattr(bot.agent, "_on_event", observe_event)
+
+    async def run():
+        await bot.agent.handle_message(req)
+        assert await manager.terminalize_turn(tid, outcome="canceled")
+        manager.in_flight.pop(bot_id)
+
+    task = asyncio.create_task(run())
+    manager.in_flight[bot_id] = Turn(task=task, context=req.context, logical_turn_id=tid)
+    try:
+        await asyncio.wait_for(began.wait(), 6)
+        native, = bot.controller.started
+        manager._active_identity = lambda *args: (tid, native)
+        body = "already handled"
+        did, aid = bot.open_steer(body, tid, native)
+        receipt = await bot.agent.steer_active_turn(
+            SteerRequest(bot_id, tid, native, body, attempt_id=aid),
+            ActiveSteerTarget("runtime", tid, req.context, req, bot.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        bot.accept_steer(did, aid, tid)
+        go.set()
+        await asyncio.wait_for(asyncio.gather(ran.wait(), mirrored.wait()), 6)
+        assert body in repr(bot.provider.requests[1].messages)
+        result = await asyncio.wait_for(manager.reset_bot_conversation(bot_id, notice="Conversation reset"), 8)
+        await task
+        assert result["ok"], result
+        with engine.connect() as conn:
+            queued = [(r["id"], r["text"]) for r in message_deliveries.list_queued(conn, bot_id)]
+            assert not queued
+        assert ("narration_holds_transaction", True) in observed, observed
+    finally:
+        event.remove(engine, "before_cursor_execute", interleave)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
