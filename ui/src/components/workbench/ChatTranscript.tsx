@@ -145,6 +145,7 @@ function transcriptOwnsUpwardInput(target: EventTarget, root: HTMLElement): bool
   return true;
 }
 
+// (control run: untouched logic)
 const NO_AGENTS: VibeAgentBrief[] = [];
 const NO_IDS: ReadonlySet<string> = new Set();
 
