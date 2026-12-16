@@ -156,10 +156,7 @@ export function createWorkbenchEventsController(
     return session;
   };
 
-  const announceStreamGap = ({
-    evictInFlight = true,
-    serviceReconnected = false,
-  }: { evictInFlight?: boolean; serviceReconnected?: boolean } = {}) => {
+  const announceStreamGap = ({ evictInFlight = true }: { evictInFlight?: boolean } = {}) => {
     if (evictInFlight) invalidateInFlightGets();
     noteLocalStoreStreamGap();
     clearLiveSessionTitles();
@@ -170,21 +167,22 @@ export function createWorkbenchEventsController(
         .then((mod) => mod.reprobeDeviceChannelOnStreamReconnect(apiFetch))
         .catch(() => undefined);
     }
-    if (serviceReconnected) {
-      transport.deleteReadCacheKey('/api/version');
-      if (!hasNativeDeviceLinkV1() && !browserRestartHintRefreshController) {
-        const controller = new AbortController();
-        browserRestartHintRefreshController = controller;
-        void refreshBrowserRestartHintFromVersion(controller.signal)
-          .catch(() => undefined)
-          .finally(() => {
-            if (browserRestartHintRefreshController === controller) {
-              browserRestartHintRefreshController = null;
-            }
-          });
-      }
-    }
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
+  };
+
+  const refreshBrowserRestartHintOnControllerConnect = () => {
+    if (hasNativeDeviceLinkV1() || browserRestartHintRefreshController) return;
+    const controller = new AbortController();
+    browserRestartHintRefreshController = controller;
+    void refreshBrowserRestartHintFromVersion(controller.signal, () => {
+      transport.deleteReadCacheKey('/api/version');
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        if (browserRestartHintRefreshController === controller) {
+          browserRestartHintRefreshController = null;
+        }
+      });
   };
 
   const emitLocalSessionActivity = (data: SessionActivityPayload) => {
@@ -527,7 +525,6 @@ export function createWorkbenchEventsController(
     getWorkbenchEventReconnectLoop().attemptStarted();
     source.addEventListener('connected', (e: MessageEvent) => {
       if (eventSource !== source) return;
-      const wasConnected = eventStreamHasConnected;
       noteWorkbenchStreamFrame('other');
       try {
         const parsed = JSON.parse(e.data) as {
@@ -562,12 +559,7 @@ export function createWorkbenchEventsController(
       }
       if (eventConnection) {
         getWorkbenchEventReconnectLoop().streamOpened();
-        // A browser-leg `connected` event only proves the UI server is up, not the Controller;
-        // wait for `workbench.events.bridge.status` `{ connected: true }` on that leg.
-        const controllerReconnected = eventConnection.source === 'controller'
-          && (wasConnected || serviceReconnectPending);
-        if (controllerReconnected) serviceReconnectPending = false;
-        announceStreamGap({ serviceReconnected: controllerReconnected });
+        announceStreamGap();
       }
     });
     source.addEventListener('heartbeat', (e: MessageEvent) => {
@@ -601,9 +593,12 @@ export function createWorkbenchEventsController(
           handlers.onAny?.(envelope);
           handlers.onEventBridgeStatus?.(envelope.data);
         });
+        if (previousLeg === 'disconnected' && connected) {
+          announceStreamGap();
+        }
         if (connected && (previousLeg === 'disconnected' || serviceReconnectPending)) {
           serviceReconnectPending = false;
-          announceStreamGap({ serviceReconnected: true });
+          refreshBrowserRestartHintOnControllerConnect();
         }
       },
     });

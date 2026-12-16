@@ -54,6 +54,10 @@ export type VersionProbeStore = {
   browserRetryVisibilityCleanup: (() => void) | null;
   /** Abort controller for an active browser-tab backoff re-read. */
   browserRetryController: AbortController | null;
+  /** Payload object identities already applied to the browser-tab observer (ignores cached re-deliveries). */
+  appliedBrowserVersionPayloads: WeakSet<object>;
+  /** Drops the API client's `/api/version` read cache after an uncached network read is applied. */
+  browserVersionCacheDropper: (() => void) | null;
 };
 
 export type DocumentLinkState = {
@@ -114,6 +118,8 @@ export function probeStoreFor(key: object): VersionProbeStore {
       browserRetryPendingWhenVisible: false,
       browserRetryVisibilityCleanup: null,
       browserRetryController: null,
+      appliedBrowserVersionPayloads: new WeakSet(),
+      browserVersionCacheDropper: null,
     };
     probeStores.set(key, store);
   }
@@ -254,7 +260,7 @@ function scheduleNextBrowserHintRetry(store: VersionProbeStore): void {
       .then((payload) => {
         if (controller.signal.aborted) return;
         if (payload) {
-          observeBrowserVersionRestartHint(payload, seq);
+          observeBrowserVersionRestartHint(payload, seq, { dropCache: true });
         } else if (seq >= store.browserVersionAppliedSeq && store.browserRetryCount < BACKOFF_DELAYS_MS.length) {
           scheduleNextBrowserHintRetry(store);
         }
@@ -284,15 +290,19 @@ async function fetchBrowserVersionPayload(signal?: AbortSignal): Promise<Record<
   });
 }
 
+/** Registers the API client's `/api/version` cache invalidator for applied uncached reads. */
+export function registerBrowserVersionCacheDropper(dropper: () => void): void {
+  currentProbeStore().browserVersionCacheDropper = dropper;
+}
+
 /**
- * Starts a fresh external browser-tab `/api/version` read (mount, return to window, or
- * service reconnect). Returns a monotonic sequence number so out-of-order responses cannot
- * overwrite newer ones, and cancels any queued backoff retry from an earlier read.
+ * Issues a monotonic sequence number for a browser-tab `/api/version` read so out-of-order
+ * responses cannot overwrite newer ones. Does NOT cancel an active backoff schedule or reset
+ * its retry count: only a known answer (`device_channel === 1`, absent, or a valid hint) does.
  */
 export function beginBrowserVersionRead(): number {
   if (hasNativeDeviceLinkV1()) return 0;
   const store = currentProbeStore();
-  clearBrowserHintRetry(store);
   return ++store.browserVersionSeq;
 }
 
@@ -302,25 +312,39 @@ export function beginBrowserVersionRead(): number {
  * (with its three back-offs) remains the sole writer there.
  *
  * Three answers, three meanings:
- * - `device_channel === 0` with a valid hint: light or replace with that sentence, stop retries.
+ * - `device_channel === 0` with a valid hint: light or replace with that sentence, cancel retries.
  * - `device_channel === 0` without a valid hint: not known yet (service may still be starting) —
- *   keep whatever is shown and re-read on `BACKOFF_DELAYS_MS` (2 s, 5 s, 15 s; paused while hidden).
- * - `device_channel === 1` (or absent on an older instance): well — clear notice and stop retries.
+ *   keep whatever is shown and re-read on `BACKOFF_DELAYS_MS` (2 s, 5 s, 15 s; paused while hidden;
+ *   at most 3 re-reads per not-known episode).
+ * - `device_channel === 1` (or absent on an older instance): well — clear notice and cancel retries.
+ *
+ * Cached re-deliveries of an already-applied payload object are ignored by identity, and any
+ * uncached network read drops the `/api/version` read cache once applied.
  */
-export function observeBrowserVersionRestartHint(body: unknown, seq?: number): void {
+export function observeBrowserVersionRestartHint(
+  body: unknown,
+  seq?: number,
+  options?: { dropCache?: boolean; onApplied?: () => void },
+): void {
   if (hasNativeDeviceLinkV1()) return;
   const store = currentProbeStore();
+  const isObj = typeof body === 'object' && body !== null;
+  if (isObj && store.appliedBrowserVersionPayloads.has(body)) return;
   if (seq !== undefined) {
     if (seq < store.browserVersionAppliedSeq) return;
     store.browserVersionAppliedSeq = seq;
   }
+  if (isObj) store.appliedBrowserVersionPayloads.add(body);
+  if (options?.dropCache) store.browserVersionCacheDropper?.();
+  options?.onApplied?.();
+
   const hint = extractRestartSentence(body);
   if (hint !== null) {
     clearBrowserHintRetry(store);
     setRestartHint(store, hint);
     return;
   }
-  const channel = typeof body === 'object' && body !== null && !Array.isArray(body)
+  const channel = isObj && !Array.isArray(body)
     ? (body as Record<string, unknown>).device_channel
     : undefined;
   if (channel === 0) {
@@ -332,17 +356,20 @@ export function observeBrowserVersionRestartHint(body: unknown, seq?: number): v
 }
 
 /**
- * Performs one bounded (10 s deadline) cache-bypassing `/api/version` read on service reconnect
- * in non-iOS-bridge tabs, unconditionally lighting or clearing the restart notice (and arming
- * the bounded backoff schedule if the service is still in its `device_channel: 0` start window).
+ * Performs one bounded (10 s deadline) cache-bypassing `/api/version` read on controller-leg
+ * reconnect in non-iOS-bridge tabs, unconditionally lighting or clearing the restart notice (and
+ * arming the bounded backoff schedule if the service is still in its `device_channel: 0` window).
  */
-export async function refreshBrowserRestartHintFromVersion(signal?: AbortSignal): Promise<void> {
+export async function refreshBrowserRestartHintFromVersion(
+  signal?: AbortSignal,
+  onApplied?: () => void,
+): Promise<void> {
   if (hasNativeDeviceLinkV1()) return;
   const seq = beginBrowserVersionRead();
   const payload = await fetchBrowserVersionPayload(signal);
   if (signal?.aborted) return;
   if (payload) {
-    observeBrowserVersionRestartHint(payload, seq);
+    observeBrowserVersionRestartHint(payload, seq, { dropCache: true, onApplied });
   }
 }
 
@@ -374,6 +401,7 @@ export function resetProbeStore(store: VersionProbeStore): void {
   clearBrowserHintRetry(store);
   store.browserVersionSeq += 1;
   store.browserVersionAppliedSeq = store.browserVersionSeq;
+  store.appliedBrowserVersionPayloads = new WeakSet();
   store.inFlightController?.abort();
   store.inFlightController = null;
   store.inFlight = null;

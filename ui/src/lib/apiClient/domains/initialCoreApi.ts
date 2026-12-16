@@ -11,7 +11,11 @@ import {
   type MainBotUnavailableCode,
 } from '../../bots';
 import type { ConfigMutation } from '../../configMutations';
-import { beginBrowserVersionRead, observeBrowserVersionRestartHint } from '../../deviceLinkState';
+import {
+  beginBrowserVersionRead,
+  observeBrowserVersionRestartHint,
+  registerBrowserVersionCacheDropper,
+} from '../../deviceLinkState';
 import { parseHomePreferences, type HomePreferences } from '../../homePreferences';
 import { forgetLocalSnapshots } from '../../localSnapshots';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
@@ -141,11 +145,13 @@ export function createInitialSystemApi({
   readAuthSession: (opts?: { quiet?: boolean }) => Promise<SessionInfo>;
 }) {
   const { getJson, getCachedJson, postJson } = transport;
+  registerBrowserVersionCacheDropper(() => transport.deleteReadCacheKey('/api/version'));
   return {
     getVersion: (
       options?: { cache?: boolean; background?: boolean; signal?: AbortSignal },
     ): Promise<VersionInfo> => {
       const seq = beginBrowserVersionRead();
+      const uncached = Boolean(options?.background || options?.cache === false);
       const request = options?.background
         ? withApiDeadline(10_000, options.signal, async (signal) => {
           const response = await apiFetch('/api/version', { signal });
@@ -157,7 +163,7 @@ export function createInitialSystemApi({
         })
         : getCachedJson<VersionInfo>('/api/version', 10_000, options);
       return request.then((payload) => {
-        observeBrowserVersionRestartHint(payload, seq);
+        observeBrowserVersionRestartHint(payload, seq, { dropCache: uncached });
         return payload;
       });
     },
