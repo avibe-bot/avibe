@@ -55,7 +55,7 @@ interface BackendLifecycleChipProps {
       beside the pill, on the card's state row, so a host that owns those actions
       needs to know which one the chip currently derives. Settings renders no
       such row and passes nothing. */
-  onVisual?: (visual: Visual) => void;
+  onVisual?: (visual: Visual, upgrade?: { from: string; to: string }) => void;
   /** Bumped by a host that applied an upgrade through its own affordance — the
       setup card's state-row button — so the chip's projection, and with it the
       pill, follows a change the chip did not make itself. The pill reads as
@@ -251,9 +251,13 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
       ? failure.result
       : null;
 
+  const upgrade = React.useMemo(() => (
+    name === 'opencode' && visual === 'update' && boundRuntime?.current_version && boundRuntime.latest_version
+      ? { from: boundRuntime.current_version, to: boundRuntime.latest_version } : undefined
+  ), [name, visual, boundRuntime?.current_version, boundRuntime?.latest_version]);
   React.useEffect(() => {
-    onVisual?.(visual);
-  }, [visual, onVisual]);
+    onVisual?.(visual, upgrade);
+  }, [visual, upgrade, onVisual]);
 
   const handleUpgrade = async () => {
     if (selectionUnsaved) return;
@@ -263,7 +267,7 @@ export const BackendLifecycleChip: React.FC<BackendLifecycleChipProps> = ({
     try {
       let installedPath: string | null = null;
       try {
-        const result = await api.installAgent(name);
+        const result = upgrade ? await api.installAgent(name, upgrade) : await api.installAgent(name);
         if (result.ok) {
           showToast(t('backendLifecycle.upgradeSuccess'), 'success');
           installedPath = typeof result.path === 'string' && result.path ? result.path : null;

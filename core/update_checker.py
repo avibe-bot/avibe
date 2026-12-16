@@ -699,6 +699,12 @@ class UpdateChecker:
                     and latest
                 ):
                     continue
+                if backend == "opencode" and not broken:
+                    current = runtime.get("current_version") or ""
+                    if current.startswith("1.") and not latest.startswith("1."):
+                        latest = await asyncio.to_thread(api._cached_latest, "opencode-v1")
+                    if not latest or current.split(".")[0] != latest.split(".")[0] or not api._compare_versions(current, latest):
+                        continue
                 if not broken and not await asyncio.to_thread(self._backend_release_settled, backend, latest):
                     continue
                 attempt = self.state.backend_auto_update_attempts.get(backend)
@@ -763,7 +769,8 @@ class UpdateChecker:
             # An installer that failed or timed out can also leave no launcher at all.
             if runtime.get("status") not in {"broken", "missing"}:
                 return "not_needed"
-            restored = await asyncio.to_thread(api.install_agent, name, version=previous)
+            restore_kw = {"restore": True} if name == "opencode" else {}
+            restored = await asyncio.to_thread(api.install_agent, name, version=previous, **restore_kw)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Backend %s restore after a failed upgrade raised: %s", name, exc)
             return "failed"

@@ -11491,7 +11491,9 @@ def agent_install(name):
 
     from vibe import api
 
-    result = api.start_agent_install_job(name)
+    body = request.get_json(silent=True) if name == "opencode" else None
+    upgrade = body.get("upgrade") if isinstance(body, dict) else None
+    result = api.start_agent_install_job(name, upgrade=upgrade) if upgrade is not None else api.start_agent_install_job(name)
     return jsonify(result)
 
 

@@ -68,10 +68,10 @@ export function createModelsApi(transport: ApiTransport) {
     };
   };
 
-  const startAndPollAgentInstall = async (name: string): Promise<InstallResult> => {
+  const startAndPollAgentInstall = async (name: string, upgrade?: { from: string; to: string }): Promise<InstallResult> => {
     const started = await postJson<InstallResult>(
       `/api/agent/${encodeURIComponent(name)}/install`,
-      {},
+      upgrade ? { upgrade } : {},
     );
     const jobId = typeof started?.job_id === 'string' ? started.job_id : null;
     if (!jobId) return started;
@@ -123,7 +123,7 @@ export function createModelsApi(transport: ApiTransport) {
         runtime,
       };
     },
-    installAgent: (name: string): Promise<InstallResult> => startAndPollAgentInstall(name),
+    installAgent: startAndPollAgentInstall,
     listDependencies: ({ ids, signal }: DependencyReadOptions = {}): Promise<DependenciesResult> => {
       const params = new URLSearchParams();
       for (const id of ids ?? []) params.append('id', id);

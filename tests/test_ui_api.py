@@ -2398,7 +2398,7 @@ def test_install_agent_updates_existing_private_backend(monkeypatch, tmp_path, b
     monkeypatch.setattr(
         api,
         "_run_desktop_backend_install",
-        lambda name, _truncate: calls.append(name) or {"ok": True, "path": "managed"},
+        lambda name, _truncate, **kwargs: calls.append(name) or {"ok": True, "path": "managed"},
     )
 
     result = api.install_agent(backend)
@@ -2445,7 +2445,7 @@ def test_install_agent_never_upgrades_an_external_cli_for_a_missing_private_back
     monkeypatch.setattr(
         api,
         "_run_desktop_backend_install",
-        lambda name, _truncate: managed.append(name) or {"ok": True, "path": "managed"},
+        lambda name, _truncate, **kwargs: managed.append(name) or {"ok": True, "path": "managed"},
     )
 
     result = api.install_agent(backend)

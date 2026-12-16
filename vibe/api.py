@@ -10654,7 +10654,7 @@ def _agent_runtime_fingerprint(name: str, detection: dict | None = None) -> tupl
         return None
 
 
-def start_agent_install_job(name: str) -> dict:
+def start_agent_install_job(name: str, *, upgrade: dict | None = None) -> dict:
     """Start backend CLI install/upgrade in a background job.
 
     The UI request path must not run package-manager subprocesses directly:
@@ -10693,7 +10693,7 @@ def start_agent_install_job(name: str) -> dict:
         try:
             refresh_supported = supports_runtime_refresh(name)
             runtime_before = _agent_runtime_fingerprint(name) if refresh_supported else None
-            result = install_agent(name)
+            result = install_agent(name, upgrade=upgrade) if upgrade is not None else install_agent(name)
             verified = result.get("detection")
             if result.get("ok") and (not isinstance(verified, dict) or verified.get("status") != "ok"
                                      or not verified.get("version") or verified.get("path") != result.get("path")):
@@ -10994,7 +10994,7 @@ def _run_desktop_backend_install(name: str, truncate_output, *, version: str | N
     }
 
 
-def install_agent(name: str, *, version: str | None = None) -> dict:
+def install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool, one install per backend at a time.
 
     Settings runs this in the UI process and backend auto-update in the
@@ -11018,6 +11018,8 @@ def install_agent(name: str, *, version: str | None = None) -> dict:
             "path": None,
         }
     try:
+        if name == "opencode":
+            return _install_agent(name, version=version, upgrade=upgrade, restore=restore)
         return _install_agent(name, version=version)
     finally:
         lock.release()
@@ -11064,7 +11066,11 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
         # Check before network activity, then in the actual non-login bootstrap
         # shell. No startup hook/imported function can restore the old PATH.
         consumer = [bash, "--noprofile", "--norc", "-s", "--", "--no-modify-path"]
-        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://opencode.ai/install"])
+        if not version:
+            return _cli_repair_refusal(name)
+        consumer.extend(["--version", version])
+        url = "https://opencode.ai/v2/install" if version.startswith("2.") else "https://opencode.ai/install"
+        download = shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), url])
         # Prefix the guard to the streamed script rather than sourcing a pipe
         # through /dev/stdin (macOS bash may see an empty source before data arrives).
         script = "set -euo pipefail; " + guard + "{ printf '%s\\n' " + shlex.quote(guard) + "; " + download + "; } | " + shlex.join(consumer)
@@ -11097,7 +11103,9 @@ def _repair_broken_cli(name: str, selected: str, truncate_output, *, version: st
             cmd = [bash, "--noprofile", "--norc", "-c", "set -euo pipefail; " + shlex.join([curl, "-fsSL", *shlex.split(CURL_INSTALL_RETRY_FLAGS), "https://antigravity.google/cli/install.sh"]) + " | " + shlex.join([bash, "--noprofile", "--norc"])]
     else:
         return _cli_repair_refusal(name)
-    return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env, expected_path=source.destination)
+    expected = version or ("1" if source.package == "opencode-ai" else "2")
+    return _run_install_command(name, cmd, truncate_output, mode="repair", env=command_env,
+                                expected_path=source.destination, expected_version=expected if name == "opencode" else None)
 
 
 def _native_vendor_install_target(name: str) -> str | None:
@@ -11105,7 +11113,23 @@ def _native_vendor_install_target(name: str) -> str | None:
     return str(target) if target is not None else None
 
 
-def _install_agent(name: str, *, version: str | None = None) -> dict:
+def _private_opencode_version(selected: str) -> str | None:
+    # A private release retains its package even when its binary is damaged.
+    for parent in Path(selected).parents:
+        if parent.name == "node_modules" and is_desktop_backend_path(str(parent)):
+            for package, major in (("opencode-ai", "1"), ("@opencode/cli", "2")):
+                try:
+                    manifest = json.loads((parent / package / "package.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(manifest, dict) and manifest.get("name") == package:
+                    version = manifest.get("version")
+                    if isinstance(version, str) and re.fullmatch(major + r"\.\d+\.\d+", version):
+                        return version
+    return None
+
+
+def _install_agent(name: str, *, version: str | None = None, upgrade: dict | None = None, restore: bool = False) -> dict:
     """Install (or upgrade) an agent CLI tool.
 
     Existing installations keep their install method and their selected
@@ -11173,6 +11197,51 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             return existing_path
         return None
 
+    health = None
+    major_upgrade = False
+    if name == "opencode":
+        # Check the selected launcher under the install lock, including private
+        # generations. A background pin alone never authorizes a major change.
+        health = detect_cli(configured_path, name)
+        current = health.get("version")
+        if upgrade is not None:
+            if not isinstance(upgrade, dict) or not current or upgrade.get("from") != current:
+                return _cli_repair_refusal(name)
+            version = upgrade.get("to")
+            if not version:
+                return _cli_repair_refusal(name)
+        if version is not None and (not isinstance(version, str) or not re.fullmatch(r"[12]\.\d+\.\d+", version)):
+            return _cli_repair_refusal(name)
+        if current:
+            if not current.startswith(("1.", "2.")) or restore:
+                return _cli_repair_refusal(name)
+            if version:
+                major_upgrade = upgrade is not None and current.startswith("1.") and version.startswith("2.")
+                if not _compare_versions(current, version) or (version[0] != current[0] and not major_upgrade):
+                    return _cli_repair_refusal(name)
+        elif health["status"] == "missing" and configured_path == name and not restore:
+            if version or os.path.lexists(_native_vendor_install_target(name)):
+                return _cli_repair_refusal(name)
+        elif health["status"] == "unknown":
+            return _cli_repair_refusal(name)
+
+        private = _owned_path(is_desktop_backend_path)
+        if private:
+            if not current:
+                current = _private_opencode_version(private)
+                if not current or (version and version[0] != current[0]):
+                    return _cli_repair_refusal(name)
+            if not version:
+                version = current
+        elif not current and (health["status"] != "missing" or configured_path != name or restore):
+            selected = health["path"] or (_native_vendor_install_target(name) if configured_path == name else configured_path)
+            source = identify_repair_source(name, selected)
+            if not source or source.kind == "brew" or (source.kind == "native" and not (restore and version)):
+                return _cli_repair_refusal(name)
+            if source.kind == "npm" and version and version[0] != ("1" if source.package == "opencode-ai" else "2"):
+                return _cli_repair_refusal(name)
+            return _repair_broken_cli(name, selected, _truncate_output, version=version)
+
     desktop_version_kw = {"version": version} if version is not None else {}
     if _owned_path(is_desktop_backend_path) is not None:
         return _run_desktop_backend_install(name, _truncate_output, **desktop_version_kw)
@@ -11194,7 +11263,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
     # repair planner can discover a non-executable user installation.
     if existing_path is None and is_desktop_managed_runtime():
         return _run_desktop_backend_install(name, _truncate_output, **desktop_version_kw)
-    health = detect_cli(configured_path, name)
+    health = health or detect_cli(configured_path, name)
     default_cli = default_cli_for_backend(name) or name
     if health["status"] in {"broken", "unknown"} or (
         health["status"] == "missing" and configured_path not in {name, default_cli}
@@ -11216,11 +11285,20 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             cmd = [existing_path, "update"]
             command_env = None
         elif name == "opencode":
-            # ``opencode upgrade`` auto-detects the install method; we
-            # don't pass ``--method`` so the user's bootstrap choice
-            # wins (curl on our Dockerfile, brew/npm/bun on user machines).
             cmd = [existing_path, "upgrade"]
-            command_env = None
+            if major_upgrade:
+                cmd.append("--major")
+            elif version:
+                cmd.append(version)
+            command_env = _command_env_for(existing_path)
+            source = identify_repair_source(name, existing_path)
+            if source and source.kind == "npm":
+                command_env["npm_config_prefix"] = str(source.prefix)
+                cmd.extend(["--method", "npm"])
+            elif source and source.kind == "native":
+                cmd.extend(["--method", "curl"])
+                if major_upgrade:
+                    command_env["VERSION"] = version
         elif name == "codex":
             upgrade = _codex_upgrade_command(existing_path, version=version)
             if isinstance(upgrade, dict):
@@ -11246,6 +11324,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
                 expected_path=declared_target or existing_path,
                 preserve_selected_path=existing_path if declared_target else None,
                 readback_validator=readback_validator,
+                expected_version=version if name == "opencode" else None,
             )
 
     # A damaged private toolchain must fail closed. Falling through here would
@@ -11271,7 +11350,9 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
             if error:
                 return {"ok": False, "message": error, "output": None}
         # Use pipefail to ensure curl failures are detected
-        cmd = _curl_installer_command("https://opencode.ai/install", "bash")
+        cmd = _curl_installer_command("https://opencode.ai/v2/install", "bash -s -- --no-modify-path")
+        command_env = native_bootstrap_env(_command_env_for(None))
+        command_env.pop("VERSION", None)
         expected_path = _native_vendor_install_target(name)
     elif name == "claude":
         # Claude Code: platform-specific installer
@@ -11338,7 +11419,7 @@ def _install_agent(name: str, *, version: str | None = None) -> dict:
 
     return _run_install_command(
         name, cmd, _truncate_output, mode="install", env=command_env,
-        expected_path=expected_path,
+        expected_path=expected_path, expected_version="2" if name == "opencode" else None,
     )
 
 
@@ -11509,6 +11590,7 @@ def _run_install_command(
     expected_path: str | None = None,
     preserve_selected_path: str | None = None,
     readback_validator: Callable[[str], bool] | None = None,
+    expected_version: str | None = None,
 ) -> dict:
     """Shared subprocess + post-success bookkeeping for install / upgrade.
 
@@ -11567,7 +11649,11 @@ def _run_install_command(
             if is_native_cli_backend(name):
                 health = detect_cli(selected, name) if selected else CliHealth(False, None, "missing", reason="not_found").payload()
             installed_path = health["path"] if health is not None else selected
-            if health is not None and health["status"] != "ok":
+            observed = (health or {}).get("version") or ""
+            version_ok = not expected_version or (
+                observed == expected_version if "." in expected_version else observed.startswith(expected_version + ".")
+            )
+            if health is not None and (health["status"] != "ok" or not version_ok):
                 return {
                     **({"install_failure": "enospc"} if installer_no_space(raw_output) else {}),
                     "ok": False,
@@ -15136,7 +15222,7 @@ def _fetch_github_latest_release_version(repo: str, *, user_agent: str = _BACKEN
 
 def _fetch_latest_version(name: str) -> str | None:
     """Best-effort upstream lookup. Returns ``None`` on any failure."""
-    probe = latest_probe_for_backend(name)
+    probe = ("npm", "opencode-ai") if name == "opencode-v1" else latest_probe_for_backend(name)
     if not probe:
         return None
     kind, ident = probe
@@ -15159,7 +15245,8 @@ def _fetch_latest_version(name: str) -> str | None:
 
 
 def _cached_latest(name: str) -> str | None:
-    return latest_version_cache.cached_latest(name, lambda: _fetch_latest_version(name))
+    key = "opencode-v2" if name == "opencode" else name
+    return latest_version_cache.cached_latest(key, lambda: _fetch_latest_version(name))
 
 
 def _is_comparable_version(value: str | None) -> bool:
