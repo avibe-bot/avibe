@@ -98,7 +98,9 @@ from core.services.agent_steering import (
 )
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
-from storage.agent_session_rows import is_bot_session
+from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
+from core.im_reply import recorded_send
+from modules.agents.vibey.reply import ReplyTool, receipt_result
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
@@ -437,7 +439,7 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        self._start_agent(turn, cwd, environment)
+        self._start_agent(turn, cwd, environment, bot=await asyncio.to_thread(self._bot_session, session_id))
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
         )).state
@@ -1309,17 +1311,23 @@ class VibeyAgent(BaseAgent):
         return elapsed + backoff >= policy.max_elapsed_s
 
 
+    def _bot_session(self, session_id: str) -> bool:
+        with self._engine.connect() as conn:
+            return visible_bot_session_agent_id(conn, session_id) is not None
+
     def _start_agent(
         self,
         turn: _Run,
         cwd: str,
         environment: Mapping[str, str],
+        *,
+        bot: bool = False,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks,
+            source_filter_hooks=hooks, bot=bot,
         )
         turn.cwd = cwd
 
@@ -1331,6 +1339,7 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
+        bot: bool = False,
         source_filter_hooks: LocalFilter | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
@@ -1371,6 +1380,12 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
+        if bot:
+            def live() -> bool:
+                run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
+                return run is not None and run.request is request and not run.stop_requested and not run.settled
+
+            tools = (*tools, ReplyTool(self.controller, self._engine, session_id, live))
         agent.set_tools(tools)
         return agent
 
@@ -1495,7 +1510,7 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, environment,
+            request, session_id, router, cwd, environment, bot=await asyncio.to_thread(self._bot_session, session_id),
         )
         prepared = await self._prepare_prompt(
             agent, request, router, sections, files, environment, builtin_agent=builtin_agent, persist=False,
@@ -1881,10 +1896,16 @@ class VibeyAgent(BaseAgent):
             self._response_owner, open_calls[0][0].row_id,
         )
 
-        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance]]:
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
             found = {}
             missing = []
+            recorded = {}
             for owner, call in open_calls:
+                if call.name == "reply":
+                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
+                    if (receipt := recorded_send(self._engine, instance)) is not None:
+                        recorded[instance] = receipt_result(receipt)
+                    continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
                 if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
@@ -1901,9 +1922,9 @@ class VibeyAgent(BaseAgent):
                     instance.session_id, instance.response_id, instance.tool_call_id,
                     "hit" if job_id is not None else "miss", time.monotonic() - started,
                 )
-            return found, missing
+            return found, missing, recorded
 
-        job_ids, missing = await asyncio.to_thread(evidence)
+        job_ids, missing, recorded = await asyncio.to_thread(evidence)
         legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
         if missing:
             if not uses_slot:
@@ -1957,6 +1978,7 @@ class VibeyAgent(BaseAgent):
                 jobs=suite.jobs,
                 job_ids=job_ids,
                 render_result=render_recovered,
+                recorded_results=recorded,
                 wait_running=wait_running,
             )
         for instance in legacy:

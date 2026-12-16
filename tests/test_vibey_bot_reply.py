@@ -1,0 +1,302 @@
+"""MESSAGE-DELIVERY-335: an IM send is tool activity, never a Web answer."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import aiohttp
+import pytest
+
+from core.agent_core.ai.provider import Done
+from core.agent_core.cancel import CancelToken
+from core.agent_core.messages import ToolCallBlock, UserMessage, text
+from core.agent_core.tools.base import CallInstance, ToolContext
+from core.bots import BotService
+from core.im_input import admit_bot_im_input
+from core.im_reply import Refused, destination, parse_room
+from modules.agents.vibey.reply import ReplyTool
+from modules.im import MessageContext
+from modules.im.base import RoomNotBound, SendRejected
+from storage import message_deliveries
+from storage.models import agents, scope_settings
+from storage.settings_service import upsert_scope
+from tests.agent_core.fakes import assistant
+from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _turn, continuation_policy, engine, published, session  # noqa: F401
+
+
+@pytest.fixture
+def bot(engine, session):
+    store = _agent_store(engine)
+    try:
+        yield BotService(store).create_bot(handle="research", display_name="Research"), store
+    finally:
+        store.close()
+
+
+def bind(engine, room, *, handle="research", enabled=True, chat=""):
+    platform, scope, native = room.split("::")
+    now = "2026-12-15T00:00:00Z"
+    with engine.begin() as conn:
+        key = upsert_scope(conn, platform, scope, native, now=now)
+        conn.execute(scope_settings.insert().values(
+            scope_id=key, enabled=enabled, settings_version=1, created_at=now, updated_at=now,
+            settings_json=json.dumps({"routing": {"bot_handle": handle}, "dm_chat_id": chat}),
+            agent_name=None if handle else "agent",
+        ))
+
+
+def test_authorization_uses_exact_live_scope(engine, bot):
+    research, _ = bot
+    def resolve(room):
+        return destination(engine, research.session_id, parse_room(room), None)
+
+    bind(engine, "telegram::channel::C")
+    bind(engine, "telegram::thread::C/1", handle="other")
+    bind(engine, "telegram::thread::C/9", handle=None)
+    bind(engine, "slack::user::A", chat="D")
+    bind(engine, "slack::user::B", chat="D2", enabled=False)
+    bind(engine, "slack::user::C")
+    assert resolve("telegram::channel::C::thread::8").thread_id == "8"
+    assert resolve("slack::user::A").channel_id == "D"
+    bind(engine, "telegram::user::A", chat="other")
+    for room in ("telegram::user::A", "telegram::channel::C", "telegram::channel::C::thread::1", "telegram::channel::C::thread::9",
+                 "slack::channel::A", "slack::channel::A::thread::T", "slack::user::B", "slack::user::C"):
+        with pytest.raises(Refused, match="not_bound"):
+            resolve(room)
+    for room in ("C", " slack::user::A", "slack::user::A::thread::", "telegram::channel::C::thread::01", "avibe::user::A"):
+        with pytest.raises(Refused, match="invalid_room"):
+            resolve(room)
+    with engine.begin() as conn:
+        conn.execute(agents.update().where(agents.c.id == research.agent.id).values(archived_at="today"))
+    with pytest.raises(Refused, match="bot_unavailable"):
+        resolve("slack::user::A")
+
+
+@pytest.fixture
+async def send(bot, engine, tmp_path, published):
+    research, _ = bot
+    sid = research.session_id
+    h = _Harness(engine, tmp_path, "avibe", [], session_id=sid)
+    client = SimpleNamespace(send_message=AsyncMock(return_value="out"), format_markdown=lambda value: value)
+    h.controller.im_clients = {"avibe": h.controller.im_client}
+    h.controller.im_clients.update({name: client for name in ("slack", "telegram", "lark", "wechat", "discord")})
+    h.controller.is_im_transport_ready = lambda _: True
+    call = ToolCallBlock("call1", "reply", {"room": "discord::channel::C", "text": "hi"})
+    request = h.request("original")
+    h.controller._native_start(request.context)
+    h.agent.store.bind_agent(sid, None, turn_id=_turn(request.context))
+    await h.agent.store.consume_input(sid, request.context.platform_specific["delivery_id"], UserMessage((text("original"),)))
+    entry = await h.agent.store.append_response(sid, assistant("", calls=(call,)), final=False)
+    instance = CallInstance(sid, entry.row_id, entry.context_seq, call.id)
+    ctx = ToolContext(sid, call.id, instance, str(tmp_path), {}, CancelToken())
+
+    async def invoke(room, body="hi", **kw):
+        tool = ReplyTool(h.controller, engine, sid, lambda: True)
+        result = await tool.execute({"room": room, "text": body, **kw}, ctx)
+        assert not result.details
+        return json.loads(result.content[0].text)
+    invoke.harness = h
+    return invoke, client, h.controller
+
+
+async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
+    invoke, client, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+    assert (await invoke(room))["ok"]  # Stop after tool execution, before result append.
+    h = invoke.harness
+    h.new_agent()
+    await h.agent.recover_runtime_state()
+    rows = await h.agent.store.load(bot[0].session_id)
+    [result] = [row.message for row in rows if row.kind == "tool_result"]
+    assert not result.is_error
+    assert json.loads(result.content[0].text) == {"ok": True, "room": room, "message_id": "out"}
+    client.send_message.assert_awaited_once()
+
+
+@pytest.mark.parametrize("platform,thread,dm", [
+    ("slack", "100", False), ("lark", "om_1", True), ("telegram", "7", False),
+    ("discord", None, False), ("wechat", None, True),
+])
+async def test_reply_to_is_native_and_scoped(send, engine, bot, platform, thread, dm):
+    invoke, client, _ = send
+    scope = f"{platform}::user::A" if dm else f"{platform}::channel::C"
+    room = scope + (f"::thread::{thread}" if thread else "")
+    channel = "A" if platform == "wechat" else "D" if dm else "C"
+    bind(engine, scope, chat=channel)
+    context = MessageContext("A", channel, platform, thread, "123", {"is_dm": dm})
+    with engine.begin() as conn:
+        admit_bot_im_input(conn, context, session_id=bot[0].session_id, sender_name="A", text="hello")
+    receipt = await invoke(room, reply_to="123")
+    applied = platform not in {"discord", "wechat"}
+    assert receipt == {"ok": True, "room": room, "message_id": "out", "reply_to_applied": applied}
+    args, kwargs = client.send_message.await_args
+    assert args[0].channel_id == channel and args[0].thread_id == thread
+    assert kwargs == {"parse_mode": "markdown", "reply_to": "123" if applied else None}
+
+
+@pytest.mark.parametrize("error,code", [
+    (TimeoutError(), "uncertain"), (SendRejected("rate limit"), "failed"), (None, None),
+    (aiohttp.ServerDisconnectedError(), "uncertain"), (aiohttp.ClientOSError(), "uncertain"),
+    (aiohttp.ClientPayloadError(), "uncertain"), (aiohttp.ContentTypeError(None, ()), "uncertain"),
+    (json.JSONDecodeError("invalid response", "", 0), "uncertain"),
+    (aiohttp.ClientResponseError(None, (), status=502), "uncertain"),
+    (RuntimeError("ilink/bot/sendmessage HTTP 504"), "uncertain"),
+    (aiohttp.ClientResponseError(None, (), status=429, message="rate limit"), "failed"),
+])
+async def test_one_call_even_on_timeout_or_concurrent_retry(send, engine, error, code):
+    invoke, client, _ = send
+    room = "slack::user::A"
+    bind(engine, room, chat="D")
+    client.send_message.side_effect = error
+    await asyncio.gather(invoke(room), invoke(room))
+    receipt = await invoke(room)
+    assert receipt.get("code") == code and receipt["ok"] is (code is None)
+    if code == "failed":
+        assert receipt["reason"] == "rate limit"
+    client.send_message.assert_awaited_once()
+    assert client.send_message.await_args.args[0].channel_id == "D"
+
+
+@pytest.mark.parametrize("room,kwargs,code", [
+    (123, {}, "invalid_room"),
+    ("lark::channel::C", {"body": 123}, "unsupported"),
+    ("lark::channel::C", {"reply_to": 123}, "unknown_reply_to"),
+    ("lark::channel::C::thread::other", {}, "unknown_thread"),
+    ("lark::channel::C", {"reply_to": "other"}, "unknown_reply_to"),
+    ("lark::channel::C", {"body": "[private](file:///missing)"}, "unsupported"),
+    ("lark::channel::C", {"body": "hi\n---\n[OK] | [Cancel]"}, "unsupported"),
+    ("lark::channel::C", {}, "platform_unavailable"),
+])
+async def test_no_fallback(send, engine, room, kwargs, code):
+    invoke, client, controller = send
+    bind(engine, "lark::channel::C")
+    controller.is_im_transport_ready = lambda _: False
+    assert (await invoke(room, **kwargs))["code"] == code
+    client.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("platform,body", [("discord", "a" * 1901), ("wechat", "中" * 634)])
+async def test_platform_limits_and_recheck_between_parts(send, engine, platform, body):
+    invoke, client, _ = send
+    room = "wechat::user::A" if platform == "wechat" else "discord::channel::C"
+    bind(engine, room, chat="A")
+    async def send_part(target, part, **kwargs):
+        assert len(part.encode() if platform == "wechat" else part) <= 1900
+        if platform == "discord":
+            with engine.begin() as conn:
+                conn.execute(scope_settings.update().where(scope_settings.c.scope_id == room).values(enabled=False))
+        return "wc-1" if platform == "wechat" else "out"
+    client.send_message.side_effect = send_part
+    receipt = await invoke(room, body)
+    if platform == "discord":
+        assert receipt == {"ok": False, "code": "not_bound", "message_id": "out", "parts_sent": 1}
+        client.send_message.assert_awaited_once()
+    else:
+        assert receipt["parts"] == 2 and receipt["message_id_native"] is False
+
+
+@pytest.mark.parametrize("web", [False, True])
+async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, continuation_policy, web):
+    research, store = bot
+    continuation_policy(initial_delay_s=0)
+    room = "discord::channel::C"
+    bind(engine, room)
+    call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
+    scripts = [[Done(assistant("", calls=(call,)))], [Done(assistant("<silent>done</silent>"))]]
+    if web:
+        scripts.append([Done(assistant("Web answer"))])
+    h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
+    h.controller.vibe_agent_store = store
+    send = AsyncMock(return_value="out")
+    h.controller.im_clients = {"avibe": h.controller.im_client, "discord": SimpleNamespace(send_message=send)}
+    h.controller.is_im_transport_ready = lambda _: True
+    request = h.request("please answer") if web else h.request("[Harness: IM discord]", author="harness", message_kind="unknown")
+    _as_agent(request, research.agent)
+    request.working_path = str(research.directory)
+    await h.agent.handle_message(request)
+    send.assert_awaited_once()
+    assert [r["content_text"] for r in h.rows("result")] == (["Web answer"] if web else [])
+    assert len(h.provider.requests) == (3 if web else 2)
+    assert not h.controller.terminals[-1]["is_error"]
+    with engine.connect() as conn:
+        assert not message_deliveries.turn_last_reply(conn, _turn(request.context))
+
+
+async def test_ordinary_session_has_no_room_tool(engine, session, published, tmp_path):
+    h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]])
+    await h.agent.handle_message(h.request("question"))
+    [request] = h.provider.requests
+    assert "reply" not in {tool.name for tool in request.tools}
+
+
+@pytest.mark.parametrize("parent", [None, "999"])
+async def test_discord_never_redirects_an_exact_thread(monkeypatch, parent):
+    import modules.im.discord as adapter
+    from tests.test_discord_indicator_target import _Thread, _TextChannel, _bot
+
+    monkeypatch.setattr(adapter.discord, "Thread", _Thread)
+    channel = _TextChannel("100")
+    channel.send = AsyncMock()
+    thread = _Thread("101", parent=_TextChannel(parent))
+    thread.send = AsyncMock()
+    client = _bot({"100": channel, "101": thread if parent else None})
+    context = MessageContext("", "100", "discord", "101", platform_specific={"exact_room": True})
+    with pytest.raises(RuntimeError, match="Discord (thread|channel)"):
+        await client.send_message(context, "hello")
+    channel.send.assert_not_awaited()
+    thread.send.assert_not_awaited()
+
+
+async def test_lark_no_broadcast_mentions(send, engine):
+    invoke, client, _ = send
+    room = "lark::channel::C"
+    bind(engine, room)
+    person = '<at id="ou_1"></at>'
+    assert (await invoke(room, '<at id=all></at> <at id="all"></at> ' + person))["ok"]
+    body = client.send_message.await_args.args[1]
+    assert body.endswith(person)
+    assert "<at id=all" not in body and '<at id="all"' not in body
+
+
+async def test_slack_no_broadcast_after_markdown_conversion(send, engine):
+    from config.v2_config import SlackConfig
+    from modules.im.slack import SlackBot
+
+    invoke, _, controller = send
+    slack = SlackBot(SlackConfig(bot_token="xoxb-test"))
+    slack._ensure_clients = lambda: None
+    post = AsyncMock(return_value={"ts": "123"})
+    slack.web_client = SimpleNamespace(chat_postMessage=post)
+    controller.im_clients["slack"] = slack
+    room = "slack::channel::C"
+    bind(engine, room)
+    raw = "<!channel> <!here> <!everyone> <!subteam^S123|ops>"
+    escaped = raw.replace("!", r"\!")
+    assert (await invoke(room, f"{raw}\n{escaped} <@U1>"))["ok"]
+    payload = post.await_args.kwargs
+    for body in (payload["text"], payload["blocks"][0]["text"]["text"]):
+        assert "<!" not in body
+        assert "<@U1>" in body
+
+
+async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):
+    import modules.im.discord as adapter
+    from tests.test_discord_indicator_target import _TextChannel, _bot
+
+    target = _TextChannel("100")
+    target.guild = SimpleNamespace(id=123)
+    target.send = AsyncMock()
+    client = _bot({"100": target})
+    client.settings_manager = SimpleNamespace(has_guild_scope=lambda: True, is_guild_enabled=lambda gid: gid != "123")
+    context = MessageContext("", "100", "discord", platform_specific={"exact_room": True})
+    with pytest.raises(RoomNotBound, match="guild"):
+        await client.send_message(context, "hello")
+    monkeypatch.setattr(adapter.discord, "DMChannel", _TextChannel)
+    target.recipient = SimpleNamespace(id=42)
+    context.user_id = "43"
+    context.platform_specific["is_dm"] = True
+    with pytest.raises(RoomNotBound, match="recipient"):
+        await client.send_message(context, "hello")
+    target.send.assert_not_awaited()
