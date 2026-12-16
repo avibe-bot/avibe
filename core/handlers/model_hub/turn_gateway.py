@@ -40,6 +40,7 @@ from .provenance import (
     ENGINE_DOWN_TURN_OUTCOME,
     GatewayTurnTerminalizer,
     HopOrigin,
+    PROVENANCE_WRITE_COALESCE_SECONDS,
     PreparedGatewayRouteConflict,
     REQUEST_NONFALLBACK_TURN_OUTCOME,
     TurnOutcomeProjectionInput,
@@ -497,13 +498,16 @@ class ModelHubTurnGateway:
         # service clock gets deterministic usage days without a second injection.
         self._now = now or getattr(service, "now", None) or _gateway_utc_now
         self._resource_leak_records: deque[tuple[str, str | None]] = deque(maxlen=100)
-        self.correlation = correlation or TurnCorrelationRegistry(
-            getattr(
-                service,
-                "provenance",
-                BoundedProvenanceStore(paths.get_state_dir() / "model_hub_turn_provenance.json"),
-            )
-        )
+        if correlation is not None:
+            self.correlation = correlation
+        else:
+            provenance_store = getattr(service, "provenance", None)
+            if provenance_store is None:
+                provenance_store = BoundedProvenanceStore(
+                    paths.get_state_dir() / "model_hub_turn_provenance.json",
+                    coalesce_seconds=PROVENANCE_WRITE_COALESCE_SECONDS,
+                )
+            self.correlation = TurnCorrelationRegistry(provenance_store)
         self.usage = (
             usage
             or getattr(service, "usage", None)
@@ -526,6 +530,15 @@ class ModelHubTurnGateway:
         hooks = getattr(service, "_source_filter_hooks", None)
         if hooks is not None:
             hooks.gateway = self.hook_gateway_env
+        correlation_store = getattr(self.correlation, "store", None)
+        if (
+            correlation_store is not None
+            and getattr(service, "provenance", None) is correlation_store
+        ):
+            try:
+                service.correlation = self.correlation
+            except AttributeError:
+                pass
         self._site: web.SockSite | None = None
         self._base_url: str | None = None
         self._turn_requests: dict[str, set[_OwnedGatewayRequest]] = {}
@@ -788,6 +801,9 @@ class ModelHubTurnGateway:
             await asyncio.gather(*(
                 await_owned_task(task) for task in tuple(self._turn_completions.values())
             ))
+        wake = getattr(self.correlation, "wake_all_settlement_waiters", None)
+        if callable(wake):
+            wake()
         # After the runner, so the handlers it cancels have queued their last
         # writes first. Bounded like every other owned drain: a ledger that
         # cannot be reached must not hold shutdown open.
@@ -797,6 +813,10 @@ class ModelHubTurnGateway:
                 "Model Hub usage metering left %d write(s) unfinished at shutdown",
                 unfinished,
             )
+        provenance_store = getattr(self.correlation, "store", None)
+        close_provenance = getattr(provenance_store, "close", None)
+        if callable(close_provenance):
+            await asyncio.to_thread(close_provenance)
 
     async def _ensure_started(self) -> None:
         if self._runner is not None:
@@ -1452,13 +1472,16 @@ class ModelHubTurnGateway:
                 # admission) is classified like this gateway's own refusals above.
                 terminalizer.fail("protocol_error")
             if exc.code == RECOVERY_EXHAUSTED_CODE:
-                self._commit_and_render_turn_outcome(execution, terminalizer, turn_outcome)
+                rendered = self._commit_and_render_turn_outcome(execution, terminalizer, turn_outcome)
+                message = RECOVERY_EXHAUSTED_MESSAGE
+                if turn_outcome is not None and turn_outcome.quota_notice is not None and rendered.message:
+                    message = rendered.message
                 # Native compatibility is keyed by the caller backend. Keep its
                 # transport result separate from actual upstream provenance.
                 ending = {
                     "type": RECOVERY_EXHAUSTED_CODE,
                     "code": RECOVERY_EXHAUSTED_CODE,
-                    "message": RECOVERY_EXHAUSTED_MESSAGE,
+                    "message": message,
                 }
                 cause = exc.data.get("cause")
                 if isinstance(cause, str):
@@ -1469,7 +1492,7 @@ class ModelHubTurnGateway:
                     status=400 if backend == "codex" else 424,
                     headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
                 )
-                response[_LOCAL_ENDING] = _RenderedTurnOutcome(RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE)
+                response[_LOCAL_ENDING] = _RenderedTurnOutcome(RECOVERY_EXHAUSTED_CODE, message)
             else:
                 response = self._terminal_error_response(
                     execution,

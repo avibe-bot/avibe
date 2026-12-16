@@ -695,9 +695,13 @@ class UpdateChecker:
                     and runtime.get("auto_update_supported", True)
                     and runtime.get("auto_update")
                     and runtime.get("installed")
-                    and (broken or runtime.get("has_update"))
-                    and latest
                 ):
+                    continue
+                if backend == "opencode":
+                    latest = await asyncio.to_thread(api.opencode_auto_update_target, runtime)
+                elif not broken and not runtime.get("has_update"):
+                    continue
+                if not latest:
                     continue
                 if not broken and not await asyncio.to_thread(self._backend_release_settled, backend, latest):
                     continue
@@ -737,7 +741,7 @@ class UpdateChecker:
                     logger.info("Backend %s %s deferred: another install is running", backend, action)
                 elif not result.get("ok"):
                     logger.warning("Backend %s %s failed: %s", backend, action, result.get("install_failure") or result.get("message"))
-                elif (await asyncio.to_thread(api.get_backend_runtime, backend)).get("has_update"):
+                elif backend != "opencode" and (await asyncio.to_thread(api.get_backend_runtime, backend)).get("has_update"):
                     logger.info("Backend %s installer left it behind %s; retrying on a later check", backend, latest)
                 else:
                     logger.info("Backend %s %s succeeded", backend, action)
@@ -763,7 +767,8 @@ class UpdateChecker:
             # An installer that failed or timed out can also leave no launcher at all.
             if runtime.get("status") not in {"broken", "missing"}:
                 return "not_needed"
-            restored = await asyncio.to_thread(api.install_agent, name, version=previous)
+            restore_kw = {"restore": True} if name == "opencode" else {}
+            restored = await asyncio.to_thread(api.install_agent, name, version=previous, **restore_kw)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Backend %s restore after a failed upgrade raised: %s", name, exc)
             return "failed"

@@ -551,8 +551,13 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
         for linked in channel.read_links(conn, predicate, now):
             if linked['link_state'] != 'usable':
                 continue
+            if (device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+                    and channel._link_kind(conn, linked) == 'browser_extension'):
+                kind, display_name = 'browser_extension', linked['display_name']
+            else:
+                kind, display_name = 'iphone_app', linked['display_name'] or 'iPhone'
             grouped.setdefault(linked['device_id'], dict(
-                id=linked['device_id'], kind='iphone_app', display_name=linked['display_name'] or 'iPhone',
+                id=linked['device_id'], kind=kind, display_name=display_name,
                 account={'subject': linked['subject'], 'email': '', 'login_role': None},
                 app_version=None, system_version=None, signed_in_at=None, last_active_at=None,
                 current_path=None, current=False, push_only=False, capabilities={'push_enabled': False},

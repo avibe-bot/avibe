@@ -18,7 +18,7 @@ import pytest
 from config.v2_config import ModelHubHostedToolConfig
 from core.handlers.model_hub import source_filter as source_filter_module
 from core.handlers.model_hub.hosted_tools import freeze_turn_tools, hop_hosted_tools
-from modules.agents.vibey.tools import _hosted_result
+from modules.agents.vibey.tools import _hosted_result, _result
 from tests.test_model_hub_hosted_tools_resolution import OPENAI, _config, _evidence, _spec_for
 from vibe.backend_model_catalog import hosted_tool_spec
 from tests.test_model_hub_search_chain import answers, owner, wire
@@ -147,6 +147,8 @@ async def test_a_blocking_or_broken_before_hook_stops_the_call(tmp_path, hooks, 
     assert answer["record"]["status"] == "failed" and answer["record"]["error_code"] == code
     hosted = _hosted_result("web_search", answer)
     assert hosted.record.sources == ()
+    result = _result("web_search", hosted, query="query")
+    assert result.content[0].text == '[web_search failed: This result is unavailable.]\nQuery: "query"'
     failure = service.source_filter_status()["hooks"]["before_search"]["last_failure"]
     assert (failure is not None) is (code == "source_filter_failed")
 

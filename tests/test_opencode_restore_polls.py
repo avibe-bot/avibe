@@ -1697,6 +1697,11 @@ def test_restore_leaves_every_poll_whose_run_another_desktop_runtimes_live_serve
         "oc-exited": poll("oc-exited", "ocg_exited"),
     }
     agent, _status_writes, removed, request_sessions = _build_agent(polls)
+
+    async def _emit_msg(*_a, **_k):
+        return "msg_interrupted"
+
+    agent.controller.emit_agent_message = _emit_msg
     rewritten: list[str] = []
     agent.sessions.update_active_poll_state = lambda session_id, *, processing_indicator: rewritten.append(session_id)
 
@@ -1707,11 +1712,16 @@ def test_restore_leaves_every_poll_whose_run_another_desktop_runtimes_live_serve
 
     restored = asyncio.run(run())
 
-    assert restored == 1
-    assert [entry[1] for entry in request_sessions] == ["oc-exited"]
-    assert rewritten == ["oc-exited"]
-    # The exited server's poll settled here; the live server's two stay durable.
+    assert restored == 0
+    assert request_sessions == []
+    assert rewritten == []
     assert removed == ["oc-exited"] and set(polls) == {"oc-live", "oc-legacy"}
+
+
+def _legacy_poll_without_generation(native_session_id: str = "oc-1", **indicator) -> ActivePollInfo:
+    poll = _make_poll(platform="avibe", base_session_id="ses_wb", opencode_session_id=native_session_id)
+    poll.processing_indicator = dict(indicator)
+    return poll
 
 
 def _poll_of_a_gone_generation(native_session_id: str = "oc-1", **indicator) -> ActivePollInfo:
@@ -1728,13 +1738,7 @@ def _retry_restores_at_the_sweep(agent) -> None:
 
 
 def test_a_restore_whose_generation_rewrite_fails_runs_nothing_and_the_sweep_restores_it() -> None:
-    """A durable poll names a process that is gone, so restore binds it to the
-    current generation and must record that first. When the write fails, the
-    poll never runs bound elsewhere than it names: its binding is released and
-    it stays durable, still naming the old process. The next sweep restores
-    it again, records the generation, and runs it."""
-
-    polls = {"oc-1": _poll_of_a_gone_generation()}
+    polls = {"oc-1": _legacy_poll_without_generation()}
     agent, _status_writes, removed, request_sessions = _build_agent(polls)
     agent.sessions.update_errors.append(RuntimeError("database is locked"))
     _retry_restores_at_the_sweep(agent)
@@ -1745,7 +1749,7 @@ def test_a_restore_whose_generation_rewrite_fails_runs_nothing_and_the_sweep_res
             first,
             dict(agent._active_requests),
             [binding.released for binding in agent._runtime.bindings],
-            polls["oc-1"].processing_indicator["opencode_generation_id"],
+            polls["oc-1"].processing_indicator.get("opencode_generation_id"),
         )
         await agent.reap_runtime_generations()
         await asyncio.gather(*agent._active_requests.values())
@@ -1753,7 +1757,7 @@ def test_a_restore_whose_generation_rewrite_fails_runs_nothing_and_the_sweep_res
 
     first, running, released, named = asyncio.run(run())
 
-    assert (first, running, released, named) == (0, {}, [True], "ocg_gone")
+    assert (first, running, released, named) == (0, {}, [True], None)
     # The sweep's restore recorded the generation it bound, then ran the poll.
     assert [entry[1] for entry in request_sessions] == ["oc-1"]
     assert removed == ["oc-1"] and agent._polls_awaiting_restore == set()
@@ -1765,7 +1769,7 @@ def test_a_poll_task_whose_rebind_cannot_be_recorded_leaves_its_turn_live_for_th
     The task runs nothing and fails no Turn: the poll stays durable with its
     Turn live, and the next sweep restores it."""
 
-    poll = _poll_of_a_gone_generation(
+    poll = _legacy_poll_without_generation(
         opencode_native_steering={"target_session_id": "ses_wb", "logical_turn_id": "turn-1"},
     )
     agent, _status_writes, removed, request_sessions = _build_agent({"oc-1": poll})
@@ -1946,13 +1950,6 @@ def test_restored_avibe_poll_context_preserves_agent_session_id_and_turn_token()
 
 
 def test_restore_continues_and_hands_off_when_initial_binding_acquisition_fails() -> None:
-    """Contract: A transient _acquire_restored_poll_binding failure must not crash restore_active_polls
-    or abandon earlier unpublished poll handoffs; the failing poll is handed off with binding=None.
-
-    Regression: Calling _record_restored_poll_generation(poll_info, binding) unconditionally when
-    binding was None raised AttributeError and aborted the entire restoration pass.
-    Gap: Existing restore tests only simulated failures after binding acquisition succeeded.
-    """
     p1 = _make_poll(platform="avibe", opencode_session_id="oc-1", base_session_id="thread-1")
     p2 = _make_poll(platform="avibe", opencode_session_id="oc-2", base_session_id="thread-2")
     polls = {"oc-1": p1, "oc-2": p2}
@@ -1968,14 +1965,16 @@ def test_restore_continues_and_hands_off_when_initial_binding_acquisition_fails(
 
     agent._acquire_restored_poll_binding = _flaky_acquire  # type: ignore[method-assign]
 
-    async def _run() -> tuple[int, set[str]]:
+    async def _run() -> tuple[int, set[str], set[str]]:
         restored = await agent.restore_active_polls()
         active = set(agent._active_requests)
+        deferred = set(agent._polls_awaiting_restore)
         for task in list(agent._active_requests.values()):
             task.cancel()
         await asyncio.gather(*agent._active_requests.values(), return_exceptions=True)
-        return restored, active
+        return restored, active, deferred
 
-    restored_count, active_before_cancel = asyncio.run(_run())
-    assert restored_count == 2
-    assert active_before_cancel == {"thread-1", "thread-2"}
+    restored_count, active_before_cancel, deferred = asyncio.run(_run())
+    assert restored_count == 1
+    assert active_before_cancel == {"thread-1"}
+    assert deferred == {"oc-2"}

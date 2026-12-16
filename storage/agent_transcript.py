@@ -530,6 +530,7 @@ class SQLiteTranscriptStore:
         details: Mapping[str, Any],
         agent_name: Optional[str] = None,
         turn_id: Optional[str] = None,
+        display_facts: Optional[tuple[str, Mapping[str, Any]]] = None,
     ) -> ContextEntry:
         if not isinstance(message, ToolResultMessage):
             raise TypeError("append_tool_result takes a ToolResultMessage")
@@ -545,7 +546,69 @@ class SQLiteTranscriptStore:
             settled = _settled_result(conn, session_id, message.tool_call_id)
             if settled is not None:
                 return settled
-            return self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
+            entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
+            if display_facts is not None:
+                response_id, facts = display_facts
+                if response_id and facts:
+                    from storage import tool_activity_service
+
+                    tool_activity_service.record_display_facts(
+                        conn,
+                        session_id=session_id,
+                        response_id=response_id,
+                        call_id=message.tool_call_id,
+                        **dict(facts),
+                    )
+            return entry
+
+        return await self._write(session_id, work)
+
+    async def append_tool_result_with_display_facts(
+        self,
+        session_id: str,
+        message: ToolResultMessage,
+        *,
+        details: Mapping[str, Any],
+        response_id: str,
+        display_facts: Mapping[str, Any],
+        agent_name: Optional[str] = None,
+        turn_id: Optional[str] = None,
+    ) -> ContextEntry:
+        return await self.append_tool_result(
+            session_id,
+            message,
+            details=details,
+            agent_name=agent_name,
+            turn_id=turn_id,
+            display_facts=(response_id, display_facts),
+        )
+
+    async def record_tool_started(
+        self,
+        session_id: str,
+        *,
+        response_id: str,
+        call_id: str,
+        started_at: str,
+    ) -> bool:
+        """Durably record ``started_at`` before executing a call on an error/aborted response.
+
+        Preserves ``_queue_reset_steers``'s conservative no-replay boundary if the
+        process crashes or resets before ``tool_result`` commits.
+        """
+        if not response_id or not call_id or not started_at:
+            return False
+
+        def work(conn: Connection) -> bool:
+            from storage import tool_activity_service
+
+            return tool_activity_service.record_display_facts(
+                conn,
+                session_id=session_id,
+                response_id=response_id,
+                call_id=call_id,
+                started_at=started_at,
+            )
 
         return await self._write(session_id, work)
 

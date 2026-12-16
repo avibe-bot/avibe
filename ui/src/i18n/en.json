@@ -483,6 +483,8 @@
       "useTotp": "Use an authenticator code instead",
       "usePasskeyInstead": "Use your passkey instead",
       "useRecovery": "Use a recovery code",
+      "androidPasskeyOnly": "This account uses a passkey for two-step verification. Use a recovery code below, or add an authenticator app in your account settings and sign in here again.",
+      "androidSetupBody": "Set up two-step verification for this account in Avibe on your computer, then return here to sign in.",
       "setupBody": "On avibe.bot, open Account security and add a passkey or an authenticator app. Then come back here to continue.",
       "openSecurity": "Open avibe.bot",
       "setupDone": "I’ve turned it on · Continue",
@@ -495,6 +497,10 @@
     },
     "errors": {
       "network": "Could not reach avibe.bot. Check your connection and retry.",
+      "resultUncertain": "We couldn’t confirm the result. Try again to check your sign-in.",
+      "resumeAccountMismatch": "Enter the email you used for this sign-in, then try again.",
+      "requestNewCode": "Sign-in didn’t finish. Request a new email code to continue.",
+      "enterNewFactor": "Two-step verification is still required. Enter a new code to continue.",
       "localRecords": "Avibe couldn't read or save alarm and reminder records on this iPhone. Try again."
     },
     "licenses": {
@@ -1478,7 +1484,6 @@
       "opencodeCustomProviderBaseUrlInvalid": "Base URL must start with http:// or https://.",
       "opencodeCustomProviderSave": "Create provider",
       "opencodeCustomProviderSaved": "Custom provider saved.",
-      "opencodeKeyReplacedSignInRemoved": "API key saved. This provider's earlier sign-in was removed.",
       "opencodeCustomProviderSaveFailed": "Could not save custom provider.",
       "opencodeCustomProviderBadge": "Custom",
       "opencodeCustomProviderRemove": "Delete provider",
@@ -3044,10 +3049,6 @@
         "open": "Migrate configuration",
         "title": "Migrate to the Model Hub",
         "subtitle": "Import authentication saved in configuration files, shell startup files, or supported credential stores.",
-        "defaultEndpoint": "Default provider endpoint",
-        "opencodeV1": "OpenCode 1.x",
-        "opencodeV2": "OpenCode 2.x",
-        "noEndpointKey": "No API key is configured for this address. It will stay in OpenCode.",
         "cleanApiKeys": "Also remove the API keys from the native CLI configuration",
         "cleanApiKeysHint": "Includes shell startup files and each CLI’s config files. Left unchecked, those keys stay as they are; assistants launched through Model Hub don’t use them.",
         "empty": "No configuration found to migrate.",
@@ -7659,15 +7660,9 @@
       "confirm": "Move to Protected",
       "working": "Moving to Protected…",
       "cancel": "Cancel",
-      "close": "Close",
       "done": "{{name}} moved to Protected",
-      "cleanupIncomplete": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; rotate the value too for a clean break.",
-      "cleanupIncompleteKey": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; for full isolation, move funds to a newly created Protected key.",
-      "cleanupIncompleteWallet": "{{name}} is now Protected, but the database log was busy so cleanup of the old Standard ciphertext did not finish. Retry cleanup or restart Avibe to finish; for full isolation, move funds to a newly created Protected wallet.",
-      "retryCleanup": "Retry cleanup",
-      "retryingCleanup": "Cleaning up…",
-      "cleanupDone": "Finished cleaning up the old Standard copy for {{name}}.",
-      "cleanupFailed": "Cleanup did not finish. {{name}} is already Protected; try again or restart Avibe.",
+      "walCleanupPending": "Moved to Protected. The old Standard ciphertext is being cleared in the background.",
+      "walCleanupRowStatus": "Clearing the old Standard ciphertext",
       "refusedExternal": "External or MPC private keys are not held on this machine, so they cannot be moved to Protected.",
       "refusedBlocked": "This wallet failed its address check and cannot be moved to Protected.",
       "refusedTemporary": "Temporary secrets delete on expiry and cannot be moved to Protected.",
@@ -10071,7 +10066,9 @@
     "since": "Since {{time}}",
     "ended": {
       "taken-back": "You took the browser back.",
-      "group-emptied": "There are no tabs left with the Agent."
+      "group-emptied": "There are no tabs left with the Agent.",
+      "instance-ended": "The instance ended this handover.",
+      "connection-lost": "The connection ended this handover."
     }
   }
 }

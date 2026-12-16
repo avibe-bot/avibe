@@ -153,6 +153,18 @@ def test_an_observed_checkpoint_cannot_refresh_changes_from_a_later_warm_turn(tm
     assert fresh_checkpoint.state.snapshot.prefix == candidate
 
 
+def test_restart_drops_retired_builtin_from_a_warm_skill_catalog(tmp_path):
+    store = SnapshotStore(tmp_path)
+    kept = "- use-avibe: Manage Avibe."
+    old = prefix(Component("skills-catalog", kept + "\n- use-source-filter-hooks: Information cocoon."))
+    assert store.save("session", choose(None, old).state, snapshot=True)
+
+    candidate = prefix(Component("skills-catalog", kept))
+    decision = choose(SnapshotStore(tmp_path).load("session"), candidate, now=101)
+    assert decision.state.snapshot.prefix == candidate
+    assert decision.state.pending == ()
+
+
 def test_repeated_revisions_and_restart_cannot_extend_the_tier_two_deadline(tmp_path):
     store = SnapshotStore(tmp_path)
     initial = choose(None, prefix(Component("skills-catalog", "one"))).state

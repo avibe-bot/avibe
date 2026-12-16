@@ -199,6 +199,9 @@ export async function withApiDeadline<T>(
   callerSignal: AbortSignal | undefined,
   run: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
+  if (callerSignal?.aborted) {
+    throw callerSignal.reason ?? new DOMException('request aborted', 'AbortError');
+  }
   const deadline = signalWithDeadline(callerSignal, deadlineMs);
   try {
     // The caller defines the complete operation. One wall-clock deadline must

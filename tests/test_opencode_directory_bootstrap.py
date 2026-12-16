@@ -171,6 +171,9 @@ def test_first_turn_waits_for_directory_bootstrap_longer_than_request_timeout(tm
 
 
 def test_bootstrap_past_the_readiness_ceiling_reports_first_time_setup(tmp_path, monkeypatch) -> None:
+    from modules.agents.opencode import client as client_module
+
+    monkeypatch.setattr(client_module, "DIRECTORY_BOOTSTRAP_TIMEOUT", REQUEST_TIMEOUT_SECONDS, raising=False)
     monkeypatch.setattr(server_module, "DIRECTORY_BOOTSTRAP_TIMEOUT", REQUEST_TIMEOUT_SECONDS, raising=False)
 
     async def scenario():

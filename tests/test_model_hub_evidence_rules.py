@@ -468,10 +468,17 @@ MENU_CASES = [
     ),
     (
         "one-refusal-covers-every-spelling-of-high",
-        [("src_menuhop07", "google", "models/gemini-4-neon")],
+        [("src_menuhop07", "google", "models/gemini-4-carbon")],
         [("src_menuhop07", "high")],
         ["high", "xhigh", "max"],
         {"omitted": ["high", "xhigh", "max"], "not_on": {}, "aliases": {"xhigh": "high", "max": "high"}},
+    ),
+    (
+        "xhigh-is-distinct-from-high-on-neon",
+        [("src_menuhop12", "google", "models/gemini-4-neon")],
+        [("src_menuhop12", "xhigh")],
+        ["low", "high", "xhigh", "max"],
+        {"omitted": ["xhigh", "max"], "not_on": {}, "aliases": {"max": "xhigh"}},
     ),
     (
         "high-still-available-on-the-fallback",

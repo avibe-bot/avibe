@@ -46,7 +46,7 @@ def _signed_assertion(monkeypatch, claims):
             assert token == assertion
             return type("SigningKey", (), {"key": private_key.public_key()})()
 
-    monkeypatch.setattr(show_identity, "PyJWKClient", JwkClientStub)
+    monkeypatch.setattr("vibe.account_assertion.PyJWKClient", JwkClientStub)
     return assertion
 
 
@@ -143,7 +143,7 @@ def test_show_identity_assertion_verifies_paired_issuer_instance_and_nonce(
             assert token == assertion
             return type("SigningKey", (), {"key": private_key.public_key()})()
 
-    monkeypatch.setattr(show_identity, "PyJWKClient", JwkClientStub)
+    monkeypatch.setattr("vibe.account_assertion.PyJWKClient", JwkClientStub)
 
     identity = show_identity.verify_show_identity_assertion(
         config,
@@ -192,7 +192,7 @@ def test_show_identity_assertion_reports_jwks_outage(monkeypatch, tmp_path):
         def get_signing_key_from_jwt(self, _token):
             raise show_identity.PyJWKClientConnectionError("offline")
 
-    monkeypatch.setattr(show_identity, "PyJWKClient", UnavailableJwkClient)
+    monkeypatch.setattr("vibe.account_assertion.PyJWKClient", UnavailableJwkClient)
 
     with pytest.raises(show_identity.ShowIdentityError, match="identity_unavailable"):
         show_identity.verify_show_identity_assertion(

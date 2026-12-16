@@ -427,3 +427,181 @@ def test_install_job_dedupes_running_backend(monkeypatch):
         + 4.0
     )
     assert first["poll_timeout_seconds"] > private_install_budget
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"upgrade": {"from": "1.19.6", "to": "2.5.1"}}])
+def test_opencode_install_route_preserves_only_explicit_upgrade(monkeypatch, tmp_path, payload):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_setup_host_config("192.168.2.3")
+    start = Mock(return_value={"ok": True, "job_id": "job-1"})
+    monkeypatch.setattr(api, "start_agent_install_job", start)
+    client = app.test_client()
+    origin = "http://192.168.2.3:15131"
+    response = client.post(
+        "/api/agent/opencode/install",
+        headers=csrf_headers(client, origin),
+        base_url=origin,
+        **({"json": payload} if payload is not None else {}),
+    )
+    assert response.status_code == 200
+    start.assert_called_once_with("opencode", **(payload or {}))
+
+
+@pytest.mark.parametrize(
+    "payload,coordinator_result,expected_status,expected_body,expect_install_calls",
+    [
+        ({"upgrade": {"from": "2.5.0", "to": "2.5.1"}}, None, 400, {"ok": False, "error": "invalid_upgrade_request"}, 0),
+        ({"upgrade": "bad"}, None, 400, {"ok": False, "error": "invalid_upgrade_request"}, 0),
+        ({"upgrade": {"from": "1.19.6", "to": "2.5.1"}}, None, 409, {"ok": False, "code": "backend_busy"}, 0),
+        (
+            {"upgrade": {"from": "1.19.6", "to": "2.5.1"}},
+            {"ok": True, "path": "/tmp/opencode", "detection": {"status": "ok", "version": "2.5.1", "path": "/tmp/opencode"}},
+            200,
+            {
+                "ok": True,
+                "result": {"ok": True, "path": "/tmp/opencode", "detection": {"status": "ok", "version": "2.5.1", "path": "/tmp/opencode"}},
+                "refreshed": True,
+            },
+            1,
+        ),
+    ],
+)
+def test_internal_opencode_major_upgrade_route(
+    monkeypatch, payload, coordinator_result, expected_status, expected_body, expect_install_calls
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+
+    from core import inbox_events, internal_server
+
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", False)
+    seen_backends: list[str] = []
+    install_calls: list[tuple[str, dict]] = []
+
+    async def fake_run_when_idle(backend, operation):
+        seen_backends.append(backend)
+        if coordinator_result is None:
+            return None
+        return await operation()
+
+    def fake_install(name, *, upgrade=None):
+        install_calls.append((name, upgrade))
+        return coordinator_result
+
+    monkeypatch.setattr(api, "install_agent", fake_install)
+    controller = SimpleNamespace(backend_restart_coordinator=SimpleNamespace(run_when_idle=fake_run_when_idle))
+    internal_app = internal_server.create_app(controller)
+
+    async def _post():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=internal_app), base_url="http://testserver"
+        ) as client:
+            return await client.post("/internal/opencode/major-upgrade", json=payload)
+
+    resp = asyncio.run(_post())
+    assert resp.status_code == expected_status
+    assert resp.json() == expected_body
+    assert len(install_calls) == expect_install_calls
+    if expected_status != 400:
+        assert seen_backends == ["opencode"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "busy_409",
+        "idle_200_refreshed",
+        "controller_503_raw_error",
+        "ipc_down_service_running",
+        "ipc_down_service_stopped",
+        "same_major_bypass",
+    ],
+)
+def test_start_agent_install_job_coordinates_opencode_major_upgrades(monkeypatch, tmp_path, case):
+    from vibe import internal_client, runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_setup_host_config("192.168.2.3")
+    with api._AGENT_INSTALL_JOB_LOCK:
+        api._AGENT_INSTALL_JOBS.clear()
+        api._AGENT_INSTALL_LATEST_BY_BACKEND.clear()
+
+    install_calls: list[tuple[str, dict | None]] = []
+    restart_calls: list[str] = []
+    ipc_calls: list[tuple[dict, float | None]] = []
+
+    healthy = {
+        "ok": True,
+        "path": "/tmp/opencode",
+        "detection": {"status": "ok", "version": "2.5.1", "path": "/tmp/opencode"},
+    }
+    monkeypatch.setattr(api, "supports_runtime_refresh", lambda name: name == "opencode")
+    monkeypatch.setattr(
+        api,
+        "detect_cli",
+        lambda *_a, **_kw: {
+            "found": True,
+            "path": "/tmp/opencode",
+            "status": "ok",
+            "version": "2.5.1" if install_calls else ("2.5.0" if case == "same_major_bypass" else "1.19.6"),
+            "reason": None,
+        },
+    )
+    monkeypatch.setattr(api, "resolve_cli_path", lambda *_a, **_kw: "/tmp/opencode")
+    monkeypatch.setattr(
+        api,
+        "install_agent",
+        lambda name, **kw: install_calls.append((name, kw.get("upgrade"))) or healthy,
+    )
+    monkeypatch.setattr(
+        api,
+        "restart_backend",
+        lambda name, **_kw: restart_calls.append(name) or {"ok": True},
+    )
+
+    def fake_ipc(upgrade, **kw):
+        timeout = kw.get("timeout")
+        ipc_calls.append((upgrade, timeout))
+        if case == "busy_409":
+            return {"status_code": 409, "body": {"ok": False, "code": "backend_busy"}}
+        if case == "idle_200_refreshed":
+            return {"status_code": 200, "body": {"ok": True, "result": healthy, "refreshed": True}}
+        if case == "controller_503_raw_error":
+            return {"status_code": 503, "body": {"ok": False, "error": "coordinator_unavailable"}}
+        raise internal_client.InternalServerUnavailable("socket missing")
+
+    monkeypatch.setattr(internal_client, "run_opencode_major_upgrade_sync", fake_ipc)
+    monkeypatch.setattr(runtime, "service_process_running", lambda: case == "ipc_down_service_running")
+
+    upgrade = {"from": "2.5.0", "to": "2.5.1"} if case == "same_major_bypass" else {"from": "1.19.6", "to": "2.5.1"}
+    started = api.start_agent_install_job("opencode", upgrade=upgrade)
+    done = _wait_for_install_job(started["job_id"])
+
+    for _, timeout in ipc_calls:
+        assert timeout is not None and timeout >= api._AGENT_INSTALL_POLL_TIMEOUT_SECONDS
+
+    if case == "busy_409":
+        assert done["ok"] is False and done["code"] == "backend_busy"
+        assert "OpenCode" in done["message"]
+        assert install_calls == [] and restart_calls == []
+    elif case == "idle_200_refreshed":
+        assert done["ok"] is True and done["restart"] == {"ok": True}
+        assert [u for u, _ in ipc_calls] == [upgrade] and install_calls == [] and restart_calls == []
+    elif case == "controller_503_raw_error":
+        expected_msg = api.backend_t("agentInstall.opencodeMajorUpgradeUnavailable", api._configured_backend_language())
+        assert done["ok"] is False and done["code"] == "coordinator_unavailable"
+        assert "coordinator_unavailable" not in done["message"]
+        assert done["message"] == expected_msg
+        assert install_calls == [] and restart_calls == []
+    elif case == "ipc_down_service_running":
+        assert done["ok"] is False and done["code"] == "controller_unavailable"
+        assert install_calls == [] and restart_calls == []
+    elif case == "ipc_down_service_stopped":
+        assert done["ok"] is True
+        assert [u for u, _ in ipc_calls] == [upgrade]
+        assert install_calls == [("opencode", upgrade)] and restart_calls == ["opencode"]
+    else:
+        assert done["ok"] is True
+        assert ipc_calls == [] and install_calls == [("opencode", upgrade)] and restart_calls == ["opencode"]

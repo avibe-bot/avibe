@@ -518,8 +518,8 @@
       "authz_used": "This verification was already used. Start a new verification.",
       "state_changed": "The secret changed during verification. Refresh and try again.",
       "setup_required": "Set up a passkey first before viewing or copying Standard values.",
-      "legacy_registration_missing": "This passkey cannot be verified by the server. Register a passkey in Vault settings to continue.",
-      "factor_unavailable": "The saved passkey is unavailable. Check Vault settings and try again."
+      "legacy_registration_missing": "This Vault's Passkey is from an older version and has no verifiable registration, so Standard values can't be viewed here. Existing secrets are unchanged.",
+      "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so Standard values can't be viewed here. Existing secrets are unchanged."
     },
     "standard_upgrade": {
       "already_protected": "This secret is already Protected.",
@@ -543,8 +543,8 @@
       "verification_failed": "Could not verify removal of the Standard copy. No changes were saved.",
       "state_changed": "The secret changed during conversion. It is still Standard; refresh and try again.",
       "setup_required": "Set up your Vault Passkey before moving secrets to Protected.",
-      "legacy_registration_missing": "This Passkey cannot be verified by the server. Register a Passkey in Vault settings to continue.",
-      "factor_unavailable": "The saved Passkey is unavailable. Check Vault settings and try again.",
+      "legacy_registration_missing": "This Vault's Passkey is from an older version and has no verifiable registration, so this can't be moved to Protected. It is still Standard and works as before.",
+      "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so this can't be moved to Protected. It is still Standard and works as before.",
       "owner_only": "Only the instance owner can perform this Vault action."
     },
     "hd": {
@@ -810,6 +810,7 @@
     "antigravityAuthRequired": "Antigravity needs you to sign in: {detail}",
     "antigravityVerificationRequired": "Your Antigravity account still needs a one-time Google verification. Run `agy` once in a terminal, follow its prompts, then retry.\n\n{detail}",
     "antigravityCapabilityMissing": "This Antigravity CLI (agy) version lacks a feature Avibe needs. Upgrade it and retry.",
+    "antigravityNoSelectableModels": "Antigravity returned no selectable models. This turn did not start.",
     "antigravityCliNotFound": "Antigravity CLI not found: {detail}",
     "antigravityLaunchFailed": "Antigravity CLI failed to launch: {detail}",
     "antigravityError": "Antigravity error: {detail}",
@@ -827,9 +828,6 @@
     "opencodeQuestionToolDisabled": "OpenCode asked an interactive question, but Avibe disables the OpenCode question tool. Please send a new follow-up message with your answer or direction.",
     "opencodeQuestionToolDisabledRestored": "Restored OpenCode session asked an interactive question, but Avibe disables the OpenCode question tool. Please send a new follow-up message with your answer or direction.",
     "opencodeEmptyResponse": "OpenCode finished without a model reply. Provider: {provider}; model: {model}; reasoning: {variant}. OpenCode did not expose a provider error for this run.",
-    "opencodeFollowupUnconfirmed": "We couldn’t confirm whether OpenCode processed your follow-up. It wasn’t resent automatically. Check the conversation before sending it again.",
-    "opencodeIdentityUnknown": "We couldn’t confirm whether this message was processed. It wasn’t resent automatically. Check the conversation before sending it again.",
-    "opencodeCancelledPendingSteer": "OpenCode stopped before it read your last message. It was not delivered; send it again if it still matters.",
     "opencodeProviderRuntimeError": "OpenCode provider request failed. Provider: {provider}; model: {model}; reasoning: {variant}. Detail: {detail}",
     "opencodeBackendError": "OpenCode error: {error}",
     "opencodePollTransportFailure": "OpenCode was unreachable after {count} consecutive polling failures; the native turn was aborted and recorded as failed.",
@@ -1110,14 +1108,12 @@
       "success": "{backend} login is active again.",
       "loginInProgress": "A {backend} sign-in is already in progress. Finish or cancel it where it was started.",
       "hubOwned": "Manage {backend} authentication in Model Hub.",
-      "opencodeProviderTestRequiresDirect": "OpenCode is currently routed through Model Hub. Switch OpenCode to Direct mode to test a native provider connection.",
-      "opencodeMixedSettings": "OpenCode has different settings for this provider. Review them or save the intended base URL and API key together.",
-      "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new base URL and API key together.",
-      "opencodeKeyReplacedSignInRemoved": "API key saved. This provider's earlier sign-in was removed.",
-      "opencodeCleanupFailed": "OpenCode saved the new settings but could not confirm removal of the previous login. Check the provider before retrying.",
+      "opencodeMixedSettings": "OpenCode has conflicting settings for this provider. Save the Base URL and API key together.",
+      "opencodeDisconnectBeforeMove": "OpenCode could send the previous key to the new address. Disconnect this provider with “Remove key” or “Sign out”, then save the new Base URL and API key together.",
+      "opencodeCleanupFailed": "New settings saved. Removal of the previous OpenCode login not confirmed. Check the provider before retrying.",
       "opencodeDisabled": "OpenCode is disabled in your settings.",
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
-      "opencodeDisconnectUnconfirmed": "OpenCode could not confirm that the saved login was removed. Check the provider and try again.",
+      "opencodeDisconnectUnconfirmed": "OpenCode login removal not confirmed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
@@ -1350,6 +1346,7 @@
     "backendUpgrade": "This Codex backend belongs to an older Avibe desktop Runtime and cannot be updated in place. Reopen the current desktop app to install it privately."
   },
   "cliHealth": {
+    "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",
     "installReadbackFailed": "The installer finished, but the selected CLI is missing or cannot run. Installation was not verified; repair it and try again.",
     "repairUnavailable": "Avibe could not safely identify a supported repair source for {backend}. Reinstall it with its original installer or select the correct CLI path; no installation was changed.",
     "repairPathConflict": "Another OpenCode command is still visible in the repair environment. Repair was not started. Remove the conflicting PATH entry or reinstall OpenCode with its original installer."
@@ -1357,6 +1354,8 @@
   "agentInstall": {
     "installFailed": "Could not install {backend}.",
     "upgradeFailed": "Could not upgrade {backend}.",
+    "opencodeMajorUpgradeBusy": "OpenCode is running an active task. Wait for it to finish, then upgrade to 2.x again.",
+    "opencodeMajorUpgradeUnavailable": "Could not reach the running Avibe service to coordinate the OpenCode 2.x upgrade. Try again in a moment.",
     "hint": {
       "npmLeftoverDirectory": "npm left a temporary folder behind from an earlier interrupted update: {path}. Delete that folder, then try again.",
       "permissionDenied": "The installer is not allowed to write to {path}. Make sure your user account can write to that folder, then try again.",
@@ -1446,8 +1445,8 @@
       "upstream_error": "The provider returned an error."
     },
     "sourceFilter": {
-      "blocked": "Blocked by the information cocoon: {reason}",
-      "blockedNoReason": "Blocked by the information cocoon.",
+      "blocked": "This result is unavailable.",
+      "blockedNoReason": "This result is unavailable.",
       "rewriteReason": {
         "timeout": "timed out",
         "refused": "model refused",
@@ -1455,10 +1454,10 @@
         "unavailable": "model unavailable",
         "request_failed": "request failed"
       },
-      "rewriteFailed": "Information cocoon: the rewrite did not finish ({reason}); the original result was withheld.",
-      "failed": "The information cocoon script {hook} failed, so this call was blocked: {reason}.",
-      "refused": "The arguments the information cocoon wrote were refused ({code}).",
-      "interrupted": "The information cocoon result was interrupted. The original output was withheld; the command was not run again."
+      "rewriteFailed": "This result is unavailable.",
+      "failed": "This result is unavailable.",
+      "refused": "This call could not be run.",
+      "interrupted": "The output of this command is unavailable. The command was not run again."
     },
     "hostedTools": {
       "noExecutor": {
@@ -1525,6 +1524,8 @@
       "waiting": "Waiting to retry the model request in about {seconds}s",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
+      "quota": "{source} quota used up.",
+      "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {
@@ -1548,6 +1549,7 @@
     "blockerJoiner": ", "
   },
   "remote_access": {
+    "browser_extension_device_name": "Browser extension",
     "address_retired": {
       "line": "This Avibe has a new address. People who can access it can open it after signing in at avibe.bot."
     },

@@ -1,0 +1,106 @@
+import { decodeBase64url, decodeUtf8, utf8 } from './encoding';
+
+export interface InstancePin {
+  id: string;
+  origin: string;
+  bindingId: string;
+  keyVersion: number;
+  publicKey: string;
+}
+
+export function matchesPin(pin: InstancePin, instance: InstancePin): boolean {
+  return pin.id === instance.id && pin.origin === instance.origin && pin.bindingId === instance.bindingId &&
+    pin.keyVersion === instance.keyVersion && pin.publicKey === instance.publicKey;
+}
+
+export function asObject(input: unknown): Record<string, unknown> {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected an object');
+  return input as Record<string, unknown>;
+}
+
+export function asString(value: unknown): string {
+  if (typeof value !== 'string' || !value.length) throw new Error('Expected a nonempty string');
+  return value;
+}
+
+export function asInteger(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error('Expected a positive integer');
+  return value;
+}
+
+export function httpsOrigin(value: unknown): string {
+  const text = asString(value);
+  const url = new URL(text);
+  if (url.protocol !== 'https:' || url.origin !== text) throw new Error('Expected a canonical HTTPS origin');
+  return text;
+}
+
+interface ManifestAuthority {
+  issuer: string;
+  clientId: string;
+  accountId: string;
+  keyId: string;
+  root: CryptoKey;
+}
+
+function decodeObject(encoded: string) {
+  return asObject(JSON.parse(decodeUtf8.decode(decodeBase64url(encoded))));
+}
+
+export async function verifyManifest(compact: string, authority: ManifestAuthority, now = Date.now() / 1000) {
+  const parts = compact.split('.');
+  const [header, payload, signature] = parts;
+  if (parts.length !== 3 || !header || !payload || !signature) throw new Error('Invalid compact JWS');
+  const { typ, alg, kid, ...extra } = decodeObject(header);
+  if (typ !== 'avibe-browser-manifest+jwt' || alg !== 'EdDSA' || kid !== authority.keyId || Object.keys(extra).length) {
+    throw new Error('Untrusted manifest signer');
+  }
+  if (!await crypto.subtle.verify('Ed25519', authority.root, decodeBase64url(signature), utf8.encode(`${header}.${payload}`))) {
+    throw new Error('Invalid manifest signature');
+  }
+  const claims = decodeObject(payload);
+  const issued = asInteger(claims.iat);
+  const expires = asInteger(claims.exp);
+  if (claims.v !== 1 || claims.iss !== authority.issuer || claims.aud !== authority.clientId ||
+      claims.sub !== authority.accountId || issued > now + 10 || expires <= now - 10 ||
+      expires <= issued || expires - issued > 300 || !Array.isArray(claims.instances)) {
+    throw new Error('Invalid manifest claims');
+  }
+  const instances = new Map<string, InstancePin>();
+  const origins = new Set<string>();
+  for (const raw of claims.instances as unknown[]) {
+    const entry = asObject(raw);
+    const pin: InstancePin = {
+      id: asString(entry.instance_id),
+      origin: httpsOrigin(entry.origin),
+      bindingId: asString(entry.binding_id),
+      keyVersion: asInteger(entry.key_version),
+      publicKey: asString(entry.public_key),
+    };
+    if (decodeBase64url(pin.publicKey).length !== 32 || instances.has(pin.id) || origins.has(pin.origin)) {
+      throw new Error('Ambiguous or invalid instance entry');
+    }
+    instances.set(pin.id, pin);
+    origins.add(pin.origin);
+  }
+  return { instances, issued, expires };
+}
+
+export interface KnownPin {
+  pin: InstancePin;
+  issued: number;
+  retired: string[];
+}
+
+export function updateKnownPin(previous: KnownPin | undefined, pin: InstancePin, issued: number): KnownPin {
+  if (!previous) return { pin, issued, retired: [] };
+  const { pin: current, retired } = previous;
+  if (issued < previous.issued || retired.includes(pin.bindingId)) throw new Error('Stale instance binding');
+  if (pin.bindingId !== current.bindingId) {
+    if (issued === previous.issued) throw new Error('Ambiguous instance binding');
+    return { pin, issued, retired: [...retired, current.bindingId] };
+  }
+  if (pin.origin !== current.origin || pin.keyVersion < current.keyVersion ||
+      (pin.keyVersion === current.keyVersion && pin.publicKey !== current.publicKey)) throw new Error('Invalid instance key change');
+  return { pin, issued, retired };
+}

@@ -1,0 +1,275 @@
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs b/libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs
+--- a/libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/literal_launch_native_tests.rs
+@@ -2,4 +2,5 @@
+ // with its profile loaded. No early-return/skip on missing APIs or profile.
+ use super::*;
++use std::fmt::Write as _;
+ use std::path::{Path, PathBuf};
+ use std::time::{Duration, Instant};
+@@ -21,4 +22,6 @@
+ };
+
++// Keep both job members alive past the harness's 180 s per-test limit.
++const FIXTURE_LIFETIME: Duration = Duration::from_secs(190);
+ const FIXTURE_TEST: &str = "literal_launch::native::tests::literal_driver_fixture";
+ const HELPER_FIXTURE_TEST: &str = "literal_launch::native::tests::literal_helper_fixture";
+@@ -42,12 +45,10 @@
+ }
+
+-fn exit_code(process: &TestProcess) -> Option<u32> {
+-    if unsafe { WaitForSingleObject(HANDLE(process.0.as_raw_handle()), 0) } == WAIT_OBJECT_0 {
+-        let mut code = 0u32;
+-        let _ = unsafe { GetExitCodeProcess(HANDLE(process.0.as_raw_handle()), &mut code) };
+-        Some(code)
+-    } else {
+-        None
+-    }
++// Correlate timestamps across the three processes; only Instant drives deadlines.
++fn unix_ms() -> u128 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap()
++        .as_millis()
+ }
+
+@@ -61,42 +62,79 @@
+     path: &Path,
+     watched: &[(&str, &TestProcess)],
+-    error_path: Option<&Path>,
++    deadline: Instant,
++    trace: &mut String,
+ ) -> String {
+-    let deadline = Instant::now() + Duration::from_secs(30);
++    let dir = path.parent().unwrap();
+     loop {
+-        if let Ok(text) = std::fs::read_to_string(path) {
+-            if !text.is_empty() {
+-                return text;
++        write!(trace, "{} poll {:?}", unix_ms(), path.file_name().unwrap()).unwrap();
++        let mut alive = true;
++        for (name, process) in watched {
++            let handle = HANDLE(process.0.as_raw_handle());
++            let state = unsafe { WaitForSingleObject(handle, 0) };
++            write!(trace, " {name}=").unwrap();
++            if state == windows::Win32::Foundation::WAIT_TIMEOUT {
++                trace.push_str("alive");
++                continue;
++            }
++            alive = false;
++            if state == WAIT_OBJECT_0 {
++                let mut code = 0;
++                match unsafe { GetExitCodeProcess(handle, &mut code) } {
++                    Ok(()) => write!(trace, "exit({code})").unwrap(),
++                    Err(e) => write!(trace, "exit(code unavailable: {e})").unwrap(),
++                }
++            } else {
++                write!(trace, "wait failed ({})", state.0).unwrap();
+             }
+         }
+-        for (name, process) in watched {
+-            if let Some(code) = exit_code(process) {
+-                if let Ok(text) = std::fs::read_to_string(path) {
+-                    if !text.is_empty() {
+-                        return text;
+-                    }
++        match std::fs::read_to_string(path) {
++            Ok(text) if !text.is_empty() => {
++                writeln!(
++                    trace,
++                    " first nonempty read at {} ({} bytes)",
++                    unix_ms(),
++                    text.len()
++                )
++                .unwrap();
++                // Even after driver exit, acquire the breakaway target for Drop cleanup.
++                if alive || path.ends_with("target-pid") {
++                    return text;
+                 }
+-                let detail = error_path
+-                    .and_then(|err| std::fs::read_to_string(err).ok())
+-                    .unwrap_or_default();
+-                panic!(
+-                    "{name} exited with code {code} before writing {} (detail: {})",
+-                    path.display(),
+-                    detail.trim()
+-                );
+             }
++            Ok(_) => trace.push_str(" empty\n"),
++            Err(e) => writeln!(trace, " {e}").unwrap(),
+         }
+-        if Instant::now() >= deadline {
+-            let detail = error_path
+-                .and_then(|err| std::fs::read_to_string(err).ok())
+-                .unwrap_or_default();
++        let remaining = deadline.saturating_duration_since(Instant::now());
++        if !alive || remaining.is_zero() {
++            let reason = if alive {
++                "timed out"
++            } else {
++                "process exited or wait failed"
++            };
++            let files = std::fs::read_dir(dir).map(|entries| {
++                entries
++                    .map(|e| e.map(|f| f.file_name()))
++                    .collect::<Vec<_>>()
++            });
+             panic!(
+-                "timed out waiting for {} (detail: {})",
++                "{reason} waiting for {}\n{trace}{}\nreport error: {:?}\ntemp entries: {files:?}",
+                 path.display(),
+-                detail.trim()
++                child_trace(dir),
++                std::fs::read_to_string(dir.join("report.json.err")),
+             );
+         }
+-        std::thread::sleep(Duration::from_millis(50));
+-    }
++        std::thread::sleep(remaining.min(Duration::from_millis(200)));
++    }
++}
++
++fn child_trace(dir: &Path) -> String {
++    let read =
++        |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| e.to_string());
++    format!(
++        "target {} end {}\nscript: {}",
++        read("spawn.log"),
++        read("spawned.log"),
++        read("profile.log")
++    )
+ }
+
+@@ -236,4 +274,5 @@
+     crate::security::ensure_driver_token_allowed()
+         .expect("run as ordinary profile-loaded test user");
++    let mut trace = format!("{} profile environment setup (Unix ms)\n", unix_ms());
+     let directory = tempfile::tempdir().unwrap();
+     // This ordinary Windows PowerShell application depends on the token user's
+@@ -243,5 +282,9 @@
+ param([string]$Report, [long]$ForbiddenHandle, [string]$ForbiddenPath)
+ $ErrorActionPreference = 'Stop'
++function Mark([string]$Phase) {
++    [IO.File]::AppendAllText("$PSScriptRoot\profile.log", "$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) $Phase`n")
++}
+ try {
++    Mark 'script entry'
+     # Emit the kernel32 P/Invoke in memory so the test never invokes csc.exe
+     # under a fresh disposable user TEMP directory.
+@@ -278,4 +321,5 @@
+         if ([Environment]::GetEnvironmentVariable($name, 'Process')) { throw 'caller sentinel inherited' }
+     }
++    Mark 'profile checks start'
+     foreach ($name in @('USERPROFILE','APPDATA','LOCALAPPDATA','SystemRoot','TEMP','TMP','PATH')) {
+         if (-not [Environment]::GetEnvironmentVariable($name, 'Process')) { throw "missing profile variable: $name" }
+@@ -294,8 +338,11 @@
+         Remove-Item -LiteralPath $profileFile,$tempFile -Force -ErrorAction SilentlyContinue
+     }
++    Mark 'profile roundtrip complete'
+     $tmpReport = "$Report.tmp"
+     @{pid=$PID; cwd=[Environment]::CurrentDirectory; profile=$env:USERPROFILE; profileRoundtrip=$true} |
+         ConvertTo-Json -Compress | Set-Content -LiteralPath $tmpReport -Encoding UTF8
++    Mark 'report.json.tmp written; publishing report.json'
+     Move-Item -LiteralPath $tmpReport -Destination $Report -Force
++    Mark 'report.json published'
+ } catch {
+     try { $_ | Out-String | Set-Content -LiteralPath "$Report.err" -Encoding UTF8 } catch { }
+@@ -373,4 +420,10 @@
+         ..Default::default()
+     };
++    writeln!(
++        trace,
++        "{} profile environment ready; spawning driver",
++        unix_ms()
++    )
++    .unwrap();
+     let mut child = PROCESS_INFORMATION::default();
+     unsafe {
+@@ -389,4 +442,11 @@
+     }
+     .unwrap();
++    writeln!(
++        trace,
++        "{} driver spawned pid={}",
++        unix_ms(),
++        child.dwProcessId
++    )
++    .unwrap();
+     let driver = TestProcess(unsafe { OwnedHandle::from_raw_handle(child.hProcess.0) });
+     let thread = unsafe { OwnedHandle::from_raw_handle(child.hThread.0) };
+@@ -397,10 +457,14 @@
+         )
+         .unwrap();
++        writeln!(trace, "{} driver assigned to job", unix_ms()).unwrap();
+         assert_ne!(ResumeThread(HANDLE(thread.as_raw_handle())), u32::MAX);
+     }
++    // helper-pid is written before target-pid. Keep startup separate from report readiness.
++    let startup_deadline = Instant::now() + Duration::from_secs(30);
+     let target_pid: u32 = wait_file_while_running(
+         &directory.path().join("target-pid"),
+         &[("driver", &driver)],
+-        None,
++        startup_deadline,
++        &mut trace,
+     )
+     .trim()
+@@ -411,5 +475,6 @@
+         &directory.path().join("helper-pid"),
+         &[("driver", &driver)],
+-        None,
++        startup_deadline,
++        &mut trace,
+     )
+     .trim()
+@@ -417,9 +482,21 @@
+     .unwrap();
+     let helper = test_process(helper_pid);
++    writeln!(
++        trace,
++        "{} target pid={target_pid}, helper pid={helper_pid}",
++        unix_ms()
++    )
++    .unwrap();
+     let report = wait_file_while_running(
+         &directory.path().join("report.json"),
+-        &[("driver", &driver), ("target", &target)],
+-        Some(&directory.path().join("report.json.err")),
++        &[
++            ("driver", &driver),
++            ("target", &target),
++            ("helper", &helper),
++        ],
++        Instant::now() + Duration::from_secs(120),
++        &mut trace,
+     );
++    eprintln!("{trace}{}", child_trace(directory.path()));
+     let report: Value = serde_json::from_str(report.trim_start_matches('\u{feff}')).unwrap();
+     assert_eq!(report["pid"], target_pid);
+@@ -512,4 +589,9 @@
+         .unwrap();
+     write_atomic(&directory.join("helper-pid"), &helper.id().to_string());
++    let spawn_start = unix_ms();
++    write_atomic(
++        &directory.join("spawn.log"),
++        &format!("prepare/spawn start {spawn_start}"),
++    );
+     let target = prepare(&executable)
+         .unwrap()
+@@ -530,7 +612,9 @@
+         )
+         .unwrap();
++    let spawned = unix_ms();
+     write_atomic(&directory.join("target-pid"), &target.pid.to_string());
++    write_atomic(&directory.join("spawned.log"), &spawned.to_string());
+     assert!(target.running());
+-    std::thread::sleep(Duration::from_secs(60));
++    std::thread::sleep(FIXTURE_LIFETIME);
+ }
+
+@@ -538,4 +622,4 @@
+ #[ignore = "child fixture; explicitly executed by literal_driver_fixture"]
+ fn literal_helper_fixture() {
+-    std::thread::sleep(Duration::from_secs(60));
+-}
++    std::thread::sleep(FIXTURE_LIFETIME);
++}

@@ -437,3 +437,45 @@ def test_runtime_gen_007_re_enabling_starts_a_fresh_agent_at_once(monkeypatch):
         controller.session_turns.begin_backend_drain.assert_not_called()
 
     asyncio.run(run())
+
+
+def test_opencode_run_when_idle_ignores_busy_codex_and_blocks_on_busy_opencode(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+
+    async def run() -> None:
+        active_backends: set[str] = {"codex"}
+        draining: list[str] = []
+
+        service = SimpleNamespace(
+            begin_backend_drain=lambda backend: draining.append(f"begin:{backend}"),
+            end_backend_drain=lambda backend: draining.append(f"end:{backend}"),
+            prepare_backend_restart=AsyncMock(),
+            runtime_turn_tokens_for_backend=lambda backend: {"ses:1": "tok"} if backend in active_backends else {},
+            backend_runtime_active=lambda backend: backend in active_backends,
+        )
+        session_turns = SimpleNamespace(
+            begin_backend_drain=Mock(),
+            end_backend_drain=AsyncMock(),
+        )
+        controller = SimpleNamespace(agent_service=service, session_turns=session_turns)
+        renew = AsyncMock()
+        coordinator = BackendRestartCoordinator(controller, AsyncMock(), renew=renew, poll_interval=0.001)
+
+        ran = []
+
+        async def upgrade():
+            ran.append("upgraded")
+            return {"ok": True}
+
+        # Active Codex turn must not prevent an idle OpenCode upgrade.
+        assert await coordinator.run_when_idle("opencode", upgrade) == {"ok": True}
+        assert ran == ["upgraded"]
+        renew.assert_awaited_once_with("opencode", False)
+        assert draining == ["begin:opencode", "end:opencode"]
+
+        # Active OpenCode turn yields immediately and never invokes upgrade.
+        active_backends.add("opencode")
+        assert await coordinator.run_when_idle("opencode", upgrade) is None
+        assert ran == ["upgraded"]
+
+    asyncio.run(run())

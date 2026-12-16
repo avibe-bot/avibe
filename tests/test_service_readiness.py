@@ -55,6 +55,9 @@ def _install_runtime_ready_dependencies(controller, events: list[str]) -> None:
     async def start_command_watcher():
         events.append("runtime command watcher")
 
+    async def cleanup_vault_wal():
+        return None
+
     controller.primary_platform = "avibe"
     controller._restore_active_polls = restore_polls
     controller._recover_runtime_owners = recover_owners
@@ -66,6 +69,7 @@ def _install_runtime_ready_dependencies(controller, events: list[str]) -> None:
     controller.watch_service = SimpleNamespace(start=lambda: events.append("watch service"))
     controller.runtime_command_watcher = SimpleNamespace(start=start_command_watcher)
     controller._get_idle_cleanup_timeouts = lambda: (0, 0)
+    controller._maybe_cleanup_vault_wal = cleanup_vault_wal
     controller.cleanup_task = None
 
     def request_shutdown(reason):

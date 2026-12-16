@@ -483,6 +483,8 @@
       "useTotp": "改用身份验证器验证码",
       "usePasskeyInstead": "改用通行密钥",
       "useRecovery": "使用恢复码",
+      "androidPasskeyOnly": "这个账号使用通行密钥进行两步验证。你可以在下方输入恢复码，也可以在账号设置里添加验证器 App，再回到这里登录。",
+      "androidSetupBody": "请先在电脑上打开 Avibe，为这个账号设置两步验证，再回到这里登录。",
       "setupBody": "在 avibe.bot 网页的「账号安全」里添加通行密钥或身份验证器 App，完成后回到这里继续。",
       "openSecurity": "打开 avibe.bot",
       "setupDone": "我已开启，继续",
@@ -495,6 +497,10 @@
     },
     "errors": {
       "network": "暂时连不上 avibe.bot。检查网络后重试。",
+      "resultUncertain": "未能确认结果。请重试以查看登录状态。",
+      "resumeAccountMismatch": "请输入本次登录使用的邮箱，然后重试。",
+      "requestNewCode": "登录未完成。请重新获取邮箱验证码后继续。",
+      "enterNewFactor": "仍需完成两步验证。请输入新的验证码后继续。",
       "localRecords": "无法读取或保存此 iPhone 上的闹钟和提醒记录。请重试。"
     },
     "licenses": {
@@ -1478,7 +1484,6 @@
       "opencodeCustomProviderBaseUrlInvalid": "Base URL 必须以 http:// 或 https:// 开头。",
       "opencodeCustomProviderSave": "创建服务商",
       "opencodeCustomProviderSaved": "自定义服务商已保存。",
-      "opencodeKeyReplacedSignInRemoved": "API Key 已保存，这个供应商之前的登录已移除。",
       "opencodeCustomProviderSaveFailed": "保存自定义服务商失败。",
       "opencodeCustomProviderBadge": "自定义",
       "opencodeCustomProviderRemove": "删除服务商",
@@ -3044,10 +3049,6 @@
         "open": "迁移配置",
         "title": "迁移到模型网关",
         "subtitle": "导入配置文件、Shell 启动文件或受支持凭据库中已保存的认证。",
-        "defaultEndpoint": "供应商默认地址",
-        "opencodeV1": "OpenCode 1.x",
-        "opencodeV2": "OpenCode 2.x",
-        "noEndpointKey": "这个地址没有对应的 API Key，将保留在 OpenCode 中。",
         "cleanApiKeys": "同时清理原生 CLI 中的 API Key 配置",
         "cleanApiKeysHint": "包括 Shell 启动文件和各 CLI 的配置文件。不勾选时这些 Key 保持原样，经模型网关启动的助手不会使用它们。",
         "empty": "没有检测到可迁移的配置。",
@@ -7659,15 +7660,9 @@
       "confirm": "改为保护档",
       "working": "正在改为保护档…",
       "cancel": "取消",
-      "close": "关闭",
       "done": "{{name}} 已改为保护档",
-      "cleanupIncomplete": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 完成清理；要彻底，请同时更换密钥值。",
-      "cleanupIncompleteKey": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 完成清理；要彻底隔离，请把资产转到新建的保护档密钥。",
-      "cleanupIncompleteWallet": "「{{name}}」已改为保护档，但数据库日志文件暂时忙碌，旧的标准档密文尚未清理完毕。点击重试清理，或重启 Avibe 完成清理；要彻底隔离，请把资产转到新建的保护档钱包。",
-      "retryCleanup": "重试清理",
-      "retryingCleanup": "正在清理…",
-      "cleanupDone": "「{{name}}」旧的标准档副本已清理完毕。",
-      "cleanupFailed": "清理未完成。「{{name}}」已是保护档，请重试或重启 Avibe。",
+      "walCleanupPending": "已改为保护档。旧的标准档密文在后台清除。",
+      "walCleanupRowStatus": "旧标准档密文清除中",
       "refusedExternal": "外部或 MPC 密钥的私钥不在这台电脑上，无法改为保护档。",
       "refusedBlocked": "这个钱包的地址核对未通过，无法改为保护档。",
       "refusedTemporary": "临时密钥到期自动删除，不支持改为保护档。",
@@ -10071,7 +10066,9 @@
     "since": "{{time}} 起",
     "ended": {
       "taken-back": "你已收回浏览器。",
-      "group-emptied": "没有标签页留在 Agent 那里。"
+      "group-emptied": "没有标签页留在 Agent 那里。",
+      "instance-ended": "实例结束了这次交接。",
+      "connection-lost": "连接断开，交接已结束。"
     }
   }
 }

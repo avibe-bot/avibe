@@ -609,7 +609,7 @@ def plan_native_cleanup(
             ("provider", vendor) for vendor in vendors
             if auth_entry_retained(vendor, native_auth.get(vendor, absent))
         }
-        from modules.agents.opencode.v2_client import (
+        from modules.agents.opencode.credentials import (
             OpenCodeV2CredentialReadError,
             read_v2_credential_metadata_sync,
         )

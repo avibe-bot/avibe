@@ -326,6 +326,7 @@ def test_controller_periodic_cleanup_checkpoints_wal_off_loop_with_interval_thro
         reap_orphaned_claude_sessions=AsyncMock(),
     )
     controller.agent_service = SimpleNamespace(agents={}, retry_pending=AsyncMock())
+    controller._maybe_cleanup_vault_wal = AsyncMock()
 
     # Monotonic clock values across 4 sweeps:
     # sweep 1 (t=100): first run -> runs

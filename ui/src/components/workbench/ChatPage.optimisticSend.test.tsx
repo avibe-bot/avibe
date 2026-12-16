@@ -757,6 +757,8 @@ describe('ChatPage optimistic send', () => {
       clientHeight: { value: 800, configurable: true },
       scrollTop: { value: 4_000, writable: true, configurable: true },
     });
+    // The reader scrolled up: only their own scroll leaves the tail.
+    fireEvent.wheel(scroller, { deltaY: -400 });
     fireEvent.scroll(scroller);
     await frames();
     expect(scroller.scrollTop).toBe(4_000);
@@ -990,6 +992,8 @@ describe('ChatPage send while the agent is busy', () => {
       clientHeight: { value: 800, configurable: true },
       scrollTop: { value: 4_000, writable: true, configurable: true },
     });
+    // The reader scrolled up: only their own scroll leaves the tail.
+    fireEvent.wheel(scroller, { deltaY: -400 });
     fireEvent.scroll(scroller);
     const { post, result } = send('do this next');
     await frames();

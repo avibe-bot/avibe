@@ -27,8 +27,9 @@ are installed.
 from __future__ import annotations
 
 import ast
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -930,7 +931,136 @@ _NON_UI_GLOB_PREFIXES = (
     "npm/",
     ".github/",
 )
-_UI_SOURCE_SCAN_MARKERS = (b"ui", b"ls-files", b"rglob", b"glob", b"walk")
+_UI_SOURCE_SCAN_RE = re.compile(
+    rb"(?<![A-Za-z0-9_])ui(?![A-Za-z0-9_])|ui[/\\]|ls-files|\br?glob\b|\bwalk\b"
+)
+_EPHEMERAL_LOADER_SOURCE_RE = re.compile(
+    rb"\bsys\b|\brunpy\b|spec_from_file_location|run_path|run_module"
+)
+_SUBPROCESS_BYPASS_SOURCE_RE = re.compile(
+    rb"subprocess|Popen|exec|spawn|-[ISE]\b|PYTHONPATH|PYTHONNOUSERSITE|CI_TEST_METRICS|AVIBE_CI_METRICS"
+)
+_MAX_AST_FACT_CACHE_ENTRIES = 4096
+_UI_FILE_FACTS_CACHE: OrderedDict[tuple[str, bytes], tuple] = OrderedDict()
+_PY_GRAPH_FACTS_CACHE: OrderedDict[tuple[str, bytes], tuple] = OrderedDict()
+
+
+def _cache_get(cache: OrderedDict, key: tuple[str, bytes]):
+    val = cache.get(key)
+    if val is not None:
+        cache.move_to_end(key)
+    return val
+
+
+def _cache_put(cache: OrderedDict, key: tuple[str, bytes], value: tuple) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _MAX_AST_FACT_CACHE_ENTRIES:
+        cache.popitem(last=False)
+
+
+def _walk_ast_nodes(roots: list[ast.AST]) -> list[ast.AST]:
+    """Collect all semantically relevant AST nodes under `roots` in source pre-order.
+
+    Faster than `ast.walk()` by avoiding `deque`, `iter_child_nodes`, `iter_fields`,
+    and expanding leaf nodes (`Constant`, `Name`, `alias`, context/operator markers)
+    that carry no child statements or expressions.
+    """
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(reversed(roots))
+    append = nodes.append
+    pop = stack.pop
+    push = stack.append
+    _AST = ast.AST
+    _list = list
+    _getattr = getattr
+    _type = type
+    _Constant = ast.Constant
+    _Name = ast.Name
+    _Attribute = ast.Attribute
+    _Call = ast.Call
+    _Assign = ast.Assign
+    _Expr = ast.Expr
+    _BinOp = ast.BinOp
+    _Subscript = ast.Subscript
+    _Compare = ast.Compare
+    _List = ast.List
+    _Tuple = ast.Tuple
+    _Set = ast.Set
+    _Dict = ast.Dict
+    _alias = ast.alias
+    _Import = ast.Import
+    _ImportFrom = ast.ImportFrom
+    while stack:
+        node = pop()
+        append(node)
+        nt = _type(node)
+        if nt is _Constant or nt is _Name or nt is _Import or nt is _ImportFrom or nt is _alias:
+            continue
+        if nt is _Attribute:
+            push(node.value)
+            continue
+        if nt is _Expr:
+            push(node.value)
+            continue
+        if nt is _Call:
+            kws = node.keywords
+            for idx in range(len(kws) - 1, -1, -1):
+                push(kws[idx].value)
+            args = node.args
+            for idx in range(len(args) - 1, -1, -1):
+                push(args[idx])
+            push(node.func)
+            continue
+        if nt is _Assign:
+            push(node.value)
+            targets = node.targets
+            for idx in range(len(targets) - 1, -1, -1):
+                push(targets[idx])
+            continue
+        if nt is _BinOp:
+            push(node.right)
+            push(node.left)
+            continue
+        if nt is _Subscript:
+            push(node.slice)
+            push(node.value)
+            continue
+        if nt is _Compare:
+            comps = node.comparators
+            for idx in range(len(comps) - 1, -1, -1):
+                push(comps[idx])
+            push(node.left)
+            continue
+        if nt is _List or nt is _Tuple or nt is _Set:
+            elts = node.elts
+            for idx in range(len(elts) - 1, -1, -1):
+                push(elts[idx])
+            continue
+        if nt is _Dict:
+            vals = node.values
+            for idx in range(len(vals) - 1, -1, -1):
+                push(vals[idx])
+            keys = node.keys
+            for idx in range(len(keys) - 1, -1, -1):
+                k = keys[idx]
+                if k is not None:
+                    push(k)
+            continue
+        fields = node._fields
+        for idx in range(len(fields) - 1, -1, -1):
+            val = _getattr(node, fields[idx], None)
+            if val is None:
+                continue
+            vt = _type(val)
+            if vt is _list:
+                for j in range(len(val) - 1, -1, -1):
+                    item = val[j]
+                    if isinstance(item, _AST):
+                        push(item)
+            elif isinstance(val, _AST):
+                push(val)
+    return nodes
 
 
 def _glob_pattern_can_hit_ui(arg: ast.AST | None, str_bindings: dict[str, set[str]]) -> bool:
@@ -953,8 +1083,7 @@ def _glob_pattern_can_hit_ui(arg: ast.AST | None, str_bindings: dict[str, set[st
     return True
 
 
-def _collect_symbol_ui_refs(
-    repo_root: Path,
+def _collect_symbol_ui_refs_raw(
     nodes: list[ast.AST],
     *,
     rel_path: str,
@@ -962,40 +1091,35 @@ def _collect_symbol_ui_refs(
     docstrings: set[int],
     repo_root_names: set[str],
     module_str_bindings: dict[str, set[str]],
-) -> tuple[set[str], set[str], bool]:
-    """Extract `(exact_files, dir_prefixes, has_param_ui_root_scan)` for one symbol."""
+) -> tuple[tuple[tuple[str, bool], ...], bool, bool]:
+    """Extract raw `(raw_ui_refs, has_broad_ui_prefix, has_param_ui_root_scan)` for one symbol."""
     expected_depth = len(PurePosixPath(rel_path).parts)
-    exact: set[str] = set()
-    prefixes: set[str] = set()
+    raw_refs: set[tuple[str, bool]] = set()
+    broad_ui_prefix = False
     has_param_ui_root_scan = False
-    str_bindings = {k: set(v) for k, v in module_str_bindings.items()}
-    for k, v in _collect_string_bindings(nodes).items():
-        str_bindings.setdefault(k, set()).update(v)
-
-    def _record(raw: str, complete: bool) -> None:
-        normalized = _normalize_ui_ref(repo_root, raw, complete)
-        if normalized is None:
-            return
-        norm, is_prefix = normalized
-        if is_prefix:
-            prefixes.add(norm)
-        else:
-            exact.add(norm)
+    local_bindings = _collect_string_bindings(nodes)
+    if local_bindings:
+        str_bindings = {k: set(v) for k, v in module_str_bindings.items()}
+        for k, v in local_bindings.items():
+            str_bindings.setdefault(k, set()).update(v)
+    else:
+        str_bindings = module_str_bindings
 
     div_children: set[int] = {
         id(node.left)
         for node in nodes
-        if isinstance(node, ast.BinOp)
+        if type(node) is ast.BinOp
         and isinstance(node.op, ast.Div)
-        and isinstance(node.left, ast.BinOp)
+        and type(node.left) is ast.BinOp
         and isinstance(node.left.op, ast.Div)
     }
 
     for node in nodes:
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and id(node) not in div_children:
+        nt = type(node)
+        if nt is ast.BinOp and isinstance(node.op, ast.Div) and id(node) not in div_children:
             chain: list[ast.AST] = []
             cur: ast.AST = node
-            while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+            while type(cur) is ast.BinOp and isinstance(cur.op, ast.Div):
                 chain.append(cur.right)
                 cur = cur.left
             chain.append(cur)
@@ -1003,11 +1127,11 @@ def _collect_symbol_ui_refs(
             # Handle `ROOT / var` where `var` iterates/binds `"ui"` or `"ui/..."`.
             if len(chain) >= 2 and _expr_is_repo_root(chain[0], repo_root_names):
                 seg1 = chain[1]
-                if isinstance(seg1, ast.Name) and seg1.id in str_bindings:
+                if type(seg1) is ast.Name and seg1.id in str_bindings:
                     for bound in str_bindings[seg1.id]:
                         cleaned_b = bound.replace("\\", "/").strip("/")
                         if cleaned_b == "ui" or cleaned_b.startswith("ui/"):
-                            _record(cleaned_b, len(chain) == 2)
+                            raw_refs.add((cleaned_b, len(chain) == 2))
             for idx, seg in enumerate(chain):
                 text, complete = _ast_static_str(seg)
                 if text is None:
@@ -1018,11 +1142,11 @@ def _collect_symbol_ui_refs(
                     full_complete = complete
                     if complete:
                         for nxt in chain[idx + 1 :]:
-                            nt, nc = _ast_static_str(nxt)
-                            if nt is None:
+                            nt_s, nc = _ast_static_str(nxt)
+                            if nt_s is None:
                                 full_complete = False
                                 break
-                            parts.append(nt.replace("\\", "/").lstrip("/"))
+                            parts.append(nt_s.replace("\\", "/").lstrip("/"))
                             if not nc:
                                 full_complete = False
                                 break
@@ -1030,26 +1154,26 @@ def _collect_symbol_ui_refs(
                     if joined == "ui" and idx > 0 and not _expr_is_repo_root(chain[0], repo_root_names):
                         has_param_ui_root_scan = True
                         break
-                    _record(joined, full_complete)
+                    raw_refs.add((joined, full_complete))
                     break
 
-        elif isinstance(node, ast.Call):
+        elif nt is ast.Call:
             fn = (
                 node.func.id
-                if isinstance(node.func, ast.Name)
-                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                if type(node.func) is ast.Name
+                else (node.func.attr if type(node.func) is ast.Attribute else "")
             )
             if fn in _PATH_CTOR_NAMES:
                 if (
                     len(node.args) >= 2
                     and _expr_is_repo_root(node.args[0], repo_root_names)
-                    and isinstance(node.args[1], ast.Name)
+                    and type(node.args[1]) is ast.Name
                     and node.args[1].id in str_bindings
                 ):
                     for bound in str_bindings[node.args[1].id]:
                         cleaned_b = bound.replace("\\", "/").strip("/")
                         if cleaned_b == "ui" or cleaned_b.startswith("ui/"):
-                            _record(cleaned_b, len(node.args) == 2)
+                            raw_refs.add((cleaned_b, len(node.args) == 2))
                 for idx, arg in enumerate(node.args):
                     text, complete = _ast_static_str(arg)
                     if text is None:
@@ -1060,11 +1184,11 @@ def _collect_symbol_ui_refs(
                         full_complete = complete
                         if complete:
                             for nxt in node.args[idx + 1 :]:
-                                nt, nc = _ast_static_str(nxt)
-                                if nt is None:
+                                nt_s, nc = _ast_static_str(nxt)
+                                if nt_s is None:
                                     full_complete = False
                                     break
-                                parts.append(nt.replace("\\", "/").lstrip("/"))
+                                parts.append(nt_s.replace("\\", "/").lstrip("/"))
                                 if not nc:
                                     full_complete = False
                                     break
@@ -1072,30 +1196,30 @@ def _collect_symbol_ui_refs(
                         if joined == "ui" and idx > 0 and not _expr_is_repo_root(node.args[0], repo_root_names):
                             has_param_ui_root_scan = True
                             break
-                        _record(joined, full_complete)
+                        raw_refs.add((joined, full_complete))
                         break
 
             # Detect broad `ROOT.rglob(...)` / `os.walk(ROOT)` not restricted to `*.py` or non-`ui/` roots.
-            if fn in ("rglob", "glob") and isinstance(node.func, ast.Attribute):
+            if fn in ("rglob", "glob") and type(node.func) is ast.Attribute:
                 if _expr_is_repo_root(node.func.value, repo_root_names, expected_depth=expected_depth):
                     pattern_arg = node.args[0] if node.args else None
                     if _glob_pattern_can_hit_ui(pattern_arg, str_bindings):
-                        prefixes.add("ui/")
+                        broad_ui_prefix = True
             elif fn == "walk" and node.args and _expr_is_repo_root(
                 node.args[0], repo_root_names, expected_depth=expected_depth
             ):
-                prefixes.add("ui/")
+                broad_ui_prefix = True
 
             # Detect broad `git ls-files` scans not restricted to `*.py` or `--error-unmatch`.
             str_args: list[str] = []
             for arg in node.args:
-                if isinstance(arg, (ast.List, ast.Tuple)):
+                if type(arg) in (ast.List, ast.Tuple):
                     str_args.extend(
                         elt.value
                         for elt in arg.elts
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        if type(elt) is ast.Constant and type(elt.value) is str
                     )
-                elif isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                elif type(arg) is ast.Constant and type(arg.value) is str:
                     str_args.append(arg.value)
             if (
                 "git" in str_args
@@ -1106,33 +1230,271 @@ def _collect_symbol_ui_refs(
                 cwd_kw = next((kw.value for kw in node.keywords if kw.arg == "cwd"), None)
                 if fn in _SUBPROCESS_CALL_NAMES:
                     if cwd_kw is None or _expr_is_repo_root(cwd_kw, repo_root_names):
-                        prefixes.add("ui/")
+                        broad_ui_prefix = True
                     else:
                         has_param_ui_root_scan = True
                 else:
                     if cwd_kw is not None and _expr_is_repo_root(cwd_kw, repo_root_names):
-                        prefixes.add("ui/")
+                        broad_ui_prefix = True
                     elif any(_expr_is_repo_root(a, repo_root_names) for a in node.args[1:]):
-                        prefixes.add("ui/")
+                        broad_ui_prefix = True
                     else:
                         has_param_ui_root_scan = True
 
         if not skip_embedded:
             if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
+                nt is ast.Constant
+                and type(node.value) is str
                 and id(node) not in docstrings
                 and "\n" not in node.value
             ):
                 for match in _UI_EMBEDDED_PATH_RE.finditer(node.value):
-                    _record(match.group(1), True)
-            elif isinstance(node, ast.JoinedStr):
+                    raw_refs.add((match.group(1), True))
+            elif nt is ast.JoinedStr:
                 text, complete = _ast_static_str(node)
                 if text and "\n" not in text:
                     for match in _UI_EMBEDDED_PATH_RE.finditer(text):
-                        _record(match.group(1), complete)
+                        raw_refs.add((match.group(1), complete))
 
-    return exact, prefixes, has_param_ui_root_scan
+    return tuple(sorted(raw_refs)), broad_ui_prefix, has_param_ui_root_scan
+
+
+def _extract_ui_file_facts(rel: str, source: bytes) -> tuple:
+    """Content-addressed pure AST extraction for `select_ui_contract_tests`."""
+    cache_key = (rel, hashlib.blake2b(source, digest_size=16).digest())
+    cached = _cache_get(_UI_FILE_FACTS_CACHE, cache_key)
+    if cached is not None:
+        return cached
+
+    tree = ast.parse(source, filename=rel)
+    expected_depth = len(PurePosixPath(rel).parts)
+    has_ui_scan_marker = _UI_SOURCE_SCAN_RE.search(source) is not None
+    is_test_file = rel.startswith("tests/")
+
+    top_defs: dict[str, list[ast.AST]] = {"<module>": []}
+    defined_names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined_names.add(stmt.name)
+            top_defs.setdefault(stmt.name, []).append(stmt)
+        elif _is_main_guard(stmt):
+            top_defs.setdefault("<__main__>", []).append(stmt)
+        else:
+            top_defs["<module>"].append(stmt)
+
+    sym_nodes: dict[str, list[ast.AST]] = {
+        sym_name: _walk_ast_nodes(stmts)
+        for sym_name, stmts in top_defs.items()
+    }
+    for node in sym_nodes["<module>"]:
+        if type(node) is ast.Name and isinstance(node.ctx, ast.Store):
+            defined_names.add(node.id)
+    all_file_symbols = tuple(sorted(set(top_defs.keys()) | defined_names))
+    defined_names_tuple = tuple(sorted(defined_names))
+
+    docstrings: set[int] = set()
+    if (
+        tree.body
+        and type(tree.body[0]) is ast.Expr
+        and type(tree.body[0].value) is ast.Constant
+        and type(tree.body[0].value.value) is str
+    ):
+        docstrings.add(id(tree.body[0].value))
+
+    assigns: list[tuple[list[str], ast.AST]] = []
+    check_root_assigns = (
+        b"__file__" in source or b".cwd(" in source or b"Path(" in source or b"ROOT" in source
+    )
+    for nodes in sym_nodes.values():
+        for node in nodes:
+            nt = type(node)
+            if (
+                nt in (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                and node.body
+                and type(node.body[0]) is ast.Expr
+                and type(node.body[0].value) is ast.Constant
+                and type(node.body[0].value.value) is str
+            ):
+                docstrings.add(id(node.body[0].value))
+            if check_root_assigns:
+                if nt is ast.Assign:
+                    targets = [t.id for t in node.targets if type(t) is ast.Name]
+                    if targets:
+                        assigns.append((targets, node.value))
+                elif nt is ast.AnnAssign and type(node.target) is ast.Name and node.value is not None:
+                    assigns.append(([node.target.id], node.value))
+
+    repo_root_names: set[str] = set()
+    if assigns:
+        changed = True
+        while changed:
+            changed = False
+            for targets, value in assigns:
+                if _expr_is_repo_root(value, repo_root_names, expected_depth=expected_depth):
+                    for target in targets:
+                        if target not in repo_root_names:
+                            repo_root_names.add(target)
+                            changed = True
+
+    module_str_bindings = _collect_string_bindings(sym_nodes["<module>"]) if has_ui_scan_marker else {}
+
+    mod_imports: list[tuple[str, str]] = []
+    mod_from_imports: list[tuple[str | None, int, tuple[tuple[str, str], ...]]] = []
+    possible_mod_bound_names: set[str] = set()
+    for stmt in sym_nodes["<module>"]:
+        st = type(stmt)
+        if st is ast.Import:
+            for alias in stmt.names:
+                local = alias.asname or alias.name
+                mod_imports.append((alias.name, local))
+                possible_mod_bound_names.add(local)
+        elif st is ast.ImportFrom:
+            aliases_t = tuple((a.name, a.asname or a.name) for a in stmt.names)
+            mod_from_imports.append((stmt.module, stmt.level, aliases_t))
+            for aname, local in aliases_t:
+                if aname != "*":
+                    possible_mod_bound_names.add(local)
+
+    skip_ui = rel == "scripts/ci_python_tia.py" or not has_ui_scan_marker
+    skip_embedded = rel.startswith("scripts/")
+    top_def_keys = set(top_defs.keys())
+
+    per_sym: list[tuple] = []
+    for sym_name, nodes in sym_nodes.items():
+        if not skip_ui:
+            raw_ui_refs, broad_ui_prefix, has_param_scan = _collect_symbol_ui_refs_raw(
+                nodes,
+                rel_path=rel,
+                skip_embedded=skip_embedded,
+                docstrings=docstrings,
+                repo_root_names=repo_root_names,
+                module_str_bindings=module_str_bindings,
+            )
+        else:
+            raw_ui_refs, broad_ui_prefix, has_param_scan = (), False, False
+
+        sym_imports: list[tuple[str, str]] = []
+        sym_from_imports: list[tuple[str | None, int, tuple[tuple[str, str], ...]]] = []
+        possible_bound = set(possible_mod_bound_names)
+        for node in nodes:
+            nt = type(node)
+            if nt is ast.Import:
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    sym_imports.append((alias.name, local))
+                    possible_bound.add(local)
+            elif nt is ast.ImportFrom:
+                aliases_t = tuple((a.name, a.asname or a.name) for a in node.names)
+                sym_from_imports.append((node.module, node.level, aliases_t))
+                for aname, local in aliases_t:
+                    if aname != "*":
+                        possible_bound.add(local)
+
+        attr_name_ids: set[int] = set()
+        attr_pairs: set[tuple[str, str]] = set()
+        dotted_attrs: set[tuple[str, str]] = set()
+        ref_top_defs: set[str] = set()
+        non_attr_loads: set[str] = set()
+        root_calls: set[tuple[str, str | None]] = set()
+        test_py_strs: set[str] = set()
+        test_dotted_mods: set[str] = set()
+
+        if possible_bound:
+            for node in nodes:
+                if type(node) is ast.Attribute and type(node.value) is ast.Name:
+                    if node.value.id in possible_bound:
+                        attr_pairs.add((node.value.id, node.attr))
+                        attr_name_ids.add(id(node.value))
+
+        for node in nodes:
+            nt = type(node)
+            if nt is ast.Name:
+                nid = node.id
+                if nid in top_def_keys and nid != sym_name:
+                    ref_top_defs.add(nid)
+                if possible_bound and nid in possible_bound and id(node) not in attr_name_ids:
+                    if isinstance(node.ctx, ast.Load):
+                        non_attr_loads.add(nid)
+            elif nt is ast.Attribute and possible_bound:
+                if type(node.value) is not ast.Name:
+                    parts: list[str] = []
+                    cur_expr: ast.AST = node
+                    while type(cur_expr) is ast.Attribute:
+                        parts.append(cur_expr.attr)
+                        cur_expr = cur_expr.value
+                    if type(cur_expr) is ast.Name:
+                        parts.append(cur_expr.id)
+                        parts.reverse()
+                        dotted_mod = ".".join(parts[:-1])
+                        if dotted_mod in possible_bound:
+                            dotted_attrs.add((dotted_mod, parts[-1]))
+            elif check_root_assigns and nt is ast.Call:
+                if node.args or node.keywords:
+                    callee = node.func
+                    ct = type(callee)
+                    target_key: tuple[str, str | None] | None = None
+                    if ct is ast.Name:
+                        if callee.id in top_def_keys or callee.id in possible_bound:
+                            target_key = (callee.id, None)
+                    elif ct is ast.Attribute and possible_bound:
+                        if type(callee.value) is ast.Name and callee.value.id in possible_bound:
+                            target_key = (callee.value.id, callee.attr)
+                        else:
+                            c_parts: list[str] = []
+                            c_expr: ast.AST = callee
+                            while type(c_expr) is ast.Attribute:
+                                c_parts.append(c_expr.attr)
+                                c_expr = c_expr.value
+                            if type(c_expr) is ast.Name:
+                                c_parts.append(c_expr.id)
+                                c_parts.reverse()
+                                dotted_c = ".".join(c_parts[:-1])
+                                if dotted_c in possible_bound:
+                                    target_key = (dotted_c, c_parts[-1])
+                    if target_key is not None:
+                        has_root_arg = any(
+                            _expr_is_repo_root(arg, repo_root_names, expected_depth=expected_depth)
+                            for arg in node.args
+                        ) or any(
+                            _expr_is_repo_root(kw.value, repo_root_names, expected_depth=expected_depth)
+                            for kw in node.keywords
+                        )
+                        if has_root_arg:
+                            root_calls.add(target_key)
+            elif is_test_file and nt is ast.Constant and type(node.value) is str and id(node) not in docstrings:
+                txt = node.value
+                if ".py" in txt:
+                    test_py_strs.add(txt)
+                if "." in txt:
+                    for dotted in _REPO_DOTTED_MOD_RE.findall(txt):
+                        test_dotted_mods.add(dotted)
+
+        per_sym.append((
+            sym_name,
+            raw_ui_refs,
+            broad_ui_prefix,
+            has_param_scan,
+            tuple(sym_imports),
+            tuple(sym_from_imports),
+            tuple(sorted(attr_pairs)),
+            tuple(sorted(dotted_attrs)),
+            tuple(sorted(ref_top_defs)),
+            tuple(sorted(non_attr_loads)),
+            tuple(sorted(root_calls, key=lambda item: (item[0], item[1] or ""))),
+            tuple(sorted(test_py_strs)),
+            tuple(sorted(test_dotted_mods)),
+        ))
+
+    result = (
+        all_file_symbols,
+        defined_names_tuple,
+        frozenset(top_def_keys),
+        tuple(mod_imports),
+        tuple(mod_from_imports),
+        tuple(per_sym),
+    )
+    _cache_put(_UI_FILE_FACTS_CACHE, cache_key, result)
+    return result
 
 
 def select_ui_contract_tests(
@@ -1168,7 +1530,7 @@ def select_ui_contract_tests(
 
     sym_rev: dict[tuple[str, str], set[tuple[str, str]]] = {}
     repo_root_call_rev: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    file_symbols: dict[str, set[str]] = {}
+    file_symbols: dict[str, tuple[str, ...]] = {}
     sym_ui_refs: dict[tuple[str, str], tuple[set[str], set[str]]] = {}
     param_ui_root_syms: set[tuple[str, str]] = set()
 
@@ -1182,233 +1544,137 @@ def select_ui_contract_tests(
 
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
-        tree = ast.parse(source, filename=rel)
-        expected_depth = len(PurePosixPath(rel).parts)
-        has_ui_scan_marker = any(marker in source for marker in _UI_SOURCE_SCAN_MARKERS)
+        (
+            all_file_symbols,
+            defined_names,
+            top_def_keys,
+            mod_imports,
+            mod_from_imports,
+            per_sym,
+        ) = _extract_ui_file_facts(rel, source)
 
-        top_defs: dict[str, list[ast.AST]] = {"<module>": []}
-        defined_names: set[str] = set()
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                defined_names.add(stmt.name)
-                top_defs.setdefault(stmt.name, []).append(stmt)
-            elif _is_main_guard(stmt):
-                # `if __name__ == "__main__":` never runs on import; keep it isolated from `<module>`.
-                top_defs.setdefault("<__main__>", []).append(stmt)
-            else:
-                top_defs["<module>"].append(stmt)
-
-        # Single AST walk per symbol, reused across docstring, repo-root, UI-ref, and import analysis.
-        sym_nodes: dict[str, list[ast.AST]] = {
-            sym_name: list(ast.walk(ast.Module(body=stmts, type_ignores=[])))
-            for sym_name, stmts in top_defs.items()
-        }
-        for node in sym_nodes["<module>"]:
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                defined_names.add(node.id)
-        file_symbols[rel] = set(top_defs.keys()) | defined_names
+        file_symbols[rel] = all_file_symbols
         for name in defined_names:
             _add_edge((rel, "<module>"), (rel, name))
 
-        docstrings: set[int] = set()
-        if (
-            tree.body
-            and isinstance(tree.body[0], ast.Expr)
-            and isinstance(tree.body[0].value, ast.Constant)
-            and isinstance(tree.body[0].value.value, str)
-        ):
-            docstrings.add(id(tree.body[0].value))
-
-        assigns: list[tuple[list[str], ast.AST]] = []
-        check_root_assigns = (
-            b"__file__" in source or b".cwd(" in source or b"Path(" in source or b"ROOT" in source
-        )
-        for nodes in sym_nodes.values():
-            for node in nodes:
-                if (
-                    isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                    and node.body
-                    and isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and isinstance(node.body[0].value.value, str)
-                ):
-                    docstrings.add(id(node.body[0].value))
-                if check_root_assigns:
-                    if isinstance(node, ast.Assign):
-                        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-                        if targets:
-                            assigns.append((targets, node.value))
-                    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-                        assigns.append(([node.target.id], node.value))
-        repo_root_names: set[str] = set()
-        if assigns:
-            changed = True
-            while changed:
-                changed = False
-                for targets, value in assigns:
-                    if _expr_is_repo_root(value, repo_root_names, expected_depth=expected_depth):
-                        for target in targets:
-                            if target not in repo_root_names:
-                                repo_root_names.add(target)
-                                changed = True
-
-        module_str_bindings = _collect_string_bindings(sym_nodes["<module>"]) if has_ui_scan_marker else {}
-
         mod_level_aliases: dict[str, str] = {}
         mod_level_sym_imports: dict[str, tuple[str, str]] = {}
-        for stmt in sym_nodes["<module>"]:
-            if isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    tf = module_to_file.get(alias.name)
-                    if tf is not None:
-                        mod_level_aliases[alias.asname or alias.name] = tf
-            elif isinstance(stmt, ast.ImportFrom):
-                base_mod = _resolve_relative_module(rel, stmt.module, stmt.level)
-                if base_mod:
-                    resolved_base = _resolve_mod(base_mod)
-                    for alias in stmt.names:
-                        if alias.name == "*":
-                            continue
-                        sub_tf = module_to_file.get(f"{base_mod}.{alias.name}")
-                        if sub_tf is not None:
-                            mod_level_aliases[alias.asname or alias.name] = sub_tf
-                        elif resolved_base:
-                            mod_level_sym_imports[alias.asname or alias.name] = (resolved_base[0], alias.name)
+        for mod_name, local in mod_imports:
+            tf = module_to_file.get(mod_name)
+            if tf is not None:
+                mod_level_aliases[local] = tf
+        for raw_mod, level, aliases_t in mod_from_imports:
+            base_mod = _resolve_relative_module(rel, raw_mod, level)
+            if base_mod:
+                resolved_base = _resolve_mod(base_mod)
+                for aname, local in aliases_t:
+                    if aname == "*":
+                        continue
+                    sub_tf = module_to_file.get(f"{base_mod}.{aname}")
+                    if sub_tf is not None:
+                        mod_level_aliases[local] = sub_tf
+                    elif resolved_base:
+                        mod_level_sym_imports[local] = (resolved_base[0], aname)
 
-        skip_ui = rel == "scripts/ci_python_tia.py" or not has_ui_scan_marker
-        skip_embedded = rel.startswith("scripts/")
-
-        for sym_name, nodes in sym_nodes.items():
+        for (
+            sym_name,
+            raw_ui_refs,
+            broad_ui_prefix,
+            has_param_scan,
+            sym_imports,
+            sym_from_imports,
+            attr_pairs,
+            dotted_attrs,
+            ref_top_defs,
+            non_attr_loads,
+            root_calls,
+            test_py_strs,
+            test_dotted_mods,
+        ) in per_sym:
             cur_node = (rel, sym_name)
-            if not skip_ui:
-                exact, prefixes, has_param_scan = _collect_symbol_ui_refs(
-                    repo_root,
-                    nodes,
-                    rel_path=rel,
-                    skip_embedded=skip_embedded,
-                    docstrings=docstrings,
-                    repo_root_names=repo_root_names,
-                    module_str_bindings=module_str_bindings,
-                )
+            if raw_ui_refs or broad_ui_prefix:
+                exact: set[str] = set()
+                prefixes: set[str] = {"ui/"} if broad_ui_prefix else set()
+                for raw_str, complete in raw_ui_refs:
+                    normalized = _normalize_ui_ref(repo_root, raw_str, complete)
+                    if normalized is not None:
+                        norm, is_prefix = normalized
+                        if is_prefix:
+                            prefixes.add(norm)
+                        else:
+                            exact.add(norm)
                 if exact or prefixes:
                     sym_ui_refs[cur_node] = (exact, prefixes)
-                if has_param_scan:
-                    param_ui_root_syms.add(cur_node)
+            if has_param_scan:
+                param_ui_root_syms.add(cur_node)
 
-            local_aliases = dict(mod_level_aliases)
-            local_sym_imports = dict(mod_level_sym_imports)
-            for node in nodes:
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        tf = module_to_file.get(alias.name)
-                        for rtf in _resolve_mod(alias.name):
-                            _add_edge((rtf, "<module>"), cur_node)
-                        if tf is not None:
-                            local_aliases[alias.asname or alias.name] = tf
-                elif isinstance(node, ast.ImportFrom):
-                    base_mod = _resolve_relative_module(rel, node.module, node.level)
-                    if base_mod:
-                        resolved_base = _resolve_mod(base_mod)
-                        for alias in node.names:
-                            if alias.name == "*":
-                                for tf in resolved_base:
-                                    _add_edge((tf, "<any>"), cur_node)
-                            else:
-                                sub_tf = module_to_file.get(f"{base_mod}.{alias.name}")
-                                if sub_tf is not None:
-                                    for rtf in _resolve_mod(f"{base_mod}.{alias.name}"):
-                                        _add_edge((rtf, "<module>"), cur_node)
-                                    local_aliases[alias.asname or alias.name] = sub_tf
-                                else:
-                                    for tf in resolved_base:
-                                        _add_edge((tf, alias.name), cur_node)
-                                        _add_edge((tf, "<module>"), cur_node)
-                                    if resolved_base:
-                                        local_sym_imports[alias.asname or alias.name] = (
-                                            resolved_base[0],
-                                            alias.name,
-                                        )
-
-            # Track `alias.attr` Name nodes so bare module alias uses (e.g. `getattr(mod, ...)`)
-            # fall back conservatively to `<any>` without building a full parent_map.
-            attr_name_ids: set[int] = set()
-            if local_aliases:
-                for node in nodes:
-                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                        if node.value.id in local_aliases:
-                            tf = local_aliases[node.value.id]
-                            _add_edge((tf, node.attr), cur_node)
-                            _add_edge((tf, "<module>"), cur_node)
-                            attr_name_ids.add(id(node.value))
-
-            for node in nodes:
-                if isinstance(node, ast.Name):
-                    if node.id in top_defs and node.id != sym_name:
-                        _add_edge((rel, node.id), cur_node)
-                    if local_aliases and node.id in local_aliases and id(node) not in attr_name_ids:
-                        if isinstance(node.ctx, ast.Load):
-                            _add_edge((local_aliases[node.id], "<any>"), cur_node)
-                elif isinstance(node, ast.Attribute) and local_aliases:
-                    if not isinstance(node.value, ast.Name):
-                        parts: list[str] = []
-                        cur_expr: ast.AST = node
-                        while isinstance(cur_expr, ast.Attribute):
-                            parts.append(cur_expr.attr)
-                            cur_expr = cur_expr.value
-                        if isinstance(cur_expr, ast.Name):
-                            parts.append(cur_expr.id)
-                            parts.reverse()
-                            dotted_mod = ".".join(parts[:-1])
-                            if dotted_mod in local_aliases:
-                                tf = local_aliases[dotted_mod]
-                                _add_edge((tf, parts[-1]), cur_node)
-                                _add_edge((tf, "<module>"), cur_node)
-                elif isinstance(node, ast.Call):
-                    if node.args or node.keywords:
-                        has_root_arg = any(
-                            _expr_is_repo_root(arg, repo_root_names, expected_depth=expected_depth)
-                            for arg in (*node.args, *(kw.value for kw in node.keywords))
-                        )
-                        if has_root_arg:
-                            callee = node.func
-                            if isinstance(callee, ast.Name):
-                                if callee.id in top_defs:
-                                    _add_root_call((rel, callee.id), cur_node)
-                                if callee.id in local_sym_imports:
-                                    _add_root_call(local_sym_imports[callee.id], cur_node)
-                            elif isinstance(callee, ast.Attribute):
-                                if isinstance(callee.value, ast.Name) and callee.value.id in local_aliases:
-                                    _add_root_call((local_aliases[callee.value.id], callee.attr), cur_node)
-                                elif local_aliases:
-                                    c_parts: list[str] = []
-                                    c_expr: ast.AST = callee
-                                    while isinstance(c_expr, ast.Attribute):
-                                        c_parts.append(c_expr.attr)
-                                        c_expr = c_expr.value
-                                    if isinstance(c_expr, ast.Name):
-                                        c_parts.append(c_expr.id)
-                                        c_parts.reverse()
-                                        dotted_c = ".".join(c_parts[:-1])
-                                        if dotted_c in local_aliases:
-                                            _add_root_call((local_aliases[dotted_c], c_parts[-1]), cur_node)
-                elif (
-                    rel.startswith("tests/")
-                    and isinstance(node, ast.Constant)
-                    and isinstance(node.value, str)
-                    and id(node) not in docstrings
-                ):
-                    txt = node.value
-                    if ".py" in txt:
-                        if txt in all_targets:
-                            _add_edge((txt, "<any>"), cur_node)
-                        else:
-                            for cand in _REPO_PY_PATH_RE.findall(txt):
-                                if cand in all_targets:
-                                    _add_edge((cand, "<any>"), cur_node)
-                    if "." in txt:
-                        for dotted in _REPO_DOTTED_MOD_RE.findall(txt):
-                            for tf in _resolve_mod(dotted):
+            local_aliases = dict(mod_level_aliases) if sym_imports or sym_from_imports else mod_level_aliases
+            local_sym_imports = (
+                dict(mod_level_sym_imports) if sym_from_imports else mod_level_sym_imports
+            )
+            for mod_name, local in sym_imports:
+                tf = module_to_file.get(mod_name)
+                for rtf in _resolve_mod(mod_name):
+                    _add_edge((rtf, "<module>"), cur_node)
+                if tf is not None:
+                    local_aliases[local] = tf
+            for raw_mod, level, aliases_t in sym_from_imports:
+                base_mod = _resolve_relative_module(rel, raw_mod, level)
+                if base_mod:
+                    resolved_base = _resolve_mod(base_mod)
+                    for aname, local in aliases_t:
+                        if aname == "*":
+                            for tf in resolved_base:
                                 _add_edge((tf, "<any>"), cur_node)
+                        else:
+                            sub_tf = module_to_file.get(f"{base_mod}.{aname}")
+                            if sub_tf is not None:
+                                for rtf in _resolve_mod(f"{base_mod}.{aname}"):
+                                    _add_edge((rtf, "<module>"), cur_node)
+                                local_aliases[local] = sub_tf
+                            else:
+                                for tf in resolved_base:
+                                    _add_edge((tf, aname), cur_node)
+                                    _add_edge((tf, "<module>"), cur_node)
+                                if resolved_base:
+                                    local_sym_imports[local] = (resolved_base[0], aname)
+
+            for base_name, attr_name in attr_pairs:
+                tf = local_aliases.get(base_name)
+                if tf is not None:
+                    _add_edge((tf, attr_name), cur_node)
+                    _add_edge((tf, "<module>"), cur_node)
+            for dotted_mod, attr_name in dotted_attrs:
+                tf = local_aliases.get(dotted_mod)
+                if tf is not None:
+                    _add_edge((tf, attr_name), cur_node)
+                    _add_edge((tf, "<module>"), cur_node)
+            for ref_name in ref_top_defs:
+                _add_edge((rel, ref_name), cur_node)
+            for load_name in non_attr_loads:
+                tf = local_aliases.get(load_name)
+                if tf is not None:
+                    _add_edge((tf, "<any>"), cur_node)
+            for target_base, target_attr in root_calls:
+                if target_attr is None:
+                    if target_base in top_def_keys:
+                        _add_root_call((rel, target_base), cur_node)
+                    if target_base in local_sym_imports:
+                        _add_root_call(local_sym_imports[target_base], cur_node)
+                else:
+                    tf = local_aliases.get(target_base)
+                    if tf is not None:
+                        _add_root_call((tf, target_attr), cur_node)
+            for txt in test_py_strs:
+                if txt in all_targets:
+                    _add_edge((txt, "<any>"), cur_node)
+                else:
+                    for cand in _REPO_PY_PATH_RE.findall(txt):
+                        if cand in all_targets:
+                            _add_edge((cand, "<any>"), cur_node)
+            for dotted in test_dotted_mods:
+                for tf in _resolve_mod(dotted):
+                    _add_edge((tf, "<any>"), cur_node)
 
     for rel, syms in file_symbols.items():
         is_unit = rel in discovered_set
@@ -1515,85 +1781,119 @@ def _is_sys_modules_attr(node: ast.AST) -> bool:
     )
 
 
-def _has_ephemeral_module_loader(tree: ast.AST) -> bool:
-    """Return True if AST mutates `sys.modules` or loads modules outside `sys.modules`.
+def _extract_py_graph_facts(rel: str, source: bytes) -> tuple:
+    """Content-addressed pure AST extraction for `_analyze_repo_python_graph`."""
+    cache_key = (rel, hashlib.blake2b(source, digest_size=16).digest())
+    cached = _cache_get(_PY_GRAPH_FACTS_CACHE, cache_key)
+    if cached is not None:
+        return cached
 
-    End-of-file `sys.modules` telemetry can miss imports made inside
-    `patch.dict(sys.modules, ...)`, `monkeypatch.setitem/delitem(sys.modules, ...)`,
-    `importlib.util.spec_from_file_location`, or `runpy.run_path`/`run_module`.
-    """
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name == "runpy" for alias in node.names):
-                return True
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "runpy":
-                return True
-            if node.module == "sys" and any(alias.name in {"modules", "*"} for alias in node.names):
-                return True
-            if any(alias.name in _EPHEMERAL_LOADER_NAMES for alias in node.names):
-                return True
-        elif isinstance(node, ast.Attribute) and node.attr in _EPHEMERAL_LOADER_NAMES:
-            return True
-        elif isinstance(node, ast.Name) and node.id in _EPHEMERAL_LOADER_NAMES:
-            return True
-        elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
-                    return True
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
-                    return True
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and _is_sys_modules_attr(node.func.value):
-                if node.func.attr not in _READONLY_SYS_MODULES_METHODS:
-                    return True
-            for arg in (*node.args, *(kw.value for kw in node.keywords)):
-                if _is_sys_modules_attr(arg):
-                    return True
-                if isinstance(arg, ast.Constant) and arg.value == "sys.modules":
-                    return True
-    return False
+    tree = ast.parse(source, filename=rel)
+    is_test_tree = rel.startswith("tests/")
+    is_script = rel.startswith("scripts/")
+    nodes = _walk_ast_nodes(tree.body)
 
-
-def _has_subprocess_telemetry_bypass(tree: ast.AST, *, include_custom_env: bool) -> bool:
-    """Return True if AST can spawn Python subprocesses bypassing sitecustomize telemetry.
-
-    Child Python telemetry relies on inherited `PYTHONPATH` and collector env vars.
-    Tests that pass a custom/stripped `env=...` to subprocesses, use `os.exec*`/`os.spawn*`,
-    modify `PYTHONPATH`/`PYTHONNOUSERSITE`/telemetry env vars, or invoke Python with
-    `-I`/`-S`/`-E` can execute repo modules unrecorded by the runtime map.
-    """
+    check_ephemeral = _EPHEMERAL_LOADER_SOURCE_RE.search(source) is not None
+    check_bypass = _SUBPROCESS_BYPASS_SOURCE_RE.search(source) is not None
+    is_incomplete = False
     has_subprocess_api = False
     has_env_kw = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(alias.name == "subprocess" for alias in node.names):
-                has_subprocess_api = True
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "subprocess":
-                has_subprocess_api = True
-            if any(alias.name in _SUBPROCESS_EXEC_NAMES for alias in node.names):
-                has_subprocess_api = True
-                if any(alias.name.startswith(("exec", "spawn")) for alias in node.names):
-                    return True
-        elif isinstance(node, ast.Attribute) and node.attr in _SUBPROCESS_EXEC_NAMES:
-            has_subprocess_api = True
-            if node.attr.startswith(("exec", "spawn")):
-                return True
-        elif isinstance(node, ast.Call):
-            if any(kw.arg == "env" for kw in node.keywords):
-                has_env_kw = True
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+    imports: set[str] = set()
+    from_imports: list[tuple[str | None, int, tuple[str, ...]]] = []
+    py_texts: set[str] = set()
+    dotted_mods: set[str] = set()
+
+    for node in nodes:
+        nt = type(node)
+        if nt is ast.Import:
+            for alias in node.names:
+                aname = alias.name
+                imports.add(aname)
+                if check_ephemeral and not is_incomplete and aname == "runpy":
+                    is_incomplete = True
+                if check_bypass and not is_incomplete and aname == "subprocess":
+                    has_subprocess_api = True
+        elif nt is ast.ImportFrom:
+            names_t = tuple(a.name for a in node.names)
+            from_imports.append((node.module, node.level, names_t))
+            if check_ephemeral and not is_incomplete:
+                if node.module == "runpy":
+                    is_incomplete = True
+                elif node.module == "sys" and any(n in ("modules", "*") for n in names_t):
+                    is_incomplete = True
+                elif any(n in _EPHEMERAL_LOADER_NAMES for n in names_t):
+                    is_incomplete = True
+            if check_bypass and not is_incomplete:
+                if node.module == "subprocess":
+                    has_subprocess_api = True
+                for aname in names_t:
+                    if aname in _SUBPROCESS_EXEC_NAMES:
+                        has_subprocess_api = True
+                        if aname.startswith(("exec", "spawn")):
+                            is_incomplete = True
+                            break
+        elif nt is ast.Constant and type(node.value) is str:
             text = node.value
-            if text in _TELEMETRY_BYPASS_FLAGS:
-                return True
-            if any(token in text for token in _TELEMETRY_BYPASS_ENV_TOKENS):
-                return True
-            if "python" in text.lower() and _TELEMETRY_BYPASS_SHELL_FLAG_RE.search(text):
-                return True
-    return include_custom_env and has_subprocess_api and has_env_kw
+            if check_bypass and not is_incomplete:
+                if text in _TELEMETRY_BYPASS_FLAGS:
+                    is_incomplete = True
+                elif any(token in text for token in _TELEMETRY_BYPASS_ENV_TOKENS):
+                    is_incomplete = True
+                elif "python" in text.lower() and _TELEMETRY_BYPASS_SHELL_FLAG_RE.search(text):
+                    is_incomplete = True
+            if not is_script:
+                if ".py" in text:
+                    py_texts.add(text)
+                if "." in text:
+                    for dotted in _REPO_DOTTED_MOD_RE.findall(text):
+                        dotted_mods.add(dotted)
+        elif (check_ephemeral or check_bypass) and not is_incomplete:
+            if nt is ast.Attribute:
+                if check_ephemeral and node.attr in _EPHEMERAL_LOADER_NAMES:
+                    is_incomplete = True
+                elif check_bypass and node.attr in _SUBPROCESS_EXEC_NAMES:
+                    has_subprocess_api = True
+                    if node.attr.startswith(("exec", "spawn")):
+                        is_incomplete = True
+            elif nt is ast.Name:
+                if check_ephemeral and node.id in _EPHEMERAL_LOADER_NAMES:
+                    is_incomplete = True
+            elif nt is ast.Delete and check_ephemeral:
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
+                        is_incomplete = True
+                        break
+            elif nt is ast.Assign and check_ephemeral:
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript) and _is_sys_modules_attr(target.value):
+                        is_incomplete = True
+                        break
+            elif nt is ast.Call:
+                if check_ephemeral:
+                    if isinstance(node.func, ast.Attribute) and _is_sys_modules_attr(node.func.value):
+                        if node.func.attr not in _READONLY_SYS_MODULES_METHODS:
+                            is_incomplete = True
+                    if not is_incomplete:
+                        for arg in (*node.args, *(kw.value for kw in node.keywords)):
+                            if _is_sys_modules_attr(arg) or (
+                                isinstance(arg, ast.Constant) and arg.value == "sys.modules"
+                            ):
+                                is_incomplete = True
+                                break
+                if check_bypass and is_test_tree and not has_env_kw:
+                    if any(kw.arg == "env" for kw in node.keywords):
+                        has_env_kw = True
+
+    incomplete = is_incomplete or (check_bypass and is_test_tree and has_subprocess_api and has_env_kw)
+    result = (
+        tuple(sorted(imports)),
+        tuple(from_imports),
+        tuple(sorted(py_texts)),
+        tuple(sorted(dotted_mods)),
+        incomplete,
+    )
+    _cache_put(_PY_GRAPH_FACTS_CACHE, cache_key, result)
+    return result
 
 
 def _analyze_repo_python_graph(
@@ -1635,67 +1935,53 @@ def _analyze_repo_python_graph(
     incomplete_telemetry_files: set[str] = set()
     for rel in py_files:
         source = (repo_root / rel).read_bytes()
-        tree = ast.parse(source, filename=rel)
-        is_test_tree = rel.startswith("tests/")
-        if _has_ephemeral_module_loader(tree) or _has_subprocess_telemetry_bypass(
-            tree,
-            include_custom_env=is_test_tree,
-        ):
+        imports, from_imports, py_texts, dotted_mods, incomplete = _extract_py_graph_facts(rel, source)
+        if incomplete:
             incomplete_telemetry_files.add(rel)
+
+        is_test_tree = rel.startswith("tests/")
+        rel_dir = PurePosixPath(rel).parent.as_posix()
         deps: set[str] = set()
         import_deps: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    resolved = _resolve_mod(alias.name)
-                    deps.update(resolved)
-                    import_deps.update(resolved)
-            elif isinstance(node, ast.ImportFrom):
-                base_mod = _resolve_relative_module(rel, node.module, node.level)
-                if base_mod:
-                    resolved_base = _resolve_mod(base_mod)
-                    deps.update(resolved_base)
-                    import_deps.update(resolved_base)
-                    for alias in node.names:
-                        if alias.name != "*":
-                            resolved_sub = _resolve_mod(f"{base_mod}.{alias.name}")
-                            deps.update(resolved_sub)
-                            import_deps.update(resolved_sub)
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                # CI scripts (scripts/ci_*.py) list repo paths in static routing
-                # tables rather than importing/executing them; edits to scripts/
-                # always fail closed via ALWAYS_FULL_PREFIXES, and real imports
-                # in scripts/ are still tracked above.
-                if rel.startswith("scripts/"):
-                    continue
-                text = node.value
-                if ".py" in text:
-                    if text in all_targets:
-                        deps.add(text)
-                    else:
-                        for candidate in _REPO_PY_PATH_RE.findall(text):
-                            if candidate in all_targets:
-                                deps.add(candidate)
-                    # Also resolve sibling/relative script filenames (e.g.
-                    # Path(__file__).with_name("job_wrapper.py")) and bare
-                    # non-test helper script names executed via subprocess.
-                    rel_dir = PurePosixPath(rel).parent.as_posix()
-                    for token in _PY_TOKEN_RE.findall(text):
-                        if rel_dir and rel_dir != ".":
-                            sibling = posixpath.normpath(f"{rel_dir}/{token}")
-                            if sibling in all_targets:
-                                deps.add(sibling)
-                        base = PurePosixPath(token).name
-                        if base in basename_to_non_test_files:
-                            deps.update(basename_to_non_test_files[base])
-                if "." in text:
-                    for dotted in _REPO_DOTTED_MOD_RE.findall(text):
-                        deps.update(_resolve_mod(dotted))
+
+        for mod_name in imports:
+            resolved = _resolve_mod(mod_name)
+            deps.update(resolved)
+            import_deps.update(resolved)
+        for raw_mod, level, names_t in from_imports:
+            base_mod = _resolve_relative_module(rel, raw_mod, level)
+            if base_mod:
+                resolved_base = _resolve_mod(base_mod)
+                deps.update(resolved_base)
+                import_deps.update(resolved_base)
+                for aname in names_t:
+                    if aname != "*":
+                        resolved_sub = _resolve_mod(f"{base_mod}.{aname}")
+                        deps.update(resolved_sub)
+                        import_deps.update(resolved_sub)
+        for text in py_texts:
+            if text in all_targets:
+                deps.add(text)
+            else:
+                for candidate in _REPO_PY_PATH_RE.findall(text):
+                    if candidate in all_targets:
+                        deps.add(candidate)
+            for token in _PY_TOKEN_RE.findall(text):
+                if rel_dir and rel_dir != ".":
+                    sibling = posixpath.normpath(f"{rel_dir}/{token}")
+                    if sibling in all_targets:
+                        deps.add(sibling)
+                base = PurePosixPath(token).name
+                if base in basename_to_non_test_files:
+                    deps.update(basename_to_non_test_files[base])
+        for dotted in dotted_mods:
+            deps.update(_resolve_mod(dotted))
+
         deps.discard(rel)
         import_deps.discard(rel)
         for target in deps:
             reverse.setdefault(target, set()).add(rel)
-        if rel.startswith("tests/"):
+        if is_test_tree:
             for target in import_deps:
                 if target.startswith("tests/"):
                     test_import_reverse.setdefault(target, set()).add(rel)

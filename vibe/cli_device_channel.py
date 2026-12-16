@@ -1018,10 +1018,10 @@ def add_device_parser(subparsers) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         error_help_command="vibe device --help",
     )
-    from core.device_channel_release import SHIPS_BROWSER_CONNECTION
+    from core import device_channel_release
 
     names = ("list", *(capability.name for capability in CAPABILITIES), "request")
-    if SHIPS_BROWSER_CONNECTION:
+    if device_channel_release.browser_channel_enabled():
         names += ("tab",)
     commands = root.add_subparsers(dest="device_command", metavar="{" + ",".join(names) + "}")
     commands.required = True
@@ -1049,7 +1049,7 @@ def add_device_parser(subparsers) -> None:
         verbs.required = True
         capability.add_verbs(verbs)
 
-    if SHIPS_BROWSER_CONNECTION:
+    if device_channel_release.browser_channel_enabled():
         tab = commands.add_parser("tab", help="Request or manage a browser tab handover")
         actions = tab.add_subparsers(dest="device_verb", required=True)
         for verb, target, help_text in (
@@ -1059,6 +1059,10 @@ def add_device_parser(subparsers) -> None:
             ("wait-for-user", "HOLD_ID", "Keep the handover while waiting for a chat reply"),
         ):
             actions.add_parser(verb, help=help_text).add_argument("target", metavar=target)
+        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            actions.add_parser("snapshot", help="Read the handed-over tab as text").add_argument(
+                "target", metavar="HOLD_ID",
+            )
 
     request = commands.add_parser(
         "request",
@@ -1153,7 +1157,7 @@ def _execute_tab(args, write) -> int:
     except MobileError as error:
         write(error_payload(error.code, "Check the active Session and browser request."))
         return 1
-    write(success_payload("browser_handover", result))
+    write(success_payload("browser_snapshot" if args.device_verb == "snapshot" else "browser_handover", result))
     return 0
 
 

@@ -50,13 +50,14 @@ def browser(monkeypatch):
     cloud = config.remote_access.vibe_cloud
     cloud.instance_id = OWNER.instance
     cloud.instance_kind = "personal"
-    cloud.instance_name = "My instance"
     monkeypatch.setattr(type(cloud), "runtime_credentials", lambda _: ("fixture",) * 3)
     monkeypatch.setattr(devices, "V2Config", SimpleNamespace(load=lambda: config))
     monkeypatch.setattr(browser_channel, "V2Config", devices.V2Config)
     monkeypatch.setattr(devices, "device_binding", lambda _: OWNER.binding)
     monkeypatch.setattr(devices, "pairing_epoch", lambda _: OWNER.pairing_epoch)
-    monkeypatch.setattr(devices, "live_owner", lambda _: {"id": OWNER.instance, "owner_subject": OWNER.subject})
+    monkeypatch.setattr(devices, "live_owner", lambda _: {
+        "id": OWNER.instance, "owner_subject": OWNER.subject, "name": "My instance",
+    })
 
     async def device_listener_ticket():
         return "test-listener"
@@ -282,7 +283,7 @@ def test_authenticated_use_refreshes_an_eligible_link(browser):
                    .values(last_seen=start - registry.IDLE + 30))
     protocols = _protocols(browser)
     with browser.engine.connect() as db:
-        row = registry.known_device(db, browser.raw, start, expected_kind="browser_extension")
+        row = registry.known_device(db, browser.raw, int(time.time()), expected_kind="browser_extension")
         assert row["last_seen"] >= start
     with _connect(browser, protocols=protocols) as ws:
         ws.receive_json()
