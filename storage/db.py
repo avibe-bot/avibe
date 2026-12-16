@@ -51,6 +51,17 @@ SQLITE_PROBE_BUSY_TIMEOUT_MS = 1000
 #: SQLite applies this limit on WAL reset and connection close so a transient
 #: write burst does not leave a multi-hundred-MiB ``-wal`` file pinned on disk.
 SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+#: WAL-mode crash-consistent synchronous setting for writable connections.
+#: ``NORMAL`` (1) is SQLite's documented WAL setting: immune to database
+#: corruption on OS crash or power loss while syncing on WAL checkpoints
+#: instead of issuing ``F_FULLFSYNC`` on every individual write transaction.
+#: Applied only after confirming ``PRAGMA journal_mode`` is ``wal``.
+SQLITE_SYNCHRONOUS_PRAGMA = "NORMAL"
+#: Auto-checkpoint threshold (in 4-KiB pages, so 4096 = 16 MiB) on writable
+#: WAL connections. Coalesces 4x more WAL frames before rewriting main-DB
+#: pages than SQLite's 1000-page (4 MiB) default while staying well below
+#: ``SQLITE_JOURNAL_SIZE_LIMIT_BYTES`` (64 MiB).
+SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4096
 
 
 @contextmanager
@@ -196,12 +207,25 @@ def _create_sqlite_engine(db_path, *, read_only, binding=None, binding_read=Fals
             cursor.execute("PRAGMA query_only = ON")
         else:
             mode_row = cursor.execute("PRAGMA journal_mode").fetchone()
-            if mode_row is None or str(mode_row[0]).lower() != "wal":
+            journal_mode = (
+                str(mode_row[0]).lower()
+                if mode_row is not None and mode_row[0] is not None
+                else ""
+            )
+            if journal_mode != "wal":
                 with loop_writers.track_autocommit_write(dbapi_connection):
                     page_count_row = cursor.execute("PRAGMA page_count").fetchone()
                     if page_count_row is not None and int(page_count_row[0] or 0) == 0:
                         cursor.execute("PRAGMA auto_vacuum = INCREMENTAL")
-                    cursor.execute("PRAGMA journal_mode = WAL")
+                    set_mode_row = cursor.execute("PRAGMA journal_mode = WAL").fetchone()
+                journal_mode = (
+                    str(set_mode_row[0]).lower()
+                    if set_mode_row is not None and set_mode_row[0] is not None
+                    else ""
+                )
+            if journal_mode == "wal":
+                cursor.execute(f"PRAGMA synchronous = {SQLITE_SYNCHRONOUS_PRAGMA}")
+                cursor.execute(f"PRAGMA wal_autocheckpoint = {SQLITE_WAL_AUTOCHECKPOINT_PAGES}")
             cursor.execute(f"PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
