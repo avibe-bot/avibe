@@ -23,6 +23,12 @@ from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore, Run
 
 # The engine rotates main.log at 10 MB and deletes the oldest rotated files beyond this total.
 ENGINE_LOGS_MAX_TOTAL_MB = 20
+# CLIProxyAPI v8.1.20 added server.kv-store tuning for its local bbolt cache (<auth-dir>/kv.db).
+# Periodic sync + 0.5 TTL refresh threshold avoids per-read fsync write amplification on APFS/SSD.
+ENGINE_KV_STORE_MIN_VERSION = "8.1.20"
+ENGINE_KV_STORE_SYNC_MODE = "periodic"
+ENGINE_KV_STORE_SYNC_INTERVAL = "5s"
+ENGINE_KV_STORE_TTL_REFRESH_THRESHOLD = 0.5
 
 
 def write_engine_config(
@@ -129,11 +135,19 @@ def render_engine_config(
     }
     # A server section triggers a layout migration on the previous engine pin.
     try:
-        supports_server_id = Version(engine_version or "") >= Version("8.1.2")
+        parsed_engine_version = Version(engine_version or "")
     except InvalidVersion:
-        supports_server_id = False
+        parsed_engine_version = None
+    supports_server_id = parsed_engine_version is not None and parsed_engine_version >= Version("8.1.2")
     if supports_server_id:
-        payload["server"] = {"server-id": runtime_secrets.server_id}
+        server_payload: dict[str, Any] = {"server-id": runtime_secrets.server_id}
+        if parsed_engine_version is not None and parsed_engine_version >= Version(ENGINE_KV_STORE_MIN_VERSION):
+            server_payload["kv-store"] = {
+                "sync-mode": ENGINE_KV_STORE_SYNC_MODE,
+                "sync-interval": ENGINE_KV_STORE_SYNC_INTERVAL,
+                "ttl-refresh-threshold": ENGINE_KV_STORE_TTL_REFRESH_THRESHOLD,
+            }
+        payload["server"] = server_payload
     if antigravity_content_profile:
         payload["oauth"] = {
             "auth-dir": str(auth_dir),
