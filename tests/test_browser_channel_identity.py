@@ -27,7 +27,6 @@ import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa, x25519
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
-from noise.connection import Keypair, NoiseConnection
 from sqlalchemy import func, select
 
 from config.paths import get_state_dir
@@ -42,12 +41,13 @@ from storage import projects_service, workbench_sessions_service
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
+from tests.browser_noise_peer import NoiseInitiator
 from tests.device_channel_fixture import accept_instance_account
 from tests.ui_server_test_helpers import _save_config
 from vibe import browser_channel_identity as identity, remote_access
 from vibe import internal_client, ui_server
 from vibe.browser_account_authority import check_browser_account
-from vibe.browser_noise import PATTERN, SUBPROTOCOL
+from vibe.browser_noise import SUBPROTOCOL
 from vibe import ui_browser_account_channel as account_channel
 from vibe.ui_browser_channel_routes import TICKET_PATH
 
@@ -443,13 +443,9 @@ def _connect_http(state):
 class _NoiseClient:
     def __init__(self, stream, static_key):
         self.stream = stream
-        self.noise = NoiseConnection.from_name(PATTERN)
-        self.noise.set_as_initiator()
-        self.noise.set_prologue(SUBPROTOCOL.encode())
-        self.noise.set_keypair_from_public_bytes(Keypair.REMOTE_STATIC, static_key)
-        self.noise.start_handshake()
-        assert stream.post(bytes(self.noise.write_message())).status_code == 204
-        assert not self.noise.read_message(stream.receive())
+        self.noise = NoiseInitiator(static_key)
+        assert stream.post(self.noise.write_handshake()).status_code == 204
+        assert not self.noise.read_handshake(stream.receive())
 
     def encode(self, frame):
         return self.noise.encrypt(json.dumps(frame).encode())
@@ -516,19 +512,15 @@ def test_v2_downlink_headers_flush_before_the_first_post(account_socket):
                 with http.stream("GET", _PATH, headers={"Origin": _ORIGIN}) as downstream:
                     assert downstream.status_code == 200
                     token = downstream.headers[account_channel.STREAM_HEADER]
-                    noise = NoiseConnection.from_name(PATTERN)
-                    noise.set_as_initiator()
-                    noise.set_prologue(SUBPROTOCOL.encode())
-                    noise.set_keypair_from_public_bytes(Keypair.REMOTE_STATIC, account_socket.key)
-                    noise.start_handshake()
-                    response = http.post(_PATH, content=bytes(noise.write_message()), headers={
+                    noise = NoiseInitiator(account_socket.key)
+                    response = http.post(_PATH, content=noise.write_handshake(), headers={
                         "Origin": _ORIGIN, account_channel.STREAM_HEADER: token,
                         "Content-Type": "application/octet-stream",
                     })
                     assert response.status_code == 204
                     frame = next(downstream.iter_bytes(chunk_size=52))
                     assert int.from_bytes(frame[:4], "big") == len(frame) - 4 == 48
-                    assert not noise.read_message(frame[4:])
+                    assert not noise.read_handshake(frame[4:])
         finally:
             server.should_exit = True
             task.result(timeout=5)
