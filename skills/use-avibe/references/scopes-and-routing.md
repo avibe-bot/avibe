@@ -19,7 +19,7 @@
 
 - `scope` is `channel`, `thread` (Telegram topics only; add `"thread_id"`), or `user` (the user must already be bound).
 - Channels and topics take `enabled`, `show_message_types`, `custom_cwd`, `require_mention`, `require_bind`, `routing`; users take `display_name`, `enabled`, `show_message_types`, `custom_cwd`, `routing`. Admin rights keep `POST /api/users/<user_id>/admin`.
-- `routing` merges key by key into the stored route. A request with `routing` must carry `expected_agent_name`: copy it from the scope's latest read (`null` for a scope inheriting the default Agent). If another writer changed the scope's Agent since, the request fails with `settings_conflict` (409); read again and retry.
+- `routing` merges key by key into the stored route. A request with `routing` must carry `expected_agent_name` and `expected_bot_handle` (omitting `expected_bot_handle` means `null`): copy both from the scope's latest read (`null` for a scope inheriting the default Agent or bound to no Bot). If another writer changed the scope's Agent or Bot since, the request fails with `settings_conflict` (409); read again and retry.
 - The response's `settings` is the stored row; verify from it.
 
 ### Channel settings
@@ -57,12 +57,13 @@ Field meanings:
 - `show_message_types`: visible intermediate messages; allowed values are `system`, `assistant`, `toolcall`
 - `custom_cwd`: scope-level working directory override; empty string or `null` means use global default
 - `require_mention`: `null` inherits the platform default, `true` requires mention, `false` disables mention gating for that channel
-- `require_bind`: `null`/`false` lets any channel member use the bot (current default); `true` gates the channel to bound users only — messages from unbound senders are silently ignored (no denial reply), while the bot's own replies stay visible to everyone. Enforced in the shared auth pipeline, so it applies on every platform. Bind is platform-wide, so `require_bind` means "is this sender a bound user", not a per-channel allowlist.
+- `require_bind`: `null`/`false` lets any channel member use the bot; `true` gates the channel to bound users only — messages from unbound senders are silently ignored (no denial reply), while the bot's own replies stay visible to everyone. Enforced in the shared auth pipeline, so it applies on every platform. Bind is platform-wide, so `require_bind` means "is this sender a bound user", not a per-channel allowlist. Binding a room to a Bot turns it on in the same write; the owner may turn it off.
 - `routing.agent_name`: Vibe Agent name for this scope, or `null` to inherit the default Agent
+- `routing.bot_handle`: the Bot this scope is bound to instead of an Agent, or `null`. Only the instance owner sets, changes, or clears it, in Web Settings (**Bind to**); the chat app's `/agent` form cannot, and neither should you: it opens that Bot to the room's people, so leave it to the user. A Bot route follows the Bot's model and working directory (sending `custom_cwd` or any Agent routing field with it is a 400 `invalid_changes`). `bot_available: false` means the Bot is archived or removed and messages there are dropped
 - `routing.model`: scope-level model override for the selected Agent; `null` uses the Agent's own model
 - `routing.reasoning_effort`: scope-level reasoning override for the selected Agent; `null` uses the Agent's own
 - `routing.<backend>_agent`: the native subagent that backend runs for this scope
-- `expected_agent_name` (read-only): the Agent this view of the route is based on; send it back with routing changes
+- `expected_agent_name`, `expected_bot_handle` (read-only): the Agent and Bot this view of the route is based on; send them back with routing changes
 - Older releases also used `routing.<backend>_model` / `routing.<backend>_reasoning_effort`. They are retired: never returned or stored, and only read to fill an unset `model` / `reasoning_effort` on that built-in backend's route. Do not send them.
 
 ### DM users and bind codes
@@ -80,6 +81,7 @@ Field meanings:
   - returns all bind codes
 - `POST /api/bind-codes`
   - payload: `{"type": "one_time"}` or `{"type": "expiring", "expires_at": "2026-04-18"}`
+  - whoever redeems a live code reaches the owner's main Bot in a DM by default, and the first user bound on a platform with no admin becomes its admin, whom a Bot treats as the owner; prefer one-time or expiring codes
 - `DELETE /api/bind-codes/<code>`
   - deactivates a bind code
 - `GET /api/setup/first-bind-code`
@@ -115,14 +117,16 @@ DM caveat: current DM authorization checks whether the user is bound, not whethe
 
 ### Agent selection
 
-Agent resolution priority is:
+A scope bound to a Bot sends its messages, after the usual gates, to that Bot's one permanent Session as `[Harness: IM <platform> room=<room> channel="<name>" message=<id> [in_reply=true] sender="<name>"<id> role=admin|member|unbound]` inputs (`channel` only for a group, channel or topic, when known; an ordinary Agent in a room sees the same facts as `[IM ...]`). The Bot answers with `reply(room, text, reply_to?)`, now, later, or never, and has that tool only while an enabled room, topic or DM user is bound to it. Its final reply is not sent to IM, and `reply` reaches only a place bound to that Bot. A newly enabled channel or topic (the owner, in Web Settings) and every newly bound DM user default to the main Bot, on every platform; existing scopes are untouched.
+
+Otherwise Agent resolution priority is:
 
 1. existing Agent Session backend snapshot, when the message belongs to an existing session/thread
 2. scope-level `routing.agent_name` of the channel, topic, or DM user, for new sessions
 3. global default Vibe Agent from the Agent catalog
 4. registered backend compatibility fallback, only when no enabled default Agent is available
 
-If the user names a specific channel or DM and wants a specific Agent, use the scope API, not global `/api/config`. New routing is Agent-based.
+If the user names a specific channel or DM and wants a specific Agent, use the scope API, not global `/api/config`. New routing is Agent-based, or a Bot.
 
 ### Working directory
 
@@ -181,6 +185,10 @@ API flow:
 ```
 
 3. verify the response's `settings.routing`
+
+### Route one channel to a Bot
+
+Binding a Bot is the owner's decision, made in Web Settings: **Bind to** > **Bot** on the group, topic, or DM user. Do not write it yourself; tell the user where to choose it, and that **Bound only** turns on with it for groups and topics and an admin in the room is treated as the owner.
 
 ### Route one channel to OpenCode with a subagent
 
