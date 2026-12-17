@@ -653,6 +653,64 @@ function androidLocalNotifications(): AvibeNative | null {
   return native?.platform === 'android' && native.capabilities.localNotifications === 1 ? native : null;
 }
 
+// Base64 expands 9,000 bytes to 12,000 characters, leaving room for the
+// envelope and the compatibility document key within Android's 16,384 limit.
+const DOCUMENT_SAVE_CHUNK_BYTES = 9_000;
+const DOCUMENT_SAVE_MAX_BYTES = 4 * 1024 * 1024;
+
+export type GeneratedDocumentSave = 'picker_opened' | 'too_large' | 'failed' | 'cancelled';
+
+/**
+ * Save a locally generated file through Android's system picker. A null return
+ * leaves the caller's existing synchronous browser download gesture intact.
+ * A resolved picker_opened only acknowledges the handoff, not the file write.
+ */
+export function saveNativeGeneratedDocument(
+  blob: Blob,
+  filename: string,
+  signal: AbortSignal,
+): Promise<GeneratedDocumentSave> | null {
+  const native = bridge() ?? androidCompatibilityBridge();
+  if (native?.platform !== 'android' || native.capabilities.documentSave !== 1) return null;
+  if (blob.size > DOCUMENT_SAVE_MAX_BYTES) return Promise.resolve('too_large');
+  if (signal.aborted) return Promise.resolve('cancelled');
+
+  return (async () => {
+    const transfer = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
+    let pickerOpened = false;
+    let cancelSent = false;
+    const cancel = () => {
+      if (cancelSent) return;
+      cancelSent = true;
+      void native.call('documentSave.cancel', { transfer }).catch(() => {});
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      await native.call('documentSave.begin', {
+        transfer, filename, mime: blob.type.split(';')[0] || 'application/octet-stream', size: blob.size,
+      });
+      for (let offset = 0; offset < blob.size; offset += DOCUMENT_SAVE_CHUNK_BYTES) {
+        if (signal.aborted) return 'cancelled';
+        const chunk = new Uint8Array(await blob.slice(offset, offset + DOCUMENT_SAVE_CHUNK_BYTES).arrayBuffer());
+        if (signal.aborted) return 'cancelled';
+        const base64 = btoa(String.fromCharCode(...chunk));
+        await native.call('documentSave.append', { transfer, offset, base64 });
+      }
+      if (signal.aborted) return 'cancelled';
+      await native.call('documentSave.finish', { transfer });
+      if (signal.aborted) return 'cancelled';
+      pickerOpened = true;
+      return 'picker_opened';
+    } catch {
+      return signal.aborted ? 'cancelled' : 'failed';
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      if (!pickerOpened) cancel();
+    }
+  })();
+}
+
 export function hasAndroidLocalNotifications(): boolean {
   return androidLocalNotifications() !== null;
 }

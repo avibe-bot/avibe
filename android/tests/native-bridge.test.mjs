@@ -72,6 +72,23 @@ test('simultaneous requests receive their own structured result or error', async
   assert.equal((await first).opened, fixture.openExternal.reply.result.opened);
 });
 
+test('generated file transport binds the same bounded wire requests to the compatibility document', async () => {
+  const document = 'current-document';
+  for (const documentKey of [null, document]) {
+    const { window, messages, send } = documentFor({ documentKey });
+    const native = documentKey ? window.avibeAndroidVoice : window.avibeNative;
+    for (const [index, request] of fixture.generatedDocument.requests.entries()) {
+      const id = String(index + 1);
+      const answer = native.call(request.method, request.params);
+      const expected = documentKey ? { id, ...request, document: documentKey } : { id, ...request };
+      assert.deepEqual(messages.at(-1), expected);
+      assert(JSON.stringify(expected).length <= 16_384);
+      send({ id, ...fixture.generatedDocument.reply });
+      assert.equal(await answer, null);
+    }
+  }
+});
+
 test('an invalid external URL rejects with the v1 error shape', async () => {
   const { window, messages, send } = documentFor();
   const request = fixture.invalidExternal.request;

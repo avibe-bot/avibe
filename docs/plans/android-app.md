@@ -211,6 +211,31 @@ content type, and hand the result to a system-visible destination. Camera
 capture, photo access, and broad storage permissions are added only when an
 accepted scenario requires them.
 
+**Workbench generated downloads.**
+
+| Entry | Android before this change | iOS and browser |
+| --- | --- | --- |
+| Model Usage → Export CSV | The generated `blob:` URL was outside the native HTTP(S) download policy. | The download anchor stays unchanged. iOS uses its existing trusted main-frame `WKDownload` path. |
+| Attachment, file browser and hosted image download | The existing same-instance HTTP(S) path handles these server files. | Existing attachment, browser download and share behavior. The optional browser buffer uses an object URL for server bytes and is not an Android generation entry. |
+| Composer and avatar previews, Show icons, and audio worklets | Object URLs are display or execution inputs and have no Download action. | Unchanged. The Workbench audit found no `data:` download action. |
+
+Android advertises `documentSave: 1` on the instance bridge, including its
+committed-document compatibility bridge. `documentSave.begin` declares the
+transfer ID, filename, MIME type, and decoded size. `documentSave.append`
+sends a decoded byte offset and Base64 for up to 9,000 bytes. Sequential
+chunks stay below the 16,384-character wire limit. `documentSave.finish`
+requires the exact size before offering `ACTION_CREATE_DOCUMENT`, and
+`documentSave.cancel` releases the transfer. The longest Usage range, with
+60 daily buckets and 96 synthetic model rows per bucket, produced 1,368,208
+bytes including the UTF-8 BOM. Android caps generated files at 4 MiB.
+
+The selected foreground main frame can stage one file per Activity. Leaving
+the page or changing instances discards its staged bytes. The system picker
+receives the proposed name and media type. Writing starts only after the
+picker returns a valid writable document URI. Unsupported shells keep the
+existing download gesture. The navigation policy still blocks top-level
+`blob:` and `data:` URLs.
+
 Back behavior follows this order:
 
 1. close a native modal or picker;

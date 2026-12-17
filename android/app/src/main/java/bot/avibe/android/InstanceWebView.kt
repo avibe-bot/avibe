@@ -53,7 +53,8 @@ internal class InstanceWebView(
     val statusBarColor get() = statusBar.color
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, ::receiveUnreadSessions,
+        openExternal, ::isForegroundInstance, voice, { method, params -> documents.generated(this, method, params) },
+        ::receiveUnreadCount, ::receiveUnreadSessions,
         showAccount, setAccountActionAvailable, instanceName, compatibility)
     val bridgeInstalled: Boolean
 
@@ -181,6 +182,7 @@ internal class InstanceWebView(
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                documents.cancelGenerated(this@InstanceWebView)
                 updateBrandHeader(url)
             }
 
@@ -295,6 +297,9 @@ internal class InstanceWebView(
 
     fun background() {
         if (committedOrigin == origin) bridge.emit("app.background")
+        // The system document picker itself pauses the Activity. Keep its staged
+        // file until the result, but do not continue collecting chunks offscreen.
+        documents.cancelGenerated(this, includePicker = false)
         voice.stopRecordingForBackground()
         view.onPause()
         cookies.flush()

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Blob as NodeBlob, Buffer } from 'node:buffer';
 
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
@@ -99,6 +100,63 @@ const CSV_HEADERS = Object.fromEntries([
 ].map((key) => [key, key])) as UsageCsvHeaders;
 
 afterEach(cleanup);
+
+describe('Usage CSV delivery', () => {
+  const value = report({ sources: [{ ...report().sources[0]!, label: '供应商 🤖' }] });
+
+  afterEach(() => {
+    Reflect.deleteProperty(window, 'avibeNative');
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each([undefined, 'ios', 'android'] as const)('keeps the object URL gesture for %s without Android documentSave', async (platform) => {
+    const call = vi.fn();
+    if (platform) Object.defineProperty(window, 'avibeNative', {
+      configurable: true, value: { platform, contract: 1, capabilities: platform === 'ios' ? { documentSave: 1 } : {}, call, on: vi.fn() },
+    });
+    vi.stubGlobal('Blob', NodeBlob);
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:https://fixture.example/usage');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    });
+    const clicked = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicked(this.href, this.download);
+    });
+    draw(value);
+    fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    expect(clicked).toHaveBeenCalledWith('blob:https://fixture.example/usage', 'model-usage-24h.csv');
+    expect(call).not.toHaveBeenCalled();
+    const file = createObjectURL.mock.calls[0]![0];
+    const bytes = Buffer.from(await file.arrayBuffer());
+    expect(bytes.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+    expect(bytes.toString()).toContain('供应商 🤖');
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:https://fixture.example/usage'));
+  });
+
+  it('sends the complete BOM-prefixed export through the Android bridge', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    const call = vi.fn(async (_method: string, _params: Record<string, unknown>) => null);
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true, value: { platform: 'android', contract: 1, capabilities: { documentSave: 1 }, call, on: vi.fn() },
+    });
+    const anchor = vi.spyOn(HTMLAnchorElement.prototype, 'click');
+    draw(value);
+    fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await waitFor(() => expect(call.mock.calls.at(-1)?.[0]).toBe('documentSave.finish'));
+    const [method, payload] = call.mock.calls[0]!;
+    expect(method).toBe('documentSave.begin');
+    expect(payload).toMatchObject({ filename: 'model-usage-24h.csv', mime: 'text/csv' });
+    const bytes = Buffer.concat(call.mock.calls.slice(1, -1).map(([, chunk]) => Buffer.from(chunk.base64 as string, 'base64')));
+    expect(bytes.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+    expect(bytes.toString()).toContain('供应商 🤖');
+    expect(bytes.length).toBe(payload.size);
+    expect(anchor).not.toHaveBeenCalled();
+  });
+});
 
 describe('UsageTab', () => {
   it('defaults to 24 hours and forwards the selected contract window', async () => {

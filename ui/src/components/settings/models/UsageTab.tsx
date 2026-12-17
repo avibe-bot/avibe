@@ -18,6 +18,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { SearchBox } from '@/components/ui/search-box';
 import { SegmentedRadio } from '@/components/ui/segmented';
+import { saveNativeGeneratedDocument } from '@/lib/native';
 import { cn } from '@/lib/utils';
 import { atLeast, formatUsd } from './format';
 import { foldRegionRead, regionFailed, type RegionRead } from './regionRead';
@@ -1137,6 +1138,9 @@ export const UsageTab: React.FC<{
   const [tableGroup, setTableGroup] = React.useState<'model' | 'source'>('model');
   const [sortAscending, setSortAscending] = React.useState(false);
   const [pinnedKey, setPinnedKey] = React.useState<string | null>(null);
+  const exportAttempt = React.useRef<AbortController | null>(null);
+  const [exportError, setExportError] = React.useState<'too_large' | 'failed' | null>(null);
+  React.useEffect(() => () => exportAttempt.current?.abort(), []);
 
   // What the filters show selected: this report's own options, never a key it no longer offers.
   const selection = React.useMemo(
@@ -1310,7 +1314,7 @@ export const UsageTab: React.FC<{
   }, []);
 
   const exportCsv = React.useCallback(() => {
-    if (!report) return;
+    if (!report || exportAttempt.current) return;
     const csv = buildUsageCsv(report, filter, activePinnedKey, {
       bucketKey: t('settings.models.usage.csv.bucketKey') as string,
       startAt: t('settings.models.usage.csv.startAt') as string,
@@ -1329,10 +1333,23 @@ export const UsageTab: React.FC<{
       outputTokens: t('settings.models.usage.csv.outputTokens') as string,
       totalTokens: t('settings.models.usage.csv.totalTokens') as string,
     }, t('settings.models.usage.unknownModel') as string);
-    const url = URL.createObjectURL(new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' }));
+    const file = new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' });
+    const filename = `model-usage-${report.window_key}.csv`;
+    const attempt = new AbortController();
+    const nativeSave = saveNativeGeneratedDocument(file, filename, attempt.signal);
+    if (nativeSave) {
+      exportAttempt.current = attempt;
+      setExportError(null);
+      void nativeSave.then((outcome) => {
+        exportAttempt.current = null;
+        if (!attempt.signal.aborted && (outcome === 'too_large' || outcome === 'failed')) setExportError(outcome);
+      });
+      return;
+    }
+    const url = URL.createObjectURL(file);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `model-usage-${report.window_key}.csv`;
+    anchor.download = filename;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   }, [activePinnedKey, filter, report, t]);
@@ -1504,6 +1521,8 @@ export const UsageTab: React.FC<{
             onTableGroupChange={setTableGroup}
             onToggleSort={handleToggleSort}
             onExportCsv={exportCsv}
+            exportError={exportError && t(exportError === 'too_large'
+              ? 'apps.fileBrowser.errors.too_large' : 'apps.fileBrowser.errors.saveFailed')}
           />
           {reportHasServices && (
             <UsageServiceBreakdownSection

@@ -5,12 +5,15 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.provider.DocumentsContract
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient.FileChooserParams
 import android.widget.Toast
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,16 +24,33 @@ internal class DocumentActions(private val activity: Activity) {
         var cancelled = false
     }
 
-    private class Download(val owner: InstanceWebView, val target: DownloadTarget, val userAgent: String?) {
-        val cancelled = AtomicBoolean(false)
+    private sealed interface Source {
+        class Remote(val target: DownloadTarget, val userAgent: String?) : Source
+        class Generated(val file: GeneratedDownload) : Source
     }
+
+    private class Download(val owner: InstanceWebView, var source: Source?) {
+        val cancelled = AtomicBoolean(false)
+
+        fun cancel() {
+            cancelled.set(true)
+            source = null
+        }
+    }
+
+    private class Staging(val owner: InstanceWebView, val file: GeneratedDownload)
 
     private var selection: Selection? = null
     private var saving: Download? = null
     private var writing: Download? = null
+    private var staging: Staging? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val expireStaging = Runnable { staging = null }
 
     fun choose(owner: InstanceWebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams) {
-        if (selection != null || saving != null || params.mode !in setOf(FileChooserParams.MODE_OPEN, FileChooserParams.MODE_OPEN_MULTIPLE)) {
+        if (selection != null || saving != null || staging != null ||
+            params.mode !in setOf(FileChooserParams.MODE_OPEN, FileChooserParams.MODE_OPEN_MULTIPLE)
+        ) {
             callback.onReceiveValue(null)
             return
         }
@@ -45,31 +65,99 @@ internal class DocumentActions(private val activity: Activity) {
     }
 
     fun download(owner: InstanceWebView, origin: WebOrigin, url: String, agent: String?, disposition: String?, mime: String?) {
-        if (selection != null || saving != null || writing != null) return
+        if (busy()) return
         val target = DownloadTarget.create(origin, url, mime, BuildConfig.LOCAL_FIXTURE) ?: run {
             toast(R.string.download_unavailable)
             return
         }
         val guessed = URLUtil.guessFileName(url, disposition, target.mime)
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).apply {
-            type = target.mime
-            putExtra(Intent.EXTRA_TITLE, safeDownloadName(guessed))
-        }
-        // The picker is the user's explicit approval to save the file. No second fetch happens before it.
-        saving = Download(owner, target, agent)
-        if (!launch(intent, CREATE_DOCUMENT)) {
-            saving = null
+        if (!pickDestination(Download(owner, Source.Remote(target, agent)), safeDownloadName(guessed), target.mime)) {
             toast(R.string.document_picker_unavailable)
         }
     }
 
+    fun generated(owner: InstanceWebView, method: String, params: JSONObject): Boolean {
+        val id = params.opt("transfer") as? String ?: return false
+        if (method == "documentSave.begin") {
+            if (busy() || params.length() != 4) return false
+            val name = params.opt("filename") as? String ?: return false
+            val mime = params.opt("mime") as? String ?: return false
+            val size = params.opt("size") as? Int ?: return false
+            val file = GeneratedDownload.begin(id, name, mime, size) ?: return false
+            staging = Staging(owner, file)
+            renewStaging()
+            return true
+        }
+        val pending = staging?.takeIf { it.owner === owner && it.file.id == id }
+        if (method == "documentSave.cancel") {
+            if (params.length() != 1) return false
+            if (pending != null) clearStaging()
+            listOfNotNull(saving, writing).filter { it.owner === owner && it.generatedId() == id }.forEach(Download::cancel)
+            return true
+        }
+        val file = pending?.file ?: return false
+        return when (method) {
+            "documentSave.append" -> {
+                val offset = params.opt("offset") as? Int
+                val base64 = params.opt("base64") as? String
+                if (params.length() == 3 && offset != null && base64 != null && file.append(offset, base64)) {
+                    renewStaging()
+                    true
+                } else {
+                    clearStaging()
+                    false
+                }
+            }
+            "documentSave.finish" -> {
+                clearStaging()
+                params.length() == 1 && file.complete &&
+                    pickDestination(Download(owner, Source.Generated(file)), file.name, file.mime)
+            }
+            else -> false
+        }
+    }
+
+    private fun Download.generatedId() = (source as? Source.Generated)?.file?.id
+
+    private fun busy() = selection != null || saving != null || writing != null || staging != null
+
+    private fun pickDestination(download: Download, name: String, mime: String): Boolean {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).apply {
+            type = mime
+            putExtra(Intent.EXTRA_TITLE, name)
+        }
+        // Only metadata enters the chooser. It must return a writable document before we fetch or write.
+        saving = download
+        if (launch(intent, CREATE_DOCUMENT)) return true
+        saving = null
+        return false
+    }
+
+    private fun renewStaging() {
+        handler.removeCallbacks(expireStaging)
+        handler.postDelayed(expireStaging, 15_000)
+    }
+
+    private fun clearStaging() {
+        staging = null
+        handler.removeCallbacks(expireStaging)
+    }
+
+    fun cancelGenerated(owner: InstanceWebView, includePicker: Boolean = true) {
+        if (staging?.owner === owner) clearStaging()
+        if (includePicker) {
+            listOfNotNull(saving, writing).filter { it.owner === owner && it.generatedId() != null }.forEach(Download::cancel)
+        }
+    }
+
     fun cancel(owner: InstanceWebView) {
+        if (staging?.owner === owner) clearStaging()
         selection?.takeIf { it.owner === owner && !it.cancelled }?.let {
             it.cancelled = true
             it.callback.onReceiveValue(null)
         }
-        saving?.takeIf { it.owner === owner }?.cancelled?.set(true)
-        writing?.takeIf { it.owner === owner }?.cancelled?.set(true)
+        saving?.takeIf { it.owner === owner }?.cancel()
+        writing?.takeIf { it.owner === owner }?.cancel()
     }
 
     fun onResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -89,12 +177,13 @@ internal class DocumentActions(private val activity: Activity) {
                 saving = null
                 val uri = data?.data?.takeIf { isPickedDocument(it, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
                 if (resultCode != Activity.RESULT_OK || uri == null) return
-                if (download.cancelled.get()) {
+                val source = download.source
+                if (download.cancelled.get() || source == null) {
                     discard(uri)
                     return
                 }
                 writing = download
-                save(download, uri)
+                save(download, source, uri)
             }
         }
     }
@@ -118,21 +207,35 @@ internal class DocumentActions(private val activity: Activity) {
         false
     }
 
-    private fun save(download: Download, destination: Uri) {
-        val target = download.target
+    private fun save(download: Download, source: Source, destination: Uri) {
+        val remote = source as? Source.Remote
         // Keep the existing WebView session on its exact origin. It is never exposed to the picker or to page script.
-        val cookies = download.owner.cookies.getCookie(target.url)
+        val cookies = remote?.let { download.owner.cookies.getCookie(it.target.url) }
         Thread({
             var connection: HttpURLConnection? = null
             val success = runCatching {
                 if (download.cancelled.get()) return@runCatching false
+                if (source is Source.Generated) {
+                    val output = activity.contentResolver.openOutputStream(destination, "w") ?: return@runCatching false
+                    output.use {
+                        var offset = 0
+                        val bytes = source.file.bytes
+                        while (offset < bytes.size && !download.cancelled.get()) {
+                            val length = minOf(bytes.size - offset, 64 * 1024)
+                            it.write(bytes, offset, length)
+                            offset += length
+                        }
+                    }
+                    return@runCatching !download.cancelled.get()
+                }
+                val target = requireNotNull(remote).target
                 connection = URI(target.url).toURL().openConnection() as HttpURLConnection
                 val response = requireNotNull(connection)
                 response.instanceFollowRedirects = false
                 response.connectTimeout = 10_000
                 response.readTimeout = 20_000
                 if (cookies != null) response.setRequestProperty("Cookie", cookies)
-                download.userAgent?.let { response.setRequestProperty("User-Agent", it) }
+                remote.userAgent?.let { response.setRequestProperty("User-Agent", it) }
                 if (response.responseCode != HttpURLConnection.HTTP_OK ||
                     response.contentType?.substringBefore(';')?.trim()?.equals(target.mime, ignoreCase = true) != true ||
                     response.contentLengthLong > MAX_DOWNLOAD_BYTES || download.cancelled.get()

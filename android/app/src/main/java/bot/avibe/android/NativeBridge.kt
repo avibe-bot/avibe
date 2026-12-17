@@ -21,6 +21,7 @@ internal class NativeBridge(
     private val openExternal: (String) -> Boolean,
     private val isForegroundInstance: () -> Boolean,
     private val voice: VoiceCapture,
+    private val saveGeneratedDocument: (String, JSONObject) -> Boolean,
     private val setUnreadCount: (Int) -> Unit,
     private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val showAccount: ((String) -> Boolean)? = null,
@@ -29,7 +30,7 @@ internal class NativeBridge(
     private val compatibility: Boolean = false,
 ) {
     private val capabilities = JSONObject().apply {
-        put("haptics", 1).put("localNotifications", 1)
+        put("haptics", 1).put("localNotifications", 1).put("documentSave", 1)
         if (!compatibility) {
             put("app", 1).put("badge", 1)
             if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
@@ -211,6 +212,11 @@ internal class NativeBridge(
                 success()
             }
         }
+        in documentSaveMethods -> when {
+            !isForegroundInstance() -> inactive()
+            saveGeneratedDocument(method, params) -> success()
+            else -> error("failed", "Unable to save the generated document.")
+        }
         "haptics.impact", "haptics.notify", "haptics.selection" -> haptic(method, params)
         "voice.permission", "voice.capturePrepare", "voice.captureStop" -> when {
             !capabilities.has("voice") -> unsupported()
@@ -265,7 +271,8 @@ internal class NativeBridge(
     private companion object {
         const val PORT = "avibeNativePort"
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
-        val compatibilityMethods = setOf(
+        val documentSaveMethods = setOf("documentSave.begin", "documentSave.append", "documentSave.finish", "documentSave.cancel")
+        val compatibilityMethods = documentSaveMethods + setOf(
             "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
         )
