@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -20,7 +22,13 @@ from core.session_turns import SessionTurnManager
 from storage import message_deliveries as delivery_store
 from storage.background import SQLiteBackgroundTaskStore
 from storage.db import create_sqlite_engine
-from storage.models import agent_runs, agent_sessions, metadata, session_turns
+from storage.models import (
+    DELIVERY_SESSION_ORDER_PREDICATE,
+    agent_runs,
+    agent_sessions,
+    metadata,
+    session_turns,
+)
 
 
 NOW = "2026-08-03T00:00:00+00:00"
@@ -331,6 +339,32 @@ def test_hfr_149_recovery_seeks_only_queued_and_open_owners(tmp_path, populated,
             "ix_session_turns_recovery_owner",
         ):
             assert forbidden not in plan, plan
+
+
+def test_hfr_149_fence_states_satisfy_session_order_predicate() -> None:
+    """Every FENCE_STATES entry must satisfy DELIVERY_SESSION_ORDER_PREDICATE.
+
+    fence_candidates intersects DELIVERY_SESSION_ORDER_PREDICATE (to seek the
+    partial index) with FENCE_STATES; a new fence state omitted from the
+    predicate would be silently dropped.
+    """
+    fence_states = delivery_store.FENCE_STATES
+    assert fence_states
+    placeholders = ", ".join("(?)" for _ in fence_states)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        matched = {
+            row[0]
+            for row in conn.execute(
+                f"WITH message_deliveries(state) AS (VALUES {placeholders}) "
+                f"SELECT state FROM message_deliveries "
+                f"WHERE message_deliveries.{DELIVERY_SESSION_ORDER_PREDICATE}",
+                fence_states,
+            )
+        }
+    assert matched == set(fence_states), (
+        "Every state in FENCE_STATES must satisfy DELIVERY_SESSION_ORDER_PREDICATE; "
+        f"missing: {sorted(set(fence_states) - matched)}"
+    )
 
 
 def test_hfr_151_recovery_pages_filter_heads_and_turn_owners(tmp_path):
