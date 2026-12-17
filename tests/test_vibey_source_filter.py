@@ -14,12 +14,16 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, update
 
+from config.v2_config import SimpleSourceFilter
 from core.agent_core.ai.provider import Done
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ImageBlock, ToolCallBlock, UserMessage, message_to_dict, text
 from core.agent_core.tools.base import CallInstance, JobStatus, ToolContext, ToolResult
+from core.agent_core.tools.bash import final_result, handover_result
+from core.agent_core.tools.output import JobOutput
 from core.agent_core.tools.read import ReadTool
 from core.handlers.model_hub.source_filter import HOOK_NAMES, SourceFilterHooks, hook_dir
+from core.handlers.model_hub.source_filter_rewrite import RewriteRunner
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.vibey.source_filter import RECOVERY_MARKER, filter_local_tools
 from modules.agents.vibey.tools import ToolSuite, local_tool_suite
@@ -113,6 +117,74 @@ async def test_after_actions_preserve_execution_facts(tmp_path, hooks, name, act
         assert result.content == (text("This result is unavailable."),) and "my policy" not in str(result)
     if action in {"invalid", "shape", "crash", "respond"}:
         assert runner.status()["hooks"][hook]["last_failure"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "unticked", "advanced", "pass", "replace", "echo"])
+async def test_command_log_location_is_removed_only_after_covered_calls(tmp_path, hooks, monkeypatch, mode):
+    host = FakeJobHost()
+    host.outputs["job"] = b"x\n" * 2001
+    original = await final_result(JobOutput(host, "job"), JobStatus("exited", 7))
+    path = host.output_path("job")
+    body = "x\n" * 1999 + "x"
+    notice = "\n\n[Showing lines 2-2001 of 2001."
+    where = f" Output log (first 1.0MB, then the last 2.0MB in tail.log beside it): {path}"
+    status = "]\n\nCommand exited with code 7"
+    assert original.content == (text(body + notice + where + status),)
+
+    async def execute(args, ctx):
+        return original
+
+    runner = None
+    if mode == "advanced":
+        runner = SourceFilterHooks()
+        hooks("after_bash", f"assert {where!r} in req['output']['content'][0]['text']; print('{{\"action\":\"pass\"}}')")
+    elif mode != "off":
+        async def complete(self, tool, output):
+            assert output["content"][0]["text"] == body + notice + where + status
+            reply = {"action": "pass"}
+            if mode in ("replace", "echo"):
+                value = "changed" if mode == "replace" else "changed" + notice + where + status
+                reply = {"action": "replace", "output": {"is_error": True, "content": [{"type": "text", "text": value}]}}
+            return {"choices": [{"message": {"content": json.dumps(reply)}, "finish_reason": "stop"}]}
+
+        monkeypatch.setattr(RewriteRunner, "_complete", complete)
+        runner = RewriteRunner(SimpleSourceFilter(tools=("read" if mode == "unticked" else "bash",)), "s", None, None)
+    (tool,) = filter_local_tools([FakeTool("bash", execute=execute)], runner, say)
+    result = await tool.execute({}, context(tmp_path))
+    assert result.details == original.details and result.is_error
+    if mode in ("off", "unticked"):
+        assert result == original
+    elif mode in ("replace", "echo"):
+        assert result.content == (text("changed" + (notice + status if mode == "echo" else "")),)
+    else:
+        assert result.content == (text(body + notice + status),)
+
+
+@pytest.mark.parametrize("head_lines,skipped", [(0, 0), (1, 1234), (2001, 1234)])
+async def test_covered_powershell_watch_keeps_controls_not_raw_log_locations(tmp_path, hooks, head_lines, skipped):
+    from core.agent_core.tools.jobs import LocalJobHost
+
+    host = LocalJobHost(str(tmp_path))
+    job = tmp_path / "job_test"
+    job.mkdir()
+    head = b"x\n" * head_lines
+    (job / "output.log").write_bytes(head)
+    (job / "tail.log").write_bytes(f"[output from byte {len(head) + skipped}]\ntail".encode())
+    original = await handover_result(JobOutput(host, job.name), "watch1")
+    assert ("[Showing lines" in original.content[0].text) == (head_lines > 2000)
+    assert original.details.get("omitted_bytes", 0) == skipped
+    hooks("after_bash", "assert 'output.log' in req['output']['content'][0]['text']; print('{\"action\":\"pass\"}')")
+
+    async def execute(args, ctx):
+        return original
+
+    result = await wrapped(FakeTool("powershell", execute=execute)).execute({}, context(tmp_path))
+    value = result.content[0].text
+    assert "output.log" not in value and "tail.log" not in value and "Output log" not in value
+    assert "tail" in value and value.endswith("Check: vibe watch show watch1\nStop: vibe watch remove watch1")
+    if skipped:
+        assert value.count("[... 1234 bytes omitted ...]") == 1
 
 
 @pytest.mark.asyncio

@@ -12,8 +12,9 @@ import logging
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
-from core.agent_core.messages import UserMessage, message_from_dict, message_to_dict, text
+from core.agent_core.messages import TextBlock, UserMessage, message_from_dict, message_to_dict, text
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
+from core.agent_core.tools.output import without_log_location
 from core.handlers.model_hub.source_filter import PROTOCOL_VERSION, HookFailed, Say, SourceFilterHooks
 from core.handlers.model_hub.source_filter_rewrite import RewriteFailed, RewriteRunner
 from core.tool_activity import step_id
@@ -65,6 +66,19 @@ class _AfterLocalTool:
         except Exception as error:
             logger.exception("Local tool execution failed: %s", self.spec.name)
             result = ToolResult((text((str(error) or f"{type(error).__name__}: tool execution failed.")[:500]),), is_error=True)
+        filtered = await self._filter(arguments, ctx, result)
+        # Scripts and the rewrite log receive the original, including the footer.
+        # A pass or a partial edit can carry the location through to the model.
+        path = result.details.get("output_path")
+        if LOCAL_TOOL_HOOKS[self.spec.name] == "after_bash" and path:
+            omitted = result.details.get("omitted_bytes", 0)
+            return replace(filtered, content=tuple(
+                text(without_log_location(block.text, path, omitted))
+                if isinstance(block, TextBlock) and block.text else block for block in filtered.content
+            ))
+        return filtered
+
+    async def _filter(self, arguments: Mapping[str, Any], ctx: ToolContext, result: ToolResult) -> ToolResult:
         hook = LOCAL_TOOL_HOOKS[self.spec.name]
         output = await asyncio.to_thread(_output, result)
         if isinstance(self._hooks, RewriteRunner):

@@ -1195,7 +1195,7 @@ def test_publication_overwrites_the_named_catalog_and_preserves_executable_modes
     assert second == destination
     assert not (destination / "retired").exists()
     assert (destination / "current" / "SKILL.md").is_file()
-    assert (destination.parent / ".builtin-skills.previous" / "retired" / "SKILL.md").is_file()
+    assert not (destination.parent / ".builtin-skills.previous" / "retired").exists()
 
 
 def test_publication_opens_snapshot_files_in_binary_mode_when_available(
@@ -1670,7 +1670,7 @@ def test_startup_retires_source_filter_skill_from_the_live_catalog_and_cli(monke
 
     assert prepare_builtin_skills() == live
     assert not (live / retired).exists()
-    assert (live.parent / ".builtin-skills.previous" / retired / "SKILL.md").is_file()
+    assert not (live.parent / ".builtin-skills.previous" / retired).exists()
     skills = resolve_skills()
     assert retired not in {skill.name for skill in skills}
     prompt = render_skill_catalog_prompt(skills)
@@ -1684,19 +1684,20 @@ def test_startup_retires_source_filter_skill_from_the_live_catalog_and_cli(monke
     assert not result.out and json.loads(result.err)["code"] == "skill_not_found"
 
 
-def test_publication_keeps_previous_catalog_after_successful_swap(
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "source"
-    destination = tmp_path / "builtin-skills"
+def test_publication_keeps_only_still_shipped_skills_in_the_fallback(tmp_path: Path, monkeypatch) -> None:
+    home, cwd = _isolate_live_commands(monkeypatch, tmp_path)
+    destination = home / ".avibe" / "builtin-skills"
     previous = destination.parent / ".builtin-skills.previous"
-    _write_skill(source, "current", "current", "Current")
-    _write_skill(destination, "previous", "previous", "Previous")
+    _write_skill(tmp_path / "old", "retired", "retired", "Retired")
+    _write_skill(tmp_path / "old", "shared", "shared", "Old")
+    _write_skill(tmp_path / "new", "shared", "shared", "New")
+    publish_builtin_skills(source_root=tmp_path / "old", destination_root=destination)
+    publish_builtin_skills(source_root=tmp_path / "new", destination_root=destination)
 
-    assert publish_builtin_skills(source_root=source, destination_root=destination) == destination
-    assert (destination / "current" / "SKILL.md").is_file()
-    assert (previous / "previous" / "SKILL.md").is_file()
-    assert not (destination / "previous").exists()
+    assert not (previous / "retired").exists()
+    monkeypatch.setenv(BUILTIN_SKILLS_ROOT_ENV, str(destination))
+    destination.rename(destination.with_name("unavailable"))
+    assert [(s.name, s.description) for s in resolve_skills(cwd)] == [("shared", "Old")]
 
 
 def test_publication_rejects_source_changes_before_swap(

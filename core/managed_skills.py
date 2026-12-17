@@ -1522,7 +1522,8 @@ def _assert_source_unchanged(source: Path, entries: Sequence[_SnapshotEntry], sn
         raise RuntimeError("Built-in Skill source changed during publication")
 
 
-def _remove_snapshot_staging(path: Path) -> None:
+def _remove_snapshot_staging(path: Path, *, keep: set[str] | None = None) -> None:
+    """Remove a managed tree without following links, optionally retaining named top-level packages."""
     try:
         value = path.lstat()
     except FileNotFoundError:
@@ -1545,8 +1546,10 @@ def _remove_snapshot_staging(path: Path) -> None:
     except OSError as exc:
         raise RuntimeError(f"Cannot inspect built-in Skill staging path: {path}") from exc
     for name in children:
-        _remove_snapshot_staging(path / name)
-    path.rmdir()
+        if keep is None or name not in keep:
+            _remove_snapshot_staging(path / name)
+    if keep is None:
+        path.rmdir()
 
 
 def publish_builtin_skills(
@@ -1593,6 +1596,10 @@ def publish_builtin_skills(
                 if os.path.lexists(backup) and not os.path.lexists(destination):
                     os.rename(backup, destination)
                 raise
+            # Only after the swap: rollback needs the whole previous catalog, but
+            # a fallback reader must not rediscover a retired built-in.
+            shipped = {e.relative for e in entries if e.is_directory and "/" not in e.relative}
+            _remove_snapshot_staging(backup, keep=shipped)
         finally:
             if os.path.lexists(staging):
                 _remove_snapshot_staging(staging)
