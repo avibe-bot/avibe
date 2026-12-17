@@ -14,14 +14,14 @@ Before you dispatch or continue work, pick the model, reasoning effort, and spee
 - `vibe agent models <agent>` lists the models and efforts an Agent can use, and which of them have a fast tier.
 - `vibe session models --session-id <id>` shows a Session's current model, effort, and speed, and exactly what it can switch to. This is the menu the user sees in the Web.
 
-Choose from these lists. A Vibey or OpenCode Agent runs every family its list shows. A Claude Code Agent runs only Claude, a Codex Agent only GPT, and an Antigravity Agent only Gemini (Gemini 4 Neon or Hydrogen; no Claude models). If the family that fits is not configured, use the closest one and tell the user when it matters.
+Choose from these lists. A Vibey or OpenCode Agent runs every family its list shows. A Claude Code Agent runs only Claude, a Codex Agent only GPT; on Antigravity use Gemini 4, not its Claude models. If the family that fits is not configured, use the closest one and tell the user when it matters.
 
 ## 2. Match the work to a family
 Judge by family, not version; a family keeps its character across releases. These profiles come from the Avibe team's daily use.
 
 - **Claude**: product thinking, frontend and UI, prompts and copy, anything the user reads or touches. Less rigorous than GPT when every case must be checked.
 - **GPT**: stiff on product, UI, and prose, but the most rigorous: backend logic, security, step-by-step work that must not skip a case.
-- **Gemini**: the owner's findings: frontend and UI, native work, docs, tests, and read-only investigations; its quota is ample.
+- **Gemini**: the owner's findings: frontend and UI, hard native work, docs, tests, and read-only investigations; its quota is ample.
 - **Other families** (Grok, open models): no recorded experience yet. Try one on a bounded task next to a choice you know before relying on it.
 
 When a job mixes both kinds, split it: the user-facing part to Claude, the rigorous backend part to GPT. Within a family, the larger tier suits ambiguous or high-stakes work; the smaller, faster tier suits well-specified, mechanical, or high-volume work.
