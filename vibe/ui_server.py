@@ -6488,10 +6488,13 @@ def vault_agent_binding_post():
 def vault_settings_get():
     from vibe import api
 
+    context, session_binding = _vault_owner_session_binding()
     try:
-        return jsonify(api.get_vault_settings())
+        resp = jsonify(api.get_vault_settings(user_context=context, owner_session_ok=session_binding is not None))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
     except ValueError as exc:
-        return _vault_error_response(exc)
+        return _vault_no_store_error(exc)
 
 
 @app.route("/api/vault/settings", methods=["PATCH"])
@@ -6571,6 +6574,27 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
             return _vault_error_response(exc)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/passkey/reset", include_in_schema=False)
+async def vault_passkey_reset_post(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            # The request adapter also reports None for an unparsed non-JSON body.
+            if request.has_body and not is_json_content_type(request.headers.get("content-type", "")):
+                raise api.VaultApiError("Expected JSON", code="invalid_request", message_key="vault.policy.invalid_request")
+            return jsonify(await asyncio.to_thread(api.reset_vault_passkey, request.json, user_context=context))
+        except ValueError as exc:
+            return _vault_error_response(exc)
+
+    response = await _dispatch_native_ui_request(starlette_request, handler)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/vault/secrets/{name}/signing-policy/challenge", include_in_schema=False)
