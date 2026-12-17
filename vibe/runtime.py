@@ -31,7 +31,7 @@ from typing import Callable, NamedTuple
 import psutil
 
 from config import paths
-from config.atomic_io import open_snapshot, replace_snapshot, write_atomic
+from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
 from config.v2_config import V2Config
 from core import device_channel_release
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
@@ -358,7 +358,7 @@ def read_json(path):
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(read_snapshot(path, encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         # Status files are best-effort: a partially written or corrupted
         # payload should not break write_status() or read_status().
@@ -2022,15 +2022,15 @@ class _RuntimePidRecord:
     @classmethod
     def _read_locked(cls, path: Path) -> "_RuntimePidRecord | None":
         try:
-            with path.open(encoding="utf-8") as stream:
-                pid = int(stream.read().strip())
+            with open_snapshot(path) as stream:
+                pid = int(stream.read().decode("utf-8").strip())
                 stamp = _pid_stamp(os.fstat(stream.fileno()))
         except (OSError, ValueError):
             return None
         if pid <= 0:
             return None
         try:
-            identities = json.loads(path.with_suffix(".pid.json").read_text(encoding="utf-8"))
+            identities = json.loads(read_snapshot(path.with_suffix(".pid.json"), encoding="utf-8"))
         except FileNotFoundError:
             identities = []  # Released numeric-only record.
         except (OSError, ValueError) as exc:
@@ -2253,7 +2253,7 @@ def _stop_runtime_pid(
 
 def _read_pid_file(pid_path: Path) -> int | None:
     try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
     return pid if pid > 0 else None
@@ -2288,7 +2288,7 @@ def service_pid_recorded(pid: int) -> bool:
     if not pid_path.exists():
         return False
     try:
-        recorded_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        recorded_pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
     except (OSError, ValueError):
         return False
     return recorded_pid == pid and pid_alive(pid) and service_lock_held_by(pid)
@@ -3024,7 +3024,7 @@ def _resolve_service_pid(
         existing_pid = 0
         if pid_path.exists():
             try:
-                existing_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                existing_pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
             except Exception:
                 existing_pid = 0
             if existing_pid and pid_alive(existing_pid):

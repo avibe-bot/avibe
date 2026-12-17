@@ -24,6 +24,10 @@ from config.atomic_io import read_snapshot, write_atomic
 from config.v2_config import V2Config, update_config_fields
 
 
+_OLD_RUNTIME_PID = 4_194_305
+_NEW_RUNTIME_PID = 4_194_307
+
+
 def _consume(path: Path, consumer: str):
     if consumer == "config":
         config = V2Config.load(path)
@@ -32,6 +36,38 @@ def _consume(path: Path, consumer: str):
         from vibe.upgrade import prerelease_updates_enabled
 
         return prerelease_updates_enabled()
+    if consumer == "service_pid_recorded":
+        from vibe import runtime
+
+        return runtime.service_pid_recorded(_OLD_RUNTIME_PID)
+    if consumer == "read_pid_file":
+        from vibe import runtime
+
+        return runtime._read_pid_file(path)
+    if consumer == "restart_pid":
+        from vibe import restart_supervisor
+
+        return restart_supervisor._read_recorded_pid()
+    if consumer == "restart_ui_pid":
+        from vibe import restart_supervisor
+
+        return restart_supervisor._read_recorded_ui_pid()
+    if consumer == "ui_pid_live":
+        from vibe import ui_server
+
+        return ui_server._runtime_pid_file_points_to_live_process(path)
+    if consumer == "cli_ui_pid_live":
+        from vibe import cli
+
+        return cli._pid_file_points_to_live_process(path)
+    if consumer == "install_generations":
+        from vibe import install_generations
+
+        return sorted(str(item) for item in install_generations._runtime_paths())
+    if consumer == "runtime_json":
+        from vibe import runtime
+
+        return runtime.read_json(path)
     if consumer == "ordinary":
         return path.read_bytes()
     if consumer == "snapshot":
@@ -44,14 +80,17 @@ def _held_consumer(path_text: str, consumer: str, ready, release, result) -> Non
     os.environ["AVIBE_HOME"] = str(path.parent.parent)
     identity = path.stat()
     original_open = io.open
+    paused = False
 
     def pause_after_open(*args, **kwargs):
+        nonlocal paused
         handle = original_open(*args, **kwargs)
         actual = os.fstat(handle.fileno())
-        if (actual.st_dev, actual.st_ino) == (identity.st_dev, identity.st_ino) and handle.readable():
+        if not paused and (actual.st_dev, actual.st_ino) == (identity.st_dev, identity.st_ino) and handle.readable():
             # Intercept only scheduling, AFTER the real consumer selected and
             # acquired its real OS handle. This also catches the pre-fix
             # Path.read_bytes/read_text, so the regression fails on old code.
+            paused = True
             ready.put("open")
             if not release.wait(30):
                 handle.close()
@@ -253,3 +292,133 @@ def test_consent_rejection_after_fsync_keeps_external_snapshot(config_path, monk
         write_atomic(config_path, "proposed", before_replace=reject)
     assert config_path.read_bytes() == b"external"
     assert not list(config_path.parent.glob(".config.json.*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("consumer", "role", "expected_old"),
+    [
+        ("service_pid_recorded", "service", False),
+        ("read_pid_file", "service", _OLD_RUNTIME_PID),
+        ("restart_pid", "service", _OLD_RUNTIME_PID),
+        ("restart_ui_pid", "ui", _OLD_RUNTIME_PID),
+        ("ui_pid_live", "ui", False),
+        ("cli_ui_pid_live", "ui", False),
+        ("install_generations", "service", []),
+    ],
+)
+def test_runtime_pid_publication_allows_held_readers(tmp_path, monkeypatch, consumer, role, expected_old):
+    """Runtime PID readers must not obstruct _write_runtime_pid replacement on Windows."""
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    pid_path = paths.get_runtime_pid_path() if role == "service" else paths.get_runtime_ui_pid_path()
+    runtime._write_runtime_pid(pid_path, _OLD_RUNTIME_PID)
+
+    with _holding(pid_path, consumer) as result:
+        runtime._write_runtime_pid(pid_path, _NEW_RUNTIME_PID)
+        assert runtime._read_pid_file(pid_path) == _NEW_RUNTIME_PID
+        assert not pid_path.with_suffix(".pid.next").exists()
+    assert result == [("ok", expected_old)]
+
+
+def test_runtime_json_publication_allows_held_reader(tmp_path, monkeypatch):
+    """runtime.read_json must not obstruct runtime.write_json replacement on Windows."""
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    status_path = paths.get_runtime_status_path()
+    initial = {"state": "starting", "service_pid": _OLD_RUNTIME_PID}
+    updated = {"state": "running", "service_pid": _NEW_RUNTIME_PID}
+    runtime.write_json(status_path, initial)
+
+    with _holding(status_path, "runtime_json") as result:
+        runtime.write_json(status_path, updated)
+        assert runtime.read_json(status_path) == updated
+    assert result == [("ok", initial)]
+
+
+def _call_lifecycle_items_isolated(cli, runtime):
+    with patch.object(runtime, "resolve_service_owner_pid", return_value=None), patch.object(
+        runtime, "service_lock_holder_pid", return_value=None,
+    ):
+        return cli._service_lifecycle_items(detect_extra_processes=False)
+
+
+def test_cooperating_runtime_pid_and_json_readers_use_open_snapshot(tmp_path, monkeypatch):
+    """Every cooperating PID/JSON reader opens through config.atomic_io.open_snapshot."""
+    from config import atomic_io
+    from vibe import cli, install_generations, restart_supervisor, runtime, ui_server
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    pid_path = paths.get_runtime_pid_path()
+    ui_pid_path = paths.get_runtime_ui_pid_path()
+    status_path = paths.get_runtime_status_path()
+    restart_path = runtime.get_restart_status_path()
+    pending_path = paths.get_runtime_dir() / "pending_restart.json"
+    installer_marker = tmp_path / "gen" / install_generations.INSTALLER_PID
+
+    runtime._write_runtime_pid(pid_path, _OLD_RUNTIME_PID)
+    runtime._write_runtime_pid(ui_pid_path, _OLD_RUNTIME_PID)
+    runtime.write_json(status_path, {"state": "running", "service_pid": _OLD_RUNTIME_PID})
+    runtime.write_json(restart_path, {"state": "succeeded", "job_id": "job-1"})
+    runtime.write_json(pending_path, {"restart_job_id": "job-2"})
+    write_atomic(installer_marker, str(_OLD_RUNTIME_PID))
+
+    opened: list[Path] = []
+    real_open = atomic_io.open_snapshot
+
+    def record_open(path: Path):
+        opened.append(Path(path))
+        return real_open(path)
+
+    with patch.object(atomic_io, "open_snapshot", side_effect=record_open), patch.object(
+        runtime, "open_snapshot", side_effect=record_open,
+    ):
+        cases = [
+            ("service_pid_recorded", lambda: runtime.service_pid_recorded(_OLD_RUNTIME_PID), {pid_path}),
+            ("_read_pid_file", lambda: runtime._read_pid_file(pid_path), {pid_path}),
+            (
+                "_RuntimePidRecord.read",
+                lambda: runtime._RuntimePidRecord.read(pid_path),
+                {pid_path, pid_path.with_suffix(".pid.json")},
+            ),
+            ("read_json", lambda: runtime.read_json(status_path), {status_path}),
+            ("restart_supervisor._read_recorded_pid", restart_supervisor._read_recorded_pid, {pid_path}),
+            ("restart_supervisor._read_recorded_ui_pid", restart_supervisor._read_recorded_ui_pid, {ui_pid_path}),
+            (
+                "ui_server._runtime_pid_file_points_to_live_process",
+                lambda: ui_server._runtime_pid_file_points_to_live_process(ui_pid_path),
+                {ui_pid_path},
+            ),
+            (
+                "cli._service_lifecycle_items",
+                lambda: _call_lifecycle_items_isolated(cli, runtime),
+                {pid_path, status_path},
+            ),
+            (
+                "cli._pid_file_points_to_live_process",
+                lambda: cli._pid_file_points_to_live_process(ui_pid_path),
+                {ui_pid_path},
+            ),
+            ("install_generations._runtime_paths", install_generations._runtime_paths, {pid_path, ui_pid_path, status_path}),
+            ("install_generations._restart_is_unsettled", install_generations._restart_is_unsettled, {restart_path, pending_path}),
+            ("install_generations._installer_is_live", lambda: install_generations._installer_is_live(installer_marker.parent), {installer_marker}),
+        ]
+        for label, call, expected in cases:
+            opened.clear()
+            call()
+            assert expected.issubset(set(opened)), (label, expected, opened)
+
+        # _resolve_service_pid's direct pid_path read when the recorded PID is alive.
+        opened.clear()
+        with patch.object(runtime, "pid_alive", return_value=True), patch.object(
+            runtime, "_pid_mismatches_service", return_value=False,
+        ), patch.object(runtime, "service_pid_recorded", return_value=True):
+            assert runtime._resolve_service_pid(
+                wait_for_ready=False,
+                initial_ready_timeout=0,
+                launcher=None,
+                start_info=None,
+            ) == _OLD_RUNTIME_PID
+        assert pid_path in opened

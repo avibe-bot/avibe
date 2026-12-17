@@ -1983,7 +1983,7 @@ def _service_lifecycle_items(*, language: str = "en", detect_extra_processes: bo
     pid_path = paths.get_runtime_pid_path()
     recorded_pid: int | None = None
     try:
-        recorded_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        recorded_pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
     except (OSError, ValueError):
         recorded_pid = None
 
@@ -13518,7 +13518,7 @@ def _pid_file_points_to_live_process(pid_path: Path) -> bool:
             runtime.extra_service_process_pids()
         )
     try:
-        raw_pid = pid_path.read_text(encoding="utf-8").strip()
+        raw_pid = read_snapshot(pid_path, encoding="utf-8").strip()
         pid = int(raw_pid)
     except (OSError, ValueError):
         return False

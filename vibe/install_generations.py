@@ -25,7 +25,7 @@ except ImportError:  # Python 3.10; already a project dependency.
     import tomli as tomllib
 
 from config import paths
-from config.atomic_io import write_atomic
+from config.atomic_io import read_snapshot, write_atomic
 
 logger = logging.getLogger(__name__)
 INSTALLER_PID = ".avibe-installing"
@@ -166,7 +166,7 @@ def finish_install_generation(candidate: Path) -> None:
 def _installer_is_live(generation: Path) -> bool:
     marker = generation / INSTALLER_PID
     try:
-        pid = int(marker.read_text(encoding="utf-8-sig").strip())
+        pid = int(read_snapshot(marker, encoding="utf-8-sig").strip())
         created = marker.stat().st_mtime
     except FileNotFoundError:
         # Released shell installers encoded their own $$ before staging.
@@ -202,14 +202,14 @@ def _runtime_paths() -> set[Path]:
     pids: set[int] = set()
     for pid_path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()):
         try:
-            pid = int(pid_path.read_text(encoding="utf-8").strip())
+            pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
         except FileNotFoundError:
             continue
         if pid <= 0:
             raise ValueError("invalid official runtime PID")
         pids.add(pid)
     try:
-        status = json.loads(paths.get_runtime_status_path().read_text(encoding="utf-8"))
+        status = json.loads(read_snapshot(paths.get_runtime_status_path(), encoding="utf-8"))
     except FileNotFoundError:
         status = {}
     if not isinstance(status, dict):
@@ -266,7 +266,7 @@ def _restart_is_unsettled() -> bool:
 
     path = upgrade.runtime_mod.get_restart_status_path()
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_snapshot(path, encoding="utf-8"))
     except FileNotFoundError:
         return False
     if not isinstance(payload, dict):
@@ -280,7 +280,7 @@ def _restart_is_unsettled() -> bool:
     if state is not upgrade.RestartState.SUCCEEDED:
         return False
     try:
-        followup = json.loads((paths.get_runtime_dir() / "pending_restart.json").read_text(encoding="utf-8"))
+        followup = json.loads(read_snapshot(paths.get_runtime_dir() / "pending_restart.json", encoding="utf-8"))
     except FileNotFoundError:
         return False
     if not isinstance(followup, dict):

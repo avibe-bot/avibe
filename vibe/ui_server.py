@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 )
 
 from config import paths
+from config.atomic_io import read_snapshot
 from config.v2_config import CONFIG_LOCK, V2Config
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
@@ -543,7 +544,7 @@ def _runtime_pid_file_points_to_live_process(pid_path: Path) -> bool:
     from vibe import runtime
 
     try:
-        raw_pid = pid_path.read_text(encoding="utf-8").strip()
+        raw_pid = read_snapshot(pid_path, encoding="utf-8").strip()
         pid = int(raw_pid)
     except (OSError, ValueError):
         return False
