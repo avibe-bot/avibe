@@ -1337,6 +1337,75 @@ async def test_steering_preparation_failure_preserves_a_definitively_unwritten_b
     assert all(_row(engine, row["id"])["state"] == "accepted" for row in queued)
 
 
+@pytest.mark.anyio
+async def test_recovery_leaves_a_live_steer_in_preparation_alone(managers):
+    """MESSAGE-DELIVERY-202: the adapter cannot see a steer still preparing its input."""
+    manager, _, engine, _, _ = managers
+    turn_id, _ = await _activate(manager)
+    preparing, resume = asyncio.Event(), asyncio.Event()
+
+    async def prepare(rows):
+        preparing.set()
+        await resume.wait()
+
+    manager._steer_input_metadata = prepare
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    manager._reconcile_steer_attempt = AsyncMock(return_value=steer_result(SteerOutcome.NOT_ACTIVE, reason="no_live_call"))
+    dispatch = asyncio.create_task(manager.deliver(
+        DeliveryRequest(session_id="ses_fsm", priority="p1", content="another detail"), context=_context(),
+    ))
+    try:
+        await asyncio.wait_for(preparing.wait(), timeout=5)
+        [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+        assert observation.delivery_state == "steering"
+        manager._steer.assert_not_awaited()
+        assert not await manager.recover_runtime_delivery_observation(observation)
+        assert not await manager._recover_steer_attempts("ses_fsm")
+        manager._reconcile_steer_attempt.assert_not_awaited()
+        assert _row(engine, observation.delivery_id)["state"] == "steering"
+    finally:
+        resume.set()
+        result = await dispatch
+    manager._steer.assert_awaited_once()
+    assert result.state == "accepted" and result.turn_id == turn_id
+    assert _row(engine, result.delivery_id)["message_id"] == result.delivery_id
+
+
+@pytest.mark.anyio
+async def test_recovery_does_not_rotate_a_start_before_projection(managers):
+    manager, _, engine, _, _ = managers
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def launch(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+
+    manager._run = launch
+    dispatch = asyncio.create_task(manager.deliver(
+        DeliveryRequest(session_id="ses_fsm", priority="p3", content="start"), context=_context(),
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+        assert observation.turn_state == "starting"
+        await asyncio.wait_for(manager.recover_durable_delivery_state("ses_fsm"), timeout=2)
+        with engine.connect() as conn:
+            turn = delivery_store.get_turn(conn, observation.turn_id)
+        assert turn["start_attempt_id"] == observation.start_attempt_id
+        assert turn["start_receipt_outcome"] is None
+        assert not await asyncio.wait_for(manager.recover_runtime_delivery_observation(observation), timeout=2)
+        # A deferred native binding is positive evidence even while launch is live.
+        manager._active_identity = lambda _backend, _session, logical: (logical, "native-deferred")
+        await manager.recover_durable_delivery_state("ses_fsm")
+        with engine.connect() as conn:
+            turn = delivery_store.get_turn(conn, observation.turn_id)
+        assert turn["state"] == "active" and turn["native_turn_id"] == "native-deferred"
+        assert _row(engine, turn["initial_delivery_id"])["state"] == "accepted"
+    finally:
+        resume.set()
+        await dispatch
+
+
 def test_persisted_start_attempt_reaches_dispatch_context(managers) -> None:
     manager, _other, engine, _engine_b, _starts = managers
     captured: dict[str, object] = {}
