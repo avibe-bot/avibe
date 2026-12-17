@@ -1195,6 +1195,7 @@ class ModelHubRuntimeRouter:
         process_scope: Optional[str],
         turn_id: Optional[str],
         listed_only: bool = False,
+        reasoning_effort: str | None = None,
     ) -> ModelHubError:
         view = None
         if listed_only:
@@ -1206,6 +1207,7 @@ class ModelHubRuntimeRouter:
             backend=backend,
             model_id=requested_model,
             config=view,
+            reasoning_effort=reasoning_effort,
         )
         turn_outcome = self.service._produce_no_candidate_terminal_outcome(
             config=projection_config,
@@ -1351,6 +1353,7 @@ class ModelHubRuntimeRouter:
     def _describe_launch(
         self, config: ModelHubConfig, backend: BackendName, requested_model: str,
         resolution: ModelHubTurnResolution,
+        reasoning_effort: str | None = None,
     ) -> ModelHubLaunch:
         """Route facts only, shared by production activation and read-only diagnostics."""
         source = resolution.source
@@ -1363,6 +1366,11 @@ class ModelHubRuntimeRouter:
             max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
         # Capability read only: the resolver already chose this exact Source and transport member.
         levels = route_metadata(resolution).get("family_efforts") if hub else None
+        if (levels and source.kind == "api_key" and requested_model == resolution.target_model
+                and reasoning_effort and reasoning_effort not in levels):
+            # A real bare endpoint can carry an unmatched native effort. Do
+            # not drop a saved choice just because no sibling encodes it.
+            levels = [*levels, reasoning_effort]
         return ModelHubLaunch(
             backend=backend, channel="hub" if hub else "native_cli",
             requested_model=requested_model, target_model=resolution.target_model,
@@ -1386,7 +1394,7 @@ class ModelHubRuntimeRouter:
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
 
-    async def describe_vibey_request(self, requested_model: str) -> ModelHubLaunch:
+    async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
 
         The inert address and token are explicit unbound placeholders for wire preparation, not credentials.
@@ -1396,10 +1404,10 @@ class ModelHubRuntimeRouter:
         if config.agents["vibey"].mode != "hub" or self.turn_gateway is None:
             raise ModelHubError("mapping_target_unavailable", status=409)
         requested_model = str(requested_model or "").strip()
-        config, resolution = await self._resolve_turn(config, "vibey", requested_model)
+        config, resolution = await self._resolve_turn(config, "vibey", requested_model, reasoning_effort=reasoning_effort)
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
-        description = self._describe_launch(config, "vibey", requested_model, resolution)
+        description = self._describe_launch(config, "vibey", requested_model, resolution, reasoning_effort)
         frozen = await asyncio.to_thread(
             self.service.freeze_turn_hosted_tools, config,
             primary_source_id=resolution.source.id, primary_model_id=resolution.target_model,
@@ -1454,11 +1462,12 @@ class ModelHubRuntimeRouter:
                 requested_model=requested_model,
                 process_scope=process_scope,
                 turn_id=turn_id,
+                reasoning_effort=reasoning_effort,
             )
 
         target_model = resolution.target_model
         source = resolution.source
-        description = self._describe_launch(config, backend, requested_model, resolution)
+        description = self._describe_launch(config, backend, requested_model, resolution, reasoning_effort)
         self._last_supply_state[(backend, requested_model)] = ("ok", None)
         if source.supply_channel == "native_cli":
             if self.service.revocations.list():
@@ -1536,7 +1545,9 @@ class ModelHubRuntimeRouter:
                 # The executor endpoint runs only what the turn froze.
                 hosted_tools=frozen,
                 speed=normalized_speed(speed),
-                routing_effort=reasoning_effort,
+                # Codex and OpenCode use request-scoped handles and the
+                # effort on each request, not a process-wide selection.
+                routing_effort=reasoning_effort if backend in {"vibey", "claude"} else None,
             )
             if self.turn_gateway is None:
                 prefix = await self._source_prefix(source.id)

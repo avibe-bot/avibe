@@ -8175,7 +8175,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig | None = None,
         refused_source_ids: frozenset[str] = frozenset(),
         unsupported_hops: frozenset[tuple[str, str]] = frozenset(),
-        request: Mapping[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         """Inspect the complete effective chain used by the next turn.
 
@@ -8193,7 +8193,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 config,
                 backend,
             ),
-            reasoning_effort=_routing_effort(request),
+            reasoning_effort=reasoning_effort,
             excluded_runnable_sources=refused_source_ids,
             excluded_runnable_hops=unsupported_hops,
             live_recovery=self.recovery_annotations(config),
@@ -9171,7 +9171,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if supply_channel is not None:
                 projection_config, projection_resolution = self._inspect_terminal_chain(
                     backend=cast(BackendName, backend),
-                    model_id=model_id, request=request,
+                    model_id=model_id, reasoning_effort=_routing_effort(request),
                 )
             # A request that attempted in an earlier walk exhausted those attempts.
             attempted = recovery_request is not None and recovery_request.attempt_count > 0
@@ -9656,7 +9656,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
         final_config, final_resolution = self._inspect_terminal_chain(
             backend=cast(BackendName, backend), model_id=model_id,
-            request=request, refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
+            reasoning_effort=_routing_effort(request),
+            refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
         )
         if only_refusals and failed_reason == "model_unavailable" and not any(not hop.runnable for hop in final_resolution.inspected_hops):
             assert last_upstream_failure is not None

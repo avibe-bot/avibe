@@ -1500,7 +1500,9 @@ class VibeyAgent(BaseAgent):
         model = request.subagent_model or request.vibe_agent_model
         if not model:
             raise ValueError("request_preview_model_unset")
-        launch = await self.controller.model_hub_runtime.describe_vibey_request(model)
+        launch = await self.controller.model_hub_runtime.describe_vibey_request(
+            model, reasoning_effort=request.subagent_reasoning_effort or request.vibe_agent_reasoning_effort,
+        )
         selected = budgeted(selection_from_hop(launch.to_hop_resolution()))
 
         async def no_resolve() -> ModelSelection:

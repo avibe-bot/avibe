@@ -155,7 +155,7 @@ class NativeGateway:
         async with service._mutation_lock, adapter._routing_lock:
             if not supervisor.native_route_current(route):
                 return NativeRefusal.STALE_ROUTE
-            source = self._source(config, launch.requested_model, route, launch.source_identity)
+            source = self._source(config, launch.requested_model, route, launch.source_identity, token=token)
             if isinstance(source, NativeRefusal):
                 return source
             if self._live(token, turn) is None:
@@ -220,7 +220,7 @@ class NativeGateway:
             return NativeRefusal.REVOCATION_READ
         return NativeRefusal.REVOCATION_PENDING if pending else config
 
-    def _source(self, config, requested, route, identity, generation=None) -> ModelHubSourceConfig | NativeRefusal:
+    def _source(self, config, requested, route, identity, generation=None, *, token) -> ModelHubSourceConfig | NativeRefusal:
         # Loop only: combine the fresh file snapshot with current, loop-owned recovery state.
         service = self.gateway.service
         if isinstance(config, NativeRefusal):
@@ -232,8 +232,10 @@ class NativeGateway:
         recovery = service.recovery.annotations(config)
         if service.recovery.owns_claim(route.source, generation) and route.source in recovery:
             recovery[route.source] = replace(recovery[route.source], in_flight=False)
+        prepared = self.gateway.correlation.prepared_gateway_route(backend="vibey", token=token)
         plan = resolve_model_hub_turn(
-            config, "vibey", requested, now=service.now(), supply_channel="hub", live_recovery=recovery
+            config, "vibey", requested, now=service.now(), supply_channel="hub", live_recovery=recovery,
+            reasoning_effort=prepared.routing_effort if prepared else None,
         )
         hop = next(iter(plan.candidate_hops), None)
         if hop is None or hop.source is None:
@@ -410,7 +412,7 @@ class NativeGateway:
                     or not adapter.supervisor.native_route_current(route)
                 ):
                     raise NotSent
-                source = self._source(config, grant.requested, route, grant.identity, gen)
+                source = self._source(config, grant.requested, route, grant.identity, gen, token=token)
                 if not isinstance(source, ModelHubSourceConfig):
                     raise NotSent
                 if search:

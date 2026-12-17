@@ -9,6 +9,7 @@ from config.v2_config import ModelHubBackendModelConfig, ModelHubRouteConfig, Mo
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.request import ModelHubRequest
 from tests.test_model_hub_l3 import _outcome, _service, _source
+from core.handlers.model_hub.service import ModelHubError
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from modules.agents.vibey.models import registry_providers
@@ -135,12 +136,54 @@ async def test_official_bare_unchanged_and_fallback_uses_exact_member(hub):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol", ["google", "openai_chat", "openai_responses"])
+async def test_preview_and_launch_check_the_selected_tier_not_a_healthy_default(hub):
+    svc, _ = hub(relay("moon-low", "moon-high", protocol="openai_chat"), saved=["moon"])
+    gateway = ModelHubTurnGateway(svc)
+    try:
+        router = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)
+        preview = await router.describe_vibey_request("moon", reasoning_effort="low")
+        assert preview.target_model == "moon-low"
+        with pytest.raises(ModelHubError) as error:
+            await router.resolve("vibey", "moon", reasoning_effort="xhigh")
+        assert error.value.supply_state == "interrupted"
+    finally:
+        await gateway.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+async def test_native_backend_launch_resolves_effort_before_normalizing_and_preserves_handle(hub, backend):
+    first = relay("moon-medium", "moon-low", protocol="openai_chat")
+    second = relay("moon-high", "moon-xhigh", sid="src_other001", protocol="openai_chat")
+    svc, _ = hub(first, second)
+    agent = svc.store.load().agents[backend]
+    agent.models = [ModelHubBackendModelConfig(id="moon", origin="provider")]
+    agent.sources.order = [first.id, second.id]
+    gateway = ModelHubTurnGateway(svc)
+    try:
+        router = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)
+        launch = await router.resolve(backend, "moon", reasoning_effort="high", process_scope="test", turn_id="turn_one")
+        assert (launch.source_id, launch.target_model, launch.reasoning_efforts) == (second.id, "moon-high", ("high", "xhigh"))
+        route = gateway.correlation.prepared_gateway_route(
+            backend=backend, token=launch.gateway_token, request_metadata=launch.gateway_request_metadata,
+        )
+        assert route.resolved_model_id == "moon-high"
+        assert route.routing_effort == ("high" if backend == "claude" else None)
+    finally:
+        await gateway.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("protocol", "effort"), [
+    ("google", "xhigh"), ("openai_chat", "xhigh"), ("openai_responses", "xhigh"), ("openai_chat", "minimal"),
+])
 async def test_vibey_launch_and_gateway_keep_selection_before_wire_normalization(
-    hub, tmp_path, monkeypatch, engine, session, protocol,
+    hub, tmp_path, monkeypatch, engine, session, protocol, effort,
 ):
     monkeypatch.setattr(system_secrets, "live_sealing_enabled", lambda: False)
     src = relay(*(f"{BASE}-{level}" for level in LEVELS), protocol=protocol)
+    if effort == "minimal":
+        src.models.append(replace(src.models[0], id=BASE))
     svc, _ = hub(src, saved=[BASE])
     captured = []
 
@@ -156,7 +199,7 @@ async def test_vibey_launch_and_gateway_keep_selection_before_wire_normalization
             harness.controller.model_hub_runtime = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)
             request = harness.request("hello")
             request.vibe_agent_model = BASE
-            request.vibe_agent_reasoning_effort = "xhigh"
+            request.vibe_agent_reasoning_effort = effort
             await harness.agent.handle_message(request)
             assert captured, harness.controller.terminals
             [(path, body)] = captured
@@ -166,7 +209,8 @@ async def test_vibey_launch_and_gateway_keep_selection_before_wire_normalization
                 assert path.endswith(f"/{BASE}-xhigh:streamGenerateContent")
                 assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "high"
             else:
-                assert body["model"] == f"{prefix}/{BASE}-xhigh"
-                assert (body["reasoning_effort"] if protocol == "openai_chat" else body["reasoning"]["effort"]) == "xhigh"
+                target = BASE if effort == "minimal" else BASE + "-xhigh"
+                assert body["model"] == f"{prefix}/{target}"
+                assert (body["reasoning_effort"] if protocol == "openai_chat" else body["reasoning"]["effort"]) == effort
     finally:
         await gateway.close()
