@@ -243,6 +243,62 @@ describe('VaultSettingsDialog passkey reset flow', () => {
     expect(screen.getByText('Set up · Protecting 5 items')).toBeTruthy();
     expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.reset })).toBeNull();
   });
+
+  it('clears resetting when dialog closes while reset is pending and fails, so reopening allows retry', async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    const firstReset = new Promise((_, reject) => {
+      rejectFirst = reject;
+    });
+    api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_EMPTY));
+    api.resetVaultPasskey
+      .mockReturnValueOnce(firstReset)
+      .mockResolvedValueOnce({ ok: true, reset: true, passkey: PASSKEY_NONE });
+
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({
+      lng: 'en',
+      fallbackLng: false,
+      resources: { en: { translation: en } },
+      interpolation: { escapeValue: false },
+    });
+    const onOpenChange = vi.fn();
+    const view = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog open onOpenChange={onOpenChange} />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.reset }));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.resetDialog.confirm }));
+    expect(api.resetVaultPasskey).toHaveBeenCalledTimes(1);
+
+    // Close while mounted (as LazyDialogSlot does), then let the in-flight request fail.
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog open={false} onOpenChange={onOpenChange} />
+      </I18nextProvider>,
+    );
+    rejectFirst(new Error('network down'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Reopen and retry: Reset button must be enabled and succeed.
+    view.rerender(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog open onOpenChange={onOpenChange} />
+      </I18nextProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.reset }));
+    const confirm = screen.getByRole('button', { name: en.vaults.settings.passkey.resetDialog.confirm }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
+
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(api.resetVaultPasskey).toHaveBeenCalledTimes(2);
+      expect(vault.clearAfterPasskeyReset).toHaveBeenCalledOnce();
+    });
+    expect(await screen.findByText(en.vaults.settings.passkey.resetBadge)).toBeTruthy();
+  });
 });
 
 describe('VaultSettingsDialog lost passkey flow', () => {

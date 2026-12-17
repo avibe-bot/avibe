@@ -67,6 +67,7 @@ const sessionVault: {
 // commit, a discovered or discarded root), `lockEpoch` when the lock mirror changes.
 let rootEpoch = 0;
 let lockEpoch = 0;
+let passkeyResetEpoch = 0;
 
 // The root whose key this tab's sandbox client may hold (it set up or unlocked under it). The
 // sandbox answers `status` unlocked for any root while it holds a key, so a different root must
@@ -259,6 +260,7 @@ function applyPasskeyResetState(): void {
   if (rootEpoch === prevRootEpoch) rootEpoch += 1;
   vaultLockExpiresAt = null;
   lockEpoch += 1;
+  passkeyResetEpoch += 1;
   sessionVault.status = 'needs-setup';
   void getActiveVaultSandboxClient()?.lock().catch(() => undefined);
   dropSandboxClient();
@@ -365,10 +367,10 @@ type Discovery = { outcome: 'applied' | 'superseded' } | { outcome: 'failed'; er
  * Ask the server which root is durable and the sandbox whether it is unlocked, then apply both, unless
  * this tab learned something newer about the root meanwhile (then the answer is dropped: it is older).
  */
-async function discoverVaultRoot(api: DiscoveryApi): Promise<Discovery> {
+async function discoverVaultRoot(api: DiscoveryApi, opts?: { cache?: boolean }): Promise<Discovery> {
   const rootAt = rootEpoch;
   try {
-    const res = await api.getVaultVmk();
+    const res = opts ? await api.getVaultVmk(opts) : await api.getVaultVmk();
     if (!res?.ok) throw new Error('vmk-discovery-failed');
     await getVaultSandboxClient();
     // A sandbox client now exists for this tab (even while locked); make sure the cross-tab lock
@@ -494,8 +496,13 @@ export async function setupVaultDurably(
     notifyVaultLockChange();
     return { ok: false, code: 'setup_incomplete' };
   }
+  const resetAt = passkeyResetEpoch;
   const committed = await api.completeVaultSetup({ wrap_meta: wrapMeta, authz_factor_registration: registration })
     .catch(() => ({ ok: false as const, code: 'network_error' }));
+  if (passkeyResetEpoch !== resetAt) {
+    await discoverVaultRoot(api, { cache: false });
+    return { ok: false, code: 'vault_passkey_reset' };
+  }
   // Whether this tab still holds exactly the setup it posted (an explicit discard may have dropped it).
   // (The exact tuple it posted, not merely the same root: the registration must be that one too.)
   const stillPosted = sessionVault.durableSetupPending
@@ -550,6 +557,7 @@ export function useProtectedVault() {
   const [error, setError] = useState<string | null>(null);
   // Only this hook's newest refresh settles its own status and error.
   const latestRefresh = useRef(0);
+  const lastResetEpoch = useRef(passkeyResetEpoch);
 
   useEffect(() => {
     // Initialize the cross-tab lock channel as soon as any vault UI mounts, so this tab receives
@@ -557,6 +565,12 @@ export function useProtectedVault() {
     // approve, sign, and seal all acquire the client directly, not only refresh()). Idempotent.
     getVaultLockChannel();
     return subscribeVaultLock(() => {
+      if (passkeyResetEpoch !== lastResetEpoch.current) {
+        lastResetEpoch.current = passkeyResetEpoch;
+        setStatus(vaultStatusNow());
+        setError(null);
+        return;
+      }
       setStatus((prev) => (prev === 'checking' || prev === 'error' ? prev : vaultStatusNow()));
     });
   }, []);
@@ -606,7 +620,11 @@ export function useProtectedVault() {
     assertVaultEntryAvailable();
     const wrapMeta = sessionVault.wrapMeta;
     if (!wrapMeta) throw new Error('vault-not-setup');
+    const rootAt = rootEpoch;
     const result = await (await getVaultSandboxClient()).unlock({ wrapMeta });
+    if (rootEpoch !== rootAt || !sameRoot(sessionVault.wrapMeta, wrapMeta)) {
+      throw new VaultSandboxError('sandbox_reset', 'The protected vault changed while unlocking', true);
+    }
     commitUnlocked(result.wrapMeta || wrapMeta, false, result.expiresAt);
     setStatus('unlocked');
     setError(null);
@@ -628,6 +646,9 @@ export function useProtectedVault() {
       assertDurableSetupReady();
       const wrapMeta = sessionVault.wrapMeta;
       if (!wrapMeta) throw new Error('vault-locked');
+      const rootAt = rootEpoch;
+      const freshSetupAt = sessionVault.freshSetup;
+      const registrationAt = sessionVault.authzFactorRegistration;
       const sandbox = await getVaultSandboxClient();
       let sealed: VaultSandboxSealResult;
       if (kind === 'static') {
@@ -645,10 +666,18 @@ export function useProtectedVault() {
         // boundary; the parent receives only ciphertext + public key/addresses (protocol v2 §7.2).
         sealed = await sandbox.seal({ name, kind: 'keypair', ...(curve ? { curve } : {}), wrapMeta });
       }
+      if (
+        rootEpoch !== rootAt
+        || !sameRoot(sessionVault.wrapMeta, wrapMeta)
+        || sessionVault.freshSetup !== freshSetupAt
+        || (freshSetupAt && sessionVault.authzFactorRegistration !== registrationAt)
+      ) {
+        throw new VaultSandboxError('sandbox_reset', 'The protected vault changed while sealing', true);
+      }
       return {
         ...sealed,
-        authzFactorRegistration: sessionVault.freshSetup
-          ? (sessionVault.authzFactorRegistration ?? undefined)
+        authzFactorRegistration: freshSetupAt
+          ? (registrationAt ?? undefined)
           : undefined,
       };
     },

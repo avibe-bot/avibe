@@ -304,4 +304,69 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
     expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt })).toBeTruthy();
   });
+
+  it('clears resetting when dialog closes while reset is pending and fails, so reopening allows retry', async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    const firstReset = new Promise((_, reject) => {
+      rejectFirst = reject;
+    });
+    const clearAfterPasskeyReset = vi.fn();
+    const { resetVaultPasskey } = await renderLocked(
+      { configured: true, protected_count: 0, can_reset: true, reset_blocked_reason: null, is_owner: true, legacy: false },
+      clearAfterPasskeyReset,
+    );
+    resetVaultPasskey
+      .mockReturnValueOnce(firstReset)
+      .mockResolvedValueOnce({
+        ok: true,
+        reset: true,
+        passkey: { configured: false, protected_count: 0, can_reset: false, reset_blocked_reason: null, is_owner: true, legacy: false },
+      });
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction }));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.resetDialog.confirm }));
+    expect(resetVaultPasskey).toHaveBeenCalledTimes(1);
+
+    // Close via close button while reset is in flight, then reject the pending request.
+    fireEvent.click(screen.getByRole('button', { name: en.common.close }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    rejectFirst(new Error('network down'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Reopen and retry: confirm button must not be stuck disabled.
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction }));
+    const confirm = screen.getByRole('button', { name: en.vaults.settings.passkey.resetDialog.confirm }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(false);
+
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(resetVaultPasskey).toHaveBeenCalledTimes(2);
+      expect(clearAfterPasskeyReset).toHaveBeenCalledOnce();
+    });
+  });
+
+  it('clears stale lostPasskey on reopen so a failed reload shows the error alert instead of old status', async () => {
+    const { getVaultSettings } = await renderLocked({
+      configured: true,
+      protected_count: 2,
+      can_reset: false,
+      reset_blocked_reason: 'protected_items_exist',
+      is_owner: true,
+      legacy: false,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+    expect(await screen.findByText('2 Protected items can only be opened with this passkey.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    getVaultSettings.mockRejectedValueOnce(new Error('settings unavailable'));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+
+    expect((await screen.findByRole('alert')).textContent).toBe('settings unavailable');
+    expect(screen.queryByText('2 Protected items can only be opened with this passkey.')).toBeNull();
+  });
 });

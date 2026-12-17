@@ -77,6 +77,13 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   // value displayed, and a slow response can't overwrite a newer one.
   const saveInFlightRef = useRef(false);
   const openRef = useLatestRef(open);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const applyLoadedSettings = useCallback(
     (res: Awaited<ReturnType<typeof api.getVaultSettings>>, { silent }: { silent: boolean }) => {
@@ -218,7 +225,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : null;
       if (shouldRefreshPasskeyAfterResetError(code)) void refreshSettingsSilently();
     } finally {
-      if (openRef.current) setResetting(false);
+      if (mountedRef.current) setResetting(false);
     }
   };
 

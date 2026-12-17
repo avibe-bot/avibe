@@ -80,6 +80,13 @@ export const VaultProtectedUnlock: React.FC<{
   const [resetting, setResetting] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
   const lostOpenRef = useLatestRef(lostOpen);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const handoff = useVaultPasskeyHandoff();
   const prfFallback = useVaultPasskeyPrfFallback();
 
@@ -118,7 +125,10 @@ export const VaultProtectedUnlock: React.FC<{
     setLostLoadError(null);
     setResetError(null);
     if (nextOpen) {
+      setLostPasskey(null);
       void loadLostPasskey({ silent: false });
+    } else {
+      setLostLoading(false);
     }
   };
 
@@ -142,7 +152,7 @@ export const VaultProtectedUnlock: React.FC<{
       const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : null;
       if (shouldRefreshPasskeyAfterResetError(code)) void loadLostPasskey({ silent: true });
     } finally {
-      if (lostOpenRef.current) setResetting(false);
+      if (mountedRef.current) setResetting(false);
     }
   };
 
