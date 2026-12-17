@@ -60,6 +60,7 @@ TURN_OWNER_STATES = ("starting", "active")
 POSSIBLY_WRITTEN_DELIVERY_STATES = frozenset({"accepted", "steering", "reconciling_steer"})
 UNWRITTEN_STEER_STATES = frozenset({"queued", "pending_steer"})
 STEER_UNCONFIRMED = "steer_unconfirmed"
+START_UNCONFIRMED = "start_unconfirmed"
 FAILURE_RETRY_HISTORY_KIND = "backend_failure_retry"
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 # This entry sits inside the private resource_user_context envelope. Only the
@@ -566,7 +567,7 @@ def _ordering_sql(*, include_claimable: bool, pinned: bool) -> TextualSelect:
     wanted = f"state IN ({states})"
     if include_claimable:
         claimable = ", ".join(f"'{state}'" for state in CLAIMABLE_QUEUE_STATES)
-        wanted += f" OR (priority = 'p3' AND state IN ({claimable}))"
+        wanted += f" OR (priority IN ('p1', 'p3') AND state IN ({claimable}))"
     columns = ", ".join(column.name for column in message_deliveries.c)
     hint = f" INDEXED BY {_FIFO_INDEX}" if pinned else ""
     return text(
@@ -617,21 +618,59 @@ def _ordering_rows(conn: Connection, session_id: str, *, include_claimable: bool
     return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=False), params)
 
 
+def person_input(conn: Connection, row: dict[str, Any]) -> bool:
+    # Some older run-owned submissions have user-shaped snapshots. Canceling
+    # that run must not turn its input into work for the person.
+    snapshot = _json_object(row.get("snapshot_json"))
+    return (
+        snapshot.get("source") == "user" and snapshot.get("author") == "user"
+        and not agent_run_ids_for_delivery(conn, row)
+    )
+
+
+def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
+    from storage.agent_session_rows import is_bot_session
+
+    return person_input(conn, row) and (
+        admitted_by_policy_reason(row, "bot_conversation") or is_bot_session(conn, row["session_id"])
+    )
+
+
+def _next_segment_rows(
+    conn: Connection, session_id: str, *, head_only: bool, include_claimable: bool = True,
+) -> list[dict[str, Any]]:
+    """One priority at a time, FIFO within it. Never pass an unresolved write.
+
+    A person's Bot steer reserves the next slot even if the target ends
+    before the receipt lands. Queued P3 work must not steal that slot.
+    """
+    urgent, ordinary = [], []
+    with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
+        for candidate in rows.mappings():
+            row = dict(candidate)
+            if row["state"] != "queued":
+                if not urgent and (not ordinary or (row["priority"] == "p1" and _person_to_bot(conn, row))):
+                    return [row]
+                break
+            if row["priority"] == "p1":
+                if can_start_carried_batch(conn, session_id, [row]):
+                    if head_only:
+                        return [row]
+                    urgent.append(row)
+            elif not urgent and not (head_only and ordinary) and can_start_carried_batch(conn, session_id, [row]):
+                ordinary.append(row)
+    return urgent or ordinary
+
+
 def ordering_head(
     conn: Connection,
     session_id: str,
     *,
     include_claimable: bool = True,
 ) -> dict[str, Any] | None:
-    """Oldest runnable queued row or unresolved ordering fence."""
-    # The index streams live work in FIFO order. Skip parked inputs, but never
-    # skip a fence. Close the cursor even when returning the first row.
-    with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
-        for candidate in rows.mappings():
-            row = dict(candidate)
-            if row["state"] != "queued" or can_start_carried_batch(conn, session_id, [row]):
-                return row
-    return None
+    """Next runnable queued row or unresolved ordering fence."""
+    rows = _next_segment_rows(conn, session_id, head_only=True, include_claimable=include_claimable)
+    return rows[0] if rows else None
 
 
 def claimable_fifo_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
@@ -642,24 +681,19 @@ def claimable_fifo_head(conn: Connection, session_id: str) -> dict[str, Any] | N
 def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, Any]]:
     """Queued prefix before the first unresolved ordering fence."""
 
-    with _ordering_rows(conn, session_id) as rows:
-        prefix: list[dict[str, Any]] = []
-        for row in rows.mappings():
-            current = dict(row)
-            if current["state"] != "queued":
-                break
-            if can_start_carried_batch(conn, session_id, [current]):
-                prefix.append(delivery_payload(current))
-    return prefix
+    rows = _next_segment_rows(conn, session_id, head_only=False)
+    return [delivery_payload(row) for row in rows if row["state"] == "queued"]
 
 
-def _unconfirmed_steer_payload(row: dict[str, Any]) -> dict[str, Any] | None:
-    """Only the final steer receipt exposes a retired input. Dismissal supersedes it."""
+def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Only a final unconfirmed receipt exposes a retired input. Dismissal supersedes it."""
     if row["state"] != "retired":
         return None
     events = _history(row["delivery_history_json"])["events"]
     last = events[-1] if events else None
-    if not isinstance(last, dict) or last.get("kind") != "steer" or last.get("outcome") != STEER_UNCONFIRMED:
+    if not isinstance(last, dict) or (last.get("kind"), last.get("outcome")) not in (
+        ("steer", STEER_UNCONFIRMED), ("start", START_UNCONFIRMED),
+    ):
         return None
     payload = delivery_payload(row)
     return {**payload, "unconfirmed": True} if payload["source"] == "user" else None
@@ -667,7 +701,7 @@ def _unconfirmed_steer_payload(row: dict[str, Any]) -> dict[str, Any] | None:
 
 def dismiss_unconfirmed_steer(conn: Connection, row: dict[str, Any]) -> bool:
     """Hide the authorized queue item without deleting its snapshot or reopening it."""
-    if _unconfirmed_steer_payload(row) is None:
+    if _unconfirmed_input_payload(row) is None:
         return False
     return cas_delivery(
         conn, row["id"], expected_version=row["version"], expected_states=("retired",),
@@ -686,15 +720,15 @@ def list_queued(
         query = query.where(
             c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
             or_(c.state != "retired", and_(
-                c.delivery_history_json.contains(STEER_UNCONFIRMED),
+                or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED)),
                 func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
             )),
         ).order_by(c.state == "retired")
     else:
         query = query.where(c.state == "queued")
     result = []
-    for row in conn.execute(query.order_by(c.submitted_at, c.id)).mappings():
-        payload = _unconfirmed_steer_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
+    for row in conn.execute(query.order_by(c.priority != "p1", c.submitted_at, c.id)).mappings():
+        payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
     return result
@@ -932,7 +966,7 @@ def list_queued_page(conn: Connection, session_id: str, *, page_request: Any) ->
         select(message_deliveries)
         .where(message_deliveries.c.session_id == session_id)
         .where(message_deliveries.c.state == "queued")
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
+        .order_by(message_deliveries.c.priority != "p1", message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(page_request.limit + 1)
         .offset(page_request.offset)
     )
@@ -1189,6 +1223,11 @@ def cas_delivery(
     if current is None or int(current["version"]) != expected_version:
         return None
     next_values = dict(values)
+    # All fallback paths (including a replaced target or retired generation)
+    # converge here. A failed steer changes readiness, not a person's Bot priority.
+    if (values.get("state") == "queued" and values.get("priority") == "p3"
+            and current["priority"] == "p1" and _person_to_bot(conn, current)):
+        next_values["priority"] = "p1"
     if history_event is not None:
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),

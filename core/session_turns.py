@@ -4417,9 +4417,8 @@ class SessionTurnManager:
                                 str(tx_delivery["id"]),
                                 expected_version=int(tx_delivery["version"]),
                                 expected_states=(str(tx_delivery["state"]),),
-                                # An input a held admission fence (a reset or restore point)
-                                # turned into P3 was reserved as P1: it queues as P3, which
-                                # is the only priority the queue drains.
+                                # A held admission fence queues the input; the store
+                                # preserves a person's Bot priority across fallback.
                                 values={
                                     "state": "queued",
                                     **({"priority": "p3"} if tx_delivery["priority"] != "p3" else {}),
@@ -6267,17 +6266,19 @@ class SessionTurnManager:
                             settled_by="explicit_stop",
                             evidence_kind="replacement_superseded_by_stop",
                         )
-                        retired = self._record_definitive_delivery_attempt(
+                        preserve = delivery_store.person_input(conn, successor_delivery)
+                        released = self._record_definitive_delivery_attempt(
                             conn,
                             successor_delivery_id,
                             expected_version=int(successor_delivery["version"]),
                             expected_states=("interrupt_waiting",),
                             outcome="not_written",
-                            next_state="retired",
-                            user_canceled=True,
+                            next_state="queued" if preserve else "retired",
+                            next_priority="p1" if preserve else None,
+                            user_canceled=not preserve,
                             receipt={"kind": "replacement_superseded_by_stop"},
                         )
-                        if not terminalized.get("changed") or retired is None:
+                        if not terminalized.get("changed") or released is None:
                             raise RuntimeError("replacement supersession lost")
                         superseded = delivery_store.cas_turn(
                             conn,
@@ -8241,7 +8242,13 @@ class SessionTurnManager:
                                 user_canceled=settled_by in (SETTLED_BY_STOPPED, SETTLED_BY_BACKEND_DISABLED),
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
-                                outcome="backend_refresh_failed",
+                                # A possibly written start is unsafe to replay, but
+                                # Stop must leave the person's input visible.
+                                outcome=(
+                                    delivery_store.START_UNCONFIRMED
+                                    if settled_by == SETTLED_BY_STOPPED and delivery_store.person_input(conn, initial)
+                                    else "backend_refresh_failed"
+                                ),
                                 next_state="retired",
                                 receipt={"kind": evidence_kind, **(evidence or {})},
                             )
@@ -8323,7 +8330,10 @@ class SessionTurnManager:
                                 # Batch membership does not transfer one input's
                                 # exhausted retry budget to newer inputs.
                                 receipt["requires_explicit_retry"] = True
-                            retire_unwritten = str(initial["id"]) in forced_retire_ids
+                            # Stop ends the Turn, not a person's unwritten input.
+                            # Keep the batch's immediate successor wake below.
+                            stopped_person = settled_by == SETTLED_BY_STOPPED and delivery_store.person_input(conn, initial)
+                            retire_unwritten = str(initial["id"]) in forced_retire_ids and not stopped_person
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
                                 self._fail_unaccepted_reports(conn, initial, reason)
@@ -8373,7 +8383,7 @@ class SessionTurnManager:
                                     else "not_written"
                                 ),
                                 next_state=next_state,
-                                next_priority="p3",
+                                next_priority="p1" if stopped_person else "p3",
                                 receipt=receipt,
                             )
                             if definitive is None:
@@ -8415,7 +8425,9 @@ class SessionTurnManager:
                         # the input and uncertainty without making either replayable.
                         for row in delivery_store.unresolved_deliveries(conn, session_id):
                             if (row["current_target_turn_id"] == turn_id
-                                    and row["state"] in {"steering", "reconciling_steer"}):
+                                    and row["state"] in {"steering", "reconciling_steer"}
+                                    and row.get("current_receipt_outcome") != "accepted"
+                                    and not self._steer_is_live(session_id, row["current_attempt_id"])):
                                 if self._record_definitive_delivery_attempt(
                                     conn, row["id"], expected_version=row["version"],
                                     expected_states=(row["state"],),
@@ -10515,7 +10527,7 @@ class SessionTurnManager:
                     delivery_store.live_turn_predicate(),
                 )
             )
-            head_id = (
+            queued_head = (
                 select(delivery_rows.c.id)
                 .where(
                     delivery_rows.c.session_id == queued_sessions.c.session_id,
@@ -10524,7 +10536,12 @@ class SessionTurnManager:
                 .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
                 .limit(1)
                 .correlate(queued_sessions)
-                .scalar_subquery()
+            )
+            # Both probes stream from the Session/state FIFO index. Don't
+            # sort all waiting work or observe a P3 the claim will reject.
+            head_id = func.coalesce(
+                queued_head.where(delivery_rows.c.priority == "p1").scalar_subquery(),
+                queued_head.scalar_subquery(),
             )
             open_query = (
                 select(
@@ -11176,7 +11193,7 @@ class SessionTurnManager:
             return True
         if delivery["state"] in {"steering", "reconciling_steer"}:
             attempt_id = str(delivery.get("current_attempt_id") or "")
-            if not attempt_id or attempt_id in self._dispatching_steers:
+            if not attempt_id or self._steer_is_live(observation.session_id, attempt_id):
                 return False
             if (
                 delivery["state"] == "reconciling_steer"
@@ -11656,6 +11673,12 @@ class SessionTurnManager:
                 service._wake_runtime_work(RuntimeWorkLane.RUN_CALLBACKS, RuntimeWorkLane.FAILURE_NOTICES)
         return changed
 
+    def _steer_is_live(self, session_id: str, attempt_id: str) -> bool:
+        admission = self._inflight_admissions.get(session_id)
+        return attempt_id in self._dispatching_steers or (
+            admission is not None and admission.steer_attempt_id == attempt_id
+        )
+
     async def _recover_steer_attempts(
         self,
         session_id: str | None,
@@ -11685,12 +11708,10 @@ class SessionTurnManager:
                 expected_native_id = str(
                     attempt.get("current_expected_native_turn_id") or ""
                 )
-                admission = self._inflight_admissions.get(str(attempt["session_id"]))
                 if (
                     not attempt_id
                     or attempt_id in seen_attempt_ids
-                    or attempt_id in self._dispatching_steers
-                    or (admission is not None and admission.steer_attempt_id == attempt_id)
+                    or self._steer_is_live(str(attempt["session_id"]), attempt_id)
                     or not attempt_target
                     or (target_turn_id is not None and attempt_target != target_turn_id)
                 ):
@@ -12075,10 +12096,9 @@ class SessionTurnManager:
                     )
 
         for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
+            if self._start_is_live(target_session, turn_id, attempt_id):
+                continue  # a late restart pass can overlap a new live owner
             if backend == "vibey" and not is_outage_trial:
-                projected = self.in_flight.get(target_session)
-                if projected is not None and projected.logical_turn_id == turn_id and not projected.task.done():
-                    continue  # already rerunning in this process
                 # Vibey continues its own work: a steer the dead run accepted joins the
                 # Turn first; only a Turn that no longer qualifies takes the notice below.
                 recovered.extend(

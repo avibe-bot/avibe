@@ -1141,7 +1141,9 @@ async def test_cancel_settles_unaccepted_starting_owner_when_runtime_is_gone(
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == "stopped"
     assert turn["terminal_evidence_kind"] == "runtime_gone"
-    assert delivery["state"] == "retired"
+    # A controller without a runtime cannot hydrate the successor. The
+    # person's original input must still be visible after that failed start.
+    assert delivery["state"] == "queued"
     assert session["agent_status"] != "running"
 
 
@@ -1212,6 +1214,11 @@ async def test_cancel_abandons_unknown_start_without_replaying(
     assert turn["terminal_evidence_kind"] == "runtime_gone"
     assert delivery["state"] == "retired"
     assert successors == []
+    with engine.begin() as conn:
+        [notice] = delivery_store.list_queued(conn, "ses-unknown", include_steering=True)
+        assert notice["id"] == "delivery-unknown" and notice["unconfirmed"]
+        assert delivery_store.dismiss_unconfirmed_steer(conn, delivery)
+        assert not delivery_store.list_queued(conn, "ses-unknown", include_steering=True)
 
 
 def _held_for_explicit_retry(conn, delivery_id: str) -> None:

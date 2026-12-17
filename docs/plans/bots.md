@@ -173,10 +173,11 @@ own. A Session has none of these; a Bot has all three.
   that Turn to end; the conversation then says it has not reached the Bot yet,
   without calling it a queue. Messages from Agents and Bots (`--bot`, Harness
   input) use the same delivery policy as ordinary Session dispatches: steer by
-  default, queue only when requested. The existing shared P1 safeguards still
-  apply: a definitive refusal queues the undelivered input, an unknown receipt
-  is reconciled, and a target-Turn change before claim falls back to the queue.
-  No Bot-specific refusal or batching policy is added. A Bot may receive several
+  default, queue only when requested. A person's unwritten Bot input keeps
+  P1 and its original id across a refusal, target change, or prewrite Stop.
+  It starts the next Turn before queued Harness work. A missing receipt on
+  a live owner is unknown, never a rejection; a possibly written input is
+  not blindly replayed. A Bot may receive several
   senders' messages inside a Turn started for other work; Harness labels and
   reply-policy hints belong to each input, not to the Turn.
 - No hop limit between Bots (owner decision, 2026-11-01): Bots are meant to
