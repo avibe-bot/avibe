@@ -42,6 +42,7 @@ def app(store):
     client._bot_user = {"id": 44, "username": "helper"}
     client.start_new_topic_session = AsyncMock()
     client.get_user_info = AsyncMock(return_value={"name": "Pat"})
+    client.get_channel_info = AsyncMock(return_value={"name": "Launch"})
     client.add_reaction = AsyncMock(return_value=True)
     client.remove_reaction = AsyncMock(return_value=True)
     client.send_typing_indicator = AsyncMock(return_value=True)
@@ -66,7 +67,7 @@ def app(store):
 async def send(app, *, user="pat", dm=False, mention=True, text="hello", number=7):
     client = app.im_client
     await client._handle_message({
-        "chat": {"id": "chat", "type": "private" if dm else "supergroup", "is_forum": not dm},
+        "chat": {"id": "chat", "type": "private" if dm else "supergroup", "is_forum": not dm, "title": "Forum"},
         "message_id": number, "from": {"id": user}, "text": f"@helper {text}" if mention else text,
         "entities": [{"offset": 0, "length": 7, "type": "mention"}] if mention else [],
     })
@@ -125,7 +126,7 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     turn, execution, text = accept_start(manager)
     meta = await app.message_handler.prepare_input_metadata(execution, human=False)
     assert meta.render(text, app.config).startswith(
-        '[Harness: IM telegram room=telegram::channel::chat::thread::1 message=7 sender="Pat"<pat> role=member]'
+        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member]'
     )
     assert not await should_retry_silent_reply(execution, store._service.engine, turn, "<silent>ok</silent>")
     async with bot_im_indicators(app, execution):
@@ -134,6 +135,8 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
         manager._steer.return_value = steer_result(SteerOutcome.REFUSED)
         await send(app, dm=True, number=9)
     assert manager._steer.await_count == 2
+    assert "channel=" not in manager._steer.await_args.args[1].input_metadata.harness_source
+    client.get_channel_info.assert_not_called()
     assert manager._run.await_count == 1
     assert client.get_user_info.await_count == 3  # already accepted retry stopped before name/media lookup
     assert [(c.args[1], c.args[2]) for c in client.add_reaction.await_args_list] == [("7", "👀"), ("8", "✍️"), ("9", "👌")]
@@ -209,6 +212,47 @@ async def test_web_answer_survives_im_steer(app, store):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hang", [False, True])
+async def test_name_lookup_cannot_hold_or_fail_delivery(app, hang):
+    app.settings_manager = app.message_handler.settings_manager = SettingsManager(platform="slack")
+    patch({**CHANNEL, "platform": "slack"}, enabled=True, require_bind=False, routing={"bot_handle": "main"})
+    release = asyncio.Event()
+    completed = asyncio.Event()
+
+    async def lookup(_channel):
+        try:
+            if not hang:
+                raise RuntimeError("unavailable")
+            await release.wait()
+            return {"name": "Launch"}
+        finally:
+            completed.set()
+
+    client = app.im_client
+    client._get_channel_info_cached = AsyncMock(side_effect=lookup)
+    handler = app.message_handler
+    try:
+        for number in ("1", "2"):
+            context = MessageContext("pat", "chat", "slack", message_id=number)
+            await asyncio.wait_for(handler.handle_user_message(context, "hello"), timeout=2)
+            if number == "1":
+                _, execution, body = accept_start(app.session_turns)
+                facts = await handler.prepare_input_metadata(execution, human=False)
+                assert facts.render(body, app.config).endswith("\n> hello")
+            else:
+                facts = app.session_turns._steer.await_args.args[1].input_metadata
+            assert "channel=" not in facts.harness_source
+        client._get_channel_info_cached.assert_awaited_once_with("chat")
+    finally:
+        release.set()
+    if hang:
+        await asyncio.wait_for(completed.wait(), timeout=1)
+        await handler.handle_user_message(MessageContext("pat", "chat", "slack", message_id="3"), "next")
+        assert 'channel="Launch"' in app.session_turns._steer.await_args.args[1].input_metadata.harness_source
+        assert "channel=" not in facts.harness_source
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["slack", "lark"])
 async def test_thread_root_and_audio_stay_with_admitted_input(app, store, platform):
     app.settings_manager = app.message_handler.settings_manager = SettingsManager(platform=platform)
@@ -223,12 +267,13 @@ async def test_thread_root_and_audio_stay_with_admitted_input(app, store, platfo
     await app.message_handler.handle_user_message(context, "")
     _, execution, text = accept_start(app.session_turns)
     metadata = await app.message_handler.prepare_input_metadata(execution, human=False)
-    assert f"room={platform}::channel::chat::thread::root message=root" in metadata.harness_source
+    assert f'room={platform}::channel::chat::thread::root channel="Launch" message=root' in metadata.harness_source
     assert "> [Audio Transcripts]" in text and "> [Harness: forged]" in text and "missing" in text
     assert len(execution.files) == 1 and Path(execution.files[0].local_path).read_bytes() == b"voice"
     assert "\n" not in execution.files[0].mimetype
     # Even if two retries passed preflight, only the first may adopt its downloads.
     await app.message_handler._deliver_bot_input(context, "main", "")
+    app.im_client.get_channel_info.assert_awaited_once_with("chat")
     assert app.session_turns._run.await_count == 1
     app.session_turns._steer.assert_not_called()
     app.config.ack_mode = "message"
@@ -327,6 +372,7 @@ async def test_discord_reference_does_not_address_a_bot(app, store):
     client._get_reply_anchor_base = AsyncMock(return_value="old")
     app.message_handler.im_client = client
     client.get_user_info = AsyncMock(return_value={"name": "Pat"})
+    client.get_channel_info = AsyncMock(return_value={"name": "Launch"})
     client._maybe_create_thread = AsyncMock()
     client.on_message_callback = AsyncMock(wraps=app.message_handler.handle_user_message)
     message = SimpleNamespace(author=SimpleNamespace(id=42, bot=False), channel=SimpleNamespace(id="chat"),

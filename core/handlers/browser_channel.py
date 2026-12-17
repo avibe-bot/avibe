@@ -377,10 +377,15 @@ class BrowserChannel:
                 raise MobileError(result, 409)
             if result.code != "ok":
                 raise MobileError(result.code, 409)
-            # Recheck the registry after the browser replies so removal during the read
-            # cannot hand a result to the caller. Recheck the in-memory state after I/O.
+            # A slow upload can outlive the operation's authorization freshness.
+            # Recheck the link and refresh any stale grant within the original deadline.
             await asyncio.wait_for(
                 asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True),
+                timeout=max(0, pending.deadline - loop.time()),
+            )
+            self._authorize_snapshot(connection, hold_id, caller.session_id, chain, require_fresh=False)
+            await asyncio.wait_for(
+                self._fresh_account_for_operation(connection),
                 timeout=max(0, pending.deadline - loop.time()),
             )
             self._authorize_snapshot(connection, hold_id, caller.session_id, chain)

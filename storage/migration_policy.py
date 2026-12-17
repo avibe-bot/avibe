@@ -17,6 +17,8 @@ from typing import Literal
 from alembic.operations import ops
 import sqlalchemy as sa
 
+from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
+
 CompatibilityClass = Literal["additive", "breaking"]
 _CLASS_FIELD = "MIGRATION_COMPATIBILITY"
 _MISSING = object()
@@ -55,7 +57,7 @@ _METADATA_FIELDS = {
     "COMPATIBILITY_EPOCH",
 }
 _OPERATION_KWARGS = {
-    "create_index": {"schema", "unique", "if_not_exists"},
+    "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
     "create_table": {"schema", "if_not_exists"},
     "add_column": {"schema"},
     "execute": set(),
@@ -418,6 +420,18 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
     if operation.schema is not None or type(operation.table_name) is not str or not operation.table_name:
         return False
     if isinstance(operation, ops.CreateIndexOp):
+        # SQLite evaluates partial predicates on old writers' INSERT/UPDATE.
+        # Admit only 0121's exact, CASE-guarded JSON, never general SQL.
+        if "sqlite_where" in operation.kw:
+            predicate = operation.kw["sqlite_where"]
+            if not (
+                operation.table_name == "run_definitions"
+                and operation.index_name == UNRELEASED_JOB_WATCH_INDEX
+                and operation.columns == ["created_at", "id"]
+                and isinstance(predicate, sa.sql.elements.TextClause)
+                and predicate.text == UNRELEASED_JOB_WATCH_PREDICATE
+            ):
+                return False
         return (
             type(operation.index_name) is str
             and bool(operation.index_name)

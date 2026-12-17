@@ -474,11 +474,16 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    async def steer(self, input: AgentInput) -> bool:
+    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
-            self._steers.append(deepcopy(input))
+            # Reserve this slot before committing external admission. Neither
+            # draining nor closing can take the queue until we append.
+            queued = deepcopy(input)
+            if admit is not None and not await admit():
+                return False
+            self._steers.append(queued)
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
