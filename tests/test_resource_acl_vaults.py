@@ -17,7 +17,7 @@ from storage.models import (
     vault_secrets,
 )
 from storage.vault_crypto import Sealed
-from tests.vault_record_helpers import create_fixture_secret
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope
 from vibe import api, remote_access
 
 
@@ -764,12 +764,12 @@ def test_secret_management_follows_instance_manager_capability(vault, role):
             lambda: vault_service.update_secret_tags(conn, "MANAGED_KEY", ["test"], user_context=context),
             lambda: vault_service.update_secret_metadata(conn, "MANAGED_KEY", description="managed", user_context=context),
             lambda: vault_service.update_secret_field(conn, "MANAGED_KEY", "username", _sealed("user"), record="MANAGED_KEY.username", user_context=context),
-            lambda: vault_service.update_secret_field(conn, "MANAGED_KEY", "value", _sealed("default"), record="MANAGED_KEY", user_context=context),
+            lambda: vault_service.update_secret_field(conn, "MANAGED_KEY", "value", protected_envelope(_sealed("default")), record="MANAGED_KEY", user_context=context),
             lambda: vault_service.update_secret_metadata(conn, "MANAGED_KEY", default_field="password", user_context=context),
             lambda: vault_service.remove_secret_field(conn, "MANAGED_KEY", "username", user_context=context),
             lambda: vault_service.update_secret_classification(conn, "MANAGED_KEY", protection="protected", user_context=context),
             lambda: vault_service.store_pubkey_pin(conn, "MANAGED_KEY", {"fingerprint": "test-pin"}, user_context=context),
-            lambda: vault_service.rotate_secret(conn, "MANAGED_KEY", _sealed("rotated"), user_context=context),
+            lambda: vault_service.rotate_secret(conn, "MANAGED_KEY", protected_envelope(_sealed("rotated")), user_context=context),
             lambda: vault_service.delete_secret(conn, "MANAGED_KEY", user_context=context),
         )
         for operation in operations:

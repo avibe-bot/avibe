@@ -98,10 +98,14 @@ def test_three_taps_replace_only_root_and_cut_over_pending_protected_work(legacy
         if row["protection"] == "standard":
             assert row == prior
             continue
+        assert row.pop("updated_at") > prior.pop("updated_at")
         after_fields, prior_fields = json.loads(row.pop("fields") or "[]"), json.loads(prior.pop("fields") or "[]")
         for after, old in zip([row, *after_fields], [prior, *prior_fields], strict=True):
             wrap, original = json.loads(after.pop("wrap_meta")), json.loads(old.pop("wrap_meta"))
             assert wrap == {**original, **flow.replacement} and after == old
+            # The sandbox compares serialized roots in batch reads. In particular,
+            # a legacy root had no user handle before the record-specific keys.
+            assert list(wrap) == list(json.loads(envelope(flow.replacement)["wrap_meta"]))
     assert grants and rows(vault_grants) == grants and api.get_vault_settings()["settings"] == settings
     for row in rows(vault_requests):
         if row["id"] in ("ACCOUNT", "KEY", "batch"):
@@ -115,6 +119,37 @@ def test_three_taps_replace_only_root_and_cut_over_pending_protected_work(legacy
         "from_legacy": legacy, "expired_request_count": 3,
     }
     flow.post("commit", commit, 409)
+
+
+def test_cutover_rejects_stale_edit_tokens_and_old_root_even_with_fresh_tokens():
+    """A second unlocked browser can outlive the cutover and submit old-root ciphertext."""
+    flow = PasskeyChange()
+    old = Sealed(**envelope(flow.base))
+    token = rows(vault_secrets)[0]["updated_at"]
+    flow.post("commit", flow.stage(flow.authorize(flow.begin())))
+    current, = rows(vault_secrets)
+    fresh = current["updated_at"]
+    assert fresh != token
+    with api._vault_engine().begin() as conn:
+        with pytest.raises(vs.VaultAlreadyInitializedError):
+            vs.rotate_secret(conn, "ACCOUNT", old)
+        for field, record in (("value", "ACCOUNT"), ("other", "ACCOUNT.other")):
+            with pytest.raises(vs.VaultAlreadyInitializedError):
+                vs.update_secret_field(conn, "ACCOUNT", field, old, record=record)
+    good = envelope(flow.replacement)
+    for primary, extra in ((vars(old), good), (good, vars(old))):
+        values = [{"field": "value", "record": "ACCOUNT", "sealed": primary},
+                  {"field": "other", "record": "ACCOUNT.other", "sealed": extra}]
+        for version, code in ((token, "secret_conflict"), (fresh, "vault_already_initialized")):
+            rejected = flow.post("/api/vault/secrets/ACCOUNT/fields", {
+                "expected_updated_at": version, "values": values,
+            }, 409)
+            assert rejected["code"] == code
+    assert rows(vault_secrets) == [current]
+    assert flow.status()["can_change"]
+    with api._vault_engine().begin() as conn:
+        vs.update_secret_field(conn, "ACCOUNT", "other", Sealed(**good), record="ACCOUNT.other")
+    assert flow.status()["can_change"]
 
 
 def test_invalid_assertions_or_tag_do_not_burn_the_valid_proof():

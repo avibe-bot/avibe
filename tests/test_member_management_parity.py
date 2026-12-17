@@ -231,6 +231,11 @@ _RETAINED_OWNER_ROUTES = {
     # conversion stay Owner-only (Passkey holder only).
     ("POST", "/api/vault/setup"),
     ("POST", "/api/vault/passkey/reset"),
+    ("POST", "/api/vault/passkey/change/begin"),
+    ("POST", "/api/vault/passkey/change/authorize"),
+    ("POST", "/api/vault/passkey/change/stage"),
+    ("POST", "/api/vault/passkey/change/commit"),
+    ("POST", "/api/vault/passkey/change/cancel"),
     ("POST", "/api/vault/authz/factors/webauthn/options"),
     ("POST", "/api/vault/authz/factors/webauthn"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
@@ -342,7 +347,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 Member diagnostic report of a chat that opened away from its latest message (POST /api/ui/chat-open; numbers and names only).
     # + 1 Owner-only Vault Passkey reset.
     # + 2 session handover methods with linked-account and chat access checks.
-    assert len(endpoints) == 472
+    # + 5 Owner-only Vault Passkey change routes.
+    assert len(endpoints) == 477
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
@@ -450,6 +456,11 @@ def test_complete_registered_api_management_inventory():
     for method, path in (
         ("POST", "/api/vault/setup"),
         ("POST", "/api/vault/passkey/reset"),
+        ("POST", "/api/vault/passkey/change/begin"),
+        ("POST", "/api/vault/passkey/change/authorize"),
+        ("POST", "/api/vault/passkey/change/stage"),
+        ("POST", "/api/vault/passkey/change/commit"),
+        ("POST", "/api/vault/passkey/change/cancel"),
         ("POST", "/api/vault/authz/factors/webauthn/options"),
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),

@@ -2921,6 +2921,10 @@ def _vault_field_service_error(exc: Exception) -> VaultApiError:
 def _vault_secret_operation_error(exc: Exception) -> VaultApiError:
     from storage import vault_service
 
+    if isinstance(exc, vault_service.VaultAlreadyInitializedError):
+        return VaultApiError(str(exc), code="vault_already_initialized", status=409, message_key="vault.policy.setup_conflict")
+    if isinstance(exc, vault_service.SigningPolicyError):
+        return _vault_policy_api_error(exc)
     # These refusals apply to the whole temporary secret, not to field validation.
     if isinstance(exc, (vault_service.TemporarySecretImmutableError, vault_service.TemporarySecretDeliveryError)):
         return VaultApiError(str(exc), code=exc.code, status=409)

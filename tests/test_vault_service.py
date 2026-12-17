@@ -634,7 +634,7 @@ def test_field_write_cas_without_explicit_version_has_no_conflict_side_effects(v
         if not raced:
             raced = True
             with vault.begin() as winner:
-                vs.update_secret_field(winner, "LOGIN", "other", _sealed("winner"), record="LOGIN.other")
+                vs.update_secret_field(winner, "LOGIN", "other", protected_envelope(_sealed("winner")), record="LOGIN.other")
         return snapshot
 
     monkeypatch.setattr(vs, "_require_secret_resource_management", write_after_snapshot)
@@ -646,11 +646,11 @@ def test_field_write_cas_without_explicit_version_has_no_conflict_side_effects(v
             else:
                 field = {"add": "totp", "replace_default": "value", "replace_extra": "username"}[operation]
                 record = "LOGIN" if field == "value" else f"LOGIN.{field}"
-                vs.update_secret_field(conn, "LOGIN", field, _sealed("loser"), record=record, release_scopes=release_scopes)
+                vs.update_secret_field(conn, "LOGIN", field, protected_envelope(_sealed("loser")), record=record, release_scopes=release_scopes)
         assert vs.get_secret_meta(conn, "LOGIN")["fields"] == ["value", "username", "other"]
         assert vs.get_protected_envelope(conn, "LOGIN") == protected_envelope(_sealed("login"))
         assert vs.get_protected_envelope(conn, "LOGIN.username") == protected_envelope(_sealed("username"))
-        assert vs.get_protected_envelope(conn, "LOGIN.other") == _sealed("winner")
+        assert vs.get_protected_envelope(conn, "LOGIN.other") == protected_envelope(_sealed("winner"))
         # Only the winning write changed authorization and produced a field audit.
         assert vs.get_grant_created_by_request(conn, grant["request_id"])["status"] == "expired"
         assert vs.get_request(conn, pending["id"])["status"] == "expired"
@@ -683,7 +683,7 @@ def test_protected_field_write_rejects_rename_after_record_resolution(vault, mon
     release_scopes = []
     with vault.begin() as conn:
         with pytest.raises(vs.RecordMismatchError):
-            vs.update_secret_field(conn, "LOGIN", field, _sealed("loser"), record=record, release_scopes=release_scopes)
+            vs.update_secret_field(conn, "LOGIN", field, protected_envelope(_sealed("loser")), record=record, release_scopes=release_scopes)
         assert vs.get_protected_envelope(conn, "LOGIN") == protected_envelope(_sealed("login"))
         after = vs.get_secret_meta(conn, "LOGIN")
         assert after["updated_at"] == before["updated_at"]
@@ -926,7 +926,7 @@ def test_access_request_deduplicates_secret_members_and_exposes_field_metadata(v
         assert resolved["grant"]["member_snapshot"] == ["PROTECTED_LOGIN"]
         assert resolved["envelope"] == protected_envelope(_sealed("username"))
         scopes = []
-        vs.update_secret_field(conn, "PROTECTED_LOGIN", "username", _sealed("new"), record="PROTECTED_LOGIN.username", release_scopes=scopes)
+        vs.update_secret_field(conn, "PROTECTED_LOGIN", "username", protected_envelope(_sealed("new")), record="PROTECTED_LOGIN.username", release_scopes=scopes)
         assert vs.get_grant_created_by_request(conn, grant["request_id"])["status"] == "expired"
         assert scopes == [{"grant_id": grant["id"]}]
         next_grant = _grant_from_request(conn, vs.create_access_request(conn, "PROTECTED_LOGIN"))
@@ -1423,7 +1423,7 @@ def test_secret_delete_rotate_and_classification_changes_expire_covering_grants(
         grant_a = _grant_from_request(conn, vs.create_access_request(conn, "A_KEY"))
         grant_b = _grant_from_request(conn, vs.create_access_request(conn, "B_KEY"))
         grant_c = _grant_from_request(conn, vs.create_access_request(conn, "C_KEY"))
-        vs.rotate_secret(conn, "A_KEY", _sealed("rotated"))
+        vs.rotate_secret(conn, "A_KEY", protected_envelope(_sealed("rotated")))
         vs.delete_secret(conn, "B_KEY")
         vs.update_secret_classification(conn, "C_KEY", protection="standard")
         statuses = {
@@ -2059,7 +2059,7 @@ def test_selector_request_expires_when_member_rotates(vault):
     with vault.begin() as conn:
         req = vs.create_access_request(conn, source_selector={"tags": ["deploy"]})
         assert req["secret_name"] is None
-        expired = vs.rotate_secret(conn, "A_KEY", _sealed("rotated"))
+        expired = vs.rotate_secret(conn, "A_KEY", protected_envelope(_sealed("rotated")))
         row = conn.execute(select(vault_requests).where(vault_requests.c.id == req["id"])).mappings().one()
 
     assert expired["name"] == "A_KEY"

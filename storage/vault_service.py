@@ -7597,19 +7597,22 @@ def _rotate_protected_rows(conn: Connection, state: dict) -> int:
         meta = _parse_json_no_duplicate_keys(raw)
         if vault_policy.identity_hash(vault_setup.base_wrap_meta(meta)) != state["old_root_sha256"]:
             raise VaultPasskeyChangeError("root_mismatch")
-        meta.update(new_base)
-        result = json.dumps(meta, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        # Batch reads compare serialized roots. Pack the replacement in its own
+        # order, including any scope keys absent from the legacy root, before scheme.
+        packed = dict(new_base)
+        packed.update((key, value) for key, value in meta.items() if key in vault_setup.RECORD_FIELDS)
+        result = json.dumps(packed, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         vault_protected_hd.parse_wrap(result)  # A larger replacement must not strand a near-limit envelope.
         return result
 
     c = vault_secrets.c
     updated = 0
-    rows = conn.execute(select(c.id, c.name, c.kind, c.public_meta, c.wrap_meta, c.fields).where(
+    rows = conn.execute(select(c.id, c.name, c.kind, c.public_meta, c.wrap_meta, c.fields, c.updated_at).where(
         c.protection == "protected",
     )).mappings().all()
     for row in rows:
         extras = _extra_field_rows(dict(row), strict=True)
-        values = {"wrap_meta": splice(row["wrap_meta"])}
+        values = {"wrap_meta": splice(row["wrap_meta"]), "updated_at": _next_updated_at(row["updated_at"])}
         if extras:
             for field in extras:
                 field["wrap_meta"] = splice(field["wrap_meta"])
@@ -8749,6 +8752,9 @@ def rotate_secret(
     if not _envelope_allows_record_kind(sealed, "keypair" if row.get("kind") == "keypair" else "static"):
         raise InvalidRequestError("the replacement envelope kind does not match the existing secret")
     _extra_field_rows(row, strict=True)
+    if row["protection"] == "protected":
+        _reserve_vault_setup(conn)
+        _require_protected_current_root(conn, sealed.wrap_meta, [])
     public_meta = _public_meta(row.get("public_meta"))
     public_meta.pop("preview", None)
     _clear_generated_field(public_meta, _default_field_name(row))
@@ -8825,6 +8831,9 @@ def update_secret_field(
     _require_field_record(row, field_name, record)
     default_field = _default_field_name(row)
     extras = _extra_field_rows(row, strict=True)
+    if row["protection"] == "protected":
+        _reserve_vault_setup(conn)
+        _require_protected_current_root(conn, sealed.wrap_meta, [])
     extra_by_name = {str(item["name"]): item for item in extras}
     now = _next_updated_at(snapshot_updated_at)
     if field_name == default_field:
@@ -9017,7 +9026,14 @@ def update_secret_fields(
     # Start the SQLite outer writer before SAVEPOINT: legacy transaction mode
     # otherwise commits an outermost released savepoint independently of callers.
     # All validation and external sealing are already done; this lock is short.
-    conn.execute(vault_secrets.update().where(vault_secrets.c.id == row["id"]).values(updated_at=vault_secrets.c.updated_at))
+    if row["protection"] == "protected":
+        # The reservation fences root validation through the CAS. A cutover
+        # between the initial snapshot and this lock also invalidates updated_at.
+        _reserve_vault_setup(conn)
+        if values:
+            _require_protected_current_root(conn, updates.get("wrap_meta", row["wrap_meta"]), extras)
+    else:
+        conn.execute(vault_secrets.update().where(vault_secrets.c.id == row["id"]).values(updated_at=vault_secrets.c.updated_at))
     scopes: list[dict[str, str]] = []
     with conn.begin_nested():
         result = conn.execute(vault_secrets.update().where(
