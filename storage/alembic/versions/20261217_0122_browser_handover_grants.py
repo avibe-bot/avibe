@@ -29,6 +29,7 @@ def upgrade() -> None:
         sa.Column("root_turn_id", sa.String(), nullable=False),
         sa.Column("owner_turn_id", sa.String(), nullable=False),
         sa.Column("wait_started_at", sa.String(), nullable=True),
+        sa.Column("successors_json", sa.Text(), nullable=False, server_default="[]"),
         sa.Column("revision", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("ended_reason", sa.String(), nullable=True),
         sa.Column("ended_at", sa.Integer(), nullable=True),

@@ -383,6 +383,19 @@ class BrowserChannel:
             self._notify_grants_changed()
             return {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]}
 
+    async def chat_handovers(self, caller: CallerContext) -> list[dict]:
+        async with self._lock:
+            rows = await asyncio.to_thread(_chat_grants, caller)
+            return [
+                {"hold_id": row["id"], "online": self._chat_browser_online(row),
+                 "waiting_for_user": row["wait_started_at"] is not None}
+                for row in rows
+            ]
+
+    def _chat_browser_online(self, row) -> bool:
+        connection = self._by_device.get(row["device_id"])
+        return bool(connection and not connection.closed.is_set() and _match_grant(row, connection.admission))
+
     async def take_back_from_chat(self, caller: CallerContext, hold_id: str) -> None:
         async with self._lock:
             row = await _write(_end_chat_grant, caller, hold_id)
@@ -726,6 +739,12 @@ class BrowserChannel:
                 connection.wait = ReplyWait(hold_id, datetime.now(timezone.utc))
                 self._send(connection, {"type": "hold.waiting_for_user", "hold_id": hold_id})
 
+    async def register_continuation(self, caller: CallerContext, hold_id: str, occurrence_id: str) -> None:
+        async with self._lock:
+            if not self._receiving_turn_live(caller.session_id, _chain(caller)):
+                raise MobileError("active_turn_required", 409)
+            await _write(_register_continuation, caller, hold_id, occurrence_id)
+
     async def resume_reply(
         self, session_id: str, turn_id: str, *, role: str, delivery_ids: tuple[str, ...],
     ) -> None:
@@ -738,7 +757,13 @@ class BrowserChannel:
                     for row in resumed:
                         connection = self._by_device.get(row["device_id"])
                         if connection is not None and connection.verified_hold_id == row["id"]:
-                            self._send(connection, {"type": "hold.resumed", "hold_id": row["id"]})
+                            if row["ended_reason"]:
+                                self._clear_ended_grant(connection, row)
+                            elif connection.recovered_hold_id == row["id"]:
+                                self._send(connection, {"type": "hold.resumed", "hold_id": row["id"]})
+                            elif not connection.authority_paused:
+                                self._send_recovery(connection, "attached", row["id"], row)
+                                connection.recovered_hold_id = row["id"]
                     if resumed:
                         self._notify_grants_changed()
         async with self._lock:
@@ -780,10 +805,7 @@ class BrowserChannel:
                 for row in await _write(_finish_grants, caller.session_id, chain):
                     connection = self._by_device.get(row["device_id"])
                     if connection is not None and connection.retained_hold_id == row["id"]:
-                        _cancel_snapshot(connection, "hold_inactive")
-                        connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = None
-                        self._send(connection, {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]})
-                        connection.account_changed.set()
+                        self._clear_ended_grant(connection, row)
                     self._notify_grants_changed()
             for connection in self._by_device.values():
                 hold = connection.hold
@@ -806,6 +828,12 @@ class BrowserChannel:
                     del self._pending[key]
                 for request_id, connection_id in cancelled:
                     self._send_cancelled(connection_id, request_id)
+
+    def _clear_ended_grant(self, connection, row):
+        _cancel_snapshot(connection, "hold_inactive")
+        connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = None
+        self._send(connection, {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]})
+        connection.account_changed.set()
 
 
 def _read_grant(**identifier):
@@ -849,10 +877,22 @@ def _require_grant_subject(db, caller, row):
     owner, kind = _grant_authority(db, row)
     context = caller.resource_user_context or {}
     subject = context.get("sub") if caller.is_remote else owner
-    if subject != row["account_id"] or (kind == "organization" and (
-        context.get("sub"), context.get("vibe_instance_id"),
-    ) != (row["account_id"], row["instance_id"])):
+    if (subject != row["account_id"]
+            or (caller.is_remote and context.get("vibe_instance_id") != row["instance_id"])
+            or (kind == "organization" and not caller.is_remote)):
         raise MobileError("account_changed", 403)
+
+
+def _chat_grants(caller):
+    with devices._preflight_read() as db:
+        visible = []
+        for row in grants.active_for_session(db, caller.session_id):
+            try:
+                _require_grant_subject(db, caller, row)
+            except MobileError:
+                continue
+            visible.append(row)
+        return visible
 
 
 def _end_chat_grant(caller, hold_id):
@@ -878,13 +918,26 @@ def _park_grant(caller, hold_id):
         return row
 
 
+def _register_continuation(caller, hold_id, occurrence_id):
+    with registry.settings_writer() as db:
+        row = _authorize_grant_row(db, caller, grants.find(db, hold_id=hold_id))
+        turn = deliveries.get_turn(db, row["owner_turn_id"])
+        if (turn is None or turn["state"] != "active" or turn["start_receipt_outcome"] != "accepted"
+                or turn["control_mode"]):
+            raise MobileError("active_turn_required", 409)
+        owner, _ = _grant_authority(db, row)
+        if not grants.register_successor(db, row, occurrence_id, owner):
+            raise MobileError("continuation_unavailable", 409)
+
+
 def _finish_grants(session_id, chain):
     with registry.settings_writer() as db:
         ended = []
         for row in grants.for_owner(db, session_id, chain):
             if row["ended_reason"]:
                 ended.append(row)
-            elif row["wait_started_at"] is None and grants.end(db, row, "round_finished", int(time.time())):
+            elif (row["wait_started_at"] is None and not grants.has_pending_successor(db, row)
+                  and grants.end(db, row, "round_finished", int(time.time()))):
                 ended.append(grants.find(db, hold_id=row["id"]))
         return ended
 
@@ -893,21 +946,35 @@ def _resume_grants(session_id, turn_id, role, delivery_ids):
     with registry.settings_writer() as db:
         rows = []
         for row in grants.active_for_session(db, session_id):
-            if row["wait_started_at"] is None or not _active_session(db, session_id):
+            if not _active_session(db, session_id):
                 continue
             try:
                 owner, _ = _grant_authority(db, row)
             except MobileError:
                 continue
-            started = datetime.fromisoformat(row["wait_started_at"])
-            wait = ReplyWait(row["id"], started)
-            admission = Admission(
-                registry.Owner(row["binding_id"], row["instance_id"], owner, row["pairing_epoch"]),
-                BrowserLink(row["account_id"], row["device_id"], row["link_epoch"], 1), "",
-            )
-            if _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids):
-                if grants.change(db, row, owner_turn_id=turn_id, wait_started_at=None):
-                    rows.append(row)
+            if row["wait_started_at"] is not None:
+                wait = ReplyWait(row["id"], datetime.fromisoformat(row["wait_started_at"]))
+                admission = Admission(
+                    registry.Owner(row["binding_id"], row["instance_id"], owner, row["pairing_epoch"]),
+                    BrowserLink(row["account_id"], row["device_id"], row["link_epoch"], 1), "",
+                )
+                accepted = _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids)
+            else:
+                prior = deliveries.get_turn(db, row["owner_turn_id"])
+                if prior is None or prior["state"] != "terminal":
+                    continue
+                accepted_runs = [
+                    run_id
+                    for delivery in _accepted_reply_rows(db, session_id, turn_id, role, delivery_ids)
+                    if deliveries.execution_delivery_payload(db, delivery)["source"] == "harness"
+                    for run_id in deliveries.agent_run_ids_for_delivery(db, delivery)
+                ]
+                accepted = grants.matches_accepted_successor(db, row, accepted_runs, owner)
+                if not accepted and not grants.has_pending_successor(db, row):
+                    grants.end(db, row, "round_finished", int(time.time()))
+                    rows.append(grants.find(db, hold_id=row["id"]))
+            if accepted and grants.change(db, row, owner_turn_id=turn_id, wait_started_at=None, successors_json="[]"):
+                rows.append(grants.find(db, hold_id=row["id"]))
         return rows
 
 
@@ -947,6 +1014,7 @@ def _accept_grant(db, request, admission, click, now):
     link = admission.link
     if not account.key_fingerprint:
         raise MobileError("authorization_unavailable", 503)
+    grants.reconcile_successors(db, now, device_id=link.device_id)
     if grants.active_for_device(db, link.device_id) is not None:
         raise BrowserHoldError("busy")
     hold = BrowserHold(
@@ -985,6 +1053,10 @@ def _recover_grant(connection, proof, receiving_turn_live):
         if not _active_session(db, row["session_id"]):
             grants.end(db, row, "round_finished", int(time.time()))
             return grants.find(db, hold_id=row["id"]), "ended"
+        grants.reconcile_successors(db, int(time.time()), device_id=row["device_id"])
+        row = grants.find(db, hold_id=row["id"])
+        if row["ended_reason"]:
+            return row, "ended"
         if row["wait_started_at"] is None and not receiving_turn_live(row["session_id"], row["owner_turn_id"]):
             return row, "pending"
         return row, "attached"
@@ -1035,7 +1107,7 @@ def _has_accepted_reply(
         return _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids)
 
 
-def _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids):
+def _accepted_reply_rows(db, session_id, turn_id, role, delivery_ids):
     row = message_deliveries.c
     turn = session_turns.c
     # Start from this receipt's exact IDs and verify that the receiving Turn
@@ -1045,8 +1117,14 @@ def _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delive
              .where(row.id.in_(delivery_ids), row.session_id == session_id,
                     row.turn_id == turn_id, row.turn_role == role, row.state == "accepted",
                     turn.session_id == session_id, turn.state == "active"))
-    return any(_qualifying_reply(db, dict(candidate), admission, wait)
-               for candidate in db.execute(query).mappings())
+    return [dict(candidate) for candidate in db.execute(query).mappings()]
+
+
+def _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids):
+    return any(
+        _qualifying_reply(db, candidate, admission, wait)
+        for candidate in _accepted_reply_rows(db, session_id, turn_id, role, delivery_ids)
+    )
 
 
 def _qualifying_reply(db, row, admission, wait):

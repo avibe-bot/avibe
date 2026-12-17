@@ -14592,6 +14592,39 @@ async def sessions_messages_create(session_id: str):
     ), 502
 
 
+@app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
+@app.route("/api/sessions/<session_id>/browser-handovers/<hold_id>/take-back", methods=["POST"])
+async def sessions_browser_handovers(session_id: str, hold_id: str | None = None):
+    import httpx
+
+    from core import device_channel_release
+    from core.mobile_health_contract import MobileError
+    from vibe import internal_client
+
+    # The normal chat user must have an authenticated account subject. Treating
+    # local access as the paired owner would let another local user revoke a grant.
+    authority = _request_authorization_context()
+    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        return jsonify({"code": "not_found"}), 404
+    if authority is None or not authority.subject or not authority.instance_id or not authority.can_chat:
+        return jsonify({"code": "forbidden"}), 403
+    allowed = await _session_db(_projects_engine().connect, _session_can_chat, authority, session_id)
+    if not allowed:
+        return jsonify({"code": "not_found"}), 404
+    payload = {"session_id": session_id, "subject": authority.subject, "instance_id": authority.instance_id}
+    if hold_id is not None:
+        payload["hold_id"] = hold_id
+    try:
+        result = await internal_client.browser_channel_request("chat", payload)
+    except MobileError as exc:
+        return jsonify({"code": exc.code}), exc.status
+    except (internal_client.InternalServerUnavailable, httpx.TransportError):
+        return jsonify({"code": "internal_unavailable"}), 503
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.route("/api/sessions/<session_id>/reset", methods=["POST"])
 async def sessions_reset(session_id: str):
     """A Workbench user action, not a registered Agent or CLI operation."""

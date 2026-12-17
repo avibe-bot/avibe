@@ -142,8 +142,24 @@ def register_browser_channel_ipc(app, manager, read_body):
                 connection_id = data.pop("connection_id")
                 click = Click.from_frame(_frame({"type": "handover.click", **data}))
                 return await service.click(connection_id, click)
+            if operation == "chat" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                object_fields(data, {"session_id", "subject", "instance_id"}, {"hold_id"})
+                session_id, subject, instance_id = (data[field] for field in ("session_id", "subject", "instance_id"))
+                if not all(isinstance(value, str) and 0 < len(value) <= 256
+                           for value in (session_id, subject, instance_id)):
+                    raise MobileError("invalid_payload")
+                caller = CallerContext(session_id, is_remote=True, resource_user_context={
+                    "sub": subject, "vibe_instance_id": instance_id,
+                })
+                if "hold_id" not in data:
+                    return {"handovers": await service.chat_handovers(caller)}
+                hold_id = data["hold_id"]
+                if not isinstance(hold_id, str) or not hold_id or len(hold_id) > 256:
+                    raise MobileError("invalid_payload")
+                await service.take_back_from_chat(caller, hold_id)
+                return {"ok": True}
             if operation == "agent":
-                object_fields(data, {"verb", "target", "caller_env"})
+                object_fields(data, {"verb", "target", "caller_env"}, {"occurrence_id"})
                 verb, target = data["verb"], data["target"]
                 if not isinstance(target, str) or not target or len(target) > 256:
                     raise MobileError("invalid_payload")
@@ -156,6 +172,12 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if verb == "wait-for-user":
                     await service.wait_for_user(caller, target)
                     return {"hold_id": target, "code": "waiting_for_user"}
+                if verb == "continue-with" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                    occurrence = data.get("occurrence_id")
+                    if not isinstance(occurrence, str) or not 0 < len(occurrence) <= 256:
+                        raise MobileError("invalid_payload")
+                    await service.register_continuation(caller, target, occurrence)
+                    return {"hold_id": target, "code": "continuation_registered"}
                 if verb == "status":
                     return await service.status(caller, target)
                 if verb == "snapshot" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:

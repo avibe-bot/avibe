@@ -1063,6 +1063,9 @@ def add_device_parser(subparsers) -> None:
             actions.add_parser("snapshot", help="Read the handed-over tab as text").add_argument(
                 "target", metavar="HOLD_ID",
             )
+            continuation = actions.add_parser("continue-with", help="Register an armed Watch or Task to continue a handover")
+            continuation.add_argument("target", metavar="HOLD_ID")
+            continuation.add_argument("occurrence_id", metavar="OCCURRENCE_ID")
 
     request = commands.add_parser(
         "request",
@@ -1149,6 +1152,8 @@ def _execute_tab(args, write) -> int:
 
     payload = {"verb": args.device_verb, "target": args.target,
                "caller_env": {key: os.environ[key] for key in CALLER_CONTEXT_ENV_NAMES if key in os.environ}}
+    if args.device_verb == "continue-with":
+        payload["occurrence_id"] = args.occurrence_id
     try:
         result = asyncio.run(browser_channel_request("agent", payload))
     except (InternalServerUnavailable, httpx.TransportError):

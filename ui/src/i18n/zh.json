@@ -6709,6 +6709,13 @@
     }
   },
   "chat": {
+    "browserHandover": {
+      "online": "浏览器交出 · 在线",
+      "offline": "浏览器交出 · 离线",
+      "waiting": "等待你回复",
+      "takeBack": "收回",
+      "takeBackFailed": "无法收回浏览器交出，请重试。"
+    },
     "back": "返回",
     "untitled": "未命名会话",
     "archived": {

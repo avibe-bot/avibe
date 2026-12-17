@@ -22,6 +22,14 @@ if TYPE_CHECKING:
     from storage.background import DefinitionWriteExpectation
 
 
+def _reconcile_browser_successors(conn, definition_id):
+    import time
+
+    from storage.browser_handover_grants import reconcile_successors
+
+    reconcile_successors(conn, int(time.time()), definition_id=definition_id)
+
+
 def _background():
     from storage import background
 
@@ -200,6 +208,7 @@ class _BackgroundDefinitionsMixin:
             )
             if result.rowcount:
                 conn.execute(command_failure_incidents.delete().where(command_failure_incidents.c.definition_id == definition_id))
+                _reconcile_browser_successors(conn, definition_id)
             return bool(result.rowcount)
 
     def set_definition_enabled(
@@ -278,6 +287,8 @@ class _BackgroundDefinitionsMixin:
             if definition_type is not None:
                 stmt = stmt.where(run_definitions.c.definition_type == definition_type)
             result = conn.execute(stmt)
+            if result.rowcount:
+                _reconcile_browser_successors(conn, definition_id)
             return bool(result.rowcount)
 
     def retire_missed_one_shot(
@@ -332,6 +343,8 @@ class _BackgroundDefinitionsMixin:
                     updated_at=now,
                 )
             )
+            if result.rowcount:
+                _reconcile_browser_successors(conn, definition_id)
         return bool(result.rowcount)
 
     def list_watches(
@@ -543,13 +556,16 @@ class _BackgroundDefinitionsMixin:
                     expected_agent_id=expected_reference_agent_id,
                 )
                 values["agent_name"] = identity["name"]
-            return bg.upsert_definition_in_connection(
+            written = bg.upsert_definition_in_connection(
                 conn,
                 values,
                 expect=expect,
                 definition_type=definition_type,
                 extra_predicates=extra_predicates,
             )
+            if written:
+                _reconcile_browser_successors(conn, values["id"])
+            return written
 
     def upsert_watch_with_queued_run(
         self,
@@ -613,6 +629,7 @@ class _BackgroundDefinitionsMixin:
                 conn, run_values, agent_name=values.get("agent_name")
             )
             bg.enqueue_run_in_connection(conn, run_values)
+            _reconcile_browser_successors(conn, values["id"])
         return True
 
     def upsert_scheduled_task_with_queued_run(

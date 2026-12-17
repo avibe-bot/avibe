@@ -1,8 +1,18 @@
 """Transaction helpers for browser consent and its execution owner."""
 
+import json
+
 from sqlalchemy import insert, select, update
 
+from storage.models import agent_runs, device_channel_observations, run_definitions, session_turns
 from storage.models import browser_handover_grants as grants
+
+WATCH_CYCLE_KEY = "browser_watch_cycle_started_at"
+WATCH_SETTLED_CYCLE_KEY = "browser_watch_cycle_settled_at"
+_WATCH_RUN_KEY = "watch_follow_up_run_id"
+_TARGET_FIELDS = ("session_id", "session_policy", "legacy_session_key", "post_to", "deliver_key")
+_LIVE_RUN_STATES = {"queued", "running"}
+_SUCCESSOR_LIMIT = 16
 
 
 def create(conn, values):
@@ -47,6 +57,185 @@ def end(conn, grant, reason, now):
     return change(conn, grant, ended_reason=reason, ended_at=now)
 
 
+def end_session(conn, session_id, now):
+    conn.execute(update(grants).where(
+        grants.c.session_id == session_id, grants.c.ended_reason.is_(None),
+    ).values(ended_reason="round_finished", ended_at=now, revision=grants.c.revision + 1))
+
+
+def _object(raw):
+    try:
+        value = json.loads(raw)
+        return value if isinstance(value, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _refs(grant):
+    return json.loads(grant["successors_json"])
+
+
+def _target(row):
+    return [row[field] or "" for field in _TARGET_FIELDS]
+
+
+def _subject_matches(row, grant, local_subject):
+    remote = _object(row["metadata_json"]).get("resource_user_context")
+    if remote is None:
+        return grant["account_id"] == local_subject
+    return isinstance(remote, dict) and (remote.get("sub"), remote.get("vibe_instance_id")) == (
+        grant["account_id"], grant["instance_id"],
+    )
+
+
+def _definition(conn, definition_id):
+    return conn.execute(select(run_definitions).where(
+        run_definitions.c.id == definition_id, run_definitions.c.deleted_at.is_(None),
+    )).mappings().one_or_none()
+
+
+def _run(conn, run_id):
+    return conn.execute(select(agent_runs).where(agent_runs.c.id == run_id)).mappings().one_or_none()
+
+
+def _eligible_run(run, grant, local_subject):
+    return (run is not None and run["definition_id"] and run["status"] in _LIVE_RUN_STATES
+            and not run["cancel_requested"] and run["session_id"] == grant["session_id"]
+            and run["session_policy"] == "existing"
+            and ((run["run_type"] == "watch" and run["source_kind"] == "watch"
+                  and _subject_matches(run, grant, local_subject)
+                  and _object(run["metadata_json"]).get("watch_hook_outcome") == "event")
+                 or (run["run_type"] == "scheduled" and run["source_kind"] == "scheduler")))
+
+
+def _occurrence(definition):
+    if definition["definition_type"] == "watch" and definition["last_started_at"]:
+        started = definition["last_started_at"]
+        settled = max(definition["last_finished_at"] or "", definition["last_event_at"] or "")
+        if settled < started and _object(definition["metadata_json"]).get(WATCH_SETTLED_CYCLE_KEY) != started:
+            return ["watch", started]
+    if definition["definition_type"] == "scheduled" and definition["schedule_type"] == "at":
+        if not definition["shell_command"] and not definition["command_json"]:
+            return ["task", definition["run_at"], definition["timezone"], definition["updated_at"]]
+    return None
+
+
+def register_successor(conn, grant, occurrence_id, local_subject):
+    """Pin a durable Run or the current armed occurrence of a definition."""
+    run = _run(conn, occurrence_id)
+    run_id = None
+    if _eligible_run(run, grant, local_subject):
+        definition = _definition(conn, run["definition_id"])
+        run_id = occurrence_id
+    else:
+        definition = _definition(conn, occurrence_id)
+    if (definition is None or definition["session_id"] != grant["session_id"]
+            or definition["session_policy"] != "existing"
+            or not _subject_matches(definition, grant, local_subject)):
+        return False
+    if run_id and (_target(run) != _target(definition)
+                   or run["run_type"] != definition["definition_type"]):
+        return False
+    occurrence = None if run_id else _occurrence(definition)
+    if not run_id and (not definition["enabled"] or definition["retired_at"] or occurrence is None):
+        return False
+    ref = {"definition": definition["id"], "target": _target(definition), "run": run_id, "occurrence": occurrence}
+    refs = _refs(grant)
+    if ref in refs:
+        return True
+    if len(refs) >= _SUCCESSOR_LIMIT:
+        return False
+    return change(conn, grant, successors_json=json.dumps([*refs, ref], separators=(",", ":")))
+
+
+def _run_matches_occurrence(run, ref):
+    if ref["run"]:
+        return run["id"] == ref["run"]
+    metadata = _object(run["metadata_json"])
+    kind, *identity = ref["occurrence"]
+    if kind == "watch":
+        return metadata.get(WATCH_CYCLE_KEY) == identity[0]
+    from storage.background import task_schedule_generation
+
+    generation = task_schedule_generation(metadata)
+    return generation is not None and [generation[key] for key in ("run_at", "timezone", "updated_at")] == identity
+
+
+def _valid_refs(conn, grant, local_subject):
+    for ref in _refs(grant):
+        definition = _definition(conn, ref["definition"])
+        if (definition is None or _target(definition) != ref["target"]
+                or not _subject_matches(definition, grant, local_subject)):
+            continue
+        yield ref, definition
+
+
+def _local_subject(conn, grant):
+    observations = device_channel_observations.c
+    return conn.scalar(select(observations.subject).where(
+        observations.instance_id == grant["instance_id"], observations.binding == grant["binding_id"],
+        observations.pairing_epoch == grant["pairing_epoch"], observations.applied > 0,
+    ))
+
+
+def _pending_refs(conn, grant):
+    if not _refs(grant):
+        return []
+    local_subject = _local_subject(conn, grant)
+    pending = []
+    for ref, definition in _valid_refs(conn, grant, local_subject):
+        if (not ref["run"] and definition["enabled"] and not definition["retired_at"]
+                and ref["occurrence"] == _occurrence(definition)):
+            pending.append(ref)
+            continue
+        run_id = ref["run"] or (
+            _object(definition["metadata_json"]).get(_WATCH_RUN_KEY)
+            if definition["definition_type"] == "watch" else definition["last_run_id"]
+        )
+        if run_id:
+            run = _run(conn, run_id)
+            if (_eligible_run(run, grant, local_subject) and _target(run) == ref["target"]
+                    and _run_matches_occurrence(run, ref)):
+                pending.append(ref)
+    return pending
+
+
+def has_pending_successor(conn, grant):
+    return bool(_pending_refs(conn, grant))
+
+
+def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
+    """Retire invalidated registrations after a committed Harness decision."""
+    from core.device_channel_release import SHIPS_BROWSER_ACCOUNT_CHANNEL
+
+    if not SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        return
+    statement = select(grants, session_turns.c.state.label("owner_state")).join(
+        session_turns, session_turns.c.id == grants.c.owner_turn_id,
+    ).where(grants.c.ended_reason.is_(None), grants.c.successors_json != "[]")
+    if device_id is not None:
+        statement = statement.where(grants.c.device_id == device_id)
+    for grant in conn.execute(statement).mappings().all():
+        refs = _refs(grant)
+        if definition_id is not None and not any(ref["definition"] == definition_id for ref in refs):
+            continue
+        pending = _pending_refs(conn, grant)
+        if not pending and grant["owner_state"] == "terminal" and grant["wait_started_at"] is None:
+            end(conn, grant, "round_finished", now)
+        elif pending != refs:
+            change(conn, grant, successors_json=json.dumps(pending, separators=(",", ":")))
+
+
+def matches_accepted_successor(conn, grant, run_ids, local_subject):
+    for ref, _ in _valid_refs(conn, grant, local_subject):
+        for run_id in run_ids:
+            run = _run(conn, run_id)
+            if (_eligible_run(run, grant, local_subject) and run["definition_id"] == ref["definition"]
+                    and _target(run) == ref["target"] and _run_matches_occurrence(run, ref)):
+                return True
+    return False
+
+
 def end_links(conn, registry_links, predicate, now):
     """Record definitive removal while the registry generation is still present."""
     retired = select(registry_links.c.epoch).where(predicate)
@@ -71,6 +260,6 @@ def settle_turn(conn, turn, *, terminal_at, now, restart_cut, cancelled):
             if restart_cut:
                 if change(conn, row, wait_started_at=terminal_at):
                     parked.append(row["id"])
-            else:
+            elif not has_pending_successor(conn, row):
                 end(conn, row, "round_finished", now)
     return parked

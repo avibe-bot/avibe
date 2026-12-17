@@ -450,7 +450,8 @@ class _NoiseClient:
     def __init__(self, stream, static_key):
         self.stream = stream
         self.noise = NoiseInitiator(static_key)
-        assert stream.post(self.noise.write_handshake()).status_code == 204
+        response = stream.post(self.noise.write_handshake())
+        assert response.status_code == 204, response.text
         assert not self.noise.read_handshake(stream.receive())
 
     def encode(self, frame):
@@ -1407,11 +1408,12 @@ def test_definitive_authority_denial_ends_a_live_hold(account_socket, monkeypatc
         assert client.receive() == {"type": "error", "code": "invalid_link"}
 
 
-def _accept_reply(caller, turn_id):
+def _accept_reply(caller, turn_id, *, source="user"):
     with settings_writer() as db:
         reply = message_deliveries.enqueue_queued(
             db, scope_id=None, session_id=caller.session_id, text="Please continue",
             author_id=f"remote:{caller.resource_user_context['sub']}",
+            source=source,
             metadata={"resource_user_context": caller.resource_user_context},
         )
         message_deliveries.insert_turn(
@@ -1770,6 +1772,143 @@ def test_revoke_ends_the_detached_grant_in_the_registry_transaction(account_sock
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
     browser_account_channel.revoke_browser_link(connection.admission)
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
+
+
+def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_socket):
+    from storage.workbench_sessions_service import archive_session
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+    state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+    with settings_writer() as db:
+        archive_session(db, caller.session_id)
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "round_finished"
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "ended", "hold_id": hold_id, "reason": "round_finished",
+        }
+
+
+def test_linked_chat_can_take_back_offline_without_an_active_turn(account_socket, monkeypatch):
+    from vibe.authorization import AuthorizationContext
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+    assert not state.service._by_device
+    state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+    owner = AuthorizationContext(
+        instance_role="member", subject=state.claims["sub"], instance_id=state.claims["instance_id"], is_remote=True,
+    )
+    identity = owner
+    monkeypatch.setattr(ui_server, "_request_authorization_context", lambda: identity)
+    monkeypatch.setattr(ui_server, "_session_can_chat", lambda db, actor, session: session == caller.session_id)
+    base = f"/api/sessions/{caller.session_id}/browser-handovers"
+
+    # These requests exercise the same-origin chat handlers and real private IPC.
+    # The ordinary CSRF tests cover the shared middleware used by this route.
+    csrf = state.client.get("/api/csrf-token").json()["csrf_token"]
+    headers = {"X-Vibe-CSRF-Token": csrf, "Origin": "https://127.0.0.1"}
+    for identity in (replace(owner, subject="other-account"), replace(owner, instance_id="other-instance")):
+        assert state.client.get(base).json() == {"handovers": []}
+        assert state.client.post(f"{base}/{hold_id}/take-back", headers=headers).status_code == 403
+    identity = owner
+    assert state.client.post(
+        f"/api/sessions/foreign-chat/browser-handovers/{hold_id}/take-back", headers=headers,
+    ).status_code == 404
+    assert state.client.get(base).json() == {"handovers": [
+        {"hold_id": hold_id, "online": False, "waiting_for_user": True},
+    ]}
+    state.live_turns.clear()
+    for _ in range(2):
+        assert state.client.post(f"{base}/{hold_id}/take-back", headers=headers).json() == {"ok": True}
+    assert state.client.get(base).json() == {"handovers": []}
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "taken_back"
+    state.client.cookies.clear()  # Extension requests omit all credentials.
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "ended", "hold_id": hold_id, "reason": "taken_back",
+        }
+
+
+@pytest.mark.parametrize("kind", ["watch", "scheduled"])
+@pytest.mark.parametrize("action", ["accepted", "wrong-occurrence", "repointed", "cancelled", "user-wait"])
+def test_handover_transfers_only_to_the_registered_harness_occurrence(account_socket, kind, action):
+    from storage.models import agent_runs, run_definitions
+
+    state = account_socket
+    armed = "2026-12-17T00:00:00+00:00"
+    fire_at = "2026-12-17T06:30:00+00:00"
+    claimant = "harness-continuation-turn"
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+    owner = {"resource_user_context": caller.resource_user_context}
+    with settings_writer() as db:
+        db.execute(run_definitions.insert().values(
+            id="fixture-continuation", definition_type=kind, enabled=True, session_policy="existing",
+            session_id=caller.session_id, created_at=armed, updated_at=armed,
+            last_started_at=armed if kind == "watch" else None,
+            schedule_type="at" if kind == "scheduled" else None,
+            run_at=fire_at if kind == "scheduled" else None,
+            timezone="UTC" if kind == "scheduled" else None,
+            metadata_json=json.dumps(owner),
+        ))
+    assert state.client.portal.call(state.service.register_continuation, caller, hold_id, "fixture-continuation") is None
+    if action == "user-wait":
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+    with settings_writer() as db:
+        assert message_deliveries.terminalize_turn(
+            db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
+        )["changed"]
+    state.client.portal.call(state.service.finish_turn, caller)
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+    state.client.portal.call(state.live_turns.discard, (caller.session_id, caller.turn_id))
+    state.live_turns.add((caller.session_id, claimant))
+    delivery_id = _accept_reply(caller, claimant, source="harness")
+    occurrence = "different-occurrence" if action == "wrong-occurrence" else armed
+    metadata = {
+        **owner,
+        "watch_hook_outcome": "event",
+        "browser_watch_cycle_started_at": occurrence,
+        "task_schedule_consumed": {
+            "run_at": fire_at, "timezone": "UTC", "updated_at": occurrence, "job_id": "fixture-job", "retired_at": fire_at,
+        },
+    }
+    with settings_writer() as db:
+        db.execute(agent_runs.insert().values(
+            id="fixture-fire", definition_id="fixture-continuation", run_type=kind, status="running",
+            source_kind="watch" if kind == "watch" else "scheduler", session_policy="existing",
+            session_id=caller.session_id, delivery_id=delivery_id, created_at=fire_at, updated_at=fire_at,
+            cancel_requested=action == "cancelled", metadata_json=json.dumps(metadata),
+        ))
+        db.execute(run_definitions.update().where(run_definitions.c.id == "fixture-continuation").values(
+            enabled=False, retired_at=fire_at, last_run_id="fixture-fire",
+            post_to="different-account" if action == "repointed" else None,
+            metadata_json=json.dumps({**owner, "watch_follow_up_run_id": "fixture-fire"}),
+        ))
+
+    async def resume():
+        await state.service.resume_reply(caller.session_id, claimant, role="steer", delivery_ids=(delivery_id,))
+
+    state.client.portal.call(resume)
+    settled = browser_channel._read_grant(hold_id=hold_id)
+    if action == "accepted":
+        assert settled["owner_turn_id"] == claimant and settled["successors_json"] == "[]"
+    elif action == "user-wait":
+        assert settled["owner_turn_id"] == caller.turn_id and settled["wait_started_at"] is not None
+    else:
+        assert settled["owner_turn_id"] == caller.turn_id and settled["ended_reason"] == "round_finished"
 
 
 @pytest.mark.parametrize(

@@ -1574,6 +1574,7 @@ browser_handover_grants = Table(
     Column("root_turn_id", String, nullable=False),
     Column("owner_turn_id", String, nullable=False),
     Column("wait_started_at", String),
+    Column("successors_json", Text, nullable=False, server_default="[]"),
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),

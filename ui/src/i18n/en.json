@@ -6709,6 +6709,13 @@
     }
   },
   "chat": {
+    "browserHandover": {
+      "online": "Browser handover · Online",
+      "offline": "Browser handover · Offline",
+      "waiting": "Waiting for your reply",
+      "takeBack": "Take back",
+      "takeBackFailed": "Could not take back the browser handover. Try again."
+    },
     "back": "Back",
     "untitled": "Untitled session",
     "archived": {

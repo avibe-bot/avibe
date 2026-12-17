@@ -1151,7 +1151,7 @@ class ManagedWatchStore:
         for column in columns:
             setattr(watch, column, None)
 
-    def mark_cycle_start(self, watch_id: str) -> bool:
+    def mark_cycle_start(self, watch_id: str, *, started_at: str | None = None) -> bool:
         with self._mirror_lock:
             self.maybe_reload()
             published = self._watches.get(watch_id)
@@ -1160,7 +1160,7 @@ class ManagedWatchStore:
             expect = self._read_state(published)
             # A private copy: the published entry changes only once the write lands.
             watch = replace(published)
-            watch.last_started_at = _utc_now_iso()
+            watch.last_started_at = started_at or _utc_now_iso()
             # The outcome pair describes the last completed cycle. Keep it stable while
             # the next cycle is in flight; ``mark_cycle_result`` owns both fields.
             watch.updated_at = _utc_now_iso()
@@ -1242,6 +1242,10 @@ class ManagedWatchStore:
                     candidate.metadata[DELIVERY_ACK_METADATA_KEY] = (
                         _delivered_reports(candidate) + 1
                     )
+            if candidate.last_started_at:
+                from storage.browser_handover_grants import WATCH_SETTLED_CYCLE_KEY
+
+                candidate.metadata = {**candidate.metadata, WATCH_SETTLED_CYCLE_KEY: candidate.last_started_at}
             if disable or pause:
                 candidate.enabled = False
             candidate.updated_at = _utc_now_iso()
@@ -2812,17 +2816,18 @@ class ManagedWatchService:
             # refusal means a teardown (``/new`` reclaim, archive) committed after this
             # loop read the watch, so the definition it is about to run no longer
             # exists in the state this iteration decided from.
+            cycle_started_at = _utc_now_iso()
             if not await self._watch_store_call_async(
                 watch.id,
                 "mark_cycle_start",
-                lambda: self.store.mark_cycle_start(watch.id),
+                lambda: self.store.mark_cycle_start(watch.id, started_at=cycle_started_at),
                 guarded=True,
             ):
                 return
+            watch = replace(watch, last_started_at=cycle_started_at)
             if watch.job_target is not None:
                 await self._wait_for_job(watch, lifetime_started=lifetime_started)
                 return
-            cycle_started_at = _utc_now_iso()
             cwd_error = None
             try:
                 cwd_error = _missing_watch_cwd_error(watch)
@@ -3178,10 +3183,13 @@ class ManagedWatchService:
     ) -> bool:
         updates = dict(metadata_updates or {})
         if request is not None and follow_up_fence:
+            from storage.browser_handover_grants import WATCH_CYCLE_KEY
+
             updates[FOLLOW_UP_RUN_ID_METADATA_KEY] = request.id
             request.metadata = {
                 **watch.metadata,
                 **updates,
+                WATCH_CYCLE_KEY: watch.last_started_at,
                 WATCH_HOOK_OUTCOME_METADATA_KEY: request.metadata.get(
                     WATCH_HOOK_OUTCOME_METADATA_KEY
                 ),
