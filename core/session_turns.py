@@ -5164,7 +5164,7 @@ class SessionTurnManager:
                     with self._sqlite_engine().connect() as conn:
                         head = delivery_store.ordering_head(conn, session_id)
                         segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
                         )
                     return head, segment_payloads
 
@@ -5283,7 +5283,7 @@ class SessionTurnManager:
                                 _NO_START_COMPENSATION,
                             )
                         current_segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
                         )
                         if [str(row["id"]) for row in current_segment_payloads[: len(observed_segment_ids)]] != observed_segment_ids:
                             return (
