@@ -22,6 +22,7 @@ from sqlalchemy import select
 from storage import resource_access_service, vault_hd, vault_policy, vault_service
 from storage.models import vault_audit, vault_auth_factors, vault_operation_challenges, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret, insert_legacy_record
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api
 
@@ -40,7 +41,7 @@ def create_target(kind="local", protection="standard", name=NAME):
         public = {"signing_public_key": {"curve": "secp256k1", "public_key": PUBLIC_KEY}}
         sealed = Sealed(ciphertext="synthetic-ciphertext", nonce="synthetic-nonce", wrap_meta="synthetic-wrap")
     with api._vault_engine().begin() as conn:
-        result = vault_service.create_secret(conn, name=name, kind="keypair", signer_kind=kind,
+        result = create_fixture_secret(conn, name=name, kind="keypair", signer_kind=kind,
             protection=protection, sealed=sealed, public_meta=public)
         if kind == "hd-seed":
             vault_service.update_hd_account(conn, name, account=0, changes={"always_ask": True})
@@ -302,7 +303,7 @@ def test_factor_readiness_does_not_reset_or_silently_omit_a_factor(case, code):
     create_target()
     if case == "legacy":
         with api._vault_engine().begin() as conn:
-            vault_service.create_secret(conn, name="LEGACY", protection="protected", sealed=Sealed("c", "n", "legacy-wrap"))
+            insert_legacy_record(conn, name="LEGACY", sealed=Sealed("c", "n", "legacy-wrap"))
     elif case != "never":
         enroll()
         with api._vault_engine().begin() as conn:

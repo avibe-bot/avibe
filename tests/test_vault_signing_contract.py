@@ -22,6 +22,7 @@ from sqlalchemy import select
 from storage import vault_service
 from storage.models import vault_audit, vault_requests
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret, wrapped
 from vibe import api
 
 FIXTURES = Path(__file__).parent / "fixtures" / "vault_signing"
@@ -41,7 +42,7 @@ SANDBOX = json.loads((FIXTURES / "protected-sign-context.json").read_text())
 
 def create_key(*, public_key=INTERNAL, protection="standard", scheme=KEYPATH, approval=False):
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn, name="KEY", kind="keypair", protection=protection, signer_kind="local",
             sealed=Sealed(ciphertext="test-envelope", nonce="test-nonce", wrap_meta="test-meta"),
             public_meta={"signing_public_key": {"curve": "secp256k1", "public_key": public_key}} if public_key else {},
@@ -300,7 +301,7 @@ def test_real_sandbox_fixture_traverses_input_validator_persistence_and_signed_r
     })
     assert result["request"]["card"]["secret_unlock_material"] == {
         "name": "KEY", "kind": "keypair",
-        "envelope": {"ciphertext": "test-envelope", "nonce": "test-nonce", "wrap_meta": "test-meta"},
+        "envelope": {"ciphertext": "test-envelope", "nonce": "test-nonce", "wrap_meta": wrapped("test-meta")},
     }
     signed = result["request"]["delivery"]["operation_context"]
     assert signed["release"] == {**release, "name": "KEY"}

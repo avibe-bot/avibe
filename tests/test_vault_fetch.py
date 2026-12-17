@@ -18,6 +18,7 @@ import pytest
 
 from storage import vault_service
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope
 from vibe import cli
 
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
@@ -112,7 +113,7 @@ def _grant_from_request(conn, request: dict, *, session_id: str | None = None) -
 
 def _set_protected_grant(name: str, *, allow_host: list[str], session_id: str | None = None) -> dict:
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name=name,
             protection="protected",
@@ -282,13 +283,13 @@ def test_fetch_uses_agent_delivery_for_protected_grant(capfd, monkeypatch):
     assert captured.out == '{"ok":true}'
     fetch.assert_called_once()
     assert fetch.call_args.kwargs["grant_id"] == grant["id"]
-    assert fetch.call_args.kwargs["sealed"] == _sealed("gh_pat")
+    assert fetch.call_args.kwargs["sealed"] == protected_envelope(_sealed("gh_pat"))
     assert "value" not in repr(fetch.call_args.kwargs)
 
 
 def test_fetch_persists_protected_approval_request_without_grant(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="GH_PAT",
             protection="protected",
@@ -315,7 +316,7 @@ def test_fetch_waits_for_protected_approval_then_delivers(capfd, monkeypatch):
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="GH_PAT",
             protection="protected",
@@ -353,7 +354,7 @@ def test_fetch_revalidates_policy_after_approval_wait(capfd, monkeypatch):
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="GH_PAT",
             protection="protected",
@@ -396,7 +397,7 @@ def test_fetch_revalidates_output_after_approval_wait(tmp_path, capfd, monkeypat
 
     out = tmp_path / "response.json"
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="GH_PAT",
             protection="protected",
@@ -905,7 +906,7 @@ def test_stale_resident_agent_after_upgrade_rotates_before_approval_and_delivers
     assert manager.serves_current_binary() is False
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROTECTED_WRITE_TOKEN",
             protection="protected",
@@ -963,7 +964,7 @@ def test_binary_upgrade_between_two_fetches_rotates_and_waits_for_replacement_ap
     manager = _wire_fake_resident_agent_manager(tmp_path, monkeypatch, binary=binary, store_args=[], servers=servers)
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROTECTED_WRITE_TOKEN",
             protection="protected",
@@ -1040,7 +1041,7 @@ def test_fetch_waits_for_replacement_card_after_midflight_pre_handoff_reset_and_
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="GH_PAT",
             protection="protected",
@@ -1173,7 +1174,7 @@ def test_fetch_recovers_when_another_request_resets_cache_before_retry_resolves_
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="GH_PAT_RACE",
             protection="protected",
@@ -1291,7 +1292,7 @@ def test_fetch_successor_handles_nondefault_field_sibling_grant_and_reset_during
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="ACCOUNT",
             protection="protected",

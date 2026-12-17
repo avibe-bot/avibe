@@ -4343,6 +4343,10 @@
     "authorization_window_closed": "安全窗口在这一步完成前关闭了，没有批准、签名或显示任何内容。请再试一次。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
+    "vault_passkey_reset_protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
+    "vault_passkey_reset_conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
+    "vault_passkey_not_configured": "这个保险库还没有设置通行密钥。",
+    "vault_secret_access_denied": "只有实例所有者可以执行此保险库操作。",
     "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
     "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
     "restart_to_link_phone": "重启一次 Avibe，就能连接手机了。",
@@ -7608,7 +7612,7 @@
     },
     "settings": {
       "title": "保护档设置",
-      "subtitle": "保险库保持解锁的时长，以及授权提示的严格程度。",
+      "subtitle": "保险库保持解锁的时长、授权的严格程度和通行密钥。",
       "loading": "正在加载设置…",
       "loadFailed": "无法加载保护档设置。",
       "saveFailed": "无法保存保护档设置。",
@@ -7616,7 +7620,43 @@
       "unlockWindowHelp": "解锁后保险库在此浏览器中保持解锁的时长。下次解锁时生效。",
       "minutes": "{{count}} 分钟",
       "strict": "严格授权",
-      "strictHelp": "每次授权和查看都要求 passkey，而不仅是沙箱内确认。签名无论如何都会要求。开启时会重新锁定保险库，使其立即生效。"
+      "strictHelp": "每次授权和查看都要求通行密钥，而不仅是沙箱内确认。",
+      "passkey": {
+        "title": "通行密钥",
+        "reset": "重置",
+        "resetBadge": "已重置",
+        "statusNone": "还没有设置",
+        "statusEmpty": "已设置 · 没有保护档条目",
+        "statusProtected_one": "已设置 · 保护着 {{count}} 个条目",
+        "statusProtected_other": "已设置 · 保护着 {{count}} 个条目",
+        "noteNone": "第一次把条目改为保护档时设置。",
+        "noteMember": "只有所有者能重置。",
+        "noteConversionInFlight": "有一项转为保护档正在进行，完成后可以重置。",
+        "lostLink": "通行密钥丢了？",
+        "resetDialog": {
+          "title": "重置通行密钥",
+          "subtitle": "保险库里没有保护档条目，所以可以重置。",
+          "factNextSetup": "下次把条目改为保护档时，设置新的通行密钥。",
+          "factOldRemains": "旧通行密钥还留在浏览器或密码管理器里，可以自己删掉。",
+          "factStandardWorks": "标准档条目照常使用；查看它的值、关闭「每次询问」时，会先请你设置新的通行密钥。",
+          "cancel": "取消",
+          "confirm": "重置",
+          "failed": "无法重置通行密钥，请重试。"
+        },
+        "lostDialog": {
+          "title": "通行密钥丢了",
+          "emptyCanReset": "保险库里没有保护档条目，可以直接重置，下次再设置新的。",
+          "emptyMember": "保险库里没有保护档条目，只有所有者可以重置通行密钥。",
+          "emptyConversionInFlight": "有一项转为保护档正在进行，完成后可以重置。",
+          "protectedFactOnlyKey_one": "{{count}} 个保护档条目只能用这个通行密钥打开。",
+          "protectedFactOnlyKey_other": "{{count}} 个保护档条目只能用这个通行密钥打开。",
+          "protectedFactSynced": "它若同步在 iCloud 钥匙串或密码管理器里，同步了的设备上还能用。",
+          "protectedFactStandard": "标准档条目不受影响。",
+          "cancel": "取消",
+          "resetAction": "重置通行密钥",
+          "gotIt": "知道了"
+        }
+      }
     },
     "reveal": {
       "view": "查看密钥",

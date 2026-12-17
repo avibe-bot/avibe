@@ -1279,6 +1279,21 @@ scenarios:
       - tests/test_vault_setup.py
       - tests/test_vault_policy_authorization.py
       - tests/test_vault_policy_context.py
+  - id: AUTH-SETUP-950
+    name: Owner replaces a forgotten Vault Passkey after the last Protected item is removed
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_passkey_reset_reenrollment_restores_signing_policy
+    reason: >-
+      Real management HTTP and storage preserve enrollment on last deletion,
+      refuse Member reset, and require fresh setup after explicit Owner reset.
+      Reload checks root removal; synthetic WebAuthn registration rotates the
+      user handle and a new assertion authorizes lowering the signing policy.
+      No browser consent, hardware credential or custody operation is simulated.
+    supporting_tests:
+      - tests/test_vault_passkey_reset.py
   - id: AUTH-SETUP-406
     name: Guided Passkey setup recovers from a lost commit reply and from a refused registration without a second credential
     status: covered

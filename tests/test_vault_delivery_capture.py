@@ -16,6 +16,7 @@ from sqlalchemy import select
 from storage import resource_access_service as ras, vault_service as vs
 from storage.models import vault_audit, vault_grants, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope
 from tests.test_vault_cli import _ns
 from vibe import api, cli
 
@@ -27,7 +28,7 @@ def _envelope(name, generation="old", field="value"):
 
 
 def _create(conn, name, *, generation="old", protection="standard", one_shot=False):
-    vs.create_secret(
+    create_fixture_secret(
         conn, name=name, sealed=_envelope(name, generation), protection=protection,
         fields=[{"name": "username", "sealed": _envelope(name, generation, "username")}],
         policy={"allowed_hosts": ["example.test" if generation == "old" else "replacement.test"],
@@ -172,7 +173,11 @@ def test_delivery_keeps_resolved_evidence_after_name_replacement(
     assert getattr(cli, f"cmd_vault_{mode}")(args) == 0, capfd.readouterr()
     deliver.assert_called_once()
     expected_refs = ["KEY.username"] if mode == "fetch" else refs
-    assert handed == [(ref, _envelope(ref.split(".")[0], field=ref.split(".")[1] if "." in ref else "value")) for ref in expected_refs]
+    expected = []
+    for ref in expected_refs:
+        envelope = _envelope(ref.split(".")[0], field=ref.split(".")[1] if "." in ref else "value")
+        expected.append((ref, protected_envelope(envelope) if protection == "protected" else envelope))
+    assert handed == expected
     with delivery_db.connect() as conn:
         events = [dict(row) for row in conn.execute(select(vault_audit).where(
             vault_audit.c.event == ("proxied" if mode == "fetch" else "delivered"),

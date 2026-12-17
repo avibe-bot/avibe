@@ -15,6 +15,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import metadata, vault_audit, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api
 from vibe.ui_server import app
@@ -39,7 +40,7 @@ def vault(tmp_path, monkeypatch):
 
 def create(vault, protection="standard", **kwargs):
     with vault.begin() as conn:
-        return vs.create_secret(conn, name="LOGIN", protection=protection, sealed=sealed("default"), policy={"always_ask": True},
+        return create_fixture_secret(conn, name="LOGIN", protection=protection, sealed=sealed("default"), policy={"always_ask": True},
                                 fields=[{"name": "username", "sealed": sealed("username")},
                                         {"name": "obsolete", "sealed": sealed("obsolete")}], **kwargs)
 
