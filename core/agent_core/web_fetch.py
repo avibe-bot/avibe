@@ -29,9 +29,10 @@ def frame_fetch_record(record: WebFetchRecord, *, local_answer: bool = False) ->
     body = f"{BEGIN}\n{content}\n{END}" + (f"\n{marker}" if marker else "")
     tried = [a for a in record.attempts if a.outcome != "skipped"]
     executor = "Local" if local_answer else tried[-1].label if tried else None
+    final_url = record.requested_url if local_answer and record.final_url is None else record.final_url
     metadata = [
         ("Status", record.status), ("Retained bytes", record.size_bytes), ("Truncated", record.truncated),
-        ("Requested URL", record.requested_url), ("Final URL", record.final_url), ("Title", record.title),
+        ("Requested URL", record.requested_url), ("Final URL", final_url), ("Title", record.title),
         ("MIME", record.content_type), ("Executor", executor), ("Error", record.error),
     ]
     lines = [header]

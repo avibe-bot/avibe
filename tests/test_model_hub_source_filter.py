@@ -249,6 +249,8 @@ async def test_sources_a_failed_search_kept_reach_the_after_hook(tmp_path, hooks
 async def test_filtered_fetch_has_an_ordinary_frame_on_provider_replay(hooks, mode):
     args = {"url": "https://origin.example/page"}
     page = {"content": "page", "title": "Title"}
+    if mode == "replace":
+        page["final_url"] = "https://origin.example/redirected"
     if mode in ("respond", "replace"):
         action = {"action": mode, "output": {"ok": True, "result": page}}
         hooks("before_fetch" if mode == "respond" else "after_fetch", f"json.dump({action!r}, sys.stdout)")
@@ -279,7 +281,9 @@ async def test_filtered_fetch_has_an_ordinary_frame_on_provider_replay(hooks, mo
     value = replay(answer)
     if mode in ("respond", "replace"):
         assert not answer["record"]["attempts"]
-        ordinary = fetch_record({"status": "completed", **page}, requested_url=args["url"])
+        assert answer["record"]["final_url"] == page.get("final_url")
+        # A local worker always supplies the final address, even without redirects.
+        ordinary = fetch_record({"status": "completed", "final_url": args["url"], **page}, requested_url=args["url"])
         ordinary["attempts"] = [{"source_id": "src_localfetch", "label": "Local", "kind": "local", "outcome": "completed"}]
         execution = {**answer["execution"], "executor_source_id": "src_localfetch",
                      "executor_origin": {"provider": "local", "api": "local_fetch", "model": "local/fetch"}}

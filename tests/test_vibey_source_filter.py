@@ -161,11 +161,19 @@ async def test_command_log_location_is_removed_only_after_covered_calls(tmp_path
         assert result.content == (text(body + notice + status),)
 
 
-@pytest.mark.parametrize("skipped", [0, 1234])
-async def test_covered_powershell_watch_keeps_controls_not_raw_log_locations(tmp_path, hooks, skipped):
-    host = FakeJobHost()
-    host.output = lambda job_id, since: (b"tail", 4 + skipped) if not since else (b"", since)
-    original = await handover_result(JobOutput(host, "job"), "watch1")
+@pytest.mark.parametrize("head_lines,skipped", [(0, 0), (1, 1234), (2001, 1234)])
+async def test_covered_powershell_watch_keeps_controls_not_raw_log_locations(tmp_path, hooks, head_lines, skipped):
+    from core.agent_core.tools.jobs import LocalJobHost
+
+    host = LocalJobHost(str(tmp_path))
+    job = tmp_path / "job_test"
+    job.mkdir()
+    head = b"x\n" * head_lines
+    (job / "output.log").write_bytes(head)
+    (job / "tail.log").write_bytes(f"[output from byte {len(head) + skipped}]\ntail".encode())
+    original = await handover_result(JobOutput(host, job.name), "watch1")
+    assert ("[Showing lines" in original.content[0].text) == (head_lines > 2000)
+    assert original.details.get("omitted_bytes", 0) == skipped
     hooks("after_bash", "assert 'output.log' in req['output']['content'][0]['text']; print('{\"action\":\"pass\"}')")
 
     async def execute(args, ctx):

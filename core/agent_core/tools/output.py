@@ -116,9 +116,12 @@ def without_log_location(value: str, path: str, omitted: int) -> str:
         # The gap marker may already be in the retained tail. Do not repeat it.
         gap = _gap_marker(omitted)
         value = value.replace(f"[{where}]\n", "")
+        notice = _omission_notice(omitted)
         if gap in value:
-            value = value.replace("\n\n" + _omission_notice(omitted), "")
-        value = value.replace(_omission_notice(omitted), gap)
+            # A standalone notice follows a blank line; a truncation notice
+            # and its omission line are separated by only one newline.
+            value = value.replace("\n\n" + notice, "").replace("\n" + notice, "")
+        value = value.replace(notice, gap)
     return value.replace(where, "").replace(path, "")
 
 
