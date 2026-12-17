@@ -842,6 +842,15 @@ Avibe refreshes it in the background and uses the public catalog until the
 first successful refresh. A relay may not serve every model its CLI lists.
 Direct Claude Code and Codex offer no fast mode.
 `vibe agent models <agent>` lists the same menu for an Agent.
+
+In Hub mode, when an API-key Source discovers two or more sibling models with
+distinct standard effort suffixes (`minimal`, `low`, `medium`, `high`, `xhigh`,
+`max`), automatic routes offer their bare model ID once with those tiers in
+`reasoning_efforts`. Selecting an effort routes to that matching sibling;
+leaving effort unset routes to the listed bare ID if present, otherwise
+`medium`, then `high`, then the first listed tier in effort order. Exact
+suffixed IDs already saved on a menu stay listed and route literally, and
+manual routes, OpenCode, and subscription Sources are unchanged.
 `changeable: false` with a `reason` says the caller may not change it.
 
 `vibe session update --model`, `--reasoning-effort`, and `--speed` make the same

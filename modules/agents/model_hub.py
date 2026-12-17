@@ -346,6 +346,7 @@ async def resolve_model_hub_launch(
     config: Any = None,
     turn_id: Optional[str] = None,
     speed: Any = _CONTEXT_SPEED,
+    reasoning_effort: str | None = None,
 ) -> ModelHubLaunch:
     """``speed`` is the processing tier this resolution asks for (``"fast"``, or None for standard).
 
@@ -382,6 +383,7 @@ async def resolve_model_hub_launch(
                 process_scope=process_scope,
                 turn_id=turn_id,
                 **snapshot,
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 **({"speed": speed} if speed is not None else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
@@ -951,6 +953,7 @@ class ModelHubRuntimeRouter:
         requested_model: str,
         *,
         supply_channel: Literal["hub"] | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
@@ -963,6 +966,7 @@ class ModelHubRuntimeRouter:
                 now=now,
                 unavailable_source_ids=unavailable_source_ids,
                 supply_channel=supply_channel,
+                reasoning_effort=reasoning_effort,
                 live_recovery=live_recovery,
             )
         )
@@ -1028,6 +1032,7 @@ class ModelHubRuntimeRouter:
         hosted_tools: TurnHostedTools | None = None,
         request_scoped: bool | None = None,
         primary_identity: str | None = None,
+        routing_effort: str | None = None,
         speed: str | None = None,
     ) -> tuple[str, str]:
         if self.turn_gateway is not None:
@@ -1046,6 +1051,7 @@ class ModelHubRuntimeRouter:
                     else backend in {"codex", "opencode"}
                 ),
                 **({"primary_origin": primary_origin} if primary_origin is not None else {}),
+                **({"routing_effort": routing_effort} if routing_effort else {}),
                 **({"primary_identity": primary_identity} if primary_identity is not None else {}),
                 **({"hosted_tools": hosted_tools} if hosted_tools is not None else {}),
                 **({"speed": speed} if speed is not None else {}),
@@ -1415,6 +1421,7 @@ class ModelHubRuntimeRouter:
         turn_id: Optional[str] = None,
         config: ModelHubConfig | None = None,
         speed: Optional[str] = None,
+        reasoning_effort: str | None = None,
     ) -> ModelHubLaunch:
         """``speed`` is the processing tier this resolution asks for (``"fast"`` or None).
 
@@ -1435,6 +1442,7 @@ class ModelHubRuntimeRouter:
             config,
             backend,
             requested_model,
+            reasoning_effort=reasoning_effort,
         )
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
@@ -1528,6 +1536,7 @@ class ModelHubRuntimeRouter:
                 # The executor endpoint runs only what the turn froze.
                 hosted_tools=frozen,
                 speed=normalized_speed(speed),
+                routing_effort=reasoning_effort,
             )
             if self.turn_gateway is None:
                 prefix = await self._source_prefix(source.id)
