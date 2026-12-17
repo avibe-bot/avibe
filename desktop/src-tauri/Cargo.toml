@@ -42,7 +42,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 # Local interface enumeration for on-link prefix detection; already locked through iroh -> netwatch.
 netdev = { version = "0.48.1", default-features = false }
 percent-encoding = "2"
