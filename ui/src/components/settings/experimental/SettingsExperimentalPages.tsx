@@ -305,19 +305,21 @@ export const SettingsExperimentalPage: React.FC = () => {
           <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
             <Filter className="size-4 text-mint-ink" />
           </span>
-          <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="flex flex-wrap items-center justify-between gap-2">
+          <span className={clsx('flex min-w-0 flex-1 flex-col gap-1', status && 'md:grid md:grid-cols-[minmax(0,1fr)_auto] md:gap-x-3')}>
+            <span className="flex flex-wrap items-center justify-between gap-2 md:contents">
               <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.sourceFilter.title')}</span>
               {status && (
-                <ExperimentalScopeBadge
-                  enabled={status.enabled}
-                  scope={status.scope}
-                  selectedCount={status.selected_count}
-                  eligibleCount={status.eligible_count}
-                />
+                <span className="inline-flex shrink-0 whitespace-nowrap md:col-start-2 md:row-span-2 md:row-start-1 md:self-center">
+                  <ExperimentalScopeBadge
+                    enabled={status.enabled}
+                    scope={status.scope}
+                    selectedCount={status.selected_count}
+                    eligibleCount={status.eligible_count}
+                  />
+                </span>
               )}
             </span>
-            <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.sourceFilter.summary')}</span>
+            <span className="text-[12px] leading-relaxed text-muted md:col-start-1 md:row-start-2">{t('settings.experimental.sourceFilter.summary')}</span>
           </span>
           <ChevronRight className="size-4 shrink-0 text-muted" />
         </Link>

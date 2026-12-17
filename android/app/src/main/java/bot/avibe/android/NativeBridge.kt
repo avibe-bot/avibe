@@ -11,6 +11,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONException
 import org.json.JSONObject
+import java.util.UUID
 
 internal class NativeBridge(
     private val webView: WebView,
@@ -21,12 +22,18 @@ internal class NativeBridge(
     private val isForegroundInstance: () -> Boolean,
     private val voice: VoiceCapture,
     private val setUnreadCount: (Int) -> Unit,
+    private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
     private val instanceName: String? = null,
+    private val compatibility: Boolean = false,
 ) {
-    private val capabilities = JSONObject().put("app", 1).put("haptics", 1).put("badge", 1).apply {
-        if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
+    private val capabilities = JSONObject().apply {
+        put("haptics", 1).put("localNotifications", 1)
+        if (!compatibility) {
+            put("app", 1).put("badge", 1)
+            if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
+        }
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
     }
     private val metadata = JSONObject()
@@ -36,13 +43,16 @@ internal class NativeBridge(
         .put("capabilities", capabilities)
         .apply { instanceName?.let { put("instance", JSONObject().put("name", it)) } }
     private var script: ScriptHandler? = null
+    private var installed = false
+    private var compatibilitySource: String? = null
+    private var compatibilityDocument: String? = null
     private var replyToDocument: JavaScriptReplyProxy? = null
     private var document = 0L
     private var lastHaptic = -100L
 
     fun install(): Boolean {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
-            !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            (!compatibility && !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
         ) return false
 
         val source = webView.context.assets.open("native-bridge.js").bufferedReader().use { it.readText() }
@@ -51,19 +61,34 @@ internal class NativeBridge(
             .replace("__AVIBE_METADATA__", metadata.toString())
         val origins = setOf(instance.url)
         WebViewCompat.addWebMessageListener(webView, PORT, origins) { view, message, origin, mainFrame, reply ->
-            if (view === webView && script != null) receive(message, origin.toString(), mainFrame, reply)
+            if (view === webView && installed) receive(message, origin.toString(), mainFrame, reply)
+        }
+        if (compatibility) {
+            compatibilitySource = javascript
+            installed = true
+            return true
         }
         try {
-            script = WebViewCompat.addDocumentStartJavaScript(webView, javascript, origins)
+            script = WebViewCompat.addDocumentStartJavaScript(webView, javascript.replace("__AVIBE_DOCUMENT__", "null"), origins)
         } catch (_: UnsupportedOperationException) {
             WebViewCompat.removeWebMessageListener(webView, PORT)
             return false
         }
-        return true
+        installed = true
+        return installed
+    }
+
+    fun installOnCommittedDocument() {
+        val source = compatibilitySource ?: return
+        if (!installed || compatibilityDocument != null) return
+        val key = UUID.randomUUID().toString()
+        compatibilityDocument = key
+        webView.evaluateJavascript(source.replace("__AVIBE_DOCUMENT__", JSONObject.quote(key)), null)
     }
 
     fun clearDocument() {
         document++
+        compatibilityDocument = null
         replyToDocument = null
     }
 
@@ -73,8 +98,10 @@ internal class NativeBridge(
 
     fun close() {
         script?.remove()
-        if (script != null) WebViewCompat.removeWebMessageListener(webView, PORT)
+        if (installed) WebViewCompat.removeWebMessageListener(webView, PORT)
         script = null
+        installed = false
+        compatibilitySource = null
         clearDocument()
     }
 
@@ -84,6 +111,7 @@ internal class NativeBridge(
         mainFrame: Boolean,
         reply: JavaScriptReplyProxy,
     ) {
+        if (!policy.allowsBridge(origin, mainFrame)) return
         if (message.type != WebMessageCompat.TYPE_STRING) return
         val data = message.data ?: return
         if (data.length > 16_384) return
@@ -94,10 +122,10 @@ internal class NativeBridge(
             return
         }
         val id = (request.opt("id") as? String)?.takeIf { it.length in 1..32 }
-        if (!policy.allowsBridge(origin, mainFrame)) {
-            val denied = error("forbidden", "The sender is outside the selected instance main frame.")
-            reply.postMessage(denied.put("id", id).toString())
-            return
+        if (compatibility) {
+            val key = compatibilityDocument ?: return
+            if (request.opt("document") != key) return
+            request.remove("document")
         }
         if (request.length() == 1 && request.opt("subscribe") == true) {
             replyToDocument = reply
@@ -111,7 +139,11 @@ internal class NativeBridge(
         }
         val sourceDocument = document
         val send: (JSONObject) -> Unit = { response ->
-            if (script != null && sourceDocument == document) reply.postMessage(response.put("id", id).toString())
+            if (installed && sourceDocument == document) reply.postMessage(response.put("id", id).toString())
+        }
+        if (compatibility && method !in compatibilityMethods) {
+            send(unsupported())
+            return
         }
         if (method == "voice.captureStart") {
             val take = takeId(params)
@@ -170,6 +202,15 @@ internal class NativeBridge(
                 else -> { setUnreadCount(count); success() }
             }
         }
+        "notifications.unread" -> {
+            val counts = params.optJSONObject("counts")?.let(::parseUnreadSessions)
+            if (params.length() != 1 || counts == null) {
+                error("invalid_argument", "Expected unread counts by conversation.")
+            } else {
+                setUnreadSessions(counts)
+                success()
+            }
+        }
         "haptics.impact", "haptics.notify", "haptics.selection" -> haptic(method, params)
         "voice.permission", "voice.capturePrepare", "voice.captureStop" -> when {
             !capabilities.has("voice") -> unsupported()
@@ -224,5 +265,9 @@ internal class NativeBridge(
     private companion object {
         const val PORT = "avibeNativePort"
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
+        val compatibilityMethods = setOf(
+            "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
+            "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
+        )
     }
 }

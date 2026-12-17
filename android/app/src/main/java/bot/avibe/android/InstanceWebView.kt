@@ -29,26 +29,37 @@ internal class InstanceWebView(
     requestRecordingPermission: ((Boolean) -> Unit) -> Unit,
     private val documents: DocumentActions,
     private val setUnreadCount: (Int) -> Unit,
+    private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val resetUnreadCount: () -> Unit,
     profileName: String? = null,
     showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
     instanceName: String? = null,
+    private val loading: WorkbenchLoading? = null,
+    private val onBrandHeader: (Boolean) -> Unit = {},
+    private val compatibility: Boolean = false,
+    onStatusBarColor: (Int) -> Unit = {},
 ) {
     val view = WebView(activity).also { if (profileName != null) WebViewCompat.setProfile(it, profileName) }
     val cookies: CookieManager = if (profileName == null) CookieManager.getInstance() else WebViewCompat.getProfile(view).cookieManager
     private var committedOrigin: WebOrigin? = null
+    private var loadingDocument = 0L
+    private var initialLoadFinished = false
     private var visitedAuthentication = false
     private var destroyed = false
     private var rendererGone = false
     private var pendingBack: Any? = null
+    private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
+    val statusBarColor get() = statusBar.color
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount, setAccountActionAvailable, instanceName)
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, ::receiveUnreadSessions,
+        showAccount, setAccountActionAvailable, instanceName, compatibility)
     val bridgeInstalled: Boolean
 
     init {
         configure()
+        statusBar.install()
         bridgeInstalled = enableBridge && bridge.install()
     }
 
@@ -56,6 +67,10 @@ internal class InstanceWebView(
 
     private fun receiveUnreadCount(count: Int) {
         if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadCount(count)
+    }
+
+    private fun receiveUnreadSessions(counts: Map<String, Int>) {
+        if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadSessions(counts)
     }
 
     private fun emitVoice(event: String, payload: JSONObject) {
@@ -66,6 +81,7 @@ internal class InstanceWebView(
     private fun configure() {
         view.settings.apply {
             javaScriptEnabled = true
+            if (compatibility) userAgentString += " AvibeAndroidCompat/1"
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
@@ -126,6 +142,9 @@ internal class InstanceWebView(
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 committedOrigin = null
+                statusBar.pageStarted()
+                loadingDocument++
+                updateBrandHeader(url)
                 pendingBack = null
                 voice.invalidate()
                 documents.cancel(this@InstanceWebView)
@@ -141,6 +160,15 @@ internal class InstanceWebView(
             override fun onPageCommitVisible(view: WebView, url: String) {
                 if (policy.isEmbedded(url)) {
                     committedOrigin = WebOrigin.fromUrl(url)
+                    statusBar.pageVisible()
+                    if (committedOrigin == origin && Uri.parse(url).path != "/login") {
+                        bridge.installOnCommittedDocument()
+                    }
+                    updateBrandHeader(url)
+                    if (!initialLoadFinished) {
+                        loading?.documentVisible()
+                        finishInitialLoadIfReady()
+                    }
                     if (committedOrigin == origin && visitedAuthentication) {
                         visitedAuthentication = false
                         // The instance callback wrote to WebView's cookie store.
@@ -150,6 +178,14 @@ internal class InstanceWebView(
                 } else {
                     fail()
                 }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                updateBrandHeader(url)
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                finishInitialLoadIfReady()
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -166,12 +202,43 @@ internal class InstanceWebView(
         }
     }
 
+    private fun updateBrandHeader(url: String) {
+        if (loading == null) return
+        val page = Uri.parse(url)
+        // These tab roots share the Web brand bar. Chat, settings, and apps have their own controls.
+        onBrandHeader(WebOrigin.fromUrl(url) == origin && page.path in brandHeaderPaths)
+    }
+
+    private companion object {
+        val brandHeaderPaths = setOf("/", "/inbox", "/projects", "/agents", "/skills", "/harness", "/vaults")
+    }
+
+    private fun finishInitialLoadIfReady() {
+        val overlay = loading ?: return
+        if (initialLoadFinished || destroyed || rendererGone || committedOrigin == null) return
+        // History changes can produce finish callbacks before the document's load event.
+        val document = loadingDocument
+        view.evaluateJavascript("document.readyState === 'complete'") { ready ->
+            if (ready != "true" || document != loadingDocument || committedOrigin == null || destroyed || rendererGone) {
+                return@evaluateJavascript
+            }
+            initialLoadFinished = true
+            overlay.documentFinished()
+        }
+    }
+
     fun restorableRoute(): String? =
         view.url?.takeIf { !destroyed && !rendererGone && committedOrigin == origin }?.let(policy::restorableRoute)
 
     fun load(route: String? = null) {
         val url = origin.url + (route ?: "/")
-        view.loadUrl(if (policy.restorableRoute(url) == route) url else "${origin.url}/")
+        val destination = if (policy.restorableRoute(url) == route) url else "${origin.url}/"
+        updateBrandHeader(destination)
+        view.loadUrl(destination)
+    }
+
+    fun openNotificationRoute(route: String) {
+        if (!destroyed && !rendererGone && committedOrigin == origin) load(route)
     }
 
     private fun restoreLoginForm() {
@@ -239,6 +306,7 @@ internal class InstanceWebView(
         documents.cancel(this)
         if (!rendererGone) {
             view.stopLoading()
+            statusBar.close()
             bridge.close()
         }
         view.destroy()

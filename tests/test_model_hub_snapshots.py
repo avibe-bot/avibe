@@ -113,7 +113,7 @@ async def test_health_writer_replaces_only_the_changed_source(tmp_path, monkeypa
     config.model_hub = _config([_source("src_changed1"), _source("src_untouched1")])
     service, _, _ = _service(tmp_path, config.model_hub)
     if transition == "recovered":
-        config.model_hub.sources[0].state = ModelHubSourceStateConfig(
+        config.model_hub.sources[0].model_states["claude-opus-4-6"] = ModelHubSourceStateConfig(
             status="cooldown", retry_at=(service.now() + timedelta(seconds=60)).isoformat(),
             detail_key="models.source.cooldown.server_error",
         )
@@ -123,7 +123,7 @@ async def test_health_writer_replaces_only_the_changed_source(tmp_path, monkeypa
     source = before.sources[0]
     service.recovery.reconcile(before)
     generation = service._reserve_settlement_generation(source.id, source=source)
-    original_state = source.state.to_payload()
+    original_state = source.state_for("claude-opus-4-6").to_payload()
     saved_edits = []
     save = service._save_runtime_config
 
@@ -142,7 +142,7 @@ async def test_health_writer_replaces_only_the_changed_source(tmp_path, monkeypa
         await service._write_cooldown_locked(
             before, source,
             ResolutionDecision(action="fallback", reason="server_error", cooldown_seconds=60),
-            agent="claude", model_id="claude-opus-4-6",
+            agent="claude", model_id="claude-opus-4-6", target_model_id="claude-opus-4-6",
         )
         expected = "cooldown"
     elif transition == "recovered":
@@ -152,20 +152,20 @@ async def test_health_writer_replaces_only_the_changed_source(tmp_path, monkeypa
         expected = "standby"
     else:
         await service._write_source_blocker_locked(
-            before, source, backend="claude", model_id="claude-opus-4-6",
+            before, source, backend="claude", model_id="claude-opus-4-6", target_model_id="claude-opus-4-6",
             detail_key="models.source.needs_action.credential_revoked", reason="credential_revoked",
         )
         expected = "needs_action"
     assert len(saved_edits) == 1
-    assert source.state.to_payload() == original_state
+    assert source.state_for("claude-opus-4-6").to_payload() == original_state
     after = service.store.load()
-    assert after.sources[0].state.status == expected
-    assert V2ModelHubConfigStore().load().sources[0].state.status == expected
+    assert after.sources[0].state_for("claude-opus-4-6").status == expected
+    assert V2ModelHubConfigStore().load().sources[0].state_for("claude-opus-4-6").status == expected
     saved_edits[0].sources[0].display_name = "unsaved edit after commit"
     assert after.sources[0].display_name == "src_changed1"
     assert "vibey" not in after.to_payload()["agents"]
     with pytest.raises(FrozenInstanceError):
-        after.sources[0].state.status = "active"
+        after.sources[0].state_for("claude-opus-4-6").status = "active"
 
 
 @pytest.mark.parametrize("restore", [False, True])

@@ -94,7 +94,8 @@ with cli._open_vault_engine().begin() as conn:
     try:
         vault_service.get_secret_meta(conn, "PUBLIC_TEST_BTC")
     except vault_service.SecretNotFoundError:
-        vault_service.create_secret(conn, name="PUBLIC_TEST_BTC", kind="keypair", protection="protected", signer_kind="local",
+        from tests.vault_record_helpers import create_fixture_secret
+        create_fixture_secret(conn, name="PUBLIC_TEST_BTC", kind="keypair", protection="protected", signer_kind="local",
             sealed=Sealed("public-test-only-opaque", "public-test-only-nonce", "public-test-only-wrap"),
             public_meta={"signing_public_key": {"curve": "secp256k1", "public_key": PUBLIC_POINT}})
 # Actual public parser/admission/command/engine/request/release/output path.

@@ -12,7 +12,7 @@ import { cn } from '@/lib/utils';
  *  like the thing it stands in for; a text line sits in a box one line tall
  *  (`h-[1lh]` at the text's size), so the row is as tall as the real one. */
 export const Skeleton = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div aria-hidden className={cn('shrink-0 rounded-md bg-foreground/[0.06]', className)} {...props} />
+  <div aria-hidden data-skeleton-block="" className={cn('shrink-0 rounded-md bg-foreground/[0.06]', className)} {...props} />
 );
 
 /** The region a skeleton fills: announced once as busy, with one light highlight

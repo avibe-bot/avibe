@@ -7,6 +7,7 @@ a synchronous CLI waiter already returned the result, then marks the callback se
 
 from __future__ import annotations
 
+from tests.vault_record_helpers import create_fixture_secret
 import json
 import os
 import subprocess
@@ -54,7 +55,7 @@ def _valid_recoverable_signature() -> dict:
 
 
 def _create_protected_keypair(conn, name: str = "ETH_KEY") -> None:
-    vs.create_secret(
+    create_fixture_secret(
         conn,
         name=name,
         sealed=_sealed("sign"),
@@ -104,7 +105,7 @@ def _grant_from_request_with_cache_ready(conn, request: dict, *, cache_ready: bo
 
 def test_access_approval_arms_callback(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="A_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="A_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "A_KEY", requester={"session_id": "ses_a"})
         _grant_from_request(conn, req)
         assert _callback_status(conn, req["id"]) == "pending"
@@ -116,7 +117,7 @@ def test_access_approval_arms_callback(vault):
 
 def test_deny_arms_callback(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="D_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="D_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "D_KEY", requester={"session_id": "ses_d"})
         vs.deny_request(conn, req["id"])
         assert _callback_status(conn, req["id"]) == "pending"
@@ -188,7 +189,7 @@ def test_async_field_provision_callback_attaches_single_custom_and_corrupt_shape
 def test_expiry_arms_callback(vault):
     past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
     with vault.begin() as conn:
-        vs.create_secret(conn, name="E_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="E_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "E_KEY", requester={"session_id": "ses_e"})
         conn.execute(vault_requests.update().where(vault_requests.c.id == req["id"]).values(expires_at=past))
         expired = vs._load_request_row(conn, req["id"])  # lazy expiry on read
@@ -260,7 +261,7 @@ def test_failed_sign_request_arms_callback(vault):
 
 def test_optout_arms_but_resolves_to_skip(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="O_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="O_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "O_KEY", requester={"session_id": "ses_o", "callback_disabled": True})
         _grant_from_request(conn, req)
         # Transition still arms the row (dumb marker); the sweep decides to skip.
@@ -270,7 +271,7 @@ def test_optout_arms_but_resolves_to_skip(vault):
 
 def test_no_session_resolves_to_skip(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="N_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="N_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "N_KEY")  # no requester → no session
         _grant_from_request(conn, req)
         assert vs.resolve_request_callback(_row(conn, req["id"])) is None
@@ -302,7 +303,7 @@ def test_list_pending_request_callbacks_returns_all_pending_rows(vault):
 
 def test_reresolve_does_not_rearm(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="R_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="R_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "R_KEY", requester={"session_id": "ses_r"})
         vs.deny_request(conn, req["id"])
         vs.mark_request_callback(conn, req["id"], status="sent")
@@ -369,7 +370,7 @@ def test_expire_overdue_requests_arms_callback(vault):
 
 def test_request_callback_ready_defers_approved_access_until_grant_ready(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="GR_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="GR_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "GR_KEY", requester={"session_id": "ses_gr"})
         grant = _grant_from_request_with_cache_ready(conn, req, cache_ready=False)
         row = _row(conn, req["id"])
@@ -392,7 +393,7 @@ def test_request_callback_ready_defers_approved_access_until_grant_ready(vault):
 def test_request_callback_ready_defers_while_cli_waiter_is_active(vault):
     future = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     with vault.begin() as conn:
-        vs.create_secret(conn, name="WAIT_GR_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="WAIT_GR_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "WAIT_GR_KEY", requester={"session_id": "ses_wait"})
         vs.arm_request_waiter(conn, req["id"], waiter_id="vw_test", deadline_at=future)
         _grant_from_request(conn, req)
@@ -409,7 +410,7 @@ def test_request_callback_ready_defers_while_cli_waiter_is_active(vault):
 def test_complete_request_waiter_keeps_visible_outcome_pending(vault):
     future = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     with vault.begin() as conn:
-        vs.create_secret(conn, name="DONE_GR_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="DONE_GR_KEY", sealed=_sealed(), protection="protected")
         req = vs.create_access_request(conn, "DONE_GR_KEY", requester={"session_id": "ses_done"})
         vs.arm_request_waiter(conn, req["id"], waiter_id="vw_done", deadline_at=future)
         _grant_from_request(conn, req)
@@ -425,8 +426,8 @@ def test_complete_request_waiter_keeps_visible_outcome_pending(vault):
 def test_covering_grant_owner_waiter_suppresses_sibling_callbacks(vault):
     future = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     with vault.begin() as conn:
-        vs.create_secret(conn, name="WAIT_A", sealed=_sealed("a"), protection="protected", tags=["deploy"])
-        vs.create_secret(conn, name="WAIT_B", sealed=_sealed("b"), protection="protected", tags=["deploy"])
+        create_fixture_secret(conn, name="WAIT_A", sealed=_sealed("a"), protection="protected", tags=["deploy"])
+        create_fixture_secret(conn, name="WAIT_B", sealed=_sealed("b"), protection="protected", tags=["deploy"])
         primary = vs.create_access_request(
             conn,
             source_selector={"tags": ["deploy"]},
@@ -456,8 +457,8 @@ def test_covering_grant_owner_waiter_suppresses_sibling_callbacks(vault):
 
 def test_request_callback_ready_defers_sibling_access_until_covering_grant_ready(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="GR_A", sealed=_sealed("a"), protection="protected", tags=["deploy"])
-        vs.create_secret(conn, name="GR_B", sealed=_sealed("b"), protection="protected", tags=["deploy"])
+        create_fixture_secret(conn, name="GR_A", sealed=_sealed("a"), protection="protected", tags=["deploy"])
+        create_fixture_secret(conn, name="GR_B", sealed=_sealed("b"), protection="protected", tags=["deploy"])
         primary = vs.create_access_request(
             conn,
             source_selector={"tags": ["deploy"]},
@@ -485,8 +486,8 @@ def test_request_callback_ready_defers_sibling_access_until_covering_grant_ready
 
 def test_access_request_restore_clears_callback_status_for_retry(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="RB_A", sealed=_sealed("a"), protection="protected", tags=["deploy"])
-        vs.create_secret(conn, name="RB_B", sealed=_sealed("b"), protection="protected", tags=["deploy"])
+        create_fixture_secret(conn, name="RB_A", sealed=_sealed("a"), protection="protected", tags=["deploy"])
+        create_fixture_secret(conn, name="RB_B", sealed=_sealed("b"), protection="protected", tags=["deploy"])
         primary = vs.create_access_request(
             conn,
             source_selector={"tags": ["deploy"]},
@@ -517,7 +518,7 @@ def test_access_request_restore_clears_callback_status_for_retry(vault):
 
 def test_access_grant_create_rollback_clears_callback_status(vault):
     with vault.begin() as conn:
-        vs.create_secret(conn, name="RB_CONFLICT", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="RB_CONFLICT", sealed=_sealed(), protection="protected")
         first = vs.create_access_request(conn, "RB_CONFLICT", requester={"session_id": "ses_one"})
         existing = _grant_from_request(conn, first)
         second = vs.create_access_request(conn, "RB_CONFLICT", requester={"session_id": "ses_two"})
@@ -753,7 +754,7 @@ def test_legacy_callback_drain_mirrors_completed_waiter_without_second_agent_tur
             text="The previous Agent turn completed.",
             native_message_id="agent:previous-result",
         )
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="WAIT_RESULT_KEY",
             sealed=_sealed("wait-result"),
@@ -923,7 +924,7 @@ def test_hard_killed_waiter_hands_a_ready_approval_to_the_callback_before_its_de
 
     engine = cli._open_vault_engine()
     with engine.begin() as conn:
-        vs.create_secret(conn, name="PROTECTED_KEY", sealed=_sealed("kill"), protection="protected")
+        create_fixture_secret(conn, name="PROTECTED_KEY", sealed=_sealed("kill"), protection="protected")
     proc = _start_waiting_vault_run("ses_owner")
     try:
         armed = _wait_for_active_waiter(engine, proc)
@@ -968,7 +969,7 @@ def _arm_lock_waiter(engine, request_id: str, *, deadline_at: str | None = None)
 
 
 def _owner_request(conn, name: str, session_id: str = "ses_owner", **kwargs) -> dict:
-    vs.create_secret(conn, name=name, sealed=_sealed(name.lower()), protection="protected", **kwargs)
+    create_fixture_secret(conn, name=name, sealed=_sealed(name.lower()), protection="protected", **kwargs)
     return vs.create_access_request(conn, name, requester={"session_id": session_id}, delivery={"session_id": session_id})
 
 

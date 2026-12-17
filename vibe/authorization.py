@@ -513,12 +513,13 @@ _MEMBER_HTTP_NAMESPACES = (
     "/api/system-schedule",
 )
 # Instance Owner (Passkey holder) only routes carved out of /api/vault:
-# first Passkey setup, WebAuthn factor registration, and Standard->Protected
+# Passkey setup/reset, WebAuthn factor registration, and Standard->Protected
 # conversion must never be callable by Members (even with secret ACL rights).
 _OWNER_ONLY_VAULT_HTTP_RULES = tuple(
     (method, re.compile(pattern))
     for method, pattern in (
         ("POST", r"^/api/vault/setup$"),
+        ("POST", r"^/api/vault/passkey/reset$"),
         ("POST", r"^/api/vault/authz/factors/webauthn/options$"),
         ("POST", r"^/api/vault/authz/factors/webauthn$"),
         ("POST", r"^/api/vault/secrets/[^/]+/upgrade-protection/(?:challenge|rebox|stage|cancel|commit|cleanup)$"),
@@ -747,6 +748,8 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("POST", r"^/api/sessions/[^/]+/fork$"),
         ("PATCH", r"^/api/sessions/[^/]+$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
+        ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
+        ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),
         ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/queue/[^/]+/send-now$"),

@@ -20,6 +20,7 @@ def test_retained_legacy_full_pins_stay_taproot_only(pin_id):
     pins = json.loads((Path(__file__).parent / "fixtures" / "vault-sandbox-legacy-pins.json").read_text())
     support = release.support_for_pin(pins[pin_id])
     assert support is not None and support.pin_id == pin_id
+    assert support.totp_reveal is False
     assert support.ordinary_input_types == ("p2tr",)
     assert support.hd_input_types == support.ecdsa_return_types == ()
 
@@ -31,6 +32,7 @@ def test_retained_18570864_full_pin_keeps_all_three_after_the_switch():
     assert support is not None and support.pin_id == pin_id
     assert support.build_hash == "185708641db830f2a02fa2f2d7169eff9aec0d3ec0564e2a4216761300ee3d67"
     assert support.ordinary_input_types == support.hd_input_types == support.ecdsa_return_types == ("p2pkh", "p2wpkh", "p2tr")
+    assert support.totp_reveal is False
     # Retaining the entry is recognition, not the current cohort.
     assert support.cohort != release.current_support().cohort
 
@@ -44,11 +46,13 @@ def test_exact_packaged_pin_advertises_only_implemented_input_classes():
     assert support.build_hash == "7f90ab8f63c9d9bb4ccccac6b98d9a925588deb7db00768e500d9631c3961370"
     assert support.manifest_hash == "sha256-xrMPw3d6ycqoD4IN3M0bTDrb5NzyD3CY7qABNq0D+1s="
     assert support.ordinary_input_types == support.hd_input_types == support.ecdsa_return_types == ("p2pkh", "p2wpkh", "p2tr")
+    assert support.totp_reveal is True
+    assert release.TOTP_REVEAL_PIN_IDS == {support.pin_id}
     assert support.cohort == {"pin_id": support.pin_id, "buildHash": pin["buildHash"], "manifestHash": pin["manifestHash"]}
 
 
 @pytest.mark.parametrize("field", ["schema", "algorithm", "sandboxOrigin", "sandboxVersion", "buildHash", "resources", "manifestHash", "extra"])
-def test_every_full_pin_field_participates_in_authority(field):
+def test_every_full_pin_field_participates_in_authority(field, monkeypatch):
     pin = release.load_packaged_pin()
     if field == "resources":
         path = next(iter(pin[field]))
@@ -60,6 +64,8 @@ def test_every_full_pin_field_participates_in_authority(field):
     else:
         pin[field] += "changed"
     assert release.support_for_pin(pin) is None
+    monkeypatch.setattr(release, "load_packaged_pin", lambda: pin)
+    assert release.supports_totp_reveal() is False
 
 
 @pytest.mark.parametrize("fields", [

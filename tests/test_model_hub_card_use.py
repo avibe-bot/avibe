@@ -1178,7 +1178,15 @@ async def test_one_engine_post_picks_matching_kind_and_uses_fresh_quota(tmp_path
         billing="monthly",
         credential_ref="cred_a",
         models=[],
-        state=ModelHubSourceStateConfig(status="cooldown", detail_key="models.source.cooldown.quota_exhausted"),
+        state=ModelHubSourceStateConfig(status="standby"),
+        model_states={
+            "claude-opus": ModelHubSourceStateConfig(
+                status="cooldown", detail_key="models.source.cooldown.quota_exhausted", retry_at="2026-07-23T04:00:00Z",
+            ),
+            "claude-sonnet": ModelHubSourceStateConfig(
+                status="cooldown", detail_key="models.source.cooldown.server_error", retry_at="2026-07-23T04:00:00Z",
+            ),
+        },
     )
     store.config.sources.append(source)
     engine_inventory = engine.management_request
@@ -1224,7 +1232,9 @@ async def test_one_engine_post_picks_matching_kind_and_uses_fresh_quota(tmp_path
     assert re.fullmatch(r"[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}", posts[0]["request_id"])
     assert result["quota"]["sources"][0]["windows"][0]["used_pct"] == 10
     assert result["quota"]["sources"][0]["reset_cards"]["lock"] is None
-    assert store.load().sources[0].state.status == "standby"
+    resumed = store.load().sources[0]
+    assert resumed.state_for("claude-opus").status == "standby"
+    assert resumed.state_for("claude-sonnet").status == "cooldown"
     assert "Model Hub reset card use: source=src_claude0001 kind=session outcome=used" in caplog.text
 
     from vibe.model_hub_runtime.card_use import binding_key

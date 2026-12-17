@@ -7,6 +7,10 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,9 +19,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -25,8 +31,9 @@ import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import androidx.webkit.WebViewCompat
 
-class MainActivity : Activity() {
+open class MainActivity : Activity() {
     private lateinit var root: FrameLayout
+    private lateinit var statusBarBackdrop: View
     private var runtime: InstanceWebView? = null
     private var runtimeContainer: View? = null
     private var onboarding: MobileOnboardingView? = null
@@ -36,40 +43,87 @@ class MainActivity : Activity() {
     private var returnOrigin: String? = null
     private var returnAccount: String? = null
     private var directFixture = false
+    private var waitingForCompatibility = false
+    private var compatibilityScope: String? = null
+    private lateinit var webFeatures: AccountWebViewFeatures
+    private val isolatedProcess get() = this is CompatibilityActivity
     private var activeOrigin: WebOrigin? = null
     private var isForeground = false
-    private var sawInstanceBadge = false
+    private var notificationPermissionNeeded = false
     private var permissionResult: ((Boolean) -> Unit)? = null
     private var accountPageResult: (() -> Unit)? = null
     private val documents = DocumentActions(this)
     private val unreadNotifications = UnreadNotifications(this)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
+    private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
+    private val webViewSupportNoticeKey by lazy {
+        webViewNoticeKey(runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+    }
+    private val initialPageColor get() = getColor(R.color.page_background)
 
+    @Suppress("DEPRECATION") // Android 14 and earlier need explicit status bar transparency.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (WebViewCompat.getCurrentWebViewPackage(this) != null) WebView.setWebContentsDebuggingEnabled(BuildConfig.LOCAL_FIXTURE)
         root = FrameLayout(this)
+        if (isolatedProcess && savedInstanceState == null && intent.action == UnreadNotifications.OPEN_REPLY) {
+            // The notification refers to a live Workbench in this process. If
+            // Android recreated it, let the launcher restore the account normally.
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            finish()
+            return
+        }
+        statusBarBackdrop = View(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        val windowContent = FrameLayout(this).apply {
+            addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(statusBarBackdrop, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, Gravity.TOP))
+        }
+        if (Build.VERSION.SDK_INT < 35) {
+            window.statusBarColor = if (Build.VERSION.SDK_INT >= 30) Color.TRANSPARENT else initialPageColor
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
-            root.setOnApplyWindowInsetsListener { view, insets ->
+            window.setStatusBarContrastEnforced(false)
+            windowContent.setOnApplyWindowInsetsListener { _, insets ->
                 val padding = insets.getInsets(
                     WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
                 )
-                view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+                root.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+                val strip = statusBarBackdrop.layoutParams
+                if (strip.height != padding.top) {
+                    strip.height = padding.top
+                    statusBarBackdrop.layoutParams = strip
+                }
                 WindowInsets.CONSUMED
             }
         }
-        setContentView(root)
+        setContentView(windowContent)
         if (Build.VERSION.SDK_INT >= 30) {
             val light = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
-            val bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (light) bars else 0, bars)
+            val navigation = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (light) navigation else 0, navigation)
         }
+        setStatusBarBackdrop(initialPageColor)
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
         directFixture = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra("fixture_picker", false)
+        if (this is CompatibilityActivity && !CompatibilityWebView.prepare(this, intent.getStringExtra(COMPATIBILITY_SCOPE))) {
+            showAccountUnavailable()
+            return
+        }
+        webFeatures = AccountWebViewFeatures(forceCompatibility())
+        if (!directFixture && !isolatedProcess) {
+            if (!prepareLauncherStorage()) {
+                showAccountUnavailable()
+                return
+            }
+            if (webFeatures.storage == AccountStorage.PROCESS) {
+                waitingForCompatibility = savedInstanceState?.getBoolean(STATE_WAITING_FOR_COMPATIBILITY) == true
+                if (!waitingForCompatibility) launchCompatibility()
+                return
+            }
+        }
+        if (WebViewCompat.getCurrentWebViewPackage(this) != null) WebView.setWebContentsDebuggingEnabled(BuildConfig.LOCAL_FIXTURE)
         if (directFixture) {
             val initial = fixtureInstances.firstOrNull { it.url == savedInstanceState?.getString(STATE_INSTANCE) }
             if (initial == null) showFixtureInstances() else openInstance(initial, savedInstanceState?.getString(STATE_ROUTE))
@@ -81,8 +135,24 @@ class MainActivity : Activity() {
         }
     }
 
+    @Suppress("DEPRECATION") // Status bar color and icon flags remain the API 26–29 path.
+    private fun setStatusBarBackdrop(color: Int) {
+        statusBarBackdrop.setBackgroundColor(color)
+        val darkIcons = Color.luminance(color) > 0.179
+        if (Build.VERSION.SDK_INT >= 30) {
+            val status = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            window.insetsController?.setSystemBarsAppearance(if (darkIcons) status else 0, status)
+        } else {
+            window.statusBarColor = color
+            val status = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            val flags = window.decorView.systemUiVisibility
+            window.decorView.systemUiVisibility = if (darkIcons) flags or status else flags and status.inv()
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_WAITING_FOR_COMPATIBILITY, waitingForCompatibility)
         activeOrigin?.let { outState.putString(STATE_INSTANCE, it.url) }
         selected?.accountId?.let { outState.putString(STATE_ACCOUNT, it) }
         runtime?.restorableRoute()?.let { outState.putString(STATE_ROUTE, it) }
@@ -102,24 +172,44 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) maybeRequestNotificationPermission()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val route = unreadNotifications.consumeRoute(intent) ?: return
+        val browser = runtime ?: return
+        closeOnboarding()
+        runtimeContainer?.visibility = View.VISIBLE
+        setStatusBarBackdrop(browser.statusBarColor ?: initialPageColor)
+        browser.openNotificationRoute(route)
+    }
+
     private fun setUnreadCount(count: Int) {
-        sawInstanceBadge = true
-        unreadNotifications.set(count, isForeground)
+        notificationPermissionNeeded = unreadNotifications.set(count, isForeground) || notificationPermissionNeeded
+        maybeRequestNotificationPermission()
+    }
+
+    private fun setUnreadSessions(counts: Map<String, Int>) {
+        notificationPermissionNeeded = unreadNotifications.setSessions(counts, isForeground) || notificationPermissionNeeded
         maybeRequestNotificationPermission()
     }
 
     private fun maybeRequestNotificationPermission() {
-        if (Build.VERSION.SDK_INT < 33 || !isForeground || !sawInstanceBadge || permissionResult != null ||
+        if (Build.VERSION.SDK_INT < 33 || !isForeground || !hasWindowFocus() ||
+            !notificationPermissionNeeded || permissionResult != null ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
             preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)
         ) return
-        // The first authoritative Workbench badge arrives after instance entry.
+        // If the first new reply arrived in the background, ask on return.
         preferences.edit().putBoolean(NOTIFICATION_PERMISSION_ASKED, true).apply()
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
     }
 
     private fun resetUnreadCount() {
-        sawInstanceBadge = false
+        notificationPermissionNeeded = false
         unreadNotifications.reset()
     }
 
@@ -144,7 +234,16 @@ class MainActivity : Activity() {
     @Deprecated("Uses platform results for the document picker and browser.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == ACCOUNT_PAGE) {
+        if (requestCode == COMPATIBILITY_ACTIVITY) {
+            waitingForCompatibility = false
+            if (resultCode == RESULT_FIRST_USER) {
+                CompatibilityWebView.afterProcessExit(this) { ready ->
+                    if (!isDestroyed && !isFinishing) {
+                        if (ready) launchCompatibility() else showAccountUnavailable()
+                    }
+                }
+            } else finish()
+        } else if (requestCode == ACCOUNT_PAGE) {
             val complete = accountPageResult
             accountPageResult = null
             complete?.invoke()
@@ -189,8 +288,47 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun forceCompatibility() = BuildConfig.LOCAL_FIXTURE && intent.getBooleanExtra(FORCE_COMPATIBILITY, false)
+
+    private fun prepareLauncherStorage(): Boolean {
+        val state = getSharedPreferences("account_launcher", MODE_PRIVATE)
+        val scope = state.getString(COMPATIBILITY_SCOPE, null)
+        when (webFeatures.storage) {
+            AccountStorage.PROCESS -> {
+                compatibilityScope = scope ?: CompatibilityWebView.newGeneration()
+                return scope != null || state.edit().putString(COMPATIBILITY_SCOPE, compatibilityScope).commit()
+            }
+            AccountStorage.PROFILE -> if (scope != null) {
+                // A change of storage mechanism requires a fresh sign-in. Never reopen the previous profile.
+                val account = getSharedPreferences("mobile_account", MODE_PRIVATE)
+                return account.edit().remove("profile").remove("account").commit() &&
+                    state.edit().remove(COMPATIBILITY_SCOPE).commit()
+            }
+            AccountStorage.UNAVAILABLE -> return false
+        }
+        return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchCompatibility() {
+        waitingForCompatibility = true
+        val activity = Intent(this, CompatibilityActivity::class.java).putExtra(COMPATIBILITY_SCOPE, compatibilityScope)
+        if (forceCompatibility()) activity.putExtra(FORCE_COMPATIBILITY, true)
+        startActivityForResult(activity, COMPATIBILITY_ACTIVITY)
+    }
+
+    private fun showAccountUnavailable() {
+        screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+    }
+
+    internal fun closeAccountForRestart() {
+        closeOnboarding()
+        retireCoveredRuntime()
+    }
+
     private fun showOnboarding(fragment: String = "", restore: Boolean = false, coverRuntime: Boolean = false) {
         closeOnboarding()
+        setStatusBarBackdrop(initialPageColor)
         if (coverRuntime) {
             runtime?.background()
             runtimeContainer?.visibility = View.INVISIBLE
@@ -198,12 +336,13 @@ class MainActivity : Activity() {
             closeRuntime()
             activeOrigin = null
         }
-        if (!MobileOnboardingView.supported()) {
-            screen(R.string.app_name).addView(body(getString(R.string.account_webview_required)))
+        val expectedStorage = if (isolatedProcess) AccountStorage.PROCESS else AccountStorage.PROFILE
+        if (webFeatures.storage != expectedStorage || (isolatedProcess && CompatibilityWebView.retired)) {
+            showAccountUnavailable()
             return
         }
-        val session = account ?: MobileAccountSession.get(this).also { account = it }
-        val browser = MobileOnboardingView(this, session, restore, { selection ->
+        val session = account ?: MobileAccountSession.get(this, isolatedProcess).also { account = it }
+        val browser = MobileOnboardingView(this, session, restore, webFeatures.documentStart, { selection ->
             if (session.confirmsAccount(selection.accountId)) {
                 val currentSelection = selected
                 if (runtime != null && currentSelection?.accountId == selection.accountId &&
@@ -211,6 +350,7 @@ class MainActivity : Activity() {
                 ) {
                     closeOnboarding()
                     runtimeContainer?.visibility = View.VISIBLE
+                    setStatusBarBackdrop(runtime?.statusBarColor ?: initialPageColor)
                     if (isForeground) runtime?.foreground()
                     return@MobileOnboardingView
                 }
@@ -238,6 +378,7 @@ class MainActivity : Activity() {
             beforeLogout = ::retireCoveredRuntime,
             leaveOnboarding = ::finish,
             showInstances = { showOnboarding("instances") },
+            onStatusBarColor = ::setStatusBarBackdrop,
         )
         onboarding = browser
         root.addView(browser.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -267,6 +408,7 @@ class MainActivity : Activity() {
     private fun openInstance(origin: WebOrigin, route: String? = null) {
         closeOnboarding()
         closeRuntime()
+        setStatusBarBackdrop(initialPageColor)
         activeOrigin = origin
         val provider = WebViewCompat.getCurrentWebViewPackage(this)
         if (provider == null) {
@@ -274,7 +416,10 @@ class MainActivity : Activity() {
             return
         }
         val auth = if (BuildConfig.LOCAL_FIXTURE) setOf(fixtureAuth) else NavigationPolicy.productionAuthentication
-        val accountBar = selected?.let {
+        val compatibilityChrome = selected != null && (isolatedProcess || !webFeatures.documentStart)
+        val loading = if (compatibilityChrome) WorkbenchLoading(this) else null
+        val avatar = if (compatibilityChrome) compatibilityAvatar(selected?.accountInitial) else null
+        val accountBar = selected?.takeUnless { compatibilityChrome }?.let {
             LinearLayout(this).apply {
                 addView(button(R.string.account) { showAccountFromRuntime("sheet-account") })
                 addView(button(R.string.switch_instance) { showAccountFromRuntime("sheet-instances") })
@@ -294,15 +439,27 @@ class MainActivity : Activity() {
             requestRecordingPermission = ::requestRecordingPermission,
             documents = documents,
             setUnreadCount = ::setUnreadCount,
+            setUnreadSessions = ::setUnreadSessions,
             resetUnreadCount = ::resetUnreadCount,
-            profileName = account?.profile()?.name,
+            profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
             setAccountActionAvailable = { available -> accountBar?.visibility = if (available) View.GONE else View.VISIBLE },
             instanceName = selected?.name,
+            loading = loading,
+            onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
+            compatibility = compatibilityChrome,
+            onStatusBarColor = { color -> if (onboarding == null) setStatusBarBackdrop(color) },
         )
+        if (compatibilityChrome) {
+            // On the compatibility path, hardware composition can retain stale
+            // tiles after a Workbench frame changes. Keep this fallback local to
+            // the instance WebView.
+            browser.view.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        }
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        if (!browser.bridgeInstalled) {
+        addWebViewSupportNotice(column)
+        if (!browser.bridgeInstalled && !compatibilityChrome) {
             column.addView(Button(this).apply {
                 text = getString(R.string.browser_mode, provider.versionName ?: getString(R.string.unknown_version))
                 isAllCaps = false
@@ -313,10 +470,77 @@ class MainActivity : Activity() {
             })
         }
         accountBar?.let(column::addView)
-        column.addView(browser.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val page = if (!compatibilityChrome) browser.view else FrameLayout(this).apply {
+            addView(browser.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            loading?.let {
+                addView(it.skeleton, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                addView(it.progress, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP))
+            }
+            avatar?.let {
+                val position = FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END).apply {
+                    marginEnd = dp(16)
+                }
+                addView(it, position)
+            }
+        }
+        column.addView(page, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         runtimeContainer = column
         root.addView(column)
         browser.load(route)
+    }
+
+    private fun addWebViewSupportNotice(column: LinearLayout) {
+        val key = webViewSupportNoticeKey ?: return
+        if (webViewSupportPreferences.getBoolean(key, false)) return
+
+        val notice = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(initialPageColor)
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+        }
+        notice.addView(TextView(this).apply {
+            setText(R.string.webview_support_notice_message)
+            textSize = 14f
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        notice.addView(button(R.string.webview_support_notice_acknowledge) {
+            webViewSupportPreferences.edit().putBoolean(key, true).apply()
+            column.removeView(notice)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        column.addView(notice)
+    }
+
+    private fun compatibilityAvatar(initial: String?): View {
+        val avatar = if (initial == null) {
+            ImageButton(this).apply { setImageResource(R.drawable.account_avatar) }
+        } else {
+            Button(this).apply {
+                text = initial
+                gravity = Gravity.CENTER
+                textSize = 11f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(0xFF007F9A.toInt())
+                setPadding(0, 0, 0, 0)
+            }
+        }
+        return avatar.apply {
+            visibility = View.GONE
+            stateListAnimator = null
+            val circle = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                if (initial == null) {
+                    setColor(0xFFF0F2F6.toInt())
+                } else {
+                    setColor(0xFFE4F2F6.toInt())
+                    setStroke(dp(1), 0xFF99D3E0.toInt())
+                }
+            }
+            background = InsetDrawable(circle, dp(8))
+            contentDescription = getString(R.string.account)
+            setOnClickListener { showAccountFromRuntime("sheet-account") }
+        }
     }
 
     private fun showFailure(message: Int) {
@@ -391,6 +615,8 @@ class MainActivity : Activity() {
     }
 
     private fun screen(title: Int): LinearLayout {
+        setStatusBarBackdrop(initialPageColor)
+        root.setBackgroundColor(initialPageColor)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(36), dp(24), dp(24))
@@ -428,6 +654,10 @@ class MainActivity : Activity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private companion object {
+        const val FORCE_COMPATIBILITY = "fixture_compatibility"
+        const val COMPATIBILITY_ACTIVITY = 46
+        const val COMPATIBILITY_SCOPE = "compatibility_scope"
+        const val STATE_WAITING_FOR_COMPATIBILITY = "waiting_for_compatibility"
         const val STATE_INSTANCE = "instance_origins"
         const val STATE_ACCOUNT = "workbench_account"
         const val STATE_ROUTE = "workbench_route"

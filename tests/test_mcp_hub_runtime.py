@@ -344,6 +344,26 @@ def test_cli_reads_are_unavailable_with_the_owner_down(generated, capsys, monkey
         assert mcp_cli.main(argv) == 1
         assert "not running" in capsys.readouterr().err
 
+@pytest.mark.parametrize(("flags", "name", "command"), [
+    ([], "suno", "vibe mcp suno --login"),
+    (["--global"], "music tools", "vibe mcp --global 'music tools' --login"),
+])
+def test_cli_lists_login_command_instead_of_empty_tools(runtime, capsys, flags, name, command):
+    from core.mcp_hub.definition import definition_from_provider
+    from vibe import mcp_cli
+
+    definition = definition_from_provider(name, {"url": "https://example.invalid/mcp"})
+    repository.write_avibe_definition(definition)
+    repository.publish(name, definition=definition, manifest={"auth": "needs_login"}, tools=[], commands=[])
+    reason = f"{name}: needs login — run {command}"
+    assert mcp_cli.main([*flags, "--list"]) == 0
+    assert f"- {reason}" in capsys.readouterr().out.splitlines()
+    assert mcp_cli.main([*flags, name, "--list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [reason]
+    assert mcp_cli.main([*flags, name, "--list", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["tools"] == []
+
+
 def test_cli_treats_help_as_a_server_name(generated, capsys):
     from vibe import mcp_cli
 

@@ -20,6 +20,8 @@ jobs:
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
       source_sha: ${{ steps.verify.outputs.source_sha }}
+      ios_gate_proof_mode: ${{ steps.verify.outputs.ios_gate_proof_mode }}
+      ios_gate_proof_sha: ${{ steps.verify.outputs.ios_gate_proof_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
     permissions:
       actions: read
@@ -49,13 +51,14 @@ jobs:
           # The ref only selects the workflow code. The script resolves the
           # dispatch/tag input through the API and never trusts a workflow
           # context SHA as the release source.
-          ref: ${{ github.ref }}
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
       - name: Require exact full master backstop
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.inputs.outputs.tag }}
-        run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+        run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --allow-ancestor
 
   resolve-tag:
     needs: release-backstop
@@ -335,6 +338,7 @@ jobs:
       - show-runtime-bundles
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - name: Checkout
@@ -533,6 +537,28 @@ jobs:
           cmp "$RUNNER_TEMP/dist-before.sha256" "$RUNNER_TEMP/dist-after.sha256"
           git checkout -- tests/test_upgrade_flow.py tests/test_install_script.py tests/e2e/test_install_command.py
 
+      - &checkout-release-gate
+        name: Checkout the workflow's release gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-gate
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            ios/scripts
+      - &reverify-release
+        name: Reverify release proof before publication
+        working-directory: release-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-backstop.outputs.tag }}
+          SOURCE_SHA: ${{ needs.release-backstop.outputs.source_sha }}
+        # Ignore editable installs of the tagged build source, including site .pth files.
+        run: >-
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          --tag "$RELEASE_TAG" --allow-ancestor --expected-source-sha "$SOURCE_SHA"
+
       - name: Upload GitHub release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -609,6 +635,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      actions: read
+      contents: read
       id-token: write  # Required for trusted publishing
     steps:
       - name: Download artifacts
@@ -624,6 +652,8 @@ jobs:
           test -n "$(find dist -maxdepth 1 -type f -name 'avibe_os-*.whl' -print -quit)"
           test -n "$(find dist -maxdepth 1 -type f -name 'avibe_os-*.tar.gz' -print -quit)"
 
+      - *checkout-release-gate
+      - *reverify-release
       - name: Publish avibe-os to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
         with:
@@ -645,6 +675,8 @@ jobs:
     # without colliding with the avibe-os publisher.
     environment: pypi-vibe-remote
     permissions:
+      actions: read
+      contents: read
       id-token: write  # Required for trusted publishing
     steps:
       - name: Download artifacts
@@ -659,6 +691,8 @@ jobs:
           find dist -type f ! \( -name 'vibe_remote-*' -o -name 'vibe-remote-*' \) -delete
           test -n "$(find dist -maxdepth 1 -type f -name 'vibe_remote-*' -print -quit)"
 
+      - *checkout-release-gate
+      - *reverify-release
       - name: Publish vibe-remote to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
         with:
@@ -707,6 +741,8 @@ jobs:
             --timeout 3600 \
             --interval 15
 
+      - *checkout-release-gate
+      - *reverify-release
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

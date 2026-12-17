@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import metadata
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, cli
 
 
@@ -179,7 +181,7 @@ def test_generate_vault_totp_code_api_standard_only_and_value_free_audit(vault_e
             fields=[{"name": "totp", "sealed": _sealed("seed")}],
             field_types={"totp": "totp"},
         )
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="AWS_ROOT",
             sealed=_sealed("p"),
@@ -216,12 +218,55 @@ def test_generate_vault_totp_code_api_standard_only_and_value_free_audit(vault_e
     assert exc.value.code == "protected_requires_sandbox"
     assert exc.value.status == 409
 
-    # Reveal context surfaces field_type='totp' for Protected TOTP fields.
-    ctx = api.create_vault_reveal_context("AWS_ROOT", {"field": "totp"})
+
+@pytest.mark.parametrize("converted", [False, True], ids=["fresh", "converted"])
+@pytest.mark.parametrize("field", ["value", "totp", "aws_2fa"])
+def test_protected_reveal_context_uses_selected_field_type(vault_engine, monkeypatch, converted, field):
+    from tests import test_vault_standard_upgrade as upgrade
+
+    single = field == "value"
+    with vault_engine.begin() as conn:
+        create_fixture_secret(
+            conn,
+            name="LOGIN",
+            protection="standard" if converted else "protected",
+            sealed=upgrade._std_sealed("default"),
+            default_field="value" if single else "password",
+            fields=None if single else [{"name": field, "sealed": upgrade._std_sealed(field)}],
+            field_types={field: "totp"},
+        )
+    if converted:
+        monkeypatch.setattr(api, "avault_rebox", upgrade._fake_rebox)
+        monkeypatch.setattr(api, "_publish_vaults_updated", lambda **kwargs: None)
+        monkeypatch.setattr(api, "release_vault_agent_scopes", lambda *args, **kwargs: None)
+        cred, factor_id = upgrade._setup_durable_passkey()
+        owner = upgrade._owner_context()
+        challenge = api.create_vault_standard_upgrade_challenge(
+            "LOGIN", {"recipient_public_key": upgrade.SANDBOX_PUBKEY}, origin=upgrade.ORIGIN, user_context=owner,
+        )
+        session = dict(origin=upgrade.ORIGIN, user_context=owner, owner_session_binding="test-owner")
+        reboxed = api.rebox_vault_standard_upgrade(
+            "LOGIN", upgrade._upgrade_assertion_payload(challenge["context"], cred, factor_id), **session,
+        )
+        envelopes = [
+            {"field": item["field"], "name": item["name"],
+             "envelope": upgrade._protected_envelope_dict(cred, item["name"], item["field"])}
+            for item in reboxed["items"]
+        ]
+        result = api.commit_vault_standard_upgrade("LOGIN", {
+            "commit_token": reboxed["commit_token"],
+            "recipient_public_key_sha256": upgrade.SANDBOX_PUBKEY_SHA256,
+            "envelopes": envelopes,
+        }, **session)
+        assert result["ok"] is True
+
+    ctx = api.create_vault_reveal_context("LOGIN", {"field": field})
     assert ctx["ok"] is True
     assert ctx["field_type"] == "totp"
-    ctx_pass = api.create_vault_reveal_context("AWS_ROOT", {"field": "password"})
-    assert ctx_pass["field_type"] == "secret"
+    if single:
+        assert api.create_vault_reveal_context("LOGIN")["field_type"] == "totp"
+    else:
+        assert api.create_vault_reveal_context("LOGIN", {"field": "password"})["field_type"] == "secret"
 
 
 def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, monkeypatch, capsys):
@@ -234,7 +279,7 @@ def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, mo
             fields=[{"name": "totp", "sealed": _sealed("seed")}],
             field_types={"totp": "totp"},
         )
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="AWS_ROOT",
             sealed=_sealed("p"),
@@ -303,7 +348,7 @@ def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, mo
 
 def test_update_secret_metadata_preserves_totp_type_and_field_types_change_expires_grants(vault_engine):
     with vault_engine.begin() as conn:
-        meta = vs.create_secret(
+        meta = create_fixture_secret(
             conn,
             name="TOTP_DEFAULT",
             sealed=_sealed("seed"),
@@ -465,7 +510,7 @@ def test_avault_totp_version_and_resident_agent_binary_gates(monkeypatch):
 
 def test_protected_totp_grant_scopes_unlock_material_and_bindings_to_totp_record_only(vault_engine, monkeypatch):
     with vault_engine.begin() as conn:
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="AWS_MULTI",
             sealed=_sealed("pass"),
@@ -580,7 +625,7 @@ def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires
 
     # CLI cmd_vault_totp expires stale resident-agent grant when avault reports grant missing.
     with vault_engine.begin() as conn:
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="PROT_TOTP",
             sealed=_sealed("seed"),
@@ -621,7 +666,7 @@ def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires
 def test_totp_grant_lookup_matches_requested_field_and_delivery_revalidates_field_type(vault_engine):
     with vault_engine.begin() as conn:
         # 1. Multi-TOTP secret: a grant approved for LOGIN.primary must NOT be selected for LOGIN.backup.
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="DUAL_TOTP",
             sealed=_sealed("pass"),
@@ -680,8 +725,7 @@ def test_totp_grant_lookup_matches_requested_field_and_delivery_revalidates_fiel
 def test_totp_capability_gate_and_cli_refusal(vault_engine, monkeypatch, capsys):
     from vibe import vault_sandbox_release
 
-    # The parent does not advertise Protected TOTP reveal for the current pin.
-    assert vault_sandbox_release.supports_totp_reveal() is False
+    assert vault_sandbox_release.supports_totp_reveal() is True
 
     # When local helper lacks TOTP support, both capabilities are False and CLI refuses in one sentence.
     monkeypatch.setattr(api, "avault_supports_totp", lambda: False)
@@ -696,15 +740,14 @@ def test_totp_capability_gate_and_cli_refusal(vault_engine, monkeypatch, capsys)
     assert "local credential helper" in err["error"]
     assert "avault" not in err["error"].lower()
 
-    # With helper >= 0.1.16 on current sandbox pin: Standard True, Protected stays False.
     monkeypatch.setattr(api, "avault_supports_totp", lambda: True)
-    res_std = api.get_vault_secrets()
-    assert res_std["capabilities"] == {"totp_standard": True, "totp_protected": False}
-
-    # Only when BOTH helper >= 0.1.16 AND the pinned sandbox build is registered in TOTP_REVEAL_PIN_IDS
-    # does Protected TOTP enable.
-    current_pin = vault_sandbox_release.current_support()
-    assert current_pin is not None
-    monkeypatch.setattr(vault_sandbox_release, "TOTP_REVEAL_PIN_IDS", frozenset({current_pin.pin_id}))
     res_both = api.get_vault_secrets()
     assert res_both["capabilities"] == {"totp_standard": True, "totp_protected": True}
+
+    legacy = json.loads((Path(__file__).parent / "fixtures/vault-sandbox-legacy-pins.json").read_text())
+    unknown = vault_sandbox_release.load_packaged_pin()
+    unknown["sandboxVersion"] += ".unrecognized"
+    for pin in [*legacy.values(), unknown]:
+        monkeypatch.setattr(vault_sandbox_release, "load_packaged_pin", lambda pin=pin: pin)
+        assert vault_sandbox_release.supports_totp_reveal() is False
+        assert api.vault_totp_capabilities() == {"totp_standard": True, "totp_protected": False}

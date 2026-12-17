@@ -126,6 +126,6 @@ def test_other_response_endings_are_lossless_and_never_replayed(tmp_path, error,
                 async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}) as response:
                     assert response.status == 200 and await response.read() == body
                 if error == "server_error":
-                    assert service.store.load().sources[0].state.status == "cooldown"
+                    assert service.store.load().sources[0].state_for("shared-model").status == "cooldown"
         assert calls == 1
     asyncio.run(run())

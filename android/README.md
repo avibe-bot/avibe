@@ -19,9 +19,17 @@ pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin
 [Gradle Java compatibility table](https://docs.gradle.org/8.13/userguide/compatibility.html#java_runtime),
 and [Kotlin Gradle Plugin compatibility table](https://kotlinlang.org/docs/gradle-configure-project.html).
 API 26 is the development floor for the WebView renderer recovery callback.
-The device matrix will establish the supported Android and WebView versions.
 The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
 suffixes for local builds. System WebView is the only Web runtime.
+
+The minimum supported WebView engine is Chromium 111 (decision of December 17,
+2026). Older engines can still open Workbench and see a dismissible notice
+once per Chromium major. Selecting **Got it** remembers the acknowledgement
+across app restarts and in-place app upgrades. Clearing app data or
+reinstalling starts fresh. Chromium 111 and later never show the notice.
+Keep the existing compatibility path for missing `MULTI_PROFILE` or
+`DOCUMENT_START_SCRIPT`. Engines below the floor receive no new styling
+workarounds.
 
 The Gradle build packages the shared mobile Web UI and uses Python 3 to
 generate its grouped open-source notices. Install the locked npm dependencies
@@ -75,6 +83,25 @@ done
 
 On completion, remove the port forward and both reverse mappings before
 stopping the fixture server and emulator.
+
+`AUTH-SETUP-949` exercises account retirement on the compatibility path.
+Start the loopback server with `--workbench --compat-chat` and no discovery
+faults. Use the isolated `avibe_api35_aosp_arm64` emulator on `emulator-5562`
+with ADB on port 5038, no default network, and the fixture APK and both reverse
+mappings from above. Put `adb` on `PATH`, then run from the repository root:
+
+```sh
+AVIBE_ANDROID_COMPAT_SCENARIO=1 python -m pytest \
+  tests/scenarios/auth_setup/test_android_compat_account_scenario.py
+```
+
+The test clears the fixture package and forces the two missing WebView
+capabilities observed on HONOR 50. The real restricted message listener
+remains in use. After an authenticated sign-out returns 503, the scenario
+checks process replacement, same-origin account isolation, and cold launch
+restoration. Ordinary CI skips this test. Launch without the flag on the
+same emulator to check the ordinary profile and Workbench bridge.
+
 The direct picker below supports the separate runtime regression tests.
 
 Run its fixture server on the development machine and keep it open during the preview.

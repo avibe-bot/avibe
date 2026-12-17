@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -23,6 +24,60 @@ from storage.models import scope_settings
 from storage.settings_service import make_scope_id
 
 logger = logging.getLogger(__name__)
+
+
+class ChannelNames:
+    """Controller-loop cache. A miss never waits for network I/O on the admission path."""
+
+    def __init__(self) -> None:
+        self._names: dict[tuple[str, str], tuple[Any, float, str | None]] = {}
+        self._pending: dict[tuple[str, str], asyncio.Task] = {}
+
+    async def lookup(self, client: Any, context: MessageContext) -> str | None:
+        data = context.platform_specific or {}
+        platform = resolve_context_platform(context)
+        if data.get("is_dm") or platform == "wechat":
+            return None
+        if platform == "telegram":
+            return data.get("chat_title")
+        if client is None or platform not in {"slack", "discord", "lark", "feishu"}:
+            return None
+        key = (platform, context.channel_id)
+        loop = asyncio.get_running_loop()
+        cached = self._names.get(key)
+        if cached and cached[0] is client and cached[1] > loop.time():
+            return cached[2]
+        if key in self._pending or len(self._pending) >= 32:
+            return None
+
+        async def refresh() -> str | None:
+            name = None
+            try:
+                # Slack Connect may already have fetched the channel during routing.
+                lookup = getattr(client, "_get_channel_info_cached", None) if platform == "slack" and not cached else None
+                info = await (lookup or client.get_channel_info)(key[1])
+                value = info.get("name")
+                # Discord and Lark return the ID as a fallback on failure.
+                if isinstance(value, str) and value != key[1]:
+                    name = value
+            except Exception:
+                logger.debug("IM channel name unavailable")
+            if len(self._names) >= 512:
+                self._names.pop(next(iter(self._names)))
+            self._names[key] = (client, loop.time() + (60 if name else 5), name)
+            return name
+
+        task = self._pending[key] = asyncio.create_task(refresh())
+        deadline = loop.call_later(5, task.cancel)
+
+        def finished(_task: asyncio.Task) -> None:
+            deadline.cancel()
+            self._pending.pop(key, None)
+
+        task.add_done_callback(finished)
+        # Let in-memory adapter lookups finish. A suspended lookup only warms the next input.
+        await asyncio.sleep(0)
+        return task.result() if task.done() and not task.cancelled() else None
 
 
 # Bot attachments appear in an unquoted file list. Keep only a bounded media
@@ -79,7 +134,8 @@ def _still_bound(conn: Connection, context: MessageContext, handle: str) -> bool
 
 
 def reserve_bot_input(
-    context: MessageContext, handle: str, text: str, sender_name: str, files: list[FileAttachment]
+    context: MessageContext, handle: str, text: str, sender_name: str, files: list[FileAttachment],
+    *, channel_name: str | None = None,
 ) -> dict[str, Any] | None:
     """Commit the input and its media together, or leave both with the caller."""
     session_id = bot_session_id(handle)
@@ -91,7 +147,7 @@ def reserve_bot_input(
             return None
         refs = register_im_files(conn, session_id, None, files, for_bot=True)
         row = admit_bot_im_input(conn, context, session_id=session_id, sender_name=sender_name,
-                                 text=text, attachments=refs, delivery_id=delivery_id).delivery
+                                 channel_name=channel_name, text=text, attachments=refs, delivery_id=delivery_id).delivery
         if row["id"] != delivery_id:
             conn.rollback()  # A duplicate doesn't own its new downloads or their media rows.
             return None

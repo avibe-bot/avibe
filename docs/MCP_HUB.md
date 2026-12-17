@@ -97,7 +97,7 @@ Limitations:
 
 ## OAuth login
 
-HTTP definitions may include Claude-format OAuth options such as `"oauth": {"scopes": "offline_access"}`. When a server requires OAuth it remains visible as **needs login**, but its tools are not added to the Agent prompt until login succeeds.
+HTTP definitions may include Claude-format OAuth options such as `"oauth": {"scopes": "offline_access"}`. When a server requires OAuth it remains visible as **needs login**, but its tools are not added to the Agent prompt until login succeeds. `vibe mcp --list` and `vibe mcp <name> --list` show it as `needs login` with the command to run, for example `- suno: needs login — run vibe mcp suno --login`.
 
 Use **Log in** in the Skills page, or:
 

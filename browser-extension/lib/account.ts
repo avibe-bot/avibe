@@ -1,5 +1,4 @@
-import { decodeBase64url } from './encoding';
-import { asInteger, asObject, asString, httpsOrigin, type InstancePin, verifyManifest } from './manifest-trust';
+import { asInteger, asObject, asString, httpsOrigin, manifestRootsAsset, type InstancePin, type ManifestRoots, verifyManifest } from './manifest-trust';
 import { authorizeAccount } from './oauth';
 
 const api = '/api/browser-extension';
@@ -27,8 +26,7 @@ export interface DirectoryEntry {
 export interface AccountConfig {
   origin: string;
   clientId: string;
-  keyId: string;
-  root: string;
+  roots?: ManifestRoots;
 }
 
 function account(raw: unknown): Account {
@@ -39,6 +37,8 @@ function account(raw: unknown): Account {
 export class ExpiredAccountError extends Error {}
 
 export class AccountClient {
+  private packagedRoots?: Promise<ManifestRoots>;
+
   constructor(private readonly config: AccountConfig) {}
 
   async signIn(): Promise<AccountSession> {
@@ -71,10 +71,17 @@ export class AccountClient {
 
   async manifest(session: AccountSession) {
     const { manifest } = asObject(await this.request(session, '/manifest'));
-    const root = await crypto.subtle.importKey('raw', decodeBase64url(this.config.root), 'Ed25519', false, ['verify']);
+    const roots = this.config.roots ?? await (this.packagedRoots ??= this.loadPackagedRoots());
     return verifyManifest(asString(manifest), {
-      issuer: this.config.origin, clientId: this.config.clientId, accountId: session.account.id, keyId: this.config.keyId, root,
+      issuer: this.config.origin, clientId: this.config.clientId, accountId: session.account.id, roots,
     });
+  }
+
+  private async loadPackagedRoots(): Promise<ManifestRoots> {
+    const response = await fetch(chrome.runtime.getURL(manifestRootsAsset));
+    if (!response.ok) throw new Error('Manifest roots unavailable');
+    const roots = asObject(await response.json());
+    return Object.fromEntries(Object.entries(roots).map(([kid, root]) => [kid, asString(root)]));
   }
 
   async assertion(session: AccountSession, pin: InstancePin, challenge: string, digest: string): Promise<string> {

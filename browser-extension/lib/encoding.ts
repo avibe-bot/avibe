@@ -12,3 +12,7 @@ export function decodeBase64url(text: string): Uint8Array<ArrayBuffer> {
   if (base64url(bytes) !== text) throw new Error('Noncanonical base64url');
   return bytes;
 }
+
+export async function credentialGeneration(credential: string): Promise<string> {
+  return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', decodeBase64url(credential))));
+}

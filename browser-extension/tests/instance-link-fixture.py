@@ -1,6 +1,7 @@
 """Run the avibe instance channel against the Chromium extension on loopback TLS."""
 
 import asyncio
+from contextlib import aclosing
 import base64
 import hashlib
 import json
@@ -23,15 +24,20 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from config.v2_config import V2Config
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
+from storage import projects_service, workbench_sessions_service
+from storage.models import agent_sessions
+from tests.browser_recovery_process import RestartableBrowserController
+from tests.device_channel_fixture import accept_instance_account
 from tests.test_browser_channel_identity import (
     _account_caller,
     _create_session,
     account_socket,
     link_assertion,
     paired_config,
+    synthetic_custody as synthetic_custody,
 )
-from vibe import browser_channel_identity, ui_server
-from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV
+from vibe import browser_channel_identity, internal_client, ui_browser_account_channel, ui_server
+from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_loopback_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/api/browser-extension"
@@ -60,6 +66,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     stream_gets = 0
     requests = []
     posts = 0
+    local_gets = 0
     stalled_stream = None
     live_stream = None
     silence_started = None
@@ -69,7 +76,48 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     evidence_path = os.environ.get("AVIBE_LINK_FIXTURE_EVIDENCE")
     control = secrets.token_urlsafe(32)
     state = account_socket
-    assert browser_channel_identity.load_registered_browser_identity().private_key.public_key().public_bytes_raw() == state.key
+    drop_replies = []
+    dropped_replies = []
+    dispatched_reads = []
+    handover_frames = []
+    disconnect_frames = []
+    retirement_frames = []
+    route_offline = False
+    drop_revoke_receipt = False
+    track_revocation = False
+    read_frame = ui_browser_account_channel._ProtectedStream.read
+    send_frame = ui_browser_account_channel._ProtectedStream.send
+
+    async def read_for_disconnect(stream):
+        frame = await read_frame(stream)
+        if track_revocation:
+            disconnect_frames.append(frame["type"])
+        return frame
+
+    async def send_with_fixture_cut(stream, frame):
+        nonlocal route_offline, drop_revoke_receipt
+        kind = frame["type"]
+        if track_revocation and kind == "link.revoked" and drop_revoke_receipt:
+            drop_revoke_receipt = False
+            route_offline = True
+            retirement_frames.append("receipt_dropped")
+            raise ui_browser_account_channel.InvalidBrowserTransport
+        if track_revocation and kind == "error" and frame.get("code") == "credential_retired":
+            retirement_frames.append("credential_retired")
+        if drop_replies and (kind, frame.get("code")) == drop_replies[0]:
+            dropped_replies.append({"type": kind, "hold_id": frame.get("hold_id")})
+            drop_replies.pop(0)
+            raise ui_browser_account_channel.InvalidBrowserTransport
+        if kind == "browser.read":
+            dispatched_reads.append((frame["hold_id"], frame["operation_id"]))
+        await send_frame(stream, frame)
+        if kind in {"hold.ended", "handover.offer", "handover.result"}:
+            handover_frames.append({"stream": id(stream), "type": kind, "hold_id": frame.get("hold_id"),
+                                    "request_id": frame.get("request_id"), "code": frame.get("code")})
+
+    monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
+    monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "read", read_for_disconnect)
+    assert browser_channel_identity.load_registered_browser_identity().public_key == encode(state.key)
     caller = _account_caller(state, "ses_extension_chromium_fixture")
     if os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1":
         from tests.test_browser_channel_identity import _start_snapshot_turn
@@ -78,26 +126,77 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     with settings_writer() as db:
         _create_session(db, caller.session_id, title="Read the sample page")
 
-    with socket.socket() as listener:
+    child = None
+    original_request = internal_client.browser_channel_request
+    original_events = internal_client.browser_channel_events
+
+    async def controller_request(operation, data):
+        call = child.request if child is not None else original_request
+        return await call(operation, data)
+
+    async def controller_events(ticket):
+        call = child.events if child is not None else original_events
+        async with aclosing(call(ticket)) as stream:
+            async for frame in stream:
+                yield frame
+
+    monkeypatch.setattr(internal_client, "browser_channel_request", controller_request)
+    monkeypatch.setattr(internal_client, "browser_channel_events", controller_events)
+
+    with socket.socket() as listener, socket.socket() as loopback_listener:
         listener.bind(("127.0.0.1", 0))
+        loopback_listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
+        loopback_port = loopback_listener.getsockname()[1]
         account_origin = f"https://127.0.0.1:{port}"
         instance_origin = f"https://instance.fixture.test:{port}"
         page_origin = f"https://page.fixture.test:{port}"
         config = V2Config.load()
         config.remote_access.vibe_cloud.public_url = instance_origin
         config.save()
-        assert browser_channel_identity.register_browser_identity().private_key.public_key().public_bytes_raw() == state.key
+        assert browser_channel_identity.register_browser_identity().public_key == encode(state.key)
         claims = state.claims
 
         async def fixture(request):
-            nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting
+            nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting, child
+            nonlocal route_offline, drop_revoke_receipt, track_revocation
             params = request.query_params
             path = request.url.path
             if path == "/fixture/control":
                 if request.headers.get("X-Fixture-Control") != control:
                     return Response(status_code=403)
                 action = (await request.json())
+                if "route_offline" in action:
+                    route_offline = action["route_offline"]
+                if action.get("replace_connection"):
+                    connection, = state.service._by_device.values()
+                    await state.service.detach(connection)
+                if action.get("version_increase"):
+                    claims["key_version"] += 1
+                    monkeypatch.setattr(browser_channel_identity, "_KEY_VERSION", claims["key_version"])
+                if action.get("drop_revoke_receipt"):
+                    track_revocation = drop_revoke_receipt = True
+                if action.get("start_controller"):
+                    accept_instance_account(claims["instance_id"], claims["sub"], "member", kind="personal")
+                    with settings_writer() as db:
+                        project = projects_service.create_project(db, str(tmp_path))
+                        db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(
+                            scope_id=project["scope_id"], agent_backend="vibey",
+                        ))
+                    child = RestartableBrowserController(caller.session_id, claims)
+                    await asyncio.to_thread(child.start)
+                    started = await child.control(reply=True)
+                    for connection in list(state.service._by_device.values()):
+                        await state.service.detach(connection)
+                    return JSONResponse(started)
+                if action.get("restart_controller"):
+                    assert child is not None
+                    await asyncio.to_thread(child.stop)
+                    await asyncio.to_thread(child.start, defer_rerun=True)
+                    return JSONResponse(await child.control())
+                if "controller" in action:
+                    assert child is not None
+                    return JSONResponse(await child.control(**action["controller"]))
                 if "origin" in action:
                     origin = action["origin"]
                     assert re.fullmatch(r"chrome-extension://[a-p]{32}", origin)
@@ -110,19 +209,29 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     manifest_gate.set()
                     manifest_gate = None
                 if action.get("end_active"):
-                    conn, = state.service._by_device.values()
-                    assert conn.hold is not None
-                    await state.service.take_back(conn.id, conn.hold.id, "taken_back")
+                    with settings_writer() as db:
+                        from storage.browser_handover_grants import active_for_session
+
+                        grant, = active_for_session(db, caller.session_id)
+                    await state.service.take_back_from_chat(caller, grant["id"])
+                if action.get("archive_and_offer"):
+                    next_caller = _account_caller(state, "ses_extension_after_archive", "turn-after-archive")
+                    with settings_writer() as db:
+                        workbench_sessions_service.archive_session(db, "ses_extension_archive")
+                        _create_session(db, next_caller.session_id, title="Next synthetic page")
+                    state.live_turns.add((next_caller.session_id, next_caller.turn_id))
+                    device_id, = state.service._by_device
+                    return JSONResponse(await state.service.create(next_caller, device_id))
+                if action.get("create_archive_offer"):
+                    archive_caller = _account_caller(state, "ses_extension_archive", "turn-before-archive")
+                    with settings_writer() as db:
+                        _create_session(db, archive_caller.session_id, title="Synthetic page in a chat to archive")
+                    state.live_turns.add((archive_caller.session_id, archive_caller.turn_id))
+                    device_id, = state.service._by_device
+                    return JSONResponse(await state.service.create(archive_caller, device_id))
                 if action.get("create"):
                     device_id, = state.service._by_device
                     return JSONResponse(await state.service.create(caller, device_id))
-                if action.get("snapshot"):
-                    try:
-                        return JSONResponse(await state.request("agent", {
-                            "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
-                        }))
-                    except MobileError as error:
-                        return JSONResponse({"code": error.code})
                 if action.get("silence"):
                     assert live_stream is not None
                     stalled_stream = live_stream
@@ -130,11 +239,38 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 if action.get("disconnect"):
                     conn, = state.service._by_device.values()
                     await state.service.detach(conn)
+                if action.get("stop_loopback"):
+                    predecessor, = state.service._by_device.values()
+                    local_server.should_exit = True
+                    await asyncio.wrap_future(local_task)
+                    await asyncio.wait_for(predecessor.closed.wait(), 3)
+                if action.get("drop_acceptance_receipts"):
+                    assert not drop_replies
+                    drop_replies.extend((("handover.result", "accepted"), ("hold.recovery", "attached")))
+                if action.get("snapshot"):
+                    try:
+                        return JSONResponse(await controller_request("agent", {
+                            "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
+                        }))
+                    except MobileError as error:
+                        return JSONResponse({"code": error.code})
+                with settings_writer() as db:
+                    from sqlalchemy import select
+                    from storage.browser_handover_grants import grants
+
+                    rows = db.execute(select(grants).order_by(grants.c.ended_at, grants.c.revision)).mappings().all()
                 return JSONResponse({
-                    "connections": len(state.service._by_device), "gets": stream_gets, "posts": posts,
-                    "active": [connection.hold.id for connection in state.service._by_device.values() if connection.hold],
-                    "ended": [event.reason for event in state.service.holds._ended.values()],
+                    "connections": len(state.service._by_device), "gets": stream_gets, "local_gets": local_gets,
+                    "posts": posts, "loopback_port": loopback_port,
+                    "active": [row["id"] for row in rows if row["ended_reason"] is None],
+                    "attached": [connection.recovered_hold_id for connection in state.service._by_device.values()
+                                 if connection.recovered_hold_id is not None],
+                    "ended": [row["ended_reason"] for row in rows if row["ended_reason"] is not None],
                     "requests": requests, "manifest_waiting": manifest_waiting,
+                    "dropped_replies": dropped_replies, "dispatched_reads": dispatched_reads,
+                    "handover_frames": handover_frames,
+                    "disconnect_frames": disconnect_frames, "retirement_frames": retirement_frames,
+                    "key_version": claims["key_version"],
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })
             if path == "/fixture/seed":
@@ -145,11 +281,13 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             if path == "/fixture/page":
                 return HTMLResponse('<!doctype html><html lang="en"><title>Example invoice</title><body>Example invoice café</body></html>')
             if path == "/fixture/sensitive":
+                receipt = "Example invoice café for fixture product.\n" * 2500
                 return HTMLResponse('''<!doctype html><title>Sensitive fixture</title><h1>Visible fixture receipt</h1>
                     <input type="password" value="synthetic-password-marker">
                     <input autocomplete="cc-number" value="synthetic-card-marker">
                     <input name="cvv" value="synthetic-cvv-marker">
-                    <p>synthetic-password-marker synthetic-card-marker synthetic-cvv-marker</p>''')
+                    <p>synthetic-password-marker synthetic-card-marker synthetic-cvv-marker</p>'''
+                    f"<pre>{receipt}</pre><p>End of fixture receipt</p>")
             if path == "/fixture/uncertain":
                 return HTMLResponse('''<!doctype html><title>Uncertain fixture</title>
                     <div contenteditable aria-label="Payment details">synthetic-unknown-field</div>''')
@@ -186,7 +324,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 fields = {"v": 1, "iss": account_origin, "aud": CID, "sub": ACCOUNT["id"], "iat": now, "exp": now + 300,
                           "instances": [{"instance_id": claims["instance_id"], "origin": instance_origin,
                                          "binding_id": claims["binding_id"], "key_version": claims["key_version"],
-                                         "public_key": encode(state.key)}]}
+                                         "public_key": encode(state.key),
+                                         "local_candidate": {"port": loopback_port, "exp": now + 180}}]}
                 head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": CID}
                 signed = ".".join(encode(json.dumps(part).encode()) for part in (head, fields))
                 return JSONResponse({"manifest": signed + "." + encode(manifest_signer.sign(signed.encode()))})
@@ -200,16 +339,25 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 return JSONResponse({"assertion": state.make_token(new_claims), "expires_in": 60})
             return Response(status_code=404)
 
-        async def application(scope, receive, send):
-            nonlocal stream_gets, posts, live_stream, silence_ended
+        async def application(scope, receive, send, *, loopback=False):
+            nonlocal stream_gets, local_gets, posts, live_stream, silence_ended
             if scope["path"] != CONNECTION_PATH:
+                if loopback:
+                    return await local_app(scope, receive, send)
                 result = await fixture(Request(scope, receive))
                 return await result(scope, receive, send)
             method = scope["method"]
             headers = dict(scope["headers"])
             trace = {"method": method, "cookie": b"cookie" in headers, "authorization": b"authorization" in headers,
-                     "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"])}
+                     "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"]),
+                     "loopback": loopback}
+            if method == "OPTIONS":
+                trace["preflight_method"] = headers.get(b"access-control-request-method", b"").decode()
             requests.append(trace)
+            if route_offline and method == "GET":
+                trace["status"] = 503
+                response = Response(status_code=503, headers={"Access-Control-Allow-Origin": origin})
+                return await response(scope, receive, send)
             if method == "POST" and stalled_stream is not None and headers.get(b"x-avibe-stream") == stalled_stream:
                 # Simulate a lost uplink after TLS. The browser still receives HTTP acknowledgments.
                 trace["dropped"] = True
@@ -219,26 +367,39 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             stream_id = None
 
             async def observe(message):
-                nonlocal stream_gets, posts, live_stream, stream_id
+                nonlocal stream_gets, local_gets, posts, live_stream, stream_id
                 if message["type"] == "http.response.start":
                     status = message["status"]
                     trace["status"] = status
                     if method == "GET" and status == 200:
-                        stream_gets += 1
+                        if loopback:
+                            local_gets += 1
+                        else:
+                            stream_gets += 1
                         live_stream = stream_id = dict(message["headers"])[b"x-avibe-stream"]
                     posts += method == "POST" and status == 204
+                if method == "GET" and message["type"] == "http.response.body" and "preamble" not in trace:
+                    trace["preamble"] = message.get("body") == b"AVB2"
                 await send(message)
 
             try:
-                await ui_server.app(scope, receive, observe)
+                await (local_app if loopback else ui_server.app)(scope, receive, observe)
             finally:
                 if stream_id is not None and stream_id == stalled_stream and silence_ended is None:
                     silence_ended = time.monotonic()
 
         server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None, access_log=False,
                                               ssl_keyfile=str(key), ssl_certfile=str(cert)))
+        local_app = create_loopback_browser_app(loopback_port)
+
+        async def local_application(scope, receive, send):
+            await application(scope, receive, send, loopback=True)
+
+        local_server = uvicorn.Server(uvicorn.Config(local_application, lifespan="off", log_config=None,
+            access_log=False, proxy_headers=False, timeout_graceful_shutdown=0))
         portal = state.client.portal
         task = portal.start_task_soon(server.serve, [listener])
+        local_task = portal.start_task_soon(local_server.serve, [loopback_listener])
         try:
             with httpx.Client(verify=ssl.create_default_context(cafile=cert), trust_env=False) as client:
                 for _ in range(200):
@@ -264,4 +425,10 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             subprocess.run(["node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=120)
         finally:
             server.should_exit = True
-            task.result(timeout=10)
+            local_server.should_exit = True
+            try:
+                task.result(timeout=10)
+                local_task.result(timeout=10)
+            finally:
+                if child is not None:
+                    child.close()

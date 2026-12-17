@@ -64,9 +64,15 @@ Android applications, is outside this plan. It is a third platform with its own
 toolchain, application model, distribution, and acceptance results. A Huawei or
 Honor phone that still runs Android APKs remains in this plan.
 
-The minimum Android API level and minimum supported WebView package are open
-decisions. The device lab selects them from observed bridge, authentication,
-media, and file behavior rather than from market-share estimates alone.
+The minimum Android API level for release remains a device-matrix decision.
+On December 17, 2026, the owner set the minimum supported WebView engine to
+Chromium 111. Android reads the Chromium major from the provider's default
+WebView user agent. Workbench stays usable on older engines and shows a
+dismissible notice once per Chromium major. The acknowledgement survives
+app upgrades and resets if app data is cleared or the app is reinstalled.
+Chromium 111 and later do not show the notice. Existing compatibility for
+missing `MULTI_PROFILE` or `DOCUMENT_START_SCRIPT` remains available, with
+no new styling workarounds for engines below the floor.
 
 ## 3. Shared product and separate shells
 
@@ -157,8 +163,24 @@ the guide has a Back action on both platforms.
 
 Native reuses the existing email, password, TOTP, and recovery-code endpoints.
 The current WebView profile holds the control plane and runtime cookies. Logout
-retires that profile locally, even if the server cannot be reached. Android
-requires support for isolated WebView profiles. This Android onboarding slice
+retires that profile locally, even if the server cannot be reached. On API 28
+and later, a provider with the restricted message listener can use a dedicated
+app process and a private WebView data directory when profiles are unavailable.
+Account changes start a fresh process and data directory. A cold launch under the
+same account restores the last available instance. Changing between storage modes
+requires a fresh sign-in. If document-start scripts are unavailable, the bundled
+account page loads its bridge before React. On the compatibility path, Android
+shows a native skeleton and top progress line during the initial instance
+load. An avatar sits at the trailing edge of the Workbench header and opens
+the native account page, which includes Switch instance. The instance uses a
+software layer to avoid stale tiles observed with hardware composition in the
+API 35 fixture. A restricted bridge is installed on the committed instance
+main frame through the origin-scoped message listener. It exposes native
+PCM capture, haptics, and local unread updates. Workbench checks at startup
+and when the bridge becomes ready, so compatibility features require both
+the APK and an updated instance.
+
+This Android onboarding slice
 shows email and password sign-in. It omits provider and primary passkey
 sign-in. A passkey-only account can use a recovery code or add an authenticator
 from account settings. An enrollment gate directs the user to set up two-step
@@ -365,10 +387,14 @@ The supported notification model is:
    foregrounded and fetches missed messages when opened. While the app is in
    the background and its WebView still receives unread updates, Android can
    post one local system notification with the number of new replies. Opening
-   it returns to the selected instance. Returning to the foreground or clearing
-   the unread count removes the notification. Android 13 and later ask once
-   after the Workbench supplies its first unread count. Delivery depends on the
-   existing stream and stops when the OS suspends or stops the app.
+   it returns to the conversation in the live selected instance. The app
+   clears the notification on return to the foreground or when that
+   conversation's unread count reaches zero. Android 13 and later ask once
+   after an unread count increases. If the increase is observed in the
+   background, the request waits until the app returns to the foreground.
+   This uses the Android notification permission on MagicOS as well.
+   Delivery depends on the existing stream and stops when the OS suspends
+   or stops the app.
 2. After the separate shared-core capability is delivered, an eligible
    Workbench event may notify the user's bound WeChat or Feishu/Lark private
    destination without duplicating an active foreground surface.

@@ -59,7 +59,17 @@ def install(conn, owner: registry.Owner, evidence: BrowserInstallation, now: int
 
 
 def known(conn, owner: registry.Owner, digest: str, binding_id: str, now: int):
-    link = registry._known_device_digest(conn, _digest_hex(digest), now, expected_kind=_KIND)
+    key = _digest_hex(digest)
+    try:
+        link = registry._known_device_digest(conn, key, now, expected_kind=_KIND)
+    except MobileError as error:
+        # Callers have already checked the current registered binding and pairing.
+        # Only the irreversible ledger disposition proves this exact credential can never be used again.
+        if error.code == "link_revoked" and conn.scalar(select(registry.digests.c.state).where(
+            registry.digests.c.digest == key,
+        )) == "retired":
+            raise MobileError("credential_retired", 403) from None
+        raise
     registry.require_pairing(link, owner)
     evidence = conn.execute(select(browser_account_links).where(
         browser_account_links.c.link_epoch == link["epoch"],

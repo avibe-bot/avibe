@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
-from sqlalchemy import Engine, and_, func, or_, select
+from sqlalchemy import Engine, and_, func, literal, literal_column, or_, select, union_all
 
 from storage.background import (
     EXECUTION_RUN_TYPES,
@@ -17,6 +17,7 @@ from storage.background import (
     normalize_run_status,
 )
 from storage.delivery_states import DELIVERY_STATE_MATRIX, policy_for
+from storage.message_deliveries import TURN_OWNER_STATES, live_turn_predicate
 from storage.models import (
     agent_runs,
     agent_sessions,
@@ -58,11 +59,93 @@ _TERMINAL_RAW_RUN_STATUSES = tuple(
     for raw, normalized in RUN_STATUS_ALIASES.items()
     if normalized in TERMINAL_RUN_STATUSES
 )
-_TERMINAL_DELIVERY_STATES = tuple(
-    state
-    for state, policy in DELIVERY_STATE_MATRIX.items()
-    if policy.ordering == "terminal"
+_NONTERMINAL_RAW_RUN_STATUSES = tuple(
+    raw for raw, normalized in RUN_STATUS_ALIASES.items() if normalized in {"queued", "running"}
 )
+_TERMINAL_DELIVERY_STATES = tuple(
+    state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering == "terminal"
+)
+_NONTERMINAL_DELIVERY_STATES = tuple(
+    state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
+)
+
+
+def _index_keys(column):
+    """One seek per distinct non-NULL leading key, not DISTINCT over history.
+
+    HFR-133/134/148: even an unrecognized persisted state must reach the
+    fail-closed classifier. Run status isn't constrained, and even the two
+    CHECK-constrained tables can contain drifted values. Do this inside the
+    ownership statement, in the same WAL snapshot.
+    """
+    keys = select(func.min(column).label("value")).cte(recursive=True)
+    successor = select(func.min(column)).where(column > keys.c.value).correlate(keys)
+    return keys.union_all(select(successor.scalar_subquery()).where(keys.c.value.is_not(None)))
+
+
+def _owner_keys(column, live, terminal):
+    # Apply the complement only to the tiny set of distinct keys. The
+    # growing table itself sees a positive IN, even for unknown owners.
+    keys = _index_keys(column)
+    value = keys.c.value
+    return select(value).where(or_(value.in_(live), value.not_in((*live, *terminal))))
+
+
+# A Turn query binds each id three times. Leave room for the fixed terms
+# under SQLite's legacy 999-variable limit. All batches share one BEGIN.
+_OWNERSHIP_BATCH_SIZE = 200
+
+
+def _batches(values):
+    for start in range(0, len(values), _OWNERSHIP_BATCH_SIZE):
+        yield values[start:start + _OWNERSHIP_BATCH_SIZE]
+
+
+def _ownership_deliveries(session_ids):
+    state = message_deliveries.c.state
+    keys = _owner_keys(state, _NONTERMINAL_DELIVERY_STATES, _TERMINAL_DELIVERY_STATES)
+    # The recovery index covers the id as well as both search keys.
+    rows = select(message_deliveries.c.id).where(message_deliveries.c.session_id.in_(session_ids))
+    ids = union_all(
+        rows.where(func.unlikely(state.in_(keys))),
+        rows.where(state.is_(literal(None))),
+    )
+    return (
+        select(message_deliveries)
+        .where(message_deliveries.c.id.in_(ids))
+        .order_by(
+            literal_column("+message_deliveries.session_id"),
+            message_deliveries.c.submitted_at,
+            message_deliveries.c.id,
+        )
+    )
+
+
+def _ownership_turns(session_ids):
+    turns = select(session_turns).where(session_turns.c.session_id.in_(session_ids))
+    state = session_turns.c.state
+    # For drift, seek both sides of 'terminal' in (backend, state, ...).
+    # A Session may still have an owner from before a backend switch.
+    backends = _index_keys(session_turns.c.backend)
+    # Only collect keys from the covering index; never visit any terminal
+    # Turn. unlikely counters ANALYZE's average across skewed states.
+    other = select(session_turns.c.id).where(func.unlikely(session_turns.c.backend.in_(select(backends.c.value))))
+    unknown = other.where(state.not_in((*TURN_OWNER_STATES, "waiting")))
+    drift = union_all(
+        unknown.where(func.unlikely(state < "terminal")),
+        unknown.where(func.unlikely(state > "terminal")),
+        other.where(func.unlikely(state.is_(literal(None)))),
+    )
+    # Keep the waiting partial-index match literal. On a large Session batch
+    # likely() discourages a skip-scan over every backend instead (SQLite 3.45).
+    candidates = union_all(
+        turns.where(live_turn_predicate()),
+        turns.where(func.likely(state == literal("waiting", literal_execute=True))),
+        select(session_turns).where(
+            session_turns.c.id.in_(drift), literal_column("+session_turns.session_id").in_(session_ids)
+        ),
+    ).subquery()
+    return select(candidates).order_by(literal_column("+session_id"), candidates.c.created_at, candidates.c.id)
 
 
 @dataclass(frozen=True)
@@ -360,40 +443,27 @@ class RuntimeOwnershipProvider:
             # explicitly is the ownership boundary: every following SELECT sees
             # the same WAL generation until this connection is rolled back.
             connection.exec_driver_sql("BEGIN")
-            session_filters = []
+            session_filters = [agent_sessions.c.id.in_(ids) for ids in _batches(sorted(all_binding_ids))]
             if any(target.include_all_backend_sessions for target in targets):
                 session_filters.append(agent_sessions.c.agent_backend == backend)
-            if all_binding_ids:
-                session_filters.append(agent_sessions.c.id.in_(all_binding_ids))
-            durable_workdirs = {
-                target.durable_session_workdir
-                for target in targets
-                if target.durable_session_workdir is not None
-            }
-            if durable_workdirs and not any(
-                target.include_all_backend_sessions for target in targets
-            ):
-                session_filters.append(
-                    and_(
-                        agent_sessions.c.agent_backend == backend,
-                        agent_sessions.c.workdir.in_(durable_workdirs),
-                    )
+            else:
+                durable_workdirs = sorted({
+                    target.durable_session_workdir
+                    for target in targets
+                    if target.durable_session_workdir is not None
+                })
+                session_filters.extend(
+                    and_(agent_sessions.c.agent_backend == backend, agent_sessions.c.workdir.in_(paths))
+                    for paths in _batches(durable_workdirs)
                 )
-            all_session_rows = (
-                [
-                    dict(row)
-                    for row in connection.execute(
-                        select(agent_sessions)
-                        .where(or_(*session_filters))
-                        .order_by(agent_sessions.c.id)
-                    ).mappings()
-                ]
-                if session_filters
-                else []
-            )
+            # Binding and workdir/backend matches can overlap. Restore the
+            # original OR query's unique rows and global id order.
             all_session_by_id = {
-                str(row["id"]): row for row in all_session_rows
+                str(row["id"]): dict(row)
+                for criterion in session_filters
+                for row in connection.execute(select(agent_sessions).where(criterion)).mappings()
             }
+            all_session_rows = [all_session_by_id[key] for key in sorted(all_session_by_id)]
             session_rows_by_target: list[list[dict[str, object]]] = []
             for target, binding_ids in zip(
                 targets,
@@ -443,52 +513,17 @@ class RuntimeOwnershipProvider:
                     }
                 )
             )
-            delivery_rows = (
-                [
-                    dict(row)
-                    for row in connection.execute(
-                        select(message_deliveries)
-                        .where(message_deliveries.c.session_id.in_(session_ids))
-                        .where(
-                            or_(
-                                message_deliveries.c.state.is_(None),
-                                message_deliveries.c.state.notin_(
-                                    _TERMINAL_DELIVERY_STATES
-                                ),
-                            )
-                        )
-                        .order_by(
-                            message_deliveries.c.session_id,
-                            message_deliveries.c.submitted_at,
-                            message_deliveries.c.id,
-                        )
-                    ).mappings()
-                ]
-                if session_ids
-                else []
-            )
-            turn_rows = (
-                [
-                    dict(row)
-                    for row in connection.execute(
-                        select(session_turns)
-                        .where(session_turns.c.session_id.in_(session_ids))
-                        .where(
-                            or_(
-                                session_turns.c.state.is_(None),
-                                session_turns.c.state != "terminal",
-                            )
-                        )
-                        .order_by(
-                            session_turns.c.session_id,
-                            session_turns.c.created_at,
-                            session_turns.c.id,
-                        )
-                    ).mappings()
-                ]
-                if session_ids
-                else []
-            )
+            # Sorted, disjoint chunks preserve the leading session_id order.
+            delivery_rows = [
+                dict(row)
+                for ids in _batches(session_ids)
+                for row in connection.execute(_ownership_deliveries(ids)).mappings()
+            ]
+            turn_rows = [
+                dict(row)
+                for ids in _batches(session_ids)
+                for row in connection.execute(_ownership_turns(ids)).mappings()
+            ]
             activity_rows = [
                 dict(row)
                 for row in connection.execute(
@@ -509,6 +544,9 @@ class RuntimeOwnershipProvider:
             missing_run_backend = or_(
                 agent_runs.c.agent_backend.is_(None),
                 func.trim(agent_runs.c.agent_backend) == "",
+            )
+            run_statuses = _owner_keys(
+                agent_runs.c.status, _NONTERMINAL_RAW_RUN_STATUSES, _TERMINAL_RAW_RUN_STATUSES
             )
             run_rows = [
                 dict(row)
@@ -536,7 +574,7 @@ class RuntimeOwnershipProvider:
                             agent_runs.c.session_id == resolved_run_session.c.id,
                         )
                     )
-                    .where(agent_runs.c.status.notin_(_TERMINAL_RAW_RUN_STATUSES))
+                    .where(func.unlikely(agent_runs.c.status.in_(run_statuses)))
                     .where(
                         or_(
                             agent_runs.c.run_type.is_(None),
@@ -556,7 +594,7 @@ class RuntimeOwnershipProvider:
                             ),
                         )
                     )
-                    .order_by(agent_runs.c.created_at, agent_runs.c.id)
+                    .order_by(literal_column("+agent_runs.created_at"), agent_runs.c.id)
                 ).mappings()
             ]
             represented_ids = tuple(
@@ -568,18 +606,13 @@ class RuntimeOwnershipProvider:
                     }
                 )
             )
-            represented_delivery_ids = (
-                {
-                    str(value)
-                    for value in connection.execute(
-                        select(message_deliveries.c.id).where(
-                            message_deliveries.c.id.in_(represented_ids)
-                        )
-                    ).scalars()
-                }
-                if represented_ids
-                else set()
-            )
+            represented_delivery_ids = {
+                str(value)
+                for ids in _batches(represented_ids)
+                for value in connection.execute(
+                    select(message_deliveries.c.id).where(message_deliveries.c.id.in_(ids))
+                ).scalars()
+            }
         finally:
             if connection.in_transaction():
                 connection.rollback()

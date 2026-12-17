@@ -318,6 +318,6 @@ def test_cancellation_during_replay_wait_keeps_only_the_metered_failed_attempt(t
                 assert adapter._active_transports == 0 and calls == 1
                 source = service.store.load().sources[0]
                 assert _usage_of(service, source.id)["requests"] == 1
-                assert service.recovery._sources[source.id].owner is None
+                assert service.recovery._sources[source.id, "shared-model"].owner is None
                 assert gateway.correlation.recovery_snapshot("turn_lifecycle") == []
     asyncio.run(run())

@@ -138,6 +138,7 @@
     }
   },
   "device": {
+    "consultVibey": "I'll ask Vibey.",
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "storageWaiting": "Restart Avibe once to use phone features.",
@@ -279,7 +280,18 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "These inputs were carried forward once and the next Turn failed too. They will not be retried automatically; send them again if they still matter: {inputs}",
+      "exhausted": "Carried forward once, then the next Turn failed too. Not retried again; resend your message if it still matters — {inputs}",
+      "exhaustedOther": "Carried forward once, then the next Turn failed too. Not retried again — {inputs}",
+      "exhaustedMixed": "Carried forward once, then the next Turn failed too. Not retried again; resend your own message if it still matters — {inputs}",
+      "exhaustedItem": "{sender}: \"{snippet}\"",
+      "exhaustedItemNoSnippet": "{sender}",
+      "senderYou": "You",
+      "senderAnotherSession": "Another Session",
+      "senderScheduledTask": "Scheduled task",
+      "senderWatch": "Watch",
+      "senderWebhook": "Webhook",
+      "senderHook": "Background hook",
+      "senderBackground": "Background input",
       "outageAction": "These runs couldn't finish; retry them if you still need the results: {runs}",
       "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
@@ -546,6 +558,11 @@
       "legacy_registration_missing": "This Vault's Passkey is from an older version and has no verifiable registration, so this can't be moved to Protected. It is still Standard and works as before.",
       "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so this can't be moved to Protected. It is still Standard and works as before.",
       "owner_only": "Only the instance owner can perform this Vault action."
+    },
+    "passkey_reset": {
+      "protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
+      "conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
+      "not_configured": "No passkey is set up for this vault."
     },
     "hd": {
       "addressCheckFailed": "The wallet was not saved because account #0 does not match the browser-derived addresses. Do not send funds; keep your backup and resolve the mismatch before retrying.",
@@ -1477,6 +1494,11 @@
       "responseEnded": "The executor's response ended as {status}.",
       "callFailed": "The provider's {tool} call failed.",
       "triedSources": "Tried: {sources}.",
+      "notFound": "HTTP 404 Not Found: {url}",
+      "gone": "HTTP 410 Gone: {url}",
+      "notFoundShort": "HTTP 404 Not Found.",
+      "goneShort": "HTTP 410 Gone.",
+      "httpError": "HTTP {status}: {reason}.",
       "imageMissing": "The image endpoint returned no image data.",
       "imageUnreadable": "The image endpoint returned an image that could not be used.",
       "imageModelUnavailable": "{model} is no longer available this turn.",
@@ -1590,6 +1612,7 @@
       "backendDisabled": "⏹ This turn was stopped because {agent} was turned off. Turn it on again in Settings, then send the request again if the work still needs doing.",
       "backendRemoved": "⏹ This turn was stopped because {agent} was removed. Start a new session with another assistant, then send the request again if the work still needs doing.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
+      "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",
       "serviceRestartWatches": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running commands continue as Watches {watches}, and their results will follow here."
     }

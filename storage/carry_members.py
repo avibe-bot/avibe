@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from core.agent_core.messages import ImageBlock, TextBlock, UserMessage
-from core.agent_input import harness_hint, harness_source
+from core.agent_input import harness_hint, harness_source, im_dispatch_text
 from storage.models import message_deliveries, messages
 
 
@@ -37,8 +37,9 @@ def member_record(payload: dict[str, Any]) -> dict[str, Any]:
 
     provenance = scheduled_delivery_provenance(payload) or {}
     spec = provenance.get("platform_specific") or {}
+    origin = spec.get("im_origin")
     return {
-        "text": payload["dispatch_text"],
+        "text": im_dispatch_text(origin, payload["text"], batch=True) if origin else payload["dispatch_text"],
         "source": harness_source(spec),
         "hint": harness_hint(spec, receiver=payload["session_id"]),
         "tokens": [

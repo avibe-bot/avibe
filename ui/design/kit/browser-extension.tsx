@@ -6,6 +6,7 @@
 // never shows one request's identity for another. Contract: docs/plans/device-browser-extension.md.
 // Every name, address, and site here is made up (example.test, sample instances).
 import { useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   AppWindow,
   Ban,
@@ -35,7 +36,9 @@ import {
 } from 'lucide-react';
 
 import logo from '@/assets/logo.png';
+import { BrowserInstanceRow } from '@/components/BrowserInstanceRow';
 import { StatusDot } from '@/components/SidebarStatusRow';
+import { BrowserKeyConfirmationActions } from '@/components/BrowserKeyConfirmationActions';
 import { ToggleSwitch } from '@/components/settings/SettingsPrimitives';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -137,6 +140,28 @@ function Title({ children, sub }: { children: ReactNode; sub?: ReactNode }) {
       {sub && <p className="mt-1.5 text-xs leading-5 text-muted">{sub}</p>}
     </div>
   );
+}
+
+export function BrowserKeyChangePopup({ expanded }: { expanded: boolean }) {
+  const { t } = useTranslation();
+  return <Popup>
+    <Title>{t('browserExtensionPopup.reconnectConfirmationTitle')}</Title>
+    <div className="flex flex-col gap-2">
+      <div className="text-2xs font-medium uppercase tracking-wide text-muted">{t('browserExtensionPopup.instances')}</div>
+      <div className="overflow-hidden rounded-xl border border-edge bg-surface">
+        <BrowserInstanceRow
+          name={MAX.name}
+          kindLabel={t('browserExtensionPopup.personal')}
+          origin="https://max-personal-browser-instance.example.test"
+          icon={<UserRound className="size-4" />}
+          status={t('browserExtensionPopup.instanceKeyChanged')}
+          action={!expanded && <Button size="compact" variant="outline">{t('browserExtensionPopup.reviewInstanceKey')}</Button>}
+        />
+        {expanded && <BrowserKeyConfirmationActions explanation={t('browserExtensionPopup.instanceKeyChangeHelp')}
+          confirmLabel={t('browserExtensionPopup.confirmInstanceKey')} declineLabel={t('browserExtensionPopup.notNow')} />}
+      </div>
+    </div>
+  </Popup>;
 }
 
 function Note({ children, tone = 'plain', icon }: { children: ReactNode; tone?: 'plain' | 'warning' | 'turn'; icon?: ReactNode }) {

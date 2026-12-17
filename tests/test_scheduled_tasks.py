@@ -8610,8 +8610,12 @@ async def test_outage_summary_flush_backs_off_after_failure(monkeypatch, tmp_pat
     flush = Mock()
     run_sync = AsyncMock(side_effect=[RuntimeError("flush failed"), True, False])
     controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
-    controller.session_turns = SimpleNamespace(flush_outage_action_summaries=flush)
+    pending = Mock(return_value=True)
+    controller.session_turns = SimpleNamespace(
+        flush_outage_action_summaries=flush, has_pending_outage_action_summaries=pending,
+    )
     service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), TaskExecutionStore())
+    handler = scheduled_tasks._ScheduledRuntimeWorkHandler(service, RuntimeWorkLane.FAILURE_NOTICES)
     monkeypatch.setattr(service, "_run_runtime_sync", run_sync)
     wake = Mock()
     monkeypatch.setattr(service, "_wake_runtime_work", wake)
@@ -8623,9 +8627,13 @@ async def test_outage_summary_flush_backs_off_after_failure(monkeypatch, tmp_pat
     run_sync.assert_awaited_once_with(flush)
     wake.assert_not_called()
     assert caplog.text.count("Could not drain held outage summaries") == 1
+    assert handler.scan(limit=1, occupied=frozenset(), cursor=None) == ([], False)
+    pending.assert_not_called()
 
     clock.now = 220.0
-    await service._drain_outage_action_summaries()
+    items, _ = handler.scan(limit=1, occupied=frozenset(), cursor=None)
+    assert len(items) == 1
+    await handler.process(items[0])
     wake.assert_called_once_with(RuntimeWorkLane.REQUESTS)
     clock.now += 2
     await service._drain_outage_action_summaries()

@@ -705,6 +705,7 @@ class ModelHubTurnGateway:
         request_scoped: bool = False,
         primary_origin: HopOrigin | None = None,
         primary_identity: str | None = None,
+        routing_effort: str | None = None,
         hosted_tools: TurnHostedTools | None = None,
         speed: str | None = None,
     ) -> tuple[str, str]:
@@ -755,6 +756,7 @@ class ModelHubTurnGateway:
                     gateway_request_model_id=gateway_request_model_id,
                     primary_origin=primary_origin,
                     primary_identity=primary_identity,
+                    routing_effort=routing_effort,
                     hosted_tools=hosted_tools,
                     speed=speed,
                 )
@@ -1423,6 +1425,7 @@ class ModelHubTurnGateway:
                         thread_calls=thread_calls,
                         plain_thread_recovery=execution.plain_thread_recovery,
                         primary_origin=terminalizer.primary_origin,
+                        routing_effort=terminalizer.routing_effort,
                         pinned_hop=(
                             terminalizer.pinned_hop(pin_source_id, pin_model_id) if pin_source_id else None
                         ),
@@ -1510,7 +1513,7 @@ class ModelHubTurnGateway:
             # write: cancellation here still settles and meters this handle.
             await self.service._observe_handle_recovery(
                 resolved.source_id, resolved.settlement_generation, resolved.handle,
-                backend=resolved.backend, model_id=resolved.requested_model_id,
+                backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
             )
         return await self._through_committed_stream(
             execution,

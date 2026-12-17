@@ -615,7 +615,13 @@ def revoke(conn, predicate, now):
     match = and_(predicate, links.c.revoked_at.is_(None))
     rows = read_links(conn, match, now)
     from storage.device_health_retirement import record_end
+    from core import device_channel_release
+
     record_end(conn, match, now, rows)
+    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        from storage.browser_handover_grants import end_links
+
+        end_links(conn, links, match, now)
     # Invalidate the paired codes even when no private cleanup epoch can be trusted.
     affected = select(links.c.device_id).where(match, links.c.binding == codes.c.binding,
                     links.c.subject == codes.c.subject, links.c.device_id == codes.c.device_id).exists()

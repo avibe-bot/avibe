@@ -867,7 +867,7 @@ def test_a_stalled_relay_wrapped_in_a_request_class_code_falls_back_and_cools_it
 
     assert resolved.source_id == second.id
     assert adapter.invocations == [(first.id, "upstream-first"), (second.id, "upstream-second")]
-    cooled = store.load().sources[0].state
+    cooled = store.load().sources[0].state_for("upstream-first")
     assert cooled.status == "cooldown" and cooled.retry_at is not None
     assert sorted((event["kind"], event["from_source"], event["to_source"], event["reason"]) for event in service.events.list()) == [
         ("cooldown", first.id, None, "server_error"),
@@ -1079,7 +1079,7 @@ def test_unrecognized_request_4xx_does_not_block_other_models(tmp_path, status, 
     assert adapter.invocations == [(source.id, "unlisted"), (source.id, "claude-opus-4-6")]
 
 
-def test_runtime_skips_later_hops_after_a_source_global_failure(tmp_path):
+def test_runtime_tries_the_next_target_on_the_same_source_after_a_429(tmp_path):
     first = _source("src_route022", ("upstream-first", "upstream-second"))
     second = _source("src_route023", ("upstream-third",))
     config = _config([first, second])
@@ -1108,8 +1108,8 @@ def test_runtime_skips_later_hops_after_a_source_global_failure(tmp_path):
                 error_code=None,
                 redacted_message=None,
                 stream_started=False,
-                model_id="upstream-third",
-                source_id=second.id,
+                model_id="upstream-second",
+                source_id=first.id,
             ),
         )
     )
@@ -1125,9 +1125,9 @@ def test_runtime_skips_later_hops_after_a_source_global_failure(tmp_path):
 
     assert adapter.invocations == [
         (first.id, "upstream-first"),
-        (second.id, "upstream-third"),
+        (first.id, "upstream-second"),
     ]
-    assert resolved.model_id == "upstream-third"
+    assert resolved.model_id == "upstream-second"
 
 
 def test_runtime_fallback_continues_when_recovery_blocks_runtime_state_save(tmp_path):
@@ -1272,8 +1272,8 @@ def test_static_api_key_401_falls_through_without_retry(tmp_path):
     assert adapter.capability_queries == ["cred_static401"]
     assert resolved.source_id == second.id
     persisted = next(item for item in store.load().sources if item.id == first.id)
-    assert persisted.state.status == "needs_action"
-    assert persisted.state.detail_key == (
+    assert persisted.state_for("claude-opus-4-6").status == "needs_action"
+    assert persisted.state_for("claude-opus-4-6").detail_key == (
         "models.source.needs_action.credential_revoked"
     )
 

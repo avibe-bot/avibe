@@ -1,3 +1,4 @@
+import UserNotifications
 import WebKit
 import XCTest
 @testable import Avibe
@@ -343,6 +344,10 @@ private final class FakeAppBadgeCenter: AppBadgeCentering {
 }
 
 private final class BadgeTestPushNotificationCenter: PushNotificationCentering {
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
+    }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         []
     }

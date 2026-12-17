@@ -27,19 +27,71 @@ Require **both**:
    only the newest pending master pass waits. See
    [CI scope and routing](plans/ci-affected-routing.md).
 2. A passing **trusted iOS RC candidate proof** from `.github/workflows/ios-gate.yml`
-   (`name: ios-gate`, `run-name: ios-gate rc <source_sha>`, `workflow_dispatch`
-   only) on `refs/heads/master` for that
-   exact 40-character candidate `source_sha`, verified by the shared checker
+   (`name: ios-gate`, `run-name: ios-gate rc <proof_sha>`, `workflow_dispatch`
+   only) on `refs/heads/master`, verified by the shared checker
    (`scripts/ios_candidate_proof.py`, imported by both
-   `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`).
+   `scripts/ci_release_backstop.py`—which is also invoked by
+   `scripts/direct_transport_release.py`—and `scripts/testflight_source_gate.py`).
+   **Exact-SHA proof (`proof_sha == source_sha`) remains the library and CLI
+   default (`allow_ancestor=False`).** Only the trusted wheel/Desktop release
+   workflows `release_ai.yml` (including dry runs), `publish.yml` and
+   `desktop-release.yml` explicitly pass `--allow-ancestor` for RC and stable
+   candidates. A stable tag on the same RC commit can reuse that proof if it
+   still qualifies. Never derive the switch from the environment, PR content,
+   release notes or dispatch inputs. TestFlight and direct-transport remain
+   strictly exact-SHA only.
+
+   Each publisher runs the backstop again from the pinned workflow revision
+   for **both** proof modes. It resolves the tag again, requires the same
+   source SHA as preflight and verifies current evidence before GitHub draft,
+   notes and asset writes, RC and official release finalization, each PyPI
+   upload, Desktop attachment and stable announcement. An earlier green
+   result cannot cover a moved tag, expired ancestor proof or new blocking
+   run. Record the proof actually used at publication.
+
+   With that opt-in, any exact RC run found for `source_sha` requires exact
+   verification; a missing or invalid proof cannot fall back. **Exact-mode
+   limit:** the verifier can still accept an existing green exact proof alongside
+   a new in-flight run on the same SHA. It does not re-read the selected exact
+   run after downloading evidence, so a rerun starting during that check may
+   also go unnoticed. Neither case authorizes ancestor fallback.
+
+   When there is no exact run, the checker selects the nearest strict ancestor
+   on `master` with a green run
+   created and completed within 7 days (smallest `ahead_by`, then highest run
+   ID). It never skips past a failed check on that ancestor. Reuse requires
+   schema v2, at most 50 commits and fewer than 300 files, zero audited Scheme
+   A1 input changes (checking both `filename` and `previous_filename` without
+   regard to case), and no non-green or unfinished RC run in `(proof_sha, source_sha]`.
+   On `proof_sha` itself, unfinished runs and newer failures also block reuse;
+   earlier completed failures stay in the receipt. The checker requires identical
+   `.github/workflows/ios-gate.yml` (`source_sha` vs `workflow_sha`) and
+   `ios/ci/dormant-feature-rc.tsv` (`source_sha` vs `proof_sha`) blobs, a matching
+   `rc_set_sha256` at `source_sha`, the pinned Xcode/SDK toolchain on all four
+   shards, and completion within 7 days for `gate-build`, all four producing
+   shards and `ios-gate-verdict`.
+
+   `head_sha` identifies the workflow checkout, not necessarily the candidate.
+   The checker searches all ages and statuses for the source head and, before
+   reuse, every head through the proof commit, including both endpoints. It
+   also checks the latest 200 master runs by evaluated title. For reuse it
+   additionally checks all master runs created since UTC midnight 31 days ago,
+   covering the 30-day GitHub Actions rerun window plus a one-day buffer. A
+   truncated window or head search fails closed. Older, no longer rerunnable
+   dispatches on other heads can fall outside these searches; require an exact
+   proof if such a run is in question. After downloading the evidence for
+   ancestor reuse, the checker repeats the recent sample, cross-head window
+   and inclusive per-head searches. A malformed page, unclassifiable row or
+   changed RC history in the range blocks reuse. It then re-reads the selected
+   ancestor run to confirm the same attempt is still green.
    The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
    `workflow_dispatch` event, exact server-side
-   `run.display_title == "ios-gate rc <source_sha>"` (no fallback to `run.name`,
-   automatically rejecting non-publishable `ios-gate drill <source_sha>` runs
+   `run.display_title == "ios-gate rc <proof_sha>"` (no fallback to `run.name`,
+   automatically rejecting non-publishable `ios-gate drill <sha>` runs
    across all attempts; `prepare` rejects uppercase or whitespace-padded
    `source_sha` before Mac runner allocation),
    independent protected-`master` ancestry for **both** `workflow_sha`
-   (`run.head_sha`) and `source_sha`, exact `run_id` + `run_attempt`, server-side
+   (`run.head_sha`) and `proof_sha`/`source_sha`, exact `run_id` + `run_attempt`, server-side
    multi-attempt resolution of `gate-build`, all four `gate-shard (0..3)` jobs
    (reusing attempt-1 `gate-build` products and GitHub-cloned green shards across
    failed-jobs reruns while failing closed if any shard re-ran and concluded
@@ -47,7 +99,8 @@ Require **both**:
    re-verifying all four `ios-gate-evidence-<producing_attempt>-<shard>` zips
    (including any immediate in-shard 1x isolated retry per failed method and
    preserving prior-attempt failure history; historical schema-v1 `#4817` proofs
-   remain strictly checked under exact-attempt v1 rules), and
+   remain strictly checked under exact-attempt v1 rules and are never accepted
+   in ancestor mode), and
    independently recomputing `rc_set_sha256` from GitHub's
    `ios/ci/rc-candidate-set.tsv` at exact `source_sha` (314 exact IDs, including
    the 18 `shipsV1` dormant methods now in the set, plus any dormant methods restored when
@@ -66,17 +119,31 @@ Require **both**:
    releases (`vX.Y.Z`) are cut from a commit whose RC passed, emit no separate
    retry notice, and add no separate stable retry. Both release and
    TestFlight proof lines print `rc_set_sha256=<digest>` and surface any
-   earlier non-green RC runs on record for that exact `source_sha` (earlier red
-   runs are never erased by a later green).
+   earlier non-green RC runs on record for the tested `proof_sha` (earlier red
+   runs are never erased by a later green). `scripts/ci_release_backstop.py`
+   prints and exports `ios_gate_proof_mode` (`exact` or `ancestor`),
+   `ios_gate_proof_sha`, `ios_gate_compared_files_count`, and
+   `ios_gate_trigger_list_sha256` to stdout, `GITHUB_OUTPUT`, and (for ancestor
+   proofs) `GITHUB_STEP_SUMMARY`; `release_ai.yml` does not automate shadow
+   dispatches or release-notes edits. The **release operator** records
+   `proof_mode` (`exact` or `ancestor`) and `proof_sha` in both the release
+   receipt and internal release notes. Manually count the **first two real
+   candidates tagged on an ancestor proof**. For each, dispatch a non-blocking
+   exact-SHA `ios-gate` shadow **only after** Stage 1, PyPI (`publish.yml`)
+   and Stage 2 (`desktop-release.yml`, including `announce-stable`) have all
+   finished for the tag. There is no automatic counter or dispatch. Escalate
+   any disagreement to Product and turn ancestor mode off until explained.
    Manual optional PR runs live in a physically separate workflow
    (`.github/workflows/ios-optional-pr.yml`) and are never queried or accepted
    as RC proof; a green non-iOS `master-full-backstop` without an `ios-gate.yml`
    RC proof never certifies a release candidate.
 
-A green PR head, another SHA's full run, or a missing/coalesced run is not
-proof. Select a master SHA whose non-iOS `master-full-backstop` is green and
-dispatch `ios-gate.yml` (`source_sha=<40-hex>`) from `master` before cutting
-the tag. Historical pre-cutover commits without `.github/workflows/ios-gate.yml`
+A green PR head, another SHA's full non-iOS backstop, or a missing/coalesced
+non-iOS backstop is not proof. Select a master SHA whose non-iOS
+`master-full-backstop` is green. Unless the trusted pre-tag check below proves
+eligible ancestor reuse, dispatch `ios-gate.yml` from `master` with
+`source_sha=<40-hex>` and wait for exact proof before cutting the tag.
+Historical pre-cutover commits without `.github/workflows/ios-gate.yml`
 must prove a known legacy `.github/workflows/ios-shell.yml` topology and an
 actual unique `completed/success` `ios-shell / simulator` job in that exact
 `lint.yml` run; commits carrying neither `ios-gate.yml` nor a valid legacy
@@ -106,6 +173,11 @@ Stage 1 still accepts the PR gate, so it always needs the full check):
 GH_TOKEN="$(gh auth token)" python3 scripts/ci_release_backstop.py \
   --repository avibe-bot/avibe --source-sha <sha>
 ```
+
+For a wheel/Desktop candidate whose release workflows support reuse, append
+`--allow-ancestor` to that trusted `--source-sha` check. An exact run that
+is already queued or in progress blocks reuse; do not start the rollout
+shadow until the ancestor-backed publication checks have finished.
 
 ### Independent full master channel for a selected RC candidate
 
@@ -155,8 +227,10 @@ check at that exact SHA:
 
 Both `scripts/ci_release_backstop.py` and `scripts/testflight_source_gate.py`
 continue to verify the exact producing `run_id`, `run_attempt`, `head_sha`,
-workflow path, event, conclusion, unique `master-full-backstop`, and trusted
-4-shard `ios-gate.yml` RC proof at that exact SHA.
+workflow path, event, conclusion, and unique `master-full-backstop` at that
+exact SHA, together with the trusted 4-shard `ios-gate.yml` RC proof under the
+rule above (exact-SHA by default in `ci_release_backstop.py`; exact-SHA only
+in `testflight_source_gate.py`).
 
 **The one RC exception (Product's plain override).** It is an accepted risk,
 not evidence. When exactly one non-iOS `master-full-backstop` job never got a
@@ -189,8 +263,9 @@ the trusted `ios-gate` `mode=rc` candidate proof:
    edit release notes: they can also dispatch Stage 1, so they are trusted as
    release operators.
 
-There is no recheck at publication. If the named job later runs and fails, that
-is fixed forward in the next RC.
+Publication rechecks the proof with the same exception rules. The attestation
+still replaces only the non-iOS verdict: if the named job later runs and fails,
+fix it forward in the next RC.
 
 `ci_release_backstop.py` still has an `--rc-pull-request-gate` option
 (`prove_rc_pull_request`), which reports whether an RC tag's merged pull
@@ -233,13 +308,17 @@ remain mandatory.
     otherwise from a temporary branch created at the candidate);
   - a `tag` that is not a `gh-v` candidate tag;
   - a tag name that already exists as a git ref or a published release;
-  - a commit that is not on `master`, or lacks the full master backstop proof,
-    or lacks the iOS release-candidate proof for that commit (an `ios-gate` run
-    named `ios-gate rc <sha>` with a passing `ios-gate-verdict` job); no
-    unverified-job override is accepted.
+  - a commit that is not on `master`, or lacks the exact-SHA full master
+    backstop proof, or lacks a verified `ios-gate` RC proof under the unified
+    rule in
+    [Stable and every other tag](#stable-and-every-other-tag-the-full-master-backstop-and-trusted-ios-rc-candidate-proof)
+    (exact or eligible ancestor; no unverified-job override is accepted).
 
-  The dry run can only start after `ios-gate` for that commit is green, so run
-  it after the iOS gate, not beside it. A green dry run means the notes
+  The dry run passes `--allow-ancestor` with `--source-sha` and `--unpublished-tag`.
+  If exact proof is needed, finish `ios-gate` before the dry run, not beside
+  it. The backstop reports `ios_gate_proof_mode`
+  and `ios_gate_proof_sha` in stdout and step outputs. Record both in the
+  release receipt and internal release notes. A green dry run means the notes
   provider probe and the build and verification jobs (`release-backstop`, Show
   Runtime resolution/build, and `build-assets`) pass, the `release` job shows as
   skipped, the run summary's first line is `DRY RUN: nothing published.`, and the
@@ -487,6 +566,13 @@ jobs only": Show Runtime artifacts are named per run attempt, so a partial
 rerun leaves the build job unable to find them (`Expected exactly one Show Runtime ref`).
 An unauthenticated GitHub API 403 rate-limit error in the build job is
 transient: one full re-run is sufficient.
+
+**Stage 2 signing window:** Desktop signing and notarization can run 20–70
+minutes after `release-backstop` without an intermediate proof check. A signed
+or notarized artifact is not publication authorization. `stage-desktop` rechecks
+before attachment; if verification fails the new artifacts remain unpublished.
+`announce-stable` checks again before lifting the silent marker. A failure there
+leaves already attached assets in place but does not announce the release.
 
 Stage 2 environment approvals (`desktop-updater`, and `windows-signing` twice)
 are for the release lead's own run only. Poll the run's pending deployments

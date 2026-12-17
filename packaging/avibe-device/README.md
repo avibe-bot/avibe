@@ -1,8 +1,9 @@
 # Vibey LAN device plugin
 
 `avibe-device` is an optional process for one CoreS3 named **Vibey**. Its
-conversation uses a configured Bot's identity and model, defaulting to **Vibey**
-(handle `main`), in a host-enforced chat-only path. This package ships inside
+conversation uses a configured Bot's identity, defaulting to **Vibey**
+(handle `main`). A realtime voice model handles everyday replies in that Bot's
+name; consultations use the Bot's configured model through a chat-only path. This package ships inside
 Avibe (the avibe-os wheel and the Desktop Runtime) but does nothing until the
 Owner turns voice hardware on and installs it in **Settings › Experimental ›
 Voice hardware**. It does not run an Avachan Core service.
@@ -28,6 +29,51 @@ continuously drained; only known diagnostic labels from the last 2 KiB are retai
 redacted, not copied. The owner-only log is bounded to 128 KiB. It contains no listener addresses,
 requests, pairing codes or credentials. Logging does not restart a listener. Exit records require
 its parent to still be running; an abrupt shutdown can leave an incomplete timeline.
+
+Each turn records content-free latency milestones in milliseconds from the acknowledged
+capture stop: `first_text_ms`, `first_sentence_ms`, `first_audio_ms` (first Cloud audio bytes; synthesis includes the WAV header), `first_audio_ready_ms` (complete WAV available),
+`first_audio_validated_ms` (plugin conversion complete), `playback_started_ms`,
+`first_frame_ms` (first Opus send), `realtime_response_ms` (complete realtime response),
+and `answer_complete_ms`. Missing milestones were not reported before the turn ended. These measure transport and processing, not physical audible sound.
+For realtime, `first_text_ms` means the response transcript arrived, not provider
+first-token latency; `realtime_fallback=1` marks a fallback attempt. Phase intervals
+overlap work: `answer_ms` ends when the first sentence is available,
+`tts_ms` when its audio is ready, and `playback_ms` includes later sentence waits.
+
+## Spoken responses
+
+A completed recording first goes to a host-owned Cloud WebSocket. The Cloud fixes
+its realtime model, voice, routing instructions and sole internal function,
+`ask_vibey`. Returned PCM is sent to the shared player in 600-ms segments as it
+arrives; a shorter final segment is sent at response completion. Playback starts
+before the complete response and does not wait for the input transcript. Ordinary audio relies on the
+model's instructions and does not pass through the text synthesis filter.
+
+A consultation plays the realtime transition first, then speaks the projected
+original Vibey answer through the existing synthesis endpoint. A function-only
+handoff receives a synthesized localized transition first. If a late input
+transcript explicitly names Vibey and the model omitted consultation, the host
+appends a transition and consultation after the direct reply. This is recorded
+as a post-response handoff. The realtime session retains conversation context;
+the original consultation answer is saved to it without generating new speech.
+A failed context update closes that socket while the obtained answer keeps playing.
+
+Realtime errors discard pending segments and run the existing recognition, answer
+and synthesis path once using the saved recording. Already started complete segments
+may finish; aborting or disconnecting cancels the work without starting fallback.
+All segments share the same ordered WAV-to-Opus player and playback receipt.
+
+Vibey can begin a complete plain sentence while the rest of its answer is generated.
+Each sentence uses the existing Cloud synthesis endpoint and waits for its entire WAV
+to pass validation. Structured text still waits for the final answer's speech filter.
+The projected Vibey answer stays within two sentences and 120 characters, with one playback start
+and one final drain. A sentence exceeding the remaining 30-second audio budget is
+refused whole instead of truncated. No firmware update is required by this protocol.
+
+If a later sentence, model result or connection fails, the conversation closes; an
+already spoken sentence cannot be recalled. Failed synthesis is never partially played
+or retried. A failure may interrupt preceding playback. Capture resumes only after a
+successful final drain. Device voice still cannot execute tools or authorize actions.
 
 ## Local lifecycle
 
@@ -186,7 +232,7 @@ this optional CoreS3 process has no settings page and does not use the general
 phone/desktop device-management UI. No real device connection is needed to
 change or validate the setting.
 
-The voice prompt uses the chosen Bot's display name and model. Its speaking
+The voice prompt uses the chosen Bot's display name; consultations use its model. Its speaking
 style is built in: natural concise Chinese, answer first, one or two sentences.
 It does not load the Bot's role prompt, Web history, session context or files.
 Selecting `main` confers no extra authority; speech remains chat-only.
@@ -208,20 +254,30 @@ The accepted wake IDs are `xiaowai-xiaowai`, `hi-xiaowai`, and
 One wake starts capture. The host-controlled capture gate supplies each
 utterance a fresh UUID. The plugin performs bounded energy endpoint detection,
 sends `listen/stop`, and waits for the board to acknowledge capture is closed.
-ASR, isolated Bot text generation, and TTS have a combined 55-second budget,
-inside the firmware's processing watchdog. A missing cloud capability closes
+Realtime, fallback recognition, isolated Bot text generation, and TTS share a
+40-second processing budget inside the firmware watchdog. The realtime transport
+has a 10-second deadline; consultation uses the remaining processing budget.
+Playback has its existing separate 40-second limit. A missing cloud capability closes
 only that conversation; pairing and ordinary Avibe chat remain available.
 The next wake can retry after the dependency returns, without restarting Avibe.
 
 The host mints a conversation identity and binds each synchronous answer to
-its request ID. Context contains only this device's current conversation,
-bounded to the last eight exchanges. Shared Web/IM history is not read or
-updated. Full replies remain in owner-private Avibe voice transcripts. Inspect
+its request ID. Context contains only this device's current conversation. The
+realtime session retains up to four recent exchanges until its socket closes; the isolated Vibey
+provider prompt retains at most eight exchanges. Shared Web/IM history is not read or
+updated. Version 2 owner-private voice records retain input transcripts, original
+Vibey text, generated segment transcripts, route/handoff/fallback metadata and
+confirmed playback. A final drain confirms the listed complete segments. Partial
+realtime playback has no word-aligned transcript: its `spoken_transcript` remains
+null and `spoken_transcript_complete` is false, while `confirmed_spoken_text`
+retains any known complete synthesized sentences. Interrupted playback has
+unknown acoustic coverage. Version 1 records remain readable. Inspect
 those locally with `vibe device voicebox history`, then
 `vibe device voicebox history --conversation-id <id>`.
 
-This surface can only chat and suggest. It uses the Bot's configured model
-through existing protocol adapters, with no executable Agent loop, tools,
+This surface can only chat and suggest. The realtime frontend has one fixed
+internal consultation function. The consulted Bot uses existing protocol adapters
+with an empty tool surface and no executable Agent loop,
 native hosted declarations, MCP, terminal/files, Vault, delegation or jobs.
 Tool-call responses are rejected at the host boundary. A work request must be
 sent as a new, specific request in signed-in Avibe Web; saying “confirm” to the
@@ -283,3 +339,8 @@ Codec tests install this machine's `libopus` through the production installer
 (`tests/fixtures/voice_codec.py`) and skip without one; host chat/authority
 tests run in the ordinary suite. No live keys, shared endpoint, real Bot conversation,
 service restart, device provisioning, flashing or deployment is part of these tests.
+
+Speech endpointing now requires eight quiet 60 ms frames (480 ms). This saves
+240 ms against the previous 720 ms threshold. A pause of 420 ms can resume within
+the same utterance; a pause reaching 480 ms ends it. Natural hesitation and noisy
+room behavior still need microphone acceptance on the device.

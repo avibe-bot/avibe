@@ -65,6 +65,7 @@ const native = vi.hoisted(() => ({
   selection: vi.fn(),
   permission: vi.fn(),
   android: vi.fn(() => false),
+  compatibility: vi.fn(() => false),
   capture: vi.fn(() => false),
   prepare: vi.fn(async () => true),
   keepAwake: vi.fn(async (_enabled: boolean) => true),
@@ -146,6 +147,14 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeHapticSelection: native.selection,
   nativeVoicePermission: native.permission,
   isAndroidNativeShell: native.android,
+  isAndroidCompatibility: native.compatibility,
+  watchNativeCompatibilityReady: (probe: () => void) => {
+    probe();
+    if (!native.compatibility()) return;
+    const event = 'avibe:android-compat-bridge-ready';
+    window.addEventListener(event, probe);
+    return () => window.removeEventListener(event, probe);
+  },
   hasNativeVoiceCapture: native.capture,
   nativeVoiceCapturePrepare: native.prepare,
   nativeVoiceCaptureKeepAwake: native.keepAwake,
@@ -242,6 +251,7 @@ beforeEach(() => {
   native.permission.mockReset().mockResolvedValue(null);
   native.capture.mockReset().mockReturnValue(false);
   native.android.mockReset().mockReturnValue(false);
+  native.compatibility.mockReset().mockReturnValue(false);
   native.prepare.mockReset().mockResolvedValue(true);
   native.hold.mockReset().mockReturnValue(false);
   native.surfaces.mockReset().mockResolvedValue('ok');
@@ -1609,6 +1619,26 @@ describe('useHoldToTalk', () => {
     native.capture.mockReturnValue(true);
     native.permission.mockResolvedValue('prompt');
     const el = await mount();
+    await holdFor(el);
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toBe(true);
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it('waits for the compatibility recorder and never asks the WebView for media', async () => {
+    native.compatibility.mockReturnValue(true);
+    const el = await mount();
+    await holdFor(el);
+    expect(hold.outcome).toBe('mic-failed');
+    expect(native.prepare).not.toHaveBeenCalled();
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    fireEvent.pointerUp(el, { pointerId: 1 });
+
+    native.android.mockReturnValue(true);
+    native.capture.mockReturnValue(true);
+    native.permission.mockResolvedValue('prompt');
+    window.dispatchEvent(new Event('avibe:android-compat-bridge-ready'));
+    expect(native.prepare).toHaveBeenCalledTimes(1);
     await holdFor(el);
     expect(pipeline.takes).toHaveLength(1);
     expect(pipeline.takes[0].input.nativeCapture).toBe(true);

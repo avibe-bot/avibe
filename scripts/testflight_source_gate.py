@@ -262,7 +262,10 @@ def prove_source(api: backstop.GitHubApi, *, source_sha: str) -> SourceProof:
 
     if commit_mode == "ios-gate":
         try:
-            rc = ios_proof.prove_ios_candidate(api, repository=api.repository, source_sha=sha)
+            # App Store / TestFlight signing stays exact-SHA only (never ancestor proof).
+            rc = ios_proof.prove_ios_candidate(
+                api, repository=api.repository, source_sha=sha, allow_ancestor=False
+            )
         except (backstop.ReleaseBackstopError, ios_proof.IosCandidateProofError) as error:
             raise TestFlightSourceError(str(error)) from None
         return SourceProof(

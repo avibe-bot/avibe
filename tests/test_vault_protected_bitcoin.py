@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from storage import vault_service
 from storage.models import vault_audit, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from tests.test_vault_bitcoin_ecdsa_context import PUBLIC, _case, _signature
 from vibe import api, vault_sandbox_release as release
 
@@ -49,7 +50,7 @@ def legacy_cohort(request, monkeypatch):
 
 def _create():
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn, name="PUBLIC_TEST_BTC", kind="keypair", protection="protected", signer_kind="local",
             sealed=Sealed(ciphertext="test-only-opaque", nonce="test-only-nonce", wrap_meta=' {"fixture":"é","raw": true} '),
             public_meta={"signing_public_key": {"curve": "secp256k1", "public_key": PUBLIC.hex()}},

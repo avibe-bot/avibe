@@ -22,6 +22,7 @@ from sqlalchemy import select
 from storage import vault_service, vault_solana
 from storage.models import vault_audit, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import ROOT, seed_root, wrapped
 from vibe import api, cli
 
 FIXTURES = Path(__file__).parent / "fixtures" / "vault_signing"
@@ -51,6 +52,8 @@ def solana_context(message: str) -> dict:
 
 
 def protected_envelope(public_key: str, *, kind: str = "keypair", curve: str | None = None) -> Sealed:
+    with api._vault_engine().begin() as conn:
+        seed_root(conn)
     record_meta = {"kind": kind, "public_key": public_key}
     if curve is not None:
         record_meta["curve"] = curve
@@ -58,9 +61,8 @@ def protected_envelope(public_key: str, *, kind: str = "keypair", curve: str | N
         ciphertext="protected-ciphertext",
         nonce="protected-nonce",
         wrap_meta=json.dumps({
-            "v": 1,
+            **ROOT,
             "scheme": "machine-aesgcm-v1",
-            "copies": [],
             "record_meta": record_meta,
         }),
     )
@@ -71,6 +73,9 @@ def create_key(signing_key: dict | None, *, protection: str = "standard", always
     if protection == "protected" and vault_solana.is_ed25519_key(signing_key):
         sealed = protected_envelope(signing_key["public_key"], curve="ed25519")
     with api._vault_engine().begin() as conn:
+        if protection == "protected" and not vault_solana.is_ed25519_key(signing_key):
+            seed_root(conn)
+            sealed = Sealed(sealed.ciphertext, sealed.nonce, wrapped(sealed.wrap_meta))
         vault_service.create_secret(
             conn, name="KEY", kind="keypair", protection=protection, signer_kind="local",
             sealed=sealed, policy={"always_ask": True} if always_ask else None,

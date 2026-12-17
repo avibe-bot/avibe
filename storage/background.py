@@ -1981,6 +1981,13 @@ def _like_contains_pattern(value: str) -> str:
     return "%" + "%".join(escape(part) for part in parts) + "%"
 
 
+# Unary + disqualifies SQLite's type and chronological index alternatives:
+# seek (definition_id, status), then rank only unsettled candidates. These
+# comparisons are all text-to-text, independent of column affinity.
+_UNSETTLED_TYPE = literal_column("+agent_runs.run_type")
+_UNSETTLED_ORDER = (literal_column("+agent_runs.created_at"), literal_column("+agent_runs.id"))
+
+
 class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureNoticeMixin):
     def __init__(
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
@@ -3885,16 +3892,15 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             row = conn.execute(
                 select(agent_runs)
                 .where(agent_runs.c.definition_id == definition_id)
-                .where(agent_runs.c.run_type == "watch")
+                .where(_UNSETTLED_TYPE == "watch")
                 # A retrying notice informs; it is not a follow-up the next cycle waits on.
                 .where(_not_a_retrying_notice())
-                .where(
-                    agent_runs.c.status.in_(
-                        _status_query_values("queued")
-                        + _status_query_values("running")
-                    )
-                )
-                .order_by(agent_runs.c.created_at, agent_runs.c.id)
+                # With very few definitions, ANALYZE otherwise prices the
+                # live-status seek like the whole terminal history.
+                .where(func.unlikely(agent_runs.c.status.in_(
+                    _status_query_values("queued") + _status_query_values("running")
+                )))
+                .order_by(*_UNSETTLED_ORDER)
                 .limit(1)
             ).mappings().first()
             return self._run_from_row(row) if row is not None else None
@@ -4009,6 +4015,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 row_to_publish = dict(
                     conn.execute(select(agent_runs).where(agent_runs.c.id == run_id).limit(1)).mappings().one()
                 )
+                if row["definition_id"]:
+                    from storage.background_definitions import _reconcile_browser_successors
+
+                    _reconcile_browser_successors(conn, row["definition_id"])
                 if retired_delivery:
                     queue_session_id = str(row["session_id"] or "").strip()
         _publish_run_rows_updated(rows_to_publish or [row_to_publish])
@@ -4415,6 +4425,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 row_to_publish = dict(
                     conn.execute(select(agent_runs).where(agent_runs.c.id == run_id).limit(1)).mappings().one()
                 )
+                if row_to_publish["definition_id"] and normalize_run_status(status) in TERMINAL_RUN_STATUSES:
+                    from storage.background_definitions import _reconcile_browser_successors
+
+                    _reconcile_browser_successors(conn, row_to_publish["definition_id"])
         _publish_run_rows_updated([row_to_publish])
 
     def definition_lifecycle_state(

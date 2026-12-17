@@ -370,7 +370,7 @@ def workspace_notice_retry_available(
     for row in retained:
         for run in conn.execute(
             select(agent_runs.c.status, agent_runs.c.cancel_requested).where(agent_runs.c.delivery_id == row["id"])
-        ).mappings():
+        ).mappings().all():
             if run["cancel_requested"] or normalize_run_status(run["status"]) not in {"queued", "running"}:
                 return False
     return True

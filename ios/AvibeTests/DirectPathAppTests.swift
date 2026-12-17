@@ -6848,7 +6848,6 @@ final class DirectPathAppTests: XCTestCase {
         registration: RootViewStandIn.Registration,
         directTransport: StandInDirectTransport? = nil
     ) async throws {
-        try await requireAHostWithoutNotificationPermission()
         let notifications = try NotificationsOn()
         var root: RootViewStandIn?
         let app = try await makeApp(
@@ -6883,7 +6882,6 @@ final class DirectPathAppTests: XCTestCase {
         registration: RootViewStandIn.Registration,
         directTransport: StandInDirectTransport? = nil
     ) async throws {
-        try await requireAHostWithoutNotificationPermission()
         let notifications = try NotificationsOn()
         let app = try await makeApp(
             directTransport: directTransport,
@@ -6918,7 +6916,6 @@ final class DirectPathAppTests: XCTestCase {
 
     @MainActor
     func testASignOutStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight() async throws {
-        try await requireAHostWithoutNotificationPermission()
         let notifications = try NotificationsOn()
         let app = try await makeApp(directTransport: nil, notifications: notifications)
         defer { notifications.providerPatches.releaseAll() }
@@ -6958,7 +6955,6 @@ final class DirectPathAppTests: XCTestCase {
     /// then a provider update runs when the old runtime's WebView arrives.
     @MainActor
     func testAnAccountSwitchStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight() async throws {
-        try await requireAHostWithoutNotificationPermission()
         let notifications = try NotificationsOn()
         let hold = PushHold(path: "/api/push/apns/installations/hold/provider")
         defer { hold.release.signal() }
@@ -6995,7 +6991,6 @@ final class DirectPathAppTests: XCTestCase {
     /// arrives, while its provider update is in flight.
     @MainActor
     func testAChangedStoredSelectionStillRefusesTheRegistrationWhileAProviderUpdateIsInFlight() async throws {
-        try await requireAHostWithoutNotificationPermission()
         let notifications = try NotificationsOn()
         let app = try await makeApp(directTransport: nil, notifications: notifications)
         defer { notifications.providerPatches.releaseAll() }
@@ -7018,7 +7013,6 @@ final class DirectPathAppTests: XCTestCase {
     /// that WebView is refused and the newer browser stays.
     @MainActor
     func testADifferentInstanceOpenedMeanwhileRefusesTheLateRegistrationWhileAProviderUpdateIsInFlight() async throws {
-        try await requireAHostWithoutNotificationPermission()
         let notifications = try NotificationsOn()
         let app = try await makeApp(directTransport: nil, notifications: notifications)
         defer { notifications.providerPatches.releaseAll() }
@@ -10483,26 +10477,6 @@ final class DirectPathAppTests: XCTestCase {
         return page
     }
 
-    /// The checks with notifications on deliver each open's device token
-    /// themselves. On a test host where the App may show alerts, the App's
-    /// real `refreshAPNsRegistration` would also register with APNs, whose
-    /// token reaches every push coordinator at an arbitrary time. Fail
-    /// rather than skip, so the checks cannot go quiet.
-    @MainActor
-    private func requireAHostWithoutNotificationPermission() async throws {
-        let status = await UNUserNotificationCenter.current()
-            .notificationSettings().authorizationStatus
-        switch status {
-        case .notDetermined, .denied:
-            return
-        default:
-            XCTFail(
-                "The notifications-on checks need a test host without notification permission; erase the simulator."
-            )
-            throw DirectTestTimeout()
-        }
-    }
-
     /// A launch made with `launchesWithInstanceOneSelected` returns before
     /// its bootstrap: wait for its session read with the budget the fixture
     /// gives one WebKit transport launch.
@@ -11782,6 +11756,8 @@ private final class HeldCleanupNotificationCenter: PushNotificationCentering {
     let cleanupStarted = XCTestExpectation(description: "native push notification cleanup suspended")
     private var continuation: CheckedContinuation<Void, Never>?
 
+    func authorizationStatus() async -> UNAuthorizationStatus { .notDetermined }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -11802,6 +11778,10 @@ private final class HeldCleanupNotificationCenter: PushNotificationCentering {
 
 @MainActor
 private final class SilentPushNotificationCenter: PushNotificationCentering {
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
+    }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         []
     }
@@ -11829,9 +11809,10 @@ private final class SilentBadgeCenter: AppBadgeCentering {
 /// resume is answered with a device token, as APNs answers
 /// `registerForRemoteNotifications` (the App delegate hands it to the push
 /// coordinator's `didRegister`). The App's own push coordinator then sends
-/// the provider update, which `providerPatches` holds in flight. The App's
-/// real authorization read still runs; the tests require a host without
-/// notification permission, so it never registers with APNs itself.
+/// the provider update, which `providerPatches` holds in flight. `makeApp`
+/// injects `SilentPushNotificationCenter`, whose `authorizationStatus()`
+/// returns `.notDetermined`, so `refreshAPNsRegistration` neither queries
+/// `UNUserNotificationCenter` nor registers with APNs itself.
 @MainActor
 private final class NotificationsOn {
     let keychain = InMemoryPushKeychainStore()

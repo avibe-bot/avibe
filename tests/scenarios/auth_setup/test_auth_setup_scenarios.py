@@ -25,7 +25,7 @@ from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
-from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config  # noqa: F401
+from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config, synthetic_custody  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -7244,6 +7244,75 @@ def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loo
     with api._vault_engine().connect() as conn:
         factor = conn.execute(select(vault_auth_factors)).mappings().one()
         assert factor["disabled_at"] is None and factor["sign_count"] == 3
+
+
+def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, tmp_path):
+    """AUTH-SETUP-950: only explicit Owner reset forgets setup; replacement proof works.
+
+    AUTH-SETUP-167 stops after last deletion, before any handle rotation or
+    attempt to authorize an existing Standard key under replacement credentials.
+    """
+    import base64
+
+    from storage import vault_policy, vault_service
+    from storage.vault_crypto import Sealed
+    from tests.vault_record_helpers import vault_member_request
+    from tests.vault_webauthn_helpers import WebAuthnTestCredential
+    from vibe import api
+
+    member = vault_member_request(monkeypatch, tmp_path)
+    origin = "https://sandbox.avibe.bot"
+    monkeypatch.setattr(ui_server, "_vault_sandbox_webauthn_origin", lambda: origin)
+    client = app.test_client()
+    headers = csrf_headers(client)
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="CONFIRM_KEY", kind="keypair", signer_kind="local", policy={"always_ask": True},
+            sealed=Sealed("synthetic", "nonce", "wrap"), public_meta={"signing_public_key": {
+                "curve": "secp256k1", "public_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            }},
+        )
+
+    def enroll(label):
+        cred = WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin=origin, credential_id=label)
+        options = client.post("/api/vault/authz/factors/webauthn/options", json={}, headers=headers).get_json()
+        registration = cred.registration_payload(challenge_id=options["challenge_id"], challenge_b64=options["webauthn"]["challenge"])
+        response = client.post("/api/vault/setup", headers=headers, json={
+            "wrap_meta": cred.wrap_meta(), "authz_factor_registration": registration,
+        })
+        assert response.status_code == 200
+        return cred, options["webauthn"]["user"], response.get_json()
+
+    first, old_user, root = enroll(b"original")
+    created = client.post("/api/vault/secrets", headers=headers, json={
+        "name": "REMOVE", "protection": "protected",
+        "sealed": {"ciphertext": "opaque", "nonce": "nonce", "wrap_meta": {
+            **first.wrap_meta(), "wrapped_dek": "record", "dek_nonce": "n",
+        }},
+    })
+    assert created.status_code == 200
+    assert client.delete("/api/vault/secrets/REMOVE", headers=headers).status_code == 200
+    reset = "/api/vault/passkey/reset"
+    assert member("POST", reset, json={}).status_code == 403
+    assert client.get("/api/vault/vmk").get_json() == root
+    assert client.post(reset, headers=headers, json={}).status_code == 200
+
+    client = app.test_client()
+    headers = csrf_headers(client)
+    assert client.get("/api/vault/vmk").get_json()["exists"] is False
+    path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
+    blocked = client.post(path + "/challenge", json={"always_ask": False}, headers=headers)
+    assert blocked.status_code == 409 and blocked.get_json()["code"] == "vault_policy_setup_required"
+    replacement, new_user, _ = enroll(b"replacement")
+    assert new_user["id"] != old_user["id"] and new_user["name"] != old_user["name"]
+    context = client.post(path + "/challenge", json={"always_ask": False}, headers=headers).get_json()["context"]
+    factor, = context["factors"]
+    authorization = replacement.assertion_authz(
+        challenge_id=context["challengeId"], factor_id=factor["factorId"],
+        challenge_b64=base64.b64encode(vault_policy.challenge_bytes(context)).decode(), sign_count=2,
+    )
+    lowered = client.post(path, json={"context": context, "authorization": authorization}, headers=headers)
+    assert lowered.status_code == 200 and lowered.get_json()["secret"]["policy"]["always_ask"] is False
 
 
 def test_vault_guided_setup_recovery_lost_reply_expired_registration_and_protected_create_close_loop(monkeypatch):

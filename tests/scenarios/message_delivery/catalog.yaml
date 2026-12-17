@@ -173,11 +173,13 @@ scenarios:
     layer: contract
     test: tests/test_agent_steering.py::test_message_delivery_021_opencode_preserves_native_order_and_recovers_exact_part
   - id: MESSAGE-DELIVERY-022
-    name: Stop retires a starting Turn that has not reached the native write boundary
+    name: Stop ends a starting Turn and immediately continues a person's definitively unwritten input with the same id
     status: covered
     kind: lifecycle
     layer: contract
-    test: tests/test_session_delivery_fsm.py::test_stop_cancels_a_starting_turn_before_native_write
+    test:
+      - tests/test_session_delivery_fsm.py::test_stop_cancels_a_starting_turn_before_native_write
+      - tests/test_session_delivery_fsm.py::test_stop_without_runtime_starts_the_same_unwritten_person_input_next
   - id: MESSAGE-DELIVERY-023
     name: Prewrite Stop releases its runtime gate before a same-runtime successor enters
     status: covered
@@ -545,7 +547,7 @@ scenarios:
       - tests/test_input_admission.py::test_an_input_that_already_has_a_delivery_gets_it_back
       - tests/test_input_admission.py::test_the_record_names_whichever_policy_decided
   - id: MESSAGE-DELIVERY-339
-    name: The user's own message to a Bot is P1 (docs/plans/bots.md D4); the Web composer route (Web, phone, desktop pet) admits it so, an idle Bot starts on it at once, a working Bot has it steered into the exact active Turn, and a definitive refusal leaves it undelivered in the P3 FIFO; another Bot's or Agent's input to a Bot and an ordinary Session's Web composer input keep their priority
+    name: The user's own message to a Bot is P1 (docs/plans/bots.md D4); the Web composer route (Web, phone, desktop pet) admits it so, an idle Bot starts on it at once, a working Bot has it steered into the exact active Turn, and a definitive refusal keeps it P1 ahead of queued Harness work; another Bot's or Agent's input to a Bot and an ordinary Session's Web composer input keep their priority
     status: covered
     kind: contract
     layer: contract
@@ -553,6 +555,7 @@ scenarios:
       - tests/test_input_admission.py::test_each_source_is_admitted_with_its_released_priority_and_records_the_decision
       - tests/test_bot_user_delivery.py::test_an_idle_bot_starts_on_the_users_message_at_once
       - tests/test_bot_user_delivery.py::test_a_working_bot_takes_the_users_message_into_its_turn
+      - tests/test_session_delivery_fsm.py::test_refused_bot_input_starts_before_older_harness_work
       - tests/test_bot_user_delivery.py::test_an_ordinary_session_keeps_the_composers_queue
   - id: MESSAGE-DELIVERY-340
     name: Answering one question from concurrent surfaces reserves at most one Delivery; operation replay preserves its receipt, uncertain acceptance cannot release it, and stale or unauthorized input never dispatches

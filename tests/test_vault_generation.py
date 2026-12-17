@@ -4,6 +4,7 @@ Synthetic envelopes exercise orchestration only, not end-to-end custody secrecy.
 """
 from __future__ import annotations
 
+from tests.vault_record_helpers import create_fixture_secret
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -90,7 +91,7 @@ def test_existing_session_with_nullable_title_remains_agent_attribution(engine):
 ])
 def test_target_rejections_never_store_or_audit(engine, field, kind, protection):
     with engine.begin() as conn:
-        vs.create_secret(conn, name="LOGIN", sealed=sealed(), kind=kind, protection=protection,
+        create_fixture_secret(conn, name="LOGIN", sealed=sealed(), kind=kind, protection=protection,
                          default_field="password" if kind == "static" else None,
                          fields=[{"name": "username", "sealed": sealed("extra")}] if kind == "static" else None)
     before = events(engine)

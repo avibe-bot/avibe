@@ -21,6 +21,7 @@ from sqlalchemy import (
 )
 
 from storage.delivery_states import DELIVERY_STATES
+from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import build_partial_index_predicate
 
@@ -413,6 +414,12 @@ run_definitions = Table(
     Column("last_run_id", String, nullable=True),
     Column("metadata_json", Text, nullable=False),
     Index("ix_run_definitions_type_enabled", "definition_type", "enabled"),
+    Index(
+        UNRELEASED_JOB_WATCH_INDEX,
+        "created_at",
+        "id",
+        sqlite_where=text(UNRELEASED_JOB_WATCH_PREDICATE),
+    ),
     # Live definitions only (migration 0070): a removed one keeps ``enabled``.
     Index(
         "ix_run_definitions_live",
@@ -1548,6 +1555,40 @@ browser_account_links = Table(
     Column("link_epoch", String, primary_key=True),
     Column("binding_id", String, nullable=False),
     Column("account_session_id", String, nullable=False),
+)
+
+browser_handover_grants = Table(
+    "browser_handover_grants", metadata,
+    Column("id", String, primary_key=True),
+    Column("request_id", String, nullable=False, unique=True),
+    Column("device_id", String, nullable=False),
+    Column("link_epoch", String, nullable=False),
+    Column("account_id", String, nullable=False),
+    Column("account_session_id", String, nullable=False),
+    Column("binding_id", String, nullable=False),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("key_fingerprint", String, nullable=False),
+    Column("nonce_digest", String, nullable=False),
+    Column("session_id", String, nullable=False),
+    Column("root_turn_id", String, nullable=False),
+    Column("owner_turn_id", String, nullable=False),
+    Column("wait_started_at", String),
+    Column("revision", Integer, nullable=False, server_default="0"),
+    Column("ended_reason", String),
+    Column("ended_at", Integer),
+    Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
+    Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
+    Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),
+    Index("ix_browser_handover_grants_owner", "owner_turn_id", "ended_reason"),
+)
+
+browser_handover_successors = Table(
+    "browser_handover_successors", metadata,
+    Column("hold_id", String, primary_key=True),
+    Column("definition_id", String, primary_key=True),
+    Column("reference", Text, primary_key=True),
+    Index("ix_browser_handover_successors_definition", "definition_id", "hold_id"),
 )
 
 device_channel_digests = Table(

@@ -73,7 +73,7 @@ def test_registry_sign_out_retires_browser_account_link(evidence):
             device_id=row["device_id"], keeper_device=None, now=NOW + 1,
         )
     with get_cached_sqlite_engine().connect() as conn:
-        with pytest.raises(MobileError, match="link_revoked"):
+        with pytest.raises(MobileError, match="credential_retired"):
             browser_account_links.known(conn, OWNER, evidence.credential_digest, evidence.binding_id, NOW + 1)
 
 

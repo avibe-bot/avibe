@@ -737,13 +737,14 @@ def _pending_attempt(
 
         # Read authorization and first lease share this transaction. An invisible
         # queue head must not block the phone's next eligible proposal.
-        for row in conn.execute(ordered).mappings():
-            operation = _load_operation(conn, row["operation_id"])
-            try:
-                get_active_session(conn, operation["session_id"], authorization_context=claimant)
-            except LookupError:
-                continue
-            return row
+        with conn.execute(ordered) as result:
+            for row in result.mappings():
+                operation = _load_operation(conn, row["operation_id"])
+                try:
+                    get_active_session(conn, operation["session_id"], authorization_context=claimant)
+                except LookupError:
+                    continue
+                return row
         return None
     return conn.execute(ordered.limit(1)).mappings().one_or_none()
 

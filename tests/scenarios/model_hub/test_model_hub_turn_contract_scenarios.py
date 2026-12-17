@@ -566,8 +566,8 @@ def test_mh_static_credential_failure_does_not_retry_or_claim_takeover(tmp_path:
 
     refresh_status, refresh_body = asyncio.run(exercise())
     assert len(static_adapter.invocations) == 1
-    assert static_store.load().sources[0].state.status == "needs_action"
-    assert static_store.load().sources[0].state.detail_key == "models.source.needs_action.credential_revoked"
+    assert static_store.load().sources[0].state_for(menu_model).status == "needs_action"
+    assert static_store.load().sources[0].state_for(menu_model).detail_key == "models.source.needs_action.credential_revoked"
     assert refresh_status == 200
     assert refresh_body == {"answer": "ok"}
     assert len(refresh_adapter.invocations) == 2

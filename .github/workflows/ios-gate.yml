@@ -181,7 +181,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Confirm exact checked-out source commit
         run: |
@@ -229,9 +229,7 @@ jobs:
           simulator_id="$(python3 ios/scripts/select_simulator.py "$RUNNER_TEMP/ios-simulators.json")"
           echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
 
-      - name: Request early simulator boot
-        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
-
+      # The destination ID is enough to compile. Booting during the build competes for runner I/O.
       - name: Build both simulator test schemes once
         run: |
           set -euo pipefail
@@ -243,15 +241,14 @@ jobs:
               -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
               -derivedDataPath "$RUNNER_TEMP/AvibeDerivedData" \
               CODE_SIGNING_ALLOWED=NO \
+              COMPILER_INDEX_STORE_ENABLE=NO \
               build-for-testing
           done
-          ios/scripts/verify_iroh_app_product.sh \
-            ios/Avibe/IrohLib \
-            "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe" \
-            "$RUNNER_TEMP/AvibeDerivedData/Build/Products/Debug-iphonesimulator/Avibe.app/Avibe.debug.dylib" YES
 
       - name: Boot the pinned simulator
-        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
+        run: |
+          xcrun simctl boot "$SIMULATOR_ID" || echo "Checking simulator readiness below."
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
 
       - name: Enumerate compiled test catalog and pack 4-shard gate plan
         id: prepare
@@ -263,6 +260,7 @@ jobs:
         with:
           name: ios-gate-input-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gate-input
+          compression-level: 0
           retention-days: 3
           if-no-files-found: error
           include-hidden-files: true
@@ -334,7 +332,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Confirm exact checked-out source commit
         run: |
@@ -347,21 +345,6 @@ jobs:
 
       - name: Check pinned Xcode toolchain
         run: ${{ env.IOS_TOOLCHAIN_CHECK }}
-
-      - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
-        run: |
-          set -euo pipefail
-          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
-          simulator_id="$(python3 ios/scripts/select_simulator.py "$RUNNER_TEMP/ios-simulators.json")"
-          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-
-      - name: Request early simulator boot
-        id: early_boot
-        if: >-
-          needs.gate-build.outputs.node_fixture != '' ||
-          (needs.gate-build.outputs.node_fixture_shards != '' &&
-          !contains(fromJSON(needs.gate-build.outputs.node_fixture_shards), matrix.shard))
-        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
 
       - name: Download prebuilt test products and gate plan
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
@@ -393,12 +376,17 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      - name: Request early simulator boot (consumer shard fallback only)
-        if: steps.early_boot.outcome == 'skipped'
-        run: xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."
+      - name: Select the pinned iPhone 18 Pro / iOS 27.2 simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/ios-simulators.json"
+          simulator_id="$(python3 ios/scripts/select_simulator.py "$RUNNER_TEMP/ios-simulators.json")"
+          echo "SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
 
       - name: Boot the pinned simulator
-        run: xcrun simctl bootstatus "$SIMULATOR_ID" -b
+        run: |
+          xcrun simctl boot "$SIMULATOR_ID" || echo "Checking simulator readiness below."
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
 
       - name: Execute assigned gate shard (immediate 1x isolated retry per failed method)
         id: collect

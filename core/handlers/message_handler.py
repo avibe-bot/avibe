@@ -13,7 +13,7 @@ from core.audio_asr import (
     format_audio_transcript_echo,
 )
 from core.agent_input import AgentInputMetadata, harness_hints, harness_label, is_voice_input, is_workbench_owner
-from core.input_source import source_label
+from core.input_source import IM_PLATFORMS, source_label
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
     emit_backend_failure,
@@ -76,6 +76,9 @@ class MessageHandler(BaseHandler):
     def __init__(self, controller):
         """Initialize with reference to main controller"""
         super().__init__(controller)
+        from .im_delivery import ChannelNames
+
+        self._channel_names = ChannelNames()
         self.session_manager = controller.session_manager
         self.session_handler = None  # Will be set after creation
         self.receiver_tasks = controller.receiver_tasks
@@ -1120,13 +1123,21 @@ class MessageHandler(BaseHandler):
             logger.debug("Could not resolve whether Vibey can run", exc_info=True)
             return False
 
+    async def _input_names(self, context: MessageContext) -> tuple[str, str | None]:
+        sender = await self._input_user_name(context)
+        platform = resolve_context_platform(context)
+        clients = getattr(self.controller, "im_clients", None)
+        # Don't let the primary transport answer a different platform's lookup.
+        client = clients.get(platform) if isinstance(clients, dict) else self._get_im_client(context)
+        return sender, await self._channel_names.lookup(client, context)
+
     async def _deliver_bot_input(self, context: MessageContext, handle: str, message: str) -> None:
         from core.bots import bot_directory
         from core.runtime_work import land_step
         from .im_delivery import reserve_bot_input
 
         manager = self.controller.session_turns
-        sender = await self._input_user_name(context)
+        sender, channel = await self._input_names(context)
         batch = await self._materialize_file_attachments(context, str(bot_directory(handle))) if context.files else None
         lease = batch.lease if batch else None
         try:
@@ -1136,7 +1147,9 @@ class MessageHandler(BaseHandler):
                 transcripts = await self._transcribe_audio_attachments(context, files)
                 message = append_audio_transcripts_to_message(message, transcripts)
             # Don't release downloaded files while the writer can still commit their tokens.
-            step, cancelled = await land_step(asyncio.to_thread(reserve_bot_input, context, handle, message, sender, files))
+            step, cancelled = await land_step(asyncio.to_thread(
+                reserve_bot_input, context, handle, message, sender, files, channel_name=channel,
+            ))
             row = step.result()
             if row and lease:
                 lease.adopt()
@@ -1195,9 +1208,10 @@ class MessageHandler(BaseHandler):
         from storage import message_deliveries, messages_service
         from storage.agent_session_rows import reserve_write_lock
         from storage.db import get_cached_sqlite_engine
+        from core.im_input import im_address, im_origin
         from .im_delivery import register_im_files
 
-        author_name = await self._input_user_name(context)
+        author_name, channel = await self._input_names(context)
         scope_id = None
         request = None
         duplicate_delivery_id = None
@@ -1239,6 +1253,15 @@ class MessageHandler(BaseHandler):
                             "Message contains no deliverable text or attachment"
                         )
 
+                    # Host-only admission context, not client metadata or Harness authority.
+                    # Quick-reply echoes and legacy inputs can lack a native message ID.
+                    if platform in IM_PLATFORMS and native_message_id:
+                        origin = im_origin(
+                            conn, context, im_address(context), sender_name=author_name,
+                            channel_name=channel, text=display_text,
+                        )
+                        if origin:
+                            admission_context = {**admission_context, "im_origin": origin}
                     content = {"text": display_text}
                     if attachment_refs:
                         content["attachments"] = attachment_refs
@@ -1653,8 +1676,12 @@ class MessageHandler(BaseHandler):
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec))
-        metadata = (context.platform_specific or {}).get("message_metadata")
+        spec = context.platform_specific or {}
+        metadata = spec.get("message_metadata")
+        admission = spec.get("delivery_admission_context") or {}
+        origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
         return AgentInputMetadata(
+            im_origin=origin,
             user_id=context.user_id,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),

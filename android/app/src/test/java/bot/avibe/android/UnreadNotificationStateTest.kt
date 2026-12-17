@@ -53,4 +53,16 @@ class UnreadNotificationStateTest {
         assertNull(parseUnreadCount(Double.POSITIVE_INFINITY))
         assertNull(parseUnreadCount(null))
     }
+
+    @Test fun openingAConversationDoesNotMaskAnIncreaseInAnother() {
+        val conversations = UnreadConversationState()
+        assertNull(conversations.update(mapOf("ses_a" to 3)))
+        val next = mapOf("ses_b" to 2)
+        assertEquals(UnreadConversationState.NewReplies("ses_b", 2), conversations.update(next))
+        assertNull(conversations.update(next))
+        assertNull(conversations.update(emptyMap()))
+        assertEquals(UnreadConversationState.NewReplies("ses_b", 1), conversations.update(mapOf("ses_b" to 1)))
+        conversations.reset()
+        assertNull(conversations.update(next))
+    }
 }

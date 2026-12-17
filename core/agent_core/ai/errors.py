@@ -551,6 +551,12 @@ def _credential_free_url(raw: str) -> str:
     return identity
 
 
+def redact_provider_url(url: str) -> str:
+    """Redact a whole URL without guessing where it ends in free text."""
+    safe = _redact_credential_pairs(_credential_free_url(url))
+    return _TOKEN_SHAPE_RE.sub("[redacted]", "".join(safe.splitlines()))
+
+
 def sanitize_endpoint_text(text: str, endpoint_url: str | None = None) -> str:
     """Strip URL credentials without consuming surrounding diagnostic syntax."""
 

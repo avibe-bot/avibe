@@ -13,6 +13,7 @@ import asyncio
 import gzip
 import json
 import threading
+from pathlib import Path
 from dataclasses import replace
 from datetime import timedelta
 
@@ -436,6 +437,35 @@ async def test_an_antigravity_subscription_runs_google_search_on_its_own_source(
     assert sent.protocol == "google"
     assert set(sent) == {"systemInstruction", "contents", "tools", "generationConfig"}
     assert sent["tools"] == [{"googleSearch": {}}]
+    assert answer["execution"]["executor_origin"] == {
+        "provider": "gemini", "api": "google", "model": "gemini-3.5-flash-lite",
+    }
+
+
+@pytest.mark.asyncio
+async def test_official_antigravity_search_capture_completes_through_executor_parser(tmp_path):
+    """The engine-returned body from the official 1.5.32 search capture keeps groundingMetadata and
+    becomes a completed search record with its sources, attributed to the Antigravity executor Source."""
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "antigravity_official_web_search_response.json").read_text(encoding="utf-8")
+    )
+    grounding = fixture["candidates"][0]["groundingMetadata"]
+    service = _vibey_service(tmp_path, [_antigravity_source()], handles=[
+        LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=ANTIGRAVITY), (json.dumps(fixture).encode(),)),
+    ])
+    service.engine_stamp = "model-hub-engine-v8.1.28-3"
+    _bind(service, "web_search", (ANTIGRAVITY, "gemini-3.5-flash-lite"))
+    status, answer = await _call(service, "web_search", {"arguments": {"query": grounding["webSearchQueries"][0]}})
+
+    assert status == 200, answer
+    assert answer["record"]["status"] == "completed"
+    expected = [{"url": chunk["web"]["uri"], "title": chunk["web"]["title"]} for chunk in grounding["groundingChunks"]]
+    assert [(source["url"], source.get("title")) for source in answer["record"]["sources"]] == [
+        (source["url"], source["title"]) for source in expected
+    ]
+    assert any(source.get("snippet") for source in answer["record"]["sources"])
+    assert answer["execution"]["executor_source_id"] == ANTIGRAVITY
     assert answer["execution"]["executor_origin"] == {
         "provider": "gemini", "api": "google", "model": "gemini-3.5-flash-lite",
     }

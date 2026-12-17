@@ -19,6 +19,7 @@ from sqlalchemy import select
 from storage import vault_service, vault_setup
 from storage.models import state_meta, vault_audit, vault_auth_factors, vault_operation_challenges, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import insert_legacy_record
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api
 
@@ -161,8 +162,8 @@ def test_existing_factor_without_root_never_creates_another_credential(history):
 
 def test_legacy_root_is_not_silently_enrolled_or_overwritten_and_survives_deletion():
     credential = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN)
-    original = {"ciphertext": "legacy-ciphertext", "nonce": "legacy-nonce", "wrap_meta": credential.wrap_meta()}
-    api.create_vault_secret({"name": "LEGACY", "protection": "protected", "sealed": original})
+    with api._vault_engine().begin() as conn:
+        insert_legacy_record(conn, name="LEGACY", sealed=Sealed("legacy-ciphertext", "legacy-nonce", json.dumps(credential.wrap_meta())))
     _other, setup = candidate(b"new-unrelated")
     before = snapshot()
     with pytest.raises(api.VaultApiError) as error:

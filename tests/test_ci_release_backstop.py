@@ -796,3 +796,134 @@ def test_stage1_line_round_trips_through_stage2() -> None:
     api = NotesApi(body=f"# Notes\n{line}\n{_marker(line)}\n", **_red())
 
     assert gate.unverified_from_notes(api, RC_TAG, SOURCE_SHA) == unverified
+
+
+@pytest.mark.parametrize("args", [
+    ["--tag", "direct-transport-v1.2.3-1"], ["--tag", RC_TAG, "--rc-pull-request-gate"],
+    ["--source-sha", SOURCE_SHA, "--unpublished-tag", "v3.2.14"],
+])
+def test_ancestor_opt_in_refuses_unrelated_tags_legacy_pr_gate_and_stable_dry_runs(args, monkeypatch, capsys) -> None:
+    api = FakeApi(runs=[], jobs={})
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    assert gate.main([*args, "--allow-ancestor"]) == 1
+    assert "--allow-ancestor" in capsys.readouterr().err
+    assert not api.calls
+
+
+@pytest.mark.parametrize(("expected", "live_sha"), [("", SOURCE_SHA), (HEAD_SHA, SOURCE_SHA), (SOURCE_SHA, HEAD_SHA)])
+def test_publish_recheck_refuses_missing_or_changed_source_even_with_green_proof(expected, live_sha, monkeypatch, tmp_path) -> None:
+    api = FakeApi(runs=[_run()], jobs={1: _green_jobs()})
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    args = ["--tag", TAG, "--allow-ancestor", "--expected-source-sha"]
+    with monkeypatch.context() as moved:
+        moved.setattr(gate, "resolve_tag_sha", Mock(side_effect=[SOURCE_SHA, live_sha]))
+        assert gate.main([*args, expected]) == 1
+    assert not output.exists()
+    assert gate.main([*args, SOURCE_SHA]) == 0
+
+
+def test_publish_recheck_rejects_tag_flip_back_to_preflight_source(monkeypatch, tmp_path, capsys) -> None:
+    # A was built. B itself passes verification, but a final tag read of A must not
+    # turn B's proof into authorization to publish A.
+    api = FakeApi(runs=[_run(sha=HEAD_SHA)], jobs={1: _green_jobs(head_sha=HEAD_SHA)})
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    monkeypatch.setattr(gate, "resolve_tag_sha", Mock(side_effect=[HEAD_SHA, SOURCE_SHA]))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    args = ["--tag", TAG, "--allow-ancestor", "--expected-source-sha", SOURCE_SHA]
+    assert gate.main(args) == 1
+    assert "changed since preflight" in capsys.readouterr().err
+
+
+def test_stage2_passes_ancestor_policy_through_notes_override(monkeypatch, tmp_path) -> None:
+    api = NotesApi(body=f"{LINE}\n{_marker()}", **_red())
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    verify = Mock(wraps=gate._prove_ios_for_commit)
+    monkeypatch.setattr(gate, "_prove_ios_for_commit", verify)
+    args = ["--tag", RC_TAG, "--unverified-from-notes"]
+    assert gate.main(args) == 0
+    assert verify.call_args.kwargs["allow_ancestor"] is False
+    assert gate.main([*args, "--allow-ancestor"]) == 0
+    assert verify.call_args.kwargs["allow_ancestor"] is True
+
+
+@pytest.mark.parametrize("proof_mode", ["exact", "ancestor"])
+def test_ios_gate_provenance_outputs_stdout_and_ancestor_step_summary(
+    proof_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ancestor_sha = "1" * 40
+    trigger_sha = ios_proof.trigger_list_sha256()
+    ios_gate = ios_proof.IosCandidateProof(
+        run_id=888,
+        run_attempt=1,
+        workflow_sha="e" * 40,
+        source_sha=SOURCE_SHA,
+        event="workflow_dispatch",
+        mode="rc",
+        verdict_job=ios_proof.RC_VERDICT_JOB,
+        plan_sha="a" * 64,
+        products_sha="b" * 64,
+        products_id="777",
+        rc_candidate_count=329,
+        assigned_count=329,
+        passed_count=329,
+        rc_set_sha256="c" * 64,
+        schema_version=2,
+        proof_sha=SOURCE_SHA if proof_mode == "exact" else ancestor_sha,
+        proof_mode=proof_mode,
+        compared_files_count=0 if proof_mode == "exact" else 4,
+        compared_commits_count=0 if proof_mode == "exact" else 3,
+        trigger_list_sha256=trigger_sha,
+        toolchain_sdk_build="27B100",
+    )
+    backstop_proof = gate.BackstopProof(
+        run_id=1,
+        source_sha=SOURCE_SHA,
+        event="push",
+        run_attempt=2,
+        ios_gate=ios_gate,
+    )
+    monkeypatch.setattr(gate, "GitHubApi", lambda repository, token: FakeApi(runs=[], jobs={}))
+    monkeypatch.setattr(gate, "prove_backstop_sha", lambda *args, **kwargs: backstop_proof)
+    gh_output = tmp_path / "github-output"
+    summary = tmp_path / "step-summary.md"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    args = ["--repository", "avibe-bot/avibe", "--token", "t", "--source-sha", SOURCE_SHA]
+    if proof_mode == "ancestor":
+        args.append("--allow-ancestor")
+    assert gate.main(args) == 0
+
+    out_lines = gh_output.read_text(encoding="utf-8").splitlines()
+    expected_proof_sha = SOURCE_SHA if proof_mode == "exact" else ancestor_sha
+    expected_files = "0" if proof_mode == "exact" else "4"
+    assert f"ios_gate_proof_sha={expected_proof_sha}" in out_lines
+    assert f"ios_gate_proof_mode={proof_mode}" in out_lines
+    assert f"ios_gate_compared_files_count={expected_files}" in out_lines
+    assert f"ios_gate_trigger_list_sha256={trigger_sha}" in out_lines
+
+    stdout = capsys.readouterr().out
+    assert f"ios_gate_proof_mode={proof_mode}" in stdout
+    assert f"ios_gate_proof_sha={expected_proof_sha}" in stdout
+    assert f"ios_gate_compared_files_count={expected_files}" in stdout
+    assert f"ios_gate_trigger_list_sha256={trigger_sha}" in stdout
+
+    if proof_mode == "ancestor":
+        assert f"proof_mode=ancestor, proof_sha={ancestor_sha[:12]}, compared_files=4, compared_commits=3" in stdout
+        summary_text = summary.read_text(encoding="utf-8")
+        assert "### iOS RC Ancestor Proof" in summary_text
+        assert f"`{ancestor_sha}`" in summary_text
+        assert "`compared_files_count`: `4`" in summary_text
+        assert "`compared_commits_count`: `3`" in summary_text
+        assert f"`{trigger_sha}`" in summary_text
+        assert "first two candidates tagged on an ancestor proof" in summary_text
+        assert "manually dispatch" in summary_text and "**only after** Stage 1" in summary_text
+        assert "publish.yml" in summary_text and "announce-stable" in summary_text
+    else:
+        assert not summary.exists()

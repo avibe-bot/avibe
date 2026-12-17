@@ -181,7 +181,7 @@ async def test_a_pinned_request_is_served_only_by_its_source_or_handed_back(
         assert service.adapter.requests[0] == sent
     if case == "failure_before_output":
         # The failure still settles the Source's health, as normal routing would.
-        assert service.store.config.sources[0].state.status == "cooldown"
+        assert service.store.config.sources[0].state_for("grok-4.6").status == "cooldown"
 
 
 @pytest.mark.asyncio

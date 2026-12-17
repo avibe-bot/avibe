@@ -1599,15 +1599,20 @@ def health_sync(
 async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[str, Any]:
     """Use the same authenticated, instance-fenced IPC as other controller calls."""
     endpoint = await _resolve_endpoint_async(None)
+    # A snapshot can wait for the original handover before its transport timer starts.
+    seconds = 25.0 if operation == "agent" and data.get("verb") == "snapshot" else 20.0
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
-        timeout=httpx.Timeout(20.0, connect=5.0),
+        timeout=httpx.Timeout(seconds, connect=5.0),
     ) as client:
         response = await client.post(f"/internal/browser-channel/{operation}", json=data)
         return _browser_channel_response(response, endpoint)
 
 
 async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+    from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
+    from core.mobile_health_contract import MobileError
+
     endpoint = await _resolve_endpoint_async(None)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
@@ -1618,8 +1623,29 @@ async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
             if response.status_code != 200:
                 await response.aread()
                 _browser_channel_response(response, endpoint)
-            async for line in response.aiter_lines():
-                yield json.loads(line)
+            # Bound each NDJSON frame before decoding it. Unlike aiter_lines(),
+            # this cannot buffer arbitrary controller output waiting for a newline.
+            line = bytearray()
+            async for chunk in response.aiter_bytes():
+                start = 0
+                while start < len(chunk):
+                    newline = chunk.find(b"\n", start)
+                    end = len(chunk) if newline == -1 else newline
+                    if len(line) + end - start > MAX_PROTECTED_FRAME_BYTES:
+                        raise MobileError("invalid_frame")
+                    line.extend(memoryview(chunk)[start:end])
+                    if newline != -1:
+                        try:
+                            frame = json.loads(line.decode("utf-8"))
+                            if not isinstance(frame, dict):
+                                raise ValueError
+                        except (ValueError, RecursionError):
+                            raise MobileError("invalid_frame") from None
+                        line.clear()
+                        yield frame
+                    start = end + 1
+            if line:
+                raise MobileError("invalid_frame")
 
 
 def _browser_channel_response(response, endpoint):

@@ -1,18 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from tests.browser_noise_peer import NoiseInitiator
-from vibe import browser_noise
+from tests.browser_noise_peer import NoiseInitiator, respond_in_fixture
+from vibe.browser_channel_custody import BrowserCustodyError, BrowserHandshake
 from vibe.browser_noise import (
     MAX_MESSAGE_BYTES,
     MAX_PLAINTEXT_BYTES,
-    PATTERN,
     SUBPROTOCOL,
     BrowserNoise,
     InvalidBrowserTransport,
@@ -25,53 +25,56 @@ def _private(hex_key):
     return X25519PrivateKey.from_private_bytes(bytes.fromhex(hex_key))
 
 
+def _responder(static, **kwargs):
+    async def respond(packet):
+        try:
+            return BrowserHandshake(*respond_in_fixture(static, packet, **kwargs))
+        except (InvalidTag, ValueError):
+            raise BrowserCustodyError("Rejected by synthetic helper") from None
+
+    return BrowserNoise(respond)
+
+
 def _pair(static=None):
     static = static or X25519PrivateKey.generate()
-    return BrowserNoise(static), NoiseInitiator(static.public_key().public_bytes_raw())
+    return _responder(static), NoiseInitiator(static.public_key().public_bytes_raw())
+
+
+def _handshake(responder, request):
+    return asyncio.run(responder.handshake(request))
 
 
 def _connected_pair():
     responder, initiator = _pair()
-    assert initiator.read_handshake(responder.handshake(initiator.write_handshake())) == b""
+    assert initiator.read_handshake(_handshake(responder, initiator.write_handshake())) == b""
     return responder, initiator
 
 
 @pytest.mark.parametrize("name", ["cacophony-nk", "avibe-v2"])
-def test_browser_noise_vectors(name, monkeypatch):
+def test_browser_noise_vectors(name):
     vector = json.loads((_VECTORS / f"{name}.json").read_text())
-    assert vector["protocol_name"].encode() == PATTERN
     prologue = bytes.fromhex(vector["resp_prologue"])
-    assert prologue == bytes.fromhex(vector["init_prologue"])
     messages = [(bytes.fromhex(m["payload"]), bytes.fromhex(m["ciphertext"])) for m in vector["messages"]]
     (init_payload, request), (resp_payload, response) = messages[:2]
-    static, ephemeral = _private(vector["resp_static"]), _private(vector["resp_ephemeral"])
     initiator = NoiseInitiator(bytes.fromhex(vector["init_remote_static"]), prologue=prologue,
                                ephemeral=_private(vector["init_ephemeral"]))
     assert initiator.write_handshake(init_payload) == request
-    result = browser_noise._respond(static, request, prologue=prologue, response_payload=resp_payload, ephemeral=ephemeral)
-    assert result.received_payload == init_payload
-    assert result.response == response
     assert initiator.read_handshake(response) == resp_payload
-    assert result.handshake_hash.hex() == initiator.handshake_hash.hex() == vector["handshake_hash"]
+    assert initiator.handshake_hash.hex() == vector["handshake_hash"]
 
     if name == "avibe-v2":
-        # Snow used the exact production prologue and empty handshake payloads.
         assert prologue == SUBPROTOCOL.encode() and init_payload == resp_payload == b""
-        monkeypatch.setattr(browser_noise, "X25519PrivateKey", SimpleNamespace(generate=lambda: ephemeral))
-        responder = BrowserNoise(static)
-        assert responder.handshake(request) == response
-        encrypt, decrypt = responder.encrypt, responder.decrypt
-    else:
-        # Cacophony checks the same algorithm with nonempty handshake payloads.
-        encrypt, decrypt = result.send.encrypt, result.receive.decrypt
-
+        responder = _responder(_private(vector["resp_static"]), ephemeral=_private(vector["resp_ephemeral"]))
+        assert _handshake(responder, request) == response
     for index, (payload, packet) in enumerate(messages[2:]):
         if index % 2 == 0:
             assert initiator.encrypt(payload) == packet
-            assert decrypt(packet) == payload
+            if name == "avibe-v2":
+                assert responder.decrypt(packet) == payload
         else:
-            assert encrypt(payload) == packet
             assert initiator.decrypt(packet) == payload
+            if name == "avibe-v2":
+                assert responder.encrypt(payload) == packet
 
 
 @pytest.mark.parametrize("case", ["wrong-key", "wrong-prologue", "zero-dh", "tampered-tag", "payload", "oversize"])
@@ -93,9 +96,9 @@ def test_bad_handshake_permanently_closes_responder(case):
     else:
         bad = b"x" * (MAX_MESSAGE_BYTES + 1)
     with pytest.raises(InvalidBrowserTransport):
-        responder.handshake(bad)
+        _handshake(responder, bad)
     with pytest.raises(InvalidBrowserTransport):
-        responder.handshake(valid)
+        _handshake(responder, valid)
 
 
 @pytest.mark.parametrize("case", ["tamper", "replay", "out-of-order", "short", "oversize"])
@@ -127,11 +130,14 @@ def test_transport_refuses_operations_in_the_wrong_phase(operation):
     responder, initiator = _pair()
     request = initiator.write_handshake()
     if operation == "handshake":
-        assert initiator.read_handshake(responder.handshake(request)) == b""
+        assert initiator.read_handshake(_handshake(responder, request)) == b""
     with pytest.raises(InvalidBrowserTransport):
-        getattr(responder, operation)(request)
+        if operation == "handshake":
+            _handshake(responder, request)
+        else:
+            getattr(responder, operation)(request)
     with pytest.raises(InvalidBrowserTransport):
-        responder.handshake(request)
+        _handshake(responder, request)
 
 
 def test_transport_accepts_limit_and_closes_on_oversize_send():

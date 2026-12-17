@@ -1,7 +1,15 @@
 // The Vault reads the shipped page and its dialogs make (`/api/vault/*`), served through the design
 // network stub: a household of secrets, the grants an agent holds right now, and the requests agents
 // are waiting on.
-import type { SigningAddresses, VaultAuditEvent, VaultCapabilities, VaultGrant, VaultRequest, VaultSecret } from '@/context/ApiContext';
+import type {
+  SigningAddresses,
+  VaultAuditEvent,
+  VaultCapabilities,
+  VaultGrant,
+  VaultPasskeyStatus,
+  VaultRequest,
+  VaultSecret,
+} from '@/context/ApiContext';
 
 import { DESIGN_NOW } from '../../shell/clock';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
@@ -194,14 +202,26 @@ export function vaultApi({
   grants = vaultGrants,
   requests = vaultRequests,
   capabilities,
-}: { secrets?: VaultSecret[]; grants?: VaultGrant[]; requests?: VaultRequest[]; capabilities?: VaultCapabilities } = {}): Record<string, unknown> {
+  passkey,
+}: {
+  secrets?: VaultSecret[];
+  grants?: VaultGrant[];
+  requests?: VaultRequest[];
+  capabilities?: VaultCapabilities;
+  passkey?: VaultPasskeyStatus;
+} = {}): Record<string, unknown> {
   return {
     '/api/vault/secrets': { ok: true, secrets, ...(capabilities ? { capabilities } : {}) },
     '/api/vault/grants': { ok: true, grants },
     '/api/vault/requests': { ok: true, requests },
     '/api/vault/audit': { ok: true, events: auditEvents },
     '/api/vault/avault-authorization': { ok: true, required: false, detected_at: null, attempt: null },
-    '/api/vault/settings': { ok: true, settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 }, policy },
+    '/api/vault/settings': {
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
+      policy,
+      ...(passkey ? { passkey } : {}),
+    },
     '/api/vault/signing-addresses': { ok: true, addresses: syntheticAddresses },
     // The create form checks avault's version before it lets a standard secret be saved.
     '/api/dependencies': { deps: [{ id: 'avault', kind: 'tool', required: true, installed: true, version: '0.1.6', status: 'ready' }] },

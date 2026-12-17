@@ -165,6 +165,8 @@ declare global {
   interface Window {
     /** Defined at document start by an Avibe native shell for a trusted main frame. */
     readonly avibeNative?: AvibeNative;
+    /** The Android compatibility recorder, installed on a committed Workbench document. */
+    readonly avibeAndroidVoice?: AvibeNative;
     /** Installed only on a confirmed device channel v1 primary Workbench with deviceHealthApproval === 1. */
     readonly avibeDevice?: AvibeDevicePageApi;
   }
@@ -193,7 +195,46 @@ function bridge(): AvibeNative | null {
 }
 
 export function isAndroidNativeShell(): boolean {
-  return bridge()?.platform === 'android';
+  return bridge()?.platform === 'android' || androidCompatibilityBridge() !== null;
+}
+
+export function isAndroidCompatibility(): boolean {
+  return typeof navigator !== 'undefined' && /\bAvibeAndroidCompat\/1\b/.test(navigator.userAgent);
+}
+
+export const ANDROID_COMPAT_BRIDGE_READY = 'avibe:android-compat-bridge-ready';
+
+function androidCompatibilityBridge(): AvibeNative | null {
+  if (!isAndroidCompatibility() || typeof window === 'undefined') return null;
+  const native = window.avibeAndroidVoice;
+  return native?.contract === 1 && native.platform === 'android' &&
+    typeof native.call === 'function' && typeof native.on === 'function' &&
+    native.capabilities && typeof native.capabilities === 'object' ? native : null;
+}
+
+/** Probe now and again when the compatibility document receives its bridge. */
+export function watchNativeCompatibilityReady(probe: () => void): (() => void) | undefined {
+  if (!isAndroidCompatibility() || typeof window === 'undefined') {
+    probe();
+    return;
+  }
+  window.addEventListener(ANDROID_COMPAT_BRIDGE_READY, probe);
+  probe();
+  return () => window.removeEventListener(ANDROID_COMPAT_BRIDGE_READY, probe);
+}
+
+function voiceBridge(): AvibeNative | null {
+  return bridge() ?? androidCompatibilityBridge();
+}
+
+async function callNativeVoice<T>(
+  capability: 'voice' | 'voiceCapture',
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T | null> {
+  const native = voiceBridge();
+  if (!native || (native.capabilities[capability] ?? 0) < 1) return null;
+  return native.call<T>(method, params);
 }
 
 export function isNativeShell(): boolean {
@@ -607,6 +648,26 @@ export function setNativeBadge(count: number): boolean {
   return true;
 }
 
+function androidLocalNotifications(): AvibeNative | null {
+  const native = bridge() ?? androidCompatibilityBridge();
+  return native?.platform === 'android' && native.capabilities.localNotifications === 1 ? native : null;
+}
+
+export function hasAndroidLocalNotifications(): boolean {
+  return androidLocalNotifications() !== null;
+}
+
+/** The authoritative unread counts for conversations with notifications enabled. */
+export function syncAndroidLocalNotifications(counts: Record<string, number>): void {
+  const native = androidLocalNotifications();
+  if (!native) return;
+  // Keep the full snapshot within the Android bridge limit. Truncating it
+  // would tell Android that the omitted conversations were read.
+  const payload = { counts };
+  if (JSON.stringify(payload).length > 15_000) return;
+  void native.call('notifications.unread', payload).catch(() => {});
+}
+
 /** The most unread Sessions one `notifications.reconcile` may name (docs/plans/ios-app.md section 4). */
 export const NATIVE_RECONCILE_MAX_SESSIONS = 1000;
 const NATIVE_RECONCILE_MAX_ID_LENGTH = 200;
@@ -650,29 +711,22 @@ export function reconcileNativeNotifications(
 }
 
 export async function nativeHapticImpact(style: NativeImpactStyle): Promise<boolean> {
-  try {
-    if (!hasNativeCapability('haptics')) return false;
-    await callNative<null>('haptics', 'haptics.impact', { style });
-    return true;
-  } catch {
-    return false;
-  }
+  return callHaptics('haptics.impact', { style });
 }
 
 export async function nativeHapticNotify(type: NativeNotificationType): Promise<boolean> {
-  try {
-    if (!hasNativeCapability('haptics')) return false;
-    await callNative<null>('haptics', 'haptics.notify', { type });
-    return true;
-  } catch {
-    return false;
-  }
+  return callHaptics('haptics.notify', { type });
 }
 
 export async function nativeHapticSelection(): Promise<boolean> {
+  return callHaptics('haptics.selection', {});
+}
+
+async function callHaptics(method: string, params: Record<string, unknown>): Promise<boolean> {
   try {
-    if (!hasNativeCapability('haptics')) return false;
-    await callNative<null>('haptics', 'haptics.selection');
+    const native = bridge() ?? androidCompatibilityBridge();
+    if (!native || (native.capabilities.haptics ?? 0) < 1) return false;
+    await native.call<null>(method, params);
     return true;
   } catch {
     return false;
@@ -695,7 +749,7 @@ export async function setNativeOuterScrollLocked(locked: boolean): Promise<boole
 
 export async function nativeVoicePermission(): Promise<NativeVoicePermission | null> {
   try {
-    const result = await callNative<{ state: NativeVoicePermission }>(
+    const result = await callNativeVoice<{ state: NativeVoicePermission }>(
       'voice',
       'voice.permission',
     );
@@ -707,13 +761,13 @@ export async function nativeVoicePermission(): Promise<NativeVoicePermission | n
 
 /** The App records a hold's take itself (ios/Avibe/NativeHoldCapture.swift): 16 kHz mono PCM. */
 export function hasNativeVoiceCapture(): boolean {
-  return hasNativeCapability('voiceCapture');
+  return (voiceBridge()?.capabilities.voiceCapture ?? 0) >= 1;
 }
 
 /** Gets the App's audio session ready for a take, without starting the microphone. */
 export async function nativeVoiceCapturePrepare(): Promise<boolean> {
   try {
-    await callNative('voiceCapture', 'voice.capturePrepare');
+    await callNativeVoice('voiceCapture', 'voice.capturePrepare');
     return true;
   } catch {
     return false;
@@ -738,14 +792,14 @@ export type NativeVoiceCaptureEvent = {
 
 /** Starts the App's microphone for `take`; rejects with the bridge's error when it does not. */
 export async function nativeVoiceCaptureStart(take: string): Promise<NativeVoiceCaptureStarted> {
-  const started = await callNative<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', { take });
+  const started = await callNativeVoice<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', { take });
   if (!started) throw { code: 'unavailable', message: 'The App cannot record.' } satisfies NativeBridgeError;
   return started;
 }
 
 export async function nativeVoiceCaptureStop(take: string): Promise<void> {
   try {
-    await callNative('voiceCapture', 'voice.captureStop', { take });
+    await callNativeVoice('voiceCapture', 'voice.captureStop', { take });
   } catch {
     // The App ends the take on its own when the page goes.
   }
@@ -765,7 +819,7 @@ export async function nativeVoiceCaptureKeepAwake(enabled: boolean): Promise<boo
 
 /** Listens to the App's capture events; null without a native shell. */
 export function onNativeVoiceCapture(handler: (event: NativeVoiceCaptureEvent) => void): (() => void) | null {
-  const native = bridge();
+  const native = voiceBridge();
   if (!native) return null;
   return native.on('voice.capture', (payload) => {
     if (!payload || typeof payload !== 'object') return;

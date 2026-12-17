@@ -10,19 +10,33 @@ const script = readFileSync(new URL('../app/src/main/assets/native-bridge.js', i
   .replace('__AVIBE_ORIGIN__', JSON.stringify(origin))
   .replace('__AVIBE_METADATA__', JSON.stringify(metadata));
 
-function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true, logError = () => {} } = {}) {
+function documentFor({ pageOrigin = origin, mainFrame = true, hasPort = true, logError = () => {}, documentKey = null } = {}) {
   const messages = [];
   const events = new EventTarget();
   const window = {
     setTimeout,
     clearTimeout,
     addEventListener: events.addEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
     avibeNativePort: hasPort ? { postMessage: (data) => messages.push(JSON.parse(data)) } : undefined,
   };
   window.top = mainFrame ? window : {};
-  runInNewContext(script, { window, location: { origin: pageOrigin }, console: { error: logError } });
+  runInNewContext(script.replace('__AVIBE_DOCUMENT__', JSON.stringify(documentKey)),
+    { window, Event, location: { origin: pageOrigin }, console: { error: logError } });
   return { window, messages, events, send: (reply) => window.avibeNativePort.onmessage({ data: JSON.stringify(reply) }) };
 }
+
+test('the late Android recorder registers its committed document without exposing the general bridge', async () => {
+  const { window, messages, send } = documentFor({ documentKey: 'current-document' });
+  assert.equal(window.avibeNative, undefined);
+  assert.deepEqual(messages, [{ subscribe: true, document: 'current-document' }]);
+  const start = window.avibeAndroidVoice.call('voice.captureStart', { take: 'fixture-take' });
+  assert.deepEqual(messages[1], {
+    id: '1', method: 'voice.captureStart', params: { take: 'fixture-take' }, document: 'current-document',
+  });
+  send({ id: '1', ok: true, result: { sampleRate: 16000 } });
+  assert.equal((await start).sampleRate, 16000);
+});
 
 test('bridge is absent outside the selected origin main frame and when transport is absent', () => {
   for (const options of [

@@ -21,6 +21,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import agent_sessions, metadata, vault_audit, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, cli, internal_client
 
 
@@ -157,7 +158,7 @@ def test_generate_length_help_states_the_accepted_range(capsys):
 ])
 def test_existing_target_guards_precede_custody(engine, monkeypatch, field, kind, protection):
     with engine.begin() as conn:
-        vs.create_secret(conn, name="LOGIN", sealed=Sealed("stored-test-plaintext", "nonce", "wrap"),
+        create_fixture_secret(conn, name="LOGIN", sealed=Sealed("stored-test-plaintext", "nonce", "wrap"),
                          kind=kind, protection=protection, default_field="password" if kind == "static" else None)
     before = _counts(engine)
     custody = Mock(side_effect=AssertionError("custody must not run"))

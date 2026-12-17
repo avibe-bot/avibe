@@ -19,6 +19,7 @@ from config import paths
 from config.v2_config import V2Config
 from config.v2_settings import BindCode, ChannelSettings, GuildSettings, SettingsStore, UserSettings
 from storage.importer import ensure_sqlite_state
+from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
 from vibe import api, internal_client, remote_access, ui_server
 from vibe.authorization import (
@@ -226,9 +227,10 @@ _RETAINED_OWNER_ROUTES = {
     ("GET", "/api/instance-address"),
     ("POST", "/api/instance-address/preview"),
     ("POST", "/api/instance-address/change"),
-    # Passkey root setup, WebAuthn factor registration, and Standard->Protected
+    # Passkey root setup/reset, WebAuthn factor registration, and Standard->Protected
     # conversion stay Owner-only (Passkey holder only).
     ("POST", "/api/vault/setup"),
+    ("POST", "/api/vault/passkey/reset"),
     ("POST", "/api/vault/authz/factors/webauthn/options"),
     ("POST", "/api/vault/authz/factors/webauthn"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
@@ -238,6 +240,26 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/commit"),
     ("POST", "/api/vault/secrets/{name}/upgrade-protection/cleanup"),
 }
+
+
+def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
+    """The Vault Member namespace must not grant reset or advertise it as available."""
+    from storage import vault_setup
+    from storage.models import state_meta
+
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.insert().values(key=vault_setup.META_KEY, value_json="{}", updated_at="old"))
+    member = management_http("member")
+    settings = member("GET", "/api/vault/settings")
+    assert settings.status_code == 200
+    passkey = settings.get_json()["passkey"]
+    assert passkey["is_owner"] is False and passkey["can_reset"] is False
+    assert passkey["reset_blocked_reason"] == "not_owner"
+    for request in (member, management_http("viewer")):
+        denied = request("POST", "/api/vault/passkey/reset", payload={})
+        assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
+        assert denied.headers["Cache-Control"] == "no-store"
+    assert management_http("owner")("POST", "/api/vault/passkey/reset", payload={}).status_code == 200
 
 
 def test_retired_bot_reply_setting_has_no_route():
@@ -318,7 +340,13 @@ def test_complete_registered_api_management_inventory():
     # + 1 Owner-only read-only resident avault helper status route (GET /api/vault/agent/status).
     # + 4 Owner-only Standard->Protected Vault conversion routes (challenge, rebox, commit, cleanup).
     # + 1 Member diagnostic report of a chat that opened away from its latest message (POST /api/ui/chat-open; numbers and names only).
-    assert len(endpoints) == 469
+    # + 1 Owner-only Vault Passkey reset.
+    # + 2 session handover methods with linked-account and chat access checks.
+    assert len(endpoints) == 472
+    assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
+    assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
+    assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
+    assert http_authorization_policy("POST", "/api/sessions/ses_test/browser-handovers/hold/take-back").minimum_role == "member"
     assert ("GET", "/api/vault/agent/status") in endpoints
     assert http_authorization_policy("GET", "/api/vault/agent/status").minimum_role == "owner"
     assert ("GET", "/api/media/{token}/thumb") in endpoints
@@ -417,10 +445,11 @@ def test_complete_registered_api_management_inventory():
     ):
         assert (method, path) in endpoints
         assert http_authorization_policy(method, path).minimum_role == "member"
-    # First Passkey setup, WebAuthn factor registration, and Standard->Protected
+    # Passkey setup/reset, WebAuthn factor registration, and Standard->Protected
     # conversion stay Owner-only (Passkey holder only; never callable by Members).
     for method, path in (
         ("POST", "/api/vault/setup"),
+        ("POST", "/api/vault/passkey/reset"),
         ("POST", "/api/vault/authz/factors/webauthn/options"),
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),
@@ -1152,7 +1181,7 @@ def test_remote_member_vault_metadata_and_protected_use_boundary(management_http
     engine = api._vault_engine()
     try:
         with engine.begin() as conn:
-            vault_service.create_secret(
+            create_fixture_secret(
                 conn,
                 name="MANAGED_TEST",
                 protection="protected",

@@ -28,8 +28,12 @@ class BrowserAccountAdmission:
     account_session_id: str
 
 
+class BrowserRegistrationChanged(Exception):
+    """The authenticated link can reconnect under the new registration."""
+
+
 def refresh_browser_account(
-    admission: Admission, binding_id: str, key_version: int, account_session_id: str,
+    admission: Admission, binding_id: str, key_version: int, receipt_id: str, account_session_id: str,
 ) -> AuthorizationContext | None:
     """Read authority only. None means the account service definitively denied it."""
     from vibe.browser_channel_identity import load_registered_browser_identity
@@ -37,10 +41,13 @@ def refresh_browser_account(
     registration = load_registered_browser_identity()
     if registration.binding_id != binding_id:
         raise MobileError("invalid_link", 403)
-    if registration.key_version != key_version:
-        raise MobileError("authorization_unavailable", 503)
+    account = admission.account
+    if account is not None and account.key_fingerprint and registration.key_fingerprint != account.key_fingerprint:
+        raise MobileError("key_changed", 403)
+    if registration.key_version < key_version:
+        raise MobileError("key_changed", 403)
     try:
-        return check_browser_account(
+        authority = check_browser_account(
             registration.config, subject=admission.link.account_id,
             account_session_id=account_session_id, binding_id=binding_id,
         )
@@ -50,6 +57,9 @@ def refresh_browser_account(
             # Only the supervisor can apply the result.
             return None
         raise
+    if registration.key_version != key_version or registration.receipt_id != receipt_id:
+        raise BrowserRegistrationChanged
+    return authority
 
 
 def install_browser_link(
@@ -67,7 +77,7 @@ def install_browser_link(
         binding_id=proof.binding_id,
     )
     with devices._observed_transaction(observation) as (db, owner, now, _):
-        require_current_registration(registration)
+        require_current_registration(registration, db=db)
         evidence = browser_account_links.BrowserInstallation(
             proof.subject, proof.instance_id, proof.binding_id, proof.account_session_id,
             proof.credential_digest, proof.expires_at + ASSERTION_CLOCK_LEEWAY_SECONDS,
@@ -81,7 +91,7 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
     require_current_registration(registration)
     observation = devices._live_observation()
     with devices._observed_transaction(observation) as (db, owner, now, _):
-        require_current_registration(registration)
+        require_current_registration(registration, db=db)
         row, account_session_id = browser_account_links.known(db, owner, digest, registration.binding_id, now)
         admission = Admission(owner, BrowserLink(row["subject"], row["device_id"], row["epoch"], 1), row["credential_hash"])
     try:
@@ -94,7 +104,7 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
             revoke_browser_link(admission)
         raise
     with devices._observed_transaction(observation) as (db, owner, now, _):
-        require_current_registration(registration)
+        require_current_registration(registration, db=db)
         current, current_session = browser_account_links.known(db, owner, digest, registration.binding_id, now)
         if current["epoch"] != admission.link.link_epoch or current_session != account_session_id:
             raise MobileError("invalid_link", 403)

@@ -79,7 +79,7 @@ def test_failed_passthrough_names_inventory_and_preserves_failure_outcome(tmp_pa
         assert projection.last_upstream_failure is None
         assert (projection.upstream_detail or '') == detail
     assert 'None' not in text
-    assert store.config.sources[0].state.status == ('cooldown' if source_failure else 'standby')
+    assert store.config.sources[0].state_for(target).status == ('cooldown' if source_failure else 'standby')
     assert projection.outcome == ('exhausted' if source_failure else 'failed_terminal')
 
 

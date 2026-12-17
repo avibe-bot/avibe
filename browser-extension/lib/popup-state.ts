@@ -15,7 +15,9 @@ export interface Instance {
 
 export interface InstanceRow extends Instance {
   pin?: InstancePin;
-  status: 'available' | 'unavailable' | 'connected' | 'identity-failed';
+  confirmation?: string;
+  disconnectGeneration?: string;
+  status: 'available' | 'unavailable' | 'connected' | 'identity-failed' | 'key-changed';
 }
 
 export interface Offer {
@@ -40,21 +42,31 @@ export interface Snapshot {
   confirmedSetup: boolean;
   offers: Offer[];
   active?: Active;
+  staged?: Offer;
+  paused?: boolean;
+  waiting?: boolean;
   tabs: Tab[];
   ended?: { reason: 'taken-back' | 'group-emptied' | 'instance-ended' | 'connection-lost'; active: Active };
   tab?: Tab;
-  issue?: 'tab-changed' | 'request-ended';
+  issue?: 'tab-changed' | 'request-ended' | 'consent-lost' | 'extension-updated';
 }
 
 export type PopupCommand =
   | { type: 'snapshot'; windowId: number }
   | { type: 'sign-in' | 'sign-out' | 'not-now' | 'done' }
   | { type: 'connect'; confirmed: Pick<InstanceRow, 'id' | 'origin' | 'pin'>[] }
-  | { type: 'disconnect'; instanceId: string }
+  | { type: 'confirm-key' | 'decline-key'; instanceId: string; confirmation: string }
+  | { type: 'disconnect'; instanceId: string; generation: string }
   | { type: 'decide'; offer: Offer; windowId: number; tab?: Tab }
   | { type: 'take-back'; holdId: string };
 
 export const isPending = (offer: Offer, now: number) => offer.expiresAt > now;
+
+export function needsReconnectHeading(state?: Snapshot): boolean {
+  if (!state?.account || !state.confirmedSetup || state.active || state.offers.length || state.ended) return false;
+  return state.instances.some((row) => row.status === 'key-changed') &&
+    !state.instances.some((row) => row.status === 'connected');
+}
 
 export function sameOffer(a: Offer, b: Offer) {
   return a.requestId === b.requestId && a.target === b.target && a.instanceId === b.instanceId && a.instanceName === b.instanceName &&

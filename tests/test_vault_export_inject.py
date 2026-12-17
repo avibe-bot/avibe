@@ -11,6 +11,7 @@ from storage import vault_service
 from storage.models import vault_grants
 from storage.vault_crypto import Sealed
 from sqlalchemy import select
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope
 from vibe import cli
 
 
@@ -79,7 +80,7 @@ def _grant_from_request(conn, request: dict, *, session_id: str | None = None) -
 
 def _set_protected_grant(name: str, *, session_id: str | None = None) -> dict:
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name=name, protection="protected", sealed=_sealed(name.lower()))
+        create_fixture_secret(conn, name=name, protection="protected", sealed=_sealed(name.lower()))
         req = vault_service.create_access_request(
             conn,
             name,
@@ -248,7 +249,7 @@ def test_inject_one_shot_field_pair_records_one_secret_delivery(
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="ASK_LOGIN",
             protection=protection,
@@ -285,13 +286,13 @@ def test_inject_one_shot_field_pair_records_one_secret_delivery(
         {
             "name": "ASK_LOGIN",
             "key": "ASK_LOGIN_PASSWORD",
-            "envelope": _sealed("password"),
+            "envelope": protected_envelope(_sealed("password")) if protection == "protected" else _sealed("password"),
             "tier": protection,
         },
         {
             "name": "ASK_LOGIN.username",
             "key": "ASK_LOGIN_USERNAME",
-            "envelope": _sealed("username"),
+            "envelope": protected_envelope(_sealed("username")) if protection == "protected" else _sealed("username"),
             "tier": protection,
         },
     ]
@@ -316,7 +317,7 @@ def test_inject_tag_approval_covers_secret_members_and_delivers_all_fields(
     from vibe import api
 
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="LOGIN",
             protection=protection,
@@ -326,7 +327,7 @@ def test_inject_tag_approval_covers_secret_members_and_delivers_all_fields(
             tags=["deploy"],
             policy={"always_ask": True} if protection == "standard" else {},
         )
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="OTHER",
             protection=protection,
@@ -415,7 +416,7 @@ def test_inject_uses_agent_delivery_for_protected_grant(tmp_path, capfd, monkeyp
             {
                 "name": "PROTECTED_KEY",
                 "key": "PROTECTED_KEY",
-                "envelope": _sealed("protected_key"),
+                "envelope": protected_envelope(_sealed("protected_key")),
                 "tier": "protected",
             }
         ],
@@ -446,7 +447,7 @@ def test_inject_resolves_protected_relative_output_in_caller_cwd(tmp_path, capfd
             {
                 "name": "PROTECTED_KEY",
                 "key": "PROTECTED_KEY",
-                "envelope": _sealed("protected_key"),
+                "envelope": protected_envelope(_sealed("protected_key")),
                 "tier": "protected",
             }
         ],
@@ -456,7 +457,7 @@ def test_inject_resolves_protected_relative_output_in_caller_cwd(tmp_path, capfd
 
 def test_inject_persists_protected_approval_request_without_grant(tmp_path, capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected_key"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected_key"))
     out = tmp_path / "secrets.env"
 
     code = cli.cmd_vault_inject(_ns(keys="PROTECTED_KEY", out=str(out), format="dotenv"))
@@ -474,7 +475,7 @@ def test_inject_persists_protected_approval_request_without_grant(tmp_path, capf
 
 def test_inject_rejects_missing_later_secret_before_creating_approval(tmp_path, capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected_key"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected_key"))
     out = tmp_path / "secrets.env"
 
     code = cli.cmd_vault_inject(_ns(keys="PROTECTED_KEY,MISSING_KEY", out=str(out), format="dotenv"))

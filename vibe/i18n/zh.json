@@ -138,6 +138,7 @@
     }
   },
   "device": {
+    "consultVibey": "我问问 Vibey。",
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "storageWaiting": "重启一次 Avibe，手机功能就能用了。",
@@ -279,7 +280,18 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "这些输入已转交过一次，接下来那一轮也失败了。它们不会再自动重试；如果仍然需要，请重新发送：{inputs}",
+      "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送——{inputs}",
+      "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试——{inputs}",
+      "exhaustedMixed": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果你自己发的消息仍然需要，请重新发送——{inputs}",
+      "exhaustedItem": "{sender}：「{snippet}」",
+      "exhaustedItemNoSnippet": "{sender}",
+      "senderYou": "你",
+      "senderAnotherSession": "其他会话",
+      "senderScheduledTask": "定时任务",
+      "senderWatch": "监听",
+      "senderWebhook": "Webhook",
+      "senderHook": "后台 Hook",
+      "senderBackground": "后台输入",
       "outageAction": "这些运行没有完成，如果还需要结果请重试：{runs}",
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
@@ -546,6 +558,11 @@
       "legacy_registration_missing": "这个保险库的通行密钥来自旧版本，没有可验证的注册记录，不能改为保护档。它仍是标准档，可正常使用。",
       "factor_unavailable": "这个保险库的通行密钥记录不完整或已停用，不能改为保护档。它仍是标准档，可正常使用。",
       "owner_only": "只有实例所有者可以执行此保险库操作。"
+    },
+    "passkey_reset": {
+      "protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
+      "conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
+      "not_configured": "这个保险库还没有设置通行密钥。"
     },
     "hd": {
       "addressCheckFailed": "账户 #0 与浏览器派生的地址不一致，钱包未保存。请勿转入资金；保留备份并排查不一致的原因后再试。",
@@ -1477,6 +1494,11 @@
       "responseEnded": "执行方的响应以 {status} 结束。",
       "callFailed": "供应商的 {tool} 调用失败。",
       "triedSources": "已尝试：{sources}。",
+      "notFound": "HTTP 404 页面不存在：{url}",
+      "gone": "HTTP 410 页面已被移除：{url}",
+      "notFoundShort": "HTTP 404 页面不存在。",
+      "goneShort": "HTTP 410 页面已被移除。",
+      "httpError": "HTTP {status}：{reason}。",
       "imageMissing": "图像端点没有返回图像数据。",
       "imageUnreadable": "图像端点返回的图像无法使用。",
       "imageModelUnavailable": "本轮中 {model} 已不可用。",
@@ -1590,6 +1612,7 @@
       "backendDisabled": "⏹ 本轮执行已停止，因为 {agent} 已被关闭。请在设置中重新开启它；如果这项工作仍需完成，再重新发送请求。",
       "backendRemoved": "⏹ 本轮执行已停止，因为 {agent} 已被移除。可以新开一个会话，换一个助手；如果这项工作仍需完成，再重新发送请求。",
       "serviceRestart": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。如需继续，请点击“重试”（如有显示），或发送“继续”。",
+      "browserWait": "Avibe 已重启。你的浏览器仍处于交出状态。准备好后，在这里回复即可继续。",
       "serviceRestartWatch": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watch} 继续执行，结果会发到这里。",
       "serviceRestartWatches": "⚠️ 本轮执行被中断——Avibe 服务在它运行期间重启。正在运行的命令已作为 Watch {watches} 继续执行，结果会发到这里。"
     }

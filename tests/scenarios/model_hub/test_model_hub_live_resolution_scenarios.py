@@ -625,13 +625,13 @@ def test_mh_res_live_001_pre_stream_failure_falls_back_within_turn(
             assert [call[0] for call in adapter.invocations] == ["src_primary1", "src_backup01"]
             events = service.list_events(limit=5)
             if failed.kind is RawOutcomeKind.NETWORK_ERROR:
-                assert store.load().sources[0].state.status == "standby"
-                assert store.load().sources[0].state.retry_at is None
-                assert store.load().sources[0].state.detail_key is None
+                assert store.load().sources[0].state_for(_source_model_id(backend)).status == "standby"
+                assert store.load().sources[0].state_for(_source_model_id(backend)).retry_at is None
+                assert store.load().sources[0].state_for(_source_model_id(backend)).detail_key is None
             else:
-                assert store.load().sources[0].state.status == "cooldown"
-            initial_retry_at = store.load().sources[0].state.retry_at
-            initial_detail_key = store.load().sources[0].state.detail_key
+                assert store.load().sources[0].state_for(_source_model_id(backend)).status == "cooldown"
+            initial_retry_at = store.load().sources[0].state_for(_source_model_id(backend)).retry_at
+            initial_detail_key = store.load().sources[0].state_for(_source_model_id(backend)).detail_key
             assert [event["kind"] for event in events] == ["switch", "cooldown"]
             assert events[1]["reason"] == reason
             assert events[1]["from_source"] == "src_primary1"
@@ -694,15 +694,15 @@ def test_mh_res_live_001_pre_stream_failure_falls_back_within_turn(
             if recovery_verified:
                 assert recovery_events[0]["reason"] == "recovery"
                 assert recovery_events[0]["to_source"] == primary.id == "src_primary1"
-                assert primary.state.status == "standby"
-                assert primary.state.retry_at is None
-                assert primary.state.detail_key is None
+                assert primary.state_for(_source_model_id(backend)).status == "standby"
+                assert primary.state_for(_source_model_id(backend)).retry_at is None
+                assert primary.state_for(_source_model_id(backend)).detail_key is None
             else:
-                assert primary.state.status == (
+                assert primary.state_for(_source_model_id(backend)).status == (
                     "standby" if failed.kind is RawOutcomeKind.NETWORK_ERROR else "cooldown"
                 )
-                assert primary.state.retry_at == initial_retry_at
-                assert primary.state.detail_key == initial_detail_key
+                assert primary.state_for(_source_model_id(backend)).retry_at == initial_retry_at
+                assert primary.state_for(_source_model_id(backend)).detail_key == initial_detail_key
                 assert service.agent_chain(backend, requested_model)["chain"][0]["recovery"] == "eligible"
         finally:
             await gateway.close()
@@ -788,9 +788,9 @@ def test_mh_res_live_002_second_401_blocks_source_and_falls_back(
                 "src_backup01",
             ]
             primary = store.load().sources[0]
-            assert primary.state.status == "needs_action"
+            assert primary.state_for(_source_model_id("claude")).status == "needs_action"
             assert (
-                primary.state.detail_key
+                primary.state_for(_source_model_id("claude")).detail_key
                 == "models.source.needs_action.oauth_expired"
             )
             assert [
@@ -840,7 +840,7 @@ def test_mh_res_live_003_started_stream_never_retries(tmp_path: Path) -> None:
             assert terminal_event["error"]["type"] == "api_error"
             assert terminal_event["error"]["message"]
             assert [call[0] for call in adapter.invocations] == ["src_primary1"]
-            assert store.load().sources[0].state.status == "cooldown"
+            assert store.load().sources[0].state_for(_source_model_id("claude")).status == "cooldown"
         finally:
             await gateway.close()
 
@@ -899,9 +899,9 @@ def test_mh_res_live_004_hub_subscription_falls_back_to_api_key_within_turn(
             ]
             cooled = store.load().sources[0]
             assert cooled.id == "src_primary1"
-            assert cooled.state.status == "cooldown"
-            assert cooled.state.detail_key == "models.source.cooldown.quota_exhausted"
-            assert cooled.state.retry_at == (clock.now() + timedelta(seconds=300)).isoformat()
+            assert cooled.state_for(_source_model_id("claude")).status == "cooldown"
+            assert cooled.state_for(_source_model_id("claude")).detail_key == "models.source.cooldown.quota_exhausted"
+            assert cooled.state_for(_source_model_id("claude")).retry_at == (clock.now() + timedelta(seconds=300)).isoformat()
             events = service.list_events(limit=5)
             assert [event["kind"] for event in events[:2]] == ["switch", "cooldown"]
             assert events[0]["from_source"] == "src_primary1"
@@ -913,13 +913,13 @@ def test_mh_res_live_004_hub_subscription_falls_back_to_api_key_within_turn(
             clock.advance(timedelta(minutes=6))
             candidate = await router.resolve("claude", _requested_model("claude"))
             assert candidate.source_id == "src_primary1"
-            assert store.load().sources[0].state.status == "cooldown"
+            assert store.load().sources[0].state_for(_source_model_id("claude")).status == "cooldown"
             assert not any(event["kind"] == "recover" for event in service.list_events(limit=10))
             unverified_status, unverified_body = await _post_turn(candidate)
             assert unverified_status == 200
             assert unverified_body == b'{"unknown":true}'
             assert adapter.invocations[-1][0] == "src_primary1"
-            assert store.load().sources[0].state.status == "cooldown"
+            assert store.load().sources[0].state_for(_source_model_id("claude")).status == "cooldown"
             assert not any(event["kind"] == "recover" for event in service.list_events(limit=10))
             recovered_status, recovered_body = await _post_turn(
                 await router.resolve("claude", _requested_model("claude"))
@@ -928,8 +928,8 @@ def test_mh_res_live_004_hub_subscription_falls_back_to_api_key_within_turn(
             assert recovered_body == b'{"recovered":true}'
             assert adapter.invocations[-1][0] == "src_primary1"
             recovered = store.load().sources[0]
-            assert recovered.state.status == "standby"
-            assert recovered.state.retry_at is None
+            assert recovered.state_for(_source_model_id("claude")).status == "standby"
+            assert recovered.state_for(_source_model_id("claude")).retry_at is None
             recovered_events = service.list_events(limit=5)
             assert recovered_events[0]["kind"] == "recover"
             assert recovered_events[0]["reason"] == "recovery"
@@ -1457,7 +1457,7 @@ def test_mh_set_001_restored_attempt_cannot_settle_health_after_a_newer_attempt(
             ) is True
             assert next(
                 source for source in store.load().sources if source.id == native.id
-            ).state.status == "cooldown"
+            ).state_for(_source_model_id("codex")).status == "cooldown"
         finally:
             await gateway.close()
 
@@ -1505,8 +1505,8 @@ def test_mh_set_002_restored_attempt_settles_a_source_this_runtime_left_alone(
             current = next(
                 source for source in store.load().sources if source.id == native.id
             )
-            assert current.state.status == "cooldown"
-            assert current.state.detail_key == "models.source.cooldown.quota_exhausted"
+            assert current.state_for(_source_model_id("codex")).status == "cooldown"
+            assert current.state_for(_source_model_id("codex")).detail_key == "models.source.cooldown.quota_exhausted"
             assert [
                 event["kind"]
                 for event in BoundedEventLog(tmp_path / "events.json").list(limit=10)

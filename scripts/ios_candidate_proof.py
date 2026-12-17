@@ -40,7 +40,8 @@ from __future__ import annotations
 
 import base64
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import io
@@ -65,6 +66,47 @@ DRILL_RUN_NAME_PREFIX = "ios-gate drill "
 IOS_OPTIONAL_PR_WORKFLOW_PATH = ".github/workflows/ios-optional-pr.yml"
 IOS_SHELL_WORKFLOW_PATH = ".github/workflows/ios-shell.yml"
 RC_CANDIDATE_SET_PATH = "ios/ci/rc-candidate-set.tsv"
+DORMANT_FEATURE_RC_PATH = "ios/ci/dormant-feature-rc.tsv"
+DEFAULT_MAX_ANCESTOR_AGE_DAYS = 7
+RERUNNABLE_WINDOW_DAYS = 30
+COMPARE_MAX_COMMITS = 50
+COMPARE_MAX_FILES = 300
+# Canonical audited Scheme A1 input paths for ios-gate.yml (sorted lexicographically).
+# Any commit modifying, adding, removing, or renaming into/out of these paths invalidates
+# ancestor proof and requires a fresh exact-SHA ios-gate run.
+IOS_GATE_TRIGGER_PATHS: tuple[str, ...] = (
+    ".github/workflows/ios-gate.yml",
+    "Dockerfile",
+    "assets/mascot/**",
+    "ios/**",
+    "packaging/iroh-apple/**",
+    "scripts/cargo_notices.py",
+    "scripts/ci_desktop_bootstrap_paths.py",
+    "scripts/ci_docs_only.py",
+    "scripts/ci_fast_pr.py",
+    "scripts/ci_native_pr_tests.py",
+    "scripts/ci_python_tia.py",
+    "scripts/ci_release_backstop.py",
+    "scripts/ci_scope.py",
+    "scripts/ci_targeted_paths.py",
+    "scripts/ci_ui_browser_tia.py",
+    "scripts/ci_ui_vitest_tia.py",
+    "scripts/ci_unit_test_shards.py",
+    "scripts/ios_candidate_proof.py",
+    "scripts/ios_rc_stall_ledger.py",
+    "scripts/release_asset_download.py",
+    "tests/fixtures/device_channel_wire/**",
+    "tests/fixtures/direct_probation_cases.json",
+    "tests/fixtures/live_activity/**",
+    "tests/fixtures/mobile_health_real_shaped_upload.json",
+    "tests/fixtures/push/**",
+    "tests/fixtures/system_schedule_contract_vectors.json",
+    "ui/**",
+    "vibe/data/api_key_vendors.json",
+    "vibe/data/media_types.json",
+    "vibe/data/vault_sandbox_release.json",
+    "vibe/message_types.json",
+)
 LEGACY_IOS_JOB = "ios-shell / simulator"
 LEGACY_JOB_TOPOLOGIES = frozenset({
     frozenset({"simulator"}),
@@ -109,7 +151,50 @@ _FIXTURE_WAIT_RE = re.compile(
 )
 _JOB_KEY_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
 _TOP_LEVEL_RE = re.compile(r"^[A-Za-z0-9_-]+:")
+RC_RUN_TITLE_RE = re.compile(r"^ios-gate rc ([0-9a-f]{40})$")
+_WORKFLOW_DEVELOPER_DIR_RE = re.compile(r"^\s*DEVELOPER_DIR:\s*['\"]?([^\s'\"#]+)['\"]?(?:\s*#.*)?$", re.MULTILINE)
+_WORKFLOW_XCODE_PIN_RE = re.compile(
+    r"""xcodebuild\s+-version\s*\|\s*grep\s+-qx\s+['"](Xcode\s+[0-9]+(?:\.[0-9]+)*)['"]"""
+)
+_WORKFLOW_SDK_PIN_RE = re.compile(
+    r"""xcrun\s+--sdk\s+iphonesimulator\s+--show-sdk-version\s*\|\s*grep\s+-qx\s+['"]([0-9]+(?:\.[0-9]+)*)['"]"""
+)
 MAX_RC_RUNS_SCANNED = 200
+WORKFLOW_RUN_SEARCH_LIMIT = 1000
+IOS_GATE_RUNS_PATH = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
+
+
+def trigger_list_sha256() -> str:
+    """Return the canonical SHA-256 digest of ``IOS_GATE_TRIGGER_PATHS``."""
+    canonical = "\n".join(sorted(IOS_GATE_TRIGGER_PATHS)) + "\n"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _validate_repo_relative_posix_path(path: Any, *, label: str = "path") -> str:
+    """Validate a normalized repo-relative POSIX path; fail closed on traversal or malformed input."""
+    if not isinstance(path, str) or not path:
+        raise IosCandidateProofError(f"Invalid empty or non-string {label}")
+    if "\x00" in path or "\\" in path or path.startswith("/") or path.endswith("/") or "//" in path:
+        raise IosCandidateProofError(f"Invalid non-normalized {label}: {path!r}")
+    segments = path.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise IosCandidateProofError(f"Invalid path segment in {label}: {path!r}")
+    return path
+
+
+def _path_matches_trigger(path: str) -> bool:
+    """Return True iff repo-relative POSIX ``path`` matches ``IOS_GATE_TRIGGER_PATHS`` (strict, no fnmatch quirks)."""
+    # A differently cased Git path can still replace a build input on macOS.
+    normalized = _validate_repo_relative_posix_path(path, label="compare file path").casefold()
+    for pattern in IOS_GATE_TRIGGER_PATHS:
+        pattern = pattern.casefold()
+        if pattern.endswith("/**"):
+            prefix = pattern[:-2]  # e.g. "ios/"
+            if normalized == prefix[:-1] or normalized.startswith(prefix):
+                return True
+        elif normalized == pattern:
+            return True
+    return False
 
 
 class IosCandidateProofError(RuntimeError):
@@ -224,6 +309,18 @@ class IosCandidateProof:
     recurrence_escalate_to: str | None = None
     recurrence_previous_candidate_sha: str | None = None
     recurrence_unknown_reason: str | None = None
+    proof_sha: str = ""
+    proof_mode: str = "exact"
+    compared_files_count: int = 0
+    compared_commits_count: int = 0
+    trigger_list_sha256: str = ""
+    toolchain_sdk_build: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.proof_sha:
+            object.__setattr__(self, "proof_sha", self.source_sha)
+        if not self.trigger_list_sha256:
+            object.__setattr__(self, "trigger_list_sha256", trigger_list_sha256())
 
     def has_retries(self) -> bool:
         has_ledger_notice = self.recurrence_flagged or (
@@ -299,6 +396,13 @@ class IosCandidateProof:
             f"run {self.run_id} attempt {self.run_attempt}, workflow_sha {self.workflow_sha[:12]}, "
             f"{self.verdict_job}, rc_set_sha256={self.rc_set_sha256}"
         )
+        if self.proof_mode == "ancestor":
+            base = (
+                f"{base}; proof_mode=ancestor, proof_sha={self.proof_sha[:12]}, "
+                f"compared_files={self.compared_files_count}, "
+                f"compared_commits={self.compared_commits_count}, "
+                f"trigger_list_sha256={self.trigger_list_sha256[:12]}"
+            )
         if include_stall_retry:
             mixed = self.mixed_attempt_notice()
             if mixed:
@@ -325,7 +429,9 @@ def _normalize_sha40(value: Any, *, label: str) -> str:
     return value.lower()
 
 
-def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -> list[dict[str, Any]]:
+def _paged(
+    api: Any, path: str, *, query: dict[str, str], page_size: int = 50, max_items: int | None = None,
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     total: int | None = None
     page = 1
@@ -333,27 +439,62 @@ def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -
         payload = api.get(path, query={**query, "page": page, "per_page": page_size})
         page_items = payload
         if isinstance(payload, dict):
-            if "total_count" in payload:
-                count = payload["total_count"]
-                if type(count) is not int or count < 0 or (total is not None and count != total):
-                    raise IosCandidateProofError("GitHub returned an invalid list response")
-                total = count
+            count = payload.get("total_count")
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                raise IosCandidateProofError("GitHub returned an invalid list response")
+            total = count
             page_items = next(
                 (payload[key] for key in ("jobs", "workflow_runs", "artifacts") if key in payload),
                 None,
             )
-        if not isinstance(page_items, list):
+        if not isinstance(page_items, list) or any(not isinstance(item, dict) for item in page_items):
             raise IosCandidateProofError("GitHub returned an invalid list response")
-        for item in page_items:
-            if isinstance(item, dict):
-                items.append(item)
+        items.extend(page_items)
         if len(page_items) < page_size or (total is not None and len(items) >= total):
             if total is not None:
                 ids = [item["id"] for item in items if isinstance(item.get("id"), int)]
                 if len(items) != total or len(set(ids)) != len(ids):
                     raise IosCandidateProofError("GitHub returned an invalid list response")
             return items
+        if max_items is not None and len(items) >= max_items:
+            return items[:max_items]
         page += 1
+
+
+def _parse_utc_timestamp(value: Any, *, label: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise IosCandidateProofError(f"Missing or invalid UTC timestamp for {label}")
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        raise IosCandidateProofError(f"Unparseable UTC timestamp for {label}: {value!r}") from None
+    if parsed.tzinfo is None:
+        raise IosCandidateProofError(f"Timezone-naive timestamp for {label}: {value!r}")
+    return parsed.astimezone(timezone.utc)
+
+
+def _fetch_file_blob(api: Any, *, path: str, sha: str) -> tuple[str, dict[str, Any]]:
+    """Fetch a regular file via GitHub contents API and return ``(blob_sha, payload)``."""
+    payload = api.get(f"contents/{path}", query={"ref": sha})
+    if not isinstance(payload, dict) or payload.get("type") != "file":
+        raise IosCandidateProofError(f"Invalid GitHub contents response for {path} at {sha}")
+    blob_sha = _normalize_sha40(payload.get("sha"), label=f"{path} blob at {sha[:12]}")
+    return blob_sha, payload
+
+
+def _parse_ios_gate_toolchain_pins(workflow_text: str, *, sha: str) -> tuple[str, str, str]:
+    """Extract pinned ``(DEVELOPER_DIR, Xcode version, iOS Simulator SDK)`` from ``ios-gate.yml``."""
+    dev_matches = _WORKFLOW_DEVELOPER_DIR_RE.findall(workflow_text)
+    xcode_matches = _WORKFLOW_XCODE_PIN_RE.findall(workflow_text)
+    sdk_matches = _WORKFLOW_SDK_PIN_RE.findall(workflow_text)
+    if len(set(dev_matches)) != 1 or len(set(xcode_matches)) != 1 or len(set(sdk_matches)) != 1:
+        raise IosCandidateProofError(
+            f"Could not uniquely parse pinned Xcode/SDK toolchain from {IOS_GATE_WORKFLOW_PATH} at {sha[:12]}"
+        )
+    return dev_matches[0], xcode_matches[0], sdk_matches[0]
 
 
 def _decode_github_file(payload: Any, *, path: str, sha: str) -> str:
@@ -774,6 +915,7 @@ def resolve_effective_job_attempts(
             "shard_index": index,
             "producing_attempt": st["producing_attempt"],
             "producing_job_id": st["producing_job_id"],
+            "producing_completed_at": st["job"].get("completed_at"),
             "cloned_from_attempt": st["cloned_from_attempt"],
             "prior_attempts": list(prior_executions[shard_name]),
         }
@@ -809,9 +951,11 @@ def resolve_effective_job_attempts(
         "workflow_sha": workflow_sha,
         "build_attempt": effective_build_attempt,
         "build_job_id": build_state["producing_job_id"],
+        "build_completed_at": build_state["job"].get("completed_at"),
         "build_cloned_from_attempt": build_state["cloned_from_attempt"],
         "build_prior_attempts": list(prior_executions[RC_BUILD_JOB]),
         "verdict_job_id": verdict_job_id,
+        "verdict_completed_at": verdict_job.get("completed_at"),
         "shards": shards_out,
     }
 
@@ -1253,7 +1397,7 @@ def _verify_v2_shard_evidence_zip(
     shard_index: int,
     producing_attempt: int,
     claimed_methods: list[str],
-) -> tuple[set[str], list[IosMethodRetryRecord]]:
+) -> tuple[set[str], list[IosMethodRetryRecord], dict[str, Any] | None]:
     """Independently verify one v2 shard evidence zip (receipt, raw xcresult JSONs, logs, timings, 1x retries)."""
     if not raw_zip or len(raw_zip) > MAX_SHARD_EVIDENCE_ZIP_BYTES:
         raise IosCandidateProofError(
@@ -1434,7 +1578,9 @@ def _verify_v2_shard_evidence_zip(
             )
         passed_methods.update(target_expected)
 
-    return passed_methods, retry_records
+    raw_toolchain = receipt.get("toolchain")
+    toolchain_doc = raw_toolchain if isinstance(raw_toolchain, dict) else None
+    return passed_methods, retry_records, toolchain_doc
 
 
 def _verify_attempt_jobs(
@@ -1943,6 +2089,56 @@ def extract_prior_failed_methods_from_zip(raw_zip: bytes, *, strict: bool = Fals
     return [{"method": m, "first_failure_reason": found[m]} for m in sorted(found)]
 
 
+def _validate_shard_toolchains(
+    shard_toolchains: list[dict[str, Any] | None],
+    *,
+    expected_toolchain: tuple[str, str, str] | None,
+) -> str | None:
+    """Validate shard ``receipt['toolchain']`` records; enforce exact match when ``expected_toolchain`` is set."""
+    required_keys = ("arch", "developer", "xcode", "sdk", "sdk_build")
+    if expected_toolchain is None:
+        sdk_builds: set[str] = set()
+        for tc in shard_toolchains:
+            if isinstance(tc, dict) and isinstance(tc.get("sdk_build"), str) and tc["sdk_build"].strip():
+                sdk_builds.add(tc["sdk_build"].strip())
+            else:
+                return None
+        return next(iter(sdk_builds)) if len(sdk_builds) == 1 else None
+
+    expected_developer, expected_xcode, expected_sdk = expected_toolchain
+    normalized: list[dict[str, str]] = []
+    for idx, tc in enumerate(shard_toolchains):
+        if not isinstance(tc, dict):
+            raise IosCandidateProofError(f"Shard {idx} receipt.json missing toolchain metadata")
+        entry: dict[str, str] = {}
+        for key in required_keys:
+            val = tc.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise IosCandidateProofError(f"Shard {idx} receipt.json toolchain.{key} is missing or empty")
+            entry[key] = val.strip()
+        normalized.append(entry)
+    first = normalized[0]
+    for idx, entry in enumerate(normalized[1:], start=1):
+        if entry != first:
+            raise IosCandidateProofError(
+                f"Shard {idx} toolchain {entry!r} does not match shard 0 toolchain {first!r}"
+            )
+    if first["developer"] != expected_developer:
+        raise IosCandidateProofError(
+            f"Ancestor proof toolchain developer {first['developer']!r} != workflow DEVELOPER_DIR {expected_developer!r}"
+        )
+    xcode_lines = [line.strip() for line in first["xcode"].splitlines() if line.strip()]
+    if not xcode_lines or xcode_lines[0] != expected_xcode:
+        raise IosCandidateProofError(
+            f"Ancestor proof toolchain xcode {first['xcode']!r} != workflow pin {expected_xcode!r}"
+        )
+    if first["sdk"] != expected_sdk:
+        raise IosCandidateProofError(
+            f"Ancestor proof toolchain sdk {first['sdk']!r} != workflow pin {expected_sdk!r}"
+        )
+    return first["sdk_build"]
+
+
 def _verify_v2_run_end_to_end(
     api: Any,
     *,
@@ -1956,7 +2152,9 @@ def _verify_v2_run_end_to_end(
     event: str,
     source_sha: str,
     expected_rc_methods: frozenset[str],
-) -> int:
+    expected_toolchain: tuple[str, str, str] | None = None,
+    verdict_max_age: tuple[datetime, int] | None = None,
+) -> tuple[int, str | None]:
     """Independently re-verify v2 multi-attempt jobs, build input artifact ID, and all 4 shard evidence zips."""
     assert verified.build_attempt is not None
     resolved = resolve_effective_job_attempts(
@@ -1971,6 +2169,24 @@ def _verify_v2_run_end_to_end(
         raise IosCandidateProofError(
             f"Schema v2 build_job_id {proof_payload.get('build_job_id')!r} != server-verified {resolved['build_job_id']}"
         )
+    if verdict_max_age is not None:
+        now_utc, max_age_days = verdict_max_age
+        max_age_delta = timedelta(days=max_age_days)
+        freshness_checks = [
+            ("verdict completed_at", resolved.get("verdict_completed_at")),
+            ("gate-build completed_at", resolved.get("build_completed_at")),
+            *(
+                (f"gate-shard ({idx}) completed_at", resolved["shards"][idx].get("producing_completed_at"))
+                for idx in range(4)
+            ),
+        ]
+        for label, raw_ts in freshness_checks:
+            completed_at = _parse_utc_timestamp(raw_ts, label=f"ios-gate run {run_id} {label}")
+            if not now_utc - max_age_delta <= completed_at <= now_utc:
+                raise IosCandidateProofError(
+                    f"Ancestor proof {label} {completed_at.isoformat()} exceeds "
+                    f"{max_age_days}-day freshness window"
+                )
 
     # Verify ios-gate-input-<build_attempt> whenever it is still listed on GitHub (3-day retention).
     # After 3 days GitHub drops expired build-input binaries from the artifact list; the 90-day shard
@@ -1992,6 +2208,7 @@ def _verify_v2_run_end_to_end(
     observed_in_shard_retries: list[IosMethodRetryRecord] = []
     observed_prior_failed_methods: set[str] = set()
     expected_unattributed_keys: set[tuple[int, int, int]] = set()
+    shard_toolchains: list[dict[str, Any] | None] = []
     raw_prov_list = proof_payload["shard_provenance"]
     for idx in range(4):
         raw_prov = raw_prov_list[idx]
@@ -2072,7 +2289,7 @@ def _verify_v2_run_end_to_end(
                 f"Shard {idx} evidence artifact {ev_name} missing, expired, or ID mismatch"
             )
         ev_zip = api.get_bytes(f"actions/artifacts/{ev_arts[0]['id']}/zip")
-        shard_methods, shard_retries = _verify_v2_shard_evidence_zip(
+        shard_methods, shard_retries, shard_toolchain = _verify_v2_shard_evidence_zip(
             ev_zip,
             repository=repository,
             run_id=run_id,
@@ -2091,6 +2308,12 @@ def _verify_v2_run_end_to_end(
             raise IosCandidateProofError(f"Shard {idx}: duplicate method across shards")
         all_passed_methods.update(shard_methods)
         observed_in_shard_retries.extend(shard_retries)
+        shard_toolchains.append(shard_toolchain)
+
+    toolchain_sdk_build = _validate_shard_toolchains(
+        shard_toolchains,
+        expected_toolchain=expected_toolchain,
+    )
 
     if len(all_passed_methods) != verified.assigned_count:
         raise IosCandidateProofError(
@@ -2132,65 +2355,184 @@ def _verify_v2_run_end_to_end(
             f"!= server-verified {sorted(expected_unattributed_keys)!r}"
         )
 
-    return resolved["verdict_job_id"]
+    return resolved["verdict_job_id"], toolchain_sdk_build
 
 
-def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCandidateProof:
-    """Verify a passing trusted ``ios-gate.yml`` RC ``workflow_dispatch`` run for exact ``source_sha``."""
-    source_sha = _normalize_sha40(source_sha, label="source")
-    _require_on_master(api, source_sha, label="candidate source_sha")
-    expected_rc_methods, expected_rc_set_sha256 = expected_rc_set_details_from_github(api, source_sha)
-    expected_rc_count = len(expected_rc_methods)
-    wanted_run_name = expected_rc_run_name(source_sha)
+_RunHistory = dict[str, dict[int, dict[str, Any]]]
+# Compare decision inputs, not incidental GitHub metadata (e.g. actor profiles).
+_RUN_CLASSIFICATION = ("path", "event", "head_branch", "display_title")
+_RUN_FIELDS = (*_RUN_CLASSIFICATION, "id", "run_attempt", "status", "conclusion", "head_sha", "created_at", "updated_at")
 
-    workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
-    candidates: list[dict[str, Any]] = []
-    for event in sorted(AUTHORIZED_RC_EVENTS):
-        runs = _paged(
-            api,
-            workflow_runs_path,
-            query={"event": event, "branch": MASTER_BRANCH, "status": "completed"},
-        )
-        candidates.extend(runs)
 
-    by_id: dict[int, dict[str, Any]] = {}
-    for run in candidates:
-        run_id = run.get("id")
-        if type(run_id) is int and run_id >= 1:
-            by_id[run_id] = run
-    ordered = [by_id[run_id] for run_id in sorted(by_id, reverse=True)][:MAX_RC_RUNS_SCANNED]
+def _run_snapshot(run: dict[str, Any]) -> dict[str, Any]:
+    return {key: run.get(key) for key in _RUN_FIELDS}
 
-    # Earlier non-green RC runs on this exact SHA remain on record (never erased by a later green).
-    prior_non_green: list[str] = []
-    for run in ordered:
+
+def _collect_rc_runs(
+    api: Any, history: _RunHistory, *, max_items: int = WORKFLOW_RUN_SEARCH_LIMIT, **filters: str,
+) -> None:
+    """Index all states by evaluated RC title, not the workflow checkout SHA."""
+    rows = _paged(api, IOS_GATE_RUNS_PATH, query=filters, page_size=100, max_items=max_items)
+    if len(rows) >= WORKFLOW_RUN_SEARCH_LIMIT:
+        raise IosCandidateProofError("Filtered ios-gate search reached the 1,000-result limit; refusing partial evidence")
+    for run in rows:
+        for key in _RUN_CLASSIFICATION:
+            if not isinstance(run.get(key), str) or not run[key].strip():
+                raise IosCandidateProofError(f"Cannot classify ios-gate run: missing or invalid {key}")
+        title = run["display_title"]
         if (
-            run.get("path") == IOS_GATE_WORKFLOW_PATH
-            and run.get("head_branch") == MASTER_BRANCH
-            and run.get("event") in AUTHORIZED_RC_EVENTS
-            and run.get("display_title") == wanted_run_name
-            and run.get("status") == "completed"
-            and run.get("conclusion") != "success"
-        ):
-            prior_non_green.append(
-                f"run {run['id']} attempt {run.get('run_attempt', '?')} ({run.get('conclusion') or 'unknown'})"
-            )
-
-    rejection_reasons: list[str] = []
-    for run in ordered:
-        run_id = run["id"]
-        attempt = run.get("run_attempt")
-        event = run.get("event")
-        if (
-            type(attempt) is not int
-            or attempt < 1
-            or event not in AUTHORIZED_RC_EVENTS
-            or run.get("path") != IOS_GATE_WORKFLOW_PATH
-            or run.get("head_branch") != MASTER_BRANCH
-            or run.get("display_title") != wanted_run_name
-            or run.get("status") != "completed"
-            or run.get("conclusion") != "success"
+            run["event"] not in AUTHORIZED_RC_EVENTS
+            or run["path"] != IOS_GATE_WORKFLOW_PATH
+            or run["head_branch"] != MASTER_BRANCH
+            or not (match := RC_RUN_TITLE_RE.fullmatch(title))
         ):
             continue
+        run_id, attempt = run.get("id"), run.get("run_attempt")
+        if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+            raise IosCandidateProofError(f"Invalid ios-gate run identity for {title}")
+        by_id = history.setdefault(match.group(1), {})
+        previous = by_id.get(run_id)
+        snapshot = _run_snapshot(run)
+        if previous and previous != snapshot:
+            raise IosCandidateProofError(f"ios-gate run {run_id} changed while checking evidence; retry verification")
+        by_id[run_id] = snapshot
+
+
+def _collect_range_heads(api: Any, history: _RunHistory, *, heads: set[str], source_sha: str) -> None:
+    # All ages and statuses, source last: a queued rerun retains the original creation date.
+    for sha in sorted(heads - {source_sha}):
+        _collect_rc_runs(api, history, head_sha=sha)
+    _collect_rc_runs(api, history, head_sha=source_sha)
+
+
+def _green(run: dict[str, Any]) -> bool:
+    return run.get("status") == "completed" and run.get("conclusion") == "success"
+
+
+def _run_detail(run: dict[str, Any]) -> str:
+    state = run.get("conclusion") if run.get("status") == "completed" else run.get("status")
+    return f"run {run['id']} attempt {run['run_attempt']} ({state or 'unknown'})"
+
+
+def _compare_ancestor(api: Any, *, proof_sha: str, source_sha: str) -> dict[str, Any] | None:
+    """Establish topology before applying any candidate-specific diff gates."""
+    page1 = api.get(f"compare/{proof_sha}...{source_sha}", query={"per_page": 100, "page": 1})
+    if not isinstance(page1, dict):
+        raise IosCandidateProofError(
+            f"GitHub returned invalid compare response for {proof_sha[:12]}...{source_sha[:12]}"
+        )
+    status = page1.get("status")
+    behind_by = page1.get("behind_by")
+    merge_base = page1.get("merge_base_commit")
+    if (
+        status not in ("ahead", "behind", "diverged", "identical")
+        or type(behind_by) is not int
+        or behind_by < 0
+        or not isinstance(merge_base, dict)
+    ):
+        raise IosCandidateProofError(f"Invalid compare topology for {proof_sha[:12]}...{source_sha[:12]}")
+    base_sha = _normalize_sha40(merge_base.get("sha"), label="compare merge base")
+    if status != "ahead" or behind_by != 0 or base_sha != proof_sha:
+        return None
+
+    distance = page1.get("ahead_by")
+    if type(distance) is not int or distance < 1:
+        raise IosCandidateProofError(f"Ancestor proof refused: invalid compare ahead_by={distance!r}")
+    return page1
+
+
+def _validate_ancestor_range(
+    page1: dict[str, Any], *, proof_sha: str, source_sha: str,
+) -> tuple[set[str], int, int]:
+    distance = page1["ahead_by"]
+    total_commits = page1.get("total_commits")
+    if type(total_commits) is not int or total_commits != distance or distance > COMPARE_MAX_COMMITS:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: compare {proof_sha[:12]}..{source_sha[:12]} has "
+            f"ahead_by={distance}, total_commits={total_commits!r} (must match and be 1..{COMPARE_MAX_COMMITS})"
+        )
+    files = page1.get("files")
+    if not isinstance(files, list) or len(files) >= COMPARE_MAX_FILES:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: compare {proof_sha[:12]}..{source_sha[:12]} files list invalid or "
+            f"truncated (count={len(files) if isinstance(files, list) else None}, limit < {COMPARE_MAX_FILES})"
+        )
+    # The entire allowed range must fit on the first 100-commit page.
+    all_commits = page1.get("commits")
+    if not isinstance(all_commits, list):
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: compare {proof_sha[:12]}..{source_sha[:12]} missing commits list"
+        )
+    if len(all_commits) != total_commits:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: compare {proof_sha[:12]}..{source_sha[:12]} returned "
+            f"{len(all_commits)} commits != total_commits {total_commits}"
+        )
+    intermediate_shas: set[str] = set()
+    for commit in all_commits:
+        if not isinstance(commit, dict):
+            raise IosCandidateProofError("Ancestor proof refused: compare commit entry is not an object")
+        c_sha = _normalize_sha40(commit.get("sha"), label="compare commit")
+        if c_sha == proof_sha or c_sha in intermediate_shas:
+            raise IosCandidateProofError(
+                f"Ancestor proof refused: compare {proof_sha[:12]}..{source_sha[:12]} returned duplicate commit {c_sha}"
+            )
+        intermediate_shas.add(c_sha)
+    if source_sha not in intermediate_shas:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: compare {proof_sha[:12]}..{source_sha[:12]} commits omit source_sha {source_sha}"
+        )
+
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise IosCandidateProofError("Ancestor proof refused: compare file entry is not an object")
+        filename = _validate_repo_relative_posix_path(entry.get("filename"), label="compare filename")
+        if _path_matches_trigger(filename):
+            raise IosCandidateProofError(
+                f"Ancestor proof refused: {proof_sha[:12]}..{source_sha[:12]} modifies iOS-gate input path {filename!r}"
+            )
+        prev_filename = entry.get("previous_filename")
+        if entry.get("status") == "renamed":
+            prev_validated = _validate_repo_relative_posix_path(
+                prev_filename, label="compare renamed previous_filename"
+            )
+            if _path_matches_trigger(prev_validated):
+                raise IosCandidateProofError(
+                    f"Ancestor proof refused: {proof_sha[:12]}..{source_sha[:12]} renames iOS-gate input path {prev_validated!r}"
+                )
+        elif prev_filename is not None:
+            prev_validated = _validate_repo_relative_posix_path(
+                prev_filename, label="compare previous_filename"
+            )
+            if _path_matches_trigger(prev_validated):
+                raise IosCandidateProofError(
+                    f"Ancestor proof refused: {proof_sha[:12]}..{source_sha[:12]} previous path touches iOS-gate input {prev_validated!r}"
+                )
+
+    return intermediate_shas, len(files), total_commits
+
+
+def _verify_exact_rc_runs(
+    api: Any,
+    *,
+    runs: dict[int, dict[str, Any]],
+    repository: str,
+    source_sha: str,
+    expected_rc_methods: frozenset[str],
+    expected_rc_set_sha256: str,
+) -> IosCandidateProof:
+    """Any exact RC run rules out fallback, including one rediscovered during ancestor search."""
+    expected_rc_count = len(expected_rc_methods)
+    wanted_run_name = expected_rc_run_name(source_sha)
+    ordered = [runs[rid] for rid in sorted(runs, reverse=True)]
+    prior_non_green = [_run_detail(run) for run in ordered if not _green(run)]
+    rejection_reasons: list[str] = []
+    for run in ordered:
+        if not _green(run):
+            continue
+        run_id = run["id"]
+        attempt = run["run_attempt"]
+        event = run["event"]
         workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
         try:
             _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
@@ -2225,6 +2567,7 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                 expected_rc_count=expected_rc_count,
                 expected_rc_set_sha256=expected_rc_set_sha256,
             )
+            toolchain_sdk_build: str | None = None
             if verified.schema_version == 1:
                 if any(str(a.get("name", "")).startswith(RC_DRILL_PROOF_ARTIFACT_PREFIX) for a in artifacts):
                     raise IosCandidateProofError("Run carries non-publishable drill proof artifact")
@@ -2280,7 +2623,7 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                     has_stall_retry=(verified.stall_retry is not None),
                 )
             else:
-                verdict_job_id = _verify_v2_run_end_to_end(
+                verdict_job_id, toolchain_sdk_build = _verify_v2_run_end_to_end(
                     api,
                     proof_payload=proof_payload,
                     verified=verified,
@@ -2293,44 +2636,269 @@ def prove_ios_candidate(api: Any, *, repository: str, source_sha: str) -> IosCan
                     source_sha=source_sha,
                     expected_rc_methods=expected_rc_methods,
                 )
-            return IosCandidateProof(
-                run_id=verified.run_id,
-                run_attempt=verified.run_attempt,
-                workflow_sha=verified.workflow_sha,
-                source_sha=verified.source_sha,
-                event=verified.event,
-                mode=verified.mode,
-                verdict_job=verified.verdict_job,
-                plan_sha=verified.plan_sha,
-                products_sha=verified.products_sha,
-                products_id=verified.products_id,
-                rc_candidate_count=verified.rc_candidate_count,
-                assigned_count=verified.assigned_count,
-                passed_count=verified.passed_count,
-                rc_set_sha256=verified.rc_set_sha256,
+            return replace(
+                verified,
                 verdict_job_id=verdict_job_id,
                 prior_non_green_runs=tuple(prior_non_green),
-                stall_retry=verified.stall_retry,
-                schema_version=verified.schema_version,
-                build_attempt=verified.build_attempt,
-                shard_provenance=verified.shard_provenance,
-                retry_records=verified.retry_records,
-                retried_methods=verified.retried_methods,
-                unattributed_prior_failures=verified.unattributed_prior_failures,
-                recurrence_status=verified.recurrence_status,
-                recurrence_flagged=verified.recurrence_flagged,
-                recurrence_flagged_methods=verified.recurrence_flagged_methods,
-                recurrence_escalate_to=verified.recurrence_escalate_to,
-                recurrence_previous_candidate_sha=verified.recurrence_previous_candidate_sha,
-                recurrence_unknown_reason=verified.recurrence_unknown_reason,
+                trigger_list_sha256=trigger_list_sha256(),
+                toolchain_sdk_build=toolchain_sdk_build,
             )
         except Exception as exc:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
             continue
-
-    detail = f" (rejected: {'; '.join(rejection_reasons[:3])})" if rejection_reasons else ""
+    detail = ""
+    if rejection_reasons:
+        detail = f" (rejected: {'; '.join(rejection_reasons[:3])}); refusing ancestor fallback"
+    elif prior_non_green:
+        detail = f" (non-green RC runs on exact SHA: {', '.join(prior_non_green)})"
     raise IosCandidateProofError(
         f"No passing trusted iOS RC candidate proof ({IOS_GATE_WORKFLOW_PATH} on {MASTER_BRANCH}, "
         f"run-name {wanted_run_name!r}, {RC_VERDICT_JOB}) found for exact source SHA {source_sha}{detail}. "
         f"{IOS_OPTIONAL_PR_WORKFLOW_PATH} and non-iOS master backstops never certify iOS RC candidates."
+    )
+
+
+def _nearest_ancestor(
+    api: Any, *, history: _RunHistory, source_sha: str, now_utc: datetime, max_age_days: int,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Rank strict ancestors by distance, not by when a shadow run was dispatched."""
+    cutoff = now_utc - timedelta(days=max_age_days)
+    best: tuple[str, dict[str, Any], dict[str, Any]] | None = None
+    best_rank: tuple[int, int] | None = None
+    for sha, by_id in history.items():
+        for rid in sorted(by_id, reverse=True):
+            run = by_id[rid]
+            if not _green(run):
+                continue
+            created = _parse_utc_timestamp(run.get("created_at"), label=f"ios-gate run {rid} created_at")
+            updated = _parse_utc_timestamp(run.get("updated_at"), label=f"ios-gate run {rid} updated_at")
+            if not cutoff <= created <= updated <= now_utc:
+                continue
+            comparison = _compare_ancestor(api, proof_sha=sha, source_sha=source_sha)
+            if comparison is not None:
+                rank = (comparison["ahead_by"], -rid)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best = sha, run, comparison
+            break  # Only the latest fresh green per SHA can win the tie.
+    if best is None:
+        raise IosCandidateProofError(
+            f"No passing trusted iOS RC candidate proof for exact source SHA {source_sha}, "
+            f"and no qualifying <={max_age_days}d ancestor RC proof was found (missing, expired or not an ancestor)."
+        )
+    return best
+
+
+def _check_ancestor_history(
+    history: _RunHistory, *, proof_sha: str, run: dict[str, Any], commits: set[str],
+) -> tuple[str, ...]:
+    """Only completed failures predating the passing proof on its own SHA are historical."""
+    proof_time = _parse_utc_timestamp(run["updated_at"], label="ancestor proof updated_at")
+    prior: list[str] = []
+    for sha in sorted(commits | {proof_sha}):
+        for rid, other in sorted(history.get(sha, {}).items(), reverse=True):
+            if _green(other):
+                continue
+            if sha == proof_sha and rid < run["id"] and other.get("status") == "completed":
+                # A rerun keeps its original run ID even if it failed after the green proof.
+                conclusion = other.get("conclusion")
+                if (
+                    isinstance(conclusion, str) and conclusion.strip()
+                    and _parse_utc_timestamp(other.get("updated_at"), label=f"run {rid} updated_at") < proof_time
+                ):
+                    prior.append(_run_detail(other))
+                    continue
+            raise IosCandidateProofError(
+                f"Ancestor proof refused: non-green iOS RC run on {sha[:12]}: {_run_detail(other)}"
+            )
+    return tuple(prior)
+
+
+def _prove_ios_ancestor(
+    api: Any,
+    *,
+    repository: str,
+    source_sha: str,
+    history: _RunHistory,
+    created_filter: str,
+    expected_rc_methods: frozenset[str],
+    expected_rc_set_sha256: str,
+    max_ancestor_age_days: int,
+    now_utc: datetime,
+) -> IosCandidateProof:
+    """Check the nearest fresh ancestor only. Never skip past a failed gate."""
+    expected_rc_count = len(expected_rc_methods)
+    proof_sha, run, comparison = _nearest_ancestor(
+        api, history=history, source_sha=source_sha, now_utc=now_utc, max_age_days=max_ancestor_age_days,
+    )
+    commits, compared_files_count, compared_commits_count = _validate_ancestor_range(
+        comparison, proof_sha=proof_sha, source_sha=source_sha,
+    )
+    heads = commits | {proof_sha}
+    _collect_range_heads(api, history, heads=heads, source_sha=source_sha)
+    if source_sha in history:
+        return _verify_exact_rc_runs(
+            api, runs=history[source_sha], repository=repository, source_sha=source_sha,
+            expected_rc_methods=expected_rc_methods, expected_rc_set_sha256=expected_rc_set_sha256,
+        )
+    prior_non_green = _check_ancestor_history(history, proof_sha=proof_sha, run=run, commits=commits)
+    run_id = run["id"]
+    attempt = run["run_attempt"]
+    event = str(run["event"])
+
+    workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
+    _require_on_master(api, proof_sha, label=f"ancestor proof_sha (run {run_id})")
+    _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
+
+    # Gate (b): Workflow & dormant-feature manifest blob immutability.
+    source_wf_blob, source_wf_payload = _fetch_file_blob(api, path=IOS_GATE_WORKFLOW_PATH, sha=source_sha)
+    proof_wf_blob, _proof_wf_payload = _fetch_file_blob(api, path=IOS_GATE_WORKFLOW_PATH, sha=workflow_sha)
+    if source_wf_blob != proof_wf_blob:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: {IOS_GATE_WORKFLOW_PATH} blob differs between source_sha {source_sha[:12]} "
+            f"({source_wf_blob[:12]}) and proof workflow_sha {workflow_sha[:12]} ({proof_wf_blob[:12]})"
+        )
+    source_wf_text = _decode_github_file(source_wf_payload, path=IOS_GATE_WORKFLOW_PATH, sha=source_sha)
+    expected_toolchain = _parse_ios_gate_toolchain_pins(source_wf_text, sha=source_sha)
+
+    source_dormant_blob, _ = _fetch_file_blob(api, path=DORMANT_FEATURE_RC_PATH, sha=source_sha)
+    proof_dormant_blob, _ = _fetch_file_blob(api, path=DORMANT_FEATURE_RC_PATH, sha=proof_sha)
+    if source_dormant_blob != proof_dormant_blob:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: {DORMANT_FEATURE_RC_PATH} blob differs between source_sha {source_sha[:12]} "
+            f"({source_dormant_blob[:12]}) and ancestor proof_sha {proof_sha[:12]} ({proof_dormant_blob[:12]})"
+        )
+
+    # Gate (a) & (d2): Full schema-v2 cryptographic proof verification on proof_sha against source_sha's RC set
+    # plus pinned Xcode/SDK toolchain match and verdict/build/shard completion freshness.
+    expected_artifact = f"{RC_PROOF_ARTIFACT_PREFIX}{attempt}"
+    artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
+    matching = [
+        art for art in artifacts
+        if art.get("name") == expected_artifact and not art.get("expired", False)
+    ]
+    if len(matching) != 1 or type(matching[0].get("id")) is not int:
+        raise IosCandidateProofError(
+            f"Ancestor proof run {run_id} attempt {attempt} missing or ambiguous {expected_artifact}"
+        )
+    raw_zip = api.get_bytes(f"actions/artifacts/{matching[0]['id']}/zip")
+    proof_payload = _parse_proof_zip(raw_zip)
+    verified = _validate_proof_payload(
+        proof_payload,
+        repository=repository,
+        run_id=run_id,
+        run_attempt=attempt,
+        workflow_sha=workflow_sha,
+        event=event,
+        source_sha=proof_sha,
+        expected_rc_count=expected_rc_count,
+        expected_rc_set_sha256=expected_rc_set_sha256,
+    )
+    if verified.schema_version != 2:
+        raise IosCandidateProofError(
+            f"Ancestor proof refused: run {run_id} uses schema_version={verified.schema_version}; "
+            "schema_version=2 is strictly required for ancestor proofs"
+        )
+    verdict_job_id, toolchain_sdk_build = _verify_v2_run_end_to_end(
+        api,
+        proof_payload=proof_payload,
+        verified=verified,
+        artifacts=artifacts,
+        repository=repository,
+        run_id=run_id,
+        attempt=attempt,
+        workflow_sha=workflow_sha,
+        event=event,
+        source_sha=proof_sha,
+        expected_rc_methods=expected_rc_methods,
+        expected_toolchain=expected_toolchain,
+        verdict_max_age=(now_utc, max_ancestor_age_days),
+    )
+    # Downloads can outlast a rerun request. Repeat the original searches from
+    # scratch so both newly visible and disappearing range evidence stop reuse.
+    refreshed: _RunHistory = {}
+    _collect_rc_runs(api, refreshed, branch=MASTER_BRANCH, max_items=MAX_RC_RUNS_SCANNED)
+    _collect_rc_runs(api, refreshed, branch=MASTER_BRANCH, created=created_filter)
+    _collect_range_heads(api, refreshed, heads=heads, source_sha=source_sha)
+    _check_ancestor_history(refreshed, proof_sha=proof_sha, run=run, commits=commits)
+    if any(history.get(sha) != refreshed.get(sha) for sha in heads):
+        raise IosCandidateProofError("Ancestor proof refused: RC history changed during evidence verification")
+
+    # The selected workflow head may be outside the range, and its run can
+    # restart while we verify the jobs and download the shard evidence.
+    current = api.get(f"actions/runs/{run_id}")
+    if (
+        not isinstance(current, dict)
+        or _run_snapshot(current) != run
+        or type(current.get("run_attempt")) is not int
+        or current["run_attempt"] != attempt
+        or not _green(current)
+        or _normalize_sha40(current.get("head_sha"), label=f"run {run_id} head_sha") != workflow_sha
+    ):
+        raise IosCandidateProofError(f"Ancestor proof refused: run {run_id} changed during evidence verification")
+
+    return replace(
+        verified,
+        source_sha=source_sha,
+        verdict_job_id=verdict_job_id,
+        prior_non_green_runs=prior_non_green,
+        proof_sha=proof_sha,
+        proof_mode="ancestor",
+        compared_files_count=compared_files_count,
+        compared_commits_count=compared_commits_count,
+        trigger_list_sha256=trigger_list_sha256(),
+        toolchain_sdk_build=toolchain_sdk_build,
+    )
+
+
+def prove_ios_candidate(
+    api: Any,
+    *,
+    repository: str,
+    source_sha: str,
+    allow_ancestor: bool = False,
+    max_ancestor_age_days: int = DEFAULT_MAX_ANCESTOR_AGE_DAYS,
+    now_utc: datetime | None = None,
+) -> IosCandidateProof:
+    """Verify a passing trusted ``ios-gate.yml`` RC proof for ``source_sha``.
+
+    Exact-SHA only unless explicitly opted in. A dispatch can test a different
+    SHA from its master workflow head, so supplement the all-age head search
+    with recent master runs. For ancestor reuse cover the full rerunnable
+    window across *all* master heads, plus all-age searches on each
+    head in the range. Outside that window an old distinct-head dispatch is
+    visible only if found in the recent sample or a queried workflow head.
+    """
+    if type(allow_ancestor) is not bool:
+        raise IosCandidateProofError("allow_ancestor must be a boolean")
+    if type(max_ancestor_age_days) is not int or not 1 <= max_ancestor_age_days <= DEFAULT_MAX_ANCESTOR_AGE_DAYS:
+        raise IosCandidateProofError(f"Invalid max_ancestor_age_days: {max_ancestor_age_days!r}")
+    source_sha = _normalize_sha40(source_sha, label="source")
+    _require_on_master(api, source_sha, label="candidate source_sha")
+    expected_rc_methods, expected_rc_set_sha256 = expected_rc_set_details_from_github(api, source_sha)
+    history: _RunHistory = {}
+    _collect_rc_runs(api, history, head_sha=source_sha)
+    _collect_rc_runs(api, history, branch=MASTER_BRANCH, max_items=MAX_RC_RUNS_SCANNED)
+
+    if allow_ancestor and source_sha not in history:
+        effective_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+        if effective_now.tzinfo is None:
+            raise IosCandidateProofError("now_utc must be timezone-aware")
+        effective_now = effective_now.astimezone(timezone.utc)
+        # Reruns retain the original creation date. Widen negative evidence,
+        # not the independent seven-day limit for accepting a green proof.
+        window_days = max(max_ancestor_age_days, RERUNNABLE_WINDOW_DAYS) + 1
+        since = (effective_now - timedelta(days=window_days)).date()
+        created_filter = f">={since.isoformat()}"
+        _collect_rc_runs(api, history, branch=MASTER_BRANCH, created=created_filter)
+        if source_sha not in history:
+            return _prove_ios_ancestor(
+                api, repository=repository, source_sha=source_sha, history=history, created_filter=created_filter,
+                expected_rc_methods=expected_rc_methods, expected_rc_set_sha256=expected_rc_set_sha256,
+                max_ancestor_age_days=max_ancestor_age_days, now_utc=effective_now,
+            )
+
+    return _verify_exact_rc_runs(
+        api, runs=history.get(source_sha, {}), repository=repository, source_sha=source_sha,
+        expected_rc_methods=expected_rc_methods, expected_rc_set_sha256=expected_rc_set_sha256,
     )

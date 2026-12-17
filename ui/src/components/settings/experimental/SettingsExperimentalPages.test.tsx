@@ -113,7 +113,10 @@ describe.each([
     const { container } = await page(lng);
     const row = await screen.findByRole('link', { name: new RegExp(title) });
     expect(row.getAttribute('href')).toBe('/settings/experimental/source-filter');
-    await screen.findByText(onAll);
+    const badge = await screen.findByText(onAll);
+    expect(within(row).getAllByText(onAll)).toEqual([badge]);
+    const copy = (lng === 'zh' ? zh : en).settings.experimental.sourceFilter;
+    expect(screen.getByRole('link', { name: `${title}${onAll}${copy.summary}`, exact: true })).toBe(row);
     expect(within(row).queryByRole('switch')).toBeNull();
     expect(container.querySelector('[data-experiment="bot-replies"]')).toBeNull();
     expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/experimental/bot-replies')).toBe(false);
