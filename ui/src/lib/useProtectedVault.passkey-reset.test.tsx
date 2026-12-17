@@ -9,6 +9,11 @@ const WRAP_META = JSON.stringify({
   copies: [{ kind: 'passkey', cred_id: 'cred-1' }],
 });
 
+const NEW_WRAP_META = JSON.stringify({
+  v: 2,
+  copies: [{ kind: 'passkey', cred_id: 'cred-2' }],
+});
+
 const api = vi.hoisted(() => ({
   getVaultVmk: vi.fn(),
   createVaultAuthzWebAuthnOptions: vi.fn(),
@@ -294,5 +299,88 @@ describe('useProtectedVault passkey reset state & cross-tab broadcast', () => {
     );
     expect(result.current.status).toBe('needs-setup');
     expect(result.current.hasPasskey()).toBe(false);
+  });
+});
+
+describe('useProtectedVault passkey changed state & cross-tab broadcast', () => {
+  it('updates cached root, drops sandbox client, switches to locked, and broadcasts passkey-changed', async () => {
+    const { applyPasskeyChangedState, useProtectedVault, vaultUnlocked } = await import('./useProtectedVault');
+    const sibling = new FakeBroadcastChannel('avibe-vault-lock');
+    const received: unknown[] = [];
+    sibling.onmessage = (event) => received.push(event.data);
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.status).toBe('unlocked');
+    expect(vaultUnlocked()).toBe(true);
+
+    act(() => {
+      applyPasskeyChangedState(NEW_WRAP_META);
+    });
+
+    expect(result.current.status).toBe('locked');
+    expect(result.current.hasPasskey()).toBe(true);
+    expect(vaultUnlocked()).toBe(false);
+    expect(sandbox.lock).toHaveBeenCalledTimes(1);
+    expect(sandbox.resetCount).toBeGreaterThanOrEqual(1);
+    expect(received).toEqual([{ type: 'passkey-changed', wrapMeta: NEW_WRAP_META }]);
+
+    // Next unlock must use the new root, never the replaced one.
+    sandbox.unlock.mockResolvedValueOnce({ wrapMeta: NEW_WRAP_META, expiresAt: Date.now() + 60_000 });
+    await act(async () => {
+      await result.current.unlockPasskey();
+    });
+    expect(sandbox.unlock).toHaveBeenCalledWith({ wrapMeta: NEW_WRAP_META });
+    expect(result.current.status).toBe('unlocked');
+  });
+
+  it('drops old root, syncs to new root, recovers error hooks, and fences in-flight unlock on cross-tab passkey-changed', async () => {
+    const { useProtectedVault, vaultUnlocked } = await import('./useProtectedVault');
+    const { VaultSandboxError } = await import('./vaultSandboxClient');
+
+    sandbox.status.mockResolvedValueOnce({ ok: true, state: 'locked' });
+    const primary = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await primary.result.current.refresh();
+    });
+    expect(primary.result.current.status).toBe('locked');
+
+    api.getVaultVmk.mockResolvedValueOnce({ ok: false, exists: false, wrap_meta: null });
+    const errored = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await errored.result.current.refresh();
+    });
+    expect(errored.result.current.status).toBe('error');
+
+    let resolveUnlock!: (value: { wrapMeta: string; expiresAt: number }) => void;
+    sandbox.unlock.mockReturnValueOnce(
+      new Promise<{ wrapMeta: string; expiresAt: number }>((resolve) => {
+        resolveUnlock = resolve;
+      }),
+    );
+
+    let unlockPromise!: Promise<void>;
+    act(() => {
+      unlockPromise = primary.result.current.unlockPasskey();
+    });
+    await vi.waitFor(() => expect(sandbox.unlock).toHaveBeenCalledOnce());
+
+    const otherTab = new FakeBroadcastChannel('avibe-vault-lock');
+    act(() => {
+      otherTab.postMessage({ type: 'passkey-changed', wrapMeta: NEW_WRAP_META });
+    });
+
+    resolveUnlock({ wrapMeta: WRAP_META, expiresAt: Date.now() + 60_000 });
+    await expect(unlockPromise).rejects.toSatisfy(
+      (err: unknown) => err instanceof VaultSandboxError && err.code === 'sandbox_reset' && err.retryable === true,
+    );
+    expect(primary.result.current.status).toBe('locked');
+    expect(primary.result.current.hasPasskey()).toBe(true);
+    expect(errored.result.current.status).toBe('locked');
+    expect(errored.result.current.error).toBeNull();
+    expect(vaultUnlocked()).toBe(false);
+    expect(sandbox.resetCount).toBeGreaterThanOrEqual(1);
   });
 });

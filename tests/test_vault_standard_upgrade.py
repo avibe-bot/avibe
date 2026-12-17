@@ -1792,13 +1792,12 @@ def test_legacy_root_binding_concurrent_promotion_and_malformed_provenance(tmp_p
     assert ch_drift1.get("requires_root_attestation") is True
     root_b_meta = json.loads(root_a.wrap_meta)
     root_b_meta["copies"][0]["prf_salt"] = base64.b64encode(b"\x99" * 32).decode("ascii")
-    root_b_sealed = Sealed(
-        ciphertext=base64.b64encode(b"B" * 32).decode("ascii"),
-        nonce=base64.b64encode(b"N" * 12).decode("ascii"),
-        wrap_meta=json.dumps(root_b_meta, separators=(",", ":")),
-    )
+    # Simulate a different writer changing the legacy root on disk; normal value
+    # edits can no longer install a different root.
     with api._vault_engine().begin() as conn:
-        vault_service.rotate_secret(conn, "OWNER_PROT_A", root_b_sealed)
+        conn.execute(vault_secrets.update().where(vault_secrets.c.name == "OWNER_PROT_A").values(
+            wrap_meta=json.dumps(root_b_meta, separators=(",", ":")),
+        ))
     with pytest.raises(api.VaultApiError) as err_drift1:
         api.rebox_vault_standard_upgrade(
             "STD_R2",
@@ -1817,7 +1816,7 @@ def test_legacy_root_binding_concurrent_promotion_and_malformed_provenance(tmp_p
         owner_session_binding="local:owner",
     )
     with api._vault_engine().begin() as conn:
-        vault_service.rotate_secret(conn, "OWNER_PROT_A", root_a)
+        conn.execute(vault_secrets.update().where(vault_secrets.c.name == "OWNER_PROT_A").values(wrap_meta=root_a.wrap_meta))
     with pytest.raises(api.VaultApiError) as err_drift2:
         api.commit_vault_standard_upgrade(
             "STD_R2",
@@ -1897,15 +1896,7 @@ def test_legacy_root_binding_concurrent_promotion_and_malformed_provenance(tmp_p
                 updated_at="2026-12-15T09:00:00Z",
             )
         )
-        vault_service.rotate_secret(
-            conn,
-            "OWNER_PROT_A",
-            Sealed(
-                ciphertext=base64.b64encode(b"2" * 32).decode("ascii"),
-                nonce=base64.b64encode(b"3" * 12).decode("ascii"),
-                wrap_meta=two_copy_wm,
-            ),
-        )
+        conn.execute(vault_secrets.update().where(vault_secrets.c.name == "OWNER_PROT_A").values(wrap_meta=two_copy_wm))
         vault_service.create_secret(conn, name="STD_RACE_A", kind="static", protection="standard", sealed=_std_sealed("STD_RACE_A"))
         vault_service.create_secret(conn, name="STD_RACE_B", kind="static", protection="standard", sealed=_std_sealed("STD_RACE_B"))
 

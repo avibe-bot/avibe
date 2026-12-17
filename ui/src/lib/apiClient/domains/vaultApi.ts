@@ -27,6 +27,12 @@ import type {
   VaultGrant,
   VaultGrantDuration,
   VaultMetadataUpdatePayload,
+  VaultPasskeyChangeAuthorizeResult,
+  VaultPasskeyChangeBeginResult,
+  VaultPasskeyChangeCancelResult,
+  VaultPasskeyChangeCommitResult,
+  VaultPasskeyChangeRegistrationPayload,
+  VaultPasskeyChangeStageResult,
   VaultPasskeyResetResult,
   VaultRequest,
   VaultRevealContextResult,
@@ -39,6 +45,7 @@ import type {
   VaultWebAuthnAuthz,
   VaultWebAuthnRegistrationOptions,
   VaultWebAuthnRegistrationPayload,
+  VaultWebAuthnSerializedCredential,
 } from '../types';
 
 export function createVaultApi(transport: ApiTransport) {
@@ -113,6 +120,30 @@ export function createVaultApi(transport: ApiTransport) {
       patchJson<VaultSettingsResult>('/api/vault/settings', payload, { handleError: false }),
     resetVaultPasskey: (): Promise<VaultPasskeyResetResult> =>
       postJson<VaultPasskeyResetResult>('/api/vault/passkey/reset', {}, { handleError: false }),
+    beginVaultPasskeyChange: (): Promise<VaultPasskeyChangeBeginResult> =>
+      postJson<VaultPasskeyChangeBeginResult>('/api/vault/passkey/change/begin', {}, { handleError: false }),
+    authorizeVaultPasskeyChange: (payload: {
+      rotation_id: string;
+      challenge_id: string;
+      assertion: VaultWebAuthnSerializedCredential;
+    }): Promise<VaultPasskeyChangeAuthorizeResult> =>
+      postJson<VaultPasskeyChangeAuthorizeResult>('/api/vault/passkey/change/authorize', payload, { handleError: false }),
+    stageVaultPasskeyChange: (payload: {
+      rotation_id: string;
+      new_wrap_meta: string;
+      registration: VaultPasskeyChangeRegistrationPayload;
+      tag1: string;
+    }): Promise<VaultPasskeyChangeStageResult> =>
+      postJson<VaultPasskeyChangeStageResult>('/api/vault/passkey/change/stage', payload, { handleError: false }),
+    commitVaultPasskeyChange: (payload: {
+      rotation_id: string;
+      challenge_id: string;
+      assertion: VaultWebAuthnSerializedCredential;
+      tag2: string;
+    }): Promise<VaultPasskeyChangeCommitResult> =>
+      postJson<VaultPasskeyChangeCommitResult>('/api/vault/passkey/change/commit', payload, { handleError: false }),
+    cancelVaultPasskeyChange: (payload: { rotation_id?: string } = {}): Promise<VaultPasskeyChangeCancelResult> =>
+      postJson<VaultPasskeyChangeCancelResult>('/api/vault/passkey/change/cancel', payload, { handleError: false }),
     createVaultRevealContext: (
       name: string,
       payload?: { session_label?: string; field?: string },

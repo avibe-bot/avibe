@@ -1,4 +1,10 @@
 import type { VaultSessionPolicy } from '../../vaultSandboxPolicy';
+import type {
+  PasskeyRotateAuthorizeContext,
+  PasskeyRotateRegistration,
+  PasskeyRotateSampleRecord,
+  PasskeyRotateVerifyContext,
+} from '../../vaultPasskeyChangeWire';
 
 /** Receive addresses derived from a keypair secret's secp256k1 public key. */
 export type SigningAddresses = {
@@ -302,13 +308,27 @@ export type VaultSettings = {
 export type VaultPasskeyResetBlockedReason =
   | 'not_owner'
   | 'protected_items_exist'
-  | 'conversion_in_flight';
+  | 'conversion_in_flight'
+  | 'passkey_change_in_flight';
+
+export type VaultPasskeyChangeBlockedReason =
+  | 'not_owner'
+  | 'no_protected_items'
+  | 'conversion_in_flight'
+  | 'sandbox_unsupported'
+  | 'factor_unavailable'
+  | 'legacy_registration_missing';
+
+export type VaultPasskeyStagedChangeState = 'pending' | 'authorized' | 'staged';
 
 export interface VaultPasskeyStatus {
   configured: boolean;
   protected_count: number;
   can_reset: boolean;
   reset_blocked_reason: VaultPasskeyResetBlockedReason | null;
+  can_change?: boolean;
+  change_blocked_reason?: VaultPasskeyChangeBlockedReason | null;
+  staged_change_state?: VaultPasskeyStagedChangeState | null;
   is_owner: boolean;
   legacy: boolean;
 }
@@ -320,6 +340,54 @@ export interface VaultPasskeyResetResult {
   code?: string;
   message?: string;
 }
+
+export interface VaultPasskeyChangeBeginResult {
+  ok: boolean;
+  rotation_id?: string;
+  context?: PasskeyRotateAuthorizeContext;
+  wrap_meta?: string;
+  code?: string;
+  message?: string;
+}
+
+export interface VaultPasskeyChangeAuthorizeResult {
+  ok: boolean;
+  rotation_id?: string;
+  server_nonce?: string;
+  vault_user_handle?: string;
+  authz_registration_options?: VaultWebAuthnRegistrationOptions;
+  code?: string;
+  message?: string;
+}
+
+export interface VaultPasskeyChangeStageResult {
+  ok: boolean;
+  rotation_id?: string;
+  verify_context?: PasskeyRotateVerifyContext;
+  staged_new_wrap_meta?: string;
+  sample_record?: PasskeyRotateSampleRecord;
+  code?: string;
+  message?: string;
+}
+
+export interface VaultPasskeyChangeCommitResult {
+  ok: boolean;
+  changed?: boolean;
+  wrap_meta?: string;
+  passkey?: VaultPasskeyStatus;
+  code?: string;
+  message?: string;
+}
+
+export interface VaultPasskeyChangeCancelResult {
+  ok: boolean;
+  cancelled?: boolean;
+  passkey?: VaultPasskeyStatus;
+  code?: string;
+  message?: string;
+}
+
+export type VaultPasskeyChangeRegistrationPayload = PasskeyRotateRegistration;
 
 export type VaultSettingsResult = {
   ok: boolean;

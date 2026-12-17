@@ -15,7 +15,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import metadata, vault_audit, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
-from tests.vault_record_helpers import create_fixture_secret
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api
 from vibe.ui_server import app
@@ -56,6 +56,11 @@ def snapshot(conn):
 @pytest.mark.parametrize("protection", ["standard", "protected"])
 def test_batch_rename_replace_add_remove_commits_once(vault, protection):
     before = create(vault, protection)
+
+    def replacement(label):
+        value = sealed(label)
+        return protected_envelope(value) if protection == "protected" else value
+
     with vault.begin() as conn:
         request = vs.create_access_request(conn, "LOGIN")
         option = request["card"]["grant_options"][0]
@@ -65,17 +70,17 @@ def test_batch_rename_replace_add_remove_commits_once(vault, protection):
         scopes = []
         result = vs.update_secret_fields(
             conn, "LOGIN", expected_updated_at=before["updated_at"], default_field="password",
-            values=[{"field": "password", "record": "LOGIN", "sealed": sealed("new-default")},
-                    {"field": "username", "record": "LOGIN.username", "sealed": sealed("new-user")},
-                    {"field": "totp", "record": "LOGIN.totp", "sealed": sealed("totp")}],
+            values=[{"field": "password", "record": "LOGIN", "sealed": replacement("new-default")},
+                    {"field": "username", "record": "LOGIN.username", "sealed": replacement("new-user")},
+                    {"field": "totp", "record": "LOGIN.totp", "sealed": replacement("totp")}],
             remove=["obsolete"], release_scopes=scopes,
         )
         assert result["fields"] == ["password", "username", "totp"]
         assert result["updated_at"] > before["updated_at"]
         get = vs.get_envelope if protection == "standard" else vs.get_protected_envelope
-        assert get(conn, "LOGIN") == sealed("new-default")
-        assert get(conn, "LOGIN.username") == sealed("new-user")
-        assert get(conn, "LOGIN.totp") == sealed("totp")
+        assert get(conn, "LOGIN") == replacement("new-default")
+        assert get(conn, "LOGIN.username") == replacement("new-user")
+        assert get(conn, "LOGIN.totp") == replacement("totp")
         assert vs.get_request(conn, pending["id"])["status"] == "expired"
         assert vs.get_grant_created_by_request(conn, grant["request_id"])["status"] == "expired"
         assert scopes == ([{"grant_id": grant["id"]}] if protection == "protected" else [])
@@ -320,7 +325,9 @@ def test_rest_batch_uses_final_label_and_canonical_record(vault, monkeypatch, pr
     seal = Mock(return_value=sealed("new-default"))
     monkeypatch.setattr(api, "avault_seal_blind_box", seal)
     entry = {"field": "password", "record": "LOGIN"}
-    entry.update({"blind_box": {"ct": "opaque"}} if protection == "standard" else {"sealed": vars(sealed("new-default"))})
+    entry.update({"blind_box": {"ct": "opaque"}} if protection == "standard" else {
+        "sealed": vars(protected_envelope(sealed("new-default"))),
+    })
     client = app.test_client()
     response = client.post("/api/vault/secrets/LOGIN/fields", headers=csrf_headers(client), json={
         "expected_updated_at": meta["updated_at"], "default_field": "password", "values": [entry], "remove": ["obsolete"],

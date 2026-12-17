@@ -361,7 +361,7 @@ export const VaultProtectedUnlock: React.FC<{
       <button
         type="button"
         onClick={() => handleLostOpenChange(true)}
-        className="mt-4 w-fit cursor-pointer text-passkey-body font-medium text-cyan-ink hover:underline"
+        className="mt-4 inline-flex w-fit cursor-pointer items-center text-passkey-body font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
       >
         {t('vaults.settings.passkey.lostLink')}
       </button>

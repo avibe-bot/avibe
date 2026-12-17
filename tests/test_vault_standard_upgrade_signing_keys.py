@@ -1495,10 +1495,8 @@ def test_signing_key_legacy_root_drift_rejected_at_rebox_and_stage(tmp_path, mon
         "KEY_DRIFT_STD", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN, owner_session_binding="sess-kd"
     )
     with api._vault_engine().begin() as conn:
-        vault_service.rotate_secret(
-            conn, "KEY_DRIFT_PROT",
-            Sealed(ciphertext=base64.b64encode(b"b" * 32).decode("ascii"), nonce=base64.b64encode(b"m" * 12).decode("ascii"), wrap_meta=wm_b),
-        )
+        # Simulate out-of-band root drift; ordinary value edits must reject it.
+        conn.execute(vault_secrets.update().where(vault_secrets.c.name == "KEY_DRIFT_PROT").values(wrap_meta=wm_b))
     with pytest.raises(api.VaultApiError) as err1:
         api.rebox_vault_standard_upgrade(
             "KEY_DRIFT_STD",
@@ -1519,10 +1517,7 @@ def test_signing_key_legacy_root_drift_rejected_at_rebox_and_stage(tmp_path, mon
         owner_session_binding="sess-kd",
     )
     with api._vault_engine().begin() as conn:
-        vault_service.rotate_secret(
-            conn, "KEY_DRIFT_PROT",
-            Sealed(ciphertext=base64.b64encode(b"c" * 32).decode("ascii"), nonce=base64.b64encode(b"k" * 12).decode("ascii"), wrap_meta=wm_a),
-        )
+        conn.execute(vault_secrets.update().where(vault_secrets.c.name == "KEY_DRIFT_PROT").values(wrap_meta=wm_a))
     with pytest.raises(api.VaultApiError) as err2:
         api.stage_vault_standard_upgrade(
             "KEY_DRIFT_STD",

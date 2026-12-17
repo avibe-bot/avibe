@@ -520,6 +520,7 @@ _OWNER_ONLY_VAULT_HTTP_RULES = tuple(
     for method, pattern in (
         ("POST", r"^/api/vault/setup$"),
         ("POST", r"^/api/vault/passkey/reset$"),
+        ("POST", r"^/api/vault/passkey/change/(?:begin|authorize|stage|commit|cancel)$"),
         ("POST", r"^/api/vault/authz/factors/webauthn/options$"),
         ("POST", r"^/api/vault/authz/factors/webauthn$"),
         ("POST", r"^/api/vault/secrets/[^/]+/upgrade-protection/(?:challenge|rebox|stage|cancel|commit|cleanup)$"),

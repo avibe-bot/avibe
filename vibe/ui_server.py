@@ -6577,6 +6577,31 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+@app.post("/api/vault/passkey/change/begin", include_in_schema=False)
+@app.post("/api/vault/passkey/change/authorize", include_in_schema=False)
+@app.post("/api/vault/passkey/change/stage", include_in_schema=False)
+@app.post("/api/vault/passkey/change/commit", include_in_schema=False)
+@app.post("/api/vault/passkey/change/cancel", include_in_schema=False)
+async def vault_passkey_change_post(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            return jsonify(await asyncio.to_thread(
+                api.change_vault_passkey, request.path.rsplit("/", 1)[-1], request.json,
+                origin=_vault_sandbox_webauthn_origin(), vault_host=_effective_normalized_host(), user_context=context,
+            ))
+        except ValueError as exc:
+            return _vault_error_response(exc)
+
+    response = await _dispatch_native_ui_request(starlette_request, handler)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.post("/api/vault/passkey/reset", include_in_schema=False)
 async def vault_passkey_reset_post(starlette_request: FastAPIRequest):
     async def handler():
