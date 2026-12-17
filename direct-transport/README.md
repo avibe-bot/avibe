@@ -72,9 +72,9 @@ All direct dependencies are exact pins; `Cargo.lock` pins their transitive graph
 | Direct dependency | Purpose |
 | --- | --- |
 | `iroh = 1.4.1`, defaults off, `tls-ring` only | Endpoint identity, authenticated QUIC streams, address watcher; same core/noq pins as `packaging/iroh-apple/versions.env` |
-| `tokio = 1.54.1` | Runtime, TCP/stdin/stdout I/O, bounded copies, timers, synchronization; process support only for tests |
+| `tokio = 1.54.2` | Runtime, TCP/stdin/stdout I/O, bounded copies, timers, synchronization; process support only for tests |
 | `netdev = 0.46.3` (Unix), `0.45.1` (Windows) | Local interface prefixes and flags for path reports; matches the target-specific pins already resolved through netwatch |
-| `serde = 1.0.229` | Typed strict control-message encoding/decoding |
+| `serde = 1.0.230` | Typed strict control-message encoding/decoding |
 | `serde_json = 1.0.157` | NDJSON serialization |
 
 `presets::Minimal` installs no relay or address lookup. Port mapping is disabled both in features and configuration. The resolved graph must exclude private Apple datapath, port mapping, optional mDNS/mainline discovery, metrics push, and n0 services clients. `iroh-metrics`' no-op types remain, with no features enabled.
