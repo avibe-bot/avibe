@@ -2538,9 +2538,9 @@ def test_managed_watch_service_backs_off_one_watch_after_its_store_error(
             self.failures: dict[str, list[float]] = {}
             self.failing: dict[str, int] = {}
 
-        def mark_cycle_start(self, watch_id: str) -> bool:
+        def mark_cycle_start(self, watch_id: str, *, started_at: str | None = None) -> bool:
             self.starts.setdefault(watch_id, []).append(time.monotonic())
-            return super().mark_cycle_start(watch_id)
+            return super().mark_cycle_start(watch_id, started_at=started_at)
 
         def mark_cycle_result(self, watch_id: str, *args, **kwargs) -> bool:
             if self.failing.get(watch_id, 0) > 0:
@@ -2619,9 +2619,9 @@ def test_managed_watch_service_backs_off_quiet_cycle_after_store_error(
             super().__init__(path)
             self.starts = 0
 
-        def mark_cycle_start(self, watch_id: str) -> bool:
+        def mark_cycle_start(self, watch_id: str, *, started_at: str | None = None) -> bool:
             self.starts += 1
-            return super().mark_cycle_start(watch_id)
+            return super().mark_cycle_start(watch_id, started_at=started_at)
 
         def mark_cycle_result(self, *args, **kwargs) -> bool:
             raise RuntimeError("database disk image is malformed")

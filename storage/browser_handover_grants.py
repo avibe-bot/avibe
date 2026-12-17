@@ -4,7 +4,7 @@ import json
 
 from sqlalchemy import delete, insert, select, update
 
-from storage.models import agent_runs, device_channel_observations, run_definitions, session_turns
+from storage.models import agent_runs, device_channel_links, device_channel_observations, run_definitions, session_turns
 from storage.models import browser_handover_grants as grants
 from storage.models import browser_handover_successors as successors
 
@@ -42,10 +42,11 @@ def active_for_session(conn, session_id):
     )).mappings().all()
 
 
-def for_owner(conn, session_id, turn_id):
-    return conn.execute(select(grants).where(
-        grants.c.session_id == session_id, grants.c.owner_turn_id == turn_id,
-    )).mappings().all()
+def for_owner(conn, session_id, turn_id, *, live_only=False):
+    condition = (grants.c.owner_turn_id == turn_id) & (grants.c.session_id == session_id)
+    if live_only:
+        condition &= grants.c.ended_reason.is_(None)
+    return conn.execute(select(grants).where(condition)).mappings().all()
 
 
 def change(conn, grant, **values):
@@ -148,8 +149,9 @@ def _occurrence(definition):
     return None
 
 
-def register_successor(conn, grant, occurrence_id, local_subject):
+def register_successor(conn, grant, occurrence_id):
     """Pin a durable Run or the current armed occurrence of a definition."""
+    local_subject = _local_subject(conn, grant)
     run = _run(conn, occurrence_id)
     run_id = None
     if _eligible_run(run, grant, local_subject):
@@ -204,9 +206,14 @@ def _valid_refs(conn, grant, local_subject, refs):
 
 
 def _local_subject(conn, grant):
+    links = device_channel_links.c
     observations = device_channel_observations.c
-    return conn.scalar(select(observations.subject).where(
-        observations.instance_id == grant["instance_id"], observations.binding == grant["binding_id"],
+    return conn.scalar(select(observations.subject).select_from(device_channel_links.join(
+        device_channel_observations,
+        (observations.binding == links.binding) & (observations.instance_id == links.instance_id),
+    )).where(
+        links.epoch == grant["link_epoch"], links.device_id == grant["device_id"], links.subject == grant["account_id"],
+        links.instance_id == grant["instance_id"], links.pairing_epoch == grant["pairing_epoch"], links.revoked_at.is_(None),
         observations.pairing_epoch == grant["pairing_epoch"], observations.applied > 0,
     ))
 
@@ -273,7 +280,10 @@ def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
                     ))
 
 
-def matches_accepted_successor(conn, grant, run_ids, local_subject):
+def matches_accepted_successor(conn, grant, run_ids):
+    if not run_ids:
+        return False
+    local_subject = _local_subject(conn, grant)
     for ref, _ in _valid_refs(conn, grant, local_subject, _refs(conn, grant["id"])):
         for run_id in run_ids:
             run = _run(conn, run_id)
@@ -293,7 +303,7 @@ def settle_turn(conn, turn, *, terminal_at, now, restart_cut, cancelled):
     """Apply lifecycle settlement in the transaction that ends the exact owner."""
     from storage.models import agent_sessions
 
-    rows = [row for row in active_for_session(conn, turn["session_id"]) if row["owner_turn_id"] == turn["id"]]
+    rows = for_owner(conn, turn["session_id"], turn["id"], live_only=True)
     if not rows:
         return []
     status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == turn["session_id"]))

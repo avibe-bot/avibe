@@ -29,7 +29,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa, x25519
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from core import device_channel_release
@@ -1004,8 +1005,8 @@ def _click_offer(client, offer):
     return client.receive()
 
 
-def _take_hold(state, client):
-    caller = _account_caller(state)
+def _take_hold(state, client, caller=None):
+    caller = caller or _account_caller(state)
     with settings_writer() as db:
         _create_session(db, caller.session_id)
     created = _request_handover(state, caller)
@@ -1019,12 +1020,12 @@ def _take_hold(state, client):
 
 
 def _start_snapshot_turn(state, caller):
-    subject = caller.resource_user_context["sub"]
+    identity_context = caller.resource_user_context
     context = SimpleNamespace(
-        platform="avibe", user_id=f"remote:{subject}",
+        platform="avibe", user_id=f"remote:{identity_context['sub']}" if identity_context else "local",
         platform_specific={
             "agent_session_id": caller.session_id, "task_execution_id": caller.run_id,
-            "message_metadata": {"resource_user_context": caller.resource_user_context},
+            "message_metadata": {"resource_user_context": identity_context} if identity_context else {},
         },
     )
     state.manager.in_flight[caller.session_id] = SimpleNamespace(
@@ -1044,13 +1045,13 @@ def _snapshot_reply(read, code, **fields):
     }
 
 
-def _activate_snapshot_hold(state, client):
+def _activate_snapshot_hold(state, client, caller=None):
     credential = _encoded(bytes(range(32)))
     _link(client, state, credential)
     client.send({"type": "authenticate", "credential": credential})
     assert client.receive() == {"type": "ready"}
-    hold_id = _take_hold(state, client)
-    caller = replace(_account_caller(state), run_id="fixture-active-run")
+    caller = replace(caller or _account_caller(state), run_id="fixture-active-run")
+    hold_id = _take_hold(state, client, caller)
     _start_snapshot_turn(state, caller)
     return caller, hold_id
 
@@ -1409,12 +1410,13 @@ def test_definitive_authority_denial_ends_a_live_hold(account_socket, monkeypatc
 
 
 def _accept_reply(caller, turn_id, *, source="user"):
+    identity_context = caller.resource_user_context
     with settings_writer() as db:
         reply = message_deliveries.enqueue_queued(
             db, scope_id=None, session_id=caller.session_id, text="Please continue",
-            author_id=f"remote:{caller.resource_user_context['sub']}",
+            author_id=f"remote:{identity_context['sub']}" if identity_context else "local",
             source=source,
-            metadata={"resource_user_context": caller.resource_user_context},
+            metadata={"resource_user_context": identity_context} if identity_context else {},
         )
         message_deliveries.insert_turn(
             db, turn_id=turn_id, session_id=caller.session_id, initial_delivery_id=reply["id"],
@@ -2021,11 +2023,34 @@ def test_handover_transfers_only_to_the_registered_harness_occurrence(account_so
         assert registration_count == 0
 
 
+@contextmanager
+def _handover_query_plans():
+    executed, plans = [], []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "browser_handover_" in statement or "device_channel_" in statement:
+            executed.append((statement, parameters[0] if executemany else parameters))
+
+    event.listen(Engine, "before_cursor_execute", capture)
+    try:
+        yield plans
+    finally:
+        event.remove(Engine, "before_cursor_execute", capture)
+    with devices._preflight_read() as db:
+        for statement, parameters in executed:
+            for row in db.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters):
+                detail = row[3]
+                plans.append(detail)
+                assert not detail.startswith(("SCAN browser_handover_", "SCAN device_channel_")), (statement, detail)
+                if "ix_browser_handover_grants_session" in detail:
+                    assert "ended_reason=?" in detail, (statement, detail)
+
+
 def test_successor_reconciliation_seeks_only_the_affected_grants(account_socket):
     from config.paths import get_sqlite_state_path
     from storage.background import SQLiteBackgroundTaskStore
     from storage import browser_handover_grants as grants
-    from storage.models import browser_handover_successors, run_definitions
+    from storage.models import browser_handover_grants, browser_handover_successors, run_definitions
 
     state = account_socket
     with _connect_http(state) as stream:
@@ -2044,46 +2069,57 @@ def test_successor_reconciliation_seeks_only_the_affected_grants(account_socket)
         grant = dict(grants.find(db, hold_id=hold_id))
         grants.create(db, {
             **grant, "id": "other-hold", "request_id": "other-request", "device_id": "other-device",
-            "wait_started_at": armed,
+            "owner_turn_id": "other-turn",
         })
+        db.execute(browser_handover_grants.insert(), [
+            {**grant, "id": f"ended-{i}", "request_id": f"ended-request-{i}", "owner_turn_id": f"ended-turn-{i}",
+             "ended_reason": "round_finished", "ended_at": 1}
+            for i in range(40)
+        ])
         db.execute(browser_handover_successors.insert().values(
             hold_id="other-hold", definition_id="unrelated-watch", reference="{}",
         ))
-        for definition_id, device_id, index, key in (
-            ("fixture-watch", None, "ix_browser_handover_successors_definition", "definition_id=?"),
-            (None, grant["device_id"], "ix_browser_handover_grants_device", "device_id=?"),
-        ):
-            query = grants._reconciliation_query(definition_id, device_id)
-            sql = str(query.compile(db, compile_kwargs={"literal_binds": True}))
-            plan = [row[3] for row in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql)]
-            assert any("SEARCH" in step and index in step and key in step for step in plan), plan
-            assert not any("SCAN browser_handover_" in step for step in plan), plan
-            assert [row["id"] for row in db.execute(query).mappings()] == [hold_id]
-        assert db.execute(grants._reconciliation_query("unknown-watch", None)).first() is None
-        assert message_deliveries.terminalize_turn(
-            db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
-        )["changed"]
-    state.client.portal.call(state.service.finish_turn, caller)
+    with _handover_query_plans() as settle_plan:
+        with settings_writer() as db:
+            assert message_deliveries.terminalize_turn(
+                db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
+            )["changed"]
+    assert any("ix_browser_handover_grants_owner (owner_turn_id=? AND ended_reason=?)" in s for s in settle_plan)
+    with _handover_query_plans() as finish_plan:
+        state.client.portal.call(state.service.finish_turn, caller)
+    assert any("ix_browser_handover_grants_owner (owner_turn_id=?)" in s for s in finish_plan)
     store = SQLiteBackgroundTaskStore(get_sqlite_state_path())
-    assert store.set_definition_enabled("fixture-watch", False)
+    with _handover_query_plans() as disable_plan:
+        assert store.set_definition_enabled("fixture-watch", False)
+    assert any("ix_browser_handover_successors_definition (definition_id=?)" in s for s in disable_plan)
     with devices._preflight_read() as db:
         assert grants.find(db, hold_id=hold_id)["ended_reason"] == "round_finished"
-        assert grants.find(db, hold_id="other-hold")["ended_reason"] is None
+        other = grants.find(db, hold_id="other-hold")
+        assert (other["ended_reason"], other["wait_started_at"], other["revision"]) == (None, None, grant["revision"])
+        assert db.scalar(select(func.count()).select_from(browser_handover_grants).where(
+            browser_handover_grants.c.id.like("ended-%"),
+            browser_handover_grants.c.revision == grant["revision"],
+        )) == 40
         assert list(db.scalars(select(browser_handover_successors.c.hold_id))) == ["other-hold"]
 
 
+@pytest.mark.parametrize("paired_config", ["personal", "organization"], indirect=True)
 @pytest.mark.parametrize("kind", ["watch", "task"])
-def test_registered_handover_follows_the_harness_produced_run(account_socket, monkeypatch, kind):
+def test_registered_handover_follows_the_harness_produced_run(account_socket, monkeypatch, kind, paired_config):
     from config.paths import get_sqlite_state_path
     from core import scheduled_tasks_store, task_execution_store, watches as watches_module
     from core.scheduled_tasks import ScheduledTaskService
     from core.scheduled_tasks_store import ScheduledTaskStore
     from core.task_execution_store import TaskExecutionStore
     from core.watches import ManagedWatchService, ManagedWatchStore
-    from storage.background import SQLiteBackgroundTaskStore
-    from storage.models import agent_runs
+    from storage.background import SQLiteBackgroundTaskStore, attach_agent_run_delivery_in_connection
 
     state = account_socket
+    local = paired_config.remote_access.vibe_cloud.instance_kind == "personal"
+    if local:
+        monkeypatch.setattr(devices, "live_owner", lambda _: {
+            "id": state.claims["instance_id"], "owner_subject": state.claims["sub"],
+        })
     database = get_sqlite_state_path()
 
     def open_store(**kwargs):
@@ -2096,10 +2132,14 @@ def test_registered_handover_follows_the_harness_produced_run(account_socket, mo
     requests = TaskExecutionStore()
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
-        caller, hold_id = _activate_snapshot_hold(state, peer)
+        caller = replace(_account_caller(state), is_remote=False, resource_user_context=None) if local else None
+        caller, hold_id = _activate_snapshot_hold(state, peer, caller)
+        if local:
+            grant = browser_channel._read_grant(hold_id=hold_id)
+            assert grant["binding_id"] != remote_access.device_binding(paired_config)
         _accept_reply(caller, caller.turn_id)
         connection, = state.service._by_device.values()
-        owner = connection.admission.account.authority
+        owner = None if local else connection.admission.account.authority
         if kind == "watch":
             watches = ManagedWatchStore()
             definition = watches.add_watch(
@@ -2108,7 +2148,9 @@ def test_registered_handover_follows_the_harness_produced_run(account_socket, mo
                 timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=1,
                 post_to=None, deliver_key=None, message="Resume the synthetic test", user_context=owner,
             )
-            assert watches.mark_cycle_start(definition.id)
+            with _handover_query_plans() as cycle_plan:
+                assert watches.mark_cycle_start(definition.id)
+            assert any("ix_browser_handover_successors_definition (definition_id=?)" in s for s in cycle_plan)
         else:
             tasks = ScheduledTaskStore()
             definition = tasks.add_task(
@@ -2121,37 +2163,49 @@ def test_registered_handover_follows_the_harness_produced_run(account_socket, mo
                 "verb": "continue-with", "target": hold_id, "occurrence_id": definition.id, "caller_env": caller.to_env(),
             })
 
-        assert state.client.portal.call(register)["code"] == "continuation_registered"
+        with _handover_query_plans() as register_plan:
+            assert state.client.portal.call(register)["code"] == "continuation_registered"
+        assert any("device_channel_links" in s and "(epoch=?)" in s for s in register_plan)
+        assert any("device_channel_observations" in s and "(binding=? AND instance_id=?)" in s for s in register_plan)
     with settings_writer() as db:
         assert message_deliveries.terminalize_turn(
             db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
         )["changed"]
     state.client.portal.call(state.service.finish_turn, caller)
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
     if kind == "watch":
         service = ManagedWatchService(SimpleNamespace(), store=watches, request_store=requests)
-        assert service._commit_cycle_result(
-            watches.get_watch(definition.id), exit_code=0, error=None, event_detected=True, disable=True,
-            hook_outcome="event", prompt="Synthetic event",
-        )
+        with _handover_query_plans() as fire_plan:
+            assert service._commit_cycle_result(
+                watches.get_watch(definition.id), exit_code=0, error=None, event_detected=True, disable=True,
+                hook_outcome="event", prompt="Synthetic event",
+            )
+        assert any("ix_browser_handover_successors_definition (definition_id=?)" in s for s in fire_plan)
     else:
         service = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}), store=tasks, request_store=requests)
         service._job_ids[definition.id] = "test-at-job"
-        state.client.portal.call(
-            service._run_task, definition.id, definition.run_at, definition.timezone, definition.updated_at, "test-at-job",
-        )
+        with _handover_query_plans():
+            state.client.portal.call(
+                service._run_task, definition.id, definition.run_at, definition.timezone, definition.updated_at, "test-at-job",
+            )
     run, = [item for item in requests.list_pending() if item.task_id == definition.id]
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
-    assert requests.claim(run.id) is not None
+    with _handover_query_plans():
+        assert requests.claim(run.id) is not None
     claimant = replace(caller, turn_id="actual-harness-claimant", run_id=run.id)
     state.client.portal.call(_start_snapshot_turn, state, claimant)
     receipt = _accept_reply(claimant, claimant.turn_id, source="harness")
     with settings_writer() as db:
-        db.execute(agent_runs.update().where(agent_runs.c.id == run.id).values(delivery_id=receipt))
+        assert attach_agent_run_delivery_in_connection(
+            db, run.id, session_id=caller.session_id, delivery_id=receipt,
+        )
 
     async def resume():
         await state.service.resume_reply(caller.session_id, claimant.turn_id, role="steer", delivery_ids=(receipt,))
 
-    state.client.portal.call(resume)
+    with _handover_query_plans() as resume_plan:
+        state.client.portal.call(resume)
+    assert any("device_channel_links" in s and "(epoch=?)" in s for s in resume_plan)
     row = browser_channel._read_grant(hold_id=hold_id)
     assert row["owner_turn_id"] == claimant.turn_id and row["ended_reason"] is None
     with _connect_http(state) as stream:
@@ -2161,6 +2215,55 @@ def test_registered_handover_follows_the_harness_produced_run(account_socket, mo
         assert _recover(peer, hold_id=hold_id) == {
             "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
         }
+
+
+@pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
+@pytest.mark.parametrize("lost", ["revoked", "missing-link", "link-instance", "link-pairing", "link-device",
+                                  "observation-subject", "observation-pairing"])
+def test_local_successor_requires_the_original_registry_link(account_socket, monkeypatch, paired_config, lost):
+    from storage import browser_handover_grants as grants
+    from storage.models import device_channel_links, device_channel_observations, run_definitions
+
+    state = account_socket
+    monkeypatch.setattr(devices, "live_owner", lambda _: {
+        "id": state.claims["instance_id"], "owner_subject": state.claims["sub"],
+    })
+    caller = replace(_account_caller(state), is_remote=False, resource_user_context=None)
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key), caller)
+        _accept_reply(caller, caller.turn_id)
+    armed = "2026-12-17T00:00:00+00:00"
+    with settings_writer() as db:
+        db.execute(run_definitions.insert().values(
+            id="local-watch", definition_type="watch", enabled=True, session_policy="existing",
+            session_id=caller.session_id, created_at=armed, updated_at=armed, last_started_at=armed,
+            metadata_json="{}",
+        ))
+    state.client.portal.call(state.service.register_continuation, caller, hold_id, "local-watch")
+    with settings_writer() as db:
+        grant = grants.find(db, hold_id=hold_id)
+        assert grants.has_pending_successor(db, grant)
+        link = device_channel_links
+        observation = device_channel_observations
+        exact_link = link.c.epoch == grant["link_epoch"]
+        exact_observation = (observation.c.binding == remote_access.device_binding(paired_config)) & (
+            observation.c.instance_id == grant["instance_id"]
+        )
+        if lost == "missing-link":
+            db.execute(link.delete().where(exact_link))
+        elif lost.startswith("observation-"):
+            field = {"observation-subject": "subject", "observation-pairing": "pairing_epoch"}[lost]
+            db.execute(observation.update().where(exact_observation).values(**{field: "changed"}))
+        else:
+            changed = {
+                "revoked": {"revoked_at": 1}, "link-instance": {"instance_id": "different-instance"},
+                "link-pairing": {"pairing_epoch": "different-epoch"}, "link-device": {"device_id": "different-device"},
+            }[lost]
+            db.execute(link.update().where(exact_link).values(**changed))
+        assert message_deliveries.terminalize_turn(
+            db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
+        )["changed"]
+        assert grants.find(db, hold_id=hold_id)["ended_reason"] == "round_finished"
 
 
 @pytest.mark.parametrize(
@@ -2177,6 +2280,8 @@ def test_registered_handover_follows_the_harness_produced_run(account_socket, mo
 def test_restart_only_parks_the_exact_accepted_owner(
     account_socket, outcome, settled_by, evidence_kind, control_mode, will_park,
 ):
+    from storage import browser_handover_grants as grants
+
     state = account_socket
     credential = _encoded(bytes(range(32)))
     with _connect_http(state) as stream:
@@ -2184,6 +2289,10 @@ def test_restart_only_parks_the_exact_accepted_owner(
         caller, hold_id = _activate_snapshot_hold(state, peer)
         _accept_reply(caller, caller.turn_id)
     with settings_writer() as db:
+        grant = dict(grants.find(db, hold_id=hold_id))
+        other = {**grant, "id": "other-hold", "request_id": "other-request", "device_id": "other-device",
+                 "owner_turn_id": "other-turn"}
+        grants.create(db, other)
         turn = message_deliveries.get_turn(db, caller.turn_id)
         if control_mode is not None:
             control = {"control_mode": control_mode, "control_state": "pending"}
@@ -2204,6 +2313,7 @@ def test_restart_only_parks_the_exact_accepted_owner(
             db, caller.turn_id, outcome=outcome, settled_by=settled_by, evidence_kind=evidence_kind,
         )
         assert terminal["changed"]
+        assert dict(grants.find(db, hold_id="other-hold")) == other
     settled = browser_channel._read_grant(hold_id=hold_id)
     if not will_park:
         assert settled["ended_reason"] == "round_finished"

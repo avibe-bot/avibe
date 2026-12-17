@@ -1580,6 +1580,7 @@ browser_handover_grants = Table(
     Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
     Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),
+    Index("ix_browser_handover_grants_owner", "owner_turn_id", "ended_reason"),
 )
 
 browser_handover_successors = Table(

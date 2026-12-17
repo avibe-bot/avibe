@@ -32,18 +32,26 @@ def upgrade() -> None:
         sa.Column("revision", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("ended_reason", sa.String(), nullable=True),
         sa.Column("ended_at", sa.Integer(), nullable=True),
+        if_not_exists=True,
     )
-    op.create_index("ix_browser_handover_grants_device", "browser_handover_grants", ["device_id", "ended_reason"])
-    op.create_index("ix_browser_handover_grants_session", "browser_handover_grants", ["session_id", "ended_reason"])
-    op.create_index("ix_browser_handover_grants_link", "browser_handover_grants", ["link_epoch", "ended_reason"])
+    op.create_index("ix_browser_handover_grants_device", "browser_handover_grants",
+                    ["device_id", "ended_reason"], if_not_exists=True)
+    op.create_index("ix_browser_handover_grants_session", "browser_handover_grants",
+                    ["session_id", "ended_reason"], if_not_exists=True)
+    op.create_index("ix_browser_handover_grants_link", "browser_handover_grants",
+                    ["link_epoch", "ended_reason"], if_not_exists=True)
+    op.create_index("ix_browser_handover_grants_owner", "browser_handover_grants",
+                    ["owner_turn_id", "ended_reason"], if_not_exists=True)
     op.create_table(
         "browser_handover_successors",
         sa.Column("hold_id", sa.String(), primary_key=True),
         sa.Column("definition_id", sa.String(), primary_key=True),
         sa.Column("reference", sa.Text(), primary_key=True),
+        if_not_exists=True,
     )
     op.create_index(
         "ix_browser_handover_successors_definition", "browser_handover_successors", ["definition_id", "hold_id"],
+        if_not_exists=True,
     )
 
 

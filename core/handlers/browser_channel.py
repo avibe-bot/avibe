@@ -845,10 +845,12 @@ def _grant_authority(db, row):
     config = V2Config.load()
     scope = devices._scope(config)
     links = registry.links.c
-    candidates = registry.read_links(db, (links.device_id == row["device_id"]) & (links.subject == row["account_id"])
-                                     & (links.pairing_epoch == row["pairing_epoch"]), int(time.time()),
-                                     expected_epoch=row["link_epoch"])
-    link = next((candidate for candidate in candidates if candidate["epoch"] == row["link_epoch"]), None)
+    candidates = registry.read_links(
+        db, (links.epoch == row["link_epoch"]) & (links.device_id == row["device_id"])
+        & (links.subject == row["account_id"]) & (links.pairing_epoch == row["pairing_epoch"]),
+        int(time.time()), expected_epoch=row["link_epoch"],
+    )
+    link = candidates[0] if candidates else None
     current = db.execute(select(registry.observations.c.subject).where(
         registry.observations.c.binding == scope[1], registry.observations.c.instance_id == scope[0],
         registry.observations.c.pairing_epoch == scope[2], registry.observations.c.applied > 0,
@@ -925,8 +927,7 @@ def _register_continuation(caller, hold_id, occurrence_id):
         if (turn is None or turn["state"] != "active" or turn["start_receipt_outcome"] != "accepted"
                 or turn["control_mode"]):
             raise MobileError("active_turn_required", 409)
-        owner, _ = _grant_authority(db, row)
-        if not grants.register_successor(db, row, occurrence_id, owner):
+        if not grants.register_successor(db, row, occurrence_id):
             raise MobileError("continuation_unavailable", 409)
 
 
@@ -969,7 +970,7 @@ def _resume_grants(session_id, turn_id, role, delivery_ids):
                     if deliveries.execution_delivery_payload(db, delivery)["source"] == "harness"
                     for run_id in deliveries.agent_run_ids_for_delivery(db, delivery)
                 ]
-                accepted = grants.matches_accepted_successor(db, row, accepted_runs, owner)
+                accepted = grants.matches_accepted_successor(db, row, accepted_runs)
                 if not accepted and not grants.has_pending_successor(db, row):
                     grants.end(db, row, "round_finished", int(time.time()))
                     rows.append(grants.find(db, hold_id=row["id"]))
