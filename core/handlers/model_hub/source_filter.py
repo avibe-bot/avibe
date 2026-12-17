@@ -33,6 +33,7 @@ from typing import Any, AsyncContextManager, Awaitable, Callable, Final, Mapping
 
 from config import paths
 from core.agent_core.messages import HOSTED_ERROR_MAX_CHARS
+from core.agent_core.web_fetch import SOURCE_FILTER_SOURCE_ID
 
 logger = logging.getLogger(__name__)
 
@@ -434,12 +435,8 @@ def fetch_record_for(output: Mapping[str, Any], *, requested_url: str, attempts:
     return record
 
 
-# The executor a hook-written successful output names when nothing upstream produced one: an Avibe-owned origin with
-# released enum values (an older release reads the record), and no charge, because nothing upstream ran.
-SOURCE_FILTER_SOURCE_ID: Final = "src_sourcefilter"
-
-
 def hook_execution(tool: str, hook: str) -> dict[str, Any]:
+    """Avibe answered locally: keep a readable origin, with no upstream charge."""
     return {
         "mode": "proxy",
         "executor_origin": {"provider": "avibe", "api": "search_api" if tool == "web_search" else "fetch_api", "model": hook},

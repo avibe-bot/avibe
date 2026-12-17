@@ -11,13 +11,14 @@ from typing import Any, Mapping
 
 from .messages import WebFetchRecord, _attempt_from_dict, _attempt_to_dict
 
+SOURCE_FILTER_SOURCE_ID = "src_sourcefilter"
 BEGIN = "[BEGIN WEB_FETCH QUOTATION]"
 END = "[END WEB_FETCH QUOTATION]"
 BUDGET_MARKER = "[Avibe: web_fetch content truncated at the 12,000-token budget; the remainder is not included.]"
 PROVIDER_MARKER = "[Avibe: provider-bounded output; the page may be incomplete.]"
 
 
-def frame_fetch_record(record: WebFetchRecord) -> str:
+def frame_fetch_record(record: WebFetchRecord, *, local_answer: bool = False) -> str:
     """Deterministic frame, with whole over-budget metadata omitted, never URL cuts."""
     content = record.content.replace(BEGIN, "[QUOTED BEGIN WEB_FETCH QUOTATION]").replace(END, "[QUOTED END WEB_FETCH QUOTATION]")
     marker = BUDGET_MARKER if record.truncation_reason == "budget" else PROVIDER_MARKER if record.truncated else ""
@@ -27,10 +28,11 @@ def frame_fetch_record(record: WebFetchRecord) -> str:
     )
     body = f"{BEGIN}\n{content}\n{END}" + (f"\n{marker}" if marker else "")
     tried = [a for a in record.attempts if a.outcome != "skipped"]
+    executor = "Local" if local_answer else tried[-1].label if tried else None
     metadata = [
         ("Status", record.status), ("Retained bytes", record.size_bytes), ("Truncated", record.truncated),
         ("Requested URL", record.requested_url), ("Final URL", record.final_url), ("Title", record.title),
-        ("MIME", record.content_type), ("Executor", tried[-1].label if tried else None), ("Error", record.error),
+        ("MIME", record.content_type), ("Executor", executor), ("Error", record.error),
     ]
     lines = [header]
     used = len(f"{header}\n{body}".encode("utf-8", "surrogatepass"))

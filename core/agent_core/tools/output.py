@@ -93,6 +93,35 @@ class OutputAccumulator:
         return self._tail if newline == -1 else self._tail[newline + 1 :]
 
 
+def _log_location(path: str) -> str:
+    head, tail = format_size(job_host.OUTPUT_HEAD_BYTES), format_size(job_host.OUTPUT_TAIL_BYTES)
+    return f"Output log (first {head}, then the last {tail} in tail.log beside it): {path}"
+
+
+def _gap_marker(size: int) -> str:
+    return f"[... {size} bytes omitted ...]"
+
+
+def _omission_notice(size: int) -> str:
+    return f"[{format_size(size)} between output.log and tail.log were omitted.]"
+
+
+def without_log_location(value: str, path: str, omitted: int) -> str:
+    """Drop this job's log references from a finished result or a copy returned by a tool wrapper."""
+    where = _log_location(path)
+    # A standalone line on handover, a standalone bracket for disk-only
+    # omissions, or the final clause of a line/byte truncation notice.
+    value = value.replace(f"{where}\n", "").replace(f" {where}]", "]")
+    if omitted:
+        # The gap marker may already be in the retained tail. Do not repeat it.
+        gap = _gap_marker(omitted)
+        value = value.replace(f"[{where}]\n", "")
+        if gap in value:
+            value = value.replace("\n\n" + _omission_notice(omitted), "")
+        value = value.replace(_omission_notice(omitted), gap)
+    return value.replace(where, "").replace(path, "")
+
+
 class JobOutput:
     """Follows a job's raw output through the normalizer into an accumulator."""
 
@@ -124,7 +153,7 @@ class JobOutput:
             if skipped > 0:
                 # The host dropped this part of a long output from disk.
                 self._omitted += skipped
-                self._accumulator.append(self._normalizer.feed(f"\n[... {skipped} bytes omitted ...]\n".encode()))
+                self._accumulator.append(self._normalizer.feed(f"\n{_gap_marker(skipped)}\n".encode()))
             if not data:
                 return changed or skipped > 0
             changed = True
@@ -184,7 +213,7 @@ class JobOutput:
             )
         if self._omitted:
             # Only LocalJobHost drops output: the middle, between output.log and tail.log.
-            notice += f"\n[{format_size(self._omitted)} between output.log and tail.log were omitted.]"
+            notice += "\n" + _omission_notice(self._omitted)
         return f"{text}\n\n{notice}", truncation
 
     def where(self) -> str:
@@ -195,8 +224,7 @@ class JobOutput:
         job, a background child holding the pipe), so the label states that policy rather than the
         log's current state: it can never become untrue.
         """
-        head, tail = format_size(job_host.OUTPUT_HEAD_BYTES), format_size(job_host.OUTPUT_TAIL_BYTES)
-        return f"Output log (first {head}, then the last {tail} in tail.log beside it): {self.path}"
+        return _log_location(self.path)
 
     def details(self, truncation: Optional[TruncationResult]) -> dict[str, Any]:
         out: dict[str, Any] = {"job_id": self._job_id, "output_path": self.path}

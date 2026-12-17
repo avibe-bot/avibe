@@ -29,7 +29,9 @@ from core.agent_core.messages import (
     ToolCallBlock,
     ToolResultMessage,
     UserMessage,
+    WebFetchRecord,
 )
+from core.agent_core.web_fetch import SOURCE_FILTER_SOURCE_ID, frame_fetch_record
 
 SYNTHETIC_TOOL_RESULT = "[tool call interrupted; no result recorded]"
 _SAFE_TOOL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -506,10 +508,17 @@ def _transform_tool_result(
     tool_call_id: str,
     supports_images: bool,
 ) -> ToolResultMessage:
+    content = message.content
+    hosted = message.hosted
+    if (hosted is not None and isinstance(hosted.record, WebFetchRecord) and hosted.record.status == "completed"
+            and hosted.execution is not None and hosted.execution.executor_source_id == SOURCE_FILTER_SOURCE_ID):
+        # A local answer has no network attempt. Name its executor only on the
+        # wire, keeping the stored frame and the activity's attempt history intact.
+        content = (TextBlock(frame_fetch_record(hosted.record, local_answer=True)),)
     return ToolResultMessage(
         tool_call_id=tool_call_id,
         tool_name=message.tool_name,
-        content=message.content if supports_images else _replace_images(message.content, tool=True),
+        content=content if supports_images else _replace_images(content, tool=True),
         is_error=message.is_error,
     )
 

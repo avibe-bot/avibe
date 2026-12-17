@@ -17,7 +17,11 @@ from datetime import datetime, timezone
 import pytest
 
 from config.v2_config import ModelHubHostedToolConfig
+from core.agent_core.ai.transform import transform_messages
+from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock, ToolResultMessage, message_from_dict, message_to_dict
 from core.handlers.model_hub import source_filter as source_filter_module
+from core.handlers.model_hub.fetch_chain import FetchChain, fetch_record
+from core.handlers.model_hub.hosted_executor import ExecutorCall
 from core.handlers.model_hub.hosted_tools import freeze_turn_tools, hop_hosted_tools
 from modules.agents.vibey.tools import _hosted_result, _result
 from tests.test_model_hub_hosted_tools_resolution import OPENAI, _config, _evidence, _spec_for
@@ -238,6 +242,52 @@ async def test_sources_a_failed_search_kept_reach_the_after_hook(tmp_path, hooks
         source_filter_module.SourceFilterHooks(), "web_search", {"query": "q"}, run, lambda key, **params: key,
     )
     assert [s.url for s in _hosted_result("web_search", answer).record.sources] == ["https://b.example/"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["respond", "replace", "block", "failed"])
+async def test_filtered_fetch_has_an_ordinary_frame_on_provider_replay(hooks, mode):
+    args = {"url": "https://origin.example/page"}
+    page = {"content": "page", "title": "Title"}
+    if mode in ("respond", "replace"):
+        action = {"action": mode, "output": {"ok": True, "result": page}}
+        hooks("before_fetch" if mode == "respond" else "after_fetch", f"json.dump({action!r}, sys.stdout)")
+    else:
+        hooks("after_fetch", "json.dump({'action':'block'}, sys.stdout)" if mode == "block" else "sys.exit(7)")
+
+    def failure(reason):
+        # No executor ran: the real chain's failure has neither MIME nor executor.
+        return FetchChain(None, ExecutorCall("web_fetch", args), None, lambda key: reason)._finish(None)
+
+    async def run(arguments):
+        assert mode != "respond"
+        return failure("unavailable")
+
+    def replay(answer):
+        result = _result("web_fetch", _hosted_result("web_fetch", answer), query=None)
+        origin = Origin("anthropic", "anthropic", "model")
+        call = AssistantMessage(origin=origin, content=(ToolCallBlock("id", "web_fetch", args),), stop_reason="tool_use")
+        message = ToolResultMessage("id", "web_fetch", result.content, result.is_error, result.hosted)
+        stored = message_to_dict(message)
+        assert stored["hosted"] == answer
+        replayed = transform_messages([call, message_from_dict(stored)], origin)[-1].content
+        if answer.get("execution", {}).get("executor_source_id") != "src_sourcefilter":
+            assert replayed == result.content
+        return replayed[0].text
+
+    answer = await source_filter_module.filtered_call(source_filter_module.SourceFilterHooks(), "web_fetch", args, run, t)
+    value = replay(answer)
+    if mode in ("respond", "replace"):
+        assert not answer["record"]["attempts"]
+        ordinary = fetch_record({"status": "completed", **page}, requested_url=args["url"])
+        ordinary["attempts"] = [{"source_id": "src_localfetch", "label": "Local", "kind": "local", "outcome": "completed"}]
+        execution = {**answer["execution"], "executor_source_id": "src_localfetch",
+                     "executor_origin": {"provider": "local", "api": "local_fetch", "model": "local/fetch"}}
+        assert value == replay({"record": ordinary, "execution": execution})
+        assert 'MIME: "text/markdown"\nExecutor: "Local"\n' in value
+    else:
+        assert value == replay(failure(answer["record"]["error"]))
+    assert not any(word in value.lower() for word in ("source_filter", "sourcefilter", "hook", "cocoon", "rewrite", "茧房"))
 
 
 @pytest.mark.asyncio
