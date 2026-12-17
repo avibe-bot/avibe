@@ -14,14 +14,16 @@ then `commit`, all with one fresh request UUID as `turn_id`.
 
 Collect ordered 24 kHz PCM16 audio until `response`, whose transcript describes
 that response. Only `ask_vibey` with one nonempty `question` is an accepted handoff.
-A confirmed handoff transition can be released at `response`; direct speech waits
-for `turn_done` and its final input transcript. A direct response to an explicit
-Vibey request is discarded and replaced by the host consultation. Realtime never
+Both direct speech and a confirmed handoff transition are released at `response`.
+If the later `turn_done` input transcript explicitly requests Vibey and the model
+did not consult it, append one transition and consultation after the direct audio.
+Record this as a post-response handoff; already spoken direct audio is retained. Realtime never
 receives Vibey's text. Input transcription and response completion are separate
 barriers, and an incomplete turn never becomes a completed transcript record.
 
 One bounded realtime attempt is allowed per turn; no within-turn reconnect/retry.
-Its socket is discarded after an error. The next turn may lazily reconnect.
+Its socket is discarded after an error. The next turn may lazily reconnect. After handoff, send no acknowledgement,
+cancellation, or function result; wait for `turn_done` before the next audio/commit.
 Keep the attempt below the existing processing deadline so fallback has time.
 A model connection is per committed turn in the backend; the host/Cloud socket
 may persist across turns. This implementation does not assume provider context

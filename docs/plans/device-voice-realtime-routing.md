@@ -20,11 +20,11 @@ sent realtime segments are never replayed. The fallback can follow an audible
 realtime prefix; it cannot erase audio already played. A failing fallback uses the
 existing terminal connection-close behavior. Abort/disconnect never triggers fallback.
 
-Explicit requests for Vibey must be enforced from the input transcript, including
-when that transcript arrives after response completion. Initial realtime audio is
-held until input text is available; generation and transcript reception run together.
-This may delay first sound on late-transcription turns, but avoids playing a direct
-answer before a required handoff. Only one consultation is permitted per turn.
+Direct audio and confirmed handoff transitions are released at response completion.
+If the later input transcript explicitly requests Vibey and no consultation occurred,
+append a transition and consultation after the direct audio and record a post-response
+handoff. This preserves first-sound latency when input transcription arrives late,
+as approved on 2026-12-17 at 14:10. Only one consultation is permitted per turn.
 
 ## Boundaries
 
