@@ -512,11 +512,12 @@ export class LinkController {
     this.clearPending();
     this.attachment = undefined;
     const id = consent.scope.pin.id;
+    const channel = this.live.get(id);
+    if (channel) this.recovery.delete(channel.id);
     if (send) this.takeBacks = { ...this.takeBacks, [id]: consent };
     await this.persistHandover();
     this.operations.clear();
     if (handover) this.ended = { reason, active: handover.active };
-    const channel = this.live.get(id);
     if (send && channel) {
       try {
         await channel.exchange(this.takeBackFrame(consent), 'hold.ended', 1_500);

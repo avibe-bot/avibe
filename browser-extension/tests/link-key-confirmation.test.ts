@@ -9,6 +9,7 @@ vi.mock('../lib/account', () => ({ AccountClient: class { constructor() { return
 vi.mock('../lib/channel', () => ({ BrowserChannel: channel }));
 vi.mock('../lib/browser-group', () => ({ BrowserGroup: class {
   listen() {}
+  async begin() { return 4; }
   async exists() { return true; }
   async list() { return []; }
   async activeTab() { return undefined; }
@@ -113,6 +114,33 @@ describe('instance identity confirmation through the background worker', () => {
     expect(view.active?.holdId).toBe('old-hold');
     expect(f.old.close).not.toHaveBeenCalled();
     expect(channel.open).not.toHaveBeenCalled();
+  });
+
+  it('recovers a new handover on the same channel after taking back a pending recovery', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    const receive = f.old.listen.mock.calls[0]![0];
+    receive({ type: 'hold.recovery', code: 'pending', hold_id: 'old-hold' });
+    expect(await worker.snapshot()).toMatchObject({ paused: true });
+    await worker.send({ type: 'take-back', holdId: 'old-hold' });
+    expect(f.old.exchange).toHaveBeenCalledWith(
+      { type: 'hold.take_back', hold_id: 'old-hold', reason: 'taken_back' }, 'hold.ended', 1_500,
+    );
+
+    receive({ type: 'handover.offer', request_id: 'new-request', target: 'target', instance_name: 'Fixture',
+      expires_at: Math.floor(offer.expiresAt) });
+    const nextOffer = (await worker.snapshot()).offers[0]!;
+    await worker.send({ type: 'decide', offer: nextOffer, windowId: 1,
+      tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' } });
+    receive({ type: 'handover.result', code: 'accepted', request_id: 'new-request', hold_id: 'new-hold' });
+    await worker.snapshot();
+    expect(f.old.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'hold.recover', state: 'present', hold_id: 'new-hold',
+    }));
+    receive({ type: 'hold.recovery', code: 'attached', hold_id: 'new-hold', waiting_for_user: false });
+    expect(await worker.snapshot()).toMatchObject({ active: { holdId: 'new-hold' }, paused: false });
+    expect(f.old.close).not.toHaveBeenCalled();
   });
 
   it.each([rotated, rebound])('retires the old channel and hold until the displayed identity is confirmed', async (pin) => {
