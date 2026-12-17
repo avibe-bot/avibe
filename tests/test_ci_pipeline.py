@@ -645,7 +645,7 @@ def test_ios_gate_warmup_isolated_from_manual_rc_and_drill() -> None:
 
 @pytest.mark.parametrize("activity", [
     (workflow, status)
-    for workflow in ("ios-gate.yml", "release_ai.yml", "publish.yml", "desktop-release.yml")
+    for workflow in ("ios-gate.yml", "release_ai.yml", "publish.yml", "desktop-release.yml", "ios-testflight.yml")
     for status in ("queued", "in_progress")
 ] + [None, "timeout", "invalid", "manual", "drill", "wrong-ref", "wrong-event"])
 def test_ios_gate_prepare_yields_only_push_before_mac_allocation(tmp_path, monkeypatch, capsys, activity):

@@ -2540,6 +2540,18 @@ def _verify_exact_rc_runs(
         run_id = run["id"]
         attempt = run["run_attempt"]
         event = run["event"]
+        workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
+        try:
+            _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
+        except IosCandidateProofError as exc:
+            rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
+            if event == "push":
+                break
+            continue
+        artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
+        if is_yielded_push(api, run, artifacts):
+            rejection_reasons.append(f"run {run_id} yielded before Mac allocation (no proof)")
+            continue
         # Do not let an old green mask a new failed or active warm-up (or vice versa).
         # A later passing dispatch still reports earlier failed/coalesced runs.
         for other in ordered:
@@ -2547,32 +2559,18 @@ def _verify_exact_rc_runs(
                 continue
             if not _predates_proof(other, run):
                 raise IosCandidateProofError(f"Exact proof refused: non-green iOS RC {_run_detail(other)}")
-        workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
-        try:
-            _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
-        except IosCandidateProofError as exc:
-            rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
-            continue
         expected_artifact = f"{RC_PROOF_ARTIFACT_PREFIX}{attempt}"
-        artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
         matching = [
             art
             for art in artifacts
             if art.get("name") == expected_artifact and not art.get("expired", False)
         ]
-        if not matching:
-            if is_yielded_push(api, run, artifacts):
-                rejection_reasons.append(f"run {run_id} yielded before Mac allocation (no proof)")
-                continue
-            rejection_reasons.append(f"run {run_id} attempt {attempt}: missing {expected_artifact}")
-            if event == "push":
-                break  # A missing proof after real work is not a yield.
-            continue
-        if len(matching) != 1 or type(matching[0].get("id")) is not int:
-            rejection_reasons.append(f"run {run_id} attempt {attempt}: ambiguous RC proof artifact")
-            continue
-        artifact_id = matching[0]["id"]
         try:
+            if not matching:
+                raise IosCandidateProofError(f"missing {expected_artifact}")
+            if len(matching) != 1 or type(matching[0].get("id")) is not int:
+                raise IosCandidateProofError("ambiguous RC proof artifact")
+            artifact_id = matching[0]["id"]
             raw_zip = api.get_bytes(f"actions/artifacts/{artifact_id}/zip")
             proof_payload = _parse_proof_zip(raw_zip)
             verified = _validate_proof_payload(
@@ -2664,7 +2662,9 @@ def _verify_exact_rc_runs(
             )
         except Exception as exc:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: {exc}")
-            continue
+            # Only a confirmed prepare-only yield may be skipped over on push.
+            if event == "push":
+                break
     detail = ""
     if rejection_reasons:
         detail = f" (rejected: {'; '.join(rejection_reasons[:3])}); refusing ancestor fallback"
@@ -2684,7 +2684,11 @@ def _nearest_ancestor(
     cutoff = now_utc - timedelta(days=max_age_days)
     best: tuple[str, dict[str, Any], dict[str, Any]] | None = None
     best_rank: tuple[int, int] | None = None
-    for sha, by_id in history.items():
+    # One commit is the minimum strict distance. Visit groups by their
+    # highest possible tie-break ID, including when a newer run yielded.
+    for sha, by_id in sorted(history.items(), key=lambda item: max(item[1]), reverse=True):
+        if best_rank is not None and best_rank <= (1, -max(by_id)):
+            break
         for rid in sorted(by_id, reverse=True):
             run = by_id[rid]
             if not _green(run):
@@ -2908,12 +2912,11 @@ def prove_ios_candidate(
         if effective_now.tzinfo is None:
             raise IosCandidateProofError("now_utc must be timezone-aware")
         effective_now = effective_now.astimezone(timezone.utc)
-        # Reruns retain the original creation date. Widen negative evidence,
-        # not the independent seven-day limit for accepting a green proof.
-        window_days = max(max_ancestor_age_days, RERUNNABLE_WINDOW_DAYS) + 1
-        since = (effective_now - timedelta(days=window_days)).date()
-        # Keep independent search budgets; neither event can crowd out the other.
+        # Only dispatches can be rerun from a different workflow head. For
+        # pushes the inclusive, all-age head checks cover negative evidence.
         for event in sorted(AUTHORIZED_RC_EVENTS):
+            days = max_ancestor_age_days if event == "push" else RERUNNABLE_WINDOW_DAYS
+            since = (effective_now - timedelta(days=days + 1)).date()
             _collect_rc_runs(api, history, branch=MASTER_BRANCH, event=event, created=f">={since.isoformat()}")
         if source_sha not in history:
             return _prove_ios_ancestor(

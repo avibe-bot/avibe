@@ -1794,6 +1794,9 @@ def _build_rc_ledger_snapshot(
                 exclude_run_id=run_id,
                 exclude_run_attempt=effective_attempt,
                 current_source_sha=ident['source_sha'],
+                # Recurrence needs one predecessor. Keep a short job summary;
+                # the standalone ledger reader can request a longer history.
+                limit=10,
             )
         except Exception as exc:
             history_error = f'could not read prior RC ledger history: {exc}'

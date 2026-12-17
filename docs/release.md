@@ -65,9 +65,10 @@ Require **both**:
    The checker searches all ages and statuses for the source head and, before
    reuse, every head through the proof commit, including both endpoints. It
    also checks the latest 200 master dispatches by evaluated title. For reuse it
-   additionally checks pushes and dispatches separately on `master` since UTC
-   midnight 31 days ago,
-   covering the 30-day GitHub Actions rerun window plus a one-day buffer. A
+   additionally checks master dispatches since UTC midnight 31 days ago
+   (the 30-day rerun window plus one day). Pushes cannot target another
+   head, so discovery scans only the proof age limit plus one day (8 days
+   by default). The all-age checks for every head still apply. A
    truncated window or head search fails closed. Older, no longer rerunnable
    dispatches on other heads can fall outside these searches; require an exact
    proof if such a run is in question. The checker re-reads the selected run
@@ -263,8 +264,9 @@ Manual `ios-gate-rc-<sha>` and `ios-gate-drill-<sha>` dispatches keep their
 own groups, never cancel in-progress runs, and never yield.
 
 Before allocating a Mac, Linux `prepare` checks for queued or in-progress
-`ios-gate.yml` dispatches and `desktop-release.yml`, `release_ai.yml` or
-`publish.yml` runs. If any are active or the queue check fails, the push
+`ios-gate.yml` dispatches and `desktop-release.yml`, `release_ai.yml`,
+`publish.yml` or `ios-testflight.yml` runs. If any are active or the queue
+check fails, the push
 logs why it yielded and skips the build, all shards and verdict. This check
 is a snapshot, not preemption of work already running when a release starts.
 
@@ -272,6 +274,8 @@ A green workflow badge alone is not proof. A yielded push produces no proof
 and cannot displace a valid manual proof on the same SHA. A push must bind
 `head_sha == workflow_sha == proof_sha` and pass the same four-shard verdict
 and schema-v2 evidence checks for exact or opted-in ancestor verification.
+A newer push with broken evidence blocks an older exact proof; only a
+confirmed prepare-only yield can be ignored.
 Unfinished, failed, timed-out and cancelled warm-ups count as non-green RC
 runs, including coalesced cancellations. Dispatch a fresh exact gate if
 needed; earlier failures remain visible after a passing dispatch.

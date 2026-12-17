@@ -54,6 +54,7 @@ class FakeLedgerApi:
         runs_by_id: dict[int, dict] | None = None,
         jobs: dict[tuple[int, int], list[dict]] | None = None,
     ):
+        self.calls: list[str] = []
         self.runs = runs
         self.artifacts = artifacts
         self.zips = zips
@@ -64,11 +65,14 @@ class FakeLedgerApi:
             self.runs_by_id.setdefault(r["id"], r)
 
     def get(self, path: str, *, query: dict | None = None):
+        self.calls.append(path)
         if path == "actions/workflows/ios-gate.yml/runs":
             if self.fail_runs:
                 raise RuntimeError("HTTP 503")
             rows = [r for r in self.runs if not (query or {}).get("event") or r["event"] == query["event"]]
-            return {"total_count": len(rows), "workflow_runs": rows}
+            page_size = query["per_page"]
+            start = (query["page"] - 1) * page_size
+            return {"total_count": len(rows), "workflow_runs": rows[start:start + page_size]}
         if path.startswith("actions/runs/") and path.endswith("/artifacts"):
             run_id = int(path.split("/")[2])
             arts = self.artifacts.get(run_id, [])
@@ -86,6 +90,7 @@ class FakeLedgerApi:
         raise AssertionError(f"Unexpected GET {path}")
 
     def get_bytes(self, path: str, *, query: dict | None = None) -> bytes:
+        self.calls.append(path)
         art_id = int(path.split("/")[2])
         return self.zips[art_id]
 
@@ -104,6 +109,60 @@ def _run(run_id: int, sha: str, *, attempt: int = 1, conclusion: str = "success"
         "created_at": at,
         "updated_at": at,
     }
+
+
+@pytest.mark.parametrize("yielded", [False, True])
+def test_push_burst_preserves_dispatch_and_bounds_yield_inspection(yielded: bool) -> None:
+    sha = "a" * 40
+    burst = [
+        {**_run(i, f"{i:040x}", conclusion="success" if yielded else "cancelled"), "event": "push"}
+        for i in range(350, 100, -1)
+    ]
+    api = FakeLedgerApi(
+        runs=[*burst, _run(100, sha, at="2026-12-02T08:00:00Z")],
+        artifacts={100: [{"id": 500, "name": "ios-gate-rc-proof-1"}]},
+        zips={500: _proof_zip(sha, 100, 1, METHOD_A)},
+        jobs={(run["id"], 1): [
+            {"name": name, "status": "completed", "conclusion": "success" if name == "prepare" else "skipped"}
+            for name in ("prepare", "gate-build", "gate-shard", "ios-gate-verdict")
+        ] for run in burst if yielded},
+    )
+    candidates, err = ledger.collect_distinct_candidates(api, limit=1)
+    assert [c["source_sha"] for c in candidates] == [sha]
+    assert candidates[0]["retried_methods"] == [METHOD_A]
+    assert err and "push" in err and "truncated" in err
+    assert len([p for p in api.calls if p.startswith("actions/runs/")]) <= (33 if yielded else 1)
+    assert ledger.evaluate_recurrence(candidates, current_sha="b" * 40, current_retried_method=METHOD_B,
+                                      history_error=err)["recurrence_status"] == "unknown_prior_history_missing"
+
+
+def test_ledger_stops_at_latest_distinct_candidates_but_retains_current_sha_and_all_their_retries() -> None:
+    # A later yield on an old dispatch must not move that candidate to the front.
+    a, b, current = "a" * 40, "b" * 40, "c" * 40
+    runs = [
+        {**_run(400, "d" * 40), "event": "push"},
+        {**_run(300, b), "event": "push"}, _run(250, a), _run(200, a),
+        *[_run(i, f"{i:040x}") for i in range(180, 100, -1)],
+        _run(50, "d" * 40), _run(25, current),
+    ]
+    api = FakeLedgerApi(
+        runs=runs,
+        artifacts={r["id"]: [{"id": r["id"], "name": "ios-gate-rc-proof-1"}] for r in runs[1:]},
+        zips={i: _proof_zip(sha, i, 1, retry) for i, sha, retry in [
+            (25, current, METHOD_B), (50, "d" * 40, None), (200, a, METHOD_A), (250, a, None), (300, b, METHOD_A),
+        ]},
+        jobs={(400, 1): [
+            {"name": name, "status": "completed", "conclusion": "success" if name == "prepare" else "skipped"}
+            for name in ("prepare", "gate-build", "gate-shard", "ios-gate-verdict")
+        ]},
+    )
+    candidates, err = ledger.collect_distinct_candidates(api, current_source_sha=current, limit=2)
+    assert err is None
+    assert [c["source_sha"] for c in candidates] == [current, a, b]
+    assert candidates[1]["retried_methods"] == [METHOD_A]
+    assert candidates[0]["retried_methods"] == [METHOD_B]
+    assert len([p for p in api.calls if p.startswith("actions/runs/")]) == 7
+    assert len([p for p in api.calls if p.endswith("/zip")]) == 5
 
 
 def test_same_candidate_sha_across_attempts_and_redispaches_never_counts_as_two_candidates() -> None:

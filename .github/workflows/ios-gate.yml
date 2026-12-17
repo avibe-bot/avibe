@@ -206,9 +206,9 @@ jobs:
 
           should_run = True
           if event == "push":
-              workflows = ("ios-gate.yml", "desktop-release.yml", "release_ai.yml", "publish.yml")
+              workflows = ("ios-gate.yml", "desktop-release.yml", "release_ai.yml", "publish.yml", "ios-testflight.yml")
               try:
-                  with ThreadPoolExecutor(max_workers=4) as pool:
+                  with ThreadPoolExecutor(max_workers=len(workflows)) as pool:
                       reason = next(filter(None, pool.map(release_activity, workflows)), None)
               except Exception as exc:
                   reason = f"cannot confirm release queue is clear ({type(exc).__name__})"

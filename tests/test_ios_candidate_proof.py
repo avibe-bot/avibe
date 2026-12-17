@@ -2128,6 +2128,34 @@ def test_push_certifies_only_its_master_head_with_v2_evidence(ancestor: bool) ->
         prove(_make_ancestor_api(run_kwargs={**kwargs, "schema_version": 1}))
 
 
+@pytest.mark.parametrize("fault", ["ambiguous", "corrupt", "schema-v1", "verdict-skipped", "missing-evidence", "drill"])
+def test_broken_push_cannot_fall_back_to_older_manual_proof(fault: str) -> None:
+    api = _make_ancestor_api(run_kwargs={"proof_sha": SOURCE_SHA})
+    assert ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA).run_id == 800
+    push, artifacts, jobs, zips = _v2_clean_ancestor_run(
+        run_id=801, event="push", proof_sha=SOURCE_SHA, workflow_sha=SOURCE_SHA,
+        schema_version=1 if fault == "schema-v1" else 2,
+    )
+    if fault == "ambiguous":
+        artifacts.append({"id": 999, "name": "ios-gate-rc-proof-1"})
+    elif fault == "corrupt":
+        zips[80102] = b"broken zip"
+    elif fault == "verdict-skipped":
+        jobs[801, 1][-1]["conclusion"] = "skipped"
+    elif fault == "missing-evidence":
+        artifacts.pop()
+    elif fault == "drill":
+        artifacts.append({"id": 999, "name": "ios-gate-drill-proof-1"})
+    api.ios_runs.insert(0, push)
+    api.ios_artifacts[801] = artifacts
+    api.ios_jobs.update(jobs)
+    api.artifact_bytes.update(zips)
+    api.recorded_queries.clear()
+    with pytest.raises(ios_proof.IosCandidateProofError, match="rejected: run 801"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True)
+    assert not any(path == "actions/runs/800/artifacts" for path, _ in api.recorded_queries)
+
+
 @pytest.mark.parametrize("run_id", [799, 801])
 @pytest.mark.parametrize("ancestor", [False, True])
 def test_prepare_only_push_never_certifies_or_displaces_manual_proof(run_id: int, ancestor: bool) -> None:
@@ -2200,12 +2228,34 @@ def test_ancestor_range_is_bounded_and_every_commit_checked_without_age_or_statu
     assert all("status" not in q and "created" not in q for q in queries if "head_sha" in q)
     assert all("status" not in q for q in queries)
     assert {(q["event"], q["created"]) for q in queries if "created" in q} == {
-        ("workflow_dispatch", ">=2026-11-15"), ("push", ">=2026-11-15"),
+        ("workflow_dispatch", ">=2026-11-15"), ("push", ">=2026-12-08"),
     }
 
     api = _make_ancestor_api(commits=[{"sha": sha} for sha in [MID_SHA, *shas]])
     with pytest.raises(ios_proof.IosCandidateProofError, match="ahead_by=51"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+def test_short_push_window_still_finds_old_reruns_and_stops_at_unbeatable_parent() -> None:
+    # Once a distance-one proof wins, older run IDs cannot beat it even on a tie.
+    older, *_ = _v2_clean_ancestor_run(run_id=700, event="push", proof_sha=ANCESTOR_OLDER_SHA,
+                                       workflow_sha=ANCESTOR_OLDER_SHA)
+    api = _make_ancestor_api(commits=[{"sha": SOURCE_SHA}], extra_runs=[older])
+    kwargs = dict(repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC, max_ancestor_age_days=2)
+    proof = ios_proof.prove_ios_candidate(api, **kwargs)
+    assert proof.run_id == 800
+    assert {q["event"]: q["created"] for _, q in api.recorded_queries if q and "created" in q} == {
+        "push": ">=2026-12-13", "workflow_dispatch": ">=2026-11-15",
+    }
+    assert [path for path, _ in api.recorded_queries if path.endswith(f"...{SOURCE_SHA}")] == [
+        f"compare/{ANCESTOR_SHA}...{SOURCE_SHA}"
+    ]
+    old_rerun = _rc_run(750, event="push", head_sha=ANCESTOR_SHA, attempt=2, status="in_progress", conclusion=None,
+                        display_title=ios_proof.expected_rc_run_name(ANCESTOR_SHA))
+    old_rerun["created_at"] = "2026-12-01T00:00:00Z"
+    api.ios_runs.append(old_rerun)
+    with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 750"):
+        ios_proof.prove_ios_candidate(api, **kwargs)
 
 
 def test_exact_sha_proof_always_takes_priority_over_ancestor_and_allow_ancestor_false_refuses() -> None:

@@ -56,7 +56,8 @@ LEDGER_SCHEMA_VERSION = 1
 LEDGER_RETENTION_DAYS = 90
 IOS_LEAD_SESSION = "ses3eqbd6mtfe"
 MAX_LEDGER_CANDIDATES = 100
-MAX_RUNS_SCANNED = 200
+MAX_RUNS_SCANNED = 200  # Per event, not shared between dispatch and push.
+MAX_YIELDED_PUSHES = 16  # Bound empty artifact/job probes during a long release freeze.
 MAX_PROOF_ZIP_BYTES = 2 * 1024 * 1024
 READ_COMMAND = "python3 scripts/ios_rc_stall_ledger.py --repo avibe-bot/avibe"
 
@@ -94,7 +95,9 @@ def _extract_rc_sha(run: dict[str, Any], *, allow_in_progress: bool = False) -> 
     return match.group(1)
 
 
-def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -> list[dict[str, Any]]:
+def _paged(
+    api: Any, path: str, *, query: dict[str, str], page_size: int = 50, max_items: int = MAX_RUNS_SCANNED,
+) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     page = 1
     while True:
@@ -110,8 +113,8 @@ def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -
         for item in page_items:
             if isinstance(item, dict):
                 items.append(item)
-        if len(page_items) < page_size or len(items) >= MAX_RUNS_SCANNED:
-            return items[:MAX_RUNS_SCANNED]
+        if len(page_items) < page_size or len(items) >= max_items:
+            return items[:max_items]
         page += 1
 
 
@@ -491,6 +494,10 @@ def _candidate_entry_from_proofs(
     }
 
 
+def _run_order(run: dict[str, Any]) -> tuple[str, int, int]:
+    return str(run.get("updated_at") or run.get("created_at") or ""), run["id"], run.get("run_attempt") or 0
+
+
 def collect_distinct_candidates(
     api: Any,
     *,
@@ -501,7 +508,8 @@ def collect_distinct_candidates(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Read completed passing ``ios-gate.yml`` RC runs, deduplicated by distinct ``source_sha``.
 
-    Returns ``(chronological_entries, history_error)``. Multiple attempts or
+    Returns ``(chronological_entries, history_error)`` for up to ``limit``
+    distinct predecessors plus any history for ``current_source_sha``. Multiple attempts or
     multiple dispatches of the same ``source_sha`` collapse into ONE candidate
     entry whose ``retried_methods`` is the union across ALL passing runs and
     passing attempts for that SHA. A later clean green pass on the same SHA
@@ -514,12 +522,19 @@ def collect_distinct_candidates(
     queried directly via ``actions/runs/{exclude_run_id}/artifacts``.
     """
     workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
+    limit = max(1, min(limit, MAX_LEDGER_CANDIDATES))
+    runs = []
+    truncated = {}
     try:
-        runs = _paged(
-            api,
-            workflow_runs_path,
-            query={"branch": MASTER_BRANCH, "status": "completed"},
-        )
+        for event in ("workflow_dispatch", "push"):
+            rows = _paged(
+                api, workflow_runs_path,
+                query={"branch": MASTER_BRANCH, "status": "completed", "event": event},
+                page_size=100, max_items=MAX_RUNS_SCANNED + 1,
+            )
+            if len(rows) > MAX_RUNS_SCANNED:
+                truncated[event] = _run_order(rows[MAX_RUNS_SCANNED])
+            runs.extend(rows[:MAX_RUNS_SCANNED])
     except Exception as exc:
         return [], f"failed to query {IOS_GATE_WORKFLOW} run history: {exc}"
 
@@ -589,8 +604,29 @@ def collect_distinct_candidates(
     for err_sha in active_run_fetch_errors:
         grouped.setdefault(err_sha, [])
 
+    # Inspect the current SHA even if its prior attempts predate the rolling
+    # window. All runs for one SHA stay together so a clean redispatch cannot
+    # erase a retry. A group's newest run is only an upper bound: a yield or
+    # cancellation can leave a much older passing run as the actual candidate.
+    current_sha = current_source_sha.lower() if isinstance(current_source_sha, str) else None
+    current_entry = None
     entries: list[dict[str, Any]] = []
-    for source_sha, sha_runs in grouped.items():
+    yielded = 0
+    history_error = None
+    for sha_runs in grouped.values():
+        sha_runs.sort(key=_run_order)
+
+    def newest(sha: str) -> tuple[str, int, int]:
+        return _run_order(grouped[sha][-1]) if grouped[sha] else ("", 0, 0)
+
+    def entry_order(entry: dict[str, Any]) -> tuple[str, int, int]:
+        return entry["completed_at"], entry["latest_run_id"], entry["latest_run_attempt"]
+
+    for source_sha in sorted(grouped, key=lambda sha: (sha == current_sha, newest(sha)), reverse=True):
+        if len(entries) >= limit and newest(source_sha) <= entry_order(entries[0]):
+            break
+        sha_runs = grouped[source_sha]
+        is_current_sha = source_sha == current_sha
         passing = [
             r for r in sha_runs
             if r.get("conclusion") == "success"
@@ -622,13 +658,13 @@ def collect_distinct_candidates(
             and not r.get("_live_in_progress_rerun")
             and not (exclude_run_id is not None and r.get("id") == exclude_run_id)
         ]
-        is_current_sha = (
-            isinstance(current_source_sha, str) and current_source_sha.lower() == source_sha
-        )
         if not passing and not earlier_attempt_runs and not fetch_errors and not (is_current_sha and completed_red_runs):
             continue
-
-        passing.sort(key=lambda r: (str(r.get("created_at") or ""), r["id"], r["run_attempt"]))
+        if yielded >= MAX_YIELDED_PUSHES and not is_current_sha and all(r["event"] == "push" for r in sha_runs):
+            # The remaining successes could be real. Keep reading the separate
+            # dispatch history, but never call an uninspected gap clean.
+            history_error = "push history truncated at the prepare-only yield probe limit"
+            continue
         all_proofs: list[tuple[int, int, dict[str, Any]]] = []
         all_errors: list[str] = list(fetch_errors)
 
@@ -641,6 +677,7 @@ def collect_distinct_candidates(
                 exclude_attempt=(exclude_run_attempt if exclude_run_id == r["id"] else None),
             )
             if not r_proofs and not r_errors:  # Confirmed prepare-only yield, not a candidate.
+                yielded += 1
                 passing.remove(r)
                 sha_runs.remove(r)
                 continue
@@ -706,23 +743,35 @@ def collect_distinct_candidates(
             for r in sorted(sha_runs, key=lambda r: (str(r.get("created_at") or ""), r["id"], r.get("run_attempt", 0)))
             if not r.get("_live_in_progress_rerun")
         ]
-        entries.append(
-            _candidate_entry_from_proofs(
-                source_sha=source_sha,
-                run_id=latest["id"],
-                run_attempt=int(latest.get("run_attempt") or 1),
-                workflow_sha=str(latest.get("head_sha") or "").lower(),
-                completed_at=str(latest.get("updated_at") or latest.get("created_at") or ""),
-                proofs=all_proofs,
-                proof_errors=all_errors,
-                observed_runs=observed,
-                extra_red_run_retries=extra_red_retries,
-                extra_unattributed=extra_unattributed,
-            )
+        entry = _candidate_entry_from_proofs(
+            source_sha=source_sha,
+            run_id=latest["id"],
+            run_attempt=int(latest.get("run_attempt") or 1),
+            workflow_sha=str(latest.get("head_sha") or "").lower(),
+            completed_at=str(latest.get("updated_at") or latest.get("created_at") or ""),
+            proofs=all_proofs,
+            proof_errors=all_errors,
+            observed_runs=observed,
+            extra_red_run_retries=extra_red_retries,
+            extra_unattributed=extra_unattributed,
         )
+        if is_current_sha:
+            current_entry = entry
+        else:
+            entries.append(entry)
+            entries.sort(key=entry_order)
+            entries = entries[-limit:]
 
-    entries.sort(key=lambda e: (e["completed_at"], e["latest_run_id"], e["latest_run_attempt"], e["source_sha"]))
-    return entries[-limit:], None
+    # A full dispatch window alone cannot prove continuity if the push scan
+    # stopped at a newer run (and vice versa).
+    for event, omitted in truncated.items():
+        if len(entries) < limit or omitted >= entry_order(entries[0]):
+            history_error = f"{event} history truncated within the requested candidate window"
+            break
+    if current_entry is not None:
+        entries.append(current_entry)
+        entries.sort(key=entry_order)
+    return entries, history_error
 
 
 def evaluate_recurrence(
