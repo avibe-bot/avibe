@@ -1,11 +1,12 @@
 import { AccountClient, ExpiredAccountError, type AccountConfig, type AccountSession, type DirectoryEntry } from './account';
 import { BrowserGroup } from './browser-group';
 import { BrowserChannel } from './channel';
-import { base64url, decodeBase64url, utf8 } from './encoding';
+import { base64url, decodeBase64url } from './encoding';
 import { asInteger, asString, currentLocalCandidate, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
 import { isPending, sameOffer, type Active, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from './popup-state';
 import { ChannelError, type Frame } from './secure-frame';
 import { snapshotPage } from './snapshot';
+import { encodeProtectedFrame, maxProtectedFrameBytes } from './protected-frame';
 
 interface Secret { bindingId: string; credential: string }
 interface SavedAccount {
@@ -461,7 +462,9 @@ export class LinkController {
     try {
       const original = await chrome.tabs.get(hold.tab.id);
       if (original.groupId !== hold.groupId || original.url !== hold.tab.url || original.pendingUrl) throw new Error('Tab changed');
-      const [result] = await chrome.scripting.executeScript({ target: { tabId: hold.tab.id }, func: snapshotPage });
+      const [result] = await chrome.scripting.executeScript({
+        target: { tabId: hold.tab.id }, func: snapshotPage, args: [maxProtectedFrameBytes],
+      });
       const current = await chrome.tabs.get(hold.tab.id);
       if (!result?.result || result.result.url !== hold.tab.url || current.groupId !== hold.groupId || current.url !== hold.tab.url || current.pendingUrl) {
         throw new Error('Tab changed');
@@ -471,7 +474,7 @@ export class LinkController {
       const read = result.result.result;
       if (read.code !== 'ok') { channel.send({ ...reply, code: read.code }); return; }
       const payload = { ...reply, code: 'ok', snapshot: read.text };
-      channel.send(utf8.encode(JSON.stringify(payload)).length <= 65_519 ? payload : { ...reply, code: 'result_too_large' });
+      channel.send(encodeProtectedFrame(payload) ? payload : { ...reply, code: 'result_too_large' });
     } catch { channel.send({ ...reply, code: 'target_changed' }); }
   }
 }

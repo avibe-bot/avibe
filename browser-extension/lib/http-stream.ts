@@ -5,7 +5,8 @@ export const connectionPath = '/api/device/v1/browser/connection';
 export const maxMessageBytes = 65_535;
 const binary = 'application/octet-stream';
 const streamHeader = 'X-Avibe-Stream';
-const options = { credentials: 'omit', redirect: 'error', cache: 'no-store', mode: 'cors' } as const;
+const preamble = Uint8Array.of(0x41, 0x56, 0x42, 0x32); // AVB2
+const options = { credentials: 'omit', redirect: 'error', mode: 'cors' } as const;
 
 export class TransportUnavailable extends Error {}
 export class InvalidTransportResponse extends Error {}
@@ -32,7 +33,7 @@ export class HttpStream {
     const deadline = setTimeout(() => abort.abort(), 5_000);
     try {
       const streamSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-      const response = await fetcher(url, { ...options, signal: streamSignal }).catch(() => {
+      const response = await fetcher(url, { ...options, cache: 'no-store', signal: streamSignal }).catch(() => {
         throw new TransportUnavailable('Stream unavailable');
       });
       if (response.status === 404 || response.status === 503) throw new TransportUnavailable('Endpoint unavailable');
@@ -41,7 +42,25 @@ export class HttpStream {
           !response.body || !token || decodeBase64url(token).length !== 16) {
         throw new InvalidTransportResponse('Invalid stream response');
       }
-      return new HttpStream(url, token, response.body.getReader(), abort);
+      const reader = response.body.getReader();
+      const stream = new HttpStream(url, token, reader, abort);
+      const cancelRead = () => { void reader.cancel().catch(() => {}); };
+      streamSignal.addEventListener('abort', cancelRead, { once: true });
+      try {
+        if (streamSignal.aborted) throw new TransportUnavailable('Stream unavailable');
+        const prefix = await stream.readBytes(preamble.length, true);
+        if (streamSignal.aborted) throw new TransportUnavailable('Stream unavailable');
+        if (!prefix.every((byte, index) => byte === preamble[index])) {
+          throw new InvalidTransportResponse('Invalid downstream preamble');
+        }
+        return stream;
+      } catch (error) {
+        cancelRead();
+        if (streamSignal.aborted) throw new TransportUnavailable('Stream unavailable');
+        throw error;
+      } finally {
+        streamSignal.removeEventListener('abort', cancelRead);
+      }
     } catch (error) {
       abort.abort();
       throw error;
@@ -57,6 +76,8 @@ export class HttpStream {
     }
     this.posting = true;
     try {
+      // Chromium bypasses its CORS preflight cache for fetch's no-store mode.
+      // The server sends Cache-Control: no-store on the upload response.
       const response = await fetcher(this.url, { ...options, method: 'POST', body: new Uint8Array(packet),
         signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(5_000), ...(signal ? [signal] : [])]),
         headers: { [streamHeader]: this.token, 'Content-Type': binary } }).catch(() => {
@@ -83,14 +104,14 @@ export class HttpStream {
     }
   }
 
-  private async readBytes(length: number, frameStarted = false) {
+  private async readBytes(length: number, requireBytes = false) {
     const bytes = new Uint8Array(length);
     let written = 0;
     while (written < length) {
       if (this.offset === this.chunk.length) {
         const next = await this.reader.read().catch(() => { throw new TransportUnavailable('Stream read unavailable'); });
         if (next.done) {
-          if (frameStarted || written !== 0) throw new InvalidTransportResponse('Truncated downstream frame');
+          if (requireBytes || written !== 0) throw new InvalidTransportResponse('Truncated downstream data');
           throw new TransportUnavailable('Stream ended');
         }
         this.chunk = next.value;

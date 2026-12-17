@@ -31,7 +31,7 @@ from vibe.remote_access import accepted_link_account_context
 REQUEST_TTL = 5 * 60
 ACCOUNT_RECHECK_LEAD = 6
 ACCOUNT_REFRESH_TIMEOUT = 5.0
-SNAPSHOT_TIMEOUT = 10.0
+SNAPSHOT_TIMEOUT = 18.0
 logger = logging.getLogger(__name__)
 
 
