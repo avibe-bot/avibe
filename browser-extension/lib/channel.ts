@@ -16,7 +16,7 @@ async function ensureOffscreen() {
   await creating;
 }
 
-type Waiter = { expected: string; resolve(frame: Frame): void; reject(error: ChannelError): void };
+type Waiter = { matches(frame: Frame): boolean; resolve(frame: Frame): void; reject(error: ChannelError): void };
 
 export class BrowserChannel {
   private pending?: Waiter;
@@ -107,7 +107,13 @@ export class BrowserChannel {
     try {
       const frame = await new Promise<Frame>((resolve, reject) => {
         timeout = setTimeout(() => this.close(), timeoutMs);
-        this.pending = { expected, resolve, reject };
+        this.pending = { matches: (frame) => {
+          if (frame.type !== expected) return false;
+          // An unrelated terminal notification can arrive during take-back.
+          // An empty hold.ended is still the acknowledgement for an unknown hold.
+          if (request.type !== 'hold.take_back' || (frame.hold_id === undefined && frame.request_id === undefined)) return true;
+          return request.hold_id !== undefined ? frame.hold_id === request.hold_id : frame.request_id === request.request_id;
+        }, resolve, reject };
         this.send(request);
       });
       if (frame.type !== expected) throw new ChannelError('unexpected_frame');
@@ -140,7 +146,7 @@ export class BrowserChannel {
     else {
       const { frame } = event;
       if (this.pending && frame.type === 'error' && typeof frame.code === 'string') this.pending.reject(new ChannelError(frame.code));
-      else if (this.pending?.expected === frame.type) this.pending.resolve(frame);
+      else if (this.pending?.matches(frame)) this.pending.resolve(frame);
       else if (this.receive) this.receive(frame);
       else if (this.buffered.length < 8) this.buffered.push(frame);
       else this.close('receive_queue_full');

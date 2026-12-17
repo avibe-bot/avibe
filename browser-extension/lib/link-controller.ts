@@ -586,7 +586,11 @@ export class LinkController {
       case 'hold.recovery':
         await this.handleRecovery(pin, channel, frame);
         break;
-      case 'hold.ended': if (ownsHold) await this.takeBack('instance-ended', false); break;
+      case 'hold.ended':
+        if (ownsHold || (this.pending?.offer.instanceId === pin.id && this.pending.offer.requestId === frame.request_id)) {
+          await this.takeBack('instance-ended', false);
+        }
+        break;
       case 'hold.waiting_for_user': case 'hold.resumed':
         if (ownsHold) { active.waiting = frame.type === 'hold.waiting_for_user'; await this.persistHandover(); }
         break;

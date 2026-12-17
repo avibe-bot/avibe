@@ -1489,7 +1489,8 @@ def test_snapshot_pending_read_ends_with_its_hold_or_deadline(account_socket, mo
         read = client.receive()
         if end == "take-back":
             client.send({"type": "hold.take_back", "hold_id": hold_id, "reason": "taken_back"})
-            assert client.receive() == {"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
+            grant = browser_channel._read_grant(hold_id=hold_id)
+            assert client.receive() == _ended_frame(grant, "taken_back")
         elif end == "turn-finish":
             state.client.portal.call(state.service.finish_turn, caller)
         elif end == "disconnect":
@@ -2393,6 +2394,255 @@ def _handover_query_plans():
                     assert "ended_reason=?" in detail, (statement, detail)
 
 
+def _active_watch_successor(state, caller, hold_id):
+    from storage.models import run_definitions
+
+    _accept_reply(caller, caller.turn_id)
+    armed = "2026-12-17T00:00:00+00:00"
+    with settings_writer() as db:
+        db.execute(run_definitions.insert().values(
+            id="terminal-watch", definition_type="watch", enabled=True, session_policy="existing",
+            session_id=caller.session_id, created_at=armed, updated_at=armed, last_started_at=armed,
+            metadata_json=json.dumps({"resource_user_context": caller.resource_user_context}),
+        ))
+    state.client.portal.call(state.service.register_continuation, caller, hold_id, "terminal-watch")
+    with settings_writer() as db:
+        assert message_deliveries.terminalize_turn(
+            db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
+        )["changed"]
+    state.client.portal.call(state.service.finish_turn, caller)
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+
+
+def _project_for_test(state, connection):
+    async def project():
+        async with state.service._lock:
+            await state.service._project_ended(connection)
+
+    state.client.portal.call(project)
+
+
+def _no_background_tick(monkeypatch):
+    async def until_detach(self, connection):
+        await connection.closed.wait()
+
+    monkeypatch.setattr(browser_channel.BrowserChannel, "supervise_account", until_detach)
+
+
+def _ended_frame(grant, reason="round_finished"):
+    return {"type": "hold.ended", "hold_id": grant["id"], "request_id": grant["request_id"], "reason": reason}
+
+
+@pytest.mark.parametrize("trigger", ["supervision", "next-offer"])
+def test_live_browser_converges_after_watch_disables(account_socket, monkeypatch, trigger):
+    from config.paths import get_sqlite_state_path
+    from storage.background import SQLiteBackgroundTaskStore
+
+    state = account_socket
+    if trigger == "next-offer":
+        _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        grant = browser_channel._read_grant(hold_id=hold_id)
+        connection, = state.service._by_device.values()
+        _active_watch_successor(state, caller, hold_id)
+        assert SQLiteBackgroundTaskStore(get_sqlite_state_path()).set_definition_enabled("terminal-watch", False)
+        if trigger == "supervision":
+            state.client.portal.call(connection.account_changed.set)
+            assert peer.receive() == _ended_frame(grant)
+            assert all(getattr(connection, field) is None for field in browser_channel._ACCOUNT_HOLD_FIELDS)
+            state.client.portal.call(connection.account_changed.set)
+            peer.send({"type": "ping", "seq": 1})
+            assert peer.receive() == {"type": "pong", "seq": 1}
+        else:
+            next_caller = replace(caller, turn_id="next-turn")
+            state.client.portal.call(_start_snapshot_turn, state, next_caller)
+            offer = _request_handover(state, next_caller)
+            assert peer.receive() == _ended_frame(grant)
+            frame = peer.receive()
+            assert frame["type"] == "handover.offer" and frame["request_id"] == offer["request_id"]
+            accepted = _click_offer(peer, frame)
+            assert accepted["code"] == "accepted" and accepted["hold_id"] != hold_id
+            assert state.service._by_device[connection.admission.link.device_id] is connection
+
+
+@pytest.mark.parametrize("blocked", ["watch", "waiting", "paused", "read-error", "missing", "closed-during-read"])
+def test_grant_projection_preserves_unconfirmed_or_disconnected_ends(account_socket, monkeypatch, blocked):
+    from storage import browser_handover_grants as grants
+
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        connection, = state.service._by_device.values()
+        if blocked == "watch":
+            _active_watch_successor(state, caller, hold_id)
+        elif blocked == "waiting":
+            state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+            assert peer.receive()["type"] == "hold.waiting_for_user"
+            _advance_account_clock(monkeypatch, 8 * 3600)
+        elif blocked == "paused":
+            state.client.portal.call(setattr, connection, "authority_paused", True)
+        elif blocked != "missing":
+            with settings_writer() as db:
+                grants.end(db, grants.find(db, hold_id=hold_id), "round_finished", int(time.time()))
+        before = tuple(getattr(connection, field) for field in browser_channel._ACCOUNT_HOLD_FIELDS)
+        original = browser_channel._read_grants
+
+        def broken_read(ids):
+            if blocked == "read-error":
+                raise OSError("synthetic read failure")
+            if blocked == "missing":
+                return {}
+            if blocked == "closed-during-read":
+                state.client.portal.call(connection.closed.set)
+            return original(ids)
+
+        with monkeypatch.context() as patch:
+            if blocked in ("read-error", "missing", "closed-during-read"):
+                patch.setattr(browser_channel, "_read_grants", broken_read)
+            for _ in range(3):
+                _project_for_test(state, connection)
+        assert tuple(getattr(connection, field) for field in browser_channel._ACCOUNT_HOLD_FIELDS) == before
+        if blocked != "closed-during-read":
+            peer.send({"type": "ping", "seq": 1})
+            assert peer.receive() == {"type": "pong", "seq": 1}
+        if blocked in ("read-error", "paused"):
+            with settings_writer() as db:
+                row = grants.find(db, hold_id=hold_id)
+                if row["ended_reason"] is None:
+                    grants.end(db, row, "round_finished", int(time.time()))
+            _project_for_test(state, connection)
+            assert peer.receive() == _ended_frame(browser_channel._read_grant(hold_id=hold_id))
+
+
+def test_projector_uses_primary_keys_and_only_sees_committed_ends(account_socket, monkeypatch):
+    from config.paths import get_sqlite_state_path
+    from storage.background_definitions import _reconcile_browser_successors
+    from storage.db import create_sqlite_engine
+    from storage.models import run_definitions
+
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    writer = create_sqlite_engine(get_sqlite_state_path())
+    try:
+        with _connect_http(state) as stream:
+            peer = _NoiseClient(stream, state.key)
+            caller, hold_id = _activate_snapshot_hold(state, peer)
+            grant = browser_channel._read_grant(hold_id=hold_id)
+            connection, = state.service._by_device.values()
+            _active_watch_successor(state, caller, hold_id)
+
+            def disable(db):
+                db.execute(run_definitions.update().where(run_definitions.c.id == "terminal-watch").values(enabled=False))
+                _reconcile_browser_successors(db, "terminal-watch")
+
+            with writer.connect() as db:
+                disable(db)
+                _project_for_test(state, connection)
+                assert connection.verified_hold_id == hold_id
+                db.rollback()
+            _project_for_test(state, connection)
+            assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+            peer.send({"type": "ping", "seq": 1})
+            assert peer.receive() == {"type": "pong", "seq": 1}
+            with writer.begin() as db:
+                disable(db)
+            with _handover_query_plans() as plans:
+                _project_for_test(state, connection)
+            assert plans and all("browser_handover_grants" in line and "(id=?)" in line for line in plans)
+            assert peer.receive() == _ended_frame(grant)
+    finally:
+        writer.dispose()
+
+
+@pytest.mark.parametrize("entry", ["finish", "resume"])
+def test_committed_end_fast_paths_find_any_attachment_field(account_socket, monkeypatch, entry):
+    from storage import browser_handover_grants as grants
+
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        grant = browser_channel._read_grant(hold_id=hold_id)
+        connection, = state.service._by_device.values()
+        field = "verified_hold_id" if entry == "finish" else "retained_hold_id"
+        for other in browser_channel._ACCOUNT_HOLD_FIELDS:
+            if other != field:
+                state.client.portal.call(setattr, connection, other, None)
+        if entry == "finish":
+            state.client.portal.call(state.service.finish_turn, caller)
+        else:
+            from storage.models import run_definitions
+
+            _active_watch_successor(state, caller, hold_id)
+            with settings_writer() as db:
+                # The receiving Turn is the first reconciler to observe the ineligible Watch.
+                db.execute(run_definitions.update().where(run_definitions.c.id == "terminal-watch").values(enabled=False))
+                assert grants.find(db, hold_id=hold_id)["ended_reason"] is None
+            successor = replace(caller, turn_id="reply-turn")
+            reply_id = _accept_reply(successor, successor.turn_id)
+            state.client.portal.call(_start_snapshot_turn, state, successor)
+
+            async def resume():
+                await state.service.resume_reply(caller.session_id, successor.turn_id, role="steer", delivery_ids=(reply_id,))
+
+            state.client.portal.call(resume)
+        assert peer.receive() == _ended_frame(grant)
+        _project_for_test(state, connection)
+        peer.send({"type": "ping", "seq": 1})
+        assert peer.receive() == {"type": "pong", "seq": 1}
+
+
+def test_online_archive_notifies_the_original_connection_before_next_offer(account_socket, monkeypatch):
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        grant = browser_channel._read_grant(hold_id=hold_id)
+        connection, = state.service._by_device.values()
+        successor = replace(caller, session_id="another-session", turn_id="another-turn")
+        with settings_writer() as db:
+            workbench_sessions_service.archive_session(db, caller.session_id)
+            _create_session(db, successor.session_id)
+        state.client.portal.call(_start_snapshot_turn, state, successor)
+        request = _request_handover(state, successor)
+        assert peer.receive() == _ended_frame(grant)
+        offer = peer.receive()
+        assert offer["request_id"] == request["request_id"]
+        assert _click_offer(peer, offer)["code"] == "accepted"
+        assert state.service._by_device[connection.admission.link.device_id] is connection
+
+
+def test_late_end_keeps_the_new_hold_and_its_pending_snapshot(account_socket, monkeypatch):
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        grant = browser_channel._read_grant(hold_id=hold_id)
+        connection, = state.service._by_device.values()
+        state.client.portal.call(state.service.finish_turn, caller)
+        assert peer.receive() == _ended_frame(grant)
+        next_caller = replace(caller, turn_id="next-snapshot-turn")
+        state.client.portal.call(_start_snapshot_turn, state, next_caller)
+        _request_handover(state, next_caller)
+        new_hold = _click_offer(peer, peer.receive())["hold_id"]
+        assert _recover(peer, hold_id=new_hold)["code"] == "attached"
+        snapshot = state.client.portal.start_task_soon(_snapshot_call, state, next_caller, new_hold)
+        frame = peer.receive()
+        state.client.portal.call(setattr, connection, "predecessor_hold_id", hold_id)
+        _project_for_test(state, connection)
+        assert peer.receive() == _ended_frame(grant)
+        assert connection.recovered_hold_id == new_hold
+        peer.send(_snapshot_reply(frame, "ok", snapshot="Synthetic page"))
+        assert snapshot.result(timeout=3)["snapshot"] == "Synthetic page"
+
+
 def test_successor_reconciliation_seeks_only_the_affected_grants(account_socket):
     from config.paths import get_sqlite_state_path
     from storage.background import SQLiteBackgroundTaskStore
@@ -2819,8 +3069,10 @@ def test_offline_take_back_checks_a_promoted_handover_nonce(account_socket, nonc
         assert peer.receive() == {"type": "ready"}
         peer.send({"type": "hold.take_back", "hold_id": hold_id, "reason": "taken_back",
                    "consent_nonce": _RECOVERY_NONCE if nonce_matches else _encoded(bytes(32))})
-        assert peer.receive() == ({"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
-                                  if nonce_matches else {"type": "hold.ended"})
+        grant = browser_channel._read_grant(hold_id=hold_id)
+        assert peer.receive() == (_ended_frame(grant, "taken_back") if nonce_matches else {"type": "hold.ended"})
+        peer.send({"type": "ping", "seq": 1})
+        assert peer.receive() == {"type": "pong", "seq": 1}
         assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == ("taken_back" if nonce_matches else None)
 
 

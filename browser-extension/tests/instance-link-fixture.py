@@ -24,7 +24,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from config.v2_config import V2Config
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
-from storage import projects_service
+from storage import projects_service, workbench_sessions_service
 from storage.models import agent_sessions
 from tests.browser_recovery_process import RestartableBrowserController
 from tests.device_channel_fixture import accept_instance_account
@@ -79,6 +79,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     drop_replies = []
     dropped_replies = []
     dispatched_reads = []
+    handover_frames = []
     send_frame = ui_browser_account_channel._ProtectedStream.send
 
     async def send_with_fixture_cut(stream, frame):
@@ -90,6 +91,9 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         if kind == "browser.read":
             dispatched_reads.append((frame["hold_id"], frame["operation_id"]))
         await send_frame(stream, frame)
+        if kind in {"hold.ended", "handover.offer", "handover.result"}:
+            handover_frames.append({"stream": id(stream), "type": kind, "hold_id": frame.get("hold_id"),
+                                    "request_id": frame.get("request_id"), "code": frame.get("code")})
 
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
     assert browser_channel_identity.load_registered_browser_identity().public_key == encode(state.key)
@@ -178,6 +182,21 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
 
                         grant, = active_for_session(db, caller.session_id)
                     await state.service.take_back_from_chat(caller, grant["id"])
+                if action.get("archive_and_offer"):
+                    next_caller = _account_caller(state, "ses_extension_after_archive", "turn-after-archive")
+                    with settings_writer() as db:
+                        workbench_sessions_service.archive_session(db, "ses_extension_archive")
+                        _create_session(db, next_caller.session_id, title="Next synthetic page")
+                    state.live_turns.add((next_caller.session_id, next_caller.turn_id))
+                    device_id, = state.service._by_device
+                    return JSONResponse(await state.service.create(next_caller, device_id))
+                if action.get("create_archive_offer"):
+                    archive_caller = _account_caller(state, "ses_extension_archive", "turn-before-archive")
+                    with settings_writer() as db:
+                        _create_session(db, archive_caller.session_id, title="Synthetic page in a chat to archive")
+                    state.live_turns.add((archive_caller.session_id, archive_caller.turn_id))
+                    device_id, = state.service._by_device
+                    return JSONResponse(await state.service.create(archive_caller, device_id))
                 if action.get("create"):
                     device_id, = state.service._by_device
                     return JSONResponse(await state.service.create(caller, device_id))
@@ -217,6 +236,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     "ended": [row["ended_reason"] for row in rows if row["ended_reason"] is not None],
                     "requests": requests, "manifest_waiting": manifest_waiting,
                     "dropped_replies": dropped_replies, "dispatched_reads": dispatched_reads,
+                    "handover_frames": handover_frames,
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })
             if path == "/fixture/seed":

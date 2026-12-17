@@ -31,7 +31,7 @@ function mockChannel(name: string) {
     expected === 'link_challenge' ? { challenge: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' } : {}) };
 }
 
-function fixture() {
+function fixture(staged = false) {
   vi.resetAllMocks();
   account.assertion.mockResolvedValue('fixture-assertion');
   const old = mockChannel('old');
@@ -42,13 +42,14 @@ function fixture() {
   const credential = Buffer.alloc(32, 81).toString('base64url');
   const scope = { pin: original, accountId: session.account.id,
     credentialDigest: createHash('sha256').update(Buffer.from(credential, 'base64url')).digest('base64url') };
+  const consent = { scope, nonce: Buffer.alloc(32, 14).toString('base64url'), groupId: 4,
+    tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' } };
   const storage = {
     account: { session, links: { [id]: { bindingId: original.bindingId, credential } } as Record<string, unknown>,
       pins: { [id]: { pin: original, issued: 100, retired: [] } } as Record<string, KnownPin>,
       confirmed: true, expectsConsent: true },
-    hold: { handover: { scope, nonce: Buffer.alloc(32, 14).toString('base64url'),
-      active: { ...offer, holdId: 'old-hold', startedAt: 0 }, groupId: 4,
-      tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' }, waiting: false } } as unknown,
+    hold: (staged ? { pending: { ...consent, offer, clickedAt: Date.now() / 1000 } } :
+      { handover: { ...consent, active: { ...offer, holdId: 'old-hold', startedAt: 0 }, waiting: false } }) as unknown,
   };
   const serve = (pin: InstancePin, issued: number) => {
     account.directory.mockResolvedValue([{ id, origin, available: true, linkable: true, relationship: 'owner', name: offer.instanceName }]);
@@ -165,6 +166,44 @@ describe('instance identity confirmation through the background worker', () => {
       type: 'hold.recover', state: 'present', hold_id: 'new-hold',
     }));
     receive({ type: 'hold.recovery', code: 'attached', hold_id: 'new-hold', waiting_for_user: false });
+    expect(await worker.snapshot()).toMatchObject({ active: { holdId: 'new-hold' }, paused: false });
+    expect(f.old.close).not.toHaveBeenCalled();
+  });
+
+  it('ends a staged handover by exact request and lets the same channel accept the next offer', async () => {
+    const f = fixture(true);
+    // A different live instance cannot end the staged consent.
+    const otherPin = { ...original, id: 'another-instance' };
+    const other = mockChannel('other');
+    f.storage.account.links[otherPin.id] = f.storage.account.links[id];
+    channel.existing.mockResolvedValue([{ pin: original, channelId: f.old.id }, { pin: otherPin, channelId: other.id }]);
+    channel.adopt.mockImplementation((channelId) => channelId === other.id ? other : f.old);
+    account.directory.mockResolvedValue([original, otherPin].map(pin => ({ id: pin.id, origin, available: true,
+      linkable: true, relationship: 'owner', name: offer.instanceName })));
+    account.manifest.mockResolvedValue({ instances: new Map([[id, original], [otherPin.id, otherPin]]), issued: 101 });
+    const worker = f.boot();
+    expect((await worker.snapshot()).staged?.requestId).toBe(offer.requestId);
+    expect(f.old.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'hold.recover', request_id: offer.requestId }));
+    const receive = f.old.listen.mock.lastCall![0];
+    receive({ type: 'hold.recovery', code: 'pending', hold_id: 'old-hold' });
+    receive({ type: 'hold.ended', hold_id: 'old-hold', request_id: 'other-request', reason: 'round_finished' });
+    expect((await worker.snapshot()).staged?.requestId).toBe(offer.requestId);
+    other.listen.mock.lastCall![0]({ type: 'hold.ended', hold_id: 'old-hold', request_id: offer.requestId });
+    expect((await worker.snapshot()).staged?.requestId).toBe(offer.requestId);
+    receive({ type: 'hold.ended', hold_id: 'old-hold', request_id: offer.requestId, reason: 'round_finished' });
+    expect((await worker.snapshot()).staged).toBeUndefined();
+
+    receive({ type: 'handover.offer', request_id: 'new-request', target: 'target', instance_name: 'Fixture',
+      expires_at: Math.floor(offer.expiresAt) });
+    const nextOffer = (await worker.snapshot()).offers[0]!;
+    await worker.send({ type: 'decide', offer: nextOffer, windowId: 1,
+      tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' } });
+    expect(f.old.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'handover.click', request_id: 'new-request', decision: 'accept',
+    }));
+    receive({ type: 'handover.result', code: 'accepted', request_id: 'new-request', hold_id: 'new-hold' });
+    receive({ type: 'hold.recovery', code: 'attached', hold_id: 'new-hold', waiting_for_user: false });
+    receive({ type: 'hold.ended', hold_id: 'old-hold', request_id: offer.requestId, reason: 'round_finished' });
     expect(await worker.snapshot()).toMatchObject({ active: { holdId: 'new-hold' }, paused: false });
     expect(f.old.close).not.toHaveBeenCalled();
   });

@@ -107,6 +107,9 @@ class Connection:
     retained_hold_id: str | None = None
 
 
+_ACCOUNT_HOLD_FIELDS = ("predecessor_hold_id", "retained_hold_id", "verified_hold_id", "recovered_hold_id")
+
+
 class BrowserChannel:
     def __init__(self, receiving_turn_live: Callable[[str, str], bool]):
         self._receiving_turn_live = receiving_turn_live
@@ -137,8 +140,12 @@ class BrowserChannel:
             return ticket
 
     async def supervise_account(self, connection: Connection) -> None:
-        while self._account_connection_live(connection) and (grant := connection.admission.account) is not None:
+        while self._account_connection_live(connection):
             connection.account_changed.clear()
+            async with self._lock:
+                await self._project_ended(connection)
+                if not self._account_connection_live(connection) or (grant := connection.admission.account) is None:
+                    return
             due = grant.checked_at + _account_recheck_interval(connection)
             if connection.authority_paused:
                 due = time.monotonic() + ACCOUNT_RETRY_DELAY
@@ -246,12 +253,14 @@ class BrowserChannel:
             if connection.authority_paused:
                 connection.authority_paused = False
                 if hold_id := connection.verified_hold_id:
-                    row = await asyncio.to_thread(_read_grant, hold_id=hold_id)
-                    if row is None or row["ended_reason"] or not _match_grant(row, connection.admission):
-                        self._send_recovery(connection, "ended", hold_id, row)
-                        connection.retained_hold_id = connection.verified_hold_id = None
-                    elif row["wait_started_at"] is not None or self._receiving_turn_live(
-                        row["session_id"], row["owner_turn_id"],
+                    rows = await self._read_attached_grants(connection, {hold_id})
+                    row = rows.get(hold_id)
+                    if row is not None and row["ended_reason"]:
+                        self._clear_ended_grant(connection, row)
+                    elif row is not None and _match_grant(row, connection.admission) and (
+                        row["wait_started_at"] is not None or self._receiving_turn_live(
+                            row["session_id"], row["owner_turn_id"],
+                        )
                     ):
                         self._send_recovery(connection, "attached", hold_id, row)
                         connection.recovered_hold_id = hold_id
@@ -384,14 +393,7 @@ class BrowserChannel:
             row = await _write(_end_proven_grant, connection, proof, reason)
             if row is None:
                 return {"type": "hold.ended"}
-            if row["id"] == connection.verified_hold_id:
-                _cancel_snapshot(connection, "hold_inactive")
-                connection.verified_hold_id = connection.recovered_hold_id = None
-            if row["id"] == connection.retained_hold_id:
-                connection.retained_hold_id = None
-                connection.account_changed.set()
-            self._notify_grants_changed()
-            return {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]}
+            return self._clear_ended_grant(connection, row, as_reply=True)
 
     async def chat_handovers(self, caller: CallerContext) -> list[dict]:
         async with self._lock:
@@ -410,11 +412,8 @@ class BrowserChannel:
         async with self._lock:
             row = await _write(_end_chat_grant, caller, hold_id)
             connection = self._by_device.get(row["device_id"])
-            if connection is not None and connection.retained_hold_id == hold_id:
-                _cancel_snapshot(connection, "hold_inactive")
-                connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = None
-                self._send(connection, {"type": "hold.ended", "hold_id": hold_id, "reason": row["ended_reason"]})
-                connection.account_changed.set()
+            if connection is not None:
+                self._clear_ended_grant(connection, row)
             self._notify_grants_changed()
 
     @staticmethod
@@ -477,6 +476,8 @@ class BrowserChannel:
             if connection.admission.account is not None:
                 connection.pending_offers[request_id] = values["expires_at"]
                 connection.account_changed.set()
+            if connection.admission.account is not None:
+                await self._project_ended(connection)
             # Keep the queue free of titles. Check access again at frame delivery.
             self._send(connection, {"type": "handover.offer", "request_id": request_id})
             return {"request_id": request_id, "expires_at": values["expires_at"]}
@@ -785,10 +786,12 @@ class BrowserChannel:
                     resumed = await _write(_resume_grants, session_id, turn_id, role, delivery_ids)
                     for row in resumed:
                         connection = self._by_device.get(row["device_id"])
-                        if connection is not None and connection.verified_hold_id == row["id"]:
-                            if row["ended_reason"]:
-                                self._clear_ended_grant(connection, row)
-                            elif connection.recovered_hold_id == row["id"]:
+                        if connection is None:
+                            continue
+                        if row["ended_reason"]:
+                            self._clear_ended_grant(connection, row)
+                        elif connection.verified_hold_id == row["id"]:
+                            if connection.recovered_hold_id == row["id"]:
                                 self._send(connection, {"type": "hold.resumed", "hold_id": row["id"]})
                             elif not connection.authority_paused:
                                 self._send_recovery(connection, "attached", row["id"], row)
@@ -833,7 +836,7 @@ class BrowserChannel:
             if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
                 for row in await _write(_finish_grants, caller.session_id, chain):
                     connection = self._by_device.get(row["device_id"])
-                    if connection is not None and connection.retained_hold_id == row["id"]:
+                    if connection is not None:
                         self._clear_ended_grant(connection, row)
                     self._notify_grants_changed()
             for connection in self._by_device.values():
@@ -858,11 +861,47 @@ class BrowserChannel:
                 for request_id, connection_id in cancelled:
                     self._send_cancelled(connection_id, request_id)
 
-    def _clear_ended_grant(self, connection, row):
-        _cancel_snapshot(connection, "hold_inactive")
-        connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = None
-        self._send(connection, {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]})
-        connection.account_changed.set()
+    async def _read_attached_grants(self, connection, ids):
+        if not ids or not self._account_connection_live(connection):
+            return {}
+        try:
+            rows = await asyncio.to_thread(_read_grants, ids)
+        except (OSError, SQLAlchemyError, SQLiteError):
+            logger.warning("Browser grant convergence read failed")
+            return {}
+        return rows if self._account_connection_live(connection) else {}
+
+    async def _project_ended(self, connection):
+        """Project committed ends for this connection while holding the channel lock."""
+        ids = {getattr(connection, field) for field in _ACCOUNT_HOLD_FIELDS} - {None}
+        rows = await self._read_attached_grants(connection, ids)
+        for row in rows.values():
+            if row["ended_reason"]:
+                self._clear_ended_grant(connection, row)
+
+    def _clear_ended_grant(self, connection, row, *, as_reply=False):
+        hold_id = row["id"]
+        matched = False
+        for field in _ACCOUNT_HOLD_FIELDS:
+            if getattr(connection, field) == hold_id:
+                setattr(connection, field, None)
+                matched = True
+        frame = {"type": "hold.ended", "hold_id": hold_id, "request_id": row["request_id"], "reason": row["ended_reason"]}
+        if matched:
+            if connection.snapshot is not None and connection.snapshot.hold_id == hold_id:
+                _cancel_snapshot(connection, "hold_inactive")
+            # A take-back returns its reply through the request's own stream path.
+            if not as_reply:
+                self._send(connection, frame)
+            connection.account_changed.set()
+            self._notify_grants_changed()
+        return frame if as_reply else None
+
+
+def _read_grants(ids):
+    with devices._preflight_read() as db:
+        rows = (grants.find(db, hold_id=hold_id) for hold_id in ids)
+        return {row["id"]: row for row in rows if row is not None}
 
 
 def _read_grant(**identifier):
@@ -1220,7 +1259,7 @@ def _account_recheck_interval(connection: Connection) -> float:
     for request_id, expires_at in list(connection.pending_offers.items()):
         if expires_at <= now:
             del connection.pending_offers[request_id]
-    if connection.hold is not None or connection.retained_hold_id is not None or connection.pending_offers:
+    if connection.hold is not None or connection.pending_offers or any(getattr(connection, field) for field in _ACCOUNT_HOLD_FIELDS):
         return ACCOUNT_ACTIVE_MAX_AGE - ACCOUNT_RECHECK_LEAD
     return ACCOUNT_IDLE_MAX_AGE - ACCOUNT_IDLE_RECHECK_LEAD
 

@@ -245,6 +245,26 @@ try {
   assert.deepEqual(afterLost.active, [recovered]);
   assert.deepEqual(afterLost.ended, beforeLost.ended);
   await takeBack();
+  const beforeArchive = await control();
+  const oldOffer = await control({ create_archive_offer: true });
+  const archivedHold = await accept(false);
+  const replacementOffer = await control({ archive_and_offer: true });
+  await expect(popup.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
+  const closedAfterArchive = popup.waitForEvent('close');
+  await popup.getByRole('button', { name: 'Done', exact: true }).click();
+  await closedAfterArchive;
+  popup = await openPopup();
+  const replacementHold = await accept(false);
+  assert.notEqual(replacementHold, archivedHold);
+  const afterArchive = await control();
+  assert.equal(afterArchive.gets, beforeArchive.gets);
+  const frames = afterArchive.handover_frames.filter((frame) =>
+    (frame.type === 'hold.ended' && frame.hold_id === archivedHold) || frame.request_id === replacementOffer.request_id);
+  assert.deepEqual(frames.map(({ type }) => type), ['hold.ended', 'handover.offer', 'handover.result']);
+  assert.equal(frames[0].request_id, oldOffer.request_id);
+  assert.equal(frames[2].code, 'accepted');
+  assert.ok(frames.every(({ stream }) => stream === frames[0].stream));
+  await takeBack();
   const final = await control();
   assert.equal(final.active.length, 0);
   assert.ok(final.silence_ms >= 27_000 && final.silence_ms <= 32_000, `Silence ended at ${final.silence_ms} ms`);
@@ -259,6 +279,7 @@ try {
     admittedPosts: final.posts, silenceMs: final.silence_ms,
     resumedAfterSilence: true, lostAcceptanceAndRecoveryReceipts: final.dropped_replies.length, activeHolds: final.active.length, deniedOriginAndCredentials: true,
     offerAndEndedSurvivedBackgroundRestore: true,
+    archiveEndedBeforeAcceptedOfferOnSameStream: true,
     localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
   if (snapshotMode === '1') {
@@ -290,7 +311,7 @@ try {
     await expect.poll(async () => (await recoveredState()).grants).toEqual([]);
   }
   console.log(JSON.stringify(result));
-  if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests }, null, 2) + '\n');
+  if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests, archiveFrames: frames }, null, 2) + '\n');
   await api.dispose();
 } catch (error) {
   throw dialogFailure ?? error;
