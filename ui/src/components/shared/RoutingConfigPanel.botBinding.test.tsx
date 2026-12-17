@@ -11,10 +11,12 @@ import { BotsContext, type BotsState } from '@/context/BotsContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { ApiError } from '@/lib/apiClient/transport';
 import { botDisplayName, type Bot, type MainBotUnavailableCode } from '@/lib/bots';
+import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import enCatalog from '@/i18n/en.json';
 import zhCatalog from '@/i18n/zh.json';
 
+import { BotRouteMeta } from './BotRouteMeta';
 import { RoutingConfigPanel, type RoutingConfigValue } from './RoutingConfigPanel';
 import { ChannelList } from '../steps/ChannelList';
 import { UserList } from '../steps/UserList';
@@ -398,14 +400,16 @@ describe('RoutingConfigPanel Bot binding selector', () => {
         expect(screen.getByText('只有绑定过的用户能和它说话')).toBeTruthy();
       }
 
-      // Click ⓘ opens the popover with aria-describedby and the live sentence; Escape closes it.
+      // Click ⓘ opens the popover with dialog aria-describedby + trigger aria-describedby; Escape closes it.
       const infoBtn = screen.getByRole('button', { name: '说明' });
       expect(infoBtn.getAttribute('aria-expanded')).toBe('false');
       await userEvent.click(infoBtn);
       expect(infoBtn.getAttribute('aria-expanded')).toBe('true');
-      const describedById = infoBtn.getAttribute('aria-describedby');
-      expect(describedById).toBeTruthy();
-      expect(document.getElementById(describedById!)?.textContent).toBe(expected);
+      const dialog = screen.getByRole('dialog', { name: '说明' });
+      const dialogDescribedById = dialog.getAttribute('aria-describedby');
+      expect(dialogDescribedById).toBeTruthy();
+      expect(document.getElementById(dialogDescribedById!)?.textContent).toBe(expected);
+      expect(infoBtn.getAttribute('aria-describedby')).toBe(dialogDescribedById);
       expect(screen.getByText(expected)).toBeTruthy();
 
       await userEvent.keyboard('{Escape}');
@@ -511,14 +515,17 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     expect(screen.getByText('Who responds')).toBeTruthy();
     expect(screen.getByText('Who can talk to it')).toBeTruthy();
     expect(screen.getByText('Bind to')).toBeTruthy();
+    expect(screen.getByText('Who handles messages here')).toBeTruthy();
     expect(screen.getByText('Model and working directory follow the Bot')).toBeTruthy();
+    expect(screen.getByText('Replies only to messages that @mention it')).toBeTruthy();
     expect(screen.getByText('Turned on when you bind a Bot; you can turn it off')).toBeTruthy();
-    await userEvent.click(screen.getByRole('button', { name: 'Details' }));
-    expect(
-      screen.getByText(
-        "Messages from bound users who @mention 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else it will help, but it won't use your credentials for them or repeat what you said elsewhere.",
-      ),
-    ).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'About this binding' }));
+    const enDialog = screen.getByRole('dialog', { name: 'About this binding' });
+    const enTextId = enDialog.getAttribute('aria-describedby');
+    expect(enTextId).toBeTruthy();
+    expect(document.getElementById(enTextId!)?.textContent).toBe(
+      "Messages from bound users who @mention 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else it will help, but it won't use your credentials for them or repeat what you said elsewhere.",
+    );
   });
 
   it('keeps the Bot name untruncated on its own line and truncates only the description in the Bot picker', async () => {
@@ -551,6 +558,60 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     const optionRole = within(option).getByText('竞品与市场动态');
     expect(optionName.className).not.toContain('truncate');
     expect(optionRole.className).toContain('line-clamp-2');
+  });
+
+  it('closes an open ⓘ popover when the Settings route surface becomes inactive so it does not reappear on reactivation', async () => {
+    const panel = (
+      <RoutingConfigPanel
+        value={baseValue({
+          require_bind: true,
+          require_mention: true,
+          routing: { bot_handle: 'main', agent_name: null },
+          bot_available: true,
+        })}
+        onChange={vi.fn()}
+        onBrowseDirectory={vi.fn()}
+        globalConfig={{}}
+        showRequireMention
+        scopeKind="group"
+        inheritsFromKey="slack"
+      />
+    );
+
+    const { rerender } = render(
+      <RouteSurfaceActiveContext.Provider value={true}>
+        {wrap(panel)}
+      </RouteSurfaceActiveContext.Provider>,
+    );
+
+    const infoBtn = screen.getByRole('button', { name: '说明' });
+    await userEvent.click(infoBtn);
+    expect(screen.getByRole('dialog', { name: '说明' })).toBeTruthy();
+
+    // Surface goes inactive (e.g. user closes Settings overlay while surface stays mounted).
+    rerender(
+      <RouteSurfaceActiveContext.Provider value={false}>
+        {wrap(panel)}
+      </RouteSurfaceActiveContext.Provider>,
+    );
+    expect(screen.queryByRole('dialog', { name: '说明' })).toBeNull();
+
+    // Returning to Settings does not reopen the stale popover.
+    rerender(
+      <RouteSurfaceActiveContext.Provider value={true}>
+        {wrap(panel)}
+      </RouteSurfaceActiveContext.Provider>,
+    );
+    expect(screen.queryByRole('dialog', { name: '说明' })).toBeNull();
+    expect(screen.getByRole('button', { name: '说明' }).getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('keeps the Bot name intact in collapsed card headers so the trailing ID shrinks first', () => {
+    const { container } = render(wrap(<BotRouteMeta handle="pm" available />));
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.className).toContain('shrink-0');
+    expect(root.className).toContain('max-w-[60%]');
+    expect(screen.getByText('产品经理')).toBeTruthy();
   });
 
   it('shows archived Bots as 已归档 (never as an Agent) for both owner and member with no ⓘ popover', async () => {

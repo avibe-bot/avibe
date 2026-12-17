@@ -405,6 +405,41 @@ const designFrames: FrameSpec[] = frames([
     click: ['text=ai-bots'],
     render: groupsPage,
   },
+  {
+    ...D,
+    width: 390,
+    height: 960,
+    name: 'phone-dm-bot',
+    title: '手机 · 私聊 · 折叠卡片头保留完整伙伴名',
+    route: '/settings/platforms/users',
+    fixtures: settingsFixtures(
+      {
+        ...scopeSettingsApi,
+        ...usersApi,
+        ...bindCodesApi,
+        '/api/users?platform=slack': {
+          ok: true,
+          users: {
+            U04ALEXLIU: {
+              ...usersApi['/api/users?platform=slack'].users.U04ALEXLIU,
+              ...botChannel('main'),
+            },
+          },
+        },
+        '/api/users?platform=telegram': {
+          ok: true,
+          users: {
+            '58181121': {
+              ...usersApi['/api/users?platform=telegram'].users['58181121'],
+              ...botChannel('pm'),
+            },
+          },
+        },
+      },
+      { bots },
+    ),
+    render: usersPage,
+  },
 ]);
 
 export default designFrames;

@@ -7,6 +7,7 @@ import clsx from 'clsx';
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { AgentRoutePicker } from '../workbench/AgentRoutePicker';
 import type { VibeAgentBrief } from '../../context/ApiContext';
@@ -99,8 +100,15 @@ function InfoAnchoredHeader({
   infoText: string;
   infoLabel: string;
 }) {
+  const surfaceActive = useRouteSurfaceActive();
   const [open, setOpen] = useState(false);
+  const [wasActive, setWasActive] = useState(surfaceActive);
+  if (wasActive !== surfaceActive) {
+    setWasActive(surfaceActive);
+    if (!surfaceActive && open) setOpen(false);
+  }
   const contentId = useId();
+  const textId = useId();
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -114,7 +122,7 @@ function InfoAnchoredHeader({
                 aria-label={infoLabel}
                 aria-expanded={open}
                 aria-controls={open ? contentId : undefined}
-                aria-describedby={open ? contentId : undefined}
+                aria-describedby={open ? textId : undefined}
                 className={clsx(
                   'relative grid size-5 shrink-0 place-items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring before:absolute before:-inset-1 before:content-[""]',
                   open ? 'bg-mint-soft text-mint-ink' : 'text-muted hover:bg-wash hover:text-foreground',
@@ -130,12 +138,13 @@ function InfoAnchoredHeader({
       <PopoverContent
         id={contentId}
         aria-label={infoLabel}
+        aria-describedby={textId}
         align="start"
         sideOffset={12}
         collisionPadding={16}
-        className="w-80 max-w-(--radix-popover-content-available-width) rounded-xl border border-edge bg-popover p-3.5 text-scope-body leading-relaxed text-foreground shadow-elevation-2"
+        className="w-80 max-w-(--radix-popover-content-available-width) rounded-xl border border-edge bg-popover p-3.5 text-base leading-relaxed text-foreground shadow-elevation-2"
       >
-        {infoText}
+        <p id={textId}>{infoText}</p>
       </PopoverContent>
     </Popover>
   );
