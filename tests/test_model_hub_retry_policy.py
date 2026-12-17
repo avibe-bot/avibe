@@ -83,11 +83,11 @@ def clock_service(tmp_path, *, sources=None, outcomes=None):
     return service, clock
 
 
-async def fail(service, source, reason="network", *, generation=None, outcome=None):
-    generation = generation if generation is not None else service._reserve_settlement_generation(source.id)
+async def fail(service, source, reason="network", *, generation=None, outcome=None, model_id="shared-model"):
+    generation = generation if generation is not None else service._reserve_settlement_generation(source.id, model_id=model_id)
     return await service._settle_fallback_source(
         source, ResolutionDecision("fallback", reason=reason),
-        backend="codex", model_id="shared-model", settlement_generation=generation, outcome=outcome,
+        backend="codex", model_id=model_id, settlement_generation=generation, outcome=outcome,
     )
 
 
@@ -104,7 +104,7 @@ def test_shared_streak_counts_attempts_and_caps_positive_jitter(tmp_path, reason
         before = copy.deepcopy(service.store.load().to_payload())
         for expected in delays:
             await fail(service, source, reason)
-            annotation = service.recovery.annotations(service.store.load())[source.id]
+            annotation = service.recovery.annotations(service.store.load())[source.id, "shared-model"]
             assert (datetime.fromisoformat(annotation.retry_at) - clock.now()).total_seconds() == expected
             clock.advance(expected)
         if reason == "network":
@@ -115,7 +115,7 @@ def test_shared_streak_counts_attempts_and_caps_positive_jitter(tmp_path, reason
             source = service.store.load().sources[0]
             source.state = ModelHubSourceStateConfig(status="standby")
         await fail(service, source, reason)
-        annotation = service.recovery.annotations(service.store.load())[source.id]
+        annotation = service.recovery.annotations(service.store.load())[source.id, "shared-model"]
         assert (datetime.fromisoformat(annotation.retry_at) - clock.now()).total_seconds() == min(delays[0] * 1.2, delays[-1])
     asyncio.run(run())
 
@@ -134,7 +134,7 @@ def test_retry_after_uses_response_receipt_and_keeps_long_upstream_advice(tmp_pa
             clock.elapsed = 20
             outcome = SimpleNamespace(retry_after=advice, response_received_at=NOW, stream_started=False)
             await fail(service, source, "server_error", outcome=outcome)
-            assert service.recovery.annotations(service.store.load())[source.id].retry_at == (NOW + timedelta(seconds=300)).isoformat()
+            assert service.recovery.annotations(service.store.load())[source.id, "shared-model"].retry_at == (NOW + timedelta(seconds=300)).isoformat()
             with pytest.raises(ModelHubError):
                 await service.resolve_with_recovery(
                     backend="codex", model_id="shared-model", request={}, supply_channel="hub",
@@ -156,7 +156,7 @@ def test_retry_after_ms_reaches_recovery_as_fractional_seconds(tmp_path):
             stream_started=False,
         )
         await fail(service, source, "network", outcome=outcome)
-        retry_at = service.recovery.annotations(service.store.load())[source.id].retry_at
+        retry_at = service.recovery.annotations(service.store.load())[source.id, "shared-model"].retry_at
         assert retry_at == (NOW + timedelta(milliseconds=1500)).isoformat()
 
     asyncio.run(run())
@@ -216,14 +216,14 @@ def test_stale_duplicate_settlement_and_replacement_cannot_advance_or_unlock(tmp
         first = service._reserve_settlement_generation(source.id)
         await fail(service, source, generation=first)
         await fail(service, source, generation=first)
-        assert service.recovery._sources[source.id].failures == 1
+        assert service.recovery._sources[source.id, "shared-model"].failures == 1
         clock.advance(1)
         second = service._reserve_settlement_generation(source.id)
-        assert service.recovery.claim(source, second)
-        service.recovery.release(source.id, first)
-        assert service.recovery._sources[source.id].owner == second
+        assert service.recovery.claim(source, "shared-model", second)
+        service.recovery.release(source.id, "shared-model", first)
+        assert service.recovery._sources[source.id, "shared-model"].owner == second
         await fail(service, source, generation=first)
-        assert service.recovery._sources[source.id].owner == second
+        assert service.recovery._sources[source.id, "shared-model"].owner == second
         old = copy.deepcopy(source)
         source.credential_ref = "cred_replaced"
         assert service.recovery.annotations(service.store.load()) == {}
@@ -243,7 +243,7 @@ def test_fallback_success_does_not_clear_primary_and_eligibility_is_not_recovery
         result = await service.resolve_with_recovery(backend="codex", model_id="shared-model", request={})
         assert result.source_id == second.id
         assert clock.delays == []
-        assert first.id in service.recovery._sources
+        assert (first.id, "shared-model") in service.recovery._sources
         assert not any(event["kind"] == "recover" for event in service.events.list())
     asyncio.run(run())
 
@@ -424,7 +424,7 @@ def test_real_gateway_retries_preoutput_then_preserves_one_response(tmp_path, pr
                 assert service.recovery.annotations(service.store.load()) == {}
             assert adapter._active_transports == 0
             assert gateway.correlation.recovery_snapshot("turn_recovered") == []
-            assert (source.id not in service.recovery._sources) is (verified or not listed)
+            assert ((source.id, "shared-model") not in service.recovery._sources) is (verified or not listed)
             assert sum(event["kind"] == "recover" for event in service.events.list()) == int(verified and listed)
         finally:
             await gateway.close()
@@ -506,7 +506,7 @@ def test_real_gateway_has_one_half_open_owner_and_interruptible_waiters(tmp_path
                 owner = post(first_token)
                 tasks.append(owner)
                 await asyncio.wait_for(connected.wait(), 2)
-                generation = service.recovery._sources[source.id].owner
+                generation = service.recovery._sources[source.id, "shared-model"].owner
                 assert generation is not None
                 waiter = post(second_token)
                 tasks.append(waiter)
@@ -548,14 +548,14 @@ def test_real_gateway_has_one_half_open_owner_and_interruptible_waiters(tmp_path
                         },
                     }
                     assert len(calls) == 1 and not owner.done()
-                    assert service.recovery._sources[source.id].owner == generation
+                    assert service.recovery._sources[source.id, "shared-model"].owner == generation
                     release.set()
                     response = await asyncio.wait_for(owner, 2)
                     assert response.status == 200 and await response.read() == buffered
                 await gateway._drain_turn_requests("turn_owner")
                 await gateway._drain_turn_requests("turn_waiter")
                 assert adapter._active_transports == 0
-                assert source.id not in service.recovery._sources
+                assert (source.id, "shared-model") not in service.recovery._sources
                 assert gateway.correlation.recovery_snapshot("turn_waiter") == []
                 assert sum(event["kind"] == "recover" for event in service.events.list()) == 1
         finally:
@@ -579,7 +579,7 @@ def test_permissive_success_releases_admission_without_verified_recovery(tmp_pat
         clock.advance(1)
         result = await service.resolve_with_recovery(backend="codex", model_id="shared-model", request={})
         assert result.outcome.kind is RawOutcomeKind.SUCCESS
-        entry = service.recovery._sources[source.id]
+        entry = service.recovery._sources[source.id, "shared-model"]
         assert entry.owner is None and entry.failures == 1
         assert service.agent_chain("codex", "shared-model")["chain"][0]["recovery"] == "eligible"
         assert not any(event["kind"] == "recover" for event in service.events.list())
@@ -601,8 +601,8 @@ def test_draft_preview_does_not_clear_live_health_and_mixed_chain_waits_for_the_
         await fail(service, cooling)
         draft = copy.deepcopy(service.store.load())
         draft.sources[1 if action_first else 0].credential_ref = "cred_draft"
-        assert cooling.id not in service.recovery_annotations(draft)
-        assert cooling.id in service.recovery_annotations(service.store.load())
+        assert (cooling.id, "shared-model") not in service.recovery_annotations(draft)
+        assert (cooling.id, "shared-model") in service.recovery_annotations(service.store.load())
         action.state = ModelHubSourceStateConfig(
             status="needs_action", detail_key="models.source.needs_action.credential_revoked",
         )
@@ -627,7 +627,7 @@ def test_a_request_that_attempted_keeps_exhausted_after_a_peer_takes_the_slot(tm
             await wait_for_eligibility(seconds)
             # A concurrent request wins the half-open slot and keeps it.
             source = next(item for item in service.store.load().sources if item.id == source_id)
-            service.recovery.claim(source, service._reserve_settlement_generation(source_id))
+            service.recovery.claim(source, "shared-model", service._reserve_settlement_generation(source_id))
 
         service.recovery.sleep = a_peer_claims_on_eligibility
         with pytest.raises(ModelHubError) as ended:
@@ -675,7 +675,7 @@ def test_half_open_projection_cannot_hide_action_or_native_blockers(tmp_path):
         await fail(service, source)
         clock.advance(1)
         generation = service._reserve_settlement_generation(source.id)
-        assert service.recovery.claim(source, generation)
+        assert service.recovery.claim(source, "shared-model", generation)
         chain = service.agent_chain("codex", "shared-model")
         assert chain["chain"][0]["recovery"] == "in_flight"
         _assert_valid("agent-chain.schema.json", chain)
@@ -737,7 +737,7 @@ def test_routing_blocker_drops_the_blocked_grants_quota_reading(tmp_path):
         service.adapter.subscription_quota = subscription_quota
         assert (await service.quota_summary())["sources"][0]["state"] == "ok"
         await fail(service, service.store.load().sources[0], "credential_revoked")
-        assert service.store.load().sources[0].state.status == "needs_action"
+        assert service.store.load().sources[0].state_for("shared-model").status == "needs_action"
         await service.quota_summary()
         assert reads == [source.id, source.id]
     asyncio.run(run())

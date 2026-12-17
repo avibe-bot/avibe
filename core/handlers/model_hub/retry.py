@@ -15,12 +15,14 @@ from typing import Any, Awaitable, Callable, Mapping
 from config.v2_config import ModelHubConfig, ModelHubSourceConfig
 
 from .adapter import RawCallOutcome
+from .claude_rate_limits import _MAX_RESET_WINDOW
 from .classification import ResolutionDecision
 from .provenance import QuotaNotice, TurnUpstreamFailure
 from .resolver import SourceRecoveryAnnotation, parse_model_hub_timestamp
 
 
 logger = logging.getLogger(__name__)
+MAX_RETRY_AFTER = timedelta(minutes=10)
 RECOVERY_WINDOW_SECONDS = 120.0
 # A wait must end with time left to attempt inside the window. Retry-After has one-second resolution, and the window
 # opens at the refusal, after the response its advice counts from: advice equal to the window lands a few
@@ -59,7 +61,12 @@ def retry_after_deadline(
     *,
     milliseconds: int | None = None,
 ) -> datetime | None:
-    """Validate bounded advice and choose the later valid upstream deadline."""
+    """Ordinary retry advice cannot defer an attempt for more than ten minutes."""
+    deadline = _advice(value, received_at, milliseconds=milliseconds)
+    return min(deadline, received_at + MAX_RETRY_AFTER) if deadline else None
+
+
+def _advice(value: str | None, received_at: datetime, *, milliseconds: int | None = None) -> datetime | None:
 
     deadlines: list[datetime] = []
     if value is not None:
@@ -99,8 +106,10 @@ def quota_notice(source: str, decision: ResolutionDecision, outcome: RawCallOutc
     received = outcome.response_received_at if outcome else None
     reset = decision.retry_at
     if outcome and received and received.tzinfo is not None:
-        if outcome.quota_reset_advice:
-            reset = retry_after_deadline(outcome.quota_reset_advice, received)
+        if decision.reason == "quota_exhausted" and outcome.quota_reset_advice:
+            reset = _advice(outcome.quota_reset_advice, received)
+            if reset and reset - received > _MAX_RESET_WINDOW:
+                reset = None
         elif reset is None:
             duration = re.search(r"(?:^|\. )Resets in (?:([0-9]{1,3})h)?(?:([0-5]?[0-9])m)?([0-5]?[0-9])s\.\Z", detail)
             if duration and detail.count("Resets in ") == 1:
@@ -193,10 +202,10 @@ class RecoveryPolicy:
         self.jitter = jitter
         self.sleep = sleep
         self.window_seconds = window_seconds
-        self._sources: dict[str, _SourceRecovery] = {}
+        self._sources: dict[tuple[str, str], _SourceRecovery] = {}
         # Exact persisted observations superseded by verified inference. Keep
         # them only while a failed save leaves that same cooldown on disk.
-        self._retired_cooldowns: dict[str, tuple] = {}
+        self._retired_cooldowns: dict[tuple[str, str], tuple] = {}
         self.changed = asyncio.Event()
 
     def notify(self) -> None:
@@ -207,57 +216,60 @@ class RecoveryPolicy:
     def reconcile(self, config: ModelHubConfig) -> None:
         sources = {source.id: source for source in config.sources if source.supply_channel == "hub"}
         removed = [
-            source_id for source_id, state in self._sources.items()
-            if source_id not in sources or source_identity(sources[source_id]) != state.identity
+            key for key, state in self._sources.items()
+            if key[0] not in sources or source_identity(sources[key[0]]) != state.identity
         ]
-        for source_id in removed:
-            del self._sources[source_id]
+        for key in removed:
+            del self._sources[key]
         retired = [
-            source_id for source_id, observation in self._retired_cooldowns.items()
-            if source_id not in sources or self._cooldown_observation(sources[source_id]) != observation
+            key for key, observation in self._retired_cooldowns.items()
+            if key[0] not in sources or self._cooldown_observation(sources[key[0]], key[1]) != observation
         ]
-        for source_id in retired:
-            del self._retired_cooldowns[source_id]
+        for key in retired:
+            del self._retired_cooldowns[key]
         if removed or retired:
             self.notify()
 
     @staticmethod
-    def _cooldown_observation(source: ModelHubSourceConfig) -> tuple | None:
-        if source.state.status != "cooldown":
+    def _cooldown_observation(source: ModelHubSourceConfig, model_id: str) -> tuple | None:
+        saved = source.state_for(model_id)
+        if saved.status != "cooldown":
             return None
-        return source_identity(source), source.state.retry_at, source.state.detail_key
+        return source_identity(source), saved.retry_at, saved.detail_key
 
-    def _state(self, source: ModelHubSourceConfig) -> _SourceRecovery | None:
+    def _state(self, source: ModelHubSourceConfig, model_id: str) -> _SourceRecovery | None:
         # Native calls have no HTTP attempt/success owner. Their shipped fixed
         # cooldown and native retry lifecycle remain outside this coordinator.
         if source.supply_channel != "hub":
             return None
-        state = self._sources.get(source.id)
+        key = source.id, model_id
+        saved = source.state_for(model_id)
+        state = self._sources.get(key)
         if state is not None and state.identity != source_identity(source):
-            del self._sources[source.id]
+            del self._sources[key]
             self.notify()
             state = None
-        retired = self._retired_cooldowns.get(source.id)
+        retired = self._retired_cooldowns.get(key)
         if retired is not None:
-            if retired == self._cooldown_observation(source):
+            if retired == self._cooldown_observation(source, model_id):
                 return state
-            del self._retired_cooldowns[source.id]
+            del self._retired_cooldowns[key]
         # Restore eligibility from shipped cooldowns, never a recovered verdict.
-        if state is None and source.state.status == "cooldown" and source.state.retry_at:
-            retry_at = parse_model_hub_timestamp(source.state.retry_at)
+        if state is None and saved.status == "cooldown" and saved.retry_at:
+            retry_at = parse_model_hub_timestamp(saved.retry_at)
             state = _SourceRecovery(
                 source_identity(source),
-                (source.state.detail_key or "").rsplit(".", 1)[-1],
+                (saved.detail_key or "").rsplit(".", 1)[-1],
                 0,
                 retry_at,
                 self.monotonic() + max(0.0, (retry_at - self.now()).total_seconds()),
             )
-            self._sources[source.id] = state
+            self._sources[key] = state
         elif (
-            state is not None and source.state.status == "cooldown"
-            and source.state.retry_at
+            state is not None and saved.status == "cooldown"
+            and saved.retry_at
         ):
-            persisted = parse_model_hub_timestamp(source.state.retry_at)
+            persisted = parse_model_hub_timestamp(saved.retry_at)
             if persisted > state.retry_at:
                 state.retry_at = persisted
                 state.eligible_at = max(
@@ -266,20 +278,27 @@ class RecoveryPolicy:
                 )
         return state
 
-    def annotations(self, config: ModelHubConfig) -> dict[str, SourceRecoveryAnnotation]:
+    def annotations(self, config: ModelHubConfig) -> dict[tuple[str, str], SourceRecoveryAnnotation]:
         self.reconcile(config)
         result = {}
-        for source in config.sources:
-            state = self._state(source)
-            retired = self._retired_cooldowns.get(source.id)
+        sources = {s.id: s for s in config.sources if s.supply_channel == "hub"}
+        keys = self._sources.keys() | self._retired_cooldowns.keys()
+        for source in sources.values():
+            keys.update((source.id, target) for target in source.model_states)
+            if source.state.status == "cooldown":
+                keys.update((source.id, model.id) for model in source.models)
+        for key in keys:
+            source_id, model_id = key
+            state = self._state(sources[source_id], model_id)
+            retired = self._retired_cooldowns.get(key)
             if state is None:
                 if retired is not None:
-                    result[source.id] = SourceRecoveryAnnotation(
+                    result[key] = SourceRecoveryAnnotation(
                         reason="recovery", retired_cooldown=retired[1:],
                     )
                 continue
             remaining = max(0.0, state.eligible_at - self.monotonic())
-            result[source.id] = SourceRecoveryAnnotation(
+            result[key] = SourceRecoveryAnnotation(
                 reason=state.reason,
                 # Project remaining monotonic time onto the current wall clock.
                 retry_at=(self.now() + timedelta(seconds=remaining)).isoformat() if remaining else None,
@@ -288,8 +307,8 @@ class RecoveryPolicy:
             )
         return result
 
-    def waiting_quota(self, source: ModelHubSourceConfig) -> QuotaNotice | None:
-        state = self._sources.get(source.id)
+    def waiting_quota(self, source: ModelHubSourceConfig, model_id: str) -> QuotaNotice | None:
+        state = self._sources.get((source.id, model_id))
         if state is None or state.identity != source_identity(source):
             return None
         if state.quota is not None:
@@ -306,6 +325,7 @@ class RecoveryPolicy:
         retry_after_ms: int | None = None,
         response_received_at: datetime | None = None,
         upstream_retry_at: datetime | None = None,
+        quota_reset_advice: str | None = None,
         retry_delays: tuple[int, ...] | None = None,
     ) -> tuple[datetime, float]:
         """The same backoff/advice calculation for shared and request-private waits."""
@@ -317,7 +337,13 @@ class RecoveryPolicy:
         if received is None or received.tzinfo is None:
             received = now
         upstream = retry_after_deadline(retry_after, received, milliseconds=retry_after_ms)
-        deadline = max(now + timedelta(seconds=local), upstream or now, upstream_retry_at or now)
+        ordinary = min(upstream, now + MAX_RETRY_AFTER) if upstream else now
+        reset = now
+        if reason == "quota_exhausted":
+            for candidate in (upstream_retry_at, _advice(quota_reset_advice, received)):
+                if candidate and received < candidate <= received + _MAX_RESET_WINDOW:
+                    reset = max(reset, min(candidate, now + _MAX_RESET_WINDOW))
+        deadline = max(now + timedelta(seconds=local), ordinary, reset)
         return deadline, mono + (deadline - now).total_seconds()
 
     def failed(
@@ -325,36 +351,38 @@ class RecoveryPolicy:
         source: ModelHubSourceConfig,
         reason: str,
         *,
+        model_id: str,
         generation: int,
         quota: QuotaNotice | None = None,
         retry_after: str | None = None,
         retry_after_ms: int | None = None,
         response_received_at: datetime | None = None,
         upstream_retry_at: datetime | None = None,
+        quota_reset_advice: str | None = None,
         retry_delays: tuple[int, ...] | None = None,
     ) -> tuple[datetime, bool]:
-        state = self._state(source)
+        state = self._state(source, model_id)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
             return state.retry_at, False
         failures = state.failures + 1 if state is not None else 1
         deadline, eligible_at = self.failure_deadline(
             reason, failures, retry_after=retry_after, retry_after_ms=retry_after_ms,
             response_received_at=response_received_at, upstream_retry_at=upstream_retry_at,
-            retry_delays=retry_delays,
+            retry_delays=retry_delays, quota_reset_advice=quota_reset_advice,
         )
         now, mono = self.now(), self.monotonic()
         if state is not None:
             eligible_at = max(eligible_at, state.eligible_at)
             deadline = max(deadline, state.retry_at, now + timedelta(seconds=eligible_at - mono))
-        self._sources[source.id] = _SourceRecovery(
+        self._sources[source.id, model_id] = _SourceRecovery(
             source_identity(source), reason, failures, deadline, eligible_at,
             failed_generation=generation, quota=quota,
         )
         self.notify()
         return deadline, True
 
-    def claim(self, source: ModelHubSourceConfig, generation: int) -> bool:
-        state = self._state(source)
+    def claim(self, source: ModelHubSourceConfig, model_id: str, generation: int) -> bool:
+        state = self._state(source, model_id)
         if state is None:
             return True
         if state.owner is not None or state.eligible_at > self.monotonic():
@@ -363,27 +391,38 @@ class RecoveryPolicy:
         self.notify()
         return True
 
-    def owns_claim(self, source_id: str, generation: int | None) -> bool:
+    def owns_claim(self, source_id: str, model_id: str, generation: int | None) -> bool:
         """Only the request holding this exact half-open generation may revalidate its own hop."""
-        state = self._sources.get(source_id)
+        state = self._sources.get((source_id, model_id))
         return generation is not None and state is not None and state.owner == generation
 
-    def release(self, source_id: str, generation: int | None) -> None:
-        state = self._sources.get(source_id)
+    def release(self, source_id: str, model_id: str, generation: int | None) -> None:
+        state = self._sources.get((source_id, model_id))
         if state is not None and generation is not None and state.owner == generation:
             state.owner = None
             self.notify()
 
-    def succeeded(self, source: ModelHubSourceConfig) -> bool:
-        state = self._state(source)
+    def succeeded(self, source: ModelHubSourceConfig, model_id: str) -> bool:
+        state = self._state(source, model_id)
         if state is None:
             return False
-        del self._sources[source.id]
-        observation = self._cooldown_observation(source)
+        del self._sources[source.id, model_id]
+        observation = self._cooldown_observation(source, model_id)
         if observation is not None:
-            self._retired_cooldowns[source.id] = observation
+            self._retired_cooldowns[source.id, model_id] = observation
         self.notify()
         return True
+
+    def clear_source(self, source_id: str) -> bool:
+        removed = False
+        for entries in (self._sources, self._retired_cooldowns):
+            for key in list(entries):
+                if key[0] == source_id:
+                    del entries[key]
+                    removed = True
+        if removed:
+            self.notify()
+        return removed
 
     async def wait(self, delay: float, changed: asyncio.Event) -> None:
         """Wait without owning the configuration lock or a transport."""

@@ -1220,7 +1220,9 @@ def save_config(
     # Generic settings pages round-trip GET /api/config, so treat this section
     # as a read-only projection here rather than accepting a potentially stale
     # client snapshot.
-    payload = {key: value for key, value in payload.items() if key not in {"model_hub", "model_hub_manual_test_proofs"}}
+    payload = {key: value for key, value in payload.items() if key not in {
+        "model_hub", "model_hub_manual_test_proofs", "model_hub_target_health",
+    }}
     payload = _strip_agent_auth_fields(payload)
     payload = _strip_preserved_config_secrets(payload)
     from config.credential_fields import FIELDS

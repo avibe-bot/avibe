@@ -2494,6 +2494,37 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
     # when OAuth reauthentication keeps the credential's handle. Absent until the first such change.
     credential_generation: Optional[str] = None
     manual_test_identity: Optional[str] = None
+    # Only request verdicts live here. The Source state is reserved for setup and custody.
+    model_states: dict[str, ModelHubSourceStateConfig] = field(default_factory=dict)
+
+    def state_for(self, model_id: str) -> ModelHubSourceStateConfig:
+        if self.state.status not in {"active", "standby"}:
+            return self.state
+        return self.model_states.get(model_id, self.state)
+
+    def with_model_state(self, model_id: str, state: ModelHubSourceStateConfig | None) -> "ModelHubSourceConfig":
+        states = dict(self.model_states)
+        if state is None:
+            states.pop(model_id, None)
+        else:
+            states[model_id] = state
+        return replace(self, model_states=states)
+
+    @staticmethod
+    def _model_states(raw: object) -> dict[str, ModelHubSourceStateConfig]:
+        # This is an optional recovery index. Corrupt entries must not disable the Hub.
+        states = {}
+        if isinstance(raw, dict):
+            for target, value in raw.items():
+                if not isinstance(target, str) or not target.strip():
+                    continue
+                try:
+                    state = ModelHubSourceStateConfig.from_payload(value)
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if state.status in {"cooldown", "needs_action", "error"}:
+                    states[target.strip()] = state
+        return states
 
     def __post_init__(self) -> None:
         if self.credential_generation is None and self.verification_pending:
@@ -2526,6 +2557,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "verification_pending",
             "credential_generation",
             "manual_test_identity",
+            "model_states",
         }
         if set(payload) - allowed_fields:
             raise ValueError("Config 'model_hub.sources' contains unknown fields")
@@ -2656,6 +2688,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             verification_pending=verification_pending,
             credential_generation=credential_generation,
             manual_test_identity=manual_test_identity,
+            model_states=cls._model_states(payload.get("model_states")),
         )
 
     def to_payload(self) -> dict:
@@ -2680,6 +2713,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             payload["client_nonce"] = self.client_nonce
         if self.verification_pending:
             payload["verification_pending"] = self.verification_pending
+        if self.model_states:
+            payload["model_states"] = {target: state.to_payload() for target, state in self.model_states.items()}
         if self.manual_test_identity is not None:
             payload["manual_test_identity"] = self.manual_test_identity
         if self.credential_generation:
@@ -4014,11 +4049,20 @@ class ModelHubConfig(ModelHubSnapshotNode):
         """Keep the released model_hub shape; older readers ignore extra document-root fields."""
         hub = self.to_payload()
         proofs = {}
-        for source in hub["sources"]:
+        health = {}
+        for item, source in zip(self.sources, hub["sources"]):
+            states = source.pop("model_states", {})
+            if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
+                from core.handlers.model_hub.capability_evidence import identity_digest
+
+                # Empty states distinguish a new structural blocker from legacy inference failures.
+                health[item.id] = {"identity": identity_digest(item), "states": states}
             proof = source.pop("manual_test_identity", None)
             if proof is not None:
                 proofs[source["id"]] = proof
         fields = {"model_hub": hub}
+        if health:
+            fields["model_hub_target_health"] = health
         if private and proofs:
             fields["model_hub_manual_test_proofs"] = proofs
         return fields
@@ -4678,6 +4722,7 @@ class V2Config:
             persisted_payload.pop("memory", None)
             if migrated:
                 persisted_payload.pop("model_hub_manual_test_proofs", None)
+                persisted_payload.pop("model_hub_target_health", None)
                 persisted_payload.update(config.model_hub.document_fields())
             try:
                 backup, persistence_warning = _persist_migrated_config_payload(
@@ -4959,7 +5004,24 @@ class V2Config:
         # This optional index shares the atomic config replacement with Source health.
         # An absent/malformed entry grants no authority, and cannot hide other Sources.
         proofs = payload.get("model_hub_manual_test_proofs")
+        health = payload.get("model_hub_target_health")
         for source in model_hub.sources:
+            entry = health.get(source.id) if isinstance(health, dict) else None
+            source.model_states = {}
+            current_health = False
+            if isinstance(entry, dict) and source.protocol != "search":
+                from core.handlers.model_hub.capability_evidence import identity_digest
+
+                current_health = entry.get("identity") == identity_digest(source)
+                if current_health:
+                    source.model_states = source._model_states(entry.get("states"))
+            if source.protocol != "search" and (
+                source.state.status == "cooldown"
+                or (not current_health and source.models and source.state.status in {"needs_action", "error"})
+            ):
+                # Old releases wrote a request result without its target. Do not guess one,
+                # or replay it against every model. Keep setup errors with no inventory.
+                source.state = ModelHubSourceStateConfig(status="active" if source.supply_channel == "native_cli" else "standby")
             proof = proofs.get(source.id) if isinstance(proofs, dict) else None
             source.manual_test_identity = (
                 proof if source.supply_channel == "hub" and source.protocol != "search"

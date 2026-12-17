@@ -659,7 +659,7 @@ async def test_service_retry_advice_backoff_and_clear_are_independent_of_model_c
     answers(monkeypatch, service, wire(503, headers={"Retry-After": "900"}), *(wire(500) for _ in range(4)), wire())
     await run(service)
     assert source.state.status == "standby"
-    assert _web(service)["executor_candidates"][0]["cooldown_until"] == (NOW + timedelta(seconds=900)).isoformat().replace("+00:00", "Z")
+    assert _web(service)["executor_candidates"][0]["cooldown_until"] == (NOW + timedelta(seconds=600)).isoformat().replace("+00:00", "Z")
     service._reserve_settlement_generation(source.id)  # A model call does not touch the service fence.
     assert (await run(service))["record"]["attempts"][0]["skipped"] == "cooling"
     clock[0] += timedelta(seconds=901)

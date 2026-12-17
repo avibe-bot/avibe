@@ -148,7 +148,7 @@ def test_unavailable_production_client_releases_unadmitted_half_open_claim(tmp_p
             assert observed == []  # Not an admitted request, and not another failed Source attempt.
             assert not any(snapshot and snapshot["attempt_count"] for snapshot in snapshots)
             assert adapter._active_transports == 0 and not service._mutation_lock.locked()
-            entry = service.recovery._sources[source.id]
+            entry = service.recovery._sources[source.id, "shared-model"]
             assert entry.owner is None and entry.failures == 1
             assert service.agent_chain("codex", models["codex"])["chain"][0]["recovery"] == "eligible"
             # The next real request can acquire the same half-open admission.
@@ -158,7 +158,7 @@ def test_unavailable_production_client_releases_unadmitted_half_open_claim(tmp_p
                     assert response.status == 200
                     assert await response.read() == WIRE["openai_responses"][3]
             assert len(calls) == 1 and adapter._active_transports == 0
-            assert source.id not in service.recovery._sources
+            assert (source.id, "shared-model") not in service.recovery._sources
     asyncio.run(run())
 
 
@@ -191,7 +191,7 @@ def test_an_unnamed_error_on_a_half_open_attempt_releases_the_claim_and_spares_t
                 await service.resolve_with_recovery(
                     backend="codex", model_id=models["codex"], request={}, stream=stream,
                 )
-            entry = service.recovery._sources[source.id]
+            entry = service.recovery._sources[source.id, "shared-model"]
             assert entry.owner is None and entry.failures == 1
             assert service.store.load().to_payload() == before
             assert service.agent_chain("codex", models["codex"])["chain"][0]["recovery"] == "eligible"
@@ -231,7 +231,7 @@ def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, dia
             assert await router.record_native_failure(context, diagnostic) is bool(delay)
             current = service.store.load().sources[0]
             if delay:
-                assert current.state.retry_at == (clock.now() + timedelta(seconds=delay)).isoformat()
+                assert current.state_for(models[backend]).retry_at == (clock.now() + timedelta(seconds=delay)).isoformat()
             assert service.recovery.annotations(service.store.load()) == {}
             assert service.recovery._sources == {}
             clock.advance(delay)
@@ -276,7 +276,7 @@ def test_verified_response_survives_failed_recovery_persistence_and_fresh_reads(
         # A later real failure starts at the first delay, even if the stored old
         # cooldown could not be retired. No further caller loses its response.
         await fail(service, service.store.load().sources[0], "server_error")
-        assert service.recovery._sources[source.id].failures == 1
+        assert service.recovery._sources[source.id, "shared-model"].failures == 1
         assert service.agent_chain(backend, models[backend])["supply_state"] == "waiting"
     asyncio.run(run())
 
@@ -292,16 +292,16 @@ def test_recovered_disk_observation_is_exact_and_never_masks_new_authority(tmp_p
         source = service.store.load().sources[0]
         await fail(service, source, "server_error")
         clock.advance(30)
-        generation = service._reserve_settlement_generation(source.id)
+        generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
         service.store.write_error = True
-        await service._record_recovery_success(source.id, generation, backend="codex", model_id=models["codex"])
+        await service._record_recovery_success(source.id, generation, backend="codex", target_model_id="shared-model", model_id=models["codex"])
         assert service.agent_chain("codex", models["codex"])["chain"][0]["health"] == "healthy"
         config = service.store.load()
         current = config.sources[0]
         if change == "new_deadline":
-            current.state.retry_at = (clock.now() + timedelta(seconds=60)).isoformat()
+            current.model_states["shared-model"].retry_at = (clock.now() + timedelta(seconds=60)).isoformat()
         elif change == "new_reason":
-            current.state.detail_key = "models.source.cooldown.rate_limited"
+            current.model_states["shared-model"].detail_key = "models.source.cooldown.rate_limited"
         elif change in {"needs_action", "error"}:
             current.state = ModelHubSourceStateConfig(
                 status=change,
@@ -322,7 +322,7 @@ def test_recovered_disk_observation_is_exact_and_never_masks_new_authority(tmp_p
         elif change == "retired_model":
             current.models[0].retired = True
         elif change == "disk_cleared":
-            current.state = ModelHubSourceStateConfig(status="standby")
+            current.model_states.clear()
         service.store.persisted = copy.deepcopy(config.to_payload())
         chain = service.agent_chain("codex", models["codex"])
         _assert_valid("agent-chain.schema.json", chain)
@@ -331,25 +331,25 @@ def test_recovered_disk_observation_is_exact_and_never_masks_new_authority(tmp_p
             assert service.recovery._sources == service.recovery._retired_cooldowns == {}
             return
         hop = chain["chain"][0]
-        if change in {"none", "disk_cleared"}:
+        if change in {"none", "disk_cleared", "verification"}:
             assert hop["health"] == "healthy" and hop["runnable"]
             assert "recovery" not in hop
         elif change == "new_deadline":
             assert hop["health"] == "cooldown" and not hop["runnable"]
             assert chain["supply_state"] == "waiting"
-        elif change in {"new_reason", "credential", "verification", "endpoint"}:
+        elif change in {"new_reason", "credential", "endpoint"}:
             assert hop["recovery"] == "eligible"  # Not proven healthy for this new observation.
         else:
             assert not hop["runnable"] and chain["supply_state"] == "interrupted"
         # Re-delivery of the old success cannot retire a replacement identity.
         if change in {"credential", "verification", "endpoint"}:
-            await service._record_recovery_success(source.id, generation, backend="codex", model_id=models["codex"])
-            assert service.agent_chain("codex", models["codex"])["chain"][0]["recovery"] == "eligible"
+            await service._record_recovery_success(source.id, generation, backend="codex", target_model_id="shared-model", model_id=models["codex"])
+            assert service.agent_chain("codex", models["codex"])["chain"][0] == hop
         assert sum(event["kind"] == "recover" for event in service.events.list()) == 1
         if change == "disk_cleared":
             # Even the identical old payload is new once its retirement was
             # observed on disk; the tombstone is not a permanent Source flag.
-            config.sources[0].state = replace(source.state, status="cooldown", retry_at=clock.now().isoformat(),
+            config.sources[0].model_states["shared-model"] = replace(source.state, status="cooldown", retry_at=clock.now().isoformat(),
                                              detail_key="models.source.cooldown.server_error")
             service.store.persisted = config.to_payload()
             assert service.agent_chain("codex", models["codex"])["chain"][0]["recovery"] == "eligible"
@@ -365,11 +365,11 @@ def test_recovered_annotation_cannot_retire_a_different_preview_cooldown(tmp_pat
         clock.advance(30)
         service.store.write_error = True
         await service._record_recovery_success(
-            source.id, service._reserve_settlement_generation(source.id),
-            backend="codex", model_id=models["codex"],
+            source.id, service._reserve_settlement_generation(source.id, model_id="shared-model"),
+            backend="codex", target_model_id="shared-model", model_id=models["codex"],
         )
         draft = service.store.load()
-        draft.sources[0].state.retry_at = (clock.now() + timedelta(seconds=300)).isoformat()
+        draft.sources[0].model_states["shared-model"].retry_at = (clock.now() + timedelta(seconds=300)).isoformat()
         assert service._agent_chain(draft, "codex", models["codex"])["supply_state"] == "waiting"
         assert service.agent_chain("codex", models["codex"])["chain"][0]["health"] == "healthy"
     asyncio.run(run())
@@ -458,8 +458,8 @@ async def test_quota_ending_and_cooldown_share_only_verified_reset(tmp_path, mon
                     assert render_turn_outcome_copy(projection, "en") == expected
             clock.advance(10)
     assert len(calls) == 1 and clock.delays == []
-    state = service.store.load().sources[0].state
-    assert state.retry_at == (receipt + timedelta(seconds=600)).isoformat()
+    state = service.store.load().sources[0].state_for("shared-model")
+    assert state.retry_at == (receipt + timedelta(seconds=3600 if code == "usage_limit_reached" else 600)).isoformat()
     assert state.detail_key.endswith("rate_limited" if code == "rate_limit_error" else "quota_exhausted")
 
 
@@ -490,6 +490,7 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
         # A ChatGPT subscription past its weekly cap, as the engine relays it:
         # the upstream body unchanged and no Retry-After header.
         resets_in = 475224
+        clock.offset = time.time() - clock.now().timestamp()
         resets_at = int(time.time()) + resets_in
         body = json.dumps({"error": {
             "type": "usage_limit_reached", "message": "The usage limit has been reached",
@@ -507,7 +508,7 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     ending = (await response.json())["error"]
                     assert (ending["code"], ending["cause"]) == (RECOVERY_EXHAUSTED_CODE, "quota_exhausted")
-        state = service.store.load().sources[0].state
+        state = service.store.load().sources[0].state_for("shared-model")
         assert (state.status, state.detail_key) == ("cooldown", "models.source.cooldown.quota_exhausted")
         assert state.retry_at == datetime.fromtimestamp(resets_at, timezone.utc).isoformat()
         # The cap is not probed again inside the turn's recovery window.
@@ -521,8 +522,8 @@ def test_a_usage_cap_cools_its_source_as_quota_until_the_upstream_reset(tmp_path
     ({"5h": 18000}, {}, 18000),
     ({"7d": 604800}, {}, 604800),
     ({"5h": 18000, "7d": 604800}, {"Retry-After": "60"}, 604800),
-    ({"5h": 18000}, {"Retry-After": "24000", "Retry-After-Ms": "25000000"}, 25000),
-    ({"5h": 18000}, {"Retry-After": "25000", "Retry-After-Ms": "24000000"}, 25000),
+    ({"5h": 18000}, {"Retry-After": "24000", "Retry-After-Ms": "25000000"}, 18000),
+    ({"5h": 18000}, {"Retry-After": "25000", "Retry-After-Ms": "24000000"}, 18000),
     ({"5h": 20}, {}, 300),  # A short upstream reset cannot shorten the quota ladder.
 ])
 def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
@@ -577,7 +578,7 @@ def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
                     "source_id": source.id, "configured_model_id": "shared-model", "channel": "hub",
                     "reason": "quota_exhausted", "http_status": 429, "upstream_detail": "Rate limited",
                 }]
-            stored = service.store.load().sources[0].state
+            stored = service.store.load().sources[0].state_for("shared-model")
             assert (stored.status, stored.detail_key, stored.retry_at) == (
                 "cooldown", "models.source.cooldown.quota_exhausted", deadline.isoformat(),
             )
@@ -604,10 +605,10 @@ def test_claude_cap_headers_drive_persisted_recovery_without_early_probes(
             _assert_valid("agent-chain.schema.json", chain)
             # A concurrent later-completing short failure cannot pull it forward.
             await fail(service, service.store.load().sources[0], "rate_limited")
-            assert service.store.load().sources[0].state.retry_at == deadline.isoformat()
-            assert service.store.load().sources[0].state.detail_key == "models.source.cooldown.quota_exhausted"
+            assert service.store.load().sources[0].state_for("shared-model").retry_at == deadline.isoformat()
+            assert service.store.load().sources[0].state_for("shared-model").detail_key == "models.source.cooldown.quota_exhausted"
             clock.advance(121)
-            assert service.store.load().sources[0].state.status == "cooldown"
+            assert service.store.load().sources[0].state_for("shared-model").status == "cooldown"
             async with gateway_client(service, backend, models[backend]) as (_gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model", "stream": stream}) as response:
                     assert response.status == 200
@@ -645,7 +646,7 @@ def test_a_401_the_engine_itself_gave_spares_the_source(tmp_path, engine_refuses
             async with gateway_client(service, "codex", models["codex"]) as (_gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     assert response.status >= 400
-        state = service.store.load().sources[0].state
+        state = service.store.load().sources[0].state_for("shared-model")
         if engine_refuses:
             assert state == before
             assert rechecks == [True]
@@ -697,7 +698,7 @@ def test_a_plan_or_billing_429_settles_its_source_by_the_code_that_names_it(tmp_
             async with gateway_client(service, "codex", models["codex"]) as (_gateway, client, url, headers):
                 async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
                     assert response.status >= 400
-        state = service.store.load().sources[0].state
+        state = service.store.load().sources[0].state_for("shared-model")
         assert (state.status, state.detail_key) == settled
         assert (state.retry_at is None) is (settled[0] == "needs_action")
         assert len(calls) == 1
@@ -732,8 +733,8 @@ def test_terminal_supply_projection_uses_effective_transient_facts_and_stronger_
             clock.advance(delay)
             service.store.write_error = True
             await service._record_recovery_success(
-                source.id, service._reserve_settlement_generation(source.id),
-                backend="codex", model_id=models["codex"],
+                source.id, service._reserve_settlement_generation(source.id, model_id="shared-model"),
+                backend="codex", target_model_id="shared-model", model_id=models["codex"],
             )
             chain = service.agent_chain("codex", models["codex"])
             assert chain["supply_state"] == "ok" and chain["chain"][0]["health"] == "healthy"
@@ -779,8 +780,8 @@ def test_expiry_remains_a_closed_terminal_when_live_supply_changes(tmp_path, bac
         source = service.store.load().sources[0]
         await fail(service, source)
         clock.advance(1)
-        generation = service._reserve_settlement_generation(source.id)
-        assert service.recovery.claim(source, generation)
+        generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
+        assert service.recovery.claim(source, "shared-model", generation)
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def held_wait(_seconds):
@@ -795,7 +796,7 @@ def test_expiry_remains_a_closed_terminal_when_live_supply_changes(tmp_path, bac
                 clock.advance(121)
                 if wake == "owner_success":
                     await service._record_recovery_success(
-                        source.id, generation, backend=backend, model_id=models[backend],
+                        source.id, generation, backend=backend, target_model_id="shared-model", model_id=models[backend],
                     )
                 elif wake == "runnable_edit":
                     source.credential_ref = "cred_replaced"
@@ -837,7 +838,7 @@ def test_window_expiry_during_engine_preparation_preserves_admission_cause(tmp_p
             if change == "owner_success":
                 await service._record_recovery_success(
                     source.id, service._latest_source_attempt_generation[source.id],
-                    backend=backend, model_id=models[backend],
+                    backend=backend, target_model_id="shared-model", model_id=models[backend],
                 )
             elif change == "blocked_edit":
                 source.state = ModelHubSourceStateConfig(
@@ -995,11 +996,11 @@ def test_waiters_without_an_attempt_record_blocked_supply_not_a_protocol_error(t
         claim = service.recovery.claim
         peers = []
 
-        def a_peer_claims_first(candidate, generation):
+        def a_peer_claims_first(candidate, target, generation):
             # Another waiter wins the eligible slot between inspection and claim.
             if not peers:
-                peers.append(claim(candidate, service._reserve_settlement_generation(candidate.id)))
-            return claim(candidate, generation)
+                peers.append(claim(candidate, target, service._reserve_settlement_generation(candidate.id)))
+            return claim(candidate, target, generation)
 
         service.recovery.claim = a_peer_claims_first
         async with gateway_client(service, backend, models[backend]) as (gateway, client, url, headers):
