@@ -534,18 +534,18 @@ describe('ToolsTab image card', () => {
     });
     const picker = within(card('Image generation')).getByRole('combobox', { name: 'Default image model' }) as HTMLSelectElement;
     expect(picker.selectedOptions[0].textContent).toBe('grok-imagine-image · Grok');
-    expect([...picker.options].map((option) => option.textContent)[0]).toBe('Automatic (first available in catalog order)');
+    expect([...picker.options].map((option) => option.textContent)[0]).toBe('Automatic (first available model)');
   });
 
   it('MH-HOSTED-UI-022: keeps an unavailable saved default visible and resettable when no model is offered', async () => {
     const user = userEvent.setup();
     const onSave = renderImage({ models: [], default_model: { source_id: RELAY.id, model_id: 'gpt-image-2', available: false }, effective_default: null });
     const imageCard = card('Image generation');
-    expect(within(imageCard).getByText('Image generation needs an API key from one of OpenAI, Google.')).toBeTruthy();
+    expect(within(imageCard).getByText('No image model is available. Connect OpenAI, Google or refresh your providers\' model lists.')).toBeTruthy();
     const picker = within(imageCard).getByRole('combobox', { name: 'Default image model' }) as HTMLSelectElement;
     expect(picker.selectedOptions[0].textContent).toBe('gpt-image-2 · relay-gpt (unavailable)');
     expect(within(imageCard).getByText('The saved default isn\'t available now.')).toBeTruthy();
-    await user.selectOptions(picker, 'Automatic (first available in catalog order)');
+    await user.selectOptions(picker, 'Automatic (first available model)');
     expect(onSave).toHaveBeenLastCalledWith('image_generate', { default_model: null });
   });
 
@@ -568,17 +568,85 @@ describe('ToolsTab image card', () => {
     expect(within(imageCard).getByRole('button', { name: 'Clear relay-gpt\'s refusal of image generation' })).toBeTruthy();
   });
 
-  it('MH-HOSTED-UI-022: with no image model offered, names the vendors whose key would add one', () => {
+  it('MH-HOSTED-UI-022: with no image model offered, advises connecting providers or refreshing their model lists', () => {
     renderImage({ models: [], image_offered_by: ['openai', 'gemini'] });
-    expect(within(card('Image generation')).getByText('Image generation needs an API key from one of OpenAI, Google.')).toBeTruthy();
+    expect(within(card('Image generation')).getByText('No image model is available. Connect OpenAI, Google or refresh your providers\' model lists.')).toBeTruthy();
     expect(within(card('Image generation')).queryByRole('combobox')).toBeNull();
     cleanup();
     // The locale joins the names; no list punctuation runs Latin names into Chinese.
     renderImage({ models: [], image_offered_by: ['openai', 'gemini'] }, 'zh');
-    expect(within(card('图片生成')).getByText('图片生成需要 OpenAI、Google 其中一家的 API Key。')).toBeTruthy();
+    expect(within(card('图片生成')).getByText('目前没有可用的图片模型。请添加 OpenAI、Google，或在供应商里刷新模型列表。')).toBeTruthy();
     cleanup();
     renderImage({ models: [], image_offered_by: ['openai'] }, 'zh');
-    expect(within(card('图片生成')).getByText('图片生成需要 OpenAI 的 API Key。')).toBeTruthy();
+    expect(within(card('图片生成')).getByText('目前没有可用的图片模型。请添加 OpenAI，或在供应商里刷新模型列表。')).toBeTruthy();
+    cleanup();
+    renderImage({ models: [], image_offered_by: [] });
+    expect(within(card('Image generation')).getByText('No image model is available. Add a provider with image models or refresh your providers\' model lists.')).toBeTruthy();
+  });
+
+  it('MH-HOSTED-UI-022: default dropdown lists all discovered IDs and hides redundant ID / ID[:80] auto descriptions', async () => {
+    const user = userEvent.setup();
+    const longId = 'relay/very-long-discovered-image-model-identifier-exceeding-eighty-characters-v123456';
+    const discovered: HostedImageModel[] = [
+      { source_id: RELAY.id, model_id: 'gpt-image-2', description: 'fallback ignored for shipped copy', billing: 'metered', price: null },
+      { source_id: RELAY.id, model_id: 'gpt-image-3', description: 'gpt-image-3', billing: 'metered', price: null },
+      { source_id: GROK.id, model_id: 'grok-imagine-image', description: 'Fast xAI image generation', billing: 'metered', price: { usd: 0.02, basis: 'list' } },
+      { source_id: GROK.id, model_id: 'grok-imagine-image-pro', description: 'Literal $t(common.loading) text', billing: 'metered', price: null },
+      { source_id: GOOGLE.id, model_id: 'gemini-3.1-flash-image-preview', description: '', billing: 'metered', price: null },
+      { source_id: RELAY.id, model_id: 'xai/grok-imagine-image:free', description: 'Relay colon-suffixed model', billing: 'metered', price: null },
+      { source_id: RELAY.id, model_id: longId, description: longId.slice(0, 80), billing: 'metered', price: null },
+    ];
+    const onSave = renderImage({
+      models: discovered,
+      effective_default: { source_id: RELAY.id, model_id: 'gpt-image-3' },
+    }, 'zh');
+
+    const imageCard = card('图片生成');
+    const picker = within(imageCard).getByRole('combobox', { name: '默认图片模型' }) as HTMLSelectElement;
+    expect([...picker.options].map((option) => option.textContent)).toEqual([
+      '自动（gpt-image-3 · relay-gpt）',
+      'gpt-image-2 · relay-gpt',
+      'gpt-image-3 · relay-gpt',
+      'grok-imagine-image · Grok',
+      'grok-imagine-image-pro · Grok',
+      'gemini-3.1-flash-image-preview · Google AI Studio',
+      'xai/grok-imagine-image:free · relay-gpt',
+      `${longId} · relay-gpt`,
+    ]);
+
+    // Shipped models keep localized copy; discovered models show literal fallback and hide empty, ID, or ID[:80] auto copy.
+    const rows = within(imageCard).getAllByRole('listitem');
+    expect(rows[0].textContent).toContain('写实照片、图中文字准确，支持按参考图编辑');
+    expect(rows[1].querySelector('.model-hub-tool-note')).toBeNull();
+    expect(rows[2].textContent).toContain('Fast xAI image generation');
+    expect(rows[3].textContent).toContain('Literal $t(common.loading) text');
+    expect(rows[4].querySelector('.model-hub-tool-note')).toBeNull();
+    expect(rows[5].textContent).toContain('Relay colon-suffixed model');
+    expect(rows[6].querySelector('.model-hub-tool-note')).toBeNull();
+
+    await user.selectOptions(picker, 'gemini-3.1-flash-image-preview · Google AI Studio');
+    expect(onSave).toHaveBeenLastCalledWith('image_generate', {
+      default_model: { source_id: GOOGLE.id, model_id: 'gemini-3.1-flash-image-preview' },
+    });
+    await user.selectOptions(picker, 'xai/grok-imagine-image:free · relay-gpt');
+    expect(onSave).toHaveBeenLastCalledWith('image_generate', {
+      default_model: { source_id: RELAY.id, model_id: 'xai/grok-imagine-image:free' },
+    });
+  });
+
+  it('MH-HOSTED-UI-022: keeps an unavailable saved discovered model visible while naming the discovered fallback', () => {
+    renderImage({
+      models: [
+        { source_id: GROK.id, model_id: 'grok-imagine-image-pro', description: '', billing: 'metered', price: null },
+        { source_id: GOOGLE.id, model_id: 'gemini-3.1-flash-image-preview', description: '', billing: 'metered', price: null },
+      ],
+      default_model: { source_id: RELAY.id, model_id: 'gpt-image-3', available: false },
+      effective_default: { source_id: GROK.id, model_id: 'grok-imagine-image-pro' },
+    });
+    const imageCard = card('Image generation');
+    const picker = within(imageCard).getByRole('combobox', { name: 'Default image model' }) as HTMLSelectElement;
+    expect(picker.selectedOptions[0].textContent).toBe('gpt-image-3 · relay-gpt (unavailable)');
+    expect(within(imageCard).getByText('The saved default isn\'t available now, so grok-imagine-image-pro · Grok is used.')).toBeTruthy();
   });
 });
 

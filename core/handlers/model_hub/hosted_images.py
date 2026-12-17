@@ -1,6 +1,6 @@
 """``image_generate`` direct execution (``vibey-hosted-tools.md`` §7.2, §7.4).
 
-The call names one model from its turn's frozen enum. This module owns what a
+A call names one model or takes the turn's default. This module owns what a
 call may carry, the images-endpoint request it becomes, and how the endpoint's
 answer becomes the canonical record and the image bytes; the service owns the
 call itself, and Vibey saves the images through its media sink.
@@ -63,7 +63,7 @@ def parse_image_call(payload: object) -> ImageCall:
     model, prompt = arguments.get("model"), arguments.get("prompt")
     size, n, images = arguments.get("size"), arguments.get("n"), arguments.get("images")
     if (
-        not isinstance(model, str) or not model
+        (model is not None and not isinstance(model, str))
         or not isinstance(prompt, str) or not prompt.strip()
         or (size is not None and size_form(size) is None)
         or (n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_IMAGES))
@@ -81,7 +81,7 @@ def parse_image_call(payload: object) -> ImageCall:
         if mime is None:
             raise ExecutorCallRefused("invalid_request_error", 400)
         references.append((mime, encoded))
-    return ImageCall(model, prompt, size, n, tuple(references))
+    return ImageCall(model or "", prompt, size, n, tuple(references))
 
 
 def _image_mime(data: bytes) -> str | None:
@@ -105,7 +105,7 @@ def unsupported_argument(call: ImageCall, spec: ImageModelSpec) -> str | None:
     return None
 
 
-def image_request(call: ImageCall, spec: ImageModelSpec) -> dict[str, Any]:
+def image_request(call: ImageCall, spec: ImageModelSpec, *, xai_key: bool = False) -> dict[str, Any]:
     """The images-endpoint body: the model's fixed fields, then what the call names.
 
     The engine routes a body with reference images to ``/v1/images/edits``.
@@ -117,7 +117,17 @@ def image_request(call: ImageCall, spec: ImageModelSpec) -> dict[str, Any]:
     if call.size is not None:
         body[_SIZE_FIELDS[size_form(call.size)]] = call.size
     if call.images:
-        body["images"] = [{"image_url": f"data:{mime};base64,{data}"} for mime, data in call.images]
+        urls = [f"data:{mime};base64,{data}" for mime, data in call.images]
+        if xai_key:
+            # The compatibility executor passes JSON through. Mirror CPA's native
+            # appendXAIImagesEditRefsDoc: singular image, plural images.
+            refs = [{"type": "image_url", "url": url} for url in urls]
+            if len(refs) == 1:
+                body["image"] = refs[0]
+            else:
+                body["images"] = refs
+        else:
+            body["images"] = [{"image_url": url} for url in urls]
     return body
 
 

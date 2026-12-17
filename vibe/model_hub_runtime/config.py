@@ -17,7 +17,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     openai_compatible_endpoint,
     validate_api_key_auth_scheme,
 )
-from vibe.backend_model_catalog import IMAGE_PROTOCOLS, source_image_models
+from vibe.backend_model_catalog import image_key_route
 from vibe.model_hub_runtime.native_responses_projection import eligible_source
 from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore, RuntimeSecrets, SourceRecord
 
@@ -166,6 +166,7 @@ def render_engine_config(
         if source.credential_ref in keys:  # OAuth grants are watched auth files, not YAML values.
             _append_source(payload, source, state_store, generation, api_key=keys[source.credential_ref],
                            native=native_responses and eligible_source(source))
+            _append_images(payload, source, generation, keys[source.credential_ref])
     return yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
 
 
@@ -221,10 +222,7 @@ def _append_source(
     # Its name match is looser than a routed ID (see _engine_model_name) and
     # takes the first entry that matches, so models it cannot tell apart are
     # declared text-only together or not at all.
-    images = image_model_ids(source)
-    # A Google Source's image models live on the internal OpenAI-compatible entry below, not the Gemini one.
-    chat_images = () if source.protocol == "google" else images
-    routed = tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids, *chat_images)))
+    routed = tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids)))
     marked = set(source.text_only_model_ids) if source.protocol == "openai_chat" else set()
     unmarked_names = {_engine_model_name(model) for model in routed if model not in marked}
     text_only = {model for model in marked if _engine_model_name(model) not in unmarked_names}
@@ -240,10 +238,6 @@ def _append_source(
             entry["thinking"] = _thinking_support(source, model, reasoning_efforts)
         if model in text_only:
             entry["input-modalities"] = ["text"]
-        if model in images and source.protocol == "openai_chat":
-            # An OpenAI-compatible entry serves the images endpoints only for a model it flags
-            # (CPA config_types.go OpenAICompatibilityModel.Image); gpt-image names pass unflagged.
-            entry["image"] = True
         models.append(entry)
     if source.protocol == "google":
         base_url = source.base_url or official_api_key_base_url(source.vendor)
@@ -264,23 +258,6 @@ def _append_source(
             # CPA substitutes its native Gemini catalog for an empty models list.
             entry["excluded-models"] = ["*"]
         payload.setdefault("gemini-api-key", []).append(entry)
-        if images:
-            # The engine's images endpoints serve an image model only from an OpenAI-compatible entry that flags it
-            # (CPA openai_images_handlers.go), so the same key also registers its image models on Google's
-            # OpenAI-compatible root, under the Source's own prefix: still one Source and one credential.
-            payload.setdefault("openai-compatibility", []).append(
-                {
-                    "name": f"{source.prefix}-images",
-                    "prefix": source.prefix,
-                    "base-url": f"{root}/v1beta/openai",
-                    "api-key-entries": [{"api-key": api_key}],
-                    "models": [
-                        {"name": model, "alias": model, "display-name": reload_display_name(model, generation),
-                         "image": True}
-                        for model in images
-                    ],
-                }
-            )
         return
     if source.protocol == "anthropic":
         base_url = source.base_url
@@ -348,9 +325,32 @@ def _append_source(
     raise EngineStateError("unsupported source protocol")
 
 
+def _append_images(payload: dict[str, Any], source: SourceRecord, generation: str, api_key: str) -> None:
+    # CPA d2eeed23 only accepts arbitrary model IDs via a flagged compatibility
+    # entry. Never flag a chat row or shadow it with a second provider: the
+    # image-only prefix is private to this key, including on Responses relays.
+    images = image_model_ids(source)
+    if not images:
+        return
+    base = source.base_url or official_api_key_base_url(source.vendor)
+    if not base:
+        raise EngineStateError("Image source requires a base URL")
+    root = (f"{google_api_base_url(base)}/v1beta/openai" if source.protocol == "google"
+            else openai_compatible_endpoint(base))
+    payload.setdefault("openai-compatibility", []).append({
+        "name": image_prefix(source), "prefix": image_prefix(source), "base-url": root,
+        "api-key-entries": [{"api-key": api_key}],
+        "models": [
+            {"name": model.removeprefix("models/") if source.protocol == "google" else model,
+             "alias": model, "display-name": reload_display_name(model, generation), "image": True}
+            for model in images
+        ],
+    })
+
+
 def registered_model_ids(source: SourceRecord) -> tuple[str, ...]:
     """The model ids an API-key Source registers in the rendered YAML, each routed as ``prefix/model``."""
-    return tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids, *image_model_ids(source))))
+    return tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids)))
 
 
 def expected_model_names(
@@ -366,23 +366,19 @@ def expected_model_names(
             continue
         for model in registered_model_ids(source):
             expected[f"{source.prefix}/{model}"] = reload_display_name(model, generation)
+        for model in image_model_ids(source):
+            expected[f"{image_prefix(source)}/{model}"] = reload_display_name(model, generation)
     return expected
 
 
+def image_prefix(source: SourceRecord) -> str:
+    return f"{source.prefix}-images"
+
+
 def image_model_ids(source: SourceRecord) -> tuple[str, ...]:
-    """The vendor's image models an API-key Source's engine entry registers, so ``image_generate`` can route them.
+    """Register active inventory, including explicit-only aliases, never route-only ids."""
 
-    Only models whose route was verified on API keys, on a protocol whose engine
-    entry serves the images endpoints; on a ``custom`` Source, only those it lists.
-    """
-
-    if source.protocol not in IMAGE_PROTOCOLS:
-        return ()
-    return tuple(
-        spec.id
-        for spec in source_image_models(source.vendor, source.protocol, source.model_ids)
-        if "api_key" in spec.kinds
-    )
+    return source.model_ids if image_key_route(source.vendor, source.protocol) else ()
 
 
 def _engine_model_name(model: str) -> str:

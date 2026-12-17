@@ -142,7 +142,7 @@ def _config(tools: dict[str, ModelHubHostedToolConfig] | None = None, sources=AL
     return config
 
 
-def _evidence(tmp_path, *refused) -> HostedEvidence:
+def _evidence(tmp_path, *refused, sources=ALL) -> HostedEvidence:
     """Evidence holding a current refusal for each (source, model_id, tool, aspect)."""
 
     store = CapabilityEvidenceStore(tmp_path / "evidence.json")
@@ -154,7 +154,7 @@ def _evidence(tmp_path, *refused) -> HostedEvidence:
                 status="unsupported", observed_at=NOW, wire=evidence.wire_for(source, model_id),
                 source_identity=identity_digest(source), detail="400 invalid_request_error",
             ),
-            live=lambda: ALL,
+            live=lambda: sources,
             wire_for=evidence.wire_for,
         )
     return evidence
@@ -234,12 +234,12 @@ RELAY_MODELS = ("gpt-6-luna", "grok-4.20-0309-non-reasoning", "claude-haiku-5-5"
         ("openai_responses", RELAY_MODELS,
          {"gpt-6-luna": {"web_search"}, "grok-4.20-0309-non-reasoning": {"web_search", "x_search"},
           "claude-haiku-5-5": set()},
-         {"web_search": "gpt-6-luna", "x_search": "grok-4.20-0309-non-reasoning"}, ["gpt-image-2"]),
+         {"web_search": "gpt-6-luna", "x_search": "grok-4.20-0309-non-reasoning"}, ["gpt-image-2", "gemini-2.5-flash-image"]),
         # Anthropic's protocol: Claude's web search, natively and as executor; it has no image endpoint.
         ("anthropic", RELAY_MODELS, {"claude-haiku-5-5": {"web_search"}, "gpt-6-luna": set()},
          {"web_search": "claude-haiku-5-5"}, []),
-        # Chat Completions declares no search; Gemini's image models are its vendor's Chat Completions ones.
-        ("openai_chat", RELAY_MODELS, {"gpt-6-luna": set()}, {}, ["gemini-2.5-flash-image"]),
+        # Both OpenAI protocols get a separate images entry; Chat Completions declares no native search.
+        ("openai_chat", RELAY_MODELS, {"gpt-6-luna": set()}, {}, ["gpt-image-2", "gemini-2.5-flash-image"]),
         # No executor model listed and no image model listed: the vendor's are not guessed, unlike a hop's model.
         # A model no vendor claims takes no priors at all.
         ("openai_responses", ("gpt-6-astra", "deepseek-chat"), {"gpt-6-astra": {"web_search"}, "deepseek-chat": set()},
@@ -286,6 +286,51 @@ def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
     assert [candidate.source.id for candidate in executor_candidates(
         _config(), "web_search", evidence=refused, spec_for=_spec_for,
     )] == ["src_oai00001"]
+
+
+@pytest.mark.parametrize(("vendor", "protocol", "models", "available"), [
+    ("openai", "openai_responses", ("gpt-image-1.5", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst"), 3),
+    ("xai", "openai_chat", ("grok-imagine-image", "grok-imagine-image-quality", "grok-imagine-image-2.0"), 3),
+    ("gemini", "openai_chat", ("gemini-3.1-flash-image", "imagen-next", "gpt-image-2"), 1),
+    ("gemini", "google", ("gemini-3.1-flash-image",), 0),
+    ("openai", "openai_chat", ("gpt-image-2.6",), 0),
+])
+def test_subscription_images_require_native_protocol_and_inventory(tmp_path, monkeypatch, vendor, protocol, models, available):
+    """MH-HOSTED-001: OAuth cannot borrow a key's compatibility aliases or a different vendor's route."""
+    monkeypatch.undo()
+    source = _source("src_sub00001", vendor, protocol, "chat", kind="subscription", listed=models)
+    choices = image_choices(_config(sources=[source]), evidence=_evidence(tmp_path))
+    assert {item.model_id for item in choices.models} == set(models[:available])
+
+
+def test_an_explicit_alias_skips_refused_sources_at_freeze(tmp_path, monkeypatch):
+    """A refused earlier Source cannot shadow the working route or reappear when evidence clears mid-turn."""
+    monkeypatch.undo()
+    first = _source("src_first001", "openai", "openai_responses", "gpt-image-2.6", listed=("relay/art",))
+    second = _source("src_next0001", "custom", "openai_chat", "relay/art")
+    turn = freeze_turn_tools(
+        _config(sources=[first, second]),
+        evidence=_evidence(tmp_path, (first, "relay/art", "image_generate", "call"), sources=[first, second]),
+        spec_for=hosted_tool_spec,
+    )
+    choice = hosted_tools_module.image_for_call(turn, "relay/art")
+    assert choice is not None and choice.source_id == second.id
+
+
+def test_an_exact_image_output_signal_adds_only_listed_models(tmp_path, monkeypatch):
+    """MH-HOSTED-001: a cache hit on image input alone must not advertise a vision model."""
+    from vibe import models_dev_catalog
+
+    monkeypatch.undo()
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_stamp", lambda: (str(tmp_path), 1, 1))
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", lambda: {"relay": {"models": {
+        "canvas": {"modalities": {"output": ["image"]}},
+        "vision": {"modalities": {"input": ["image"], "output": ["text"]}},
+        "unlisted": {"modalities": {"output": ["image"]}},
+    }}})
+    source = _source("src_rly00001", "custom", "openai_chat", "vision", listed=("canvas", "canvas-fast"))
+    choices = image_choices(_config(sources=[source]), evidence=_evidence(tmp_path))
+    assert [item.model_id for item in choices.models] == ["canvas"]
 
 
 def test_the_image_enum_is_deterministic_with_the_default_first(tmp_path):

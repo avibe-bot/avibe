@@ -20,6 +20,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 
+from config.v2_config import ModelHubModelConfig
 from core.handlers.model_hub import hosted_tools as hosted_tools_module
 from core.handlers.model_hub.capability_evidence import EvidenceFeature
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
@@ -39,7 +40,7 @@ PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAh
 
 
 @asynccontextmanager
-async def _image_turn(tmp_path, monkeypatch, *, vendor, protocol, chat_model, base_path, answer):
+async def _image_turn(tmp_path, monkeypatch, *, vendor, protocol, chat_model, base_path, answer, listed=()):
     """A Vibey turn on one API-key Source, through the production gateway and the pinned engine."""
 
     requests: list[dict] = []
@@ -53,6 +54,7 @@ async def _image_turn(tmp_path, monkeypatch, *, vendor, protocol, chat_model, ba
         async with AsyncExitStack() as stack:
             root = await stack.enter_async_context(_server(respond))
             source = _source("src_imagee2e01", "Image key", vendor=vendor, protocol=protocol, model_id=chat_model)
+            source.models.extend(ModelHubModelConfig(id=name, provenance="discovered") for name in listed)
             source.base_url = root + base_path
             source.credential_ref = adapter.state_store.store_api_key(
                 "sk-synthetic-image-e2e", vendor=vendor, protocol=protocol, base_url=source.base_url,
@@ -102,7 +104,20 @@ SERVED = (200, {"created": 1, "data": [{"b64_json": PNG}], "size": "1536x1024", 
      {"model": "gemini-2.5-flash-image", "prompt": "a lighthouse at dusk", "size": "16:9", "n": 1},
      ("/v1beta/openai/images/generations", {"model": "gemini-2.5-flash-image", "prompt": "a lighthouse at dusk",
                                             "aspect_ratio": "16:9", "n": 1, "response_format": "b64_json"})),
-], ids=["openai-generate", "openai-edit", "gemini-generate"])
+    ("openai", "openai_responses", "gpt-6-astra", "/v1",
+     {"model": "gpt-image-2.7", "prompt": "a cat"},
+     ("/v1/images/generations", {"model": "gpt-image-2.7", "prompt": "a cat", "output_format": "jpeg", "output_compression": 90})),
+    ("xai", "openai_responses", "grok-4.6", "/v1",
+     {"model": "grok-imagine-image-2.0", "prompt": "a cat", "size": "16:9"},
+     ("/v1/images/generations", {"model": "grok-imagine-image-2.0", "prompt": "a cat", "aspect_ratio": "16:9", "response_format": "b64_json"})),
+    ("xai", "openai_chat", "grok-4.6", "/v1",
+     {"model": "grok-imagine-image-quality", "prompt": "a cat", "images": [PNG]},
+     ("/v1/images/edits", {"model": "grok-imagine-image-quality", "prompt": "a cat", "response_format": "b64_json",
+                           "image": {"type": "image_url", "url": f"data:image/png;base64,{PNG}"}})),
+    ("gemini", "google", "gemini-3-flash", "",
+     {"model": "imagen-next", "prompt": "a cat"},
+     ("/v1beta/openai/images/generations", {"model": "imagen-next", "prompt": "a cat", "response_format": "b64_json"})),
+], ids=["openai-generate", "openai-edit", "gemini-generate", "future", "xai-responses", "xai-chat", "imagen"])
 async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
     tmp_path, monkeypatch, vendor, protocol, chat_model, base_path, arguments, upstream,
 ):
@@ -110,7 +125,7 @@ async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
 
     async with _image_turn(
         tmp_path, monkeypatch, vendor=vendor, protocol=protocol, chat_model=chat_model, base_path=base_path,
-        answer=SERVED,
+        answer=SERVED, listed=(arguments["model"],),
     ) as (service, source, hop, call, requests):
         assert arguments["model"] in {model["model_id"] for model in hop["hosted_tools"]["image_generate"]["models"]}
         status, answer = await call(arguments)
@@ -129,12 +144,27 @@ async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
 
 
 @pytest.mark.asyncio
+async def test_listed_alias_reaches_the_image_endpoint_without_being_advertised(tmp_path, monkeypatch):
+    """MH-HOSTED-GATEWAY-007: never strip a relay's namespace or send it to the chat provider."""
+    async with _image_turn(
+        tmp_path, monkeypatch, vendor="custom", protocol="openai_responses", chat_model="chat", base_path="/v1",
+        answer=SERVED, listed=("gpt-image-2.6", "relay/art"),
+    ) as (_service, _source, hop, call, requests):
+        assert [m["model_id"] for m in hop["hosted_tools"]["image_generate"]["models"]] == ["gpt-image-2.6"]
+        status, answer = await call({"model": "relay/art", "prompt": "a cat"})
+    assert status == 200 and answer["images"] == [{"data": PNG}]
+    assert requests == [{"path": "/v1/images/generations", "body": {
+        "model": "relay/art", "prompt": "a cat", "response_format": "b64_json",
+    }}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("refusal", ["engine", "upstream"])
 async def test_only_an_upstream_refusal_teaches_that_a_source_lacks_an_image_model(tmp_path, monkeypatch, refusal):
     """MH-HOSTED-GATEWAY-007: the engine's own refusal is never learned; the upstream's 404 is, for the endpoint."""
 
     if refusal == "engine":
-        # xAI's image model as the overlay might list it: the pinned engine refuses it on its own.
+        # Simulate a stale offer with no corresponding engine registration.
         grok = backend_model_catalog.ImageModelSpec(
             "grok-imagine-image", "Grok Imagine", ("size",), ("ratio",), kinds=("api_key",),
         )
@@ -142,13 +172,16 @@ async def test_only_an_upstream_refusal_teaches_that_a_source_lacks_an_image_mod
             hosted_tools_module, "source_image_models",
             lambda vendor, protocol, listed: (grok,) if vendor == "xai" else (),
         )
+        from vibe.model_hub_runtime import config as engine_config
+
+        monkeypatch.setattr(engine_config, "image_model_ids", lambda source: ())
         vendor, chat_model, model = "xai", "grok-4.6", "grok-imagine-image"
     else:
         vendor, chat_model, model = "openai", "gpt-6-astra", "gpt-image-2"
     not_served = (404, {"error": {"message": "Not Found", "type": "invalid_request_error"}})
     async with _image_turn(
         tmp_path, monkeypatch, vendor=vendor, protocol="openai_responses", chat_model=chat_model, base_path="/v1",
-        answer=not_served,
+        answer=not_served, listed=(model,),
     ) as (service, source, _hop, call, requests):
         status, answer = await call({"model": model, "prompt": "a lighthouse"})
         refused = service.hosted_evidence().unsupported(source, model, EvidenceFeature.hosted("image_generate", "call"))

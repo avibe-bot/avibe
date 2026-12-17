@@ -1882,7 +1882,7 @@ def test_config_generation_is_private_and_never_logs_secrets(
     assert payload["openai-compatibility"][0]["api-key-entries"][0]["api-key"] == ("upstream-secret-value")
     assert {
         entry["base-url"] for entry in payload["openai-compatibility"]
-    } == {"https://api.example.test/v1", "https://api.deepseek.com/v1"}
+    } == {"https://api.example.test/v1", "https://api.deepseek.com/v1", "https://api.openai.com/v1"}
     assert len(payload["codex-api-key"]) == 2
     assert {entry["base-url"] for entry in payload["codex-api-key"]} == {"https://api.openai.com/v1"}
     responses_entry = next(
@@ -1897,8 +1897,6 @@ def test_config_generation_is_private_and_never_logs_secrets(
             "display-name": "model-a #0",
             "thinking": {"levels": ["high", "low"]},
         },
-        # An OpenAI key's engine entry registers the vendor's image models too (vibey-hosted-tools.md §7.4).
-        {"name": "gpt-image-2", "alias": "gpt-image-2", "display-name": "gpt-image-2 #0"},
     ]
     assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(store.auth_dir.stat().st_mode) == 0o700
@@ -2039,22 +2037,23 @@ def test_an_api_key_engine_entry_registers_its_vendors_image_models(tmp_path: Pa
         return {model["name"]: model.get("image") for model in entry["models"]}
 
     [openai] = payload["codex-api-key"]
-    assert models(openai) == {"gpt-6-astra": None, "gpt-image-2": None}
-    custom, gemini_images = sorted(payload["openai-compatibility"], key=lambda entry: entry["base-url"])
-    # A Gemini key speaks Gemini: its models keep Google's names as the alias they are routed by, the bare id as the
-    # upstream name; its image models live on an internal OpenAI-compatible entry of the same key and prefix.
+    assert models(openai) == {"gpt-6-astra": None}
+    by_prefix = {entry["prefix"]: entry for entry in payload["openai-compatibility"]}
+    sources = {source.source_id: source for source in store.list_sources()}
+    # Chat models keep their original registration. Image-only routes cannot shadow them.
     [gemini] = payload["gemini-api-key"]
     assert {model["alias"]: model["name"] for model in gemini["models"]} == {
         "models/gemini-3-flash": "gemini-3-flash", "models/gemini-2.5-flash-image": "gemini-2.5-flash-image",
     }
-    assert gemini_images["prefix"] == gemini["prefix"] and gemini_images["base-url"].endswith("/v1beta/openai")
-    assert models(gemini_images) == {"gemini-2.5-flash-image": True, "gemini-3-pro-image-preview": True}
-    # Gemini's image models are Chat Completions ones; GPT Image's vendor speaks Responses, so it stays a chat row.
-    assert models(custom) == {"model-a": None, "gemini-2.5-flash-image": True, "gpt-image-2": None}
-    sources = {source.source_id: source for source in store.list_sources()}
+    gemini_images = by_prefix[gemini["prefix"] + "-images"]
+    assert gemini_images["base-url"].endswith("/v1beta/openai")
+    assert models(gemini_images) == {"gemini-3-flash": True, "gemini-2.5-flash-image": True}
+    custom = by_prefix[sources["src_custom0001"].prefix]
+    assert models(custom) == {"model-a": None, "gemini-2.5-flash-image": None, "gpt-image-2": None}
+    assert models(by_prefix[custom["prefix"] + "-images"]) == dict.fromkeys(models(custom), True)
     expected = expected_model_names(store.list_sources(), store, "0")
-    assert f'{sources["src_openai0001"].prefix}/gpt-image-2' in expected
-    assert f'{sources["src_gemini0001"].prefix}/gemini-3-pro-image-preview' in expected
+    assert f'{openai["prefix"]}-images/gpt-6-astra' in expected
+    assert f'{gemini["prefix"]}-images/models/gemini-2.5-flash-image' in expected
 
 
 def test_only_an_xai_responses_entry_marks_its_models_is_compat(tmp_path: Path) -> None:
@@ -2088,7 +2087,7 @@ def test_only_an_xai_responses_entry_marks_its_models_is_compat(tmp_path: Path) 
     }
     assert compat == {
         "https://api.x.ai/v1": {"grok-4.3": True, "grok-4.20-0309-reasoning": True},
-        "https://api.openai.com/v1": {"gpt-6-astra": None, "gpt-image-2": None},
+        "https://api.openai.com/v1": {"gpt-6-astra": None},
         "https://relay.example.test/v1": {"grok-4.3": None},
     }
 
@@ -2108,7 +2107,7 @@ def _rendered_text_only(tmp_path: Path, model_ids: tuple[str, ...], text_only: t
         sources=store.list_sources(),
         state_store=store,
     )
-    [compat] = yaml.safe_load(config_path.read_text(encoding="utf-8"))["openai-compatibility"]
+    compat, _images = yaml.safe_load(config_path.read_text(encoding="utf-8"))["openai-compatibility"]
     return {model["name"] for model in compat["models"] if model.get("input-modalities") == ["text"]}
 
 
@@ -4312,6 +4311,10 @@ def _fixture_supervisor(
     )
 
 
+def _key_routes(prefix: str, *models: str) -> set[str]:
+    return {f"{address}/{model}" for address in (prefix, prefix + "-images") for model in models}
+
+
 def test_source_sync_hot_reloads_a_running_engine_without_restart(tmp_path: Path) -> None:
     supervisor, store = _fixture_supervisor(tmp_path)
     credential_ref = store.store_api_key("upstream-secret", base_url="https://api.example.test/v1")
@@ -4325,10 +4328,10 @@ def test_source_sync_hot_reloads_a_running_engine_without_restart(tmp_path: Path
         prefix = store.get_source("src_fixture123").prefix
         assert supervisor._process is process
         assert supervisor._connection == connection
-        assert client.list_model_ids() == {f"{prefix}/model-a", f"{prefix}/model-b"}
+        assert client.list_model_ids() == _key_routes(prefix, "model-a") | {f"{prefix}/model-b"}
         asyncio.run(adapter.sync_sources([_binding(credential_ref)]))
         assert supervisor._process is process
-        assert client.list_model_ids() == {f"{prefix}/model-a"}
+        assert client.list_model_ids() == _key_routes(prefix, "model-a")
         instance_dir = store.root / "instances" / "install-1"
         assert (instance_dir / "config-reloads").read_text().count("reload") == 2
         assert "model-b" not in (instance_dir / "config.yaml").read_text()
@@ -4367,7 +4370,7 @@ def test_an_engine_that_lost_its_configuration_is_reported_once_and_restarted_by
         assert supervisor._process is not lost and lost.poll() is not None
         prefix = store.get_source("src_fixture123").prefix
         restored = EngineClient(supervisor.ensure_running())
-        assert restored.list_model_ids() == {f"{prefix}/model-a", f"{prefix}/model-b"}
+        assert restored.list_model_ids() == _key_routes(prefix, "model-a") | {f"{prefix}/model-b"}
         # A second drainer of the same loss finds the engine answering.
         restarted = supervisor._process
         supervisor.restart_lost_engine()
@@ -4404,7 +4407,7 @@ def test_a_source_save_restores_an_engine_whose_reload_tore_its_config(
             asyncio.run(adapter.sync_sources([_binding(credential_ref, route_model_ids=("model-b",))]))
         assert supervisor._process is not torn and torn.poll() is not None
         prefix = store.get_source("src_fixture123").prefix
-        assert EngineClient(supervisor.ensure_running()).list_model_ids() == {f"{prefix}/model-a", f"{prefix}/model-b"}
+        assert EngineClient(supervisor.ensure_running()).list_model_ids() == _key_routes(prefix, "model-a") | {f"{prefix}/model-b"}
         [report] = [record.getMessage() for record in caplog.records if "lost its configuration" in record.getMessage()]
         assert reported in report
     finally:
@@ -4528,7 +4531,7 @@ def test_a_key_replacement_reloads_without_reading_the_old_credential(
         with caplog.at_level(logging.WARNING, logger="vibe.model_hub_runtime.supervisor"):
             asyncio.run(adapter.sync_sources([_binding(new_ref)]))
         prefix = store.get_source("src_fixture123").prefix
-        assert EngineClient(connection).list_model_ids() == {f"{prefix}/model-a"}
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a")
         warnings = [record.getMessage() for record in caplog.records if "previous credential" in record.getMessage()]
         assert warnings == ([] if error is None else [
             f"Model Hub reload cannot read the previous credential of source=src_fixture123 error={error}; "
@@ -4559,7 +4562,7 @@ def test_removing_a_source_with_an_unreadable_credential_is_confirmed_only_once_
         # The write is neither acknowledged nor applied: the engine still serves the removed Source.
         with pytest.raises((EngineStateError, EngineUnavailableError)):
             asyncio.run(adapter.sync_sources([]))
-        assert EngineClient(connection).list_model_ids() == {f"{prefix}/model-a"}
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a")
     finally:
         supervisor.stop()
 
@@ -4575,7 +4578,7 @@ def test_source_sync_never_restarts_a_live_engine_that_lost_the_reload_ack(tmp_p
         asyncio.run(adapter.sync_sources([_binding(credential_ref, route_model_ids=("model-b",))]))
         prefix = store.get_source("src_fixture123").prefix
         assert supervisor._process is process
-        assert EngineClient(connection).list_model_ids() == {f"{prefix}/model-a", f"{prefix}/model-b"}
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a") | {f"{prefix}/model-b"}
     finally:
         supervisor.stop()
 
@@ -4619,7 +4622,7 @@ def test_source_sync_of_an_exited_engine_is_applied_at_next_start(tmp_path: Path
         prefix = store.get_source("src_fixture123").prefix
         connection = supervisor.ensure_running()
         assert supervisor._process is not exited
-        assert EngineClient(connection).list_model_ids() == {f"{prefix}/model-a", f"{prefix}/model-b"}
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a") | {f"{prefix}/model-b"}
     finally:
         supervisor.stop()
 
@@ -4647,7 +4650,7 @@ def test_credential_revocation_hot_reloads_a_live_engine_without_restart(tmp_pat
         assert "new-upstream-secret" in live_config
         assert not stale_config.exists()
         prefix = store.get_source("src_fixture123").prefix
-        assert EngineClient(connection).list_model_ids() == {f"{prefix}/model-a"}
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a")
     finally:
         supervisor.stop()
 
@@ -4693,7 +4696,7 @@ def test_source_sync_of_a_stopped_engine_is_applied_at_next_start(tmp_path: Path
     try:
         connection = supervisor.ensure_running()
         prefix = store.get_source("src_fixture123").prefix
-        assert EngineClient(connection).list_model_ids() == {f"{prefix}/model-a", f"{prefix}/model-b"}
+        assert EngineClient(connection).list_model_ids() == _key_routes(prefix, "model-a") | {f"{prefix}/model-b"}
     finally:
         supervisor.stop()
 

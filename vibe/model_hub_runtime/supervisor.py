@@ -40,6 +40,8 @@ from vibe.model_hub_runtime.client import EngineClient, EngineClientError, Engin
 from vibe.shutdown_diagnostics import register_shutdown_hook
 from vibe.model_hub_runtime.config import (
     expected_model_names,
+    image_model_ids,
+    image_prefix,
     registered_model_ids,
     render_engine_config,
     write_engine_config,
@@ -449,6 +451,7 @@ class EngineSupervisor:
                     type(exc.__cause__).__name__ if exc.__cause__ is not None else "NonObjectDocument",
                 )
                 names.update(f"{source.prefix}/{model}" for model in registered_model_ids(source))
+                names.update(f"{image_prefix(source)}/{model}" for model in image_model_ids(source))
         return frozenset(names)
 
     def _await_models_locked(

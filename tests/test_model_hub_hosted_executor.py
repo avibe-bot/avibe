@@ -1364,6 +1364,7 @@ async def test_a_turn_keeps_its_tools_and_executor_order_until_the_next_turn(tmp
         LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=XAI), _responses(WEB_CALL, WEB_ANSWER)),
         LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=OPENAI), _responses(WEB_CALL, WEB_ANSWER)),
     ])
+    service.store.config.sources[0].models.append(ModelHubModelConfig(id="grok-imagine-image", provenance="discovered"))
     _bind(service, "web_search", (XAI, "grok-4.6"))
     service.store.config.hosted_tools["x_search"] = ModelHubHostedToolConfig(enabled=False)
     gateway = ModelHubTurnGateway(service)
