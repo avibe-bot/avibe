@@ -182,6 +182,7 @@ from core.agent_core.messages import (
     text,
     usage_to_dict,
 )
+from core.agent_core.tools.agy_builtins import agy_builtin_result
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
 from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
@@ -1750,6 +1751,8 @@ class Agent:
                     gated.append((call, ToolResult((text(call_skip or skip or _SKIPPED),), is_error=True), False))
                     continue
                 call, result, ended = await self._gate(call, self.hooks)
+                if result is None and call.name not in tools:
+                    result = agy_builtin_result(call.name, tools)
                 if result is None and call.name not in tools:
                     result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
                 gated.append((call, result, not ended))
