@@ -45,12 +45,14 @@ export function httpsOrigin(value: unknown): string {
   return text;
 }
 
+export type ManifestRoots = Readonly<Record<string, string>>;
+export const manifestRootsAsset = 'manifest-roots.json';
+
 interface ManifestAuthority {
   issuer: string;
   clientId: string;
   accountId: string;
-  keyId: string;
-  root: CryptoKey;
+  roots: ManifestRoots;
 }
 
 function decodeObject(encoded: string) {
@@ -62,10 +64,16 @@ export async function verifyManifest(compact: string, authority: ManifestAuthori
   const [header, payload, signature] = parts;
   if (parts.length !== 3 || !header || !payload || !signature) throw new Error('Invalid compact JWS');
   const { typ, alg, kid, ...extra } = decodeObject(header);
-  if (typ !== 'avibe-browser-manifest+jwt' || alg !== 'EdDSA' || kid !== authority.keyId || Object.keys(extra).length) {
+  if (typ !== 'avibe-browser-manifest+jwt' || alg !== 'EdDSA' || typeof kid !== 'string' ||
+      !Object.hasOwn(authority.roots, kid) || Object.keys(extra).length) {
     throw new Error('Untrusted manifest signer');
   }
-  if (!await crypto.subtle.verify('Ed25519', authority.root, decodeBase64url(signature), utf8.encode(`${header}.${payload}`))) {
+  const publicKey = authority.roots[kid];
+  if (publicKey === undefined) throw new Error('Invalid manifest root');
+  const raw = decodeBase64url(publicKey);
+  if (raw.length !== 32) throw new Error('Invalid manifest root');
+  const root = await crypto.subtle.importKey('raw', raw, 'Ed25519', false, ['verify']);
+  if (!await crypto.subtle.verify('Ed25519', root, decodeBase64url(signature), utf8.encode(`${header}.${payload}`))) {
     throw new Error('Invalid manifest signature');
   }
   const claims = decodeObject(payload);
@@ -108,19 +116,23 @@ export async function verifyManifest(compact: string, authority: ManifestAuthori
 
 export interface KnownPin {
   pin: InstancePin;
+  // Preserve the latest verified observation across worker restarts, including changes awaiting approval.
   issued: number;
   retired: string[];
+  pending?: InstancePin;
 }
 
 export function updateKnownPin(previous: KnownPin | undefined, pin: InstancePin, issued: number): KnownPin {
   if (!previous) return { pin, issued, retired: [] };
-  const { pin: current, retired } = previous;
+  const { retired } = previous;
+  const current = previous.pending ?? previous.pin;
   if (issued < previous.issued || retired.includes(pin.bindingId)) throw new Error('Stale instance binding');
   if (pin.bindingId !== current.bindingId) {
     if (issued === previous.issued) throw new Error('Ambiguous instance binding');
-    return { pin, issued, retired: [...retired, current.bindingId] };
+    return { pin: previous.pin, pending: pin, issued, retired: [...retired, current.bindingId] };
   }
   if (pin.origin !== current.origin || pin.keyVersion < current.keyVersion ||
       (pin.keyVersion === current.keyVersion && pin.publicKey !== current.publicKey)) throw new Error('Invalid instance key change');
+  if (previous.pending || pin.publicKey !== current.publicKey) return { pin: previous.pin, pending: pin, issued, retired };
   return { pin, issued, retired };
 }

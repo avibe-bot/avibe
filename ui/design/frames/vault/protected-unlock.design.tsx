@@ -27,6 +27,7 @@ const vault = (status: Vault['status'], error: string | null = null): Vault => (
   afterCreated: () => {},
   lock: () => {},
   lockAndResetForPolicyChange: () => {},
+  clearAfterPasskeyReset: () => {},
   discardAndRefresh: idle,
   hasPasskey: () => true,
   passkeyUsableHere: () => true,

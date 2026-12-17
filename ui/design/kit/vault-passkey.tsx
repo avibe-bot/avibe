@@ -1,6 +1,6 @@
-// Proposal: reset and change the Vault's Passkey (ui/design: vault/passkey/*). The Vault's settings
-// dialog gains a 通行密钥 section; reset (nothing Protected) and change (old Passkey in hand) run inside
-// the same dialog, and every Passkey tap happens on sandbox.avibe.bot, whose card shows signed facts only.
+// Proposal: change the Vault's Passkey (ui/design: vault/passkey/change-*, phone-change-*).
+// Settings, reset, and lost-passkey frames have shipped and render the real components directly;
+// only the future Passkey change dialog steps and sandbox.avibe.bot cards remain here.
 // Flat sections divided by hairlines, no card inside the dialog. Draft zh copy inline. Props only.
 import clsx from 'clsx';
 import { Check, Fingerprint, KeyRound, Loader2, Lock, ShieldCheck } from 'lucide-react';
@@ -140,29 +140,6 @@ export function PasskeySettings({ state, note }: { state: PasskeyState; note?: R
   );
 }
 
-// ── 2. Reset ─────────────────────────────────────────────────────────────────
-
-export function ResetConfirm() {
-  return (
-    <Shell title="重置通行密钥">
-      <Head icon={KeyRound} title="重置通行密钥" sub="保险库里没有保护档条目，所以可以重置。" />
-      <Section>
-        <Facts
-          lines={[
-            '下次把条目改为保护档时，设置新的通行密钥。',
-            '旧通行密钥还留在浏览器或密码管理器里，可以自己删掉。',
-            '标准档条目照常使用；查看它的值、关闭「每次询问」时，会先请你设置新的通行密钥。',
-          ]}
-        />
-      </Section>
-      <Foot>
-        <Button variant="ghost">取消</Button>
-        <Button variant="default">重置</Button>
-      </Foot>
-    </Shell>
-  );
-}
-
 // ── 3. Change ────────────────────────────────────────────────────────────────
 
 export function ChangeIntro({ protectedCount }: { protectedCount: number }) {
@@ -215,40 +192,6 @@ export function ChangeConfirming() {
   );
 }
 
-// ── 4. Lost ──────────────────────────────────────────────────────────────────
-
-export function Lost({ protectedCount }: { protectedCount: number }) {
-  const none = protectedCount === 0;
-  return (
-    <Shell title="通行密钥丢了">
-      <Head icon={KeyRound} title="通行密钥丢了" />
-      <Section>
-        <Facts
-          lines={
-            none
-              ? ['保险库里没有保护档条目，可以直接重置，下次再设置新的。']
-              : [
-                  `${protectedCount} 个保护档条目只能用这个通行密钥打开，也只能用它更换。`,
-                  '它若同步在 iCloud 钥匙串或密码管理器里，同步了的设备上还能用。',
-                  '标准档条目不受影响。',
-                ]
-          }
-        />
-      </Section>
-      <Foot>
-        {none ? (
-          <>
-            <Button variant="ghost">取消</Button>
-            <Button variant="default">重置通行密钥</Button>
-          </>
-        ) : (
-          <Button variant="outline">知道了</Button>
-        )}
-      </Foot>
-    </Shell>
-  );
-}
-
 // ── sandbox.avibe.bot: signed facts only ──────────────────────────────────────────
 
 export function SandboxCard({ title, step, host, facts, button, phone = false }: {
@@ -287,16 +230,6 @@ export function SandboxCard({ title, step, host, facts, button, phone = false }:
           </Button>
         </div>
       </div>
-    </div>
-  );
-}
-
-/** The way in from where a lost Passkey is noticed: under the Protected unlock panel, the same answer. */
-export function LostLinkUnder({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="flex flex-col items-center">
-      <div className="w-full">{children}</div>
-      <span className="mt-10 w-fit cursor-pointer text-passkey-body font-medium text-cyan-ink hover:underline">通行密钥丢了？</span>
     </div>
   );
 }

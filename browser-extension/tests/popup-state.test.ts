@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrowserGroup, fixtureTab } from '../lib/browser-group';
-import { isPending, sameOffer, type Offer } from '../lib/popup-state';
+import { isPending, needsReconnectHeading, sameOffer, type Offer, type Snapshot } from '../lib/popup-state';
 
 const origin = 'http://127.0.0.1:1234';
 const tab = { id: 42, title: 'Fixture tab', url: `${origin}/invoice` } as chrome.tabs.Tab;
@@ -8,6 +8,22 @@ const offer: Offer = {
   requestId: 'request', instanceId: 'instance', instanceName: 'Home', origin: 'https://home.example.test',
   expiresAt: 200, chatTitle: 'Check the invoice', agentName: 'Avibe Agent',
 };
+
+it('uses the reconnect heading only when key confirmation is the sole idle status', () => {
+  const state: Snapshot = {
+    account: { email: 'owner@example.test' }, confirmedSetup: true, offers: [], tabs: [],
+    instances: [{ id: 'home', kind: 'personal', name: 'Home', origin: offer.origin, status: 'key-changed' }],
+  };
+  expect(needsReconnectHeading(state)).toBe(true);
+  const active = { ...offer, holdId: 'hold', startedAt: 150 };
+  const current = { id: 'office', kind: 'organization', name: 'Office', origin: 'https://office.example.test', status: 'connected' } as const;
+  for (const override of [
+    { instances: [...state.instances, current] }, { instances: [] }, { confirmedSetup: false },
+    { active }, { offers: [offer] }, { ended: { reason: 'taken-back', active } as const },
+  ]) {
+    expect(needsReconnectHeading({ ...state, ...override })).toBe(false);
+  }
+});
 
 describe('popup handover', () => {
   it('exposes only a settled tab on the configured fixture origin', () => {

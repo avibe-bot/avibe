@@ -257,7 +257,8 @@ def test_run_cache_recovery_pins_temporary_members_in_approval_callback(vault, m
     _request_and_save(vault)
     with vault.begin() as conn:
         provision_id = conn.execute(select(vault_temporary_lifetimes.c.request_id)).scalar_one()
-        vs.create_secret(conn, name="PROTECTED_TEST", protection="protected", sealed=_sealed("PROTECTED_TEST"))
+        from tests.vault_record_helpers import create_fixture_secret
+        create_fixture_secret(conn, name="PROTECTED_TEST", protection="protected", sealed=_sealed("PROTECTED_TEST"))
         requester = {"source": "cli", "session_id": "ses_requester"}
         initial = vs.create_access_request(conn, "PROTECTED_TEST", requester=requester, delivery={"mode": "run"})
         option = initial["card"]["grant_options"][0]

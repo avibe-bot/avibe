@@ -12,12 +12,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, StreamingResponse
 
 from core import device_channel_release
-from core.browser_channel_contract import Click, SnapshotResult
+from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
 from core.handlers.browser_channel import AccountGrant, BrowserChannel
 from core.mobile_health_contract import MobileError, object_fields
-from vibe.browser_noise import MAX_PLAINTEXT_BYTES
 
 
 async def _events(service, ticket):
@@ -64,7 +63,7 @@ async def _events(service, ticket):
 
 
 def _frame(data):
-    return json.dumps(data, separators=(",", ":")) + "\n"
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
 def _agent_caller(manager, env):
@@ -89,7 +88,8 @@ def register_browser_channel_ipc(app, manager, read_body):
         try:
             if not device_channel_release.browser_channel_enabled():
                 raise MobileError("not_found", 404)
-            limits = {"account-install": 24576, "snapshot-result": MAX_PLAINTEXT_BYTES + 128}
+            # Leave room for the private IPC wrapper and its connection ID.
+            limits = {"account-install": 24576, "snapshot-result": MAX_PROTECTED_FRAME_BYTES + 128}
             data = await read_body(request, limit=limits.get(operation, 16384))
             if operation == "connection":
                 object_fields(data, {"ticket"})
@@ -187,7 +187,7 @@ async def _account_admission(service, envelopes, operation, data):
         result.admission,
         account=AccountGrant(
             registration.binding_id, registration.key_version, registration.receipt_id,
-            result.account_session_id, result.authority, checked_at + 10,
+            result.account_session_id, result.authority, checked_at,
         ),
     )
     await asyncio.to_thread(require_current_registration, registration)

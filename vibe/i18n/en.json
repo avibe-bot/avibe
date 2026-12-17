@@ -547,6 +547,11 @@
       "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so this can't be moved to Protected. It is still Standard and works as before.",
       "owner_only": "Only the instance owner can perform this Vault action."
     },
+    "passkey_reset": {
+      "protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
+      "conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
+      "not_configured": "No passkey is set up for this vault."
+    },
     "hd": {
       "addressCheckFailed": "The wallet was not saved because account #0 does not match the browser-derived addresses. Do not send funds; keep your backup and resolve the mismatch before retrying.",
       "invalidWallet": "This operation requires a standard-tier HD wallet with valid account metadata. To sign, select evm, bitcoin or solana and an enabled account (0–19); the signing scheme must match the chain. Create or import the wallet in Vault without sending words or seed bytes to the server.",

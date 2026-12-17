@@ -10,6 +10,7 @@ from core.control_requests import new_request
 from core.handlers import vault_requests as vr
 from storage import vault_service
 from storage.models import vault_requests
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, cli
 
 
@@ -27,7 +28,7 @@ def _seed_protected_secret(engine, name: str, *, allowed_hosts: list[str] | None
     policy = {"allowed_hosts": allowed_hosts or ["api.supabase.com"], "auth": {"type": "bearer"}}
     sealed = vault_service.Sealed(ciphertext="ct", nonce="nc", wrap_meta='{"v":1,"copies":[]}')
     with engine.begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name=name,
             sealed=sealed,

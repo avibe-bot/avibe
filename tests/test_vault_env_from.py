@@ -11,6 +11,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import metadata
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import cli
 
 
@@ -119,7 +120,7 @@ def test_field_cap_is_128_for_standard_and_32_for_protected(vault_engine):
                 fields=[{"name": f"f{i}", "sealed": _sealed(str(i))} for i in range(1, 129)],
             )
         # Protected secrets share the 128-field cap matching vault-sandbox REVEAL_MAX_FIELDS=128.
-        meta_prot = vs.create_secret(
+        meta_prot = create_fixture_secret(
             conn,
             name="PROT_ENV",
             sealed=_sealed("p"),
@@ -129,7 +130,7 @@ def test_field_cap_is_128_for_standard_and_32_for_protected(vault_engine):
         )
         assert len(meta_prot["fields"]) == 128
         with pytest.raises(vs.TooManyFieldsError, match="128"):
-            vs.create_secret(
+            create_fixture_secret(
                 conn,
                 name="TOO_BIG_PROT",
                 sealed=_sealed("p"),
@@ -145,7 +146,7 @@ def test_mixed_single_protected_and_standard_always_ask_with_env_from_does_not_l
 ):
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kwargs: None)
     with vault_engine.begin() as conn:
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="PROT_ENV",
             sealed=_sealed("p1"),

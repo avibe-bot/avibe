@@ -29,6 +29,7 @@ from storage import (
 )
 from storage.models import vault_audit, vault_operation_challenges, vault_requests, vault_secrets, vault_standard_upgrade_staged
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import insert_legacy_record
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from tests.test_vault_standard_upgrade import (
     ORIGIN,
@@ -1379,8 +1380,8 @@ def test_signing_key_legacy_record_attests_only_on_phase2_commit(tmp_path, monke
             challenge_b64=options["webauthn"]["challenge"],
         )
         factor_id = str(vault_service.register_webauthn_factor(conn, reg, rp_id=RP, origin=ORIGIN, establishment=True)["factor"]["id"])
-        vault_service.create_secret(
-            conn, name="OLD_PROT_FOR_KEY", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="OLD_PROT_FOR_KEY", kind="static",
             sealed=vault_service.Sealed(
                 ciphertext=base64.b64encode(b"x" * 32).decode("ascii"),
                 nonce=base64.b64encode(b"n" * 12).decode("ascii"),
@@ -1475,8 +1476,8 @@ def test_signing_key_legacy_root_drift_rejected_at_rebox_and_stage(tmp_path, mon
             challenge_b64=options["webauthn"]["challenge"],
         )
         factor_id = str(vault_service.register_webauthn_factor(conn, reg, rp_id=RP, origin=ORIGIN, establishment=True)["factor"]["id"])
-        vault_service.create_secret(
-            conn, name="KEY_DRIFT_PROT", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="KEY_DRIFT_PROT", kind="static",
             sealed=Sealed(ciphertext=base64.b64encode(b"a" * 32).decode("ascii"), nonce=base64.b64encode(b"n" * 12).decode("ascii"), wrap_meta=wm_a),
         )
         vault_service.create_secret(
