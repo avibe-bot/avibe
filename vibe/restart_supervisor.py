@@ -20,6 +20,7 @@ from typing import NamedTuple
 import psutil
 
 from config import paths
+from config.atomic_io import read_snapshot
 from core.process_isolation import isolated_subprocess_kwargs
 from vibe import internal_client, macos_session_diagnostics, runtime
 from vibe.desktop_runtime import (
@@ -347,7 +348,7 @@ def _write_status(payload: dict) -> None:
 def _read_recorded_pid() -> int | None:
     pid_path = paths.get_runtime_pid_path()
     try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
     except (OSError, ValueError):
         pid = None
     if pid and pid > 0:
@@ -358,7 +359,7 @@ def _read_recorded_pid() -> int | None:
 def _read_recorded_ui_pid() -> int | None:
     pid_path = paths.get_runtime_ui_pid_path()
     try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        pid = int(read_snapshot(pid_path, encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
     return pid if pid > 0 else None
