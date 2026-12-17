@@ -16,7 +16,8 @@ import urllib.request
 import uuid
 
 OFFICIAL_SHARE_BASE_URL = "https://avibe-feedback-app.avibe.bot/p/132vCvND49U"
-OFFICIAL_POSTING_ACTOR = "cs-agent-bot"
+OFFICIAL_POSTING_ACTOR = "avibe-feedback-bot[bot]"
+OFFICIAL_POSTING_ACTOR_ID = 370348021
 OFFICIAL_REPOSITORY = "avibe-bot/avibe"
 MAX_REQUEST_BYTES = 32768
 MAX_BODY_BYTES = 20000
@@ -218,7 +219,12 @@ def main():
             raise SystemExit("request_id must be a canonical UUIDv4") from None
         if not db.execute("SELECT 1 FROM attempts WHERE request_id=?", (request_id,)).fetchone():
             raise SystemExit("saved attempt not found")
-    print(f"Public destination: {OFFICIAL_REPOSITORY}; posting identity: {OFFICIAL_POSTING_ACTOR}; attempt: {request_id}", file=sys.stderr)
+    print(
+        f"Public destination: {OFFICIAL_REPOSITORY}; "
+        f"posting identity: {OFFICIAL_POSTING_ACTOR} (user ID {OFFICIAL_POSTING_ACTOR_ID}); "
+        f"attempt: {request_id}",
+        file=sys.stderr,
+    )
     # A bounded helper can be interrupted at any point: resume always does GET.
     def timeout(*_):
         raise TotalDeadline()
