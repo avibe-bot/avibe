@@ -52,6 +52,7 @@ from vibe.backend_model_catalog import (
     listed_image_spec,
     provider_image_models,
     provider_overlay_entry,
+    search_model_rows,
     source_executor_models,
     source_image_models,
 )
@@ -68,6 +69,7 @@ from .capability_evidence import (
     wire_stamp,
 )
 from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
+from .pricing import model_price
 
 if TYPE_CHECKING:
     from .source_filter_rewrite import RewriteRunner
@@ -131,8 +133,8 @@ def _executor_runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *,
 
     if source.supply_channel != "hub" or not credential_eligible(source):
         return None
-    if not _serves(source, model_id):
-        return None
+    # Both callers already require an active listed row; do not rescan a relay's
+    # entire inventory for each potential executor.
     protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
     return spec_for(source.vendor, protocol, model_id, tool)
 
@@ -187,7 +189,7 @@ def _executor_on_engine(source: ModelHubSourceConfig, model_id: str, evidence: H
 
 
 # A provider's dated snapshot of a model id, as `claude-haiku-4-5-20251001` is of `claude-haiku-4-5`.
-_DATED_SNAPSHOT: Final = re.compile(r"-\d{8}")
+_DATED_SNAPSHOT: Final = re.compile(r"-\d{8}$")
 
 
 @dataclass(frozen=True)
@@ -268,9 +270,7 @@ def executor_candidates(
         return ()
     candidates: dict[str, ExecutorCandidate] = {}
     for source in _vibey_order(config):
-        model_id = listed_executor_model(source, tool, spec_for=spec_for)
-        if model_id is not None and not _executor_on_engine(source, model_id, evidence):
-            model_id = None
+        model_id = listed_executor_model(source, tool, spec_for=spec_for, evidence=evidence)
         candidate = executor_candidate(source, model_id, tool, evidence=evidence, spec_for=spec_for) if model_id else None
         if candidate is not None:
             candidates[source.id] = candidate
@@ -354,25 +354,66 @@ def _search_chain(
     return tuple([candidate for candidate in chain if candidate not in off] + off)
 
 
-def listed_executor_model(source: ModelHubSourceConfig, tool: str, *, spec_for: SpecLookup) -> Optional[str]:
-    """The model this Source runs proxied ``tool`` searches on: the first of its executor models it lists that runs
-    the tool (§6).
+_LIGHT_FAMILIES: Final = (
+    re.compile(r"^(?:claude-haiku|gpt-.*-luna|gemini-.*-flash-lite|grok-.*-non-reasoning)(?:-|$)"),
+    re.compile(r"^(?:gpt-.*-mini|gemini-.*-flash|grok-.*-fast)(?:-|$)"),
+    re.compile(r"^(?:grok-.*-mini|gpt-.*-nano)(?:-|$)"),
+)
 
-    Only a listed model: an API-key Source admits unlisted models on a turn's
-    hop, but an executor call nobody asked for must not guess. A dated snapshot
-    of an entry counts as listing it, the latest first; a retired one does not.
-    A ``custom`` relay may list several vendors' executor models, and only some
-    of them run a given tool, so one that does not is passed over.
+
+def _executor_order(source: ModelHubSourceConfig, hints: tuple[str, ...]) -> list[str]:
+    """Hints, then light tiers, then lowest standard cost (equal input and output token counts)."""
+    rows = search_model_rows()
+    ranked = []
+    for model in source.models:
+        if model.retired or (source.kind == "subscription" and model.provenance != "discovered"):
+            continue
+        bare = model.id.removeprefix("models/")
+        base = _DATED_SNAPSHOT.sub("", bare)
+        hint = next((i for i, entry in enumerate(hints) if bare == entry or base == entry), None)
+        released = ""
+        if hint is not None:
+            rank = (0, hint, bare != hints[hint])
+        elif model.provenance == "discovered":
+            leaf = bare.rsplit("/", 1)[-1]
+            tier = next((i for i, pattern in enumerate(_LIGHT_FAMILIES) if pattern.match(leaf)), None)
+            if tier is not None:
+                rank = (1, tier)
+            else:
+                claims = rows.get(bare, {})
+                row = claims.get(source.vendor)
+                if source.vendor == "custom" and len(claims) == 1:
+                    row = next(iter(claims.values()))
+                price = model_price(row.cost) if row else None
+                released = row.release_date if row else ""
+                rank = (2, price.input + price.output if price else float("inf"))
+        else:
+            continue
+        # Compare runs of digits numerically without converting arbitrary provider IDs to ints.
+        version = tuple((len(n), n) for n in re.findall(r"[0-9]+", bare))
+        ranked.append((rank, released, version, model.id))
+    ranked.sort(key=lambda item: item[1:], reverse=True)
+    ranked.sort(key=lambda item: item[0])
+    return [model_id for _, _, _, model_id in ranked]
+
+
+def listed_executor_model(
+    source: ModelHubSourceConfig, tool: str, *, spec_for: SpecLookup, evidence: HostedEvidence | None = None,
+) -> Optional[str]:
+    """Select an active listed model, never an unlisted API-key passthrough (§6).
+
+    An executor-enabled overlay supplies hints, not an allowlist. Each tool
+    independently skips models without its declaration on the executor wire.
     """
-
-    # Match bare ids while tolerating legacy/manual Google resource names.
-    listed = {model.id.removeprefix("models/"): model.id for model in source.models if not model.retired}
-    for entry in source_executor_models(source.vendor, source.protocol):
-        snapshots = sorted(model for model in listed if _DATED_SNAPSHOT.fullmatch(model.removeprefix(entry)) and model != entry)
-        bare = entry if entry in listed else snapshots[-1] if snapshots else None
-        model_id = listed[bare] if bare is not None else None
-        if model_id is not None and _executor_runs_on(source, model_id, tool, spec_for=spec_for) is not None:
-            return model_id
+    hints = source_executor_models(source.vendor, source.protocol)
+    if not hints or source.supply_channel != "hub" or not credential_eligible(source):
+        return None
+    for model_id in _executor_order(source, hints):
+        if _executor_runs_on(source, model_id, tool, spec_for=spec_for) is None:
+            continue
+        if evidence is not None and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call")):
+            continue
+        return model_id
     return None
 
 
@@ -392,6 +433,7 @@ def refused_executors(
             model_id is not None
             and _executor_on_engine(source, model_id, evidence)
             and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call"))
+            and listed_executor_model(source, tool, spec_for=spec_for, evidence=evidence) is None
         ):
             refused.append(source)
     return tuple(refused)
@@ -407,7 +449,9 @@ def executor_candidate(
     even after the Source lists a model its vendor prefers.
     """
 
-    if not any(model.id == model_id and not model.retired for model in source.models):
+    if not any(model.id == model_id and not model.retired and (
+        source.kind == "api_key" or model.provenance == "discovered"
+    ) for model in source.models):
         return None
     if not _executor_on_engine(source, model_id, evidence):
         return None

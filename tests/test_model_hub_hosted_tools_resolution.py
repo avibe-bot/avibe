@@ -199,16 +199,17 @@ def test_a_hops_facts_come_from_priors_and_refusals(tmp_path, primary, tool, ref
         (("claude-haiku-5-5", "claude-haiku-4-5"), (), "claude-haiku-5-5"),
         # A dated snapshot names its model, the latest first; a lookalike id does not.
         (("claude-haiku-4-5-20251001", "claude-haiku-4-5-20260101"), (), "claude-haiku-4-5-20260101"),
-        (("claude-haiku-5-50",), (), None),
+        (("claude-haiku-5-50",), (), "claude-haiku-5-50"),
         # A retired row is not listed; a Source that lists none runs no executor call.
         (("claude-haiku-5-5", "claude-haiku-4-5"), ("claude-haiku-5-5",), "claude-haiku-4-5"),
-        (("claude-opus-5-5",), (), None),
+        (("claude-opus-5-5",), (), "claude-opus-5-5"),
+        (("claude-haiku-5-5",), ("claude-haiku-5-5",), None),
     ],
-    ids=["prior-unlisted", "prior-listed", "dated-snapshot", "lookalike", "retired", "none-listed"],
+    ids=["prior-unlisted", "prior-listed", "dated-snapshot", "lookalike", "retired", "no-light-tier", "none-listed"],
 )
 def test_an_executor_runs_on_a_model_its_source_lists(tmp_path, monkeypatch, listed, retired, expected):
     """MH-HOSTED-001: an API-key Source admits unlisted models on a hop, but an executor call nobody asked for must
-    not guess one: the first of the vendor's executor models the Source lists, or the Source is no executor."""
+    not guess one. Listed hints and dated snapshots take priority over discovered alternatives."""
     monkeypatch.setattr(
         hosted_tools_module, "source_executor_models",
         lambda vendor, protocol: ("claude-haiku-5-5", "claude-haiku-4-5") if vendor == "anthropic" else (),
@@ -240,10 +241,9 @@ RELAY_MODELS = ("gpt-6-luna", "grok-4.20-0309-non-reasoning", "claude-haiku-5-5"
          {"web_search": "claude-haiku-5-5"}, []),
         # Both OpenAI protocols get a separate images entry; Chat Completions declares no native search.
         ("openai_chat", RELAY_MODELS, {"gpt-6-luna": set()}, {}, ["gpt-image-2", "gemini-2.5-flash-image"]),
-        # No executor model listed and no image model listed: the vendor's are not guessed, unlike a hop's model.
-        # A model no vendor claims takes no priors at all.
+        # No light tier: use the eligible listed model. An unclaimed model still takes no priors.
         ("openai_responses", ("gpt-6-astra", "deepseek-chat"), {"gpt-6-astra": {"web_search"}, "deepseek-chat": set()},
-         {}, []),
+         {"web_search": "gpt-6-astra"}, []),
     ],
     ids=["reported-relay", "multi-vendor-responses", "multi-vendor-anthropic", "multi-vendor-chat", "unlisted"],
 )
@@ -270,6 +270,69 @@ def test_a_custom_relays_models_take_the_priors_of_the_vendor_that_claims_each(
     assert [choice.model_id for choice in image_choices(config, evidence=evidence).models] == images
 
 
+@pytest.mark.parametrize(("vendor", "protocol", "primary", "light", "other", "tool"), [
+    ("gemini", "google", "gemini-5-nova", "gemini-5-flash-lite", "gemini-10-flash", "web_search"),
+    ("gemini", "google", "gemini-10-nova", "models/gemini-10-flash-lite", "gemini-9-flash-lite", "web_search"),
+    ("openai", "openai_responses", "gpt-7-astra", "gpt-7-luna", "gpt-7-mini", "web_search"),
+    ("openai", "openai_responses", "o10", "gpt-10-mini", "gpt-9-mini", "web_search"),
+    ("anthropic", "anthropic", "claude-opus-6", "claude-haiku-6", "claude-opus-7", "web_search"),
+    ("xai", "openai_responses", "grok-5", "grok-5-fast-non-reasoning", "grok-5-fast", "x_search"),
+    ("xai", "openai_responses", "grok-10", "grok-10-fast", "grok-9-fast", "web_search"),
+])
+def test_future_native_and_proxy_models(tmp_path, monkeypatch, vendor, protocol, primary, light, other, tool):
+    """MH-HOSTED-001: unlike the fixed hints, future tool declarations and slots survive a listing refresh."""
+    monkeypatch.undo()
+    evidence = _evidence(tmp_path)
+    source = _source("src_next0001", vendor, protocol, primary, listed=(other, light))
+    for model in source.models:
+        assert hosted_tool_facts(source, model.id, tool, evidence=evidence, spec_for=hosted_tool_spec).declaration
+    for _ in range(2):
+        turn = freeze_turn_tools(_config(sources=[source]), evidence=evidence, spec_for=hosted_tool_spec)
+        assert [slot.model_id for slot in turn.executors[tool] if slot.source_id == source.id] == [light]
+        source.models.reverse()
+
+
+def test_renamed_search_models_use_first_party_prices_and_output_capabilities(tmp_path, monkeypatch):
+    """MH-HOSTED-005: a new family needs a vendor claim. A cheaper non-text or tool-less row cannot win."""
+    from vibe import models_dev_catalog
+
+    monkeypatch.undo()
+    cheap = "openai/brand-new-cheap-model"
+    rows = {
+        "brand-new-cheap-model": {"cost": {"input": 1, "output": 1}, "modalities": {"output": ["text"]}},
+        "gpt-10-astra": {"cost": {"input": 0.5, "output": 5}},
+        "gpt-12-mini": {"modalities": {"output": ["text", "image"]}},
+        "gpt-13-nano": {"tool_call": False},
+        "gpt-14-luna": {"modalities": {"output": ["audio"]}},
+        "gpt-15-mini": {"modalities": {"output": ["embedding"]}},
+    }
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_stamp", lambda: (str(tmp_path), 1, 1))
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", lambda: {"openai": {"models": rows}})
+    source = _source("src_next0001", "openai", "openai_responses", cheap, listed=tuple(rows)[1:] + ("gpt-11-astra",))
+    assert hosted_tool_spec("openai", source.protocol, cheap, "web_search").declaration == {"type": "web_search"}
+    assert hosted_tool_spec("custom", source.protocol, "relay/brand-new-cheap-model", "web_search") is None
+    for expected in (cheap, "gpt-10-astra", "gpt-11-astra", None):
+        assert hosted_tools_module.listed_executor_model(source, "web_search", spec_for=hosted_tool_spec) == expected
+        for model in source.models:
+            if model.id == expected:
+                model.retired = True
+
+
+@pytest.mark.parametrize(("vendor", "protocol", "models"), [
+    ("openai", "openai_responses", ("gpt-image-10", "gpt-7-mini-tts", "gpt-8-audio", "gpt-realtime", "o1")),
+    ("gemini", "google", ("gemini-1.5-pro", "gemini-2.5-flash", "gemini-5-flash-image", "gemini-live-5",
+                          "gemini-5-flash-lite-tts", "gemini-embedding-5")),
+    ("xai", "openai_responses", ("grok-3-mini", "grok-imagine-image", "grok-imagine-video", "grok-5-fast-video")),
+])
+def test_search_never_uses_non_chat_or_incompatible_models(monkeypatch, vendor, protocol, models):
+    """MH-HOSTED-005: broad prefixes must not turn media models into native or proxied search models."""
+    monkeypatch.undo()
+    source = _source("src_next0001", vendor, protocol, models[0], listed=models[1:])
+    for model_id in models:
+        assert hosted_tool_spec(vendor, protocol, model_id, "web_search") is None
+    assert hosted_tools_module.listed_executor_model(source, "web_search", spec_for=hosted_tool_spec) is None
+
+
 def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
     """MH-HOSTED-001: Sources whose vendor offers the tool, each on its vendor's executor model; a refused pair and
     a Claude subscription never are candidates."""
@@ -283,8 +346,12 @@ def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
         ordered, "web_search", evidence=evidence, spec_for=_spec_for,
     )] == ["src_oai00001", "src_xai00001"]
     refused = _evidence(tmp_path / "r", (XAI, "grok-fast", "web_search", "call"))
-    assert [candidate.source.id for candidate in executor_candidates(
+    assert [(candidate.source.id, candidate.model_id) for candidate in executor_candidates(
         _config(), "web_search", evidence=refused, spec_for=_spec_for,
+    )] == [("src_xai00001", "grok-4.6"), ("src_oai00001", "gpt-mini")]
+    all_refused = _evidence(tmp_path / "all", *((XAI, model.id, "web_search", "call") for model in XAI.models))
+    assert [candidate.source.id for candidate in executor_candidates(
+        _config(), "web_search", evidence=all_refused, spec_for=_spec_for,
     )] == ["src_oai00001"]
 
 

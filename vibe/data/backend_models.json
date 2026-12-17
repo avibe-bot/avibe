@@ -119,75 +119,7 @@
       "executor_models": ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
       "models": [
         {
-          "match": { "prefix": "gemini-3" },
-          "wire_efforts": null,
-          "hosted_tools": {
-            "google": {
-              "web_search": {
-                "declaration": { "type": "google_search" },
-                "price": {
-                  "unit": "search",
-                  "usd_per_1k": 14,
-                  "as_of": "2026-10-27",
-                  "url": "https://ai.google.dev/gemini-api/docs/google-search#pricing"
-                }
-              }
-            }
-          }
-        },
-        {
-          "match": { "prefix": "gemini-4" },
-          "wire_efforts": null,
-          "hosted_tools": {
-            "google": {
-              "web_search": {
-                "declaration": { "type": "google_search" },
-                "price": {
-                  "unit": "search",
-                  "usd_per_1k": 14,
-                  "as_of": "2026-10-27",
-                  "url": "https://ai.google.dev/gemini-api/docs/google-search#pricing"
-                }
-              }
-            }
-          }
-        },
-        {
-          "match": { "id": "gemini-flash-latest" },
-          "wire_efforts": null,
-          "hosted_tools": {
-            "google": {
-              "web_search": {
-                "declaration": { "type": "google_search" },
-                "price": {
-                  "unit": "search",
-                  "usd_per_1k": 14,
-                  "as_of": "2026-10-27",
-                  "url": "https://ai.google.dev/gemini-api/docs/google-search#pricing"
-                }
-              }
-            }
-          }
-        },
-        {
-          "match": { "id": "gemini-flash-lite-latest" },
-          "wire_efforts": null,
-          "hosted_tools": {
-            "google": {
-              "web_search": {
-                "declaration": { "type": "google_search" },
-                "price": {
-                  "unit": "search",
-                  "usd_per_1k": 14,
-                  "as_of": "2026-10-27",
-                  "url": "https://ai.google.dev/gemini-api/docs/google-search#pricing"
-                }
-              }
-            }
-          }
-        },
-        {
-          "match": { "id": "gemini-pro-latest" },
+          "match": { "prefix": "gemini-" },
           "wire_efforts": null,
           "hosted_tools": {
             "google": {
@@ -229,7 +161,7 @@
       "executor_models": ["grok-4.20-0309-non-reasoning"],
       "models": [
         {
-          "match": {"prefix": "grok-4"},
+          "match": {"prefix": "grok-"},
           "wire_efforts": null,
           "hosted_tools": {
             "openai_responses": {

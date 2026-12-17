@@ -854,7 +854,10 @@ async def test_a_refused_listed_executor_model_is_listed_again_and_leaves_once_u
         await service.stop()
     assert [model.id for model in _openai(service).models] == (["gpt-6-chat", model_id] if listed_again else ["gpt-6-chat"])
     chain = service.freeze_turn_hosted_tools(service.store.config).executors["web_search"]
-    assert [slot.source_id for slot in chain] == ([source_id, XAI] if listed_again else [XAI])
+    # Losing the old executor no longer loses its Source: the next turn uses the discovered replacement.
+    assert [(slot.source_id, slot.model_id) for slot in chain] == [
+        (source_id, model_id if listed_again else "gpt-6-chat"), (XAI, "grok-4.6"),
+    ]
 
 
 @pytest.mark.asyncio
