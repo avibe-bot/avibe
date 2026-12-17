@@ -1794,9 +1794,10 @@ def test_opencode_go_source_forwards_the_client_session_header_only(tmp_path: Pa
         config_path, host="127.0.0.1", port=18231, auth_dir=store.auth_dir, runtime_secrets=runtime_secrets,
         sources=store.list_sources(), state_store=store,
     )
-    entries = {
-        entry["base-url"]: entry for entry in yaml.safe_load(config_path.read_text())["openai-compatibility"]
-    }
+    compat = yaml.safe_load(config_path.read_text())["openai-compatibility"]
+    # A key's private images route shares the base URL, not the chat session header.
+    entries = {entry["base-url"]: entry for entry in compat if not entry["prefix"].endswith("-images")}
+    assert all("headers" not in entry for entry in compat if entry["prefix"].endswith("-images"))
     # A ``$`` value is copied from the client's request per call: the id is the client's, never fixed here.
     assert entries["https://opencode.ai/inference/go/openai/v1"]["headers"] == {
         "x-opencode-session": "$X-Session-Id"

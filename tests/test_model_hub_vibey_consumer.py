@@ -1332,6 +1332,7 @@ async def test_hop_resolution_states_each_enabled_hosted_tool(tmp_path):
     """MH-HOSTED-001: a tool the overlay offers is assumed native with no evidence (nothing is probed); the hop states
     facts only, never an executor, and a tool the user turned off is absent."""
     primary = _source("src_primary01", "Primary", protocol="openai_responses", model_id="gpt-6-astra")
+    primary.models.append(ModelHubModelConfig(id="gpt-image-2", provenance="discovered"))
     service = _vibey_service(tmp_path, [primary])
     service.store.config.hosted_tools = {"x_search": ModelHubHostedToolConfig(enabled=False)}
     resolving_threads = []
