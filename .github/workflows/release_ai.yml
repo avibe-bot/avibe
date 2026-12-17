@@ -952,7 +952,7 @@ jobs:
           RELEASE_UNVERIFIED_REASON: ${{ github.event.inputs.unverified_reason }}
           RELEASE_UNVERIFIED_GO: ${{ github.event.inputs.unverified_go }}
         run: &publish-gate-run >-
-          python3 -Es scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
           --tag "$RELEASE_TAG" --allow-ancestor --expected-source-sha "$SOURCE_SHA"
 
       - name: Create GitHub-only Release

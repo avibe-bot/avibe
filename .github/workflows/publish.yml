@@ -554,8 +554,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release-backstop.outputs.tag }}
           SOURCE_SHA: ${{ needs.release-backstop.outputs.source_sha }}
+        # Ignore editable installs of the tagged build source, including site .pth files.
         run: >-
-          python3 -Es scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
           --tag "$RELEASE_TAG" --allow-ancestor --expected-source-sha "$SOURCE_SHA"
 
       - name: Upload GitHub release assets

@@ -655,6 +655,24 @@ def test_ios_proof_rechecked_at_each_publication(workflow, job_name, publish) ->
     ]
 
 
+def test_publish_gate_ignores_editable_install_of_build_source(tmp_path: Path) -> None:
+    # publish.yml installs the tagged source editable. Its .pth must not select the
+    # tag's verifier when the dispatch is running a different workflow revision.
+    job = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text())["jobs"]["build"]
+    gate, = [s for s in job["steps"] if "ci_release_backstop.py" in s.get("run", "")]
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site = subprocess.check_output([python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True)
+    site_packages = Path(site.strip()).resolve()
+    assert site_packages.is_relative_to(venv.resolve())
+    (site_packages / "editable.pth").write_text(str(tmp_path) + "\n")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/__init__.py").write_text("raise RuntimeError('loaded tagged scripts')\n")
+    args = shlex.split(gate["run"])
+    subprocess.run([python, *args[1:args.index("--repository")], "--help"], cwd=ROOT, check=True)
+
+
 def test_ios_mobile_captures_are_on_demand_and_bound_to_the_real_merged_bundle() -> None:
     # The dispatch/asset-path contract is the owning boundary: a static fixture
     # or an automatic PR trigger would silently mislabel expensive final captures.

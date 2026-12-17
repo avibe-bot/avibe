@@ -871,7 +871,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
           SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
         run: >-
-          python3 -Es scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
           --tag "$RELEASE_TAG" --unverified-from-notes --allow-ancestor --expected-source-sha "$SOURCE_SHA"
 
       - name: Attach verified desktop assets to the same release
