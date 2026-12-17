@@ -35,6 +35,7 @@ const api = vi.hoisted(() => ({
   createVaultRevealContext: vi.fn(),
   createVaultStandardRevealChallenge: vi.fn(),
   completeVaultStandardReveal: vi.fn(),
+  generateVaultTotpCode: vi.fn(),
   getVaultAudit: vi.fn(),
   getAvaultAuthorization: vi.fn(),
   getVaultGrants: vi.fn(),
@@ -175,6 +176,7 @@ beforeEach(async () => {
   api.getVaultAudit.mockResolvedValue({
     events: [{ id: 'audit-1', event: 'grant_created', secret_name: 'alpha', ts: '2026-08-11T00:00:00Z' }],
   });
+  api.generateVaultTotpCode.mockResolvedValue({ ok: true, code: '482910', period: 30, remaining_seconds: 22 });
 });
 
 afterEach(async () => {
@@ -1509,4 +1511,282 @@ describe('VaultsPage Standard to Protected move when the commit answer is lost',
       expect(screen.getByRole('button', { name: en.vaults.standardUpgrade.confirm })).toBeTruthy();
     },
   );
+});
+
+describe('VaultsPage 2FA chips and Protected TOTP reveal', () => {
+  const envelope = { ciphertext: 'c', nonce: 'n', wrap_meta: 'w' };
+  const viewer: InstanceAuthorizationValue = {
+    remote: true,
+    instanceKind: 'organization',
+    instanceRole: 'viewer',
+    capabilities: capabilitiesFor('viewer'),
+  };
+  const makeSecret = (name: string, extra: Partial<VaultSecret> = {}): VaultSecret => ({
+    name,
+    default_field: 'value',
+    fields: ['value'],
+    tags: [],
+    kind: 'static',
+    protection: 'standard',
+    signer_kind: null,
+    source: 'user',
+    description: null,
+    policy: {},
+    last_used_at: null,
+    use_count: 0,
+    created_at: '2026-12-10T00:00:00Z',
+    updated_at: '2026-12-10T00:00:00Z',
+    ...extra,
+  });
+
+  beforeEach(() => {
+    stubReleaseFetch();
+    revealProtectedSecret.mockResolvedValue(undefined);
+    useVaultSandboxWarm.mockImplementation(() => true);
+  });
+
+  afterEach(() => {
+    resetVaultSandboxClient();
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_SHELL__');
+    Reflect.deleteProperty(window, '__AVIBE_DESKTOP_VAULT_PASSKEY__');
+    vi.unstubAllGlobals();
+  });
+
+  it('renders a 2FA chip on a single-value Standard 2FA secret and opens VaultTotpRevealDialog for value', async () => {
+    const user = userEvent.setup();
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [makeSecret('NPM_2FA', { field_types: { value: 'totp' } })],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    renderPage(remoteOwner);
+
+    const chip = await screen.findByRole('button', { name: 'View 2FA code for NPM_2FA' });
+    expect(chip.textContent).toContain('2FA');
+    expect(chip.textContent).not.toContain('value');
+
+    await user.click(chip);
+
+    await waitFor(() => expect(api.generateVaultTotpCode).toHaveBeenCalledWith('NPM_2FA', { field: 'value' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('482 910')).toBeTruthy();
+  });
+
+  it('opens Protected single-value 2FA directly from chip and menu, omitting redundant View secret', async () => {
+    const user = userEvent.setup();
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [makeSecret('GITHUB_2FA', { protection: 'protected', field_types: { value: 'totp' } })],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    api.createVaultRevealContext.mockResolvedValue({
+      ok: true,
+      context: { secret_name: 'GITHUB_2FA', field: 'value' },
+      envelope,
+      field_type: 'totp',
+    });
+
+    renderPage(remoteOwner);
+
+    const chip = await screen.findByRole('button', { name: "Open secure reveal for GITHUB_2FA's 2FA code" });
+    expect(chip.textContent).toContain('2FA');
+    expect(chip.textContent).not.toContain('value');
+
+    const popup1 = stubBlankPopup();
+    fireEvent.click(chip);
+    // Opens the secure window directly without opening the row menu.
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(window.open).toHaveBeenCalledOnce();
+    await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
+    expect(api.createVaultRevealContext).toHaveBeenCalledExactlyOnceWith('GITHUB_2FA', {
+      session_label: 'Vaults',
+      field: 'value',
+    });
+    const [chipItems, chipDefaultField] = revealProtectedSecret.mock.calls[0];
+    expect(chipItems).toHaveLength(1);
+    expect(chipItems[0].material.name).toBe('GITHUB_2FA');
+    expect(chipItems[0].fieldType).toBe('totp');
+    expect(chipDefaultField).toBe('value');
+    await waitFor(() => expect(popup1.close).toHaveBeenCalledOnce());
+
+    // Opening the menu shows View 2FA code and omits redundant View secret.
+    api.createVaultRevealContext.mockClear();
+    revealProtectedSecret.mockClear();
+    const row = (await screen.findByText('GITHUB_2FA')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).queryByRole('menuitem', { name: en.vaults.reveal.view })).toBeNull();
+    const viewTotpItem = within(menu).getByRole('menuitem', { name: en.vaults.totp.menuView }) as HTMLButtonElement;
+    await waitFor(() => expect(viewTotpItem.disabled).toBe(false));
+
+    const popup2 = stubBlankPopup();
+    fireEvent.click(viewTotpItem);
+    await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
+    expect(revealProtectedSecret.mock.calls[0][0]).toHaveLength(1);
+    expect(revealProtectedSecret.mock.calls[0][0][0].material.name).toBe('GITHUB_2FA');
+    expect(revealProtectedSecret.mock.calls[0][0][0].fieldType).toBe('totp');
+    await waitFor(() => expect(popup2.close).toHaveBeenCalledOnce());
+  });
+
+  it('opens Protected multi-field 2FA chip for ONLY totp, while menu offers both View secret (all) and View 2FA code (totp only)', async () => {
+    const user = userEvent.setup();
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [
+        makeSecret('AWS_ROOT_LOGIN', {
+          protection: 'protected',
+          default_field: 'password',
+          fields: ['username', 'password', 'totp'],
+          field_types: { totp: 'totp' },
+        }),
+      ],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    api.createVaultRevealContext.mockImplementation(async (_name, payload) => ({
+      ok: true,
+      context: { field: payload.field },
+      envelope,
+      ...(payload.field === 'totp' ? { field_type: 'totp' } : {}),
+    }));
+
+    renderPage(remoteOwner);
+
+    const chip = await screen.findByRole('button', { name: 'Open secure reveal for AWS_ROOT_LOGIN (totp)' });
+    const popupChip = stubBlankPopup();
+    fireEvent.click(chip);
+    expect(screen.queryByRole('menu')).toBeNull();
+    await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
+    expect(api.createVaultRevealContext).toHaveBeenCalledExactlyOnceWith('AWS_ROOT_LOGIN', {
+      session_label: 'Vaults',
+      field: 'totp',
+    });
+    const [chipItems] = revealProtectedSecret.mock.calls[0];
+    expect(chipItems.map((item: { material: { name: string } }) => item.material.name)).toEqual(['AWS_ROOT_LOGIN.totp']);
+    expect(chipItems[0].fieldType).toBe('totp');
+    await waitFor(() => expect(popupChip.close).toHaveBeenCalledOnce());
+
+    // Open menu: both View secret and View 2FA code are shown.
+    api.createVaultRevealContext.mockClear();
+    revealProtectedSecret.mockClear();
+    const row = (await screen.findByText('AWS_ROOT_LOGIN')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+
+    const menu = await screen.findByRole('menu');
+    const viewSecretItem = within(menu).getByRole('menuitem', { name: en.vaults.reveal.view }) as HTMLButtonElement;
+    const viewTotpItem = within(menu).getByRole('menuitem', { name: en.vaults.totp.menuView }) as HTMLButtonElement;
+    await waitFor(() => expect(viewSecretItem.disabled).toBe(false));
+    expect(viewTotpItem.disabled).toBe(false);
+
+    // Click View secret -> reveals all fields.
+    const popupAll = stubBlankPopup();
+    fireEvent.click(viewSecretItem);
+    await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
+    expect(
+      revealProtectedSecret.mock.calls[0][0].map((item: { material: { name: string } }) => item.material.name),
+    ).toEqual(['AWS_ROOT_LOGIN', 'AWS_ROOT_LOGIN.username', 'AWS_ROOT_LOGIN.totp']);
+    await waitFor(() => expect(popupAll.close).toHaveBeenCalledOnce());
+
+    // Reopen menu and click View 2FA code -> reveals ONLY totp.
+    api.createVaultRevealContext.mockClear();
+    revealProtectedSecret.mockClear();
+    await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+    const menu2 = await screen.findByRole('menu');
+    const viewTotpItem2 = within(menu2).getByRole('menuitem', { name: en.vaults.totp.menuView }) as HTMLButtonElement;
+    await waitFor(() => expect(viewTotpItem2.disabled).toBe(false));
+
+    api.createVaultRevealContext.mockClear();
+    const popupTotp = stubBlankPopup();
+    fireEvent.click(viewTotpItem2);
+    await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
+    expect(api.createVaultRevealContext).toHaveBeenCalledExactlyOnceWith('AWS_ROOT_LOGIN', {
+      session_label: 'Vaults',
+      field: 'totp',
+    });
+    expect(
+      revealProtectedSecret.mock.calls[0][0].map((item: { material: { name: string } }) => item.material.name),
+    ).toEqual(['AWS_ROOT_LOGIN.totp']);
+    expect(revealProtectedSecret.mock.calls[0][0][0].fieldType).toBe('totp');
+    await waitFor(() => expect(popupTotp.close).toHaveBeenCalledOnce());
+  });
+
+  it('shows a non-clickable 2FA badge for a non-usable Viewer', async () => {
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [makeSecret('GITHUB_2FA', { protection: 'protected', field_types: { value: 'totp' } })],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    renderPage(viewer);
+
+    const row = (await screen.findByText('GITHUB_2FA')).closest('li')!;
+    expect(within(row).getByText('2FA')).toBeTruthy();
+    expect(within(row).queryByRole('button', { name: /2FA/i })).toBeNull();
+  });
+
+  it('hides Protected 2FA chip and View 2FA code while keeping View secret when totp_protected is false', async () => {
+    const user = userEvent.setup();
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [makeSecret('GITHUB_2FA', { protection: 'protected', field_types: { value: 'totp' } })],
+      capabilities: { totp_standard: true, totp_protected: false },
+    });
+    api.createVaultRevealContext.mockResolvedValue({ ok: true, context: {}, envelope });
+    renderPage(remoteOwner);
+
+    const row = (await screen.findByText('GITHUB_2FA')).closest('li')!;
+    expect(within(row).queryByText('2FA')).toBeNull();
+
+    await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).queryByRole('menuitem', { name: en.vaults.totp.menuView })).toBeNull();
+    expect(within(menu).getByRole('menuitem', { name: en.vaults.reveal.view })).toBeTruthy();
+  });
+
+  it('opens the row menu showing VaultEntryNotice when revealBlocked is true and a Protected 2FA chip is clicked', async () => {
+    vi.stubGlobal('location', new URL('http://192.0.2.1:5123'));
+    vi.stubGlobal('isSecureContext', false);
+    const open = vi.spyOn(window, 'open');
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [makeSecret('GITHUB_2FA', { protection: 'protected', field_types: { value: 'totp' } })],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    renderPage(remoteOwner);
+
+    const chip = await screen.findByRole('button', { name: "Open secure reveal for GITHUB_2FA's 2FA code" });
+    fireEvent.click(chip);
+
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).getByText(en.vaults.entry.addressTitle)).toBeTruthy();
+    expect((within(menu).getByRole('menuitem', { name: en.vaults.totp.menuView }) as HTMLButtonElement).disabled).toBe(true);
+    expect(open).not.toHaveBeenCalled();
+    expect(revealProtectedSecret).not.toHaveBeenCalled();
+  });
+
+  it('hands off Protected 2FA chip and View 2FA code in browser to openVaultsInBrowser when revealInBrowser is true', async () => {
+    const user = userEvent.setup();
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [makeSecret('GITHUB_2FA', { protection: 'protected', field_types: { value: 'totp' } })],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    renderPage(remoteOwner);
+
+    const chip = await screen.findByRole('button', { name: "Open secure reveal for GITHUB_2FA's 2FA code" });
+    fireEvent.click(chip);
+    expect(open).toHaveBeenCalledOnce();
+    const chipUrl = new URL(String(open.mock.calls[0][0]));
+    expect(chipUrl.pathname).toBe('/vaults');
+    expect(chipUrl.searchParams.get('reveal')).toBe('GITHUB_2FA');
+    expect(chipUrl.searchParams.get('from')).toBe('desktop');
+
+    open.mockClear();
+    const row = (await screen.findByText('GITHUB_2FA')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).queryByRole('menuitem', { name: en.vaults.reveal.viewInBrowser })).toBeNull();
+    const inBrowserItem = within(menu).getByRole('menuitem', { name: en.vaults.totp.menuViewInBrowser });
+    fireEvent.click(inBrowserItem);
+    expect(open).toHaveBeenCalledOnce();
+    const menuUrl = new URL(String(open.mock.calls[0][0]));
+    expect(menuUrl.pathname).toBe('/vaults');
+    expect(menuUrl.searchParams.get('reveal')).toBe('GITHUB_2FA');
+    expect(menuUrl.searchParams.get('from')).toBe('desktop');
+    expect(revealProtectedSecret).not.toHaveBeenCalled();
+  });
 });

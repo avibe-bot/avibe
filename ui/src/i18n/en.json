@@ -8078,9 +8078,13 @@
       "deleteNow": "Delete now"
     },
     "totp": {
+      "chipSingleLabel": "2FA",
       "chipAria": "View 2FA code for {{name}} ({{field}})",
+      "chipAriaSingle": "View 2FA code for {{name}}",
       "chipAriaProtected": "Open secure reveal for {{name}} ({{field}})",
+      "chipAriaProtectedSingle": "Open secure reveal for {{name}}'s 2FA code",
       "menuView": "View 2FA code",
+      "menuViewInBrowser": "View 2FA code in browser",
       "fieldBadge": "2FA code",
       "toggleAria": "Treat as 2FA code",
       "toggleMark": "Use as 2FA code",

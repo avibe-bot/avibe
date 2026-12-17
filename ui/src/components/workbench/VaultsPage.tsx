@@ -131,8 +131,8 @@ const SecretRow: React.FC<{
   onToggleTag: (tag: string) => void;
   onEdit: (secret: VaultSecret) => void;
   onDelete: (secret: VaultSecret) => void;
-  /** Opens the secure window showing every field of a protected static secret. */
-  onReveal: (secret: VaultSecret) => void;
+  /** Opens the secure window showing all or targeted fields of a protected static secret. */
+  onReveal: (secret: VaultSecret, targetFields?: string[]) => void;
   /** Opens the Standard-tier owner view & copy flow (Passkey assertion -> in-memory sheet). */
   onRevealStandard: (secret: VaultSecret) => void;
   /** Opens the Standard-tier live 2FA code viewer for a TOTP field. */
@@ -193,11 +193,27 @@ const SecretRow: React.FC<{
   const canUpgradeStandard = showUpgradeEntry && upgradeRefusedReason === null;
   const totpSupported = isProtected ? totpProtectedSupported : totpStandardSupported;
   const canViewStandardTotp = canUse && !isProtected && totpStandardSupported && totpFields.length > 0;
+  const canViewProtectedTotp = canReveal && totpProtectedSupported && totpFields.length > 0;
+  const showProtectedViewValue = canReveal && (nonTotpFields.length > 0 || !canViewProtectedTotp);
   // The sandbox reveal/upgrade needs its authorization window; a desktop app that cannot host it sends it to the browser.
   const entryIssue = (canReveal || canRevealStandard || canUpgradeStandard) ? vaultEntryIssue() : null;
   const revealInBrowser = entryIssue === 'desktop';
   const revealBlocked = !!entryIssue && !revealInBrowser;
   const hasMenu = canManage || canReveal || canRevealStandard || canViewStandardTotp || showUpgradeEntry;
+  const handleTotpChip = (field: string) => {
+    if (isProtected) {
+      if (revealInBrowser) {
+        openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
+      } else if (revealBlocked) {
+        // Open the row menu so VaultEntryNotice explains why Passkey reveal is unavailable here.
+        setMenuOpen(true);
+      } else {
+        onReveal(s, [field]);
+      }
+    } else {
+      onViewTotp(s, field);
+    }
+  };
   return (
     <li className="flex flex-wrap items-center gap-x-3.5 gap-y-2 rounded-xl border border-edge bg-surface px-4 py-3 md:flex-nowrap shadow-elevation-0">
       <div
@@ -272,25 +288,11 @@ const SecretRow: React.FC<{
                     </Badge>
                   );
                 }
-                const handleTotpChip = () => {
-                  if (isProtected) {
-                    if (revealInBrowser) {
-                      openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
-                    } else {
-                      // Route through the row menu so revealContext + sandbox warm-up complete
-                      // before opening the Passkey window (required on iOS Home Screen PWA, and
-                      // surfaces VaultEntryNotice when reveal is blocked).
-                      setMenuOpen(true);
-                    }
-                  } else {
-                    onViewTotp(s, field);
-                  }
-                };
                 return (
                   <button
                     key={field}
                     type="button"
-                    onClick={handleTotpChip}
+                    onClick={() => handleTotpChip(field)}
                     aria-label={t(isProtected ? 'vaults.totp.chipAriaProtected' : 'vaults.totp.chipAria', { name: s.name, field })}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
@@ -306,6 +308,26 @@ const SecretRow: React.FC<{
                 </Badge>
               );
             })}
+          </div>
+        ) : !isKeypair && !isTemporary && totpSupported && totpFields.length > 0 ? (
+          <div className="flex flex-wrap gap-1">
+            {canUse ? (
+              <button
+                type="button"
+                onClick={() => handleTotpChip(totpFields[0])}
+                aria-label={t(isProtected ? 'vaults.totp.chipAriaProtectedSingle' : 'vaults.totp.chipAriaSingle', { name: s.name })}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <Clock className="size-3" />
+                {t('vaults.totp.chipSingleLabel')}
+                <ChevronRight className="size-3 opacity-75" />
+              </button>
+            ) : (
+              <Badge variant="info" className="gap-1 font-mono">
+                <Clock className="size-3" />
+                {t('vaults.totp.chipSingleLabel')}
+              </Badge>
+            )}
           </div>
         ) : null}
         {isProtected && Boolean(s.wal_cleanup_pending) ? (
@@ -330,7 +352,7 @@ const SecretRow: React.FC<{
           </PopoverTrigger>
           <PopoverContent align="end" className={cn(revealBlocked ? 'w-80 max-w-[calc(100vw-2rem)]' : upgradeRefusedReason ? 'w-64 max-w-[calc(100vw-2rem)]' : 'w-52', 'max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1')} role="menu">
             {revealBlocked && <VaultEntryNotice issue={entryIssue} />}
-            {(canReveal || canRevealStandard) && revealInBrowser ? (
+            {(showProtectedViewValue || canRevealStandard) && revealInBrowser ? (
               <button
                 type="button"
                 role="menuitem"
@@ -343,7 +365,7 @@ const SecretRow: React.FC<{
                 <ExternalLink className="size-4 text-muted" />
                 {t('vaults.reveal.viewInBrowser')}
               </button>
-            ) : canReveal ? (
+            ) : showProtectedViewValue ? (
               // One entry for the whole secret (owner, 2026-11-16): the secure window shows every field,
               // each with its own Show and Copy. No value, masked or not, is ever drawn on this page.
               <button
@@ -373,6 +395,36 @@ const SecretRow: React.FC<{
                 {revealPreparing ? <Loader2 className="size-4 animate-spin text-muted" /> : <Eye className="size-4 text-muted" />}
                 {t('vaults.standardReveal.menuAction')}
               </button>
+            ) : null}
+            {canViewProtectedTotp ? (
+              revealInBrowser ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
+                >
+                  <ExternalLink className="size-4 text-muted" />
+                  {t('vaults.totp.menuViewInBrowser')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={revealPreparing || revealBlocked}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onReveal(s, totpFields);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm font-medium text-foreground transition-colors hover:bg-wash disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+                >
+                  {revealPreparing ? <Loader2 className="size-4 animate-spin text-muted" /> : <Clock className="size-4 text-mint-ink" />}
+                  {t('vaults.totp.menuView')}
+                </button>
+              )
             ) : null}
             {canViewStandardTotp ? (
               <button
@@ -1497,11 +1549,11 @@ export const VaultsPage: React.FC = () => {
     [api, refresh, showToast, t],
   );
   const revealSecret = useCallback(
-    async (secret: VaultSecret) => {
+    async (secret: VaultSecret, targetFields?: string[]) => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
         authorizationWindow = openVaultAuthorizationWindow();
-        const fields = vaultFieldNames(secret);
+        const fields = targetFields && targetFields.length > 0 ? targetFields : vaultFieldNames(secret);
         const defaultField = vaultDefaultField(secret);
         const res = await revealContextRef.current.claim({ name: secret.name, fields, version: vaultFieldFingerprint(secret) });
         if (!res.ok) {

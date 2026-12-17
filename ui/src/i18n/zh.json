@@ -8078,9 +8078,13 @@
       "deleteNow": "立即删除"
     },
     "totp": {
+      "chipSingleLabel": "2FA",
       "chipAria": "查看 {{name}}（{{field}}）的 2FA 动态码",
+      "chipAriaSingle": "查看 {{name}} 的 2FA 动态码",
       "chipAriaProtected": "在安全窗口中查看 {{name}}（{{field}}）的 2FA 动态码",
+      "chipAriaProtectedSingle": "在安全窗口中查看 {{name}} 的 2FA 动态码",
       "menuView": "查看 2FA 动态码",
+      "menuViewInBrowser": "在浏览器中查看 2FA 动态码",
       "fieldBadge": "2FA 动态码",
       "toggleAria": "设为 2FA 动态码字段",
       "toggleMark": "设为 2FA 动态码",
