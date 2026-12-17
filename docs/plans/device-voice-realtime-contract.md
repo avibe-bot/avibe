@@ -27,7 +27,11 @@ Its socket is discarded after an error. The next turn may lazily reconnect.
 One upstream model session retains up to four recent question-answer pairs until
 the Cloud socket closes.
 After `turn_done` and successful consultation, asynchronously send `handoff_context`
-with the original Vibey text (up to 8,192 UTF-8 bytes). Require the matching
+with the original Vibey text (up to 8,192 UTF-8 bytes). A function-only handoff
+has no audio and an empty transcript; synthesize the existing localized transition
+before the Vibey sentences. Include optional `transition` (at most 512 UTF-8 bytes)
+in the context update only when the host synthesized it, including supplemental
+handoffs. Require the matching
 `context_saved` before the next recording. Updating context does not generate speech.
 If this update fails, discard the socket while finishing the already obtained answer;
 the next turn reconnects. Send no provider-native acknowledgement, cancellation or

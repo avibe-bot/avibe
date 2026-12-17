@@ -57,13 +57,18 @@ class RealtimeSession:
             if client is not None:
                 await client.close()
 
-    def save_context(self, request_id: str, text: str):
+    def save_context(self, request_id: str, text: str, *, transition: str = ""):
         """Update the retained session without delaying already validated speech."""
         async def update():
             try:
                 if not text.strip() or len(text.encode("utf-8")) > 8192:
                     raise ValueError("invalid_transcript")
-                await self.socket.send_json({"type": "handoff_context", "turn_id": request_id, "text": text})
+                if len(transition.encode("utf-8")) > 512:
+                    raise ValueError("invalid_transcript")
+                await self.socket.send_json({
+                    "type": "handoff_context", "turn_id": request_id, "text": text,
+                    **({"transition": transition} if transition else {}),
+                })
                 event = await asyncio.wait_for(self.socket.receive_json(), 2)
                 if event != {"type": "context_saved", "turn_id": request_id}:
                     raise ValueError("voice_upstream_unavailable")

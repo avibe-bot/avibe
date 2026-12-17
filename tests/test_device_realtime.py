@@ -26,6 +26,7 @@ class Replay(Upstream):
         self.input_sent = asyncio.Event()
         self.context_saved = asyncio.Event()
         self.context = []
+        self.transitions = []
         self.uploads = []
         self.commits = 0
         self.closed = asyncio.Event()
@@ -53,6 +54,7 @@ class Replay(Upstream):
                     continue
                 if frame["type"] == "handoff_context":
                     self.context.append(frame["text"])
+                    self.transitions.append(frame.get("transition"))
                     await ws.send_json({"type": "context_saved", "turn_id": turn})
                     self.context_saved.set()
                     continue
@@ -62,12 +64,14 @@ class Replay(Upstream):
                     await ws.send_json({"type": "error", "turn_id": turn, "code": "upstream_unavailable"})
                     break
                 await asyncio.sleep(0.04)
-                await ws.send_json({"type": "audio", "turn_id": turn,
-                                    "audio": base64.b64encode(b"\0\0" * 2880).decode()})
-                response = {"type": "response", "turn_id": turn, "transcript": "A complete reply."}
-                if self.mode in {"handoff", "unknown_function"}:
+                if self.mode != "function_only":
+                    await ws.send_json({"type": "audio", "turn_id": turn,
+                                        "audio": base64.b64encode(b"\0\0" * 2880).decode()})
+                response = {"type": "response", "turn_id": turn,
+                            "transcript": "" if self.mode == "function_only" else "A complete reply."}
+                if self.mode in {"handoff", "unknown_function", "function_only"}:
                     response["handoff"] = {
-                        "name": "ask_vibey" if self.mode == "handoff" else "shell",
+                        "name": "shell" if self.mode == "unknown_function" else "ask_vibey",
                         "question": "A synthetic consultation",
                     }
                 await ws.send_json(response)
@@ -89,7 +93,7 @@ class Replay(Upstream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["normal", "handoff", "projected_handoff", "late_handoff",
+@pytest.mark.parametrize("mode", ["normal", "handoff", "function_only", "projected_handoff", "late_handoff",
                                   "early_error", "late_error", "unknown_function"])
 async def test_replay_routing_and_drained_transcripts(plugin, controller, monkeypatch, tmp_path, mode):  # noqa: F811
     from avibe_device.codec import Codec
@@ -150,15 +154,19 @@ async def test_replay_routing_and_drained_transcripts(plugin, controller, monkey
                     assert turn["route"] == "realtime" and not turn["handoff"]
                     assert turn["input"] == "Hello." and turn["vibey_output"] is None
                     assert turn["spoken_transcript"] == "A complete reply."
-                elif mode in {"handoff", "projected_handoff", "late_handoff"}:
+                elif mode in {"handoff", "function_only", "projected_handoff", "late_handoff"}:
                     await asyncio.wait_for(replay.context_saved.wait(), 3)
                     assert replay.context == [original_answer]
                     assert turn["handoff"] and turn["post_response_handoff"] == (mode == "late_handoff")
                     assert turn["vibey_output"] == original_answer
-                    assert turn["spoken_transcript"].startswith("A complete reply.")
+                    if mode == "function_only":
+                        assert turn["spoken_transcript"].startswith(replay.transitions[0])
+                    else:
+                        assert turn["spoken_transcript"].startswith("A complete reply.")
                     assert turn["spoken_transcript"].endswith(FIRST + SECOND)
                     assert "Hidden" not in turn["spoken_transcript"]
                     assert packets == (8 if mode == "late_handoff" else 6)
+                    assert bool(replay.transitions[0]) == (mode in {"function_only", "late_handoff"})
                 else:
                     assert turn["route"] == "fallback" and turn["fallback"]
                     assert turn["vibey_output"] == FIRST + SECOND

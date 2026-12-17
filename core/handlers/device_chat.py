@@ -269,6 +269,13 @@ class DeviceChat:
         wav = base64.b64decode(audio, validate=True)
         conversation, record = self._begin(conversation_id, request_id)
         consultation = None
+        transition = ""
+
+        async def bridge():
+            nonlocal transition
+            transition = t("device.consultVibey", getattr(self.controller.config, "language", "en"))
+            await self.segment(request_id, {"event": "sentence", "text": transition,
+                                           "at_ns": time.monotonic_ns()}, emit, source="transition")
 
         async def projected(event):
             if event["event"] == "sentence":
@@ -299,6 +306,8 @@ class DeviceChat:
                 }, emit, source="realtime")
             if value.question is not None:
                 record["handoff"] = True
+                if not value.wav:
+                    await bridge()
                 consultation = asyncio.create_task(consult(value.question))
 
         try:
@@ -314,16 +323,14 @@ class DeviceChat:
             record["input"] = text
             if value.question is None and re.search(r"(?i)(?<![a-z])vibey(?![a-z])", text):
                 record.update(handoff=True, post_response_handoff=True)
-                await self.segment(request_id, {"event": "sentence", "text": t(
-                    "device.consultVibey", getattr(self.controller.config, "language", "en")),
-                    "at_ns": time.monotonic_ns()}, emit, source="transition")
+                await bridge()
                 consultation = asyncio.create_task(consult(text))
             if consultation is not None:
                 await consultation
             if conversation.closed:
                 raise ValueError("device_chat_closed")
             if record["vibey_output"]:
-                conversation.realtime.save_context(request_id, record["vibey_output"])
+                conversation.realtime.save_context(request_id, record["vibey_output"], transition=transition)
             record.update(status="completed", output=record["vibey_output"] or value.transcript)
             conversation.messages.extend([("user", text), ("assistant", record["output"])])
             conversation.messages = conversation.messages[-16:]
