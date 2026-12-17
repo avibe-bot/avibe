@@ -527,7 +527,7 @@ async def test_consumer_cancel_closes_upstream_and_keeps_the_source(tmp_path, mo
         except asyncio.TimeoutError:
             lag = None
         again = await _post(url, harness.hop, body)
-        state = harness.service.store.load().sources[0].state.status
+        state = harness.service.store.load().sources[0].state_for(MODEL).status
     _record(tmp_path, {"protocol": protocol, "upstream_close_lag_seconds": lag, "next_status": again["status"],
                        "source_status_after": state})
     assert lag is not None and lag < 2, lag
