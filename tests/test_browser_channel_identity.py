@@ -41,13 +41,14 @@ from core.handlers import browser_account_channel, browser_channel, devices
 from core.internal_server import _bounded_json_object
 from core.mobile_health_contract import MobileError
 from storage import browser_handover, device_channel_registry as registry, message_deliveries
-from storage import projects_service, workbench_sessions_service
+from storage import device_registry, projects_service, workbench_sessions_service
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
-from tests.browser_noise_peer import NoiseInitiator
+from tests.browser_noise_peer import NoiseInitiator, respond_in_fixture
 from tests.device_channel_fixture import accept_instance_account
 from tests.ui_server_test_helpers import _save_config
+from vibe import browser_channel_custody as custody
 from vibe import browser_channel_identity as identity, remote_access
 from vibe import browser_loopback, cli, cli_device_channel, internal_client, ui_server
 from vibe.browser_account_authority import check_browser_account
@@ -66,7 +67,28 @@ def _encoded(value: bytes) -> str:
 
 
 @pytest.fixture
-def paired_config(monkeypatch, tmp_path, request):
+def synthetic_custody(monkeypatch):
+    """Replace the helper boundary without loading any local keystore or executable."""
+    stored = {}
+
+    def provision(_, epoch):
+        private = x25519.X25519PrivateKey.generate()
+        public = _encoded(private.public_key().public_bytes_raw())
+        capsule = _encoded(os.urandom(60))
+        stored[capsule] = (epoch, public, private)
+        return custody.BrowserStaticKey(public, capsule)
+
+    def respond(_, epoch, key, packet):
+        stored_epoch, public, private = stored[key.sealed_key]
+        assert (epoch, key.public_key) == (stored_epoch, public)
+        return custody.BrowserHandshake(*respond_in_fixture(private, packet))
+
+    monkeypatch.setattr(custody, "provision", provision)
+    monkeypatch.setattr(custody, "respond", respond)
+
+
+@pytest.fixture
+def paired_config(monkeypatch, tmp_path, request, synthetic_custody):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _save_config(tmp_path, paired=True, instance_kind=getattr(request, "param", "organization"))
     cloud = config.remote_access.vibe_cloud
@@ -74,6 +96,7 @@ def paired_config(monkeypatch, tmp_path, request):
     cloud.jwks_uri = "https://backend.test/oauth/jwks.json"
     cloud.public_url = "https://instance.test"
     config.save()
+    ensure_sqlite_state()
     return config
 
 
@@ -101,19 +124,31 @@ def test_registration_publishes_only_the_stable_public_key(paired_config, monkey
     with ThreadPoolExecutor(max_workers=2) as pool:
         registrations = list(pool.map(lambda _: identity.register_browser_identity(), range(2)))
     path = get_state_dir() / "browser-channel-key.json"
-    saved = json.loads(path.read_text())
-    expected_public = _encoded(registrations[0].private_key.public_key().public_bytes_raw())
+    saved = identity._read_key()["active"]
+    expected_public = registrations[0].public_key
     assert calls == [{"public_key": expected_public, "key_version": 1}] * 2
-    assert all(reg.private_key.private_bytes_raw() == registrations[0].private_key.private_bytes_raw()
-               for reg in registrations)
-    assert saved["private_key"] != expected_public
+    assert all(reg.static_key == registrations[0].static_key for reg in registrations)
+    assert saved["public_key"] == expected_public
+    assert "private_key" not in saved
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
+    old_config = deepcopy(paired_config)
     paired_config.remote_access.vibe_cloud.instance_secret = "new-pairing-secret"
+    paired_config.remote_access.vibe_cloud.session_secret = "new-pairing-session"
     paired_config.save()
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+    assert len(calls) == 2
+    device_registry.retire_binding(remote_access.device_binding(old_config), epoch=identity.pairing_epoch(old_config), now=1)
     identity.register_browser_identity()
     assert calls[-1]["public_key"] != expected_public
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        registrations[0]._respond(b"x" * 48)
+    old_config.save()
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+    assert len(calls) == 3
 
 
 def test_registration_discards_a_reply_for_a_previous_pairing(paired_config, monkeypatch):
@@ -143,6 +178,169 @@ def test_corrupt_key_is_not_silently_rotated(paired_config, monkeypatch):
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
         identity.register_browser_identity()
     assert path.read_text() == "{"
+
+
+def test_registration_serializes_authority_replies_across_both_publishers(paired_config, monkeypatch):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    first = threading.Event()
+    finish = threading.Event()
+    second = threading.Event()
+    posted = []
+
+    def authority(config, method, suffix, body, *, timeout):
+        posted.append(body)
+        if "loopback_port" not in body:
+            first.set()
+            assert finish.wait(5)
+            return {"binding_id": "old-binding", "key_version": 1}
+        second.set()
+        return {"binding_id": "new-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", authority)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old = pool.submit(identity.register_browser_identity)
+        assert first.wait(5)
+        new = pool.submit(identity.register_browser_identity, loopback_port=8080)
+        try:
+            assert not second.wait(0.1)
+        finally:
+            finish.set()
+        old, new = old.result(), new.result()
+    assert old.static_key == new.static_key
+    assert posted[0]["public_key"] == posted[1]["public_key"]
+    assert identity.load_registered_browser_identity().receipt_id == new.receipt_id
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.require_current_registration(old)
+
+
+@pytest.mark.parametrize("reason", ["pairing_changed", "key_version_conflict"])
+def test_only_explicit_conflict_invalidates_prior_admission(paired_config, monkeypatch, reason):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    error = None
+
+    def authority(*args, **kwargs):
+        if error is not None:
+            raise error
+        return {"binding_id": "same-binding", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", authority)
+    old = identity.register_browser_identity()
+    error = RuntimeError("synthetic timeout")
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+    assert identity.load_registered_browser_identity().receipt_id == old.receipt_id
+    error = remote_access.BackendRequestError(409, {"error": reason})
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.load_registered_browser_identity()
+    error = None
+    new = identity.register_browser_identity()
+    assert (new.binding_id, new.static_key) == (old.binding_id, old.static_key)
+    assert new.receipt_id != old.receipt_id
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.require_current_registration(old)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalidate", ["abort", "retire"])
+async def test_late_handoff_has_no_effect_after_stream_invalidation(paired_config, monkeypatch, invalidate):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    monkeypatch.setattr(remote_access, "_device_json_request", lambda *args, **kwargs: {
+        "binding_id": "binding-a", "key_version": 1,
+    })
+    registration = identity.register_browser_identity()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    actual_respond = identity.RegisteredBrowserIdentity.respond
+
+    async def respond(registration, packet):
+        result = await actual_respond(registration, packet)
+        started.set()
+        await finish.wait()
+        return result
+
+    monkeypatch.setattr(identity.RegisteredBrowserIdentity, "respond", respond)
+    transport = account_channel._HttpTransport(registration, _ORIGIN)
+    peer = NoiseInitiator(custody.decode_field(registration.public_key, 32))
+    handoff = asyncio.create_task(transport.accept(peer.write_handshake()))
+    await asyncio.wait_for(started.wait(), 2)
+    if invalidate == "abort":
+        transport.abort()
+    else:
+        device_registry.retire_binding(remote_access.device_binding(paired_config), now=1)
+    finish.set()
+    from vibe.browser_noise import InvalidBrowserTransport
+
+    with pytest.raises(InvalidBrowserTransport):
+        await handoff
+    assert transport.closed and not transport.handshake.is_set()
+    assert transport.noise._send is transport.noise._receive is None
+    assert transport.downlink.statistics().current_buffer_used == 0
+
+
+@pytest.mark.asyncio
+async def test_two_listeners_discard_queued_ciphertext_when_the_pairing_retires(paired_config, monkeypatch):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    monkeypatch.setattr(remote_access, "_device_json_request", lambda *args, **kwargs: {
+        "binding_id": "binding-a", "key_version": 1,
+    })
+    registration = identity.register_browser_identity()
+    listeners = [account_channel._HttpTransport(registration, _ORIGIN) for _ in range(2)]
+    for transport in listeners:
+        peer = NoiseInitiator(custody.decode_field(registration.public_key, 32))
+        await transport.accept(peer.write_handshake())
+        assert peer.read_handshake(await transport.downlink.receive()) == b""
+        await transport.protected.send({"type": "pong", "seq": 1})
+    listeners[1].mark_ready()
+    device_registry.retire_binding(remote_access.device_binding(paired_config), now=1)
+    for transport in listeners:
+        frames = account_channel._DownlinkResponse(transport, {}, "fixture", {}).frames()
+        assert [packet async for packet in frames] == [b"AVB2"]
+        assert transport.aborted and transport.noise._send is transport.noise._receive is None
+        assert transport.downlink.statistics().current_buffer_used == 0
+
+
+def test_helper_failure_does_not_replace_identity_or_publish_a_new_key(paired_config, monkeypatch):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    calls = []
+
+    def publish(config, method, suffix, body, *, timeout):
+        calls.append(body)
+        return {"binding_id": "binding-a", "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", publish)
+    registration = identity.register_browser_identity()
+    before = identity._key_path().read_bytes()
+
+    def fail(*args, **kwargs):
+        raise custody.BrowserCustodyError("synthetic helper unavailable")
+
+    monkeypatch.setattr(custody, "respond", fail)
+    with pytest.raises(custody.BrowserCustodyError):
+        registration._respond(b"x" * 48)
+    assert identity._key_path().read_bytes() == before
+    assert len(calls) == 1
+
+
+def test_a_pairing_change_during_handoff_withholds_the_session_keys(paired_config, monkeypatch):
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    monkeypatch.setattr(remote_access, "_device_json_request", lambda *args, **kwargs: {
+        "binding_id": "binding-a", "key_version": 1,
+    })
+    registration = identity.register_browser_identity()
+    actual_respond = custody.respond
+
+    def respond(*args):
+        reply = actual_respond(*args)
+        paired_config.remote_access.vibe_cloud.instance_secret = "changed-during-response"
+        paired_config.save()
+        return reply
+
+    monkeypatch.setattr(custody, "respond", respond)
+    initiator = NoiseInitiator(custody.decode_field(registration.public_key, 32))
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        registration._respond(initiator.write_handshake())
 
 
 @pytest.fixture
@@ -175,7 +373,7 @@ def link_assertion(paired_config, monkeypatch):
         "exp": now + 60,
     }
     registration = identity.RegisteredBrowserIdentity(
-        paired_config, x25519.X25519PrivateKey.generate(), "binding-a", 1,
+        paired_config, custody.provision("fixture", identity.pairing_epoch(paired_config)), "binding-a", 1, "fixture-receipt",
     )
 
     def make_token(claims, *, purpose="avibe-browser-link+jwt", signer=private):
@@ -269,6 +467,8 @@ def test_account_authority_unavailability_keeps_link_but_offline_sign_out_retire
     outcome = "available"
 
     def authority(config, method, suffix, body, *, timeout):
+        if (method, suffix) == ("PUT", "browser-channel-key"):
+            return {"binding_id": claims["binding_id"], "key_version": claims["key_version"]}
         assert (method, suffix, timeout) == ("POST", "browser-link/authorization", 5.0)
         assert body == {key: claims[key] for key in ("sub", "account_session_id", "binding_id")}
         if outcome == "unavailable":
@@ -282,6 +482,7 @@ def test_account_authority_unavailability_keeps_link_but_offline_sign_out_retire
         }
 
     monkeypatch.setattr(remote_access, "_device_json_request", authority)
+    registration = identity.register_browser_identity()
     digest = claims["credential_digest"]
     browser_account_channel.install_browser_link(registration, make_token(claims), claims["challenge"], digest)
     original = browser_account_channel.authenticate_browser_link(registration, digest)
@@ -370,7 +571,7 @@ def account_socket(link_assertion, monkeypatch):
     account_channel.register_browser_account_channel(ui_server.app)
     # Production registers the account route before the SPA catch-all.
     router.routes[:] = [*router.routes[len(existing_routes):], *existing_routes]
-    state.key = registration.private_key.public_key().public_bytes_raw()
+    state.key = custody.decode_field(registration.public_key, 32)
     state.claims, state.make_token = claims, make_token
     state.manager = manager
     state.service = manager.browser_channel
@@ -601,11 +802,11 @@ def test_v2_does_not_offer_the_old_websocket(account_socket):
             pytest.fail("WebSocket was accepted for the HTTP account transport")
 
 
-def test_v2_error_send_tolerates_a_closed_cipher(monkeypatch):
+def test_v2_error_send_tolerates_a_closed_cipher(account_socket, monkeypatch):
     async def run():
-        key = x25519.X25519PrivateKey.generate()
-        stream = account_channel._HttpTransport(SimpleNamespace(private_key=key), _ORIGIN)
-        peer = NoiseInitiator(key.public_key().public_bytes_raw())
+        registration = identity.load_registered_browser_identity()
+        stream = account_channel._HttpTransport(registration, _ORIGIN)
+        peer = NoiseInitiator(account_socket.key)
         await stream.accept(peer.write_handshake())
 
         async def bootstrap(*_):
@@ -709,8 +910,12 @@ def test_v2_disconnect_discards_an_unfinished_frame(account_socket):
 async def test_v2_downstream_serializes_whole_protected_frames():
     key = x25519.X25519PrivateKey.generate()
     peer = NoiseInitiator(key.public_key().public_bytes_raw())
-    noise = account_channel.BrowserNoise(key)
-    assert not peer.read_handshake(noise.handshake(peer.write_handshake()))
+
+    async def respond(packet):
+        return custody.BrowserHandshake(*respond_in_fixture(key, packet))
+
+    noise = account_channel.BrowserNoise(respond)
+    assert not peer.read_handshake(await noise.handshake(peer.write_handshake()))
     packets = []
     first_packet = asyncio.Event()
     waiting_writer = asyncio.Event()
@@ -794,6 +999,22 @@ def _link(client, state, credential):
     client.send(request)
     assert client.receive() == {"type": "linked"}
     return request
+
+
+def test_link_challenge_expires_across_suspend(account_socket, monkeypatch):
+    state = account_socket
+    elapsed = 100.0
+    monkeypatch.setattr(account_channel, "suspend_elapsed", lambda: elapsed)
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        client.send({"type": "link_challenge"})
+        challenge = client.receive()
+        assert challenge["type"] == "link_challenge"
+        elapsed += account_channel._CHALLENGE_TTL + 1
+        client.send({"type": "link", "assertion": "unused", "credential": credential})
+        assert client.receive() == {"type": "error", "code": "invalid_assertion"}
+        assert not state.calls
 
 
 def test_link_challenge_only_installs_one_browser_link(account_socket):
@@ -904,7 +1125,7 @@ def test_browser_ipc_reconnect_uses_a_single_use_sealed_credential(account_socke
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "ready"}
         envelope, = state.ticket_envelopes
-        assert set(envelope) == {"binding_id", "key_version", "recipient", "sealed_credential"}
+        assert set(envelope) == {"binding_id", "key_version", "receipt_id", "recipient", "sealed_credential"}
         assert credential not in envelope.values() and identity.credential_digest(credential) not in envelope.values()
         with pytest.raises(MobileError, match="authorization_unavailable"):
             state.client.portal.call(state.request, "account-ticket", envelope)
@@ -969,9 +1190,9 @@ def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_sock
         client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "error", "code": "invalid_link"}
-    assert state.calls[0] == ("account-install", {"binding_id", "key_version", "assertion", "digest", "challenge"})
+    assert state.calls[0] == ("account-install", {"binding_id", "key_version", "receipt_id", "assertion", "digest", "challenge"})
     assert state.calls[1] == ("account-recipient", set())
-    assert state.calls[2] == ("account-ticket", {"binding_id", "key_version", "recipient", "sealed_credential"})
+    assert state.calls[2] == ("account-ticket", {"binding_id", "key_version", "receipt_id", "recipient", "sealed_credential"})
 
 
 def _account_caller(state, session_id="ses_browser_account", turn_id="turn-browser-account"):
@@ -1166,6 +1387,28 @@ def test_snapshot_result_must_match_the_pending_operation(account_socket):
         assert not second.done()
         client.send(_snapshot_reply(read_second, "ok", snapshot="second"))
         assert second.result(timeout=4)["snapshot"] == "second"
+
+
+def test_retirement_ends_a_ready_stream_and_withholds_a_late_snapshot(account_socket):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        pending = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        read = client.receive()
+        device_registry.retire_binding(connection.admission.owner.binding, now=1)
+        # A late controller result is denied even before a disconnected GET is reaped.
+        state.client.portal.call(state.request, "snapshot-result", {
+            "connection_id": connection.id, "frame": _snapshot_reply(read, "ok", snapshot="late data"),
+        })
+        with pytest.raises(MobileError):
+            pending.result(timeout=4)
+        assert stream.post(client.encode({"type": "ping", "seq": 1})).status_code in (400, 404)
+        with pytest.raises(EOFError):
+            client.receive()
+        state.client.portal.call(asyncio.wait_for, connection.closed.wait(), 4)
+        assert connection.id not in state.service._connections
 
 
 @pytest.mark.parametrize(("outcome", "error_code"), [

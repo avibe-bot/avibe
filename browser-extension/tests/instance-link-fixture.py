@@ -34,6 +34,7 @@ from tests.test_browser_channel_identity import (
     account_socket,
     link_assertion,
     paired_config,
+    synthetic_custody as synthetic_custody,
 )
 from vibe import browser_channel_identity, internal_client, ui_browser_account_channel, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_loopback_browser_app
@@ -91,7 +92,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         await send_frame(stream, frame)
 
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
-    assert browser_channel_identity.load_registered_browser_identity().private_key.public_key().public_bytes_raw() == state.key
+    assert browser_channel_identity.load_registered_browser_identity().public_key == encode(state.key)
     caller = _account_caller(state, "ses_extension_chromium_fixture")
     if os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1":
         from tests.test_browser_channel_identity import _start_snapshot_turn
@@ -128,7 +129,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         config = V2Config.load()
         config.remote_access.vibe_cloud.public_url = instance_origin
         config.save()
-        assert browser_channel_identity.register_browser_identity().private_key.public_key().public_bytes_raw() == state.key
+        assert browser_channel_identity.register_browser_identity().public_key == encode(state.key)
         claims = state.claims
 
         async def fixture(request):

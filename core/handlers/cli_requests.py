@@ -373,13 +373,14 @@ async def handle_control_request(
     payload: object,
     *,
     run_sync: Callable[[Callable[[], Any]], Awaitable[Any]] = asyncio.to_thread,
+    device_emit=None,
 ) -> dict[str, Any]:
     try:
         request = ControlRequest.from_payload(payload)
         if request.operation == "device.voice":
             from core.handlers.device_voice import handle_device_voice
 
-            return await handle_device_voice(controller, request, run_sync=run_sync)
+            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit)
         if request.operation == "vault.generate":
             from core.handlers.vault_generation import handle_generate_control_request
 

@@ -246,6 +246,7 @@ def _advance(record, *, open_source=None):
     from storage.importer import ensure_sqlite_state
     from storage.mobile_store import MobileStore, mobile_store_path
     from vibe import binding_health, instance_address, personal_claims
+    from vibe.account_session_revoke import pairing_epoch
 
     phase = record['phase']
     with config_file_lock():
@@ -265,7 +266,8 @@ def _advance(record, *, open_source=None):
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
         for generation in generations | {record['registry']}:
-            device_registry.retire_binding(generation, now=int(time.time()))
+            epoch = pairing_epoch(cfg) if generation == record['registry'] else None
+            device_registry.retire_binding(generation, epoch=epoch, now=int(time.time()))
     elif phase == 'clear':
         with remote._connector_lifecycle(timeout=0), config_file_lock():
             cfg = local._config()
@@ -274,6 +276,8 @@ def _advance(record, *, open_source=None):
             # On replay of an already published config, never capture a newer
             # journal. A reset of an already blank config uses the saved token.
             if _stamp(cfg.remote_access.vibe_cloud) == record['source']:
+                if epoch := pairing_epoch(cfg):
+                    device_registry.retire_binding(record['registry'], epoch=epoch, now=int(time.time()))
                 version, pins = journal.for_binding_cutover(cfg)
                 if record['source'] != record['target'] or 'connection_file' not in record:
                     record['connection_file'] = version
@@ -285,9 +289,11 @@ def _advance(record, *, open_source=None):
                 cfg.save()
             journal.retire_version(record.get('connection_file'))
     elif phase == 'artifacts':
+        from vibe.browser_channel_identity import _key_path as browser_key_path
+
         with config_file_lock():
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
-                         binding_health._path(), local._identity_path()):
+                         binding_health._path(), local._identity_path(), browser_key_path()):
                 path.unlink(missing_ok=True)
     elif phase == 'address':
         instance_address._state_path().unlink(missing_ok=True)

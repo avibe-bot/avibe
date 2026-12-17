@@ -138,7 +138,8 @@ async def test_device_context_is_not_reused_by_new_connection_or_old_record(cont
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["function", "hosted"])
-async def test_final_only_tool_blocks_are_rejected_and_get_honest_handoff(controller, monkeypatch, kind):
+@pytest.mark.parametrize("action", ["chat", "chat_stream"])
+async def test_final_only_tool_blocks_are_rejected_and_get_honest_handoff(controller, monkeypatch, kind, action):
     from core.agent_core.ai.provider import Done
     from core.agent_core.messages import (
         AssistantMessage, ToolCallBlock, HostedToolBlock, HostedAction, HostedRecord, HostedNative, HostedSummary, Origin,
@@ -161,17 +162,25 @@ async def test_final_only_tool_blocks_are_rejected_and_get_honest_handoff(contro
     controller.model_hub_runtime = SyntheticHub()
     controller.device_chat = DeviceChat(controller)
     conversation_id = await controller.device_chat.open("board")
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
     response = await handle_control_request(controller, new_request("device.voice", {
-        "action": "chat", "conversation_id": conversation_id, "request_id": str(uuid4()), "text": "Do it; confirm",
-    }).to_payload())
+        "action": action, "conversation_id": conversation_id, "request_id": str(uuid4()), "text": "Do it; confirm",
+    }).to_payload(), device_emit=emit)
     assert response["payload"]["ok"]
-    assert "Avibe" in response["payload"]["text"]
+    speech = (response["payload"]["text"] if action == "chat" else
+              "".join(event["text"] for event in events if event["event"] == "sentence"))
+    assert "Avibe" in speech
     assert controller.device_chat.history(conversation_id)["turns"][0]["status"] == "refused"
     assert controller.scheduled_task_service.request_store.list_runs() == []
 
 
 @pytest.mark.asyncio
-async def test_actual_ipc_disconnect_cancels_model_and_cannot_resume(controller, monkeypatch):
+@pytest.mark.parametrize("action", ["chat", "chat_stream"])
+async def test_actual_ipc_disconnect_cancels_model_and_cannot_resume(controller, monkeypatch, action):
     from core.internal_server import create_app
 
     controller.model_hub_runtime = SyntheticHub()
@@ -179,7 +188,7 @@ async def test_actual_ipc_disconnect_cancels_model_and_cannot_resume(controller,
     conversation_id = await controller.device_chat.open("board")
     started, cancelled, disconnected = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def generate(*args):
+    async def generate(*args, **kwargs):
         started.set()
         try:
             await asyncio.Event().wait()
@@ -188,7 +197,7 @@ async def test_actual_ipc_disconnect_cancels_model_and_cannot_resume(controller,
 
     monkeypatch.setattr(controller.device_chat, "_generate", generate)
     request_id = str(uuid4())
-    payload = new_request("device.voice", {"action": "chat", "conversation_id": conversation_id,
+    payload = new_request("device.voice", {"action": action, "conversation_id": conversation_id,
                                          "request_id": request_id, "text": "Ordinary chat"}).to_payload()
     first = True
 
@@ -210,7 +219,10 @@ async def test_actual_ipc_disconnect_cancels_model_and_cannot_resume(controller,
     try:
         await asyncio.wait_for(started.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
         disconnected.set()
-        with pytest.raises(asyncio.CancelledError):
+        if action == "chat":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, ASYNC_WAIT_TIMEOUT_SECONDS)
+        else:
             await asyncio.wait_for(task, ASYNC_WAIT_TIMEOUT_SECONDS)
         assert cancelled.is_set() and controller.device_chat.active.task is None
         assert controller.device_chat.history(conversation_id)["turns"][0]["status"] == "refused"

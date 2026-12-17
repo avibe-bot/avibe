@@ -55,6 +55,7 @@ ACCOUNT_OPERATION_MAX_AGE = 10.0
 class AccountGrant:
     binding_id: str
     key_version: int
+    receipt_id: str
     session_id: str
     authority: AuthorizationContext
     checked_at: float  # Monotonic start of the last successful service check.
@@ -194,7 +195,8 @@ class BrowserChannel:
         try:
             authority = await asyncio.wait_for(
                 asyncio.to_thread(
-                    refresh_browser_account, admission, grant.binding_id, grant.key_version, grant.session_id,
+                    refresh_browser_account, admission, grant.binding_id, grant.key_version, grant.receipt_id,
+                    grant.session_id,
                 ),
                 timeout=ACCOUNT_REFRESH_TIMEOUT,
             )
@@ -256,6 +258,7 @@ class BrowserChannel:
             connection = self._connections.get(connection_id)
             if connection is None or connection.admission.account is None:
                 raise MobileError("invalid_link", 403)
+            await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
             await _write(revoke_browser_link, connection.admission)
             connection.terminal_code = "invalid_link"
             connection.account_changed.set()
@@ -604,7 +607,13 @@ class BrowserChannel:
             if (pending is None or pending.result.done() or asyncio.get_running_loop().time() >= pending.deadline
                     or (pending.hold_id, pending.operation_id) != (result.hold_id, result.operation_id)):
                 return
-            pending.result.set_result(result)
+            try:
+                await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
+            except MobileError:
+                _cancel_snapshot(connection, "hold_inactive")
+                return
+            if connection.snapshot is pending and not pending.result.done():
+                pending.result.set_result(result)
 
     async def cancel(self, caller: CallerContext, request_id: str) -> None:
         chain = _chain(caller)
@@ -1197,6 +1206,11 @@ def _account_expired(admission: Admission, max_age: float = ACCOUNT_OPERATION_MA
 def _link_change(db, admission, config, now, *, allow_expired_account=False):
     if not allow_expired_account and _account_expired(admission):
         return "account_changed"
+    if grant := admission.account:
+        from vibe.browser_channel_identity import registration_allows
+
+        if not registration_allows(config, grant.binding_id, grant.receipt_id, db=db):
+            return "account_changed"
     try:
         scope = devices._scope(config)
     except MobileError:

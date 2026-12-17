@@ -17,6 +17,8 @@ from anyio import (
     BrokenResourceError,
     CancelScope,
     ClosedResourceError,
+    EndOfStream,
+    WouldBlock,
     create_memory_object_stream,
     create_task_group,
     fail_after,
@@ -30,8 +32,9 @@ from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, _uni
 from core.browser_credential_ipc import seal_credential
 from core.mobile_health_contract import MobileError, object_fields
 from vibe import internal_client
-from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
+from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity, require_current_registration
 from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES
+from vibe.connection_settings import suspend_elapsed
 
 CONNECTION_PATH = "/api/device/v1/browser/connection"
 CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
@@ -101,7 +104,9 @@ async def _bootstrap(stream: _ProtectedStream, registration) -> str:
     challenge = None
     deadline = 0.0
     attempted = False
-    scope = {"binding_id": registration.binding_id, "key_version": registration.key_version}
+    scope = {
+        "binding_id": registration.binding_id, "key_version": registration.key_version, "receipt_id": registration.receipt_id,
+    }
     while True:
         frame = (await asyncio.wait_for(stream.read(), timeout=_FRAME_TIMEOUT)
                  if challenge is None else await stream.read())
@@ -109,11 +114,11 @@ async def _bootstrap(stream: _ProtectedStream, registration) -> str:
         if kind == "link_challenge" and challenge is None and not attempted:
             object_fields(frame, {"type"})
             challenge = secrets.token_urlsafe(32)
-            deadline = time.monotonic() + _CHALLENGE_TTL
+            deadline = suspend_elapsed() + _CHALLENGE_TTL
             await stream.send({"type": "link_challenge", "challenge": challenge, "expires_in": _CHALLENGE_TTL})
         elif kind == "link":
             object_fields(frame, {"type", "assertion", "credential"})
-            if challenge is None or time.monotonic() >= deadline:
+            if challenge is None or suspend_elapsed() >= deadline:
                 raise MobileError("invalid_assertion", 401)
             consumed, challenge, attempted = challenge, None, True
             await internal_client.browser_channel_request("account-install", {
@@ -219,41 +224,91 @@ class _HttpTransport:
     def __init__(self, registration, origin: str):
         self.registration = registration
         self.origin = origin
-        self.noise = BrowserNoise(registration.private_key)
-        self.uplink, receive = create_memory_object_stream[bytes](_QUEUE_SIZE)
+        self.noise = BrowserNoise(self._respond)
+        self.uplink, self.incoming = create_memory_object_stream[bytes](_QUEUE_SIZE)
         self.outgoing, self.downlink = create_memory_object_stream[bytes](_QUEUE_SIZE)
-        self.protected = _ProtectedStream(self.noise, receive.receive, self.send)
+        self.protected = _ProtectedStream(self.noise, self.read, self.send)
         self.handshake = asyncio.Event()
         self.worker = None
         self.posting = False
         self.closed = False
+        self.aborted = False
         self.ready = False
 
     def mark_ready(self) -> None:
         self.ready = True
 
+    async def require_live(self) -> None:
+        if self.aborted:
+            raise InvalidBrowserTransport
+        try:
+            await asyncio.to_thread(require_current_registration, self.registration)
+        except (MobileError, OSError, ValueError):
+            self.abort()
+            raise InvalidBrowserTransport from None
+        if self.aborted:
+            raise InvalidBrowserTransport
+
+    async def _watch_retirement(self) -> None:
+        while not self.closed:
+            await asyncio.sleep(1.0)
+            try:
+                await self.require_live()
+            except InvalidBrowserTransport:
+                return
+
+    async def _respond(self, packet: bytes):
+        result = await self.registration.respond(packet)
+        await self.require_live()
+        return result
+
+    async def read(self) -> bytes:
+        plaintext = await self.incoming.receive()
+        await self.require_live()
+        return plaintext
+
     async def send(self, packet: bytes) -> None:
+        await self.require_live()
         with fail_after(_SILENCE_TIMEOUT):
             await self.outgoing.send(packet)
 
     async def accept(self, packet: bytes) -> None:
+        await self.require_live()
         if not self.handshake.is_set():
-            await self.send(self.noise.handshake(packet))
+            response = await self.noise.handshake(packet)
+            await self.send(response)
             self.handshake.set()
         else:
             await self.uplink.send(self.noise.decrypt(packet))
 
+    @staticmethod
+    def _discard(receiver) -> None:
+        with receiver:
+            try:
+                while True:
+                    receiver.receive_nowait()
+            except (WouldBlock, ClosedResourceError, EndOfStream):
+                pass
+
     def abort(self) -> None:
-        self.closed = True
-        self.downlink.close()
+        if self.aborted:
+            return
+        self.closed = self.aborted = True
+        self.noise.close()
+        self._discard(self.downlink)
+        self._discard(self.incoming)
         self.uplink.close()
-        if self.worker is not None and not self.worker.done():
+        self.outgoing.close()
+        if self.worker is not None and self.worker is not asyncio.current_task() and not self.worker.done():
             self.worker.cancel()
 
     async def run(self) -> None:
+        retirement = asyncio.create_task(self._watch_retirement())
         try:
             await asyncio.wait_for(self.handshake.wait(), timeout=_FRAME_TIMEOUT)
+            await self.require_live()
             ticket = await asyncio.wait_for(_bootstrap(self.protected, self.registration), timeout=_BOOTSTRAP_TIMEOUT)
+            await self.require_live()
             await _run_stream(self.protected, ticket, self.mark_ready)
         except MobileError as error:
             code = error.code if error.code in _LINK_ERRORS else "invalid_link"
@@ -267,12 +322,17 @@ class _HttpTransport:
                 pass
         except (asyncio.TimeoutError, TimeoutError, InvalidBrowserTransport, OSError,
                 StopAsyncIteration, BrokenResourceError, ClosedResourceError,
-                internal_client.InternalServerUnavailable, httpx.TransportError):
-            pass
+                internal_client.InternalServerUnavailable, httpx.TransportError, EndOfStream):
+            self.abort()
         finally:
             self.closed = True
+            self.noise.close()
+            self._discard(self.incoming)
             self.uplink.close()
             self.outgoing.close()
+            retirement.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(retirement, return_exceptions=True)
 
 
 class _DownlinkResponse(StreamingResponse):
@@ -288,8 +348,9 @@ class _DownlinkResponse(StreamingResponse):
         try:
             yield _DOWNLINK_PREAMBLE
             async for message in self.stream.downlink:
+                await self.stream.require_live()
                 yield len(message).to_bytes(4, "big") + message
-        except ClosedResourceError:
+        except (ClosedResourceError, InvalidBrowserTransport):
             return
 
     async def __call__(self, scope, receive, send):
