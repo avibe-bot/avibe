@@ -432,7 +432,7 @@ def test_route_consumes_existing_selector_only(tmp_path, monkeypatch, event, bro
 
 def test_workflow_requires_four_gate_workers_and_no_fresh_build_in_workers():
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text())
-    assert set(workflow[True]) == {'workflow_dispatch'}
+    assert set(workflow[True]) == {'workflow_dispatch', 'push'}
     jobs = workflow['jobs']
     assert set(jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-gate-verdict'}
     build, worker, verdict = jobs['gate-build'], jobs['gate-shard'], jobs['ios-gate-verdict']
@@ -443,7 +443,7 @@ def test_workflow_requires_four_gate_workers_and_no_fresh_build_in_workers():
     assert "needs.gate-build.outputs.products != ''" in worker['if']
     assert "needs.gate-build.outputs.build_attempt != ''" in worker['if']
     assert verdict['needs'] == ['prepare', 'gate-build', 'gate-shard']
-    assert verdict['runs-on'] == 'ubuntu-latest' and verdict['if'] == 'always()'
+    assert verdict['runs-on'] == 'ubuntu-latest' and verdict['if'] == "always() && needs.prepare.outputs.should_run == 'true'"
     assert not any(j.get('continue-on-error') for j in jobs.values())
     producer_check, = [s for s in build['steps'] if s.get('name') == 'Check exported gate-build outputs']
     verdict_check = verdict['steps'][0]

@@ -12,7 +12,7 @@ Trust boundary:
 - Optional PR runs live in a separate workflow file
   (``.github/workflows/ios-optional-pr.yml``) and are never queried or accepted.
 - Trusted RC runs require server-side workflow path ``.github/workflows/ios-gate.yml``,
-  server-side ``head_branch == "master"``, server-side ``event == "workflow_dispatch"``,
+  server-side ``head_branch == "master"``, ``workflow_dispatch`` or same-head ``push``,
   and exact server-side ``run.display_title == f"ios-gate rc {source_sha}"``
   (GitHub's evaluated ``run-name``, with no fallback to ``run.name``). Non-publishable
   diagnostic drill runs (``ios-gate drill <sha>``, ``mode="rc-drill"``,
@@ -115,7 +115,7 @@ LEGACY_JOB_TOPOLOGIES = frozenset({
 })
 MASTER_BRANCH = "master"
 MASTER_REF = "refs/heads/master"
-AUTHORIZED_RC_EVENTS = frozenset({"workflow_dispatch"})
+AUTHORIZED_RC_EVENTS = frozenset({"workflow_dispatch", "push"})
 RC_BUILD_JOB = "gate-build"
 RC_SHARD_JOBS = tuple(f"gate-shard ({index})" for index in range(4))
 RC_ADJUDICATE_JOB = "gate-stall-adjudicate"
@@ -1763,6 +1763,8 @@ def _validate_proof_payload(
 ) -> IosCandidateProof:
     """Validate schema v1 (historical ``#4817``) or schema v2 structural fields."""
     schema_version = proof.get("schema_version")
+    if event == "push" and (workflow_sha != source_sha or schema_version != 2):
+        raise IosCandidateProofError("Push RC proof requires schema_version=2 and workflow_sha == source_sha")
     if schema_version not in (1, 2):
         raise IosCandidateProofError(f"Unsupported iOS RC proof schema_version: {schema_version!r}")
     plan_sha, products_sha, products_id, rc_set_sha256, rc_count, assigned, passed = _validate_common_proof_fields(
@@ -2384,6 +2386,8 @@ def _collect_rc_runs(
         run_id, attempt = run.get("id"), run.get("run_attempt")
         if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
             raise IosCandidateProofError(f"Invalid ios-gate run identity for {title}")
+        if run["event"] == "push" and run.get("head_sha") != match.group(1):
+            raise IosCandidateProofError(f"ios-gate push run {run_id} head_sha does not match RC title {title!r}")
         by_id = history.setdefault(match.group(1), {})
         previous = by_id.get(run_id)
         if previous and any(previous.get(k) != run.get(k) for k in ("run_attempt", "status", "conclusion", "head_sha")):
@@ -2393,6 +2397,23 @@ def _collect_rc_runs(
 
 def _green(run: dict[str, Any]) -> bool:
     return run.get("status") == "completed" and run.get("conclusion") == "success"
+
+
+def is_yielded_push(api: Any, run: dict[str, Any], artifacts: list[dict[str, Any]]) -> bool:
+    """A success with no artifacts is a no-op only if *every* attempt stopped at prepare."""
+    if artifacts or run.get("event") != "push" or not _green(run):
+        return False
+    for attempt in range(1, run["run_attempt"] + 1):
+        jobs = _paged(api, f"actions/runs/{run['id']}/attempts/{attempt}/jobs", query={})
+        names = {job.get("name") for job in jobs}
+        if len(names) != len(jobs) or not {"prepare", RC_BUILD_JOB, RC_VERDICT_JOB} <= names:
+            return False
+        # An unexpanded matrix may have just one skipped placeholder.
+        for job in jobs:
+            expected = "success" if job["name"] == "prepare" else "skipped"
+            if job.get("status") != "completed" or job.get("conclusion") != expected:
+                return False
+    return True
 
 
 def _run_detail(run: dict[str, Any]) -> str:
@@ -2519,6 +2540,13 @@ def _verify_exact_rc_runs(
         run_id = run["id"]
         attempt = run["run_attempt"]
         event = run["event"]
+        # Do not let an old green mask a new failed or active warm-up (or vice versa).
+        # A later passing dispatch still reports earlier failed/coalesced runs.
+        for other in ordered:
+            if _green(other) or "push" not in (event, other["event"]):
+                continue
+            if not _predates_proof(other, run):
+                raise IosCandidateProofError(f"Exact proof refused: non-green iOS RC {_run_detail(other)}")
         workflow_sha = _normalize_sha40(run.get("head_sha"), label=f"ios-gate run {run_id} head_sha")
         try:
             _require_on_master(api, workflow_sha, label=f"ios-gate run {run_id} workflow_sha")
@@ -2533,7 +2561,12 @@ def _verify_exact_rc_runs(
             if art.get("name") == expected_artifact and not art.get("expired", False)
         ]
         if not matching:
+            if is_yielded_push(api, run, artifacts):
+                rejection_reasons.append(f"run {run_id} yielded before Mac allocation (no proof)")
+                continue
             rejection_reasons.append(f"run {run_id} attempt {attempt}: missing {expected_artifact}")
+            if event == "push":
+                break  # A missing proof after real work is not a yield.
             continue
         if len(matching) != 1 or type(matching[0].get("id")) is not int:
             rejection_reasons.append(f"run {run_id} attempt {attempt}: ambiguous RC proof artifact")
@@ -2660,6 +2693,12 @@ def _nearest_ancestor(
             updated = _parse_utc_timestamp(run.get("updated_at"), label=f"ios-gate run {rid} updated_at")
             if not cutoff <= created <= updated <= now_utc:
                 continue
+            # A yielded warm-up must not displace an actual proof on the same
+            # commit. Never walk past the nearest SHA on missing evidence.
+            if run["event"] == "push" and any(_green(r) and r["id"] < rid for r in by_id.values()):
+                artifacts = _paged(api, f"actions/runs/{rid}/artifacts", query={})
+                if is_yielded_push(api, run, artifacts):
+                    continue
             comparison = _compare_ancestor(api, proof_sha=sha, source_sha=source_sha)
             if comparison is not None:
                 rank = (comparison["ahead_by"], -rid)
@@ -2675,25 +2714,29 @@ def _nearest_ancestor(
     return best
 
 
+def _predates_proof(other: dict[str, Any], run: dict[str, Any]) -> bool:
+    # A rerun keeps its original run ID even if it failed after the green proof.
+    conclusion = other.get("conclusion")
+    return (
+        other["id"] < run["id"] and other.get("status") == "completed"
+        and isinstance(conclusion, str) and bool(conclusion.strip())
+        and _parse_utc_timestamp(other.get("updated_at"), label=f"run {other['id']} updated_at")
+        < _parse_utc_timestamp(run.get("updated_at"), label="proof updated_at")
+    )
+
+
 def _check_ancestor_history(
     history: _RunHistory, *, proof_sha: str, run: dict[str, Any], commits: set[str],
 ) -> tuple[str, ...]:
     """Only completed failures predating the passing proof on its own SHA are historical."""
-    proof_time = _parse_utc_timestamp(run["updated_at"], label="ancestor proof updated_at")
     prior: list[str] = []
     for sha in sorted(commits | {proof_sha}):
-        for rid, other in sorted(history.get(sha, {}).items(), reverse=True):
+        for _, other in sorted(history.get(sha, {}).items(), reverse=True):
             if _green(other):
                 continue
-            if sha == proof_sha and rid < run["id"] and other.get("status") == "completed":
-                # A rerun keeps its original run ID even if it failed after the green proof.
-                conclusion = other.get("conclusion")
-                if (
-                    isinstance(conclusion, str) and conclusion.strip()
-                    and _parse_utc_timestamp(other.get("updated_at"), label=f"run {rid} updated_at") < proof_time
-                ):
-                    prior.append(_run_detail(other))
-                    continue
+            if sha == proof_sha and _predates_proof(other, run):
+                prior.append(_run_detail(other))
+                continue
             raise IosCandidateProofError(
                 f"Ancestor proof refused: non-green iOS RC run on {sha[:12]}: {_run_detail(other)}"
             )
@@ -2856,7 +2899,9 @@ def prove_ios_candidate(
     expected_rc_methods, expected_rc_set_sha256 = expected_rc_set_details_from_github(api, source_sha)
     history: _RunHistory = {}
     _collect_rc_runs(api, history, head_sha=source_sha)
-    _collect_rc_runs(api, history, branch=MASTER_BRANCH, max_items=MAX_RC_RUNS_SCANNED)
+    # Only dispatches can target a different SHA. Do not let a burst of
+    # coalesced warm-ups evict these runs from the recent sample.
+    _collect_rc_runs(api, history, branch=MASTER_BRANCH, event="workflow_dispatch", max_items=MAX_RC_RUNS_SCANNED)
 
     if allow_ancestor and source_sha not in history:
         effective_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
@@ -2867,7 +2912,9 @@ def prove_ios_candidate(
         # not the independent seven-day limit for accepting a green proof.
         window_days = max(max_ancestor_age_days, RERUNNABLE_WINDOW_DAYS) + 1
         since = (effective_now - timedelta(days=window_days)).date()
-        _collect_rc_runs(api, history, branch=MASTER_BRANCH, created=f">={since.isoformat()}")
+        # Keep independent search budgets; neither event can crowd out the other.
+        for event in sorted(AUTHORIZED_RC_EVENTS):
+            _collect_rc_runs(api, history, branch=MASTER_BRANCH, event=event, created=f">={since.isoformat()}")
         if source_sha not in history:
             return _prove_ios_ancestor(
                 api, repository=repository, source_sha=source_sha, history=history,

@@ -81,7 +81,7 @@ def _extract_rc_sha(run: dict[str, Any], *, allow_in_progress: bool = False) -> 
     if (
         run.get("path") != IOS_GATE_WORKFLOW_PATH
         or run.get("head_branch") != MASTER_BRANCH
-        or run.get("event") != "workflow_dispatch"
+        or run.get("event") not in ("workflow_dispatch", "push")
         or run.get("status") not in allowed_statuses
     ):
         return None
@@ -89,7 +89,9 @@ def _extract_rc_sha(run: dict[str, Any], *, allow_in_progress: bool = False) -> 
     if not isinstance(title, str):
         return None
     match = RC_RUN_NAME_RE.fullmatch(title)
-    return match.group(1) if match else None
+    if not match or (run["event"] == "push" and run.get("head_sha") != match.group(1)):
+        return None
+    return match.group(1)
 
 
 def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -> list[dict[str, Any]]:
@@ -115,8 +117,7 @@ def _paged(api: Any, path: str, *, query: dict[str, str], page_size: int = 50) -
 
 def _read_run_all_attempt_proofs(
     api: Any,
-    run_id: int,
-    latest_attempt: int,
+    run: dict[str, Any],
     source_sha: str,
     *,
     require_latest_attempt: bool = True,
@@ -130,10 +131,15 @@ def _read_run_all_attempt_proofs(
     attempt's stall-retry, and an expired/unreadable attempt artifact marks
     prior history explicitly incomplete.
     """
+    from scripts import ios_candidate_proof as candidate_proof
+
+    run_id, latest_attempt = run["id"], run["run_attempt"]
     try:
         artifacts = _paged(api, f"actions/runs/{run_id}/artifacts", query={})
+        if candidate_proof.is_yielded_push(api, run, artifacts):
+            return [], []
     except Exception as exc:
-        return [], [f"could not list artifacts for run {run_id} attempt {latest_attempt}: {exc}"]
+        return [], [f"could not inspect artifacts/jobs for run {run_id} attempt {latest_attempt}: {exc}"]
 
     by_attempt: dict[int, list[dict[str, Any]]] = {}
     for art in artifacts:
@@ -512,7 +518,7 @@ def collect_distinct_candidates(
         runs = _paged(
             api,
             workflow_runs_path,
-            query={"event": "workflow_dispatch", "branch": MASTER_BRANCH, "status": "completed"},
+            query={"branch": MASTER_BRANCH, "status": "completed"},
         )
     except Exception as exc:
         return [], f"failed to query {IOS_GATE_WORKFLOW} run history: {exc}"
@@ -626,15 +632,18 @@ def collect_distinct_candidates(
         all_proofs: list[tuple[int, int, dict[str, Any]]] = []
         all_errors: list[str] = list(fetch_errors)
 
-        for r in passing:
+        for r in passing.copy():
             r_proofs, r_errors = _read_run_all_attempt_proofs(
                 api,
-                r["id"],
-                r["run_attempt"],
+                r,
                 source_sha,
                 require_latest_attempt=True,
                 exclude_attempt=(exclude_run_attempt if exclude_run_id == r["id"] else None),
             )
+            if not r_proofs and not r_errors:  # Confirmed prepare-only yield, not a candidate.
+                passing.remove(r)
+                sha_runs.remove(r)
+                continue
             for att, proof in r_proofs:
                 all_proofs.append((r["id"], att, proof))
             all_errors.extend(r_errors)
@@ -643,8 +652,7 @@ def collect_distinct_candidates(
             exc_att = exclude_run_attempt if (exclude_run_id == r["id"] and exclude_run_attempt is not None) else r["run_attempt"]
             r_proofs, r_errors = _read_run_all_attempt_proofs(
                 api,
-                r["id"],
-                int(r.get("run_attempt") or exc_att),
+                r,
                 source_sha,
                 require_latest_attempt=False,
                 exclude_attempt=exc_att,

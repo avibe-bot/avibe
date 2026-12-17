@@ -22,7 +22,7 @@ RC_BUCKETS = frozenset({'MAIN_PATH', 'BOUNDARY_CONFIRMED', 'BOUNDARY_PRESUMED'})
 RC_EXCLUDED_BUCKETS = frozenset({'RETAIN_NOT_AUTOMATIC', 'REMAINING_NIGHTLY_ONLY'})
 ALL_RC_BUCKETS = RC_BUCKETS | RC_EXCLUDED_BUCKETS
 MODE_EVENTS = {
-    'rc': frozenset({'workflow_dispatch'}),
+    'rc': frozenset({'workflow_dispatch', 'push'}),
     'rc-drill': frozenset({'workflow_dispatch'}),
     'optional-pr': frozenset({'workflow_dispatch'}),
 }

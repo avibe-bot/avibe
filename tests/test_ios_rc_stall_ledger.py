@@ -67,7 +67,8 @@ class FakeLedgerApi:
         if path == "actions/workflows/ios-gate.yml/runs":
             if self.fail_runs:
                 raise RuntimeError("HTTP 503")
-            return {"total_count": len(self.runs), "workflow_runs": self.runs}
+            rows = [r for r in self.runs if not (query or {}).get("event") or r["event"] == query["event"]]
+            return {"total_count": len(rows), "workflow_runs": rows}
         if path.startswith("actions/runs/") and path.endswith("/artifacts"):
             run_id = int(path.split("/")[2])
             arts = self.artifacts.get(run_id, [])
@@ -715,12 +716,18 @@ def test_ledger_reads_v2_multi_method_retries_flags_2_consecutive_candidates_and
     }
     api = FakeLedgerApi(
         runs=[
-            _run(901, sha_a, attempt=2, at="2026-12-04T08:00:00Z"),
+            {**_run(901, sha_a, attempt=2, at="2026-12-04T08:00:00Z"), "event": "push"},
             # Same-SHA redispatch on sha_a that is clean must NOT erase sha_a's earlier retries or count as 2nd candidate!
             _run(902, sha_a, attempt=1, at="2026-12-04T09:00:00Z"),
             drill_run,
+            {**_run(905, "4" * 40, at="2026-12-04T10:00:00Z"), "event": "push"},
+            {**_run(906, "5" * 40), "event": "push", "head_sha": sha_drill},
             _run(904, sha_b, attempt=1, at="2026-12-04T11:00:00Z"),
         ],
+        jobs={(905, 1): [
+            {"name": name, "status": "completed", "conclusion": "success" if name == "prepare" else "skipped"}
+            for name in ("prepare", "gate-build", "gate-shard", "ios-gate-verdict")
+        ]},
         artifacts={
             901: [{"id": 9011, "name": "ios-gate-rc-proof-2", "expired": False}],
             902: [{"id": 9021, "name": "ios-gate-rc-proof-1", "expired": False}],

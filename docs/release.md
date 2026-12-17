@@ -28,7 +28,7 @@ Require **both**:
    [CI scope and routing](plans/ci-affected-routing.md).
 2. A passing **trusted iOS RC candidate proof** from `.github/workflows/ios-gate.yml`
    (`name: ios-gate`, `run-name: ios-gate rc <proof_sha>`, `workflow_dispatch`
-   only) on `refs/heads/master`, verified by the shared checker
+   or `push`) on `refs/heads/master`, verified by the shared checker
    (`scripts/ios_candidate_proof.py`, imported by both
    `scripts/ci_release_backstop.py`—which is also invoked by
    `scripts/direct_transport_release.py`—and `scripts/testflight_source_gate.py`).
@@ -64,15 +64,16 @@ Require **both**:
    `head_sha` identifies the workflow checkout, not necessarily the candidate.
    The checker searches all ages and statuses for the source head and, before
    reuse, every head through the proof commit, including both endpoints. It
-   also checks the latest 200 master runs by evaluated title. For reuse it
-   additionally checks all master runs created since UTC midnight 31 days ago,
+   also checks the latest 200 master dispatches by evaluated title. For reuse it
+   additionally checks pushes and dispatches separately on `master` since UTC
+   midnight 31 days ago,
    covering the 30-day GitHub Actions rerun window plus a one-day buffer. A
    truncated window or head search fails closed. Older, no longer rerunnable
    dispatches on other heads can fall outside these searches; require an exact
    proof if such a run is in question. The checker re-reads the selected run
    after verifying its evidence to confirm the same attempt is still green.
    The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
-   `workflow_dispatch` event, exact server-side
+   `AUTHORIZED_RC_EVENTS = {"workflow_dispatch", "push"}`, exact server-side
    `run.display_title == "ios-gate rc <proof_sha>"` (no fallback to `run.name`,
    automatically rejecting non-publishable `ios-gate drill <sha>` runs
    across all attempts; `prepare` rejects uppercase or whitespace-padded
@@ -125,8 +126,9 @@ Require **both**:
 
 A green PR head, another SHA's full non-iOS backstop, or a missing/coalesced
 non-iOS backstop is not proof. Select a master SHA whose non-iOS
-`master-full-backstop` is green and dispatch `ios-gate.yml` from `master`
-with `source_sha=<40-hex>` before cutting the tag. Wait for exact proof.
+`master-full-backstop` is green. If a [warm-up](#ios-gate-warm-up) hasn't
+already proved the candidate, dispatch `ios-gate.yml` from `master` with
+`source_sha=<40-hex>` before cutting the tag. Wait for verified proof.
 Historical pre-cutover commits without `.github/workflows/ios-gate.yml`
 must prove a known legacy `.github/workflows/ios-shell.yml` topology and an
 actual unique `completed/success` `ios-shell / simulator` job in that exact
@@ -251,6 +253,28 @@ request passed `master`'s required checks (and still requires the trusted
 `ios-gate.yml` RC proof on post-cutover commits). No release workflow on
 current `master` passes `--rc-pull-request-gate`; Stage 1 as defined on commits
 before this rule still does, which the mandatory pre-tag check above covers.
+
+### iOS gate warm-up
+
+A `master` push matching any of the 31 Scheme A1 paths in
+`IOS_GATE_TRIGGER_PATHS` starts `ios-gate rc <github.sha>`. The isolated
+`ios-gate-push-warmup-master` concurrency group cancels superseded warm-ups.
+Manual `ios-gate-rc-<sha>` and `ios-gate-drill-<sha>` dispatches keep their
+own groups, never cancel in-progress runs, and never yield.
+
+Before allocating a Mac, Linux `prepare` checks for queued or in-progress
+`ios-gate.yml` dispatches and `desktop-release.yml`, `release_ai.yml` or
+`publish.yml` runs. If any are active or the queue check fails, the push
+logs why it yielded and skips the build, all shards and verdict. This check
+is a snapshot, not preemption of work already running when a release starts.
+
+A green workflow badge alone is not proof. A yielded push produces no proof
+and cannot displace a valid manual proof on the same SHA. A push must bind
+`head_sha == workflow_sha == proof_sha` and pass the same four-shard verdict
+and schema-v2 evidence checks for exact or opted-in ancestor verification.
+Unfinished, failed, timed-out and cancelled warm-ups count as non-green RC
+runs, including coalesced cancellations. Dispatch a fresh exact gate if
+needed; earlier failures remain visible after a passing dispatch.
 
 ### Before pushing the tag
 

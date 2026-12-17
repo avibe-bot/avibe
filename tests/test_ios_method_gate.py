@@ -185,7 +185,11 @@ def test_rc_selects_exact_manifest_ids_and_accounts_for_non_rc_without_running_d
     # Optional-PR mode also uses the exact RC manifest set, authorized only for workflow_dispatch.
     opt = p.select(compiled, [], 'workflow_dispatch', 'optional-pr')
     assert Counter(sum(opt['shards'], [])) == Counter(p.rc_methods)
-    for bad_event in ('workflow_call', 'pull_request', 'schedule', 'push'):
+    assert p.select(compiled, [], 'push', 'rc') == rc
+    for mode in ('rc-drill', 'optional-pr'):
+        with pytest.raises(ValueError, match='Unauthorized event'):
+            p.select(compiled, [], 'push', mode)
+    for bad_event in ('workflow_call', 'pull_request', 'schedule'):
         with pytest.raises(ValueError, match='Unauthorized event'):
             p.select(compiled, [], bad_event, 'rc')
         with pytest.raises(ValueError, match='Unauthorized event'):
@@ -712,7 +716,8 @@ def _isolate_github_actions_env(monkeypatch):
 
 
 @pytest.fixture
-def toy(tmp_path, monkeypatch):
+def toy(tmp_path, monkeypatch, request):
+    event = getattr(request, 'param', 'workflow_dispatch')
     monkeypatch.chdir(DATA.parents[1])
     toy_policy = tmp_path / 'policy'
     toy_policy.mkdir()
@@ -733,7 +738,8 @@ def toy(tmp_path, monkeypatch):
         'GITHUB_RUN_ID': '42',
         'GITHUB_RUN_ATTEMPT': '2',
         'BUILD_ATTEMPT': '2',
-        'GITHUB_EVENT_NAME': 'workflow_dispatch',
+        'GITHUB_EVENT_NAME': event,
+        'GITHUB_SHA': head,
         'IOS_GATE_MODE': 'rc',
         'PRODUCTS_ID': '88',
         'BUILD_RESULT': 'success',
@@ -748,7 +754,7 @@ def toy(tmp_path, monkeypatch):
         source_sha=head,
         run='42',
         attempt='2',
-        event='workflow_dispatch',
+        event=event,
         mode='rc',
     )
     tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
@@ -759,7 +765,7 @@ def toy(tmp_path, monkeypatch):
         products='a' * 64,
         specs={t: t + '.xctestrun' for t in TARGETS},
         catalogs=BASE,
-        assignment=policy.select(BASE, [], 'workflow_dispatch', 'rc'),
+        assignment=policy.select(BASE, [], event, 'rc'),
         node_fixture=None,
     )
     assert plan['assignment']['shards'] == [[A], [B], [C], [D]]
@@ -977,8 +983,16 @@ def test_shard_node_fixture_positive_and_negative_controls(tmp_path, monkeypatch
             pass
 
 
-def test_complete_toy_verdict(toy, capsys):
+@pytest.mark.parametrize('toy', ['workflow_dispatch', 'push'], indirect=True)
+def test_complete_toy_verdict(toy, capsys, monkeypatch):
     proof = gate.verdict(toy)
+    assert proof['schema_version'] == 2 and proof['publishable_rc_proof'] is True
+    assert proof['event'] == os.environ['GITHUB_EVENT_NAME']
+    if proof['event'] == 'push':
+        assert proof['source_sha'] == proof['workflow_sha'] == os.environ['GITHUB_SHA']
+        monkeypatch.setenv('GITHUB_SHA', '0' * 40)
+        with pytest.raises(ValueError, match='Push warm-up requires'):
+            gate.run_identity()
     assert '4 assigned XCTest methods passed across 4 shards' in capsys.readouterr().out
     assert proof['assigned_count'] == 4 and proof['passed_count'] == 4
 
@@ -1067,13 +1081,13 @@ def test_gate_verdict_downloads_each_shard_by_server_resolved_immutable_artifact
         ), (shard, downloads)
 
 
-def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_paths():
+def test_ios_gate_workflow_wires_all_method_gate_env_and_paths():
     workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
     assert workflow['name'] == 'ios-gate'
     assert "format('ios-gate drill {0}', inputs.source_sha)" in workflow['run-name']
     assert "format('ios-gate rc {0}', inputs.source_sha)" in workflow['run-name']
     triggers = workflow.get(True) or workflow.get('on')
-    assert set(triggers) == {'workflow_dispatch'}
+    assert set(triggers) == {'workflow_dispatch', 'push'}
     inputs = triggers['workflow_dispatch']['inputs']
     assert set(inputs) == {'source_sha', 'drill'}
     assert inputs['source_sha']['required'] is True
@@ -1081,7 +1095,7 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
     assert inputs['drill']['default'] is False
     assert inputs['drill']['type'] == 'boolean'
     assert workflow['permissions'] == {'contents': 'read'}
-    assert workflow['concurrency']['cancel-in-progress'] is False
+    assert workflow['jobs']['prepare']['permissions'] == {'actions': 'read', 'contents': 'read'}
 
     jobs = workflow['jobs']
     assert set(jobs) == {'prepare', 'gate-build', 'gate-shard', 'ios-gate-verdict'}
@@ -1100,7 +1114,7 @@ def test_ios_gate_workflow_is_dispatch_only_and_wires_all_method_gate_env_and_pa
         assert key in jobs['gate-shard']['env'], key
         assert key in jobs['ios-gate-verdict']['env'], key
     assert jobs['ios-gate-verdict']['permissions'] == {'actions': 'read', 'contents': 'read'}
-    for name in ('prepare', 'gate-build', 'gate-shard'):
+    for name in ('gate-build', 'gate-shard'):
         assert 'permissions' not in jobs[name], name
     shard_uploads = {s['name']: s['with'] for s in jobs['gate-shard']['steps'] if s.get('uses', '').startswith('actions/upload-artifact@')}
     assert shard_uploads['Upload shard evidence']['path'] == '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}'
@@ -1216,7 +1230,7 @@ def test_ios_gate_prepare_step_enforces_raw_canonical_lowercase_source_sha(tmp_p
     if accepted:
         assert res.returncode == 0, res.stderr
         assert gh_out.read_text(encoding='utf-8') == (
-            f'source_sha={raw_sha}\nworkflow_sha={workflow_sha}\nmode={expected_mode}\n'
+            f'source_sha={raw_sha}\nworkflow_sha={workflow_sha}\nmode={expected_mode}\nshould_run=true\n'
         )
     else:
         assert res.returncode != 0
@@ -1427,7 +1441,7 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
     assert 'git checkout' not in fetch_step['run']
 
 
-def test_no_workflow_has_automatic_ios_simulator_triggers():
+def test_only_ios_gate_has_automatic_ios_simulator_triggers():
     for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
         data = yaml.safe_load(path.read_text(encoding='utf-8'))
         triggers = data.get(True) or data.get('on')
@@ -1442,6 +1456,11 @@ def test_no_workflow_has_automatic_ios_simulator_triggers():
                 continue  # Builds iroh Rust static xcframework only, never runs simulator or XCTest.
             if path.name == 'ios-direct-interop.yml' and job_name == 'interop':
                 assert "github.event_name == 'workflow_dispatch'" in str(job.get('if', ''))
+                continue
+            if path.name == 'ios-gate.yml' and job_name in ('gate-build', 'gate-shard'):
+                assert events == {'workflow_dispatch', 'push'}
+                assert triggers['push']['branches'] == ['master']
+                assert "needs.prepare.outputs.should_run == 'true'" in job['if']
                 continue
             assert events == {'workflow_dispatch'}, f'{path.name}:{job_name} has automatic simulator trigger {events}'
 

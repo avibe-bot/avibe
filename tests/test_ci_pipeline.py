@@ -11,10 +11,13 @@ import shutil
 import shlex
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 
 import pytest
 import yaml
 
+from scripts import ci_manifest_guard
 from scripts.ci_docs_only import BROWSER_CHECKOUT, in_browser_checkout
 from scripts.ci_scenario_evidence import pytest_commands
 
@@ -621,14 +624,96 @@ def test_ios_mobile_captures_are_on_demand_and_bound_to_the_real_merged_bundle()
         assert owners[method] == ("external", ".github/workflows/ios-mobile-captures.yml")
 
 
+def test_ios_gate_warmup_isolated_from_manual_rc_and_drill() -> None:
+    workflow = ci_manifest_guard.read_yaml(ROOT / ".github/workflows/ios-gate.yml")
+    assert workflow["run-name"] == (
+        "${{ github.event_name == 'push' && format('ios-gate rc {0}', github.sha) || "
+        "inputs.drill == true && format('ios-gate drill {0}', inputs.source_sha) || "
+        "format('ios-gate rc {0}', inputs.source_sha) }}"
+    )
+    assert workflow["concurrency"] == {
+        "group": "${{ github.event_name == 'push' && 'ios-gate-push-warmup-master' || "
+                 "format('ios-gate-{0}-{1}', inputs.drill == true && 'drill' || 'rc', inputs.source_sha) }}",
+        "cancel-in-progress": "${{ github.event_name == 'push' }}",
+    }
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            if "run" in step:
+                script = step["run"].replace("${{ env.IOS_TOOLCHAIN_CHECK }}", workflow["env"]["IOS_TOOLCHAIN_CHECK"])
+                subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+@pytest.mark.parametrize("activity", [
+    (workflow, status)
+    for workflow in ("ios-gate.yml", "release_ai.yml", "publish.yml", "desktop-release.yml")
+    for status in ("queued", "in_progress")
+] + [None, "timeout", "invalid", "manual", "drill", "wrong-ref", "wrong-event"])
+def test_ios_gate_prepare_yields_only_push_before_mac_allocation(tmp_path, monkeypatch, capsys, activity):
+    prepare = ci_manifest_guard.read_yaml(ROOT / ".github/workflows/ios-gate.yml")["jobs"]["prepare"]
+    assert prepare["runs-on"] == "ubuntu-latest"
+    assert prepare["outputs"]["should_run"] == "${{ steps.resolve.outputs.should_run }}"
+    step, = prepare["steps"]
+    assert step["id"] == "resolve" and step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    manual = activity in ("manual", "drill")
+    tip = "a" * 40
+    output = tmp_path / "outputs"
+    for key, value in {
+        "GH_TOKEN": "test-token", "GITHUB_REPOSITORY": "toy/test", "GITHUB_SHA": tip,
+        "GITHUB_EVENT_NAME": "workflow_dispatch" if manual else "pull_request" if activity == "wrong-event" else "push",
+        "GITHUB_REF": "refs/heads/other" if activity == "wrong-ref" else "refs/heads/master",
+        "INPUT_SOURCE_SHA": tip if activity == "drill" else "b" * 40,
+        "INPUT_DRILL": "false" if activity == "manual" else "true", "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+    probes = []
+
+    def urlopen(request, timeout):
+        url = urllib.parse.urlsplit(request.full_url)
+        assert request.get_header("Authorization") == "Bearer test-token"
+        if "/compare/" in url.path:
+            sha = url.path.rsplit("/", 1)[1].split("...")[0]
+            return io.BytesIO(json.dumps({"status": "ahead", "merge_base_commit": {"sha": sha}}).encode())
+        workflow = url.path.split("/")[-2]
+        query = dict(urllib.parse.parse_qsl(url.query))
+        status = query.pop("status")
+        probes.append((workflow, status))
+        assert url.path == f"/repos/toy/test/actions/workflows/{workflow}/runs" and 0 < timeout <= 5
+        if workflow == "ios-gate.yml":
+            assert query.pop("event") == "workflow_dispatch"
+        assert query == {"per_page": "1"}
+        if activity == "timeout":
+            raise TimeoutError
+        if activity == "invalid":
+            return io.BytesIO(b"{}")
+        rows = [{"id": 1}] if activity == (workflow, status) else []
+        return io.BytesIO(json.dumps({"workflow_runs": rows, "total_count": len(rows)}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    code = step["run"].split("<<'PY'\n")[1].split("\nPY")[0]
+    if activity in ("wrong-ref", "wrong-event"):
+        with pytest.raises(SystemExit, match="::error::"):
+            exec(code, {})
+        assert not output.exists() and not probes
+        return
+    exec(code, {})
+    assert bool(probes) != manual
+    should_run = manual or activity is None
+    assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == {
+        "source_sha": "b" * 40 if activity == "manual" else tip, "workflow_sha": tip,
+        "mode": "rc-drill" if activity == "drill" else "rc", "should_run": str(should_run).lower(),
+    }
+    if not should_run:
+        log = capsys.readouterr().out
+        assert "Yielding" in log
+        assert (f"{activity[0]} is {activity[1]}" if isinstance(activity, tuple) else "cannot confirm") in log
+
+
 def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None:
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
     )
     assert workflow["name"] == "ios-gate"
-    assert "format('ios-gate drill {0}', inputs.source_sha)" in workflow["run-name"]
-    assert "format('ios-gate rc {0}', inputs.source_sha)" in workflow["run-name"]
-    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert set(workflow[True]) == {"workflow_dispatch", "push"}
     inputs = workflow[True]["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"source_sha", "drill"}
     assert inputs["source_sha"]["required"] is True
@@ -707,7 +792,10 @@ def test_ios_gate_builds_the_mobile_bundle_before_building_app_schemes() -> None
         "gate-build",
         "gate-shard",
     ]
-    assert gate_verdict["if"] == "always()"
+    run_guard = "needs.prepare.outputs.should_run == 'true'"
+    assert gate_build["if"] == run_guard
+    assert gate_shard["if"].startswith(run_guard + " && ")
+    assert gate_verdict["if"] == "always() && " + run_guard
     assert not any(job.get("continue-on-error") for job in jobs.values())
 
     build_steps = gate_build["steps"]

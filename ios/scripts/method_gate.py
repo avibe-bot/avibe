@@ -110,6 +110,8 @@ def run_identity(*, checkout_role: str = 'candidate', expected_attempt: str | No
         raise ValueError(f'Untrusted workflow source: {workflow_path}@{workflow_ref} for mode {mode!r}')
     source_sha = _sha40(env['SOURCE_SHA'], 'SOURCE_SHA')
     workflow_sha = _sha40(env['WORKFLOW_SHA'], 'WORKFLOW_SHA')
+    if event == 'push' and not source_sha == workflow_sha == _sha40(env['GITHUB_SHA'], 'GITHUB_SHA'):
+        raise ValueError('Push warm-up requires source_sha == workflow_sha == GITHUB_SHA')
     if mode == RC_DRILL_MODE and source_sha != workflow_sha:
         raise ValueError('Diagnostic drill requires source_sha == workflow_sha (master tip)')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip().lower()

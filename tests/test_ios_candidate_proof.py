@@ -20,6 +20,7 @@ import zipfile
 
 import pytest
 
+from scripts import ci_manifest_guard
 from scripts import ci_release_backstop as backstop
 from scripts import direct_transport_release as dt_release
 from scripts import ios_candidate_proof as ios_proof
@@ -315,8 +316,8 @@ def test_shared_proof_accepts_trusted_rc_with_distinct_workflow_head_sha() -> No
     assert f"rc_set_sha256={RC_DIGEST}" in tf.line()
 
 
-@pytest.mark.parametrize("bad_event", ["workflow_call", "schedule", "pull_request", "push"])
-def test_non_dispatch_events_are_never_rc_proof(bad_event: str) -> None:
+@pytest.mark.parametrize("bad_event", ["workflow_call", "schedule", "pull_request"])
+def test_unauthorized_events_are_never_rc_proof(bad_event: str) -> None:
     api = _valid_api(event=bad_event)
     with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
@@ -1889,6 +1890,7 @@ def _v2_clean_ancestor_run(
     if schema_version == 1:
         payload = _proof_payload(
             schema_version=1,
+            event=event,
             run_id=str(run_id),
             run_attempt="1",
             workflow_sha=workflow_sha,
@@ -2091,6 +2093,81 @@ def _make_ancestor_api(
     )
 
 
+def test_master_push_trigger_is_exactly_the_canonical_a1_contract() -> None:
+    workflow = ci_manifest_guard.read_yaml(ROOT / ios_proof.IOS_GATE_WORKFLOW_PATH)
+    assert len(ios_proof.IOS_GATE_TRIGGER_PATHS) == 31
+    assert workflow["on"]["push"] == {"branches": ["master"], "paths": list(ios_proof.IOS_GATE_TRIGGER_PATHS)}
+
+
+@pytest.mark.parametrize("ancestor", [False, True])
+def test_push_certifies_only_its_master_head_with_v2_evidence(ancestor: bool) -> None:
+    sha = ANCESTOR_SHA if ancestor else SOURCE_SHA
+
+    def prove(api):
+        return ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA,
+                                             allow_ancestor=ancestor, now_utc=NOW_UTC)
+
+    kwargs = {"event": "push", "proof_sha": sha, "workflow_sha": sha}
+    api = _make_ancestor_api(run_kwargs=kwargs)
+    proof = prove(api)
+    assert proof.event == "push" and proof.schema_version == 2
+    assert proof.proof_sha == proof.workflow_sha == sha
+    assert proof.proof_mode == ("ancestor" if ancestor else "exact")
+    if not ancestor:
+        assert backstop.prove_backstop_sha(api, source_sha=sha).ios_gate == proof
+        assert tf_gate.prove_source(api, source_sha=sha).ios_gate_run_id == proof.run_id
+    api.ios_jobs[(800, 1)][-1]["conclusion"] = "skipped"
+    with pytest.raises(ios_proof.IosCandidateProofError, match="verdict"):
+        prove(api)
+    api.ios_runs[0]["head_branch"] = "feature"
+    with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted"):
+        prove(api)
+    with pytest.raises(ios_proof.IosCandidateProofError, match="head_sha"):
+        prove(_make_ancestor_api(run_kwargs={**kwargs, "display_title": ios_proof.expected_rc_run_name(OTHER_SHA)}))
+    with pytest.raises(ios_proof.IosCandidateProofError, match="schema_version=2"):
+        prove(_make_ancestor_api(run_kwargs={**kwargs, "schema_version": 1}))
+
+
+@pytest.mark.parametrize("run_id", [799, 801])
+@pytest.mark.parametrize("ancestor", [False, True])
+def test_prepare_only_push_never_certifies_or_displaces_manual_proof(run_id: int, ancestor: bool) -> None:
+    sha = ANCESTOR_SHA if ancestor else SOURCE_SHA
+    warmup = _rc_run(run_id, event="push", head_sha=sha, display_title=ios_proof.expected_rc_run_name(sha))
+    warmup.update(created_at="2026-12-15T11:00:00Z", updated_at="2026-12-15T11:01:00Z")
+    api = _make_ancestor_api(run_kwargs={"proof_sha": sha}, extra_runs=[warmup])
+    api.ios_jobs[(run_id, 1)] = [
+        {"name": name, "status": "completed", "conclusion": "success" if name == "prepare" else "skipped"}
+        for name in ("prepare", "gate-build", "gate-shard", "ios-gate-verdict")
+    ]
+    proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA,
+                                          allow_ancestor=True, now_utc=NOW_UTC)
+    assert proof.run_id == 800 and proof.event == "workflow_dispatch" and not proof.prior_non_green_runs
+    if run_id == 801:
+        # Work actually ran: missing proof is not a yield, even if the overall status is success.
+        build = api.ios_jobs[(run_id, 1)][1]
+        build["conclusion"] = "success"
+        with pytest.raises(ios_proof.IosCandidateProofError, match="missing"):
+            ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+        build["conclusion"] = "skipped"
+    api.ios_runs = [warmup]
+    with pytest.raises(ios_proof.IosCandidateProofError, match="yielded|missing or ambiguous"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out", "cancelled", None])
+def test_push_non_green_blocks_older_exact_until_new_manual_proof(conclusion: str | None) -> None:
+    warmup = _rc_run(801, event="push", head_sha=SOURCE_SHA, conclusion=conclusion,
+                     status="completed" if conclusion else "in_progress")
+    warmup["updated_at"] = "2026-12-15T11:00:00Z"
+    api = _make_ancestor_api(run_kwargs={"proof_sha": SOURCE_SHA}, extra_runs=[warmup])
+    with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 801"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
+    if conclusion:
+        api = _make_ancestor_api(run_kwargs={"proof_sha": SOURCE_SHA, "run_id": 802}, extra_runs=[warmup])
+        proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA)
+        assert proof.prior_non_green_runs == (f"run 801 attempt 1 ({conclusion})",)
+
+
 def test_ancestor_proof_succeeds_for_clean_non_a1_diff_and_records_provenance() -> None:
     api = _make_ancestor_api()
     proof = ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
@@ -2122,7 +2199,9 @@ def test_ancestor_range_is_bounded_and_every_commit_checked_without_age_or_statu
     assert {q["head_sha"] for q in queries if "head_sha" in q} == {ANCESTOR_SHA, *shas}
     assert all("status" not in q and "created" not in q for q in queries if "head_sha" in q)
     assert all("status" not in q for q in queries)
-    assert [q["created"] for q in queries if "created" in q] == [">=2026-11-15"]
+    assert {(q["event"], q["created"]) for q in queries if "created" in q} == {
+        ("workflow_dispatch", ">=2026-11-15"), ("push", ">=2026-11-15"),
+    }
 
     api = _make_ancestor_api(commits=[{"sha": sha} for sha in [MID_SHA, *shas]])
     with pytest.raises(ios_proof.IosCandidateProofError, match="ahead_by=51"):
@@ -2198,9 +2277,10 @@ def test_ancestor_requires_explicit_opt_in_at_both_boundaries(monkeypatch, tmp_p
 
 @pytest.mark.parametrize("sha", [SOURCE_SHA, MID_SHA, ANCESTOR_SHA])
 @pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "pending", "requested", "completed"])
-def test_reruns_block_reuse_across_inclusive_range(sha: str, status: str) -> None:
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push"])
+def test_reruns_block_reuse_across_inclusive_range(sha: str, status: str, event: str) -> None:
     # A failing run disappears from completed-only searches while it is being rerun.
-    run = _rc_run(850, head_sha=sha, display_title=ios_proof.expected_rc_run_name(sha), attempt=2,
+    run = _rc_run(850, event=event, head_sha=sha, display_title=ios_proof.expected_rc_run_name(sha), attempt=2,
                   status=status, conclusion="failure" if status == "completed" else None)
     api = _make_ancestor_api(extra_runs=[run])
     with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 850"):
@@ -2690,6 +2770,13 @@ def test_bounded_scan_catches_distinct_head_reruns_beyond_recent_sample(sha: str
     api = _make_ancestor_api(extra_runs=[*recent, rerun])
     with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 799"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+def test_push_burst_does_not_evict_distinct_head_manual_proof() -> None:
+    pushes = [_rc_run(1000 + i, event="push", head_sha=MID_SHA, conclusion="cancelled",
+                      display_title=ios_proof.expected_rc_run_name(MID_SHA)) for i in range(205)]
+    api = _make_ancestor_api(run_kwargs={"proof_sha": SOURCE_SHA}, extra_runs=pushes)
+    assert ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA).run_id == 800
 
 
 def test_truncated_discovery_window_fails_closed() -> None:
