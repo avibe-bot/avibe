@@ -125,6 +125,8 @@ function getVaultLockChannel(): BroadcastChannel | null {
     // so it re-handshakes under the new policy — a plain lock would leave this tab's client pinned
     // to the stale policy, and its next auto-unlock would run non-Strict.
     else if (event.data === 'reset') applyPolicyResetLock();
+    // Passkey was reset in another tab: drop the old root, sandbox client, and switch to needs-setup.
+    else if (event.data === 'passkey-reset') applyPasskeyResetState();
   };
   return vaultLockChannel;
 }
@@ -247,6 +249,25 @@ function applyPolicyResetLock(): void {
 function lockAndResetAllTabs(): void {
   getVaultLockChannel()?.postMessage('reset');
   applyPolicyResetLock();
+}
+
+// Clear this tab's cached root and sandbox client after a passkey reset, switching straight to
+// `needs-setup` so the next Protected flow starts a fresh setup without waiting for discovery.
+function applyPasskeyResetState(): void {
+  const prevRootEpoch = rootEpoch;
+  writeRoot(null);
+  if (rootEpoch === prevRootEpoch) rootEpoch += 1;
+  vaultLockExpiresAt = null;
+  lockEpoch += 1;
+  sessionVault.status = 'needs-setup';
+  void getActiveVaultSandboxClient()?.lock().catch(() => undefined);
+  dropSandboxClient();
+  notifyVaultLockChange();
+}
+
+function clearPasskeyResetAllTabs(): void {
+  getVaultLockChannel()?.postMessage('passkey-reset');
+  applyPasskeyResetState();
 }
 
 // Root identity as the server's durable root and the sandbox's `reusableRootIdentity` see it: a
@@ -774,6 +795,14 @@ export function useProtectedVault() {
     setStatus(vaultStatusNow());
   }, []);
 
+  // Clear the removed passkey's cached root + sandbox client across all tabs so every open Vault
+  // surface immediately switches to `needs-setup`.
+  const clearAfterPasskeyReset = useCallback(() => {
+    clearPasskeyResetAllTabs();
+    setStatus(vaultStatusNow());
+    setError(null);
+  }, []);
+
   /**
    * A protected save was refused because the Vault was set up elsewhere: drop the root that save
    * used (`rejectedRoot`, else whatever this tab holds) and discover the durable one. A root this
@@ -809,6 +838,7 @@ export function useProtectedVault() {
     afterCreated,
     lock,
     lockAndResetForPolicyChange,
+    clearAfterPasskeyReset,
     discardAndRefresh,
     hasPasskey,
     passkeyUsableHere,

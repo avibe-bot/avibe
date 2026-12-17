@@ -3,12 +3,28 @@
 import { webcrypto } from 'node:crypto';
 import type { ComponentProps } from 'react';
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { VaultPasskeyStatus } from '@/context/ApiContext';
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
+
+const optionalApiState = vi.hoisted(() => ({
+  current: undefined as
+    | {
+        getVaultSettings: ReturnType<typeof vi.fn>;
+        resetVaultPasskey: ReturnType<typeof vi.fn>;
+      }
+    | undefined,
+}));
+
+vi.mock('@/context/apiContextInstance', async (original) => ({
+  ...await original<typeof import('@/context/apiContextInstance')>(),
+  useOptionalApi: () => optionalApiState.current,
+}));
+
 import { VaultProtectedUnlock } from './vault-protected-unlock';
 
 type Vault = ComponentProps<typeof VaultProtectedUnlock>['vault'];
@@ -29,6 +45,7 @@ function lockedVault(status: 'needs-setup' | 'locked'): Vault {
     afterCreated: forbidden,
     lock: forbidden,
     lockAndResetForPolicyChange: forbidden,
+    clearAfterPasskeyReset: forbidden,
     discardAndRefresh: forbidden,
     hasPasskey: () => status === 'locked',
     passkeyUsableHere: () => status === 'locked',
@@ -36,6 +53,7 @@ function lockedVault(status: 'needs-setup' | 'locked'): Vault {
 }
 
 afterEach(() => {
+  optionalApiState.current = undefined;
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -198,5 +216,92 @@ describe('browser hand-off after an in-app failure', () => {
     renderPanel(lockedVault('needs-setup'));
     expect(document.activeElement).toBe(field);
     field.remove();
+  });
+});
+
+describe('lost passkey dialog from VaultProtectedUnlock', () => {
+  const settingsWith = (passkey: VaultPasskeyStatus) => ({
+    ok: true,
+    settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
+    policy: { windowSeconds: 600, strictApprovals: false, parentValueSealAllowed: true },
+    passkey,
+  });
+
+  async function renderLocked(passkey: VaultPasskeyStatus, clearAfterPasskeyReset = vi.fn()) {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const getVaultSettings = vi.fn().mockResolvedValue(settingsWith(passkey));
+    const resetVaultPasskey = vi.fn().mockResolvedValue({
+      ok: true,
+      reset: true,
+      passkey: { configured: false, protected_count: 0, can_reset: false, reset_blocked_reason: null, is_owner: true, legacy: false },
+    });
+    optionalApiState.current = { getVaultSettings, resetVaultPasskey };
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({
+      lng: 'en',
+      fallbackLng: false,
+      resources: { en: { translation: en } },
+      interpolation: { escapeValue: false },
+    });
+    const vault = { ...lockedVault('locked'), clearAfterPasskeyReset };
+    render(<I18nextProvider i18n={i18n}><VaultProtectedUnlock vault={vault} secretName="STRIPE_LIVE_KEY" /></I18nextProvider>);
+    return { getVaultSettings, resetVaultPasskey, clearAfterPasskeyReset };
+  }
+
+  it('walks Lost -> ResetConfirm -> clears vault to needs-setup when 0 Protected items exist', async () => {
+    const clearAfterPasskeyReset = vi.fn();
+    const { resetVaultPasskey } = await renderLocked(
+      { configured: true, protected_count: 0, can_reset: true, reset_blocked_reason: null, is_owner: true, legacy: false },
+      clearAfterPasskeyReset,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+    expect(await screen.findByText(en.vaults.settings.passkey.lostDialog.emptyCanReset)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction }));
+    expect(screen.getByText(en.vaults.settings.passkey.resetDialog.subtitle)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.resetDialog.confirm }));
+    await waitFor(() => {
+      expect(resetVaultPasskey).toHaveBeenCalledOnce();
+      expect(clearAfterPasskeyReset).toHaveBeenCalledOnce();
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('shows 3 facts and Got it when Protected items exist', async () => {
+    await renderLocked({
+      configured: true,
+      protected_count: 2,
+      can_reset: false,
+      reset_blocked_reason: 'protected_items_exist',
+      is_owner: true,
+      legacy: false,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+    expect(await screen.findByText('2 Protected items can only be opened with this passkey.')).toBeTruthy();
+    expect(screen.getByText(en.vaults.settings.passkey.lostDialog.protectedFactSynced)).toBeTruthy();
+    expect(screen.getByText(en.vaults.settings.passkey.lostDialog.protectedFactStandard)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
+    expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt })).toBeTruthy();
+  });
+
+  it('shows owner-only message and Got it for a non-owner member with 0 Protected items', async () => {
+    await renderLocked({
+      configured: true,
+      protected_count: 0,
+      can_reset: false,
+      reset_blocked_reason: 'not_owner',
+      is_owner: false,
+      legacy: false,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
+    expect(await screen.findByText(en.vaults.settings.passkey.lostDialog.emptyMember)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
+    expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt })).toBeTruthy();
   });
 });

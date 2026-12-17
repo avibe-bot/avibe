@@ -1,15 +1,27 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { ExternalLink, Loader2, Lock, RefreshCw, ScanFace, ShieldCheck, Sparkles } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { ExternalLink, KeyRound, Loader2, Lock, RefreshCw, ScanFace, ShieldCheck, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
+import type { VaultPasskeyStatus } from '@/context/ApiContext';
+import { useOptionalApi } from '@/context/apiContextInstance';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { isVaultPasskeyFallback, useVaultPasskeyHandoff, useVaultPasskeyPrfFallback } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
+import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import type { useProtectedVault } from '@/lib/useProtectedVault';
 import { Badge } from './badge';
 import { Button } from './button';
+import { Dialog, DialogContent, DialogTitle } from './dialog';
+import {
+  VaultPasskeyDialogFoot,
+  VaultPasskeyDialogHead,
+  VaultPasskeyLostView,
+  VaultPasskeyResetConfirmView,
+  VaultPasskeySection,
+} from './vault-passkey-views';
 
 type Vault = ReturnType<typeof useProtectedVault>;
 
@@ -55,12 +67,84 @@ export const VaultProtectedUnlock: React.FC<{
   warnDraftDiscard?: boolean;
 }> = ({ vault, secretName, onContinueInBrowser, onDismiss, warnDraftDiscard }) => {
   const { t } = useTranslation();
+  const api = useOptionalApi();
   const [busy, setBusy] = useState(false);
   // Passkey-only setup has no recovery fallback yet, so a lost passkey is
   // unrecoverable — gate the recommended action behind an explicit ack.
   const [ackLoss, setAckLoss] = useState(false);
+  const [lostOpen, setLostOpen] = useState(false);
+  const [lostView, setLostView] = useState<'lost' | 'reset-confirm'>('lost');
+  const [lostLoading, setLostLoading] = useState(false);
+  const [lostLoadError, setLostLoadError] = useState<string | null>(null);
+  const [lostPasskey, setLostPasskey] = useState<VaultPasskeyStatus | null>(null);
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const lostOpenRef = useLatestRef(lostOpen);
   const handoff = useVaultPasskeyHandoff();
   const prfFallback = useVaultPasskeyPrfFallback();
+
+  const loadLostPasskey = useCallback(
+    async ({ silent }: { silent: boolean }) => {
+      if (!api) {
+        if (!silent) setLostLoadError(t('vaults.settings.loadFailed'));
+        return;
+      }
+      if (!silent) {
+        setLostLoading(true);
+        setLostLoadError(null);
+      }
+      try {
+        const res = await api.getVaultSettings();
+        if (!lostOpenRef.current) return;
+        if (res?.ok && res.passkey) {
+          setLostPasskey(res.passkey);
+        } else if (!silent) {
+          setLostLoadError(res?.message || t('vaults.settings.loadFailed'));
+        }
+      } catch (err: unknown) {
+        if (!lostOpenRef.current) return;
+        if (!silent) setLostLoadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!silent && lostOpenRef.current) setLostLoading(false);
+      }
+    },
+    [api, lostOpenRef, t],
+  );
+
+  const handleLostOpenChange = (nextOpen: boolean) => {
+    lostOpenRef.current = nextOpen;
+    setLostOpen(nextOpen);
+    setLostView('lost');
+    setLostLoadError(null);
+    setResetError(null);
+    if (nextOpen) {
+      void loadLostPasskey({ silent: false });
+    }
+  };
+
+  const confirmPasskeyReset = async () => {
+    if (resetting || !api) return;
+    setResetting(true);
+    setResetError(null);
+    try {
+      const res = await api.resetVaultPasskey();
+      if (res?.ok) vault.clearAfterPasskeyReset();
+      if (!lostOpenRef.current) return;
+      if (!res?.ok) {
+        setResetError(passkeyResetFailureMessage(t, res));
+        if (shouldRefreshPasskeyAfterResetError(res?.code)) void loadLostPasskey({ silent: true });
+        return;
+      }
+      setLostOpen(false);
+    } catch (err: unknown) {
+      if (!lostOpenRef.current) return;
+      setResetError(passkeyResetFailureMessage(t, err));
+      const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : null;
+      if (shouldRefreshPasskeyAfterResetError(code)) void loadLostPasskey({ silent: true });
+    } finally {
+      if (lostOpenRef.current) setResetting(false);
+    }
+  };
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -208,59 +292,121 @@ export const VaultProtectedUnlock: React.FC<{
     );
   }
 
-  // ---- Unlock (locked): ui/design: vault/protected-unlock/unlock ----------------------
+  // ---- Unlock (locked): ui/design: vault/protected-unlock/unlock, vault/passkey/unlock-lost-link ----
   const showUnlockPasskey = !inBrowser && vault.hasPasskey() && vault.passkeyUsableHere();
   return (
-    <div className={PANEL}>
-      <div className="flex flex-col items-center gap-4">
-        <span className="flex size-13 items-center justify-center rounded-2xl bg-gold/15">
-          <ScanFace className="size-7 text-gold-ink" />
-        </span>
-        <div className="flex flex-col items-center gap-1.5">
-          <span className="text-center text-[17px] font-bold text-foreground">{t('vaults.protectedUnlock.unlockTitle')}</span>
-          {secretName && (
-            <span className="max-w-sm text-center text-[13px] leading-snug text-muted-foreground">
-              {t('vaults.protectedUnlock.unlockSubtitle', { name: secretName })}
-            </span>
-          )}
+    <div className="flex flex-col items-center">
+      <div className={`w-full ${PANEL}`}>
+        <div className="flex flex-col items-center gap-4">
+          <span className="flex size-13 items-center justify-center rounded-2xl bg-gold/15">
+            <ScanFace className="size-7 text-gold-ink" />
+          </span>
+          <div className="flex flex-col items-center gap-1.5">
+            <span className="text-center text-[17px] font-bold text-foreground">{t('vaults.protectedUnlock.unlockTitle')}</span>
+            {secretName && (
+              <span className="max-w-sm text-center text-[13px] leading-snug text-muted-foreground">
+                {t('vaults.protectedUnlock.unlockSubtitle', { name: secretName })}
+              </span>
+            )}
+          </div>
         </div>
-      </div>
 
-      {showUnlockPasskey && (
-        <div className="flex flex-col items-center gap-1.5">
-          <Button type="button" variant="brand" className="w-full" onClick={() => run(vault.unlockPasskey)} disabled={busy}>
-            {busy ? <Loader2 className="size-5 animate-spin" /> : <ScanFace className="size-5" />}
-            {t('vaults.protectedUnlock.unlockWithPasskey')}
-          </Button>
-          <span className="text-center text-[11px] text-muted-foreground">{t('vaults.protectedUnlock.unlockPasskeyCaption')}</span>
-        </div>
-      )}
-
-      {inBrowser
-        ? browserHandoff
-        : !showUnlockPasskey && (
-          <div className="rounded-md border border-gold/40 bg-gold/10 px-2.5 py-1.5 text-xs text-gold-ink">
-            {t('vaults.protectedUnlock.unlockUnavailableHere')}
+        {showUnlockPasskey && (
+          <div className="flex flex-col items-center gap-1.5">
+            <Button type="button" variant="brand" className="w-full" onClick={() => run(vault.unlockPasskey)} disabled={busy}>
+              {busy ? <Loader2 className="size-5 animate-spin" /> : <ScanFace className="size-5" />}
+              {t('vaults.protectedUnlock.unlockWithPasskey')}
+            </Button>
+            <span className="text-center text-[11px] text-muted-foreground">{t('vaults.protectedUnlock.unlockPasskeyCaption')}</span>
           </div>
         )}
 
-      {/* Mint factor-safety note. */}
-      <div className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5">
-        <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
-        <span className="text-[11px] leading-snug text-foreground">{t('vaults.protectedUnlock.factorNote')}</span>
+        {inBrowser
+          ? browserHandoff
+          : !showUnlockPasskey && (
+            <div className="rounded-md border border-gold/40 bg-gold/10 px-2.5 py-1.5 text-xs text-gold-ink">
+              {t('vaults.protectedUnlock.unlockUnavailableHere')}
+            </div>
+          )}
+
+        {/* Mint factor-safety note. */}
+        <div className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5">
+          <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
+          <span className="text-[11px] leading-snug text-foreground">{t('vaults.protectedUnlock.factorNote')}</span>
+        </div>
+
+        {onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+          >
+            {t('vaults.protectedUnlock.cancel')}
+          </button>
+        )}
+
+        {vault.error && <div className="text-center text-xs text-destructive-ink">{friendlyError(t, vault.error, false)}</div>}
       </div>
 
-      {onDismiss && (
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
-        >
-          {t('vaults.protectedUnlock.cancel')}
-        </button>
-      )}
+      <button
+        type="button"
+        onClick={() => handleLostOpenChange(true)}
+        className="mt-4 w-fit cursor-pointer text-passkey-body font-medium text-cyan-ink hover:underline"
+      >
+        {t('vaults.settings.passkey.lostLink')}
+      </button>
 
-      {vault.error && <div className="text-center text-xs text-destructive-ink">{friendlyError(t, vault.error, false)}</div>}
+      <Dialog open={lostOpen} onOpenChange={handleLostOpenChange}>
+        <DialogContent className="max-w-md gap-0 p-0" closeLabel={t('common.close')}>
+          {lostView === 'reset-confirm' ? (
+            <VaultPasskeyResetConfirmView
+              resetting={resetting}
+              error={resetError}
+              onCancel={() => setLostOpen(false)}
+              onConfirm={() => void confirmPasskeyReset()}
+            />
+          ) : lostPasskey && !lostLoading ? (
+            <VaultPasskeyLostView
+              passkey={lostPasskey}
+              onClose={() => setLostOpen(false)}
+              onProceedReset={() => {
+                setResetError(null);
+                setLostView('reset-confirm');
+              }}
+            />
+          ) : (
+            <>
+              <DialogTitle className="sr-only">{t('vaults.settings.passkey.lostDialog.title')}</DialogTitle>
+              <VaultPasskeyDialogHead
+                icon={KeyRound}
+                title={t('vaults.settings.passkey.lostDialog.title')}
+              />
+              <VaultPasskeySection>
+                {lostLoading ? (
+                  <div className="flex items-center gap-2 text-sm text-muted">
+                    <Loader2 className="size-4 animate-spin" />
+                    {t('vaults.settings.loading')}
+                  </div>
+                ) : (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-ink"
+                  >
+                    {lostLoadError || t('vaults.settings.loadFailed')}
+                  </div>
+                )}
+              </VaultPasskeySection>
+              {!lostLoading && (
+                <VaultPasskeyDialogFoot>
+                  <Button type="button" variant="outline" onClick={() => setLostOpen(false)}>
+                    {t('vaults.settings.passkey.lostDialog.gotIt')}
+                  </Button>
+                </VaultPasskeyDialogFoot>
+              )}
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };
