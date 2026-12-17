@@ -271,6 +271,12 @@ def test_a_custom_relays_models_take_the_priors_of_the_vendor_that_claims_each(
 
 
 @pytest.mark.parametrize(("vendor", "protocol", "primary", "light", "other", "tool"), [
+    ("gemini", "google", "gemini-5-pro", "gemini-flash-latest", "gemini-6-pro", "web_search"),
+    ("gemini", "google", "gemini-5-pro", "gemini-flash-lite", "gemini-6-pro", "web_search"),
+    ("gemini", "google", "gemini-5-pro", "gemini-4.5-flash-lite", "gemini-4-flash-lite-001", "web_search"),
+    ("gemini", "google", "gemini-5-pro", "gemini-4-flash-lite", "gemini-4-flash-lite-20260101", "web_search"),
+    ("openai", "openai_responses", "gpt-7-astra", "gpt-5.4-mini", "gpt-5-mini-2025-08-07", "web_search"),
+    ("anthropic", "anthropic", "claude-opus-6", "claude-haiku-5-6", "claude-haiku-5-20260101", "web_search"),
     ("gemini", "google", "gemini-5-nova", "gemini-5-flash-lite", "gemini-10-flash", "web_search"),
     ("gemini", "google", "gemini-10-nova", "models/gemini-10-flash-lite", "gemini-9-flash-lite", "web_search"),
     ("openai", "openai_responses", "gpt-7-astra", "gpt-7-luna", "gpt-7-mini", "web_search"),

@@ -1142,6 +1142,23 @@ async def test_a_call_whose_executors_refused_the_tool_names_them_instead_of_ask
 
 
 @pytest.mark.asyncio
+async def test_refused_frozen_slot_is_not_a_missing_key_when_another_model_is_available(tmp_path):
+    """MH-HOSTED-GATEWAY-005: a different model can only become executor on the next turn."""
+    service = _vibey_service(tmp_path, _sources())
+    _bind(service, "x_search", (XAI, "grok-4.6"))
+    xai = next(item for item in service.store.config.sources if item.id == XAI)
+    xai.models.append(ModelHubModelConfig(id="grok-5-fast", provenance="discovered"))
+    turn = service.freeze_turn_hosted_tools(service.store.config)
+    await service.record_hosted_refusals(
+        xai, [("grok-4.6", EvidenceFeature.hosted("x_search", "call"), "400 invalid_request_error")],
+    )
+    answer = await service.run_hosted_tool("x_search", {"arguments": {"query": "q"}}, turn=turn)
+    assert "xAI key refused X search" in answer["record"]["error"]
+    assert service.adapter.invocations == []
+    assert service.freeze_turn_hosted_tools(service.store.config).executors["x_search"][0].model_id == "grok-5-fast"
+
+
+@pytest.mark.asyncio
 async def test_failure_text_is_in_the_users_language(tmp_path):
     """MH-HOSTED-GATEWAY-005: the record's error is user-visible on the tool card, so it is localized."""
 

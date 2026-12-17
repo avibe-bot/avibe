@@ -189,7 +189,7 @@ def _executor_on_engine(source: ModelHubSourceConfig, model_id: str, evidence: H
 
 
 # A provider's dated snapshot of a model id, as `claude-haiku-4-5-20251001` is of `claude-haiku-4-5`.
-_DATED_SNAPSHOT: Final = re.compile(r"-\d{8}$")
+_DATED_SNAPSHOT: Final = re.compile(r"-\d{4}-?\d{2}-?\d{2}$")
 
 
 @dataclass(frozen=True)
@@ -355,8 +355,8 @@ def _search_chain(
 
 
 _LIGHT_FAMILIES: Final = (
-    re.compile(r"^(?:claude-haiku|gpt-.*-luna|gemini-.*-flash-lite|grok-.*-non-reasoning)(?:-|$)"),
-    re.compile(r"^(?:gpt-.*-mini|gemini-.*-flash|grok-.*-fast)(?:-|$)"),
+    re.compile(r"^(?:claude-haiku|gpt-.*-luna|gemini-(?:.*-)?flash-lite|grok-.*-non-reasoning)(?:-|$)"),
+    re.compile(r"^(?:gpt-.*-mini|gemini-(?:.*-)?flash|grok-.*-fast)(?:-|$)"),
     re.compile(r"^(?:grok-.*-mini|gpt-.*-nano)(?:-|$)"),
 )
 
@@ -389,12 +389,15 @@ def _executor_order(source: ModelHubSourceConfig, hints: tuple[str, ...]) -> lis
                 rank = (2, price.input + price.output if price else float("inf"))
         else:
             continue
-        # Compare runs of digits numerically without converting arbitrary provider IDs to ints.
-        version = tuple((len(n), n) for n in re.findall(r"[0-9]+", bare))
-        ranked.append((rank, released, version, model.id))
+        # A snapshot date isn't a minor version. Prefer the rolling ID at the same
+        # version, then newest snapshot. Avoid converting arbitrary IDs to ints.
+        digits = (n.lstrip("0") or "0" for n in re.findall(r"[0-9]+", base))
+        version = tuple((len(n), n) for n in digits)
+        snapshot = bare[len(base):].replace("-", "")
+        ranked.append((rank, released, version, not snapshot, snapshot, model.id))
     ranked.sort(key=lambda item: item[1:], reverse=True)
     ranked.sort(key=lambda item: item[0])
-    return [model_id for _, _, _, model_id in ranked]
+    return [item[-1] for item in ranked]
 
 
 def listed_executor_model(
@@ -418,7 +421,8 @@ def listed_executor_model(
 
 
 def refused_executors(
-    config: ModelHubConfig, tool: str, *, evidence: HostedEvidence, spec_for: SpecLookup
+    config: ModelHubConfig, tool: str, *, evidence: HostedEvidence, spec_for: SpecLookup,
+    frozen: tuple[ExecutorSlot, ...] = (),
 ) -> tuple[ModelHubSourceConfig, ...]:
     """The Sources that would run ``tool`` as executors but for a current refusal of it, in Vibey's Source order.
 
@@ -427,13 +431,21 @@ def refused_executors(
     """
 
     refused = []
+    slots = {slot.source_id: slot for slot in frozen if slot.kind == "model"}
     for source in _vibey_order(config):
-        model_id = listed_executor_model(source, tool, spec_for=spec_for)
+        # A newly eligible sibling cannot replace the model frozen for this turn.
+        slot = slots.get(source.id)
+        if slot is not None:
+            if slot.identity != identity_digest(source):
+                continue
+            model_id = slot.model_id
+        else:
+            model_id = listed_executor_model(source, tool, spec_for=spec_for)
         if (
             model_id is not None
             and _executor_on_engine(source, model_id, evidence)
             and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call"))
-            and listed_executor_model(source, tool, spec_for=spec_for, evidence=evidence) is None
+            and (slot is not None or listed_executor_model(source, tool, spec_for=spec_for, evidence=evidence) is None)
         ):
             refused.append(source)
     return tuple(refused)

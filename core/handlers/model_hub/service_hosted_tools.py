@@ -703,7 +703,10 @@ class _ModelHubHostedToolsMixin:
             evidence = self.hosted_evidence()
             # The config grows with use: read it off the controller loop.
             refused = await asyncio.to_thread(
-                lambda: _service().refused_executors(self.store.load(), tool, evidence=evidence, spec_for=_service().hosted_tool_spec)
+                lambda: _service().refused_executors(
+                    self.store.load(), tool, evidence=evidence, spec_for=_service().hosted_tool_spec,
+                    frozen=turn.executors.get(tool, ()),
+                )
             )
             if refused:
                 # Sources that run the tool exist and refused it: clearing that refusal is the fix, not another key.
