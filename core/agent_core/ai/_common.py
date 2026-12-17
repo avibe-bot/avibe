@@ -2279,8 +2279,9 @@ async def _await_network(
     finally:
         if not cancellation.done():
             cancellation.cancel()
-            with _suppress_cancelled():
-                await cancellation
+            # Only the token waiter's cancellation is expected. A cancellation of this
+            # task during the join must still interrupt the request.
+            await asyncio.gather(cancellation, return_exceptions=True)
 
 
 async def _cancel_and_join(operation: asyncio.Future[Any]) -> None:
@@ -2410,14 +2411,6 @@ async def prepare_messages(
             continuable=False,
         )
     return PreparedMessages(transformed.messages, loaded_images, transformed.hosted_render_omitted)
-
-
-class _suppress_cancelled:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, exception_type: type[BaseException] | None, exception: BaseException | None, traceback: Any) -> bool:
-        return exception_type is asyncio.CancelledError
 
 
 def json_object(data: str) -> dict[str, Any] | None:
