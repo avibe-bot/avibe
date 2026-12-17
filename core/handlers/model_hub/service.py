@@ -8211,6 +8211,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         decision: ResolutionDecision,
         source_transition_persisted: bool | None = None,
         inventory_member: bool = True,
+        reasoning_effort: str | None = None,
     ) -> TurnOutcomeProjectionInput | None:
         """Produce the sole complete terminal projection after attempt settlement."""
 
@@ -8230,7 +8231,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if category == "served":
             return produce_turn_outcome("turn.served")
         if category == "request_nonfallback":
-            config, resolution = self._inspect_terminal_chain(backend=backend, model_id=model_id)
+            config, resolution = self._inspect_terminal_chain(
+                backend=backend, model_id=model_id, reasoning_effort=reasoning_effort,
+            )
             return produce_turn_outcome(
                 "turn.request_nonfallback",
                 config=config,
@@ -8266,6 +8269,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config, resolution = self._inspect_terminal_chain(
             backend=backend,
             model_id=model_id,
+            reasoning_effort=reasoning_effort,
         )
         return produce_turn_outcome(
             "turn.streamed_fallback",
@@ -8513,6 +8517,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=resolved.requested_model_id,
                     source_id=resolved.source_id,
                     source_model_id=resolved.model_id,
+                    reasoning_effort=resolved.routing_effort,
                     outcome=outcome,
                     decision=decision,
                 ),
@@ -8549,6 +8554,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 model_id=resolved.requested_model_id,
                 source_id=resolved.source_id,
                 source_model_id=resolved.model_id,
+                reasoning_effort=resolved.routing_effort,
                 outcome=outcome,
                 decision=decision,
                 source_transition_persisted=source_transition_persisted,
@@ -9370,6 +9376,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     thread_attempt=thread_attempt,
                     hosted_calls=frozenset(tool for tool, _type in hosted.calls),
                     fast_requested=_asks_fast_tier(fast_catalog, source, target_model, request),
+                    routing_effort=_routing_effort(request),
                     inventory_member=inventory_member,
                 )
             decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
@@ -9454,6 +9461,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         thread_attempt=thread_attempt,
                         hosted_calls=frozenset(tool for tool, _type in hosted.calls),
                         fast_requested=_asks_fast_tier(fast_catalog, source, target_model, request),
+                        routing_effort=_routing_effort(request),
                         inventory_member=inventory_member,
                     )
                 decision = classify_outcome(outcome, refresh_attempted=True, inventory_member=inventory_member)
@@ -9513,6 +9521,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     origin=origin,
                     source_identity=identity,
                     fast_requested=_asks_fast_tier(fast_catalog, source, target_model, request),
+                    routing_effort=_routing_effort(request),
                     inventory_member=inventory_member,
                 )
             if (
@@ -9561,6 +9570,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         model_id=model_id,
                         source_id=source.id,
                         source_model_id=target_model,
+                        reasoning_effort=_routing_effort(request),
                         outcome=outcome,
                         decision=decision,
                         source_transition_persisted=source_transition_persisted,
@@ -9823,6 +9833,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     turn_outcome=self._produce_attempt_terminal_outcome(
                         backend=resolved.backend, model_id=resolved.requested_model_id,
                         source_id=resolved.source_id, source_model_id=resolved.model_id,
+                        reasoning_effort=resolved.routing_effort,
                         source_transition_persisted=False,  # no replacement was admitted
                         outcome=retry_outcome, decision=ResolutionDecision(
                             "surface", reason="unclassified_error", error_code="stream_interrupted",

@@ -114,10 +114,18 @@ async def test_each_source_keeps_its_own_levels_and_only_matching_hops_run(hub):
     assert row["family_efforts"] == ["low", "medium"]
     assert [s["model_id"] for s in row["suppliers"]] == ["moon-medium", "moon-high"]
     svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
-    await svc.resolve(backend="vibey", model_id="moon", request=ModelHubRequest(
+    resolved = await svc.resolve(backend="vibey", model_id="moon", request=ModelHubRequest(
         {"reasoning_effort": "high"}, protocol="openai_chat",
     ))
     assert [(s, m) for s, m, _ in svc.adapter.invocations] == [(second.id, "moon-high")]
+    # After output, a healthy default-only hop is still not a backup for high.
+    failure = _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error",
+                       source_id=second.id, stream_started=True)
+    settled = await svc.settle_handle_outcome(
+        resolved, failure, termination_origin="upstream_terminal", record_attempt=lambda *args: None,
+    )
+    assert settled.turn_outcome.source_transition_persisted is True
+    assert settled.turn_outcome.next_current_changed is False
 
 
 @pytest.mark.asyncio
