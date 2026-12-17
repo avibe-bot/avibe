@@ -215,7 +215,8 @@ class BrowserChannel:
                 try:
                     if code == "invalid_link":
                         await _write(revoke_browser_link, admission)
-                    await _write(_end_admitted_grant, admission)
+                    else:
+                        await _write(_end_admitted_grant, admission)
                 except (OSError, SQLAlchemyError, SQLiteError):
                     logger.warning("Browser grant cleanup failed after definitive authorization change")
                 connection.terminal_code = "invalid_link"
@@ -258,7 +259,6 @@ class BrowserChannel:
             await _write(revoke_browser_link, connection.admission)
             connection.terminal_code = "invalid_link"
             connection.account_changed.set()
-            await _write(_end_admitted_grant, connection.admission)
             _cancel_snapshot(connection, "hold_inactive")
             connection.recovered_hold_id = connection.verified_hold_id = None
             self._notify_grants_changed()
@@ -373,7 +373,7 @@ class BrowserChannel:
                 return {}
             row = await _write(_end_proven_grant, connection, proof, reason)
             if row is None:
-                return {}
+                return {"type": "hold.ended"}
             if row["id"] == connection.verified_hold_id:
                 _cancel_snapshot(connection, "hold_inactive")
                 connection.verified_hold_id = connection.recovered_hold_id = None
@@ -382,6 +382,17 @@ class BrowserChannel:
                 connection.account_changed.set()
             self._notify_grants_changed()
             return {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]}
+
+    async def take_back_from_chat(self, caller: CallerContext, hold_id: str) -> None:
+        async with self._lock:
+            row = await _write(_end_chat_grant, caller, hold_id)
+            connection = self._by_device.get(row["device_id"])
+            if connection is not None and connection.retained_hold_id == hold_id:
+                _cancel_snapshot(connection, "hold_inactive")
+                connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = None
+                self._send(connection, {"type": "hold.ended", "hold_id": hold_id, "reason": row["ended_reason"]})
+                connection.account_changed.set()
+            self._notify_grants_changed()
 
     @staticmethod
     def dropped_count(connection: Connection) -> int:
@@ -768,10 +779,11 @@ class BrowserChannel:
             if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
                 for row in await _write(_finish_grants, caller.session_id, chain):
                     connection = self._by_device.get(row["device_id"])
-                    if connection is not None and connection.verified_hold_id == row["id"]:
+                    if connection is not None and connection.retained_hold_id == row["id"]:
                         _cancel_snapshot(connection, "hold_inactive")
-                        connection.verified_hold_id = connection.recovered_hold_id = None
-                        self._send(connection, {"type": "hold.ended", "hold_id": row["id"], "reason": "round_finished"})
+                        connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = None
+                        self._send(connection, {"type": "hold.ended", "hold_id": row["id"], "reason": row["ended_reason"]})
+                        connection.account_changed.set()
                     self._notify_grants_changed()
             for connection in self._by_device.values():
                 hold = connection.hold
@@ -829,6 +841,11 @@ def _authorize_grant_row(db, caller, row):
             or (row["session_id"], row["owner_turn_id"]) != (caller.session_id, _chain(caller))
             or not _active_session(db, row["session_id"])):
         raise MobileError("hold_inactive", 409)
+    _require_grant_subject(db, caller, row)
+    return row
+
+
+def _require_grant_subject(db, caller, row):
     owner, kind = _grant_authority(db, row)
     context = caller.resource_user_context or {}
     subject = context.get("sub") if caller.is_remote else owner
@@ -836,7 +853,16 @@ def _authorize_grant_row(db, caller, row):
         context.get("sub"), context.get("vibe_instance_id"),
     ) != (row["account_id"], row["instance_id"])):
         raise MobileError("account_changed", 403)
-    return row
+
+
+def _end_chat_grant(caller, hold_id):
+    with registry.settings_writer() as db:
+        row = grants.find(db, hold_id=hold_id)
+        if row is None or row["session_id"] != caller.session_id:
+            raise MobileError("hold_inactive", 409)
+        _require_grant_subject(db, caller, row)
+        grants.end(db, row, "taken_back", int(time.time()))
+        return grants.find(db, hold_id=hold_id)
 
 
 def _authorized_grant(caller, hold_id):
@@ -854,9 +880,13 @@ def _park_grant(caller, hold_id):
 
 def _finish_grants(session_id, chain):
     with registry.settings_writer() as db:
-        return [row for row in grants.active_for_session(db, session_id)
-                if row["owner_turn_id"] == chain and row["wait_started_at"] is None
-                and grants.end(db, row, "round_finished", int(time.time()))]
+        ended = []
+        for row in grants.for_owner(db, session_id, chain):
+            if row["ended_reason"]:
+                ended.append(row)
+            elif row["wait_started_at"] is None and grants.end(db, row, "round_finished", int(time.time())):
+                ended.append(grants.find(db, hold_id=row["id"]))
+        return ended
 
 
 def _resume_grants(session_id, turn_id, role, delivery_ids):

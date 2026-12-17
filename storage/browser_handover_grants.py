@@ -1,15 +1,8 @@
 """Transaction helpers for browser consent and its execution owner."""
 
-from sqlalchemy import column, insert, select, table, update
+from sqlalchemy import insert, select, update
 
-grants = table(
-    "browser_handover_grants",
-    *(column(name) for name in (
-        "id", "request_id", "device_id", "link_epoch", "account_id", "account_session_id", "binding_id",
-        "instance_id", "pairing_epoch", "key_fingerprint", "nonce_digest", "session_id", "root_turn_id",
-        "owner_turn_id", "wait_started_at", "revision", "ended_reason", "ended_at",
-    )),
-)
+from storage.models import browser_handover_grants as grants
 
 
 def create(conn, values):
@@ -38,6 +31,12 @@ def active_for_session(conn, session_id):
     )).mappings().all()
 
 
+def for_owner(conn, session_id, turn_id):
+    return conn.execute(select(grants).where(
+        grants.c.session_id == session_id, grants.c.owner_turn_id == turn_id,
+    )).mappings().all()
+
+
 def change(conn, grant, **values):
     return conn.execute(update(grants).where(
         grants.c.id == grant["id"], grants.c.revision == grant["revision"], grants.c.ended_reason.is_(None),
@@ -54,3 +53,24 @@ def end_links(conn, registry_links, predicate, now):
     conn.execute(update(grants).where(
         grants.c.link_epoch.in_(retired), grants.c.ended_reason.is_(None),
     ).values(ended_reason="device_removed", ended_at=now, revision=grants.c.revision + 1))
+
+
+def settle_turn(conn, turn, *, terminal_at, now, restart_cut, cancelled):
+    """Apply lifecycle settlement in the transaction that ends the exact owner."""
+    from storage.models import agent_sessions
+
+    rows = [row for row in active_for_session(conn, turn["session_id"]) if row["owner_turn_id"] == turn["id"]]
+    if not rows:
+        return []
+    status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == turn["session_id"]))
+    parked = []
+    for row in rows:
+        if cancelled or status != "active":
+            end(conn, row, "round_finished", now)
+        elif row["wait_started_at"] is None:
+            if restart_cut:
+                if change(conn, row, wait_started_at=terminal_at):
+                    parked.append(row["id"])
+            else:
+                end(conn, row, "round_finished", now)
+    return parked

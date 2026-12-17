@@ -15,9 +15,15 @@ interface SavedAccount {
   pins: Record<string, KnownPin>;
   confirmed: boolean;
   pendingSignOut?: AccountSession;
+  expectsConsent?: boolean;
 }
-interface Handover { active: Active; groupId: number; tab: Tab; waiting: boolean; channelId: string }
-interface Pending { offer: Offer; groupId: number; tab: Tab; channel: BrowserChannel; timer: ReturnType<typeof setTimeout> }
+interface ConsentScope { pin: InstancePin; accountId: string; credentialDigest: string }
+interface Consent { scope: ConsentScope; nonce: string; groupId: number; tab: Tab }
+interface Handover extends Consent { active: Active; waiting: boolean }
+interface Pending extends Consent { offer: Offer; clickedAt: number }
+interface Attachment { handover: Handover; channel: BrowserChannel }
+interface StoredConsent { handover?: Handover; pending?: Pending; takeBacks?: Record<string, Handover | Pending> }
+const consentKey = 'encryptedBrowserConsent';
 const blank = (): SavedAccount => ({ links: {}, pins: {}, confirmed: false });
 const empty: Snapshot = { instances: [], confirmedSetup: false, offers: [], tabs: [] };
 const now = () => Date.now() / 1000;
@@ -37,6 +43,11 @@ export class LinkController {
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly offers = new Map<string, Offer>();
   private readonly operations = new Set<string>();
+  private readonly recovery = new Map<string, Handover | Pending>();
+  private authorityReady = false;
+  private pendingTimer?: ReturnType<typeof setTimeout>;
+  private attachment?: Attachment;
+  private takeBacks: Record<string, Handover | Pending> = {};
   private pending?: Pending;
   private handover?: Handover;
   private ended?: Snapshot['ended'];
@@ -51,6 +62,14 @@ export class LinkController {
 
   start() {
     BrowserChannel.beginRestore();
+    chrome.runtime.onInstalled.addListener(({ reason, previousVersion }) => {
+      if (reason === 'update' && previousVersion && previousVersion !== chrome.runtime.getManifest().version) {
+        void this.enqueue(async () => {
+          if (this.issue === 'consent-lost') this.issue = 'extension-updated';
+          this.changed();
+        });
+      }
+    });
     void this.enqueue(async () => {
       try {
         await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
@@ -72,8 +91,8 @@ export class LinkController {
     this.group.listen({
       changed: () => this.changed(),
       removed: (id) => { void this.enqueue(async () => {
-        if (this.handover?.groupId === id && !await this.group.exists(id)) this.takeBack('group-emptied');
-        if (this.pending?.groupId === id && !await this.group.exists(id)) this.clearPending();
+        if (this.handover?.groupId === id && !await this.group.exists(id)) await this.takeBack('group-emptied');
+        if (this.pending?.groupId === id && !await this.group.exists(id)) await this.takeBack('group-emptied');
       }); },
       tabCreated: (tab) => { void this.enqueue(async () => {
         if (this.handover) await this.group.includeChild(this.handover.groupId, tab).catch(() => {});
@@ -105,37 +124,82 @@ export class LinkController {
   }
 
   private async restore() {
-    const saved = await chrome.storage.session.get<{ encryptedHandover?: Handover }>('encryptedHandover');
+    const saved = (await chrome.storage.session.get<{ encryptedBrowserConsent?: StoredConsent }>(consentKey))[consentKey];
+    this.handover = saved?.handover;
+    this.pending = saved?.pending;
+    this.takeBacks = saved?.takeBacks ?? {};
+    if (!this.handover && !this.pending && this.saved.expectsConsent) this.issue = 'consent-lost';
     for (const item of await BrowserChannel.existing()) {
       const channel = BrowserChannel.adopt(item.channelId);
       if (!channel) continue;
-      const current = this.pins.get(item.pin.id);
+      const current = this.pins.get(item.pin.id) ?? this.saved.pins[item.pin.id]?.pin;
       const link = Object.hasOwn(this.saved.links, item.pin.id) && this.saved.links[item.pin.id];
       if (!current || !matchesPin(current, item.pin) || !link || link.bindingId !== current.bindingId || this.live.has(current.id)) {
         channel.close();
         continue;
       }
       this.installLive(current, channel);
-      const hold = saved.encryptedHandover;
-      if (hold?.channelId === channel.id && hold.active.instanceId === current.id) {
-        if (await this.group.exists(hold.groupId)) this.handover = hold;
-        else channel.send({ type: 'hold.take_back', hold_id: hold.active.holdId, reason: 'taken_back' });
-      }
+      if (this.authorityReady) await this.reconcile(current, channel);
     }
-    await this.persistHandover();
   }
 
-  private persistHandover() {
-    return this.handover
-      ? chrome.storage.session.set({ encryptedHandover: this.handover })
-      : chrome.storage.session.remove('encryptedHandover');
+  private async persistHandover() {
+    await chrome.storage.session.set({
+      [consentKey]: { handover: this.handover, pending: this.pending, takeBacks: this.takeBacks },
+    });
+    const expectsConsent = !!(this.handover || this.pending);
+    if (this.saved.expectsConsent !== expectsConsent) {
+      this.saved.expectsConsent = expectsConsent;
+      await this.persist();
+    }
+  }
+
+  private async consentScope(pin: InstancePin): Promise<ConsentScope | undefined> {
+    const link = this.saved.links[pin.id];
+    const accountId = this.saved.session?.account.id;
+    if (!accountId || !link || link.bindingId !== pin.bindingId) return;
+    const credentialDigest = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', decodeBase64url(link.credential))));
+    return { pin, accountId, credentialDigest };
+  }
+
+  private async reconcile(pin: InstancePin, channel: BrowserChannel) {
+    if (this.recovery.has(channel.id)) return;
+    const scope = await this.consentScope(pin);
+    const sameScope = (consent: Consent) => scope && matchesPin(consent.scope.pin, pin) &&
+      scope.accountId === consent.scope.accountId && scope.credentialDigest === consent.scope.credentialDigest;
+    if (Object.hasOwn(this.takeBacks, pin.id)) {
+      const takenBack = this.takeBacks[pin.id]!;
+      if (sameScope(takenBack)) await channel.exchange(this.takeBackFrame(takenBack), 'hold.ended');
+      delete this.takeBacks[pin.id];
+      await this.persistHandover();
+    }
+    const consent = this.handover ?? this.pending;
+    if (!consent || consent.scope.pin.id !== pin.id) {
+      channel.send({ type: 'hold.recover', state: 'none' });
+      return;
+    }
+    if (!sameScope(consent)) {
+      await this.takeBack('instance-ended', false);
+      channel.send({ type: 'hold.recover', state: 'none' });
+      return;
+    }
+    if (!await this.group.exists(consent.groupId)) {
+      await this.takeBack('group-emptied');
+      return;
+    }
+    this.recovery.set(channel.id, consent);
+    channel.send({ type: 'hold.recover', state: 'present', consent_nonce: consent.nonce,
+      ...('active' in consent ? { hold_id: consent.active.holdId } : { request_id: consent.offer.requestId }),
+    });
   }
 
   private async snapshot(windowId: number): Promise<Snapshot> {
     if (!this.saved.session) return { ...empty, issue: this.issue };
-    const [tabs, tab] = await Promise.all([this.group.list(this.handover?.groupId), this.group.activeTab(windowId)]);
+    const consent = this.handover ?? this.pending;
+    const [tabs, tab] = await Promise.all([this.group.list(consent?.groupId), this.group.activeTab(windowId)]);
     return { account: this.saved.session.account, confirmedSetup: this.saved.confirmed, tabs, tab, issue: this.issue,
       ended: this.ended, active: this.handover?.active, offers: [...this.offers.values()].filter((offer) => isPending(offer, now())),
+      staged: this.pending?.offer, paused: !!consent && !this.attachment, waiting: this.handover?.waiting,
       instances: this.directory.map((row): InstanceRow => {
         const confirmation = this.confirmations.get(row.id);
         return { id: row.id, origin: row.origin, name: row.name,
@@ -171,7 +235,9 @@ export class LinkController {
           }
           case 'disconnect': await this.unlink(command.instanceId); break;
           case 'decide': await this.decide(command.offer, command.windowId, command.tab); break;
-          case 'take-back': if (this.handover?.active.holdId === command.holdId) this.takeBack('taken-back'); break;
+          case 'take-back':
+            if ((this.handover?.active.holdId ?? this.pending?.offer.requestId) === command.holdId) await this.takeBack('taken-back');
+            break;
           case 'done': this.ended = undefined; break;
         }
       }
@@ -191,8 +257,7 @@ export class LinkController {
 
   private async signOut() {
     const session = this.saved.session;
-    this.takeBack('taken-back');
-    this.clearPending();
+    await this.takeBack('taken-back');
     this.saved = { ...blank(), pendingSignOut: session };
     this.directory = [];
     this.pins.clear();
@@ -225,16 +290,22 @@ export class LinkController {
             const pending = this.confirmations.get(row.id);
             const existing = pending && matchesPin(pending.pin, pin) ? pending : undefined;
             confirmations.set(row.id, { pin, token: existing?.token ?? crypto.randomUUID() });
-            this.retireIdentity(row.id);
+            await this.retireIdentity(row.id);
             continue;
           }
-          if (previous && !matchesPin(previous.pin, pin)) this.live.get(row.id)?.close();
+          if (previous && !matchesPin(previous.pin, pin)) await this.retireIdentity(row.id);
           next.set(row.id, pin);
         } catch { this.failed.add(row.id); }
       }
+      const regainedAuthority = !this.authorityReady;
+      this.authorityReady = true;
       this.pins = next;
       this.confirmations = confirmations;
       for (const [id, channel] of this.live) if (!next.has(id)) channel.close();
+      if (regainedAuthority) for (const [id, channel] of this.live) {
+        const pin = next.get(id);
+        if (pin) await this.reconcile(pin, channel);
+      }
       await this.persist();
       if (reconnect) for (const row of directory) {
         const pin = next.get(row.id);
@@ -242,9 +313,9 @@ export class LinkController {
       }
     } catch (error) {
       if (error instanceof ExpiredAccountError) { await this.signOut(); return; }
-      this.pins.clear();
+      this.authorityReady = false;
+      this.attachment = undefined;
       this.confirmations.clear();
-      for (const channel of this.live.values()) channel.close();
     } finally { this.changed(); }
   }
 
@@ -262,16 +333,12 @@ export class LinkController {
     }
   }
 
-  private retireIdentity(id: string) {
+  private async retireIdentity(id: string) {
     delete this.saved.links[id];
     clearTimeout(this.retry.get(id));
     this.retry.delete(id);
     const channel = this.live.get(id);
-    if (this.handover?.active.instanceId === id) {
-      try { this.takeBack('connection-lost'); }
-      catch { /* The old channel may already have closed. */ }
-    }
-    if (channel && this.pending?.channel === channel) this.clearPending();
+    if ((this.handover ?? this.pending)?.scope.pin.id === id) await this.takeBack('instance-ended', false);
     for (const [key, offer] of this.offers) if (offer.instanceId === id) this.offers.delete(key);
     this.live.delete(id);
     channel?.close();
@@ -282,7 +349,7 @@ export class LinkController {
     const confirmation = this.confirmations.get(id);
     const session = this.saved.session;
     const known = Object.hasOwn(this.saved.pins, id) ? this.saved.pins[id] : undefined;
-    if (!confirmation || confirmation.token !== token || !session || !known?.pending ||
+    if (!this.authorityReady || !confirmation || confirmation.token !== token || !session || !known?.pending ||
         !matchesPin(known.pending, confirmation.pin) ||
         !this.directory.some((row) => row.id === id && canDial(row, confirmation.pin))) return;
 
@@ -320,9 +387,11 @@ export class LinkController {
       }
       await channel.exchange({ type: 'authenticate', credential: secret.credential }, 'ready');
       this.installLive(pin, channel);
+      await this.reconcile(pin, channel);
       channel = undefined;
     } catch (error) {
       if (error instanceof ChannelError && ['invalid_link', 'invalid_assertion', 'credential_reused'].includes(error.code)) {
+        if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
         delete this.saved.links[pin.id];
         await this.persist();
       }
@@ -348,7 +417,7 @@ export class LinkController {
   }
 
   private async revoke(id: string, channel: BrowserChannel) {
-    if (this.handover?.active.instanceId === id) this.takeBack('taken-back');
+    if ((this.handover ?? this.pending)?.scope.pin.id === id) await this.takeBack('taken-back');
     try { await channel.exchange({ type: 'link.revoke' }, 'link.revoked', 1_500); }
     finally { channel.close(); }
   }
@@ -357,8 +426,8 @@ export class LinkController {
     if (this.live.get(id) !== channel) return;
     this.live.delete(id);
     for (const [key, offer] of this.offers) if (offer.instanceId === id) this.offers.delete(key);
-    if (this.pending?.channel === channel) this.clearPending();
-    if (this.handover?.active.instanceId === id) this.takeBack('connection-lost', false);
+    this.recovery.delete(channel.id);
+    if (this.attachment?.channel === channel) this.attachment = undefined;
     this.scheduleReconnect(id);
     this.changed();
   }
@@ -367,41 +436,67 @@ export class LinkController {
     const key = offerKey(expected.instanceId, expected.requestId);
     const offer = this.offers.get(key);
     const channel = this.live.get(expected.instanceId);
-    if (!offer || !channel || !this.pins.has(expected.instanceId) || !Object.hasOwn(this.saved.links, expected.instanceId) ||
+    if (!this.authorityReady || !offer || !channel || !this.pins.has(expected.instanceId) || !Object.hasOwn(this.saved.links, expected.instanceId) ||
         !isPending(offer, now()) || !sameOffer(offer, expected) || !offer.target) {
       this.issue = 'request-ended';
       return;
     }
     if (tab) {
-      if (this.handover || this.pending) return;
+      if (this.handover || this.pending || Object.hasOwn(this.takeBacks, offer.instanceId)) return;
       let groupId: number;
       try { groupId = await this.group.begin(windowId, tab); }
       catch { this.issue = 'tab-changed'; return; }
       if (!isPending(offer, now())) { this.issue = 'request-ended'; return; }
-      const timer = setTimeout(() => { void this.enqueue(async () => {
-        if (this.pending?.offer === offer) { this.clearPending(); channel.close(); this.changed(); }
+      const pin = this.pins.get(offer.instanceId);
+      const scope = pin && await this.consentScope(pin);
+      if (!scope) { this.issue = 'request-ended'; return; }
+      const nonce = base64url(crypto.getRandomValues(new Uint8Array(32)));
+      this.pending = { offer, groupId, tab, scope, nonce, clickedAt: Date.now() };
+      await this.persistHandover();
+      this.pendingTimer = setTimeout(() => { void this.enqueue(async () => {
+        if (this.pending?.offer === offer) channel.close();
       }); }, 8_000);
-      this.pending = { offer, groupId, tab, channel, timer };
       this.ended = undefined;
     }
     this.offers.delete(key);
-    channel.send({ type: 'handover.click', request_id: offer.requestId, target: offer.target, decision: tab ? 'accept' : 'decline' });
+    channel.send({ type: 'handover.click', request_id: offer.requestId, target: offer.target,
+      ...(tab ? { decision: 'accept', consent_nonce: this.pending!.nonce } : { decision: 'decline' }),
+    });
   }
 
   private clearPending() {
-    clearTimeout(this.pending?.timer);
+    clearTimeout(this.pendingTimer);
     this.pending = undefined;
   }
 
-  private takeBack(reason: NonNullable<Snapshot['ended']>['reason'], send = true) {
+  private async takeBack(reason: NonNullable<Snapshot['ended']>['reason'], send = true) {
     const handover = this.handover;
-    if (!handover) return;
+    const consent = handover ?? this.pending;
+    if (!consent) return;
     this.handover = undefined;
-    void this.persistHandover().catch(() => this.live.get(handover.active.instanceId)?.close());
+    this.clearPending();
+    this.attachment = undefined;
+    const id = consent.scope.pin.id;
+    if (send) this.takeBacks = { ...this.takeBacks, [id]: consent };
+    await this.persistHandover();
     this.operations.clear();
-    this.ended = { reason, active: handover.active };
-    if (send) this.live.get(handover.active.instanceId)?.send({ type: 'hold.take_back', hold_id: handover.active.holdId, reason: 'taken_back' });
+    if (handover) this.ended = { reason, active: handover.active };
+    const channel = this.live.get(id);
+    if (send && channel) {
+      try {
+        await channel.exchange(this.takeBackFrame(consent), 'hold.ended', 1_500);
+        delete this.takeBacks[id];
+        await this.persistHandover();
+      } catch { channel.close(); }
+    }
     this.changed();
+  }
+
+  private takeBackFrame(consent: Handover | Pending): Frame {
+    return { type: 'hold.take_back', reason: 'taken_back',
+      ...('active' in consent ? { hold_id: consent.active.holdId }
+        : { request_id: consent.offer.requestId, consent_nonce: consent.nonce }),
+    };
   }
 
   private async receive(pin: InstancePin, channel: BrowserChannel, frame: Frame) {
@@ -421,29 +516,78 @@ export class LinkController {
       }
       case 'handover.cancelled':
         this.offers.delete(offerKey(pin.id, asString(frame.request_id)));
-        if (this.pending?.channel === channel && this.pending.offer.requestId === frame.request_id) this.clearPending();
+        if (this.pending?.offer.instanceId === pin.id && this.pending.offer.requestId === frame.request_id) {
+          await this.takeBack('instance-ended', false);
+        }
         break;
       case 'handover.result': {
-        const pending = this.pending?.channel === channel && this.pending.offer.requestId === frame.request_id ? this.pending : undefined;
-        if (pending) this.clearPending();
+        const pending = this.pending?.offer.instanceId === pin.id && this.pending.offer.requestId === frame.request_id
+          ? this.pending : undefined;
         if (frame.code === 'accepted') {
           const holdId = asString(frame.hold_id);
           if (pending && await this.group.exists(pending.groupId)) {
-            this.handover = { active: { ...pending.offer, holdId, startedAt: Date.now() }, groupId: pending.groupId, tab: pending.tab, waiting: false, channelId: channel.id };
+            this.promote(pending, holdId, false);
             await this.persistHandover();
-          } else channel.send({ type: 'hold.take_back', hold_id: holdId, reason: 'taken_back' });
-        } else if (pending) this.issue = 'request-ended';
+            await this.reconcile(pin, channel);
+          } else if (pending) await this.takeBack('group-emptied');
+        } else if (pending && frame.code !== 'authorization_unavailable') {
+          await this.takeBack('instance-ended', false);
+          this.issue = 'request-ended';
+        }
         break;
       }
-      case 'hold.ended': if (ownsHold) this.takeBack('instance-ended', false); break;
+      case 'hold.recovery':
+        await this.handleRecovery(pin, channel, frame);
+        break;
+      case 'hold.ended': if (ownsHold) await this.takeBack('instance-ended', false); break;
       case 'hold.waiting_for_user': case 'hold.resumed':
         if (ownsHold) { active.waiting = frame.type === 'hold.waiting_for_user'; await this.persistHandover(); }
         break;
       case 'browser.read': void this.read(pin.id, channel, frame).catch(() => channel.close()); break;
-      case 'error': break;
+      case 'error':
+        if (frame.code === 'invalid_link') {
+          if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
+          delete this.saved.links[pin.id];
+          await this.persist();
+          channel.close('invalid_link');
+        }
+        break;
       default: channel.close('invalid_frame');
     }
     this.changed();
+  }
+
+  private promote(pending: Pending, holdId: string, waiting: boolean) {
+    const { scope, nonce, groupId, tab, offer, clickedAt } = pending;
+    this.handover = { scope, nonce, groupId, tab, active: { ...offer, holdId, startedAt: clickedAt }, waiting };
+    this.clearPending();
+  }
+
+  private async handleRecovery(pin: InstancePin, channel: BrowserChannel, frame: Frame) {
+    const sent = this.recovery.get(channel.id);
+    this.recovery.delete(channel.id);
+    const consent = this.handover ?? this.pending;
+    if (!consent || consent.scope.pin.id !== pin.id) return;
+    const knownId = 'active' in consent && consent.active.holdId === frame.hold_id;
+    if (sent !== consent && !knownId) return;
+    if (frame.code === 'ended') {
+      await this.takeBack('instance-ended', false);
+      return;
+    }
+    if (frame.code === 'pending') {
+      this.attachment = undefined;
+      if (sent === consent) this.recovery.set(channel.id, consent);
+      return;
+    }
+    if (frame.code !== 'attached' || typeof frame.waiting_for_user !== 'boolean') throw new Error('Invalid recovery receipt');
+    const holdId = asString(frame.hold_id);
+    if ('active' in consent && consent.active.holdId !== holdId) throw new Error('Unexpected recovered handover');
+    if (!await this.group.exists(consent.groupId)) { await this.takeBack('group-emptied'); return; }
+    const attached = this.handover;
+    if (attached) attached.waiting = frame.waiting_for_user;
+    else this.promote(consent as Pending, holdId, frame.waiting_for_user);
+    await this.persistHandover();
+    if (this.authorityReady && this.handover) this.attachment = { handover: this.handover, channel };
   }
 
   private async read(id: string, channel: BrowserChannel, frame: Frame) {
@@ -451,7 +595,9 @@ export class LinkController {
     const operation = asString(frame.operation_id);
     const reply = { type: 'browser.result', hold_id: holdId, operation_id: operation };
     const hold = this.handover;
-    if (!hold || hold.active.instanceId !== id || hold.active.holdId !== holdId) {
+    const attachment = this.attachment;
+    if (!this.authorityReady || !hold || attachment?.handover !== hold || attachment.channel !== channel ||
+        hold.active.instanceId !== id || hold.active.holdId !== holdId) {
       channel.send({ ...reply, code: 'hold_inactive' }); return;
     }
     if (hold.waiting) { channel.send({ ...reply, code: 'user_turn' }); return; }
@@ -469,7 +615,7 @@ export class LinkController {
       if (!result?.result || result.result.url !== hold.tab.url || current.groupId !== hold.groupId || current.url !== hold.tab.url || current.pendingUrl) {
         throw new Error('Tab changed');
       }
-      if (this.handover !== hold) { channel.send({ ...reply, code: 'hold_inactive' }); return; }
+      if (!this.authorityReady || this.attachment !== attachment) { channel.send({ ...reply, code: 'hold_inactive' }); return; }
       if (hold.waiting) { channel.send({ ...reply, code: 'user_turn' }); return; }
       const read = result.result.result;
       if (read.code !== 'ok') { channel.send({ ...reply, code: read.code }); return; }

@@ -16,6 +16,7 @@ import './style.css';
 const time = (seconds: number) => new Intl.DateTimeFormat(popupLanguage, { timeStyle: 'short' }).format(seconds * 1000);
 const issueText = {
   'tab-changed': t('tabChanged'), 'request-ended': t('requestEnded'),
+  'consent-lost': t('browserConsentLost'), 'extension-updated': t('browserExtensionUpdated'),
 };
 
 function Title({ children, sub }: { children: ReactNode; sub?: ReactNode }) {
@@ -130,10 +131,11 @@ function Popup() {
   const selected = rows.filter(selectable)
     .map(({ id, origin, pin }) => ({ id, origin, pin }));
   const live = state?.active;
+  const staged = state?.staged;
   const offers = state?.offers ?? [];
   const canOffer = state?.tab !== undefined && windowId !== undefined;
   const setup = state?.account && !state.confirmedSetup && rows.length > 0;
-  const idle = !setup && !live && offers.length === 0 && !state?.ended;
+  const idle = !setup && !live && !staged && offers.length === 0 && !state?.ended;
   const reconnectHeading = needsReconnectHeading(state);
   const showResult = idle && connectionResult && !reconnectHeading;
   const connected = rows.filter((row) => row.status === 'connected').length;
@@ -211,11 +213,17 @@ function Popup() {
             {state.tabs.map((tab) => <TabRow tab={tab} key={tab.id} />)}
           </div>
           <p className="text-xs leading-5 text-muted">{t('lease')}</p>
+          {state.paused && <Note>{t('handoverPaused')}</Note>}
+          {state.waiting && <Note>{t('handoverWaiting')}</Note>}
           <Button variant="outline" onClick={() => void act({ type: 'take-back', holdId: live.holdId })}><Undo2 />{t('takeBack')}</Button>
           {disconnecting === live.instanceId && <><Note>{t('disconnectHelp')}</Note><div className="flex gap-2">
             <Button onClick={() => { setDisconnecting(undefined); void act({ type: 'disconnect', instanceId: live.instanceId }); }}>{t('disconnectTakeBack')}</Button>
             <Button variant="ghost" onClick={() => setDisconnecting(undefined)}>{t('cancel')}</Button>
           </div></>}
+        </>}
+        {staged && <>
+          <Note>{t('handoverConfirming')}</Note>
+          <Button variant="outline" onClick={() => void act({ type: 'take-back', holdId: staged.requestId })}><Undo2 />{t('takeBack')}</Button>
         </>}
         {offers.length > 0 && !state.ended && <>
           <Label>{live ? t('stillWaiting') : offers.length === 1 ? t('request') : t('requestCount', { count: offers.length })}</Label>
@@ -224,7 +232,7 @@ function Popup() {
           {offers.map((offer) => <div key={`${offer.instanceId}:${offer.requestId}`} className="flex flex-col gap-2.5 rounded-xl border border-edge bg-surface p-3">
             <Requester offer={offer} expiry />
             <div className="flex gap-2">
-              <Button size="sm" variant="brand" className="flex-1" disabled={busy || !!live || !canOffer}
+              <Button size="sm" variant="brand" className="flex-1" disabled={busy || !!live || !!staged || !canOffer}
                 onClick={() => { if (canOffer) void act({ type: 'decide', offer, windowId, tab: state.tab }); }}>{t('handOver')}</Button>
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
                 if (windowId !== undefined) void act({ type: 'decide', offer, windowId });

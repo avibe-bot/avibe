@@ -113,9 +113,11 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     manifest_gate.set()
                     manifest_gate = None
                 if action.get("end_active"):
-                    conn, = state.service._by_device.values()
-                    assert conn.hold is not None
-                    await state.service.take_back(conn.id, conn.hold.id, "taken_back")
+                    with settings_writer() as db:
+                        from storage.browser_handover_grants import active_for_session
+
+                        grant, = active_for_session(db, caller.session_id)
+                    await state.service.take_back_from_chat(caller, grant["id"])
                 if action.get("create"):
                     device_id, = state.service._by_device
                     return JSONResponse(await state.service.create(caller, device_id))
@@ -136,11 +138,18 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 if action.get("stop_loopback"):
                     local_server.should_exit = True
                     await asyncio.wrap_future(local_task)
+                with settings_writer() as db:
+                    from sqlalchemy import select
+                    from storage.browser_handover_grants import grants
+
+                    rows = db.execute(select(grants).order_by(grants.c.ended_at, grants.c.revision)).mappings().all()
                 return JSONResponse({
                     "connections": len(state.service._by_device), "gets": stream_gets, "local_gets": local_gets,
                     "posts": posts, "loopback_port": loopback_port,
-                    "active": [connection.hold.id for connection in state.service._by_device.values() if connection.hold],
-                    "ended": [event.reason for event in state.service.holds._ended.values()],
+                    "active": [row["id"] for row in rows if row["ended_reason"] is None],
+                    "attached": [connection.recovered_hold_id for connection in state.service._by_device.values()
+                                 if connection.recovered_hold_id is not None],
+                    "ended": [row["ended_reason"] for row in rows if row["ended_reason"] is not None],
                     "requests": requests, "manifest_waiting": manifest_waiting,
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })

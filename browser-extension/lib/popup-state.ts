@@ -41,10 +41,13 @@ export interface Snapshot {
   confirmedSetup: boolean;
   offers: Offer[];
   active?: Active;
+  staged?: Offer;
+  paused?: boolean;
+  waiting?: boolean;
   tabs: Tab[];
   ended?: { reason: 'taken-back' | 'group-emptied' | 'instance-ended' | 'connection-lost'; active: Active };
   tab?: Tab;
-  issue?: 'tab-changed' | 'request-ended';
+  issue?: 'tab-changed' | 'request-ended' | 'consent-lost' | 'extension-updated';
 }
 
 export type PopupCommand =

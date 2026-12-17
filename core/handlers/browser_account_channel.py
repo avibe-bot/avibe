@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import time
 
 from core import device_channel_release
@@ -37,6 +38,11 @@ def refresh_browser_account(
     registration = load_registered_browser_identity()
     if registration.binding_id != binding_id:
         raise MobileError("invalid_link", 403)
+    account = admission.account
+    if account is not None and account.key_fingerprint:
+        fingerprint = hashlib.sha256(registration.private_key.public_key().public_bytes_raw()).hexdigest()
+        if fingerprint != account.key_fingerprint:
+            raise MobileError("key_changed", 403)
     if registration.key_version != key_version:
         raise MobileError("authorization_unavailable", 503)
     try:

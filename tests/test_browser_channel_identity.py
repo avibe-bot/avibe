@@ -838,7 +838,7 @@ def test_browser_link_install_uses_show_clock_tolerance(account_socket, monkeypa
         assert db.scalar(select(func.count()).select_from(browser_account_links)) == (expected == "linked")
 
 
-@pytest.mark.parametrize("failure", ["duplicate", "registry", "expired-grant", "retired"])
+@pytest.mark.parametrize("failure", ["registry", "expired-grant", "retired"])
 def test_browser_attach_refuses_without_discarding_a_usable_link(account_socket, monkeypatch, failure):
     state = account_socket
     credential = _encoded(bytes(range(32)))
@@ -846,10 +846,7 @@ def test_browser_attach_refuses_without_discarding_a_usable_link(account_socket,
     with _connect_http(state) as stream:
         live = _NoiseClient(stream, state.key)
         _link(live, state, credential)
-        if failure == "duplicate":
-            live.send({"type": "authenticate", "credential": credential})
-            assert live.receive() == {"type": "ready"}
-        elif failure == "registry":
+        if failure == "registry":
             def refuse_attach(*args):
                 raise OperationalError("fixture busy")
 
@@ -1001,6 +998,7 @@ def _request_handover(state, caller):
 def _click_offer(client, offer):
     client.send({
         "type": "handover.click", "request_id": offer["request_id"], "target": offer["target"], "decision": "accept",
+        "consent_nonce": _RECOVERY_NONCE,
     })
     return client.receive()
 
@@ -1014,6 +1012,8 @@ def _take_hold(state, client):
     assert offer_frame["request_id"] == created["request_id"]
     result = _click_offer(client, offer_frame)
     assert result["code"] == "accepted"
+    state.client.portal.call(state.live_turns.add, (caller.session_id, caller.turn_id))
+    assert _recover(client, hold_id=result["hold_id"])["code"] == "attached"
     return result["hold_id"]
 
 
@@ -1251,7 +1251,9 @@ def test_snapshot_pending_read_ends_with_its_hold_or_deadline(account_socket, mo
             state.client.portal.call(stream.disconnected.set)
         elif end == "wait":
             state.client.portal.call(state.service.wait_for_user, caller, hold_id)
-        code = {"wait": "user_turn", "timeout": "operation_timeout"}.get(end, "hold_inactive")
+        code = {"wait": "user_turn", "timeout": "operation_timeout", "disconnect": "connection_interrupted"}.get(
+            end, "hold_inactive",
+        )
         with pytest.raises(MobileError, match=code):
             pending.result(timeout=4)
         assert connection.snapshot is None
@@ -1266,12 +1268,14 @@ def test_snapshot_pending_read_ends_with_its_hold_or_deadline(account_socket, mo
             with pytest.raises(MobileError, match="hold_inactive"):
                 state.client.portal.call(call_snapshot)
     if end == "disconnect":
+        monkeypatch.setattr(browser_channel, "SNAPSHOT_RECONNECT_WAIT", 0.01)
         with _connect_http(state) as stream:
             client = _NoiseClient(stream, state.key)
             client.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
             assert client.receive() == {"type": "ready"}
-            with pytest.raises(MobileError, match="hold_inactive"):
+            with pytest.raises(MobileError, match="browser_offline"):
                 state.client.portal.call(call_snapshot)
+            assert _recover(client, hold_id=hold_id)["code"] == "attached"
 
 
 @pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
@@ -1343,7 +1347,7 @@ def test_organization_handover_matches_running_account_and_projects_only_readabl
 
 
 @pytest.mark.parametrize("termination", ["disconnect", "silence"])
-def test_v2_downlink_loss_ends_the_hold_and_keeps_the_link(account_socket, monkeypatch, termination):
+def test_v2_downlink_loss_keeps_the_hold_and_link(account_socket, monkeypatch, termination):
     state = account_socket
     if termination == "silence":
         monkeypatch.setattr(account_channel, "_SILENCE_TIMEOUT", 1)
@@ -1362,20 +1366,16 @@ def test_v2_downlink_loss_ends_the_hold_and_keeps_the_link(account_socket, monke
             assert client.receive() == {"type": "error", "code": "invalid_frame"}
             with pytest.raises(EOFError):
                 client.receive()
-    assert state.service.holds._ended[hold_id].reason == "device_disconnected"
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
 
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
         assert client.receive() == {"type": "ready"}
-        assert not state.service.holds._active_by_device
+        assert _recover(client, hold_id=hold_id)["code"] == "attached"
 
 
-@pytest.mark.parametrize(
-    ("decision", "public_code", "can_reconnect"),
-    [(503, "authorization_unavailable", True), (403, "invalid_link", False)],
-)
-def test_authority_failure_detaches_a_live_hold(account_socket, monkeypatch, decision, public_code, can_reconnect):
+def test_definitive_authority_denial_ends_a_live_hold(account_socket, monkeypatch):
     state = account_socket
     state.refresh_gate = threading.Event()
     credential = _encoded(bytes(range(32)))
@@ -1386,26 +1386,25 @@ def test_authority_failure_detaches_a_live_hold(account_socket, monkeypatch, dec
         try:
             assert client.receive() == {"type": "ready"}
             hold_id = _take_hold(state, client)
-            state.outcome = (decision, "access_denied" if decision == 403 else "authorization_unavailable")
+            state.outcome = (403, "access_denied")
             connection, = state.service._by_device.values()
             _advance_account_clock(monkeypatch, 15)
             state.client.portal.call(connection.account_changed.set)
         finally:
             state.refresh_gate.set()
-        assert client.receive() == {"type": "error", "code": public_code}
+        assert client.receive() == {"type": "error", "code": "invalid_link"}
         with pytest.raises(EOFError):
             client.receive()
-        assert state.service.holds._ended[hold_id].reason == ("device_disconnected" if can_reconnect else "device_removed")
+        assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
         with settings_writer() as db:
             revoked_at = db.execute(select(registry.links.c.revoked_at)).scalar_one()
-            assert (revoked_at is None) == can_reconnect
+            assert revoked_at is not None
     monkeypatch.setattr(browser_channel, "time", time)
     state.outcome = None
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
-        assert client.receive() == ({"type": "ready"} if can_reconnect else {"type": "error", "code": "invalid_link"})
-        assert not state.service.holds._holds
+        assert client.receive() == {"type": "error", "code": "invalid_link"}
 
 
 def _accept_reply(caller, turn_id):
@@ -1443,7 +1442,7 @@ def _advance_account_clock(monkeypatch, offset):
 @pytest.mark.parametrize(("outcome", "public_code", "reason"), [
     (None, None, None),
     ((403, "access_denied"), "invalid_link", "device_removed"),
-    ((503, "authorization_unavailable"), "authorization_unavailable", "device_disconnected"),
+    ((503, "authorization_unavailable"), "authorization_unavailable", None),
 ], ids=["refresh-ok", "refresh-403", "refresh-503"])
 def test_browser_operations_share_refresh_and_reply_state_can_move(account_socket, monkeypatch, outcome, public_code, reason):
     state = account_socket
@@ -1502,15 +1501,18 @@ def test_browser_operations_share_refresh_and_reply_state_can_move(account_socke
             assert click.result(timeout=3)["code"] == "declined"
             with pytest.raises(MobileError, match="active_turn_required|hold_inactive"):
                 read.result(timeout=3)
-            assert connection.hold.id == hold_id and connection.member == next_caller.turn_id
+            assert browser_channel._read_grant(hold_id=hold_id)["owner_turn_id"] == next_caller.turn_id
         else:
             with pytest.raises(MobileError, match=public_code):
                 create.result(timeout=3)
-            with pytest.raises(MobileError, match=public_code):
+            with pytest.raises(MobileError, match="hold_inactive"):
                 read.result(timeout=3)
             assert click.result(timeout=3)["code"] == public_code
-            assert client.receive() == {"type": "error", "code": public_code}
-            assert state.service.holds._ended[hold_id].reason == reason
+            assert client.receive() == (
+                {"type": "error", "code": public_code} if outcome[0] == 403
+                else {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+            )
+            assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == reason
             with settings_writer() as db:
                 revoked_at = db.execute(select(registry.links.c.revoked_at)).scalar_one()
                 assert (revoked_at is not None) == (outcome[0] == 403)
@@ -1609,7 +1611,7 @@ def test_late_denial_on_a_disconnected_stream_cannot_revoke_its_replacement(acco
             create = state.client.portal.start_task_soon(state.service.create, caller, previous.admission.link.device_id)
             assert entered.wait(2)
             state.client.portal.call(stream.disconnected.set)
-        assert state.service.holds._ended[hold_id].reason == "device_disconnected"
+        assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
         monkeypatch.setattr(browser_channel, "time", time)
         monkeypatch.setattr(browser_account_channel, "refresh_browser_account", original)
         with _connect_http(state) as stream:
@@ -1621,7 +1623,8 @@ def test_late_denial_on_a_disconnected_stream_cannot_revoke_its_replacement(acco
             release.set()
             with pytest.raises(MobileError, match="browser_offline"):
                 create.result(timeout=3)
-            assert not current.closed.is_set() and current.hold is None
+            assert not current.closed.is_set() and current.recovered_hold_id is None
+            assert _recover(client, hold_id=hold_id)["code"] == "attached"
             with settings_writer() as db:
                 assert db.execute(select(registry.links.c.revoked_at)).scalar_one() is None
     finally:
@@ -1629,7 +1632,7 @@ def test_late_denial_on_a_disconnected_stream_cannot_revoke_its_replacement(acco
 
 
 @pytest.mark.parametrize("slow_denial", [False, True], ids=["read-timeout", "slow-denial"])
-def test_real_refresh_timeout_detaches_hold_and_keeps_link(account_socket, monkeypatch, slow_denial):
+def test_real_refresh_timeout_pauses_hold_and_keeps_link(account_socket, monkeypatch, slow_denial):
     state = account_socket
     refresh_account = browser_account_channel.refresh_browser_account
     request_received = threading.Event()
@@ -1704,11 +1707,10 @@ def test_real_refresh_timeout_detaches_hold_and_keeps_link(account_socket, monke
                 state.client.portal.call(connection.account_changed.set)
                 assert request_received.wait(2)
                 assert connection.wait is None
-                assert client.receive(timeout=8) == {"type": "error", "code": "authorization_unavailable"}
-                with pytest.raises(EOFError):
-                    client.receive()
-                assert state.service.holds._ended[hold_id].reason == "device_disconnected"
-                assert connection.wait is None
+                assert client.receive(timeout=8) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+                assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+                client.send({"type": "ping", "seq": 1})
+                assert client.receive() == {"type": "pong", "seq": 1}
                 if slow_denial:
                     assert not refresh_finished.is_set()
                     finish_response.set()
@@ -1725,7 +1727,7 @@ def test_real_refresh_timeout_detaches_hold_and_keeps_link(account_socket, monke
                 client = _NoiseClient(stream, state.key)
                 client.send({"type": "authenticate", "credential": credential})
                 assert client.receive() == {"type": "ready"}
-                assert not state.service.holds._holds
+                assert _recover(client, hold_id=hold_id)["code"] == "attached"
         finally:
             finish_response.set()
             server.shutdown()
@@ -1757,6 +1759,84 @@ def _accept_for_recovery(peer, offer):
 def _recover(peer, **identifier):
     peer.send({"type": "hold.recover", "state": "present", "consent_nonce": _RECOVERY_NONCE, **identifier})
     return peer.receive()
+
+
+def test_revoke_ends_the_detached_grant_in_the_registry_transaction(account_socket):
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        _, hold_id = _activate_snapshot_hold(state, peer)
+        connection, = state.service._by_device.values()
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+    browser_account_channel.revoke_browser_link(connection.admission)
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "settled_by", "evidence_kind", "control_mode", "will_park"),
+    [
+        ("failed", None, "restart_runtime_missing", None, True),
+        ("failed", None, "restart_runtime_missing", "stop_only", False),
+        ("failed", None, "restart_runtime_missing", "replace", False),
+        ("canceled", "stopped", "native_terminal", None, False),
+        ("completed", None, "native_terminal", None, False),
+    ],
+    ids=["restart", "stop-before-restart", "replace-before-restart", "stop", "finish"],
+)
+def test_restart_only_parks_the_exact_accepted_owner(
+    account_socket, outcome, settled_by, evidence_kind, control_mode, will_park,
+):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+    with settings_writer() as db:
+        turn = message_deliveries.get_turn(db, caller.turn_id)
+        if control_mode is not None:
+            control = {"control_mode": control_mode, "control_state": "pending"}
+            if control_mode == "replace":
+                successor = message_deliveries.enqueue_queued(
+                    db, scope_id=None, session_id=caller.session_id, text="Replace this turn",
+                )
+                message_deliveries.insert_turn(
+                    db, turn_id="replacement", session_id=caller.session_id, initial_delivery_id=successor["id"],
+                    state="waiting", backend="fixture",
+                )
+                control.update(control_successor_delivery_id=successor["id"], control_successor_turn_id="replacement")
+            message_deliveries.cas_turn(
+                db, caller.turn_id, expected_version=turn["version"], expected_states=("active",),
+                values=control,
+            )
+        terminal = message_deliveries.terminalize_turn(
+            db, caller.turn_id, outcome=outcome, settled_by=settled_by, evidence_kind=evidence_kind,
+        )
+        assert terminal["changed"]
+    settled = browser_channel._read_grant(hold_id=hold_id)
+    if not will_park:
+        assert settled["ended_reason"] == "round_finished"
+        return
+    assert settled["ended_reason"] is None and settled["wait_started_at"] is not None
+    state.client.portal.call(state.live_turns.discard, (caller.session_id, caller.turn_id))
+    next_caller = replace(caller, turn_id="after-restart")
+    state.client.portal.call(_start_snapshot_turn, state, next_caller)
+    with pytest.raises(MobileError, match="hold_inactive"):
+        state.client.portal.call(_snapshot_call, state, next_caller, hold_id)
+    accepted = _accept_reply(next_caller, next_caller.turn_id)
+
+    async def resume():
+        await state.service.resume_reply(caller.session_id, next_caller.turn_id, role="steer", delivery_ids=(accepted,))
+
+    state.client.portal.call(resume)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
+        }
+    assert browser_channel._read_grant(hold_id=hold_id)["owner_turn_id"] == next_caller.turn_id
 
 
 def test_transient_authority_failure_pauses_work_on_the_live_stream(account_socket, monkeypatch):

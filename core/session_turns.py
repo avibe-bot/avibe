@@ -8120,6 +8120,10 @@ class SessionTurnManager:
         if materialized_id:
             self._publish_materialized_delivery(materialized_id)
         if result.get("changed"):
+            if prompt := result.get("browser_wait_prompt"):
+                from core.inbox_events import bus
+
+                bus.publish("message.new", prompt)
             if requeued_input:
                 self._publish_queue_update(owner_session_id)
             self._publish_terminal_inbox_update(owner_session_id)
@@ -8402,6 +8406,15 @@ class SessionTurnManager:
                 )
                 if settled.get("changed"):
                     self._record_turn_carry_notices(conn, session_id, turn_id, settled)
+                browser_wait_prompt = None
+                if settled.get("browser_parked"):
+                    scope_id = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id))
+                    browser_wait_prompt = messages_service.append(
+                        conn, scope_id=scope_id, session_id=session_id, platform="avibe", author="assistant",
+                        message_type="notify",
+                        text=i18n_t("turn.interrupted.browserWait", self._controller_language()),
+                        metadata={"turn_id": turn_id},
+                    )
                 if not settled.get("changed"):
                     result = {
                         "changed": False,
@@ -8621,6 +8634,7 @@ class SessionTurnManager:
                         "delivery_id": materialized_id,
                         "defer_queue_resume": start_deferred,
                         "unknown_start_exhausted": unknown_start_exhausted,
+                        "browser_wait_prompt": browser_wait_prompt,
                     }
                     terminal_run_ids = (
                         unknown_start_run_ids
@@ -12120,7 +12134,7 @@ class SessionTurnManager:
             if not terminal.get("changed"):
                 continue
             recovered.append(target_session)
-            if not owning_run_ids:
+            if not owning_run_ids and not terminal.get("browser_wait_prompt"):
                 await self._report_interrupted_turn(target_session, origin_message_id, turn_id, backend)
             successor_turn_id = str(terminal.get("successor_turn_id") or "")
             if successor_turn_id:

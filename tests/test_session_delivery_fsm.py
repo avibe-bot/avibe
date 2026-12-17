@@ -9383,6 +9383,19 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             if case == "account-channel-only":
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+                monkeypatch.setattr(browser_channel.registry, "get_cached_sqlite_engine", lambda **_: engine)
+                monkeypatch.setattr(browser_channel, "_grant_authority", lambda *_: ("owner", "personal"))
+                link = connection.admission.link
+                hold = connection.hold
+                with engine.begin() as conn:
+                    browser_channel.grants.create(conn, {
+                        "id": hold.id, "request_id": "fixture-request", "device_id": link.device_id,
+                        "link_epoch": link.link_epoch, "account_id": link.account_id, "account_session_id": "identity",
+                        "binding_id": "binding", "instance_id": "instance", "pairing_epoch": "pairing-epoch",
+                        "key_fingerprint": "fixture-fingerprint", "nonce_digest": "fixture-digest",
+                        "session_id": hold.session_id, "root_turn_id": old_turn, "owner_turn_id": old_turn,
+                    })
+                connection.retained_hold_id = connection.verified_hold_id = hold.id
             started = datetime.now(timezone.utc).replace(microsecond=100000)
 
             class TestClock(datetime):
@@ -9400,6 +9413,8 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             hold_id = connection.hold.id
             await channel.wait_for_user(caller, hold_id)
             assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
+            if case == "account-channel-only":
+                connection.hold = None
             await channel.finish_turn(caller)
 
         first_ready = asyncio.Event()
@@ -9452,7 +9467,7 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             else:
                 assert submitted_at.endswith("Z") and "." in submitted_at
                 submitted = datetime.fromisoformat(submitted_at[:-1] + "+00:00")
-                assert submitted == connection.wait.started_at + elapsed
+                assert submitted == started + elapsed
                 if case == "account-channel-only":
                     assert submitted.replace(microsecond=0) == started.replace(microsecond=0)
             if case == "start-hook-error":
@@ -9481,9 +9496,14 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             assert _row(engine, reply)["state"] == "accepted"
             if case not in {"feature-off", "start-hook-error"}:
                 assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
-                assert channel.holds.authorize(
-                    hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,
-                ).id == hold_id
+                if case == "account-channel-only":
+                    with engine.connect() as conn:
+                        row = browser_channel.grants.find(conn, hold_id=hold_id)
+                        assert row["owner_turn_id"] == receiving_turn and row["wait_started_at"] is None
+                else:
+                    assert channel.holds.authorize(
+                        hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,
+                    ).id == hold_id
             if case == "finish-hook-error":
                 monkeypatch.setattr(channel.holds, "finish_run_chain_member", Mock(side_effect=RuntimeError("finish cleanup test")))
             backlog = await queue("next request")
