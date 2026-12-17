@@ -26,7 +26,8 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
           return;
         }
         if (response.ok) {
-          const data = await response.json() as { handovers: Handover[] };
+          const data = await response.json() as { handovers?: Handover[] } | null;
+          if (!Array.isArray(data?.handovers)) return;
           if (!controller.signal.aborted) setHandovers(data.handovers);
         }
       } catch {

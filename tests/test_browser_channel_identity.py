@@ -1837,6 +1837,36 @@ def test_handover_survives_replacement_of_the_controller_process(account_socket,
         child.close()
 
 
+def test_concurrent_writers_grant_a_device_to_only_one_request(account_socket):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        _link(peer, state, credential)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        connection, = state.service._by_device.values()
+        admission = connection.admission
+    ready = threading.Barrier(2)
+
+    def accept(request_id):
+        request = {"id": request_id, "session_id": "fixture-chat", "run_chain_id": request_id}
+        click = browser_channel.Click(request_id, "fixture-target", "accept", _RECOVERY_NONCE)
+        ready.wait(timeout=3)
+        with settings_writer() as db:
+            try:
+                browser_channel._accept_grant(db, request, admission, click, int(time.time()))
+            except browser_channel.BrowserHoldError as exc:
+                return exc.code
+            return "accepted"
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(accept, ("offer-1", "offer-2"))) == ["accepted", "busy"]
+    with settings_writer() as db:
+        rows = browser_channel.grants.active_for_session(db, "fixture-chat")
+        assert len(rows) == 1 and rows[0]["device_id"] == admission.link.device_id
+
+
 def test_revoke_ends_the_detached_grant_in_the_registry_transaction(account_socket):
     state = account_socket
     with _connect_http(state) as stream:

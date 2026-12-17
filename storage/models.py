@@ -1578,7 +1578,7 @@ browser_handover_grants = Table(
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),
-    Index("ix_browser_handover_grants_live_device", "device_id", unique=True, sqlite_where=text("ended_reason IS NULL")),
+    Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
 )
 

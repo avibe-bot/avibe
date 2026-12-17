@@ -34,10 +34,7 @@ def upgrade() -> None:
         sa.Column("ended_reason", sa.String(), nullable=True),
         sa.Column("ended_at", sa.Integer(), nullable=True),
     )
-    op.create_index(
-        "ix_browser_handover_grants_live_device", "browser_handover_grants", ["device_id"],
-        unique=True, sqlite_where=sa.text("ended_reason IS NULL"),
-    )
+    op.create_index("ix_browser_handover_grants_device", "browser_handover_grants", ["device_id", "ended_reason"])
     op.create_index("ix_browser_handover_grants_session", "browser_handover_grants", ["session_id", "ended_reason"])
 
 

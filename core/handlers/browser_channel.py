@@ -1014,6 +1014,8 @@ def _accept_grant(db, request, admission, click, now):
     link = admission.link
     if not account.key_fingerprint:
         raise MobileError("authorization_unavailable", 503)
+    # The settings writer has reserved SQLite's write lock before this check.
+    # No other accept can insert between checking the device and creating its grant.
     grants.reconcile_successors(db, now, device_id=link.device_id)
     if grants.active_for_device(db, link.device_id) is not None:
         raise BrowserHoldError("busy")
