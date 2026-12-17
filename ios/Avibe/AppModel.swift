@@ -458,6 +458,8 @@ final class AppModel: ObservableObject {
     private let pushGenerationStore: PushGenerationStoring
     private let pushInstallationMarker: PushInstallationMarkerStoring
     private let pushNotificationCenter: PushNotificationCentering?
+    private let pushRegisterForRemoteNotifications: NativePushCoordinator.RemoteRegistration?
+    private let pushNotificationAuthorizationStatus: NativePushCoordinator.NotificationAuthorizationStatus?
     private let pushOpenedNow: () -> Date
     private let pushOpenedLifetime: TimeInterval
     /// The App icon badge: the selected instance's Inbox total, which its Web
@@ -713,33 +715,88 @@ final class AppModel: ObservableObject {
         }
     )
 
-    private lazy var nativePushCoordinator = NativePushCoordinator(
-        keychain: pushKeychain,
-        generationStore: pushGenerationStore,
-        managementRequest: { [weak self] request in
+    private lazy var nativePushCoordinator: NativePushCoordinator = makeNativePushCoordinator()
+
+    private func makeNativePushCoordinator() -> NativePushCoordinator {
+        let managementRequest: NativePushCoordinator.ManagementRequest = { [weak self] request in
             guard let self else {
                 throw NativePushError.unavailable
             }
             return try await self.mobileSessionCoordinator.pushManagementRequest(
                 request
             )
-        },
-        accountProvider: { [weak self] in
+        }
+        let accountProvider: NativePushCoordinator.AccountProvider = { [weak self] in
             self?.mobileSessionCoordinator.currentAccount
-        },
-        installationMarker: pushInstallationMarker,
-        notificationCenter: pushNotificationCenter,
-        onTap: { [weak self] tap in
+        }
+        let onTap: NativePushCoordinator.TapHandler = { [weak self] tap in
             self?.handlePushTap(tap)
-        },
-        onTapRecovery: { [weak self] in
+        }
+        let onTapRecovery: NativePushCoordinator.TapRecoveryHandler = { [weak self] in
             self?.showInstancePicker()
-        },
-        onDeviceRequestTap: { [weak self] notice in
+        }
+        let onDeviceRequestTap: NativePushCoordinator.DeviceRequestTapHandler = { [weak self] notice in
             self?.handleDeviceRequestTap(notice)
-        },
-        deviceRequestsEnabled: deviceChannelEnabled
-    )
+        }
+        switch (pushRegisterForRemoteNotifications, pushNotificationAuthorizationStatus) {
+        case (nil, nil):
+            return NativePushCoordinator(
+                keychain: pushKeychain,
+                generationStore: pushGenerationStore,
+                managementRequest: managementRequest,
+                accountProvider: accountProvider,
+                installationMarker: pushInstallationMarker,
+                notificationCenter: pushNotificationCenter,
+                onTap: onTap,
+                onTapRecovery: onTapRecovery,
+                onDeviceRequestTap: onDeviceRequestTap,
+                deviceRequestsEnabled: deviceChannelEnabled
+            )
+        case let (register?, nil):
+            return NativePushCoordinator(
+                keychain: pushKeychain,
+                generationStore: pushGenerationStore,
+                managementRequest: managementRequest,
+                accountProvider: accountProvider,
+                registerForRemoteNotifications: register,
+                installationMarker: pushInstallationMarker,
+                notificationCenter: pushNotificationCenter,
+                onTap: onTap,
+                onTapRecovery: onTapRecovery,
+                onDeviceRequestTap: onDeviceRequestTap,
+                deviceRequestsEnabled: deviceChannelEnabled
+            )
+        case let (nil, status?):
+            return NativePushCoordinator(
+                keychain: pushKeychain,
+                generationStore: pushGenerationStore,
+                managementRequest: managementRequest,
+                accountProvider: accountProvider,
+                notificationAuthorizationStatus: status,
+                installationMarker: pushInstallationMarker,
+                notificationCenter: pushNotificationCenter,
+                onTap: onTap,
+                onTapRecovery: onTapRecovery,
+                onDeviceRequestTap: onDeviceRequestTap,
+                deviceRequestsEnabled: deviceChannelEnabled
+            )
+        case let (register?, status?):
+            return NativePushCoordinator(
+                keychain: pushKeychain,
+                generationStore: pushGenerationStore,
+                managementRequest: managementRequest,
+                accountProvider: accountProvider,
+                registerForRemoteNotifications: register,
+                notificationAuthorizationStatus: status,
+                installationMarker: pushInstallationMarker,
+                notificationCenter: pushNotificationCenter,
+                onTap: onTap,
+                onTapRecovery: onTapRecovery,
+                onDeviceRequestTap: onDeviceRequestTap,
+                deviceRequestsEnabled: deviceChannelEnabled
+            )
+        }
+    }
 
     private lazy var directPathController: DirectPathController? =
         directTransport.map { transport in
@@ -904,6 +961,8 @@ final class AppModel: ObservableObject {
         pushInstallationMarker: PushInstallationMarkerStoring =
             UserDefaultsPushInstallationMarkerStore(),
         pushNotificationCenter: PushNotificationCentering? = nil,
+        pushRegisterForRemoteNotifications: NativePushCoordinator.RemoteRegistration? = nil,
+        pushNotificationAuthorizationStatus: NativePushCoordinator.NotificationAuthorizationStatus? = nil,
         pushOpenedNow: @escaping () -> Date = Date.init,
         pushOpenedLifetime: TimeInterval = 120,
         systemSchedulePlatform: SystemSchedulePlatforming? = nil,
@@ -949,6 +1008,8 @@ final class AppModel: ObservableObject {
         self.pushGenerationStore = pushGenerationStore
         self.pushInstallationMarker = pushInstallationMarker
         self.pushNotificationCenter = pushNotificationCenter
+        self.pushRegisterForRemoteNotifications = pushRegisterForRemoteNotifications
+        self.pushNotificationAuthorizationStatus = pushNotificationAuthorizationStatus
         self.pushOpenedNow = pushOpenedNow
         self.pushOpenedLifetime = pushOpenedLifetime
         self.systemScheduleNow = systemScheduleNow
