@@ -321,9 +321,6 @@
     "src/components/ui/vault-secret-form.tsx": {
       "react-hooks/set-state-in-effect": 4
     },
-    "src/components/ui/vault-settings-dialog.tsx": {
-      "react-hooks/set-state-in-effect": 1
-    },
     "src/components/visual/BrandLogo.tsx": {
       "avibe/localized-user-text": 1
     },

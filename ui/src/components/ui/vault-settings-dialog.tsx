@@ -118,14 +118,18 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   }, []);
 
   const cancelStagedRotation = useCallback(
-    (rotationId: string | null | undefined) => {
-      if (!rotationId) return;
-      void api
-        .cancelVaultPasskeyChange({ rotation_id: rotationId })
-        .then((res) => {
-          if (openRef.current && res?.ok && res.passkey) setPasskey(res.passkey);
-        })
-        .catch(() => {});
+    async (rotationId: string | null | undefined): Promise<boolean> => {
+      if (!rotationId) return false;
+      try {
+        const res = await api.cancelVaultPasskeyChange({ rotation_id: rotationId });
+        if (res?.ok) {
+          if (openRef.current && res.passkey) setPasskey(res.passkey);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
     },
     [api, openRef],
   );
@@ -160,7 +164,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     if (!open) {
       const pendingVerifyId = verifyStagedIdRef.current;
       verifyStagedIdRef.current = null;
-      if (pendingVerifyId) cancelStagedRotation(pendingVerifyId);
+      if (pendingVerifyId) void cancelStagedRotation(pendingVerifyId);
       setView('settings');
       setRowNote(null);
       setResetError(null);
@@ -312,7 +316,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       // top-level sandbox authorization window inside this click's user activation.
       const outcome = await runPasskeyChangeStep1({ api });
       if (!openRef.current) {
-        if (outcome.ok) cancelStagedRotation(outcome.staged.rotationId);
+        if (outcome.ok) void cancelStagedRotation(outcome.staged.rotationId);
         return;
       }
       if (outcome.ok) {
@@ -347,16 +351,23 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     }
   };
 
-  const onCancelPasskeyChangeVerify = () => {
+  const onCancelPasskeyChangeVerify = async () => {
     if (changing) return;
     const current = stagedChange;
     verifyStagedIdRef.current = null;
-    setStagedChange(null);
-    setConfirmUncertain(false);
-    setChangeError(null);
-    setRowNote('interrupted-created');
-    setView('settings');
-    if (current) cancelStagedRotation(current.rotationId);
+    setChanging(true);
+    try {
+      const fenced = current ? await cancelStagedRotation(current.rotationId) : false;
+      if (!openRef.current) return;
+      setStagedChange(null);
+      setConfirmUncertain(false);
+      setChangeError(null);
+      // Only advise removing the unused replacement passkey when `/cancel` confirmed the slot is gone.
+      setRowNote(fenced ? 'interrupted-created' : 'interrupted');
+      setView('settings');
+    } finally {
+      if (mountedRef.current) setChanging(false);
+    }
   };
 
   const onVerifyPasskeyChangeStep2 = async () => {
@@ -420,7 +431,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       }
       if (outcome.reason === 'popup_blocked') {
         if (!openRef.current) {
-          cancelStagedRotation(active.rotationId);
+          void cancelStagedRotation(active.rotationId);
           return;
         }
         verifyStagedIdRef.current = active.rotationId;
@@ -431,7 +442,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       // Terminal non-uncertain Step 2 failure (Tap 3 cancelled, proof mismatch, authz_invalid,
       // expired, etc.): clear the server staged slot immediately with scoped rotation_id so
       // Standard->Protected conversion and Passkey Reset are not blocked for 5 minutes.
-      cancelStagedRotation(active.rotationId);
+      const fenced = await cancelStagedRotation(active.rotationId);
       if (!openRef.current) return;
       setStagedChange(null);
       setConfirmUncertain(false);
@@ -439,7 +450,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       if (outcome.reason !== 'cancelled') {
         setError(passkeyChangeFailureMessage(t, outcome));
       }
-      setRowNote('interrupted-created');
+      setRowNote(fenced ? 'interrupted-created' : 'interrupted');
       setView('settings');
       void refreshSettingsSilently();
     } finally {
@@ -494,18 +505,16 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     if (!nextOpen && verifyStagedIdRef.current) {
       const id = verifyStagedIdRef.current;
       verifyStagedIdRef.current = null;
-      cancelStagedRotation(id);
+      void cancelStagedRotation(id);
     }
     onOpenChange(nextOpen);
   };
 
+  // Never derive unused-passkey deletion advice (`interrupted-created`) from an un-fenced server
+  // `staged_change_state`: another tab may still be completing Step 2, or an uncertain commit may
+  // still be resolving. Only local fenced exits set `interrupted-created`.
   const effectiveRowNote: VaultPasskeyRowNote =
-    rowNote
-    ?? (passkey?.staged_change_state === 'staged'
-      ? 'interrupted-created'
-      : passkey?.staged_change_state === 'pending' || passkey?.staged_change_state === 'authorized'
-        ? 'interrupted'
-        : null);
+    rowNote ?? (passkey?.staged_change_state ? 'interrupted' : null);
 
   return (
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
@@ -547,7 +556,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
           <VaultPasskeyChangeVerifyView
             busy={changing}
             error={changeError}
-            onCancel={onCancelPasskeyChangeVerify}
+            onCancel={() => void onCancelPasskeyChangeVerify()}
             onVerify={() => void onVerifyPasskeyChangeStep2()}
           />
         ) : view === 'change-confirming' ? (

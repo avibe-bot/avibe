@@ -492,6 +492,9 @@ export async function runPasskeyChangeStep2(
     authWindow.close();
   }
 
+  const isDefiniteCommitRefusal = (code: string | undefined): code is string =>
+    Boolean(code && code !== 'state_changed' && SERVER_REASONS[code]);
+
   try {
     const committed = await deps.api.commitVaultPasskeyChange({
       rotation_id: staged.rotationId,
@@ -507,18 +510,18 @@ export async function runPasskeyChangeStep2(
         passkey: committed.passkey,
       };
     }
-    if (committed?.code && committed.code !== 'state_changed') {
+    if (isDefiniteCommitRefusal(committed?.code)) {
       return { ok: false, ...classifyServerFailure(committed.code, committed.message) };
     }
-    // `state_changed` (e.g. duplicate commit after cutover) or ambiguous non-JSON response:
-    // fall through to fenced reconciliation below.
+    // `state_changed` (e.g. duplicate commit after cutover), an unrecognized intermediate error
+    // code, or an ambiguous non-JSON response: fall through to fenced reconciliation below.
   } catch (error) {
     const code = errorCode(error);
-    if (code && code !== 'state_changed' && SERVER_REASONS[code]) {
+    if (isDefiniteCommitRefusal(code)) {
       return { ok: false, ...classifyServerFailure(code, errorText(error)) };
     }
-    // Network / transport / timeout error or `state_changed` thrown after /commit was sent:
-    // fall through to fenced reconciliation below.
+    // Network / transport / timeout error, `state_changed`, or unrecognized code thrown after
+    // /commit was sent: fall through to fenced reconciliation below.
   }
 
   callbacks.onConfirming?.();

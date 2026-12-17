@@ -100,6 +100,23 @@ const shippedDialog = (content: React.ReactNode) => (
     </DialogContent>
   </Dialog>
 );
+const shippedSettingsWithNote = (rowNote: 'changed' | 'interrupted-created') =>
+  shippedDialog(
+    <VaultPasskeySettingsView
+      loading={false}
+      saving={false}
+      unlockWindow="600"
+      strict={false}
+      passkey={PASSKEY_PROTECTED}
+      rowNote={rowNote}
+      error={null}
+      onUnlockWindowChange={noop}
+      onStrictChange={noop}
+      onStartChange={noop}
+      onStartReset={noop}
+      onOpenLost={noop}
+    />,
+  );
 
 const D = { width: 1192, height: 820 };
 const P = { width: 390, height: 844 };
@@ -216,24 +233,7 @@ const designFrames: FrameSpec[] = frames([
   {
     ...shippedBase, ...D, name: 'change-done', title: '更换通行密钥 · 完成：回到设置',
     fixtures: passkeyFixtures(PASSKEY_PROTECTED),
-    render: desk(
-      shippedDialog(
-        <VaultPasskeySettingsView
-          loading={false}
-          saving={false}
-          unlockWindow="600"
-          strict={false}
-          passkey={PASSKEY_PROTECTED}
-          rowNote="changed"
-          error={null}
-          onUnlockWindowChange={noop}
-          onStrictChange={noop}
-          onStartChange={noop}
-          onStartReset={noop}
-          onOpenLost={noop}
-        />,
-      ),
-    ),
+    render: desk(shippedSettingsWithNote('changed')),
   },
   {
     ...shippedBase, ...D, name: 'change-left-early', title: '更换通行密钥 · 创建新的之前离开：旧的照常能用',
@@ -242,8 +242,8 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     ...shippedBase, ...D, name: 'change-left-after-create', title: '更换通行密钥 · 创建新的之后、试开之前离开：旧的照常能用',
-    fixtures: passkeyFixtures({ ...PASSKEY_PROTECTED, staged_change_state: 'staged' }),
-    render: desk(shippedSettings()),
+    fixtures: passkeyFixtures(PASSKEY_PROTECTED),
+    render: desk(shippedSettingsWithNote('interrupted-created')),
   },
   // 4. Lost (shipped)
   {
@@ -299,8 +299,8 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     ...shippedBase, ...P, name: 'phone-change-left-after-create', title: '手机 · 试开之前离开',
-    fixtures: passkeyFixtures({ ...PASSKEY_PROTECTED, staged_change_state: 'staged' }),
-    render: phone(shippedSettings()),
+    fixtures: passkeyFixtures(PASSKEY_PROTECTED),
+    render: phone(shippedSettingsWithNote('interrupted-created')),
   },
   {
     ...shippedBase, ...P, name: 'phone-lost-protected', title: '手机 · 通行密钥丢了 · 有保护档条目',

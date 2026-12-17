@@ -312,25 +312,18 @@ describe('VaultSettingsDialog passkey section states', () => {
     expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink })).toBeTruthy();
   });
 
-  it('renders interrupted-created note when server reports live staged_change_state=staged', async () => {
-    api.getVaultSettings.mockResolvedValue(
-      settingsResponse({ ...PASSKEY_PROTECTED, staged_change_state: 'staged' }),
-    );
-    await renderDialog('zh');
+  it.each(['pending', 'authorized', 'staged'] as const)(
+    'renders neutral interrupted note ONLY (never unused-passkey deletion advice) when server reports staged_change_state=%s',
+    async (stagedState) => {
+      api.getVaultSettings.mockResolvedValue(
+        settingsResponse({ ...PASSKEY_PROTECTED, staged_change_state: stagedState }),
+      );
+      await renderDialog('zh');
 
-    expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
-  });
-
-  it('renders interrupted note (without second line) when server reports staged_change_state=pending', async () => {
-    api.getVaultSettings.mockResolvedValue(
-      settingsResponse({ ...PASSKEY_PROTECTED, staged_change_state: 'pending' }),
-    );
-    await renderDialog('zh');
-
-    expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
-  });
+      expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
+      expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    },
+  );
 
   it('omits passkey section gracefully when an older server omits the passkey field', async () => {
     api.getVaultSettings.mockResolvedValue(settingsResponse(undefined));
@@ -411,7 +404,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
   });
 
-  it('cancels Step 2 -> sends scoped rotation_id cancel and shows interrupted-created note', async () => {
+  it('cancels Step 2 -> shows interrupted-created when /cancel returns ok:true, and falls back to interrupted (no delete advice) when /cancel fails', async () => {
     api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
     runPasskeyChangeStep1.mockResolvedValue({ ok: true, staged: STAGED_PAYLOAD });
 
@@ -427,6 +420,19 @@ describe('VaultSettingsDialog passkey change flow', () => {
     });
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
     expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+
+    // Now simulate /cancel failing: MUST fall back to neutral `interrupted` without delete advice.
+    cleanup();
+    api.cancelVaultPasskeyChange.mockReset().mockRejectedValueOnce(new Error('network down'));
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: '更换' }));
+    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    expect(await screen.findByText('新通行密钥已创建。')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+
+    expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
+    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
   });
 
   it('handles uncertain unchanged commit -> returns to Settings with interrupted-created note', async () => {

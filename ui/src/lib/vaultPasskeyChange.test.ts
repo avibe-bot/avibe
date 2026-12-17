@@ -642,6 +642,50 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
     });
   });
 
+  it('routes unrecognized non-ok /commit error codes through fenced reconciliation instead of treating them as definite refusal', async () => {
+    const api = makeApi();
+    const sandbox2 = makeSandbox();
+    const onConfirming = vi.fn();
+
+    vi.mocked(sandbox2.verifyReplacementPasskey).mockResolvedValue({
+      rotationId: VERIFY_CONTEXT.rotationId,
+      challengeId: VERIFY_CONTEXT.challengeId,
+      assertion: ASSERTION,
+      tag2: TAG2,
+    });
+    vi.mocked(api.commitVaultPasskeyChange).mockResolvedValue({
+      ok: false,
+      code: 'upstream_gateway_timeout',
+    });
+    vi.mocked(api.cancelVaultPasskeyChange).mockResolvedValue({ ok: true, cancelled: false, passkey: PASSKEY_AFTER });
+    vi.mocked(api.getVaultVmk).mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    vi.mocked(api.getVaultSettings).mockResolvedValue({
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
+      policy: { windowSeconds: 600, strictApprovals: false, parentValueSealAllowed: true },
+      passkey: PASSKEY_AFTER,
+    });
+
+    const outcome = await runPasskeyChangeStep2(
+      {
+        api,
+        getSandbox: async () => sandbox2,
+        openAuthWindow: () => ({ id: 'win-2', close: vi.fn() }),
+      },
+      STAGED,
+      { onConfirming },
+    );
+
+    expect(onConfirming).toHaveBeenCalledOnce();
+    expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: STAGED.rotationId });
+    expect(outcome).toEqual({
+      ok: true,
+      changed: true,
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
+    });
+  });
+
   it('does not enter confirming on definitive server rejection (proof_mismatch)', async () => {
     const api = makeApi();
     const sandbox2 = makeSandbox();
