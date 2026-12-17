@@ -2,12 +2,13 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Building2, Check, Globe, Hand, Lock, Undo2, UserRound, TriangleAlert, ChevronDown } from 'lucide-react';
 import logo from '@/assets/logo.png';
+import { BrowserKeyConfirmationActions } from '@/components/BrowserKeyConfirmationActions';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { encryptedFixture, fixtureOrigin } from '../../config';
-import type { InstanceRow, Offer, PopupCommand, Snapshot, Tab } from '../../lib/popup-state';
+import { needsReconnectHeading, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from '../../lib/popup-state';
 import { popupLanguage, t } from './copy';
 import './style.css';
 
@@ -133,7 +134,8 @@ function Popup() {
   const canOffer = state?.tab !== undefined && windowId !== undefined;
   const setup = state?.account && !state.confirmedSetup && rows.length > 0;
   const idle = !setup && !live && offers.length === 0 && !state?.ended;
-  const showResult = idle && connectionResult;
+  const reconnectHeading = needsReconnectHeading(state);
+  const showResult = idle && connectionResult && !reconnectHeading;
   const connected = rows.filter((row) => row.status === 'connected').length;
   const failed = rows.filter((row) => row.status === 'identity-failed').length;
   const action = (row: InstanceRow) => {
@@ -192,7 +194,8 @@ function Popup() {
       {state?.account && !switching && <>
         {setup && <Title sub={t('consent')}>{t('setup')}</Title>}
         {showResult && <Title>{t(failed ? 'connectionResultPartial' : 'connectionResult', { connected, failed })}</Title>}
-        {idle && !connectionResult && <Title sub={connected ? t('requestWait') : t('noInstanceHelp')}>
+        {reconnectHeading && <Title>{t('reconnectConfirmationTitle')}</Title>}
+        {idle && !connectionResult && !reconnectHeading && <Title sub={connected ? t('requestWait') : t('noInstanceHelp')}>
           {connected ? t('noRequest') : t('noInstance')}
         </Title>}
         {state.ended && !live && <div className="flex flex-col items-center gap-2 text-center">
@@ -242,17 +245,13 @@ function Popup() {
               }),
             } : undefined} action={!setup || row.status === 'key-changed' ? action(row) : undefined} />
               {row.status === 'key-changed' && row.confirmation && keyReview === row.confirmation &&
-                <div className="flex flex-col gap-2.5 px-3 pb-3">
-                  <Note>{t('instanceKeyChangeHelp')}</Note>
-                  <div className="flex gap-2">
-                    <Button size="sm" variant="brand" disabled={busy} onClick={() =>
-                      void act({ type: 'confirm-key', instanceId: row.id, confirmation: keyReview })}>{t('confirmInstanceKey')}</Button>
-                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
-                      setKeyReview(undefined);
-                      void act({ type: 'decline-key', instanceId: row.id, confirmation: keyReview });
-                    }}>{t('notNow')}</Button>
-                  </div>
-                </div>}
+                <BrowserKeyConfirmationActions
+                  explanation={t('instanceKeyChangeHelp')} confirmLabel={t('confirmInstanceKey')} declineLabel={t('notNow')} busy={busy}
+                  onConfirm={() => void act({ type: 'confirm-key', instanceId: row.id, confirmation: keyReview })}
+                  onDecline={() => {
+                    setKeyReview(undefined);
+                    void act({ type: 'decline-key', instanceId: row.id, confirmation: keyReview });
+                  }} />}
             </div>)}
           </div>
         </div> : <p className="text-xs text-muted">{t('noDirectory')}</p>}

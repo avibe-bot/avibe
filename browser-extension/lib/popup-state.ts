@@ -58,6 +58,12 @@ export type PopupCommand =
 
 export const isPending = (offer: Offer, now: number) => offer.expiresAt > now;
 
+export function needsReconnectHeading(state?: Snapshot): boolean {
+  if (!state?.account || !state.confirmedSetup || state.active || state.offers.length || state.ended) return false;
+  return state.instances.some((row) => row.status === 'key-changed') &&
+    !state.instances.some((row) => row.status === 'connected');
+}
+
 export function sameOffer(a: Offer, b: Offer) {
   return a.requestId === b.requestId && a.target === b.target && a.instanceId === b.instanceId && a.instanceName === b.instanceName &&
     a.origin === b.origin && a.expiresAt === b.expiresAt && a.agentName === b.agentName && a.chatTitle === b.chatTitle;
