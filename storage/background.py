@@ -3895,12 +3895,11 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 .where(_UNSETTLED_TYPE == "watch")
                 # A retrying notice informs; it is not a follow-up the next cycle waits on.
                 .where(_not_a_retrying_notice())
-                .where(
-                    agent_runs.c.status.in_(
-                        _status_query_values("queued")
-                        + _status_query_values("running")
-                    )
-                )
+                # With very few definitions, ANALYZE otherwise prices the
+                # live-status seek like the whole terminal history.
+                .where(func.unlikely(agent_runs.c.status.in_(
+                    _status_query_values("queued") + _status_query_values("running")
+                )))
                 .order_by(*_UNSETTLED_ORDER)
                 .limit(1)
             ).mappings().first()

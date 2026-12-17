@@ -203,8 +203,9 @@ def test_periodic_reads_seek_candidates(tmp_path, sqlite_db_factory, legacy, ana
     path = tmp_path / "plans.sqlite"
     sqlite_db_factory(path)
     store = background.SQLiteBackgroundTaskStore(path, track_changes=False)
-    # Exercise both small and cleanup-sized ownership batches.
-    sessions = (*_SESSIONS, *(f"idle-{i}" for i in range(497))) if legacy else _SESSIONS
+    # Exercise both a small batch and a full cleanup chunk.
+    # test_snapshot_many_respects_legacy_sqlite_bind_limit covers larger batches.
+    sessions = (*_SESSIONS, *(f"idle-{i}" for i in range(197))) if legacy else _SESSIONS
     queries = _capture(store, sessions)
     with store.engine.connect() as conn:
         if legacy:
@@ -227,7 +228,7 @@ def test_periodic_reads_seek_candidates(tmp_path, sqlite_db_factory, legacy, ana
             assert plan.index(status) < plan.index("sqlite_autoindex_message_deliveries_1 (id=?)") < plan.index(
                 "sqlite_autoindex_session_turns_1 (id=?)")
         if name in {"startup", "scoped"}:
-            assert "ix_agent_runs_owed_notice (<expr>=?)" in plan, plan
+            assert "ix_agent_runs_owed_notice (<expr>>? AND <expr><?)" in plan, plan
             assert re.search(r"(ix_message_deliveries_turn|uq_message_deliveries_turn_position) \(turn_id=\?\)", plan), plan
             assert "uq_agent_runs_delivery (delivery_id=?)" in plan, plan
         if name in {"watch", "before", "capped"}:
@@ -244,3 +245,61 @@ def test_periodic_reads_seek_candidates(tmp_path, sqlite_db_factory, legacy, ana
         assert f"ix_session_turns_recovery_owner (backend=? AND state{op}?)" in plans["turn"]
     assert "uq_session_turns_live_session (session_id=?)" in plans["turn"]
     assert "uq_session_turns_waiting_successor (session_id=?)" in plans["turn"]
+
+
+def test_startup_pre_335_omits_materialization_hint(tmp_path, sqlite_db_factory, monkeypatch):
+    store = background.SQLiteBackgroundTaskStore(sqlite_db_factory(tmp_path / "older.sqlite"), track_changes=False)
+    _capture(store)
+    with store.engine.connect() as conn:
+        _seed(conn, 5724)
+        statements = []
+        event.listen(conn, "before_cursor_execute", lambda _, cursor, sql, params, *args: statements.append((sql, params)))
+        owners = []
+        for version in ((3, 34, 1), (3, 35, 0)):
+            monkeypatch.setattr(conn.dialect, "server_version_info", version)
+            owners.append(deliveries.recoverable_terminal_turn_agent_run_owners(conn))
+        (old, params), (new, _) = statements
+        assert "MATERIALIZED" not in old and new.count("AS MATERIALIZED") == 2
+        assert owners[0] and owners[0] == owners[1]
+        plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + old, params))
+        assert "ix_agent_runs_status_created (status=?)" in plan and "ix_agent_runs_owed_notice" in plan, plan
+        assert not re.search(r"SCAN (agent_runs|message_deliveries|session_turns|d|t)\b", plan), plan
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("definitions,statuses", [(1, 1), (1, 2), (1, 3), (2, 3), (5, 3)])
+def test_analyzed_terminal_history_with_no_owed_notices(tmp_path, sqlite_db_factory, legacy, definitions, statuses):
+    """Average cardinality is worst when every notice key is NULL and few definitions own all history."""
+    store = background.SQLiteBackgroundTaskStore(sqlite_db_factory(tmp_path / "skew.sqlite"), track_changes=False)
+    queries = _capture(store)
+    with store.engine.connect() as conn:
+        if legacy:
+            conn.exec_driver_sql("CREATE INDEX ix_background_runs_status ON agent_runs (status)")
+        _seed(conn, 5724)
+        conn.exec_driver_sql("""UPDATE agent_runs SET metadata_json='{}',
+            definition_id=CASE WHEN rowid % ? = 0 THEN 'watch' ELSE 'def' || (rowid % ?) END,
+            status=CASE rowid % ? WHEN 0 THEN 'succeeded' WHEN 1 THEN 'failed' ELSE 'canceled' END""",
+            (definitions, definitions, statuses))
+        for phase in ("before", "no notices", "pending"):
+            if phase == "pending":
+                for i, value in enumerate((None, "delivered", "pending", 1, True, [], {}), start=80):
+                    conn.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id=?",
+                                         (json.dumps({"owed_failure_notice": {"state": value}}), f"r{i:04}"))
+                conn.exec_driver_sql("UPDATE agent_runs SET metadata_json='malformed' WHERE id='r0090'")
+            if phase != "before":
+                conn.exec_driver_sql("ANALYZE")
+            for key in ("startup", "watch", "before", "capped"):
+                sql, params = queries[key]
+                plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
+                assert "SCAN agent_runs" not in plan, (phase, plan)
+                if key == "startup":
+                    assert "ix_agent_runs_owed_notice (<expr>>? AND <expr><?)" in plan, plan
+                    rows = conn.exec_driver_sql(sql, params).all()
+                    assert rows == conn.exec_driver_sql(_legacy()[key]).all()
+                    assert [row.run_id for row in rows] == (["r0082"] if phase == "pending" else [])
+                elif definitions == statuses == 1:
+                    # SQLite 3.45 can seek status alone when every row belongs
+                    # to the same definition. This still visits zero settled rows.
+                    assert re.search(r"SEARCH agent_runs USING INDEX \w+ \((?:definition_id=\? AND )?status=\?\)", plan), plan
+                else:
+                    assert "ix_agent_runs_definition_status (definition_id=? AND status=?)" in plan, plan

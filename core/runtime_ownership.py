@@ -91,6 +91,16 @@ def _owner_keys(column, live, terminal):
     return select(value).where(or_(value.in_(live), value.not_in((*live, *terminal))))
 
 
+# A Turn query binds each id three times. Leave room for the fixed terms
+# under SQLite's legacy 999-variable limit. All batches share one BEGIN.
+_OWNERSHIP_BATCH_SIZE = 200
+
+
+def _batches(values):
+    for start in range(0, len(values), _OWNERSHIP_BATCH_SIZE):
+        yield values[start:start + _OWNERSHIP_BATCH_SIZE]
+
+
 def _ownership_deliveries(session_ids):
     state = message_deliveries.c.state
     keys = _owner_keys(state, _NONTERMINAL_DELIVERY_STATES, _TERMINAL_DELIVERY_STATES)
@@ -433,40 +443,27 @@ class RuntimeOwnershipProvider:
             # explicitly is the ownership boundary: every following SELECT sees
             # the same WAL generation until this connection is rolled back.
             connection.exec_driver_sql("BEGIN")
-            session_filters = []
+            session_filters = [agent_sessions.c.id.in_(ids) for ids in _batches(sorted(all_binding_ids))]
             if any(target.include_all_backend_sessions for target in targets):
                 session_filters.append(agent_sessions.c.agent_backend == backend)
-            if all_binding_ids:
-                session_filters.append(agent_sessions.c.id.in_(all_binding_ids))
-            durable_workdirs = {
-                target.durable_session_workdir
-                for target in targets
-                if target.durable_session_workdir is not None
-            }
-            if durable_workdirs and not any(
-                target.include_all_backend_sessions for target in targets
-            ):
-                session_filters.append(
-                    and_(
-                        agent_sessions.c.agent_backend == backend,
-                        agent_sessions.c.workdir.in_(durable_workdirs),
-                    )
+            else:
+                durable_workdirs = sorted({
+                    target.durable_session_workdir
+                    for target in targets
+                    if target.durable_session_workdir is not None
+                })
+                session_filters.extend(
+                    and_(agent_sessions.c.agent_backend == backend, agent_sessions.c.workdir.in_(paths))
+                    for paths in _batches(durable_workdirs)
                 )
-            all_session_rows = (
-                [
-                    dict(row)
-                    for row in connection.execute(
-                        select(agent_sessions)
-                        .where(or_(*session_filters))
-                        .order_by(agent_sessions.c.id)
-                    ).mappings()
-                ]
-                if session_filters
-                else []
-            )
+            # Binding and workdir/backend matches can overlap. Restore the
+            # original OR query's unique rows and global id order.
             all_session_by_id = {
-                str(row["id"]): row for row in all_session_rows
+                str(row["id"]): dict(row)
+                for criterion in session_filters
+                for row in connection.execute(select(agent_sessions).where(criterion)).mappings()
             }
+            all_session_rows = [all_session_by_id[key] for key in sorted(all_session_by_id)]
             session_rows_by_target: list[list[dict[str, object]]] = []
             for target, binding_ids in zip(
                 targets,
@@ -516,22 +513,17 @@ class RuntimeOwnershipProvider:
                     }
                 )
             )
-            delivery_rows = (
-                [
-                    dict(row)
-                    for row in connection.execute(_ownership_deliveries(session_ids)).mappings()
-                ]
-                if session_ids
-                else []
-            )
-            turn_rows = (
-                [
-                    dict(row)
-                    for row in connection.execute(_ownership_turns(session_ids)).mappings()
-                ]
-                if session_ids
-                else []
-            )
+            # Sorted, disjoint chunks preserve the leading session_id order.
+            delivery_rows = [
+                dict(row)
+                for ids in _batches(session_ids)
+                for row in connection.execute(_ownership_deliveries(ids)).mappings()
+            ]
+            turn_rows = [
+                dict(row)
+                for ids in _batches(session_ids)
+                for row in connection.execute(_ownership_turns(ids)).mappings()
+            ]
             activity_rows = [
                 dict(row)
                 for row in connection.execute(
@@ -614,18 +606,13 @@ class RuntimeOwnershipProvider:
                     }
                 )
             )
-            represented_delivery_ids = (
-                {
-                    str(value)
-                    for value in connection.execute(
-                        select(message_deliveries.c.id).where(
-                            message_deliveries.c.id.in_(represented_ids)
-                        )
-                    ).scalars()
-                }
-                if represented_ids
-                else set()
-            )
+            represented_delivery_ids = {
+                str(value)
+                for ids in _batches(represented_ids)
+                for value in connection.execute(
+                    select(message_deliveries.c.id).where(message_deliveries.c.id.in_(ids))
+                ).scalars()
+            }
         finally:
             if connection.in_transaction():
                 connection.rollback()

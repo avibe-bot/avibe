@@ -574,6 +574,60 @@ def _target(
     )
 
 
+@pytest.mark.parametrize("count", [500, 1001])
+def test_snapshot_many_respects_legacy_sqlite_bind_limit(tmp_path, monkeypatch, count):
+    """HFR-130: large batches must not turn every ownership result into provider_failure."""
+    engine = _engine(tmp_path)
+    keys = [f"s{i:04}" for i in range(count)]
+    targets = tuple(
+        _target(session_id=key, anchor=key, workdir=key, durable_session_workdir=key)
+        for key in reversed(keys)
+    )
+    with engine.begin() as conn:
+        # Overlap explicit bindings with workdir matches. Each Run is already
+        # represented by a Delivery, including those in the final short chunk.
+        conn.execute(agent_sessions.insert(), [
+            dict(id=k, agent_backend="codex", agent_variant="codex", session_anchor=k, workdir=k,
+                 native_session_id="", status="active", agent_status="idle", metadata_json="{}",
+                 created_at=NOW, updated_at=NOW, last_active_at=NOW) for k in keys
+        ])
+        conn.execute(delivery_store.message_deliveries.insert(), [
+            dict(id=k, session_id=k, priority="p3", state="queued", snapshot_sha256="", dispatch_sha256="",
+                 submitted_at=NOW, updated_at=NOW) for k in keys
+        ])
+        conn.execute(agent_runs.insert(), [
+            dict(id=k, session_id=k, agent_backend="codex", run_type="scheduled", status="running",
+                 delivery_id=k, created_at=NOW, updated_at=NOW, metadata_json="{}") for k in keys
+        ])
+        delivery_store.insert_turn(conn, turn_id="last", session_id=keys[-1], initial_delivery_id=keys[-1],
+                                   state="starting", backend="codex")
+
+    provider = RuntimeOwnershipProvider(engine)
+    with monkeypatch.context() as patch:
+        patch.setattr("core.runtime_ownership._OWNERSHIP_BATCH_SIZE", count)
+        reference = provider.snapshot_many(targets)
+
+    @event.listens_for(engine, "checkout")
+    def cap(raw, *_):
+        if hasattr(raw, "setlimit"):  # Python 3.11+
+            raw.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            assert raw.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == 999
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def check_parameters(_conn, _cursor, _sql, params, *_):
+        assert len(params) <= 999
+
+    try:
+        actual = provider.snapshot_many(targets)
+        assert actual == reference
+        assert all(s.disposition != SessionRuntimeDisposition.UNKNOWN for s in actual)
+        assert [s.sessions[0].delivery_ids for s in actual] == [(k,) for k in reversed(keys)]
+        assert all(len(s.sessions) == 1 and not s.sessions[0].fallback_run_ids for s in actual)
+        assert actual[0].sessions[0].turn_ids == ("last",)
+    finally:
+        engine.dispose()
+
+
 def test_snapshot_many_reads_backend_owner_tables_once(tmp_path: Path) -> None:
     engine = _engine(tmp_path, "ownership-batch.sqlite")
     with engine.begin() as conn:

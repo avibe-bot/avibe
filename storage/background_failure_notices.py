@@ -2022,11 +2022,9 @@ class _BackgroundFailureNoticeMixin:
                     bg._UNSETTLED_TYPE != bg._WATCH_RUNTIME_RUN_TYPE,
                 )
             )
-            .where(
-                agent_runs.c.status.in_(
-                    bg._status_query_values("queued") + bg._status_query_values("running")
-                )
-            )
+            .where(func.unlikely(agent_runs.c.status.in_(
+                bg._status_query_values("queued") + bg._status_query_values("running")
+            )))
             .where(position < here)
             .order_by(*bg._UNSETTLED_ORDER)
             .limit(1)

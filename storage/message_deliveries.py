@@ -3378,6 +3378,9 @@ def recoverable_terminal_turn_agent_run_owners(
     """
 
     from storage.background import NOTICE_PENDING, OWED_NOTICE_STATE_SQL, RUN_STATUS_ALIASES
+    from storage.messages_service import _supports_materialized_cte
+
+    materialized = "MATERIALIZED" if _supports_materialized_cte(conn) else ""
 
     live_statuses = sorted(
         {"queued", "running"}
@@ -3386,12 +3389,14 @@ def recoverable_terminal_turn_agent_run_owners(
     # Neither accepted Delivery lookup should drive this join. Deduplicate
     # Turns before expanding back to all participants (even settled siblings).
     # Unary + keeps the state-only index out of both lookup decisions.
+    # Equal range bounds are an equality, but avoid ANALYZE pricing the
+    # pending seek like the dominant NULL key when no notices are owed.
     query = text(f"""
-        WITH candidate_deliveries AS MATERIALIZED (
+        WITH candidate_deliveries AS {materialized} (
             SELECT delivery_id FROM agent_runs WHERE unlikely(status IN :live)
             UNION ALL
-            SELECT delivery_id FROM agent_runs WHERE unlikely(({OWED_NOTICE_STATE_SQL}) = :pending)
-        ), recoverable_turns AS MATERIALIZED (
+            SELECT delivery_id FROM agent_runs WHERE ({OWED_NOTICE_STATE_SQL}) BETWEEN :pending AND :pending
+        ), recoverable_turns AS {materialized} (
             SELECT DISTINCT d.turn_id
             FROM candidate_deliveries
             CROSS JOIN message_deliveries d ON d.id = candidate_deliveries.delivery_id
