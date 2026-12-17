@@ -229,6 +229,7 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
   onTableGroupChange,
   onToggleSort,
   onExportCsv,
+  exportError,
 }: {
   sortedRows: readonly UsageTableRowData[];
   tableTotal: UsageCounters;
@@ -246,6 +247,7 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
   onTableGroupChange: (group: 'model' | 'source') => void;
   onToggleSort: () => void;
   onExportCsv: () => void;
+  exportError?: string | null;
 }) {
   const translation = useTranslation();
   const t = translation.t as unknown as UsageTranslate;
@@ -287,6 +289,7 @@ export const UsageModelBreakdownSection = React.memo(function UsageModelBreakdow
           </Button>
         </div>
       </div>
+      {exportError && <p role="alert" className="px-3 text-sm text-destructive-ink">{exportError}</p>}
       <div className="model-hub-usage-table-scroll">
         <table>
           <thead>

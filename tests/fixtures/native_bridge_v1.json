@@ -18,6 +18,20 @@
     "request": { "method": "fixture.unsupported", "params": { "label": "未提供" } },
     "errorCode": "unsupported"
   },
+  "generatedDocument": {
+    "capability": { "documentSave": 1 },
+    "requests": [
+      { "method": "documentSave.begin", "params": {
+        "transfer": "abcdef0123456789abcdef0123456789", "filename": "用量🤖.csv", "mime": "text/csv", "size": 8
+      } },
+      { "method": "documentSave.append", "params": {
+        "transfer": "abcdef0123456789abcdef0123456789", "offset": 0, "base64": "77u/8J+klgo="
+      } },
+      { "method": "documentSave.finish", "params": { "transfer": "abcdef0123456789abcdef0123456789" } },
+      { "method": "documentSave.cancel", "params": { "transfer": "abcdef0123456789abcdef0123456789" } }
+    ],
+    "reply": { "ok": true, "result": null }
+  },
   "foreground": { "event": "app.foreground", "payload": null },
   "background": { "event": "app.background", "payload": null }
 }

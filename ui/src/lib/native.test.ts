@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Blob as NodeBlob, Buffer } from 'node:buffer';
 
 import {
   hasNativeCapability,
@@ -28,6 +29,7 @@ import {
   openNativeExternal,
   NATIVE_RECONCILE_MAX_SESSIONS,
   reconcileNativeNotifications,
+  saveNativeGeneratedDocument,
   reportNativePageReloadReason,
   reportNativeStreamReconnect,
   setNativeAccountActionAvailable,
@@ -87,6 +89,48 @@ afterEach(() => {
 });
 
 describe('native shell bridge', () => {
+  it('streams the original bytes through the late Android document bridge in bounded, ordered chunks', async () => {
+    const data = Buffer.from(`\uFEFF${'用量🤖'.repeat(2_000)}`);
+    const blob = new NodeBlob([data], { type: 'text/csv;charset=utf-8' }) as Blob;
+    const call = vi.fn(async (_method: string, _params: Record<string, unknown>) => null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { documentSave: 1 }, call, on: vi.fn() },
+    });
+    const signal = new AbortController().signal;
+    expect(saveNativeGeneratedDocument(blob, '用量.csv', signal)).toBeNull();
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    await expect(saveNativeGeneratedDocument(blob, '用量.csv', signal)).resolves.toBe('picker_opened');
+    const calls = call.mock.calls;
+    const transfer = calls[0]![1].transfer;
+    expect(calls[0]).toEqual(['documentSave.begin', { transfer, filename: '用量.csv', mime: 'text/csv', size: data.length }]);
+    const chunks = calls.slice(1, -1).map(([method, params], index) => {
+      expect(method).toBe('documentSave.append');
+      expect(params).toMatchObject({ transfer, offset: index * 9_000 });
+      expect(JSON.stringify({ id: '1', method, params, document: 'a'.repeat(36) }).length).toBeLessThan(16_384);
+      return Buffer.from(params.base64 as string, 'base64');
+    });
+    expect(Buffer.concat(chunks)).toEqual(data);
+    expect(calls.at(-1)).toEqual(['documentSave.finish', { transfer }]);
+  });
+
+  it('rejects oversize before bridge calls and abandons a transfer when its caller leaves', async () => {
+    const control = new AbortController();
+    const call = vi.fn(async (method: string, _params: Record<string, unknown>) => {
+      if (method === 'documentSave.append') control.abort();
+      return null;
+    });
+    installBridge({
+      platform: 'android', capabilities: { documentSave: 1 },
+      call: call as NonNullable<Window['avibeNative']>['call'],
+    });
+    const big = new NodeBlob([new Uint8Array(4 * 1024 * 1024 + 1)]) as Blob;
+    await expect(saveNativeGeneratedDocument(big, 'big.bin', control.signal)).resolves.toBe('too_large');
+    expect(call).not.toHaveBeenCalled();
+    await expect(saveNativeGeneratedDocument(new NodeBlob(['part']) as Blob, 'file.bin', control.signal)).resolves.toBe('cancelled');
+    expect(call.mock.calls.map(([method]) => method)).toEqual(['documentSave.begin', 'documentSave.append', 'documentSave.cancel']);
+    expect(call.mock.calls.at(-1)?.[1]).toEqual({ transfer: call.mock.calls[0]?.[1].transfer });
+  });
   it('uses late haptics only in the Android compatibility shell', async () => {
     await expect(nativeHapticImpact('light')).resolves.toBe(false);
     const call = vi.fn(async (_method: string, _params: unknown) => null);

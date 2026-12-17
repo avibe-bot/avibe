@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
+import { usageReport } from './generated-download-fixture.mjs';
 
 // Synthetic provider and control plane. Only route names and status codes reach the log.
 const origin = 'http://127.0.0.1:48652';
@@ -28,6 +29,8 @@ const compatibilityVoice = process.argv.includes('--compat-voice');
 const localNotifications = process.argv.includes('--local-notifications');
 const compatibilityVisual = process.argv.includes('--compat-visual');
 const changeRouteDuringLoad = process.argv.includes('--route-during-load');
+const generatedDownloads = process.argv.includes('--generated-downloads');
+const oversizeExport = process.argv.includes('--oversize-export');
 const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
 const failFirstFactor = new Set(['code', 'password', 'mfa', 'enroll']);
 const failSecondFactor = new Set(['totp', 'recovery']);
@@ -184,7 +187,8 @@ if (process.argv.includes('--workbench')) {
     '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json',
   };
   createServer(async (req, res) => {
-    const path = new URL(req.url, rows[0].url).pathname;
+    const url = new URL(req.url, rows[0].url);
+    const path = url.pathname;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Security-Policy', "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; connect-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; base-uri 'none'");
     const json = (value, status = 200) => {
@@ -192,6 +196,33 @@ if (process.argv.includes('--workbench')) {
       res.end(JSON.stringify(value));
     };
     const session = sessions.get(sessionKeyFor(req));
+    if (generatedDownloads && verified(req, session) && req.method === 'GET') {
+      if (path === '/api/models/runtime/status') return json({ runtime: {
+        contract_version: 23, enabled: true,
+        manifest: { name: 'cliproxyapi', resolution: 'unresolved', assets: [] },
+        status: { installed_version: 'fixture', verified: true, health: 'ok' },
+      } });
+      if (path === '/api/models/agents') return json({ agents: [] });
+      if (path === '/api/models/sources') return json({ sources: [] });
+      if (path === '/api/models/events') return json({ events: [] });
+      if (path === '/api/models/hosted-tools') return json({ hosted_tools: { tools: [] } });
+      if (path === '/api/models/usage') {
+        const window = url.searchParams.get('window');
+        const stress = oversizeExport && window === '30d';
+        return json({ usage: usageReport(window, stress ? { sourceCount: 48, modelsPerSource: 18 } : {}) });
+      }
+      if (path === '/api/media/http-download-fixture') {
+        console.log('GET /api/media/http-download-fixture 200');
+        return res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="server-evidence.txt"',
+        }).end('Server attachment fixture: 下载🤖\n');
+      }
+      if (path === '/settings/models') return res.writeHead(200, { 'Content-Type': 'text/html' }).end(index);
+    }
+    if (generatedDownloads && verified(req, session) && path === '/api/models/migration/scan' && req.method === 'POST') {
+      return json({ scan: { items: [] } });
+    }
     if (compatibilityChat && verified(req, session)) {
       if (compatibilityVisual && path === '/api/bots') {
         return json({ ok: true, bots: [
@@ -312,7 +343,11 @@ if (process.argv.includes('--workbench')) {
       if (!verified(req, session) || session.kind === 'empty') {
         return json({ authenticated: false }, 401);
       }
-      return json({ remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal', instance_role: 'owner', author_id: account(session.kind).id });
+      return json({
+        remote: false, authenticated: true, authorization_state: 'current', instance_kind: 'personal',
+        instance_role: 'owner', author_id: account(session.kind).id,
+        ...(generatedDownloads ? { capabilities: { is_instance_owner: true, can_read_instance: true, can_chat: true } } : {}),
+      });
     }
     if (path === '/api/config') return json({ ...config('en'), setup_completed: true });
     for (const [pattern, handler] of routes) {

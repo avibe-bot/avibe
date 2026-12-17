@@ -44,6 +44,14 @@ node --test tests/native-bridge.test.mjs
 
 ## Isolated emulator preview
 
+To verify generated downloads, start the local account fixture with
+`--workbench --generated-downloads --oversize-export`. Sign in with the
+synthetic `normal@example.test` account and open Models → Usage. The 60-day
+report contains Unicode labels and exercises a multi-chunk save into Downloads.
+The 30-day report deliberately exceeds the 4 MiB limit. Use the system picker
+to check save and cancel, and start the fixture with `fixture_compatibility`
+to exercise the late bridge as well.
+
 `AUTH-SETUP-947` drives the bundled Android account page through sign-in,
 instance discovery, and selection into the built Workbench. The loopback
 server can fail discovery after a password, email code, authenticator code,
