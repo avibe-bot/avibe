@@ -2,10 +2,11 @@
 
 import json
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, insert, select, update
 
 from storage.models import agent_runs, device_channel_observations, run_definitions, session_turns
 from storage.models import browser_handover_grants as grants
+from storage.models import browser_handover_successors as successors
 
 WATCH_CYCLE_KEY = "browser_watch_cycle_started_at"
 WATCH_SETTLED_CYCLE_KEY = "browser_watch_cycle_settled_at"
@@ -54,13 +55,31 @@ def change(conn, grant, **values):
 
 
 def end(conn, grant, reason, now):
-    return change(conn, grant, ended_reason=reason, ended_at=now)
+    if not change(conn, grant, ended_reason=reason, ended_at=now):
+        return False
+    conn.execute(delete(successors).where(successors.c.hold_id == grant["id"]))
+    return True
+
+
+def transfer(conn, grant, turn_id):
+    if not change(conn, grant, owner_turn_id=turn_id, wait_started_at=None):
+        return False
+    conn.execute(delete(successors).where(successors.c.hold_id == grant["id"]))
+    return True
+
+
+def _end_matching(conn, predicate, reason, now):
+    live_grants = predicate & grants.c.ended_reason.is_(None)
+    conn.execute(delete(successors).where(successors.c.hold_id.in_(
+        select(grants.c.id).where(live_grants),
+    )))
+    conn.execute(update(grants).where(live_grants).values(
+        ended_reason=reason, ended_at=now, revision=grants.c.revision + 1,
+    ))
 
 
 def end_session(conn, session_id, now):
-    conn.execute(update(grants).where(
-        grants.c.session_id == session_id, grants.c.ended_reason.is_(None),
-    ).values(ended_reason="round_finished", ended_at=now, revision=grants.c.revision + 1))
+    _end_matching(conn, grants.c.session_id == session_id, "round_finished", now)
 
 
 def _object(raw):
@@ -71,8 +90,17 @@ def _object(raw):
         return {}
 
 
-def _refs(grant):
-    return json.loads(grant["successors_json"])
+def _refs(conn, hold_id):
+    rows = conn.execute(select(successors.c.definition_id, successors.c.reference).where(
+        successors.c.hold_id == hold_id,
+    ))
+    return [dict(json.loads(reference), definition=definition_id) for definition_id, reference in rows]
+
+
+def _reference(ref):
+    return json.dumps(
+        {key: value for key, value in ref.items() if key != "definition"}, sort_keys=True, separators=(",", ":"),
+    )
 
 
 def _target(row):
@@ -140,12 +168,17 @@ def register_successor(conn, grant, occurrence_id, local_subject):
     if not run_id and (not definition["enabled"] or definition["retired_at"] or occurrence is None):
         return False
     ref = {"definition": definition["id"], "target": _target(definition), "run": run_id, "occurrence": occurrence}
-    refs = _refs(grant)
+    refs = _refs(conn, grant["id"])
     if ref in refs:
         return True
     if len(refs) >= _SUCCESSOR_LIMIT:
         return False
-    return change(conn, grant, successors_json=json.dumps([*refs, ref], separators=(",", ":")))
+    if not change(conn, grant):
+        return False
+    conn.execute(insert(successors).values(
+        hold_id=grant["id"], definition_id=ref["definition"], reference=_reference(ref),
+    ))
+    return True
 
 
 def _run_matches_occurrence(run, ref):
@@ -161,8 +194,8 @@ def _run_matches_occurrence(run, ref):
     return generation is not None and [generation[key] for key in ("run_at", "timezone", "updated_at")] == identity
 
 
-def _valid_refs(conn, grant, local_subject):
-    for ref in _refs(grant):
+def _valid_refs(conn, grant, local_subject, refs):
+    for ref in refs:
         definition = _definition(conn, ref["definition"])
         if (definition is None or _target(definition) != ref["target"]
                 or not _subject_matches(definition, grant, local_subject)):
@@ -178,12 +211,12 @@ def _local_subject(conn, grant):
     ))
 
 
-def _pending_refs(conn, grant):
-    if not _refs(grant):
+def _pending_refs(conn, grant, refs):
+    if not refs:
         return []
     local_subject = _local_subject(conn, grant)
     pending = []
-    for ref, definition in _valid_refs(conn, grant, local_subject):
+    for ref, definition in _valid_refs(conn, grant, local_subject, refs):
         if (not ref["run"] and definition["enabled"] and not definition["retired_at"]
                 and ref["occurrence"] == _occurrence(definition)):
             pending.append(ref)
@@ -201,7 +234,20 @@ def _pending_refs(conn, grant):
 
 
 def has_pending_successor(conn, grant):
-    return bool(_pending_refs(conn, grant))
+    return bool(_pending_refs(conn, grant, _refs(conn, grant["id"])))
+
+
+def _reconciliation_query(definition_id, device_id):
+    statement = select(grants, session_turns.c.state.label("owner_state")).join(
+        session_turns, session_turns.c.id == grants.c.owner_turn_id,
+    ).where(grants.c.ended_reason.is_(None))
+    if definition_id is not None:
+        return statement.where(grants.c.id.in_(
+            select(successors.c.hold_id).where(successors.c.definition_id == definition_id),
+        ))
+    if device_id is not None:
+        return statement.where(grants.c.device_id == device_id)
+    raise ValueError("Reconciliation requires a definition or device")
 
 
 def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
@@ -210,24 +256,25 @@ def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
 
     if not SHIPS_BROWSER_ACCOUNT_CHANNEL:
         return
-    statement = select(grants, session_turns.c.state.label("owner_state")).join(
-        session_turns, session_turns.c.id == grants.c.owner_turn_id,
-    ).where(grants.c.ended_reason.is_(None), grants.c.successors_json != "[]")
-    if device_id is not None:
-        statement = statement.where(grants.c.device_id == device_id)
-    for grant in conn.execute(statement).mappings().all():
-        refs = _refs(grant)
-        if definition_id is not None and not any(ref["definition"] == definition_id for ref in refs):
+    for grant in conn.execute(_reconciliation_query(definition_id, device_id)).mappings().all():
+        refs = _refs(conn, grant["id"])
+        if not refs:
             continue
-        pending = _pending_refs(conn, grant)
+        pending = _pending_refs(conn, grant, refs)
         if not pending and grant["owner_state"] == "terminal" and grant["wait_started_at"] is None:
             end(conn, grant, "round_finished", now)
-        elif pending != refs:
-            change(conn, grant, successors_json=json.dumps(pending, separators=(",", ":")))
+        elif pending != refs and change(conn, grant):
+            for ref in refs:
+                if ref not in pending:
+                    conn.execute(delete(successors).where(
+                        successors.c.hold_id == grant["id"],
+                        successors.c.definition_id == ref["definition"],
+                        successors.c.reference == _reference(ref),
+                    ))
 
 
 def matches_accepted_successor(conn, grant, run_ids, local_subject):
-    for ref, _ in _valid_refs(conn, grant, local_subject):
+    for ref, _ in _valid_refs(conn, grant, local_subject, _refs(conn, grant["id"])):
         for run_id in run_ids:
             run = _run(conn, run_id)
             if (_eligible_run(run, grant, local_subject) and run["definition_id"] == ref["definition"]
@@ -239,9 +286,7 @@ def matches_accepted_successor(conn, grant, run_ids, local_subject):
 def end_links(conn, registry_links, predicate, now):
     """Record definitive removal while the registry generation is still present."""
     retired = select(registry_links.c.epoch).where(predicate)
-    conn.execute(update(grants).where(
-        grants.c.link_epoch.in_(retired), grants.c.ended_reason.is_(None),
-    ).values(ended_reason="device_removed", ended_at=now, revision=grants.c.revision + 1))
+    _end_matching(conn, grants.c.link_epoch.in_(retired), "device_removed", now)
 
 
 def settle_turn(conn, turn, *, terminal_at, now, restart_cut, cancelled):

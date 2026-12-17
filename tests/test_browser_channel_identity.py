@@ -1947,7 +1947,7 @@ def test_linked_chat_can_take_back_offline_without_an_active_turn(account_socket
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
 @pytest.mark.parametrize("action", ["accepted", "wrong-occurrence", "repointed", "cancelled", "user-wait"])
 def test_handover_transfers_only_to_the_registered_harness_occurrence(account_socket, kind, action):
-    from storage.models import agent_runs, run_definitions
+    from storage.models import agent_runs, browser_handover_successors, run_definitions
 
     state = account_socket
     armed = "2026-12-17T00:00:00+00:00"
@@ -2007,12 +2007,69 @@ def test_handover_transfers_only_to_the_registered_harness_occurrence(account_so
 
     state.client.portal.call(resume)
     settled = browser_channel._read_grant(hold_id=hold_id)
+    with devices._preflight_read() as db:
+        registration_count = db.scalar(select(func.count()).select_from(browser_handover_successors).where(
+            browser_handover_successors.c.hold_id == hold_id,
+        ))
     if action == "accepted":
-        assert settled["owner_turn_id"] == claimant and settled["successors_json"] == "[]"
+        assert settled["owner_turn_id"] == claimant and registration_count == 0
     elif action == "user-wait":
         assert settled["owner_turn_id"] == caller.turn_id and settled["wait_started_at"] is not None
+        assert registration_count == 1
     else:
         assert settled["owner_turn_id"] == caller.turn_id and settled["ended_reason"] == "round_finished"
+        assert registration_count == 0
+
+
+def test_successor_reconciliation_seeks_only_the_affected_grants(account_socket):
+    from config.paths import get_sqlite_state_path
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage import browser_handover_grants as grants
+    from storage.models import browser_handover_successors, run_definitions
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+    armed = "2026-12-17T00:00:00+00:00"
+    with settings_writer() as db:
+        db.execute(run_definitions.insert().values(
+            id="fixture-watch", definition_type="watch", enabled=True, session_policy="existing",
+            session_id=caller.session_id, created_at=armed, updated_at=armed, last_started_at=armed,
+            metadata_json=json.dumps({"resource_user_context": caller.resource_user_context}),
+        ))
+    assert state.client.portal.call(state.service.register_continuation, caller, hold_id, "fixture-watch") is None
+    with settings_writer() as db:
+        grant = dict(grants.find(db, hold_id=hold_id))
+        grants.create(db, {
+            **grant, "id": "other-hold", "request_id": "other-request", "device_id": "other-device",
+            "wait_started_at": armed,
+        })
+        db.execute(browser_handover_successors.insert().values(
+            hold_id="other-hold", definition_id="unrelated-watch", reference="{}",
+        ))
+        for definition_id, device_id, index, key in (
+            ("fixture-watch", None, "ix_browser_handover_successors_definition", "definition_id=?"),
+            (None, grant["device_id"], "ix_browser_handover_grants_device", "device_id=?"),
+        ):
+            query = grants._reconciliation_query(definition_id, device_id)
+            sql = str(query.compile(db, compile_kwargs={"literal_binds": True}))
+            plan = [row[3] for row in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql)]
+            assert any("SEARCH" in step and index in step and key in step for step in plan), plan
+            assert not any("SCAN browser_handover_" in step for step in plan), plan
+            assert [row["id"] for row in db.execute(query).mappings()] == [hold_id]
+        assert db.execute(grants._reconciliation_query("unknown-watch", None)).first() is None
+        assert message_deliveries.terminalize_turn(
+            db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
+        )["changed"]
+    state.client.portal.call(state.service.finish_turn, caller)
+    store = SQLiteBackgroundTaskStore(get_sqlite_state_path())
+    assert store.set_definition_enabled("fixture-watch", False)
+    with devices._preflight_read() as db:
+        assert grants.find(db, hold_id=hold_id)["ended_reason"] == "round_finished"
+        assert grants.find(db, hold_id="other-hold")["ended_reason"] is None
+        assert list(db.scalars(select(browser_handover_successors.c.hold_id))) == ["other-hold"]
 
 
 @pytest.mark.parametrize("kind", ["watch", "task"])

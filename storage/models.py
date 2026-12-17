@@ -1574,12 +1574,20 @@ browser_handover_grants = Table(
     Column("root_turn_id", String, nullable=False),
     Column("owner_turn_id", String, nullable=False),
     Column("wait_started_at", String),
-    Column("successors_json", Text, nullable=False, server_default="[]"),
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),
     Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
+    Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),
+)
+
+browser_handover_successors = Table(
+    "browser_handover_successors", metadata,
+    Column("hold_id", String, primary_key=True),
+    Column("definition_id", String, primary_key=True),
+    Column("reference", Text, primary_key=True),
+    Index("ix_browser_handover_successors_definition", "definition_id", "hold_id"),
 )
 
 device_channel_digests = Table(

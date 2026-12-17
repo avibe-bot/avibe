@@ -973,7 +973,7 @@ def _resume_grants(session_id, turn_id, role, delivery_ids):
                 if not accepted and not grants.has_pending_successor(db, row):
                     grants.end(db, row, "round_finished", int(time.time()))
                     rows.append(grants.find(db, hold_id=row["id"]))
-            if accepted and grants.change(db, row, owner_turn_id=turn_id, wait_started_at=None, successors_json="[]"):
+            if accepted and grants.transfer(db, row, turn_id):
                 rows.append(grants.find(db, hold_id=row["id"]))
         return rows
 
