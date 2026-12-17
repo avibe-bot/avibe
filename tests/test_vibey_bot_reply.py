@@ -12,11 +12,13 @@ from sqlalchemy import event, select
 from core.agent_core.ai.provider import Done
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
-from core.agent_core.tools.base import CallInstance, ToolContext
+from core.agent_core.tools.base import CallInstance, ToolContext, ToolResult
 from core.bots import BotService
 from core.handlers.im_delivery import reserve_bot_input
 from core.im_input import admit_bot_im_input
 from core.im_reply import Refused, destination, has_bound_room, parse_room
+from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+from core.session_turns import SessionTurnManager
 from modules.agents.vibey.prompt import BOT_REPLY_RULE, FINAL_REPLY_RULE
 from modules.agents.vibey.reply import ReplyTool
 from modules.im import MessageContext
@@ -24,8 +26,8 @@ from modules.im.base import RoomNotBound, SendRejected
 from storage import message_deliveries
 from storage.models import agent_events, agents, scope_settings
 from storage.settings_service import upsert_scope
-from tests.agent_core.fakes import assistant
-from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _turn, continuation_policy, engine, published, session  # noqa: F401
+from tests.agent_core.fakes import FakeTool, assistant
+from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _tool_turn, _turn, continuation_policy, engine, published, session  # noqa: F401
 
 
 @pytest.fixture
@@ -419,21 +421,15 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
                  session_id=sid)
     h.controller.vibe_agent_store = store
 
-    async def run(*, queued_id=None):
-        request = _as_agent(h.request("hello", queued_id=queued_id), research.agent)
+    async def run():
+        request = _as_agent(h.request("hello"), research.agent)
         request.working_path = str(research.directory)
         await h.agent.handle_message(request)
         return h.agent.prompt_snapshots.load(sid).snapshot.prefix.revision
 
     off = await run()
     assert len(h.provider.requests) == 2  # Both requests keep the tools from Turn start.
-    # Real IM admission needs no adapter or tool, even when the last prefix had none.
-    row = reserve_bot_input(MessageContext("A", "C", "slack", None, "M"), "research", "hello", "Pat", [])
-    assert row and row["session_id"] == sid
-    with engine.begin() as conn:
-        assert message_deliveries.cas_delivery(conn, row["id"], expected_version=row["version"],
-                                               expected_states={"reserved"}, values={"state": "queued"})
-    on = await run(queued_id=row["id"])
+    on = await run()
     assert on != off
     bind(engine, "telegram::thread::G/7")
     assert await run() == on
@@ -453,6 +449,73 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
             agent_events.c.session_id == sid, agent_events.c.event_type == "prompt.applied",
         ))
         assert sorted(json.loads(body)["reason"] for body in events) == ["session_start", "tier1", "tier1"]
+
+
+@pytest.mark.parametrize("source, bound_at_start", [("im", False), ("im", True), ("user", False), ("harness", False)])
+async def test_only_bot_im_needs_a_turn_with_reply(engine, bot, tmp_path, published, source, bound_at_start):
+    """MESSAGE-DELIVERY-339: a refused IM steer waits in P3; Web and other Harness inputs still steer."""
+    research, store = bot
+    sid = research.session_id
+    room = "slack::channel::C"
+    if bound_at_start:
+        bind(engine, room)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_steer(arguments, ctx):
+        started.set()
+        await release.wait()
+        return ToolResult((text("done"),))
+
+    h = _Harness(engine, tmp_path, "avibe", [*_tool_turn(), [Done(assistant("done"))]],
+                 tools=[FakeTool(execute=wait_for_steer)], session_id=sid)
+    h.controller.vibe_agent_store = store
+    owner = SessionTurnManager(h.controller)
+    owner._engine = engine
+    request = _as_agent(h.request("Web question"), research.agent)
+    request.working_path = str(research.directory)
+    turn = _turn(request.context)
+    running = asyncio.create_task(h.agent.handle_message(request))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        native = h.controller.started[0]
+        if source == "im":
+            if not bound_at_start:
+                bind(engine, room)
+            row = reserve_bot_input(MessageContext("A", "C", "slack", None, "M"), "research", "hello", "Pat", [])
+            assert row and row["session_id"] == sid
+            delivery, attempt, body = row["id"], "att_im", row["dispatch_text"]
+            with engine.begin() as conn:
+                assert message_deliveries.open_steer_attempt(
+                    conn, delivery, expected_version=row["version"], turn_id=turn, attempt_id=attempt,
+                    expected_native_turn_id=native,
+                )
+        else:
+            body = "[Harness: IM slack] just text"
+            delivery, attempt = h.open_steer(body, turn, native, author=source)
+        receipt = await h.agent.steer_active_turn(
+            SteerRequest(sid, turn, native, body, attempt_id=attempt),
+            ActiveSteerTarget("runtime", turn, request.context, request, h.agent),
+        )
+        result = await owner._finish_steer(delivery, receipt, context=None, expected_attempt_id=attempt)
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 10)
+    inputs = [row.row_id for row in await h.context_rows() if row.kind == "input"]
+    if source != "im" or bound_at_start:
+        assert receipt.outcome is SteerOutcome.ACCEPTED and result.admission == "steered"
+        assert inputs.count(delivery) == 1
+        return
+    assert receipt.outcome is SteerOutcome.REFUSED and result.state == "queued"
+    assert delivery not in inputs
+    with engine.connect() as conn:
+        assert message_deliveries.get_delivery(conn, delivery)["priority"] == "p3"
+    queued = _as_agent(h.request(body, queued_id=delivery), research.agent)
+    queued.working_path = str(research.directory)
+    await h.agent.handle_message(queued)
+    first, second, fresh = h.provider.requests
+    assert all(BOT_REPLY_RULE not in req.system for req in (first, second))
+    assert BOT_REPLY_RULE in fresh.system and "reply" in {tool.name for tool in fresh.tools}
+    assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 
 async def test_ordinary_session_has_no_room_tool(engine, session, bot, published, tmp_path):

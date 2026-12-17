@@ -1056,9 +1056,13 @@ class VibeyAgent(BaseAgent):
 
     async def _steer(self, run: _Run, request: SteerRequest) -> SteerResult:
         try:
-            message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
+            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
+            # A first binding can arrive after this Turn froze its tools and trust rule.
+            # Refuse before admission so the normal queue starts a fresh Turn instead.
+            if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
+                return steer_result(SteerOutcome.REFUSED, reason="reply_tool_unavailable")
             message = await self._render_input(
                 request.target_session_id, request.text, request.files, request.input_metadata
             )
@@ -1123,7 +1127,7 @@ class VibeyAgent(BaseAgent):
         receipt); otherwise NOT_ACTIVE. An outstanding negative and a later live
         admission serialize on the same durable attempt: only one can win.
         """
-        message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
+        message_id, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
             return steer_result(SteerOutcome.ACCEPTED, turn_id=request.expected_logical_turn_id)
         run = self._run_for(request.target_session_id, request.expected_logical_turn_id)
@@ -2923,13 +2927,17 @@ class VibeyAgent(BaseAgent):
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
 
-    def _attempt_leader_id(self, attempt_id: str) -> Optional[str]:
-        """The ``messages.id`` a steer attempt materializes as: its first Delivery."""
+    def _attempt_leader(self, attempt_id: str) -> tuple[Optional[str], bool]:
+        """The steer Message id and whether its first Delivery is a Bot IM input."""
         if not attempt_id:
-            return None
+            return None, False
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id)
-        return str(rows[0]["id"]) if rows else None
+        if not rows:
+            return None, False
+        # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
+        provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
+        return str(rows[0]["id"]), bool(provenance and provenance["platform_specific"].get("im_origin"))
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:
