@@ -2,7 +2,7 @@ type PageRead = { code: 'ok'; text: string } | { code: 'user_turn' | 'result_too
 
 // Chrome serializes this function into the isolated world of the approved tab.
 // Keep field values inside that world and return only the redacted snapshot.
-export function snapshotPage(): { url: string; result: PageRead } {
+export function snapshotPage(maxBytes: number): { url: string; result: PageRead } {
   const url = location.href;
   const body = document.body;
   if (!body) return { url, result: { code: 'user_turn' } };
@@ -31,8 +31,20 @@ export function snapshotPage(): { url: string; result: PageRead } {
     if (supplied) values.add(supplied);
   }
   let text = body.innerText;
-  if (text.length > 65_519) return { url, result: { code: 'result_too_large' } };
+  if (text.length > maxBytes) return { url, result: { code: 'result_too_large' } };
   // Mask any visible echoes of recognized field values as well as the fields.
-  for (const value of [...values].sort((a, b) => b.length - a.length)) text = text.split(value).join('[masked]');
+  const mask = '[masked]';
+  for (const value of [...values].sort((a, b) => b.length - a.length)) {
+    const expansion = mask.length - value.length;
+    if (expansion > 0) {
+      // Check expansion before building the replacement string in the tab.
+      let length = text.length;
+      for (let i = text.indexOf(value); i !== -1; i = text.indexOf(value, i + value.length)) {
+        length += expansion;
+        if (length > maxBytes) return { url, result: { code: 'result_too_large' } };
+      }
+    }
+    text = text.replaceAll(value, mask);
+  }
   return { url, result: { code: 'ok', text } };
 }

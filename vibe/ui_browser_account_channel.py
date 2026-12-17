@@ -26,12 +26,12 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
 from core import device_channel_release
-from core.browser_channel_contract import Click, _unique_object
+from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, _unique_object
 from core.browser_credential_ipc import seal_credential
 from core.mobile_health_contract import MobileError, object_fields
 from vibe import internal_client
 from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
-from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES
+from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES
 
 CONNECTION_PATH = "/api/device/v1/browser/connection"
 CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
@@ -39,9 +39,13 @@ STREAM_HEADER = "X-Avibe-Stream"
 EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
 _EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 _BINARY = "application/octet-stream"
+_DOWNLINK_PREAMBLE = b"AVB2"
 _MAX_STREAMS = 32
 _MAX_PROVISIONAL_STREAMS = 8
 _QUEUE_SIZE = 8
+_CHUNK_BYTES = MAX_PLAINTEXT_BYTES - 1
+_MORE = 0
+_FINAL = 1
 _FRAME_TIMEOUT = 5
 _CHALLENGE_TTL = 60
 _SILENCE_TIMEOUT = 30
@@ -62,7 +66,18 @@ class _ProtectedStream:
         self.send_lock = asyncio.Lock()
 
     async def read(self) -> dict:
-        plaintext = await self._receive_message()
+        plaintext = bytearray()
+        while True:
+            chunk = await self._receive_message()
+            if len(chunk) < 2 or len(chunk) > MAX_PLAINTEXT_BYTES:
+                raise InvalidBrowserTransport
+            marker, size = chunk[0], len(plaintext) + len(chunk) - 1
+            if (marker not in (_MORE, _FINAL) or size > MAX_PROTECTED_FRAME_BYTES
+                    or (marker == _MORE and size == MAX_PROTECTED_FRAME_BYTES)):
+                raise InvalidBrowserTransport
+            plaintext.extend(memoryview(chunk)[1:])
+            if marker == _FINAL:
+                break
         try:
             frame = json.loads(plaintext.decode("utf-8"), object_pairs_hook=_unique_object)
             if not isinstance(frame, dict):
@@ -73,8 +88,13 @@ class _ProtectedStream:
 
     async def send(self, frame: dict) -> None:
         plaintext = json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(plaintext) > MAX_PROTECTED_FRAME_BYTES:
+            raise InvalidBrowserTransport
         async with self.send_lock:
-            await self._send_message(self.transport.encrypt(plaintext))
+            for offset in range(0, len(plaintext), _CHUNK_BYTES):
+                end = offset + _CHUNK_BYTES
+                marker = _FINAL if end >= len(plaintext) else _MORE
+                await self._send_message(self.transport.encrypt(bytes((marker,)) + plaintext[offset:end]))
 
 
 async def _bootstrap(stream: _ProtectedStream, registration) -> str:
@@ -141,7 +161,10 @@ async def _from_browser(stream, connection_id):
                     **data, "hold_id": frame["hold_id"], "reason": frame["reason"],
                 })
             elif kind == "browser.result":
-                await internal_client.browser_channel_request("snapshot-result", {**data, "frame": frame})
+                try:
+                    await internal_client.browser_channel_request("snapshot-result", {**data, "frame": frame})
+                except UnicodeError:
+                    raise MobileError("invalid_frame") from None
             elif kind == "link.revoke":
                 object_fields(frame, {"type"})
                 await internal_client.browser_channel_request("account-revoke", data)
@@ -239,7 +262,7 @@ class _HttpTransport:
                 code = "invalid_frame"
             try:
                 await self.protected.send({"type": "error", "code": code})
-            except (TimeoutError, BrokenResourceError, ClosedResourceError):
+            except (TimeoutError, BrokenResourceError, ClosedResourceError, InvalidBrowserTransport):
                 pass
         except (asyncio.TimeoutError, TimeoutError, InvalidBrowserTransport, OSError,
                 StopAsyncIteration, BrokenResourceError, ClosedResourceError,
@@ -262,14 +285,15 @@ class _DownlinkResponse(StreamingResponse):
 
     async def frames(self):
         try:
+            yield _DOWNLINK_PREAMBLE
             async for message in self.stream.downlink:
                 yield len(message).to_bytes(4, "big") + message
         except ClosedResourceError:
             return
 
     async def __call__(self, scope, receive, send):
-        # Register before sending the response headers. The first POST can
-        # arrive as soon as fetch reads X-Avibe-Stream, before any body bytes.
+        # Register before sending the response. The client can start the first
+        # POST as soon as it verifies the preamble.
         if _at_stream_capacity(self.streams) or self.token in self.streams:
             headers = {name: value for name, value in self.headers.items() if name.lower() != STREAM_HEADER.lower()}
             await Response(status_code=503, headers=headers)(scope, receive, send)
@@ -392,6 +416,7 @@ def register_browser_account_channel(app, *, loopback_port: int | None = None):
                 return Response(status_code=204, headers={
                     "Access-Control-Allow-Methods": "GET, POST",
                     "Access-Control-Allow-Headers": f"Content-Type, {STREAM_HEADER}",
+                    "Access-Control-Max-Age": "600",
                 })
             if request.method == "POST":
                 tokens = request.headers.getlist(STREAM_HEADER)

@@ -156,6 +156,9 @@ try {
     const masked = await snapshot(sensitive);
     assert.equal(masked.code, 'ok');
     assert.match(masked.snapshot, /Visible fixture receipt/);
+    assert.match(masked.snapshot, /End of fixture receipt$/);
+    assert.ok(Buffer.byteLength(masked.snapshot) > 100 * 1024);
+    assert.equal(masked.snapshot.match(/Example invoice café for fixture product\./g).length, 2500);
     assert.doesNotMatch(masked.snapshot, /synthetic-(?:password|card|cvv)-marker/);
     await takeBack();
     await page.goto(site + '/fixture/uncertain');
@@ -176,6 +179,10 @@ try {
   const localFallbackMs = Date.now() - localDisconnect;
   const fallback = await control();
   assert.equal(fallback.local_gets, startupStream);
+  const localPosts = fallback.requests.filter(({ method, loopback, status }) => method === 'POST' && loopback && status === 204);
+  const localPostPreflights = fallback.requests.filter(({ preflight_method, loopback, status }) =>
+    preflight_method === 'POST' && loopback && status === 204);
+  assert.ok(localPosts.length > 1 && localPostPreflights.length === 1, 'Expected loopback POSTs to reuse one preflight');
   assert.equal(fallback.active.length, 0);
   assert.equal(fallback.ended.at(-1), 'device_disconnected');
   if (snapshotMode === '1') assert.deepEqual(await snapshot(localHold), { code: 'hold_inactive' });
@@ -218,10 +225,12 @@ try {
   assert.ok(admitted.some(({ loopback }) => loopback));
   assert.ok(admitted.some(({ loopback }) => !loopback));
   assert.ok(admitted.every((request) => request.origin === extensionOrigin && !request.cookie && !request.authorization && !request.query));
+  assert.ok(admitted.filter(({ method }) => method === 'GET').every(({ preamble }) => preamble));
   const result = { reconnectMs, localFallbackMs, localStreamGets: final.local_gets, streamGets: final.gets,
     admittedPosts: final.posts, silenceMs: final.silence_ms,
     previousHoldEnded: true, activeHolds: final.active.length, deniedOriginAndCredentials: true,
     offerAndEndedSurvivedBackgroundRestore: true,
+    localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
   console.log(JSON.stringify(result));
   if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests }, null, 2) + '\n');

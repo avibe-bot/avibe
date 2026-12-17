@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from sqlite3 import OperationalError
 from types import SimpleNamespace
@@ -27,10 +28,12 @@ import uvicorn
 from cryptography.hazmat.primitives.asymmetric import rsa, x25519
 from fastapi import FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import func, select
 
 from config.paths import get_state_dir
 from core import device_channel_release
+from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
 from core.browser_channel_ipc import _events, register_browser_channel_ipc
 from core.caller_context import CallerContext
 from core.handlers import browser_account_channel, browser_channel, devices
@@ -47,13 +50,14 @@ from tests.ui_server_test_helpers import _save_config
 from vibe import browser_channel_identity as identity, remote_access
 from vibe import browser_loopback, cli, cli_device_channel, internal_client, ui_server
 from vibe.browser_account_authority import check_browser_account
-from vibe.browser_noise import SUBPROTOCOL
+from vibe.browser_noise import MAX_PLAINTEXT_BYTES, SUBPROTOCOL
 from vibe import ui_browser_account_channel as account_channel
 from vibe.ui_browser_channel_routes import TICKET_PATH
 
 _ORIGIN = "chrome-extension://" + "a" * 32
 _OTHER_ORIGIN = "chrome-extension://" + "b" * 32
 _PATH = account_channel.CONNECTION_PATH
+_CHUNK_BYTES = MAX_PLAINTEXT_BYTES - 1
 
 
 def _encoded(value: bytes) -> str:
@@ -435,6 +439,7 @@ def _connect_http(state):
         assert b"access-control-allow-credentials" not in headers
         stream.token = headers[b"x-avibe-stream"].decode()
         assert len(stream.token) == 22
+        assert stream.message() == {"type": "http.response.body", "body": b"AVB2", "more_body": True}
         yield stream
     finally:
         state.client.portal.call(stream.disconnected.set)
@@ -449,13 +454,29 @@ class _NoiseClient:
         assert not self.noise.read_handshake(stream.receive())
 
     def encode(self, frame):
-        return self.noise.encrypt(json.dumps(frame).encode())
+        plaintext = json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode()
+        assert len(plaintext) <= _CHUNK_BYTES
+        return self.noise.encrypt(b"\x01" + plaintext)
 
     def send(self, frame):
-        assert self.stream.post(self.encode(frame)).status_code == 204
+        plaintext = json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode()
+        self.send_bytes(plaintext)
+
+    def send_bytes(self, plaintext):
+        for offset in range(0, len(plaintext), _CHUNK_BYTES):
+            end = offset + _CHUNK_BYTES
+            marker = b"\x01" if end >= len(plaintext) else b"\x00"
+            assert self.stream.post(self.noise.encrypt(marker + plaintext[offset:end])).status_code == 204
 
     def receive(self, timeout=5):
-        return json.loads(self.noise.decrypt(self.stream.receive(timeout)))
+        plaintext = bytearray()
+        while True:
+            chunk = self.noise.decrypt(self.stream.receive(timeout))
+            assert 1 < len(chunk) <= MAX_PLAINTEXT_BYTES and chunk[0] in (0, 1)
+            plaintext.extend(chunk[1:])
+            assert len(plaintext) <= MAX_PROTECTED_FRAME_BYTES
+            if chunk[0] == 1:
+                return json.loads(plaintext)
 
 
 @pytest.mark.parametrize(
@@ -472,6 +493,7 @@ def test_v2_outer_requests_reject_credentials_and_unconfigured_origins(account_s
     response = account_socket.client.request(method, _PATH + suffix, headers={"origin": _ORIGIN, **headers})
     assert response.status_code == 403
     assert "access-control-allow-origin" not in response.headers
+    assert "access-control-max-age" not in response.headers
     assert account_socket.calls == []
 
 
@@ -485,7 +507,19 @@ def test_v2_preflight_exposes_only_protocol_headers(account_socket):
     assert response.headers["Access-Control-Allow-Origin"] == _ORIGIN
     assert response.headers["Access-Control-Allow-Headers"] == "Content-Type, X-Avibe-Stream"
     assert response.headers["Access-Control-Allow-Methods"] == "GET, POST"
+    assert response.headers["Access-Control-Max-Age"] == "600"
     assert "Access-Control-Allow-Credentials" not in response.headers
+
+
+@pytest.mark.parametrize(("method", "headers"), [("DELETE", "content-type"), ("POST", "authorization")])
+def test_v2_rejected_preflight_is_not_cached(account_socket, method, headers):
+    response = account_socket.client.options(_PATH, headers={
+        "Origin": _ORIGIN, "Access-Control-Request-Method": method,
+        "Access-Control-Request-Headers": headers,
+    })
+    assert response.status_code == 403
+    assert "Access-Control-Max-Age" not in response.headers
+    assert "Access-Control-Allow-Methods" not in response.headers
 
 
 def test_loopback_listener_advertises_its_bound_port_and_serves_only_the_channel(account_socket, monkeypatch):
@@ -541,13 +575,15 @@ def test_v2_downlink_headers_flush_before_the_first_post(account_socket):
                 with http.stream("GET", _PATH, headers={"Origin": _ORIGIN}) as downstream:
                     assert downstream.status_code == 200
                     token = downstream.headers[account_channel.STREAM_HEADER]
+                    body = downstream.iter_bytes()
+                    assert next(body) == b"AVB2"
                     noise = NoiseInitiator(account_socket.key)
                     response = http.post(_PATH, content=noise.write_handshake(), headers={
                         "Origin": _ORIGIN, account_channel.STREAM_HEADER: token,
                         "Content-Type": "application/octet-stream",
                     })
                     assert response.status_code == 204
-                    frame = next(downstream.iter_bytes(chunk_size=52))
+                    frame = next(body)
                     assert int.from_bytes(frame[:4], "big") == len(frame) - 4 == 48
                     assert not noise.read_handshake(frame[4:])
         finally:
@@ -559,6 +595,28 @@ def test_v2_does_not_offer_the_old_websocket(account_socket):
     with pytest.raises(WebSocketDisconnect):
         with account_socket.client.websocket_connect("wss://127.0.0.1" + _PATH, subprotocols=[SUBPROTOCOL]):
             pytest.fail("WebSocket was accepted for the HTTP account transport")
+
+
+def test_v2_error_send_tolerates_a_closed_cipher(monkeypatch):
+    async def run():
+        key = x25519.X25519PrivateKey.generate()
+        stream = account_channel._HttpTransport(SimpleNamespace(private_key=key), _ORIGIN)
+        peer = NoiseInitiator(key.public_key().public_bytes_raw())
+        await stream.accept(peer.write_handshake())
+
+        async def bootstrap(*_):
+            # A concurrent invalid upload has already discarded the Noise state.
+            with pytest.raises(account_channel.InvalidBrowserTransport):
+                await stream.accept(b"invalid")
+            raise MobileError("invalid_frame")
+
+        monkeypatch.setattr(account_channel, "_bootstrap", bootstrap)
+        await stream.run()
+        assert stream.closed
+        with pytest.raises(account_channel.ClosedResourceError):
+            await stream.uplink.send(b"")
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("case", ["duplicate", "out_of_order", "oversize"])
@@ -610,6 +668,117 @@ def test_v2_concurrent_post_rejects_and_ends_the_stream(account_socket):
         finally:
             account_socket.client.portal.call(finish_upload.set)
         assert first.result(timeout=5).status_code == 404
+
+
+@pytest.mark.parametrize("chunk", [b"", b"\x00", b"\x01", b"\x02x"])
+def test_v2_invalid_protected_chunk_closes_without_forwarding(account_socket, chunk):
+    with _connect_http(account_socket) as stream:
+        peer = _NoiseClient(stream, account_socket.key)
+        assert stream.post(peer.noise.encrypt(chunk)).status_code == 204
+        with pytest.raises(EOFError):
+            stream.receive()
+    assert account_socket.calls == []
+
+
+def test_v2_oversized_protected_frame_closes_without_forwarding(account_socket):
+    with _connect_http(account_socket) as stream:
+        peer = _NoiseClient(stream, account_socket.key)
+        peer.send_bytes(b"x" * (MAX_PROTECTED_FRAME_BYTES + 1))
+        with pytest.raises(EOFError):
+            stream.receive()
+    assert account_socket.calls == []
+
+
+def test_v2_disconnect_discards_an_unfinished_frame(account_socket):
+    with _connect_http(account_socket) as stream:
+        peer = _NoiseClient(stream, account_socket.key)
+        assert stream.post(peer.noise.encrypt(b'\x00{"type":"link_challenge"}')).status_code == 204
+    assert account_socket.calls == []
+
+    with _connect_http(account_socket) as stream:
+        peer = _NoiseClient(stream, account_socket.key)
+        peer.send({"type": "link_challenge"})
+        assert peer.receive()["type"] == "link_challenge"
+
+
+@pytest.mark.asyncio
+async def test_v2_downstream_serializes_whole_protected_frames():
+    key = x25519.X25519PrivateKey.generate()
+    peer = NoiseInitiator(key.public_key().public_bytes_raw())
+    noise = account_channel.BrowserNoise(key)
+    assert not peer.read_handshake(noise.handshake(peer.write_handshake()))
+    packets = []
+    first_packet = asyncio.Event()
+    waiting_writer = asyncio.Event()
+    finish_first = asyncio.Event()
+
+    async def send(packet):
+        packets.append(peer.decrypt(packet))
+        if len(packets) == 1:
+            first_packet.set()
+            await finish_first.wait()
+
+    stream = account_channel._ProtectedStream(noise, asyncio.Queue().get, send)
+    large = {"type": "fixture", "content": "café\n" * 24_000}
+    small = {"type": "pong", "seq": 1}
+
+    async def send_small():
+        waiting_writer.set()
+        await stream.send(small)
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(stream.send(large))
+        await asyncio.wait_for(first_packet.wait(), timeout=3)
+        tasks.create_task(send_small())
+        await asyncio.wait_for(waiting_writer.wait(), timeout=3)
+        assert len(packets) == 1
+        finish_first.set()
+    assert [packet[0] for packet in packets] == [0, 0, 1, 1]
+    assert max(map(len, packets)) == 65_519
+    assert json.loads(b"".join(packet[1:] for packet in packets[:-1])) == large
+    assert json.loads(packets[-1][1:]) == small
+
+    with pytest.raises(account_channel.InvalidBrowserTransport):
+        await stream.send({"type": "fixture", "content": "x" * MAX_PROTECTED_FRAME_BYTES})
+    assert len(packets) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["complete", "truncated", "oversized"])
+async def test_v2_controller_event_reader_bounds_each_utf8_line(monkeypatch, tail):
+    class EventStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            prefix = b'{"type":"fixture","text":"'
+            end = b'"}'
+            payload = b"a" * (MAX_PROTECTED_FRAME_BYTES - len(prefix) - len(end) - 2)
+            yield b'{"type":"ready"}\n' + prefix
+            yield payload + b"\xc3"
+            if tail == "oversized":
+                yield b"\xa9x" + end
+            else:
+                yield b"\xa9" + end
+                if tail == "complete":
+                    yield b'\n{"type":"pong","seq":1}\n'
+
+    async def endpoint(_):
+        return SimpleNamespace(base_url="http://controller", headers={}, descriptor=None)
+
+    def transport(_):
+        return httpx.MockTransport(lambda _: httpx.Response(200, stream=EventStream()))
+
+    monkeypatch.setattr(internal_client, "_resolve_endpoint_async", endpoint)
+    monkeypatch.setattr(internal_client, "_async_transport", transport)
+    async with aclosing(internal_client.browser_channel_events("fixture")) as events:
+        assert await anext(events) == {"type": "ready"}
+        if tail == "complete":
+            frame = await anext(events)
+            assert frame["type"] == "fixture" and frame["text"].endswith("aé")
+            assert await anext(events) == {"type": "pong", "seq": 1}
+            with pytest.raises(StopAsyncIteration):
+                await anext(events)
+        else:
+            with pytest.raises(MobileError, match="invalid_frame"):
+                await anext(events)
 
 
 def _link(client, state, credential):
@@ -883,8 +1052,8 @@ def _activate_snapshot_hold(state, client):
     return caller, hold_id
 
 
-@pytest.mark.parametrize("code", ["ok", "user_turn"])
-def test_snapshot_command_round_trips_through_the_protected_channel(account_socket, monkeypatch, capsys, code):
+@pytest.mark.parametrize("payload", ["page", "screenshot-shape", "limit", "user_turn"])
+def test_snapshot_command_round_trips_through_the_protected_channel(account_socket, monkeypatch, capsys, payload):
     state = account_socket
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
@@ -907,9 +1076,19 @@ def test_snapshot_command_round_trips_through_the_protected_channel(account_sock
             assert read == {
                 "type": "browser.read", "hold_id": hold_id, "kind": "snapshot", "operation_id": read["operation_id"],
             }
-            # Large enough to cross the ordinary IPC body limit, with multibyte
-            # content to catch byte-counting and transport serialization errors.
-            snapshot = "Example invoice café\n" * 1600
+            code = "user_turn" if payload == "user_turn" else "ok"
+            snapshot = "Example invoice café\n" * 4600
+            if payload == "screenshot-shape":
+                size = (400, 400)
+                pixels = hashlib.shake_256(b"synthetic image").digest(size[0] * size[1] * 3)
+                image = BytesIO()
+                Image.frombytes("RGB", size, pixels).save(image, format="PNG")
+                snapshot = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode("ascii")
+                assert len(snapshot) > 8 * _CHUNK_BYTES
+            elif payload == "limit":
+                envelope = _snapshot_reply(read, code, snapshot="")
+                overhead = len(json.dumps(envelope, separators=(",", ":")).encode())
+                snapshot = "x" * (MAX_PROTECTED_FRAME_BYTES - overhead)
             client.send(_snapshot_reply(read, code, **({"snapshot": snapshot} if code == "ok" else {})))
             assert call.result(timeout=4) == (0 if code == "ok" else 1)
         output = capsys.readouterr()
