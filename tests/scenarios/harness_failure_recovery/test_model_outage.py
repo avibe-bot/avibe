@@ -152,6 +152,122 @@ async def test_completed_outage_episode_wakes_caller_once(monkeypatch, tmp_path,
     )
 
 
+@pytest.mark.parametrize("case", ["idle", "restart", "busy-backlog", "ready-backlog"])
+@pytest.mark.asyncio
+async def test_supervised_outage_summary(monkeypatch, tmp_path, case):
+    """HFR-499 / HFR-501: scheduler startup, not a manual flush, must wake the caller once."""
+    caller, worker = [_make_avibe_session(monkeypatch, tmp_path, scope_native_id=name) for name in ("caller", "worker")]
+    requests = TaskExecutionStore()
+    sqlite = requests.sqlite_backend
+    controller = _avibe_controller_double(gate=None, handle_scheduled_message=None)
+    claimed = []
+    sent = []
+    backlog = case.endswith("backlog")
+    callbacks_at_first_emit = []
+
+    async def execute(request):
+        claimed.append(request)
+        sqlite.record_run_output(request.id, output_id="complete", text="ok", terminal_status="succeeded")
+
+    async def emit(run, _notice, evidence):
+        if not sent:
+            callbacks_at_first_emit.extend(row["id"] for row in requests.list_runs() if row["source_kind"] == "callback")
+        sent.append(run["id"])
+        evidence.delivered_id = run["id"]
+        evidence.send_returned = True
+        return True
+
+    def scheduler():
+        controller.session_turns = SessionTurnManager(controller, build_context=_context)
+        controller.session_turns._engine = sqlite.engine
+        controller.runtime_work_supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, lane_capacity=1 if backlog else 4)
+        service = ScheduledTaskService(controller, ScheduledTaskStore(tmp_path / "tasks.json"), requests)
+        controller.scheduled_task_service = service
+        service._execute_claimed_request = execute
+        service._emit_failure_notice = emit
+        return service, controller.runtime_work_supervisor
+
+    async def settled():
+        # Observe a full supervisor pass, including the negative assertion while busy.
+        lanes = [supervisor._registrations[lane] for lane in (RuntimeWorkLane.FAILURE_NOTICES, RuntimeWorkLane.REQUESTS)]
+        while service._inflight_executions or any(
+            lane.event.is_set() or lane.scan_started_at is not None or lane.workers for lane in lanes
+        ):
+            await asyncio.sleep(0.01)
+
+    service, supervisor = scheduler()
+    ids = [requests.enqueue_agent_run(session_id=worker, message=str(i), callback_session_id=caller).id for i in range(2)]
+    for ref in ids:
+        assert requests.claim(ref)
+    with sqlite.engine.begin() as conn:
+        # Use the terminal writer to produce the skipped callbacks and the pending key.
+        controller.session_turns._record_turn_carry_notices(
+            conn, worker, "episode", {"outage_runs": {ref: {} for ref in ids}},
+        )
+        last = deliveries.enqueue_queued(conn, scope_id=None, session_id=worker, text="last input")
+        last = deliveries.cas_delivery(
+            conn, last["id"], expected_version=last["version"], expected_states=("queued",), values={},
+            history_event={"kind": "outage_trial", "turn_id": "last", "episode": "episode"},
+        )
+        batch = deliveries.claim_start_batch(conn, turn_id="last", session_id=worker, backend="codex",
+                                             deliveries=[last], dispatch_text="last input")
+        assert deliveries.bind_native_start(conn, "last", expected_version=batch["turn"]["version"], runtime_key="worker",
+                                            runtime_turn_id="last", native_turn_id=None)
+        deliveries.materialize_start_acceptance(conn, turn_id="last", evidence={})
+    for ref in ids:
+        failed = requests.get_run(ref)
+        assert (failed["status"], failed["callback_status"]) == ("failed", "skipped")
+    assert not sqlite.list_owed_failure_notices()
+    ordinary = []
+    if backlog:
+        for i in range(3):
+            ref = requests.enqueue_agent_run(session_id=worker, message=f"ordinary {i}").id
+            assert requests.claim(ref)
+            sqlite.record_run_output(ref, output_id="failure", text="", terminal_status="failed", error="boom")
+            ordinary.append(ref)
+        assert len(sqlite.list_owed_failure_notices()) == len(ordinary)
+    try:
+        if case != "ready-backlog":
+            service.start()
+            await supervisor.activate()
+            await asyncio.wait_for(settled(), 5)
+            assert sorted(sent) == sorted(ordinary)
+            assert not claimed and not requests.list_pending()
+        if case == "restart":
+            await service.stop()
+            await supervisor.stop()
+            service, supervisor = scheduler()
+        with sqlite.engine.begin() as conn:
+            assert deliveries.terminalize_turn(
+                conn, "last", outcome="completed", settled_by="terminal_result", evidence_kind="terminal_result",
+            )["changed"]
+        if case in {"restart", "ready-backlog"}:
+            service.start()
+            await supervisor.activate()
+        else:
+            supervisor.notify(RuntimeWorkLane.FAILURE_NOTICES)
+        await asyncio.wait_for(settled(), 5)
+        assert sorted(sent) == sorted(ordinary)
+        assert [(run.session_id, run.metadata["outage_action_run_ids"]) for run in claimed] == [(caller, sorted(ids))]
+        if case == "ready-backlog":
+            assert callbacks_at_first_emit == [claimed[0].id]
+        assert claimed[0].prompt == (
+            f"These runs couldn't finish; retry them if you still need the results: {', '.join(sorted(ids))}"
+        )
+        if case == "restart":
+            await service.stop()
+            await supervisor.stop()
+            service, supervisor = scheduler()
+            service.start()
+            await supervisor.activate()
+        supervisor.notify(RuntimeWorkLane.FAILURE_NOTICES, reset_cursor=True)
+        await asyncio.wait_for(settled(), 5)
+        assert [row["id"] for row in requests.list_runs() if row["source_kind"] == "callback"] == [claimed[0].id]
+    finally:
+        await service.stop()
+        await supervisor.stop()
+
+
 @pytest.mark.asyncio
 async def test_trial_restart_before_fence_can_launch_the_original_claim(monkeypatch, tmp_path):
     """HFR-500: a process cut before the native fence does not consume the held input."""

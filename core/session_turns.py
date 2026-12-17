@@ -7666,6 +7666,16 @@ class SessionTurnManager:
             self._record_turn_carry_notices(conn, session_id, turn_id, notices)
         return carried
 
+    # A key range, not LIKE: seek directly to pending work and exclude done tombstones.
+    _OUTAGE_ACTION_PREFIX = "harness_outage_action:"
+    _PENDING_OUTAGE_ACTIONS = and_(
+        state_meta.c.key >= _OUTAGE_ACTION_PREFIX, state_meta.c.key < "harness_outage_action;",
+    )
+
+    def has_pending_outage_action_summaries(self) -> bool:
+        with self._sqlite_engine().connect() as reader:
+            return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
+
     def _record_outage_action_summary(
         self, conn: Connection, session_id: str, turn_id: str, *, run_ids: Iterable[str], retained: Iterable[str] = (),
         admitted: Mapping[str, Any] | None = None,
@@ -7739,7 +7749,7 @@ class SessionTurnManager:
                     conn.execute(update(agent_runs).where(agent_runs.c.id == row["id"]).values(
                         metadata_json=json.dumps(metadata), callback_status="skipped",
                     ))
-            entry_key = f"harness_outage_action:{episode}:{caller}"
+            entry_key = f"{self._OUTAGE_ACTION_PREFIX}{episode}:{caller}"
             finalized_key = f"harness_outage_action_done:{episode}:{caller}"
             if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == finalized_key)):
                 continue  # Neither reopen nor create a second waking prompt.
@@ -7762,8 +7772,6 @@ class SessionTurnManager:
         from storage.background import enqueue_run_in_connection
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
-        prefix = "harness_outage_action:"
-        predicate = and_(state_meta.c.key >= prefix, state_meta.c.key < "harness_outage_action;")
         def ready(conn: Connection, entry: dict[str, Any], busy: dict[str, bool]) -> bool:
             episode = entry["episode"]
             if episode not in busy:
@@ -7781,7 +7789,8 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as reader:
             busy: dict[str, bool] = {}
-            keys = [row.key for row in reader.execute(select(state_meta.c.key, state_meta.c.value_json).where(predicate))
+            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_OUTAGE_ACTIONS)
+            keys = [row.key for row in reader.execute(pending)
                     if ready(reader, json.loads(row.value_json), busy)]
         if not keys:
             return False
@@ -7832,7 +7841,7 @@ class SessionTurnManager:
                     delivery_store.close_outage_episode(conn, route, entry["episode"])
                 # Tombstone is outside the pending scan: restart cannot send this episode twice.
                 conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(
-                    key=row["key"].replace(prefix, "harness_outage_action_done:", 1), value_json="{}",
+                    key=row["key"].replace(self._OUTAGE_ACTION_PREFIX, "harness_outage_action_done:", 1), value_json="{}",
                 ))
         return enqueued
 

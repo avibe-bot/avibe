@@ -10486,6 +10486,24 @@ async def test_unlinked_turn_end_never_enters_successor_write_transaction(manage
     assert await manager._resume_linked_control_successor("ses_fsm", turn_id) is None
 
 
+def test_outage_summary_probe_seeks_pending_keys(managers):
+    """A quiet scheduler tick must not scan the history of completed episodes."""
+    from sqlalchemy import event
+
+    manager, _, engine, *_ = managers
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", explain)
+    try:
+        assert not manager.has_pending_outage_action_summaries()
+    finally:
+        event.remove(engine, "before_cursor_execute", explain)
+    assert any("SEARCH state_meta" in plan and "key>? AND key<?" in plan for plan in plans), plans
+
+
 def test_outage_episode_reads_only_live_turns(managers):
     """The summary tick and writer recheck must not scan terminal Turn history."""
     from sqlalchemy import event
