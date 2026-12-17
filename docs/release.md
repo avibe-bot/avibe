@@ -33,8 +33,10 @@ Require **both**:
    `scripts/ci_release_backstop.py`—which is also invoked by
    `scripts/direct_transport_release.py`—and `scripts/testflight_source_gate.py`).
    **Exact-SHA proof (`proof_sha == source_sha`) is the default everywhere.**
+   Ancestor mode is off by default and no workflow enables it; before opting
+   in, a workflow must re-verify the proof at publication, not just at preflight.
    All current workflows, including RC and stable tags, Desktop Stage 2, and
-   `release_ai.yml` dry runs, require it. TestFlight and direct-transport stay
+   `release_ai.yml` dry runs, require an exact proof. TestFlight and direct-transport stay
    exact-only. The checker defaults to `allow_ancestor=False`; only trusted
    rehearsal code may explicitly pass `--allow-ancestor` to
    `ci_release_backstop.py --source-sha` (optionally with `--unpublished-tag`
@@ -49,10 +51,10 @@ Require **both**:
    created and completed within 7 days (smallest `ahead_by`, then highest run
    ID). It never skips past a failed check on that ancestor. Reuse requires
    schema v2, at most 50 commits and fewer than 300 files, zero audited Scheme
-   A1 input changes (checking both `filename` and `previous_filename`), and
-   no non-green or unfinished RC run in `(proof_sha, source_sha]`. On `proof_sha`
-   itself, unfinished runs and newer failures also block reuse; earlier
-   completed failures stay in the receipt. The checker requires identical
+   A1 input changes (checking both `filename` and `previous_filename` without
+   regard to case), and no non-green or unfinished RC run in `(proof_sha, source_sha]`.
+   On `proof_sha` itself, unfinished runs and newer failures also block reuse;
+   earlier completed failures stay in the receipt. The checker requires identical
    `.github/workflows/ios-gate.yml` (`source_sha` vs `workflow_sha`) and
    `ios/ci/dormant-feature-rc.tsv` (`source_sha` vs `proof_sha`) blobs, a matching
    `rc_set_sha256` at `source_sha`, the pinned Xcode/SDK toolchain on all four
@@ -63,10 +65,12 @@ Require **both**:
    The checker searches all ages and statuses for the source head and, before
    reuse, every head through the proof commit, including both endpoints. It
    also checks the latest 200 master runs by evaluated title. For reuse it
-   additionally checks all master runs created since UTC midnight 8 days ago
-   (one day of buffer); a truncated window or head search fails closed. An
-   older dispatch on a different head outside those searches may be invisible
-   even if rerun today. If such a run is in question, require an exact proof.
+   additionally checks all master runs created since UTC midnight 31 days ago,
+   covering the 30-day GitHub Actions rerun window plus a one-day buffer. A
+   truncated window or head search fails closed. Older, no longer rerunnable
+   dispatches on other heads can fall outside these searches; require an exact
+   proof if such a run is in question. The checker re-reads the selected run
+   after verifying its evidence to confirm the same attempt is still green.
    The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
    `workflow_dispatch` event, exact server-side
    `run.display_title == "ios-gate rc <proof_sha>"` (no fallback to `run.name`,

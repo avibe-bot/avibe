@@ -68,6 +68,7 @@ IOS_SHELL_WORKFLOW_PATH = ".github/workflows/ios-shell.yml"
 RC_CANDIDATE_SET_PATH = "ios/ci/rc-candidate-set.tsv"
 DORMANT_FEATURE_RC_PATH = "ios/ci/dormant-feature-rc.tsv"
 DEFAULT_MAX_ANCESTOR_AGE_DAYS = 7
+RERUNNABLE_WINDOW_DAYS = 30
 COMPARE_MAX_COMMITS = 50
 COMPARE_MAX_FILES = 300
 # Canonical audited Scheme A1 input paths for ios-gate.yml (sorted lexicographically).
@@ -183,8 +184,10 @@ def _validate_repo_relative_posix_path(path: Any, *, label: str = "path") -> str
 
 def _path_matches_trigger(path: str) -> bool:
     """Return True iff repo-relative POSIX ``path`` matches ``IOS_GATE_TRIGGER_PATHS`` (strict, no fnmatch quirks)."""
-    normalized = _validate_repo_relative_posix_path(path, label="compare file path")
+    # A differently cased Git path can still replace a build input on macOS.
+    normalized = _validate_repo_relative_posix_path(path, label="compare file path").casefold()
     for pattern in IOS_GATE_TRIGGER_PATHS:
+        pattern = pattern.casefold()
         if pattern.endswith("/**"):
             prefix = pattern[:-2]  # e.g. "ios/"
             if normalized == prefix[:-1] or normalized.startswith(prefix):
@@ -2404,19 +2407,18 @@ def _compare_ancestor(api: Any, *, proof_sha: str, source_sha: str) -> dict[str,
         raise IosCandidateProofError(
             f"GitHub returned invalid compare response for {proof_sha[:12]}...{source_sha[:12]}"
         )
-    merge_base = page1.get("merge_base_commit")
-    base_sha = (
-        merge_base.get("sha").lower()
-        if isinstance(merge_base, dict) and isinstance(merge_base.get("sha"), str)
-        else ""
-    )
+    status = page1.get("status")
     behind_by = page1.get("behind_by")
+    merge_base = page1.get("merge_base_commit")
     if (
-        page1.get("status") != "ahead"
+        status not in ("ahead", "behind", "diverged", "identical")
         or type(behind_by) is not int
-        or behind_by != 0
-        or base_sha != proof_sha
+        or behind_by < 0
+        or not isinstance(merge_base, dict)
     ):
+        raise IosCandidateProofError(f"Invalid compare topology for {proof_sha[:12]}...{source_sha[:12]}")
+    base_sha = _normalize_sha40(merge_base.get("sha"), label="compare merge base")
+    if status != "ahead" or behind_by != 0 or base_sha != proof_sha:
         return None
 
     distance = page1.get("ahead_by")
@@ -2685,9 +2687,10 @@ def _check_ancestor_history(
                 continue
             if sha == proof_sha and rid < run["id"] and other.get("status") == "completed":
                 # A rerun keeps its original run ID even if it failed after the green proof.
-                updated = other.get("updated_at")
-                if (updated is None and other["run_attempt"] == 1) or (
-                    updated is not None and _parse_utc_timestamp(updated, label=f"run {rid} updated_at") < proof_time
+                conclusion = other.get("conclusion")
+                if (
+                    isinstance(conclusion, str) and conclusion.strip()
+                    and _parse_utc_timestamp(other.get("updated_at"), label=f"run {rid} updated_at") < proof_time
                 ):
                     prior.append(_run_detail(other))
                     continue
@@ -2799,6 +2802,18 @@ def _prove_ios_ancestor(
         expected_toolchain=expected_toolchain,
         verdict_max_age=(now_utc, max_ancestor_age_days),
     )
+    # The selected workflow head may be outside the range, and its run can
+    # restart while we verify the jobs and download the shard evidence.
+    current = api.get(f"actions/runs/{run_id}")
+    if (
+        not isinstance(current, dict)
+        or current.get("id") != run_id
+        or type(current.get("run_attempt")) is not int
+        or current["run_attempt"] != attempt
+        or not _green(current)
+        or _normalize_sha40(current.get("head_sha"), label=f"run {run_id} head_sha") != workflow_sha
+    ):
+        raise IosCandidateProofError(f"Ancestor proof refused: run {run_id} changed during evidence verification")
 
     return replace(
         verified,
@@ -2827,8 +2842,8 @@ def prove_ios_candidate(
 
     Exact-SHA only unless explicitly opted in. A dispatch can test a different
     SHA from its master workflow head, so supplement the all-age head search
-    with recent master runs. For ancestor reuse require a complete, buffered
-    creation window across *all* master heads, plus all-age searches on each
+    with recent master runs. For ancestor reuse cover the full rerunnable
+    window across *all* master heads, plus all-age searches on each
     head in the range. Outside that window an old distinct-head dispatch is
     visible only if found in the recent sample or a queried workflow head.
     """
@@ -2848,7 +2863,10 @@ def prove_ios_candidate(
         if effective_now.tzinfo is None:
             raise IosCandidateProofError("now_utc must be timezone-aware")
         effective_now = effective_now.astimezone(timezone.utc)
-        since = (effective_now - timedelta(days=max_ancestor_age_days + 1)).date()
+        # Reruns retain the original creation date. Widen negative evidence,
+        # not the independent seven-day limit for accepting a green proof.
+        window_days = max(max_ancestor_age_days, RERUNNABLE_WINDOW_DAYS) + 1
+        since = (effective_now - timedelta(days=window_days)).date()
         _collect_rc_runs(api, history, branch=MASTER_BRANCH, created=f">={since.isoformat()}")
         if source_sha not in history:
             return _prove_ios_ancestor(

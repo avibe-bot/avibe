@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import posixpath
 import re
+import subprocess
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -264,6 +265,8 @@ class FakeCandidateApi:
             return {"total_count": len(rows), "jobs": rows}
         if path == "actions/workflows/ios-gate.yml/runs":
             return _workflow_runs_page(self.ios_runs, query or {})
+        if match := re.fullmatch(r"actions/runs/(\d+)", path):
+            return next(dict(run) for run in self.ios_runs if run["id"] == int(match[1]))
         if path.startswith("actions/runs/") and path.endswith("/artifacts"):
             run_id = int(path.split("/")[2])
             rows = self.ios_artifacts.get(run_id, [])
@@ -2119,7 +2122,7 @@ def test_ancestor_range_is_bounded_and_every_commit_checked_without_age_or_statu
     assert {q["head_sha"] for q in queries if "head_sha" in q} == {ANCESTOR_SHA, *shas}
     assert all("status" not in q and "created" not in q for q in queries if "head_sha" in q)
     assert all("status" not in q for q in queries)
-    assert [q["created"] for q in queries if "created" in q] == [">=2026-12-08"]
+    assert [q["created"] for q in queries if "created" in q] == [">=2026-11-15"]
 
     api = _make_ancestor_api(commits=[{"sha": sha} for sha in [MID_SHA, *shas]])
     with pytest.raises(ios_proof.IosCandidateProofError, match="ahead_by=51"):
@@ -2219,6 +2222,66 @@ def test_proof_sha_prior_failures_are_retained_but_an_older_run_rerun_today_bloc
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
 
 
+@pytest.mark.parametrize("change", [
+    {"run_attempt": 2}, {"run_attempt": True}, {"status": "queued"},
+    {"conclusion": "failure"}, {"head_sha": OTHER_SHA},
+])
+def test_ancestor_run_must_still_match_after_verifying_evidence(change, monkeypatch) -> None:
+    api = _make_ancestor_api()
+    get = api.get
+    downloaded = []
+    get_bytes = api.get_bytes
+
+    def download(path):
+        downloaded.append(path)
+        return get_bytes(path)
+
+    def changed_run(path, *, query=None):
+        result = get(path, query=query)
+        if path == "actions/runs/800":
+            assert "actions/artifacts/80013/zip" in downloaded  # Last producing shard.
+            return {**result, **change}
+        return result
+
+    monkeypatch.setattr(api, "get_bytes", download)
+    monkeypatch.setattr(api, "get", changed_run)
+    with pytest.raises(ios_proof.IosCandidateProofError, match="run 800 changed"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize("conclusion, updated", [
+    ("failure", None), (None, None), ("failure", "invalid"), ("failure", "2026-12-15T12:00:00Z"),
+    (None, "2026-12-14T12:00:00Z"), ("", "2026-12-14T12:00:00Z"), ("  ", "2026-12-14T12:00:00Z"),
+])
+def test_proof_sha_requires_explicit_prior_conclusion_and_earlier_timestamp(conclusion, updated) -> None:
+    prior = _rc_run(799, conclusion=conclusion, display_title=ios_proof.expected_rc_run_name(ANCESTOR_SHA))
+    if updated is not None:
+        prior["updated_at"] = updated
+    api = _make_ancestor_api(extra_runs=[prior])
+    with pytest.raises(ios_proof.IosCandidateProofError, match="run 799"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize("override", [
+    {}, {"behind_by": -1}, {"behind_by": False}, {"status": "unknown", "behind_by": 0},
+    {"merge_base_commit": None, "behind_by": 0}, {"merge_base_commit": {"sha": "abc"}, "behind_by": 0},
+])
+def test_malformed_nearer_compare_cannot_fall_back_to_clean_farther_proof(override) -> None:
+    nearer, *_ = _v2_clean_ancestor_run(run_id=900, proof_sha=MID_SHA)
+    api = _make_ancestor_api(extra_runs=[nearer])
+    comparison = {
+        "status": "ahead", "merge_base_commit": {"sha": MID_SHA}, "ahead_by": 1, "total_commits": 1,
+        "commits": [{"sha": SOURCE_SHA}], "files": [{"filename": "ios/Avibe/App.swift", "status": "modified"}],
+    }
+    api.compare_pages[MID_SHA, SOURCE_SHA] = {1: {**comparison, **override}}
+    with pytest.raises(ios_proof.IosCandidateProofError, match="[Ii]nvalid compare"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+    if not override:
+        api.compare_pages[MID_SHA, SOURCE_SHA][1]["behind_by"] = 0
+        with pytest.raises(ios_proof.IosCandidateProofError, match="modifies iOS-gate input path"):
+            ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
 @pytest.mark.parametrize("distance", [2, 3])
 def test_ancestor_order_uses_distance_then_run_id(distance: int) -> None:
     # A shadow run dispatched later behind an iOS change must not hide a nearer proof.
@@ -2282,6 +2345,9 @@ def test_threat_8_cancelled_runs_do_not_evict_green_ancestor_and_ahead_commit_is
         ([{"filename": "tests/fixtures/push/sample.json", "status": "added"}], "modifies iOS-gate input path"),
         ([{"filename": "assets/mascot/new.png", "status": "added"}], "modifies iOS-gate input path"),
         ([{"filename": "packaging/iroh-apple/release.json", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "UI/src/x.ts", "status": "added"}], "modifies iOS-gate input path"),
+        ([{"filename": "IOS/Avibe/App.swift", "status": "modified"}], "modifies iOS-gate input path"),
+        ([{"filename": "docs/x", "previous_filename": "IOS/Old.swift", "status": "renamed"}], "renames iOS-gate input path"),
         # Threat #1: rename OUT of ios/, rename INTO ui/, missing previous_filename, directory replacement, malformed paths.
         ([{"filename": "docs/Old.swift", "previous_filename": "ios/Old.swift", "status": "renamed"}], "renames iOS-gate input path"),
         ([{"filename": "ui/src/New.ts", "previous_filename": "docs/New.ts", "status": "renamed"}], "modifies iOS-gate input path"),
@@ -2296,6 +2362,7 @@ def test_threat_8_cancelled_runs_do_not_evict_green_ancestor_and_ahead_commit_is
     ],
     ids=[
         "ios", "ui", "dockerfile", "message-types", "proof-script", "push-fixture", "mascot", "iroh-apple",
+        "case-ui", "case-ios", "case-rename",
         "rename-out-of-ios", "rename-into-ui", "rename-missing-prev", "rename-empty-prev", "dir-to-file-ios",
         "dotdot-path", "leading-slash", "backslash", "nul-byte", "empty-filename",
     ],
@@ -2582,7 +2649,7 @@ def test_evicted_exact_sha_runs_and_older_created_reruns_are_never_bypassed() ->
 def test_exact_rediscovery_during_per_head_checks_cannot_be_bypassed() -> None:
     # An old exact dispatch on the proof head can be outside both master searches.
     drills = [_rc_run(2000 + i, display_title=ios_proof.expected_drill_run_name(OTHER_SHA)) for i in range(205)]
-    exact = {**_rc_run(701, head_sha=ANCESTOR_SHA), "created_at": "2026-11-30T12:00:00Z"}
+    exact = {**_rc_run(701, head_sha=ANCESTOR_SHA), "created_at": "2026-11-10T12:00:00Z"}
     api = _make_ancestor_api(extra_runs=[*drills, exact])
     with pytest.raises(ios_proof.IosCandidateProofError, match="run 701.*missing ios-gate-rc-proof-1.*refusing ancestor"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
@@ -2593,7 +2660,7 @@ def test_old_history_does_not_exhaust_search_or_hide_same_head_reruns() -> None:
     # not mask a much older failed run being re-run on an intermediate head.
     history = [
         {**_rc_run(2000 + i, display_title=ios_proof.expected_drill_run_name(OTHER_SHA)),
-         "created_at": "2026-12-02T10:00:00Z"}
+         "created_at": "2026-11-12T10:00:00Z"}
         for i in range(1005)
     ]
     api = _make_ancestor_api(extra_runs=history)
@@ -2603,27 +2670,31 @@ def test_old_history_does_not_exhaust_search_or_hide_same_head_reruns() -> None:
     api.ios_runs.append({
         **_rc_run(100, head_sha=MID_SHA, attempt=2, status="in_progress", conclusion=None,
                   display_title=ios_proof.expected_rc_run_name(MID_SHA)),
-        "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-16T14:00:00Z",
+        "created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-11-16T14:00:00Z",
     })
     with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 100"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
 
 
 @pytest.mark.parametrize("sha", [SOURCE_SHA, MID_SHA, ANCESTOR_SHA])
-def test_bounded_scan_catches_distinct_head_reruns_beyond_recent_sample(sha: str) -> None:
+@pytest.mark.parametrize("status", ["queued", "in_progress", "completed"])
+def test_bounded_scan_catches_distinct_head_reruns_beyond_recent_sample(sha: str, status: str) -> None:
     recent = [{**_rc_run(2000 + i, display_title=ios_proof.expected_drill_run_name(OTHER_SHA)),
                "created_at": "2026-12-16T10:00:00Z"} for i in range(205)]
-    queued = {**_rc_run(850, attempt=2, status="queued", conclusion=None,
-                        display_title=ios_proof.expected_rc_run_name(sha)),
-              "created_at": "2026-12-15T13:00:00Z"}
-    api = _make_ancestor_api(extra_runs=[*recent, queued])
-    with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 850"):
+    rerun = {
+        **_rc_run(799, head_sha=OTHER_SHA, attempt=2, status=status,
+                  conclusion="failure" if status == "completed" else None,
+                  display_title=ios_proof.expected_rc_run_name(sha)),
+        "created_at": "2026-12-01T13:00:00Z", "updated_at": "2026-12-16T14:00:00Z",
+    }
+    api = _make_ancestor_api(extra_runs=[*recent, rerun])
+    with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 799"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
 
 
 def test_truncated_discovery_window_fails_closed() -> None:
     recent = [{**_rc_run(2000 + i, display_title=ios_proof.expected_drill_run_name(OTHER_SHA)),
-               "created_at": "2026-12-16T10:00:00Z"} for i in range(1000)]
+               "created_at": "2026-12-01T10:00:00Z"} for i in range(1000)]
     api = _make_ancestor_api(extra_runs=recent)
     with pytest.raises(ios_proof.IosCandidateProofError, match="invalid list response|1,000-result limit"):
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
@@ -2695,6 +2766,15 @@ def test_threat_9_10_12_drill_optional_pr_rc_set_dormant_and_v1_rejected_in_ance
     api_v1 = _make_ancestor_api(run_kwargs={"schema_version": 1})
     with pytest.raises(ios_proof.IosCandidateProofError, match="schema_version=2 is strictly required"):
         ios_proof.prove_ios_candidate(api_v1, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+def test_a1_inputs_have_no_tracked_symlinks_or_submodules() -> None:
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=ROOT, text=True)
+    for entry in entries.rstrip("\0").split("\0"):
+        metadata, path = entry.split("\t", 1)
+        if ios_proof._path_matches_trigger(path):
+            assert not metadata.startswith(("120000 ", "160000 ")) and Path(path).name != ".gitmodules", path
+    assert not (ROOT / ".gitmodules").exists()
 
 
 def test_ios_gate_trigger_paths_ast_pbxproj_and_ui_out_of_tree_drift_guard() -> None:
