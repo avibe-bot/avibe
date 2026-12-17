@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from pathlib import Path
 from datetime import datetime, timezone
 
 import pytest
@@ -112,6 +113,22 @@ def test_a_gemini_subscription_model_keeps_the_function_and_runs_google_search_a
     assert request["tools"] == [{"googleSearch": {}}]
     assert "with Google Search" in request["systemInstruction"]["parts"][0]["text"]
     assert request["contents"] == [{"role": "user", "parts": [{"text": "今天的 BTC 价格"}]}]
+
+
+def test_hosted_executor_antigravity_web_search_request_matches_engine_baseline():
+    """The exact payload hosted_executor builds for web_search must match the baseline the engine
+    conversion test reads; changing the executor shape turns this red instead of silently skipping conversion."""
+
+    baseline = json.loads(
+        (Path(__file__).parent / "fixtures" / "antigravity_hosted_executor_search_request.json").read_text(encoding="utf-8")
+    )
+    query = baseline["contents"][0]["parts"][0]["text"]
+    request = executor_request(
+        ExecutorCall("web_search", {"query": query}), _antigravity(), "gemini-3.5-flash-lite", {"type": "google_search"}, (),
+    )
+
+    assert request.protocol == "google"
+    assert dict(request) == baseline
 
 
 @pytest.mark.parametrize(

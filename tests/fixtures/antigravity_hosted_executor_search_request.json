@@ -1,0 +1,27 @@
+{
+  "systemInstruction": {
+    "parts": [
+      {
+        "text": "You are a search executor. Search the web once for the user's query with Google Search. Then list what you found as a numbered list, most relevant first. For each result, write one or two sentences stating what the page says about the query, and cite the result in each sentence. Write nothing else."
+      }
+    ]
+  },
+  "contents": [
+    {
+      "role": "user",
+      "parts": [
+        {
+          "text": "CLIProxyAPI latest release"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "googleSearch": {}
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 4096
+  }
+}
