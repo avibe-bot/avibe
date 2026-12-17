@@ -1986,14 +1986,26 @@ def test_handover_transfers_only_to_the_registered_harness_occurrence(account_so
 
 
 @pytest.mark.parametrize("kind", ["watch", "task"])
-def test_registered_handover_follows_the_harness_produced_run(account_socket, kind):
+def test_registered_handover_follows_the_harness_produced_run(account_socket, monkeypatch, kind):
+    from config.paths import get_sqlite_state_path
+    from core import scheduled_tasks_store, task_execution_store, watches as watches_module
     from core.scheduled_tasks import ScheduledTaskService
     from core.scheduled_tasks_store import ScheduledTaskStore
     from core.task_execution_store import TaskExecutionStore
     from core.watches import ManagedWatchService, ManagedWatchStore
+    from storage.background import SQLiteBackgroundTaskStore
     from storage.models import agent_runs
 
     state = account_socket
+    database = get_sqlite_state_path()
+
+    def open_store(**kwargs):
+        return SQLiteBackgroundTaskStore(database, **kwargs)
+
+    # The test app has already initialized this database. Bind the fixture stores
+    # directly so their constructors do not race the app's startup import probe.
+    for module in (task_execution_store, scheduled_tasks_store, watches_module):
+        monkeypatch.setattr(module, "SQLiteBackgroundTaskStore", open_store)
     requests = TaskExecutionStore()
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)

@@ -97,7 +97,9 @@ def child(path, session_id, claims):
     # The test runner must have isolated all OS and application state first.
     test_root = Path(gettempdir()).resolve()
     state_root = Path(os.environ["AVIBE_HOME"]).resolve()
-    assert state_root != Path.home().resolve() and state_root.is_relative_to(test_root.parent)
+    assert state_root != Path.home().resolve() and any(
+        state_root.is_relative_to(root) for root in (test_root, test_root.parent / "p")
+    )
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
     device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
     cloud = V2Config.load().remote_access.vibe_cloud
