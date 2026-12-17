@@ -35,7 +35,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
-from core.agent_input import AgentInputMetadata, harness_hint, harness_source
+from core.agent_input import AgentInputMetadata, harness_hint, harness_source, im_dispatch_text
 from core.backend_failure import backend_failure_notification_output, harness_run_identity
 from core.message_context import (
     TERMINAL_COMMIT_KEY,
@@ -497,7 +497,12 @@ def _collect_delivery_segment(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     return segment
 
 
-def _delivery_dispatch_text(delivery: dict[str, Any]) -> str:
+def _delivery_dispatch_text(delivery: dict[str, Any], *, batch: bool = False) -> str:
+    if batch:
+        payload = delivery_store.delivery_payload(delivery) if "snapshot_json" in delivery else delivery
+        provenance = _scheduled_provenance(payload)
+        if provenance and (origin := provenance["platform_specific"].get("im_origin")):
+            return im_dispatch_text(origin, payload["text"], batch=True)
     text = str(delivery.get("dispatch_text") or "")
     admission = delivery_store.delivery_admission_context(delivery)
     route = admission.get("message_handler_route")
@@ -518,7 +523,7 @@ def _delivery_dispatch_text(delivery: dict[str, Any]) -> str:
 
 
 def _segment_dispatch_text(segment: list[dict[str, Any]]) -> str:
-    texts = [_delivery_dispatch_text(row) for row in segment]
+    texts = [_delivery_dispatch_text(row, batch=len(segment) > 1) for row in segment]
     texts = [text for text in texts if text.strip()]
     leader = segment[0] if segment else {}
     if "snapshot_json" in leader:
