@@ -12,7 +12,7 @@ Use this skill when the user asks you to configure, repair, explain, or operate 
 Typical requests include:
 
 - enable a Slack, Discord, Telegram, Lark/Feishu, or WeChat scope
-- route one channel, topic, or DM user to a Bot, or to OpenCode, Claude, Codex, or Antigravity
+- route one channel or DM user to OpenCode, Claude, Codex, or Antigravity
 - set a working directory for a channel or DM user
 - choose a backend model, subagent, or reasoning level
 - show or hide intermediate message types

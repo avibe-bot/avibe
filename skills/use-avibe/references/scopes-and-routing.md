@@ -117,7 +117,7 @@ DM caveat: current DM authorization checks whether the user is bound, not whethe
 
 ### Agent selection
 
-A scope bound to a Bot sends its messages, after the usual gates, to that Bot's one permanent Session as `[Harness: IM <platform> room=<room> channel="<name>" message=<id> sender="<name>"<id> role=admin|member|unbound]` inputs (`channel` only for a group, channel or topic, when known; an ordinary Agent in a room sees the same facts as `[IM ...]`). The Bot answers with `reply(room, text, reply_to?)`, now, later, or never, and has that tool only while an enabled room, topic or DM user is bound to it. Its final reply is not sent to IM, and `reply` reaches only a place bound to that Bot. A newly enabled channel or topic (the owner, in Web Settings) and every newly bound DM user default to the main Bot, on every platform; existing scopes are untouched. `experimental.bot_replies` is gone.
+A scope bound to a Bot sends its messages, after the usual gates, to that Bot's one permanent Session as `[Harness: IM <platform> room=<room> channel="<name>" message=<id> [in_reply=true] sender="<name>"<id> role=admin|member|unbound]` inputs (`channel` only for a group, channel or topic, when known; an ordinary Agent in a room sees the same facts as `[IM ...]`). The Bot answers with `reply(room, text, reply_to?)`, now, later, or never, and has that tool only while an enabled room, topic or DM user is bound to it. Its final reply is not sent to IM, and `reply` reaches only a place bound to that Bot. A newly enabled channel or topic (the owner, in Web Settings) and every newly bound DM user default to the main Bot, on every platform; existing scopes are untouched.
 
 Otherwise Agent resolution priority is:
 

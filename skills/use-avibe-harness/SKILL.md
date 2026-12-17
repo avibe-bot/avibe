@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.9
+version: 0.3.8
 ---
 
 # Use Avibe Harness
@@ -19,7 +19,7 @@ Avibe Harness turns user intent into durable Agent work: scheduled, repeated, ba
 | Watch | Managed waiter that fires when an external condition becomes true |
 | Run | One execution record: status, output, result, or error |
 
-A scope routes work to a Bot or Agent, a Session holds continuity, Tasks and Watches create triggers, and every trigger creates a Run. A bound room reaches a Bot as `[Harness: IM ...]` input (a person), answered by `reply(room, text, reply_to?)`.
+A scope routes work, a Bot or Agent acts, a Session holds continuity, Tasks and Watches create future triggers, and every trigger creates a Run.
 
 ### Choosing the shape
 | Need | Use |
@@ -39,7 +39,7 @@ A scope routes work to a Bot or Agent, a Session holds continuity, Tasks and Wat
 To pick the Agent, model, and effort for new work, load the `choose-model` Skill.
 
 ### Reporting
-A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify the sender or owning Session now. `--sync` waits inline; read results with `vibe runs show`.
+Dispatch inputs name how to report. A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify the sender or owning Session now. `--sync` waits inline; read results with `vibe runs show`.
 
 Add `--no-reply` to an existing `--session-id` or `--bot` message: receiver sees `[No reply needed.]` and should not answer. It opens no delegation/receipt, does not re-arm a pair, closes a reverse pair, rejects `--sync` and forks/new Sessions, and keeps delivery. Callback flags are deprecated no-ops; Vault auto-resume is unchanged.
 
