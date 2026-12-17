@@ -25,7 +25,7 @@ from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
-from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config  # noqa: F401
+from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config, synthetic_custody  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))

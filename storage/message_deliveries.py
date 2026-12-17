@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal
 
@@ -636,39 +636,47 @@ def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
     )
 
 
-def _next_segment_rows(
-    conn: Connection, session_id: str, *, head_only: bool, include_claimable: bool = True,
-) -> list[dict[str, Any]]:
-    """One priority at a time, FIFO within it. Never pass an unresolved write.
-
-    A person's Bot steer reserves the next slot even if the target ends
-    before the receipt lands. Queued P3 work must not steal that slot.
-    """
-    urgent, ordinary = [], []
+def _fifo_candidates(
+    conn: Connection, rows: CursorResult[Any], *, automatic: bool,
+) -> Iterator[dict[str, Any]]:
+    """One priority per batch, FIFO within it. Never cross an unresolved write."""
+    behind_outage = False
+    ordinary = []
+    urgent = False
     fence = None
-    with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
-        for candidate in rows.mappings():
-            row = dict(candidate)
-            if row["state"] != "queued" and fence is None:
-                if urgent:
-                    break
-                if not ordinary:
-                    return [row]
-                fence = row
-            if fence is not None:
-                # Look past the fence only to reserve the next slot, never
-                # to claim it. A different sender's earlier write may settle last.
-                if row["priority"] == "p1" and (row["state"] == "queued" or _person_to_bot(conn, row)):
-                    return [fence]
+    for candidate in rows.mappings():
+        row = dict(candidate)
+        if row["state"] != "queued" and fence is None:
+            if urgent:
+                return
+            if not ordinary:
+                yield row
+                return
+            fence = row
+        if fence is not None:
+            # Look past this fence only to reserve the next slot, never to
+            # claim it. A person's Bot steer may settle after the target ends.
+            if row["priority"] == "p1" and (row["state"] == "queued" or _person_to_bot(conn, row)):
+                yield fence
+                return
+            continue
+        if waiting_for_external_input(row):
+            # Ordinary parked carries still need fresh work to release them.
+            # A route hold instead has its own recovery owner and keeps its place.
+            if automatic and not behind_outage and outage_route(conn, row) is not None:
+                behind_outage = True
+            continue
+        if behind_outage and failure_retry_binding(row, unclaimed_only=True) is None:
+            snapshot = _json_object(row.get("snapshot_json"))
+            if snapshot.get("author") != "user" or snapshot.get("source") == "harness":
                 continue
-            if row["priority"] == "p1":
-                if can_start_carried_batch(conn, session_id, [row]):
-                    if head_only:
-                        return [row]
-                    urgent.append(row)
-            elif not urgent and not (head_only and ordinary) and can_start_carried_batch(conn, session_id, [row]):
-                ordinary.append(row)
-    return urgent or ordinary
+        if row["priority"] == "p1":
+            urgent = True
+            yield row
+        elif not urgent:
+            ordinary.append(row)
+    if not urgent:
+        yield from ordinary
 
 
 def ordering_head(
@@ -676,22 +684,31 @@ def ordering_head(
     session_id: str,
     *,
     include_claimable: bool = True,
+    automatic: bool = False,
 ) -> dict[str, Any] | None:
-    """Next runnable queued row or unresolved ordering fence."""
-    rows = _next_segment_rows(conn, session_id, head_only=True, include_claimable=include_claimable)
-    return rows[0] if rows else None
+    """Next runnable queued row or unresolved ordering fence.
+
+    Explicit promotion and the outage owner's fence check use the underlying
+    order. Automatic work must use the same filter as its batch claim.
+    """
+    with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
+        return next(_fifo_candidates(conn, rows, automatic=automatic), None)
 
 
 def claimable_fifo_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
-    head = ordering_head(conn, session_id)
+    head = ordering_head(conn, session_id, automatic=True)
     return head if head is not None and head["state"] == "queued" else None
 
 
-def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, Any]]:
+def claimable_fifo_prefix(conn: Connection, session_id: str, *, automatic: bool = True) -> list[dict[str, Any]]:
     """Queued prefix before the first unresolved ordering fence."""
-
-    rows = _next_segment_rows(conn, session_id, head_only=False)
-    return [delivery_payload(row) for row in rows if row["state"] == "queued"]
+    with _ordering_rows(conn, session_id) as rows:
+        prefix: list[dict[str, Any]] = []
+        for row in _fifo_candidates(conn, rows, automatic=automatic):
+            if row["state"] != "queued":
+                break
+            prefix.append(delivery_payload(row))
+    return prefix
 
 
 def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:

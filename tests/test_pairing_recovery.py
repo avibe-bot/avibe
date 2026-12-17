@@ -214,6 +214,44 @@ def _save_paired_identity(instance_id="existing"):
     return V2Config.load()
 
 
+@pytest.mark.parametrize("break_fence", [False, True])
+def test_direct_pairing_fences_source_before_config_publication(pairing_host, monkeypatch, break_fence):
+    from core import device_channel_release
+    from core.mobile_health_contract import MobileError
+    from vibe import browser_channel_custody as custody, browser_channel_identity as identity
+
+    assert remote_access.pair("key_A", "https://backend.test")["ok"]
+    original = V2Config.load()
+    epoch = identity.pairing_epoch(original)
+    assert not identity._key_path().exists()
+    from storage import device_registry
+
+    if break_fence:
+        with monkeypatch.context() as patch:
+            def refuse(*args, **kwargs):
+                raise OSError("fixture retirement transaction unavailable")
+
+            patch.setattr(device_registry, "retire_binding", refuse)
+            assert remote_access.pair("key_B", "https://backend.test")["error"] == "pairing_save_failed_after_redeem"
+        assert identity.pairing_epoch(V2Config.load()) == epoch
+        assert not identity._pairing_retired(epoch=epoch, binding=remote_access.device_binding(original))
+        assert remote_access.pair("", "")["ok"]
+    else:
+        _fail_config_publication_once(monkeypatch)
+        assert remote_access.pair("key_B", "https://backend.test")["error"] == "pairing_save_failed_after_redeem"
+        assert identity.pairing_epoch(V2Config.load()) == epoch
+        assert identity._pairing_retired(epoch=epoch)
+        assert remote_access.pair("", "")["ok"]
+    assert identity.pairing_epoch(V2Config.load()) != epoch
+    assert not identity._key_path().exists()
+    # Restore just the config, as may happen independently of the browser key slot.
+    original.save()
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    monkeypatch.setattr(custody, "provision", lambda *args: pytest.fail("Retired epoch reached avault"))
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+
+
 def test_replacing_an_off_pairing_keeps_it_off_across_recovery(pairing_host, monkeypatch):
     _, calls = pairing_host
     assert remote_access.pair("key_A", "https://backend.test")["ok"]

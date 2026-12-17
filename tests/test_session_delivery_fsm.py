@@ -7638,6 +7638,31 @@ def test_terminal_run_retires_its_exact_prewrite_delivery(managers) -> None:
     assert _row(engine, delivery_id)["state"] == "retired"
 
 
+def test_outage_barrier_splits_automatic_fifo_but_not_explicit_promotion(managers) -> None:
+    """HFR-496: a pre-existing runnable prefix must not absorb automation across a hold."""
+    manager, _, engine, _, starts = managers
+    with engine.begin() as conn:
+        def queue(text, second):
+            return delivery_store.enqueue_queued(
+                conn, scope_id=None, session_id="ses_fsm", text=text, author="harness", source="harness",
+                now=f"2026-10-01T00:00:0{second}Z",
+            )
+
+        earlier = queue("earlier", 1)
+        held = queue("retained", 2)
+        later = queue("later", 3)
+        assert delivery_store.cas_delivery(
+            conn, held["id"], expected_version=held["version"], expected_states=("queued",), values={},
+            history_event={"kind": "turn_carry", "wait_for_input": True, "outage_route": ["codex", "model"]},
+        )
+        assert [r["id"] for r in delivery_store.claimable_fifo_prefix(conn, "ses_fsm")] == [earlier["id"]]
+        assert delivery_store.retire_queued(conn, "ses_fsm", earlier["id"])
+        assert delivery_store.claimable_fifo_head(conn, "ses_fsm") is None
+    result = asyncio.run(manager.send_now("ses_fsm", expected_delivery_id=later["id"]))
+    assert result["ok"] and [text for _, text in starts] == ["later"]
+    assert _row(engine, held["id"])["state"] == "queued"
+
+
 def test_unresolved_p1_fence_blocks_later_but_not_older_fifo(managers) -> None:
     """MESSAGE-DELIVERY-101: fallback-capable unknown preserves submission order."""
 

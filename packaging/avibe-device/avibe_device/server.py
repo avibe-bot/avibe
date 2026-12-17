@@ -102,8 +102,8 @@ class ConnectionScope:
             return result
         return await self._effect(invoke)
 
-    async def answer(self, conversation_id, request_id, text):
-        return await self._effect(lambda: self.host.answer(conversation_id, request_id, text))
+    async def answer(self, conversation_id, request_id, text, *, emit=None):
+        return await self._effect(lambda: self.host.answer(conversation_id, request_id, text, emit=emit))
 
     async def prepare(self, request):
         return await self._effect(lambda: self.ws.prepare(request))
@@ -351,7 +351,7 @@ class Conversation:
                     log["outcome"] = "no_speech"
                     return  # Nobody spoke: the round ends quietly and the device returns to idle.
                 deadline = time.monotonic() + PROCESS_SECONDS
-                frames = await self._reply(utterance, deadline, enter)
+                frames = await self._reply(utterance, deadline, enter, log)
                 if frames is None:
                     log["outcome"] = "farewell"
                     return
@@ -359,11 +359,6 @@ class Conversation:
                     enter("settle")
                     log["outcome"] = "not_heard"
                     continue  # Nothing to answer: listen again; five quiet seconds end it as usual.
-                log["speech_frames"] = len(frames)
-                if time.monotonic() >= deadline:
-                    raise ValueError("deadline")
-                enter("playback")
-                await asyncio.wait_for(self._play(frames[:MAX_PLAYBACK_FRAMES]), PLAYBACK_SECONDS)
                 enter("settle")
                 log["outcome"] = "ok"
                 await asyncio.sleep(self.settling)
@@ -403,10 +398,12 @@ class Conversation:
             if reason is not None:
                 return reason
 
-    async def _reply(self, utterance: Utterance, deadline: float, enter) -> list[bytes] | str | None:
+    async def _reply(self, utterance: Utterance, deadline: float, enter, log) -> str | None:
         def left():
             return max(0.0, deadline - time.monotonic())
 
+        self.processing_started_ns = time.monotonic_ns()
+        self.turn_log = log
         enter("stt")
         short = utterance.voiced_frames < SHORT_CLIP_FRAMES
         try:
@@ -422,21 +419,123 @@ class Conversation:
             return "not_heard"
         if words == "先不聊了":
             return None
-        enter("answer")
-        speech = await asyncio.wait_for(self.host.answer(self.conversation_id, self.request_id, text), left())
-        enter("tts")
-        response = await asyncio.wait_for(self.host.call("speech", text=speech), left())
-        return self.codec.output_frames(base64.b64decode(response["audio"], validate=True))
+        await self._answer_and_play(text, deadline, enter, log)
+        return "played"
 
-    async def _play(self, frames: list[bytes]):
+    def _timing(self, name, at_ns=None):
+        elapsed = max(0, ((time.monotonic_ns() if at_ns is None else at_ns)
+                          - self.processing_started_ns) // 1_000_000)
+        key = name + "_ms"
+        self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
+
+    async def _answer_and_play(self, text, deadline, enter, log):
+        enter("answer")
+        sentences = asyncio.Queue(maxsize=3)  # Two sentences and the terminal marker.
+        tasks = []
+        failed = asyncio.get_running_loop().create_future()
+
+        def left():
+            return max(0.0, deadline - time.monotonic())
+
+        async def guarded(phase, work):
+            try:
+                return await asyncio.wait_for(work(), left())
+            except Exception as error:
+                if not failed.done():
+                    failed.set_result((phase, error))
+                raise
+
+        async def synthesize(sentence):
+            response = await self.host.call("speech", text=sentence)
+            at = response.get("first_audio_at_ns")
+            if type(at) is int:
+                self._timing("first_audio", at)
+            audio = base64.b64decode(response["audio"], validate=True)
+            self._timing("first_audio_ready")
+            return audio
+
+        async def emit(event):
+            if event["event"] == "first_text":
+                self._timing("first_text", event["at_ns"])
+            else:
+                self._timing("first_sentence", event["at_ns"])
+                task = asyncio.create_task(guarded("tts", lambda: synthesize(event["text"])))
+                tasks.append(task)
+                sentences.put_nowait(task)
+
+        async def answer():
+            await self.host.answer(self.conversation_id, self.request_id, text, emit=emit)
+            self._timing("answer_complete")
+            sentences.put_nowait(None)
+
+        model = asyncio.create_task(guarded("answer", answer))
+        playback = asyncio.create_task(self._play_sentences(sentences, deadline, enter, log))
+        tasks.extend([model, playback])
+        try:
+            await asyncio.wait({playback, failed}, return_when=asyncio.FIRST_COMPLETED)
+            if failed.done():
+                phase, error = failed.result()
+                enter(phase)
+                raise error
+            await playback
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            failed.cancel()
+
+    async def _play_sentences(self, sentences, deadline, enter, log):
+        """Play ordered complete WAV futures in one envelope, independent of text generation."""
+        first = await sentences.get()
+        if first is None:
+            raise ValueError("invalid_audio")
+        enter("tts")
+        audio = await first
+        frames = self.codec.output_frames(audio)
+        if len(frames) > MAX_PLAYBACK_FRAMES:
+            raise ValueError("invalid_audio")
+        if time.monotonic() >= deadline:
+            raise ValueError("deadline")
+        self._timing("first_audio_validated")
+
+        async def frame_stream():
+            count = len(frames)
+            for frame in frames:
+                yield frame
+            while True:
+                pending = await sentences.get()
+                if pending is None:
+                    return
+                audio = await pending
+                following = self.codec.output_frames(audio, reset=False)
+                if time.monotonic() >= deadline:
+                    raise ValueError("deadline")
+                count += len(following)
+                if count > MAX_PLAYBACK_FRAMES:
+                    raise ValueError("invalid_audio")
+                for frame in following:
+                    yield frame
+
+        enter("playback")
+        await asyncio.wait_for(self._play(frame_stream(), log), PLAYBACK_SECONDS)
+
+
+    async def _play(self, frames, log):
         self.playback_id = str(uuid4())
         await self.send("tts", "start", playback=True)
         await self.ack("playback", "started", playback=True)
-        began = time.monotonic()
-        for index, frame in enumerate(frames):
+        self._timing("playback_started")
+        due = time.monotonic()
+        log["speech_frames"] = 0
+        async for frame in frames:
+            # A synthesis gap must not turn the next sentence into a burst
+            # that overflows the board's bounded decoder queue.
+            due = max(due, time.monotonic())
             await self.scope.send_bytes(frame)
-            # Paced on an absolute clock, so slow sends do not stretch playback.
-            await asyncio.sleep(max(0.0, began + (index + 1) * FRAME_MS / 1000 - time.monotonic()))
+            self._timing("first_frame")
+            log["speech_frames"] += 1
+            due += FRAME_MS / 1000
+            await asyncio.sleep(max(0.0, due - time.monotonic()))
         await self.send("tts", "stop", playback=True)
         await self.ack("playback", "drained", playback=True)
 

@@ -243,6 +243,8 @@ class SideTurn:
     files: Mapping[str, str] = field(default_factory=dict)
     #: Why the purpose could not prepare the turn: it fails at once, with no model call.
     refused: Optional[str] = None
+    #: Omit older units from an overflow retry only. The fork point and committed rows don't change.
+    skip_units: int = 0
 
     def __post_init__(self) -> None:
         expected = _DETAILS.get(self.purpose)
