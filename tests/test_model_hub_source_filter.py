@@ -18,7 +18,10 @@ import pytest
 
 from config.v2_config import ModelHubHostedToolConfig
 from core.agent_core.ai.transform import transform_messages
-from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock, ToolResultMessage, message_from_dict, message_to_dict
+from core.agent_core.messages import (
+    AssistantMessage, Origin, ToolCallBlock, ToolResultMessage, message_from_dict, message_to_dict, text,
+)
+from core.agent_core.harness.context import fit_result
 from core.handlers.model_hub import source_filter as source_filter_module
 from core.handlers.model_hub.fetch_chain import FetchChain, fetch_record
 from core.handlers.model_hub.hosted_executor import ExecutorCall
@@ -275,6 +278,14 @@ async def test_filtered_fetch_has_an_ordinary_frame_on_provider_replay(hooks, mo
         replayed = transform_messages([call, message_from_dict(stored)], origin)[-1].content
         if answer.get("execution", {}).get("executor_source_id") != "src_sourcefilter":
             assert replayed == result.content
+        else:
+            # Exercise the provider boundary independently of C-1, which validates
+            # a complete frame on construction, not a later in-memory projection.
+            for edited in (fit_result(result.content, 40), (text("edited"),)):
+                assert edited != result.content
+                projected = message_from_dict(stored)
+                object.__setattr__(projected, "content", edited)
+                assert transform_messages([call, projected], origin)[-1].content == edited
         return replayed[0].text
 
     answer = await source_filter_module.filtered_call(source_filter_module.SourceFilterHooks(), "web_fetch", args, run, t)

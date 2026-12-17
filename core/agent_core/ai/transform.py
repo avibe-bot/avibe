@@ -510,10 +510,16 @@ def _transform_tool_result(
 ) -> ToolResultMessage:
     content = message.content
     hosted = message.hosted
-    if (hosted is not None and isinstance(hosted.record, WebFetchRecord) and hosted.record.status == "completed"
-            and hosted.execution is not None and hosted.execution.executor_source_id == SOURCE_FILTER_SOURCE_ID):
-        # A local answer has no network attempt. Name its executor only on the
-        # wire, keeping the stored frame and the activity's attempt history intact.
+    # Only reframe the complete, unedited quotation. A fitted or edited
+    # projection takes precedence over the original page in the hosted record.
+    if (
+        hosted is not None
+        and isinstance(hosted.record, WebFetchRecord)
+        and hosted.record.status == "completed"
+        and hosted.execution is not None
+        and hosted.execution.executor_source_id == SOURCE_FILTER_SOURCE_ID
+        and content == (TextBlock(frame_fetch_record(hosted.record)),)
+    ):
         content = (TextBlock(frame_fetch_record(hosted.record, local_answer=True)),)
     return ToolResultMessage(
         tool_call_id=tool_call_id,
