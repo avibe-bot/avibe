@@ -102,8 +102,24 @@ def test_recorded_403_through_pinned_engine(tmp_path, monkeypatch, behaviors):
                         assert sources[behaviors.index("403_banned")].display_name in message
                         assert "account unavailable" in message
                         assert "temporarily unavailable" not in message
-            assert [s.state.status for s in service.store.load().sources] == [
-                "needs_action" if b == "403_banned" else "standby" for b in behaviors
+            config = service.store.load()
+            assert all(item.state.status == "standby" for item in config.sources)
+            health = config.document_fields().get("model_hub_target_health", {})
+            if "403_banned" in behaviors:
+                banned = sources[behaviors.index("403_banned")]
+                assert set(health) == {banned.id}
+                assert health[banned.id]["states"] == {target: {
+                    "status": "needs_action", "detail_key": "models.source.needs_action.account_banned", "retry_at": None,
+                }}
+                # Preview another explicit target without sending a second upstream request.
+                sibling = {"source_id": banned.id, "model_id": "vendor/sibling"}
+                preview = service.preview_agent_chain("opencode", menu, {"manual_override": {"hops": [sibling]}})
+                assert preview["current"] == sibling
+            else:
+                assert not health
+            chain = service.agent_chain("opencode", menu)["chain"]
+            assert [(hop["source_id"], hop["model_id"]) for hop in chain if hop["runnable"]] == [
+                (item.id, target) for item, behavior in zip(sources, behaviors) if behavior != "403_banned"
             ]
             assert [sum(r["path"] == "/v1/messages" for r in m.requests()) for m in (first, second)] == [1, int(len(behaviors) == 2)]
         finally:
@@ -542,7 +558,7 @@ def test_mh_routing_010_model_not_found_stays_request_scoped_through_real_gatewa
         second.configure(models=[])
         service.store.load().agents[backend].sources.order = [item.id for item in sources]
         await service.runtime_start()
-        before = [item.state.to_payload() for item in service.store.load().sources]
+        before = [item.state_for(target).to_payload() for item in service.store.load().sources]
         gateway = ModelHubTurnGateway(service)
         base_url, token = await gateway.endpoint(
             backend, process_scope=str(tmp_path), turn_id="turn_model_error", requested_model_id=menu,
@@ -566,7 +582,7 @@ def test_mh_routing_010_model_not_found_stays_request_scoped_through_real_gatewa
                     # CPA's Claude translation retains only the generic not_found_error type.
                     expected_code = "upstream_request_invalid" if protocol == "anthropic" else "model_unavailable"
                     assert json.loads(raw)["error"]["code"] == expected_code
-                assert [item.state.to_payload() for item in service.store.load().sources] == before
+                assert [item.state_for(target).to_payload() for item in service.store.load().sources] == before
                 assert service.agent_chain(backend, menu)["route_origin"] == "manual"
                 gateway.correlation.settle(
                     "turn_model_error", settled_by=SETTLED_BY_TERMINAL_RESULT,
