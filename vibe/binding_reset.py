@@ -251,6 +251,14 @@ def _advance(record, *, open_source=None):
     with config_file_lock():
         cfg = local._config()
         _verify_stage(record, cfg)
+        if phase in _PHASES:
+            from vibe.browser_channel_identity import retire_browser_reset
+
+            try:
+                retire_browser_reset(cfg, source_stamp=record['source'],
+                                     still_source=_stamp(cfg.remote_access.vibe_cloud) == record['source'])
+            except (OSError, ValueError, RecursionError):
+                raise ClaimError('reset_repair_required') from None
     if phase == 'retire':
         ensure_sqlite_state()
         instance_address.drain_for_reset()

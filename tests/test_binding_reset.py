@@ -1,4 +1,6 @@
 """Exercise local-only reset recovery in an isolated data root; no connector or account."""
+import json
+
 import pytest
 
 from config.v2_config import V2Config, config_file_lock
@@ -51,6 +53,61 @@ def reset_host(paired_reset_base):
     with gate.admitted('reset'), config_file_lock():
         record = reset._seal(cfg)
     return record, workspace, calls
+
+
+def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset_base, monkeypatch):
+    from core import device_channel_release
+    from core.mobile_health_contract import MobileError
+    from vibe import browser_channel_custody as custody, browser_channel_identity as identity
+
+    config, _, _ = paired_reset_base
+    config.remote_access.vibe_cloud.enabled = True
+    config.save()
+    epoch = identity.pairing_epoch(config)
+    path = identity._key_path()
+    path.write_text(json.dumps({"pairing_epoch": epoch, "private_key": "synthetic legacy only", "key_version": 1}))
+    path.chmod(0o600)
+    original = path.read_bytes()
+
+    def unexpected_helper(*args):
+        pytest.fail("A confirmed reset must not invoke avault")
+
+    monkeypatch.setattr(custody, "provision", unexpected_helper)
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+    assert path.read_bytes() == original
+    with gate.admitted("reset"), config_file_lock():
+        reset._seal(config)
+    assert reset.resume() == {"state": "unpaired"}
+    assert identity._read_key() == {"active": None}
+    assert identity._epoch_retired(config, epoch)
+
+
+@pytest.mark.parametrize("slot", ["missing", "damaged", "old_journal"])
+def test_reset_preserves_a_retirement_fence_independently_of_the_key_slot(paired_reset_base, slot):
+    from vibe import browser_channel_identity as identity
+
+    config, _, _ = paired_reset_base
+    original_epoch = identity.pairing_epoch(config)
+    path = identity._key_path()
+    if slot == "damaged":
+        path.write_bytes(b"damaged synthetic file")
+        path.chmod(0o600)
+    with gate.admitted("reset"), config_file_lock():
+        record = reset._seal(config)
+        if slot == "old_journal":
+            # Older resets could publish the cleared configuration with no browser record.
+            cleared = V2Config.load()
+            cleared.remote_access.vibe_cloud = reset._blank(cleared.remote_access.vibe_cloud)
+            cleared.save()
+            reset._save({**record, "phase": "artifacts"})
+    assert reset.resume() == {"state": "unpaired"}
+    assert identity._epoch_retired(config, original_epoch)
+    config.remote_access.vibe_cloud.enabled = True
+    assert identity._epoch_retired(config, original_epoch)
+    if slot == "damaged":
+        assert path.read_bytes() == b"damaged synthetic file"
 
 
 @pytest.mark.parametrize('phase', reset._PHASES[:-1])
@@ -678,4 +735,5 @@ def test_health_phase_never_takes_an_unreadable_store_path_for_absent(reset_host
     monkeypatch.setattr(reset, '_verify_stage', lambda *_: None)
     monkeypatch.setattr(reset.os, 'lstat', denied)
     with pytest.raises(ClaimError, match='reset_repair_required'):
-        reset._advance({'phase': 'health', 'schema': 1})
+        record, _, _ = reset_host
+        reset._advance({**record, 'phase': 'health'})

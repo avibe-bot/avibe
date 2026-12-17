@@ -29,7 +29,7 @@ class BrowserAccountAdmission:
 
 
 def refresh_browser_account(
-    admission: Admission, binding_id: str, key_version: int, account_session_id: str,
+    admission: Admission, binding_id: str, key_version: int, receipt_id: str, account_session_id: str,
 ) -> AuthorizationContext | None:
     """Read authority only. None means the account service definitively denied it."""
     from vibe.browser_channel_identity import load_registered_browser_identity
@@ -37,7 +37,7 @@ def refresh_browser_account(
     registration = load_registered_browser_identity()
     if registration.binding_id != binding_id:
         raise MobileError("invalid_link", 403)
-    if registration.key_version != key_version:
+    if registration.key_version != key_version or registration.receipt_id != receipt_id:
         raise MobileError("authorization_unavailable", 503)
     try:
         return check_browser_account(

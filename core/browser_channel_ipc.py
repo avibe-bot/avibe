@@ -161,16 +161,18 @@ async def _account_admission(service, envelopes, operation, data):
     import time
 
     from core.handlers.browser_account_channel import authenticate_browser_link, install_browser_link
-    from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
+    from vibe.browser_channel_identity import (
+        credential_digest, load_registered_browser_identity, require_current_registration,
+    )
 
-    fields = {"binding_id", "key_version"}
+    fields = {"binding_id", "key_version", "receipt_id"}
     if operation == "account-install":
         fields |= {"assertion", "challenge", "digest"}
     else:
         fields |= {"recipient", "sealed_credential"}
     object_fields(data, fields)
     registration = await asyncio.to_thread(load_registered_browser_identity)
-    if (data["binding_id"] != registration.binding_id
+    if (data["binding_id"] != registration.binding_id or data["receipt_id"] != registration.receipt_id
             or type(data["key_version"]) is not int or data["key_version"] != registration.key_version):
         raise MobileError("invalid_link", 403)
     if operation == "account-install":
@@ -184,7 +186,9 @@ async def _account_admission(service, envelopes, operation, data):
     admission = replace(
         result.admission,
         account=AccountGrant(
-            registration.binding_id, registration.key_version, result.account_session_id, result.authority, checked_at + 10,
+            registration.binding_id, registration.key_version, registration.receipt_id,
+            result.account_session_id, result.authority, checked_at + 10,
         ),
     )
+    await asyncio.to_thread(require_current_registration, registration)
     return {"ticket": await service.issue_admission_ticket(admission)}

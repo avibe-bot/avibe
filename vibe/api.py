@@ -1430,6 +1430,9 @@ def save_config(
         )
         with publishing(base_config, config):
             with secret_store.publishing(base_config, config, prepared):
+                from vibe.browser_channel_identity import retire_pairing_cutover
+
+                retire_pairing_cutover(base_config, config)
                 config.save()
         if previous_auto_update and not config.update.auto_update:
             from core.update_checker import clear_package_failure
