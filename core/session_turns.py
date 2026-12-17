@@ -7734,6 +7734,21 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as reader:
             return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
 
+    def _close_recovered_outage(self, conn: Connection, claim: dict[str, Any]) -> None:
+        """Last successful trial, under the terminal writer. Pending actions own their own close."""
+        episode, route = claim.get("episode"), claim.get("route")
+        if not (isinstance(episode, str) and episode and isinstance(route, list) and len(route) == 2
+                and all(isinstance(part, str) and part for part in route)):
+            return
+        # Seek only this episode's caller keys, not other episodes or done/bad markers.
+        prefix = f"{self._OUTAGE_ACTION_PREFIX}{episode}"
+        if conn.scalar(select(state_meta.c.key).where(
+            state_meta.c.key >= f"{prefix}:", state_meta.c.key < f"{prefix};",
+        ).limit(1)) is not None:
+            return
+        if not delivery_store.outage_episode_busy(conn, episode, tuple(route)):
+            delivery_store.close_outage_episode(conn, tuple(route), episode)
+
     def _record_outage_action_summary(
         self, conn: Connection, session_id: str, turn_id: str, *, run_ids: Iterable[str], retained: Iterable[str] = (),
         admitted: Mapping[str, Any] | None = None,
@@ -7862,13 +7877,7 @@ class SessionTurnManager:
             episode = entry["episode"]
             if episode not in busy:
                 route = tuple(entry["route"]) if entry["route"] else None
-                busy[episode] = delivery_store.outage_episode_has_live_trial(conn, episode) or bool(
-                    route is not None and any(
-                        (delivery_store.current_parked_carry(row) or {}).get("outage_episode", episode) == episode
-                        and not delivery_store.outage_hold_needs_external_input(conn, row)
-                        for row in delivery_store.outage_holds(conn, route)
-                    )
-                )
+                busy[episode] = delivery_store.outage_episode_busy(conn, episode, route, for_summary=True)
             return not busy[episode] and not any(
                 delivery_store.turn_has_unresolved_steer(conn, turn) for turn in entry["turn_ids"]
             )
@@ -8715,6 +8724,8 @@ class SessionTurnManager:
                 )
                 if settled.get("changed"):
                     self._record_turn_carry_notices(conn, session_id, turn_id, settled)
+                    if outcome == "completed" and settled.get("outage_trial"):
+                        self._close_recovered_outage(conn, settled["outage_trial"])
                 if not settled.get("changed"):
                     result = {
                         "changed": False,
