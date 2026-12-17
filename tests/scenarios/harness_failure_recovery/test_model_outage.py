@@ -523,6 +523,9 @@ async def _exercise_outage(
                     deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh user input")
         with sqlite.engine.connect() as conn:
             assert deliveries.get_delivery(conn, later_id)["state"] == "queued"
+            if fresh_while_held == "queued-run":
+                assert deliveries.run_waits_for_outage_recovery(conn, first.id)
+                assert not deliveries.run_waits_for_outage_recovery(conn, later.id), "FIFO delay is not an outage hold"
     else:
         line.now = line.retry_at
     await dispatch_pending()
@@ -543,6 +546,7 @@ async def _exercise_outage(
             deliveries.cas_delivery(conn, parked["id"], expected_version=parked["version"], expected_states=("queued",),
                                     values={}, history_event={"kind": deliveries.TURN_CARRY_HISTORY_KIND,
                                                              "source_turn_id": "missing", "wait_for_input": True})
+            assert not deliveries.run_waits_for_outage_recovery(conn, peer_run.id if blocked_peer else first.id)
         await line.recover()
     if blocked_peer == "explicit_retry":
         with sqlite.engine.begin() as conn:
@@ -551,6 +555,7 @@ async def _exercise_outage(
                 conn, held["id"], expected_version=held["version"], expected_states=("queued",), values={},
                 history_event={"kind": "start", "outcome": "not_written", "receipt": {"requires_explicit_retry": True}},
             )
+            assert not deliveries.run_waits_for_outage_recovery(conn, peer_run.id)
         await line.recover()
     if verified_release:
         await line.recover()
@@ -662,6 +667,8 @@ async def _exercise_outage(
                             return stale["state"] == "queued" and deliveries.outage_route(conn, stale) is None
 
                     await until(switched_hold_unparked, "the switched hold to leave its old route")
+                    with sqlite.engine.connect() as conn:
+                        assert not deliveries.run_waits_for_outage_recovery(conn, first.id)
                     with sqlite.engine.begin() as conn:
                         deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="work on switched model")
                     supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
@@ -857,8 +864,13 @@ async def _exercise_outage(
                 assert len([item for item in requests.list_pending() if item.session_id == sender]) == 2
                 assert [text for _, _, text in started] == ["original event", "original event"]
                 return
+            with sqlite.engine.connect() as conn:
+                assert not deliveries.run_waits_for_outage_recovery(conn, first.id), "already trialing"
+                assert deliveries.run_waits_for_outage_recovery(conn, collateral.id)
             await line.recover()
             assert not route_state().get("closed"), "verification is not delivery"
+            with sqlite.engine.connect() as conn:
+                assert not deliveries.run_waits_for_outage_recovery(conn, collateral.id), "verified before claim"
             await finish_new_turns(skip_peer=True)
             assert not route_state().get("closed"), "the steered input still belongs to this episode"
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)

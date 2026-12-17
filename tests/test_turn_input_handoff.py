@@ -395,6 +395,34 @@ def test_a_failure_that_will_repeat_carries_the_reports_and_not_its_request(mana
         assert _texts(conn) == []
 
 
+def test_run_outage_wait_is_a_read_only_lookup_of_the_current_delivery(managers):
+    """A retained Delivery can outlive a Run; reading the hold cannot wake either Session."""
+    from sqlalchemy import event
+
+    _, _, engine, reader, _ = managers
+    for run_id, values in (
+        ("active", {"status": "processing"}), ("done", {"status": "succeeded"}), ("canceling", {"cancel_requested": 1}),
+    ):
+        with engine.begin() as conn:
+            held = store.enqueue_queued(conn, scope_id=None, session_id="ses_fsm", text="retained")
+            store.park_outage_action_delivery(conn, held["id"], ("codex", "model"), state="queued")
+        _run(engine, run_id, held["id"], **values)
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        assert statement.lstrip().upper().startswith("SELECT")
+        plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+    with reader.connect() as conn:
+        event.listen(conn, "before_cursor_execute", explain)
+        assert store.run_waits_for_outage_recovery(conn, "active")
+        for run_id in ("done", "canceling", "missing"):
+            assert not store.run_waits_for_outage_recovery(conn, run_id)
+    for table in ("agent_runs", "message_deliveries", "agent_sessions"):
+        assert any(f"SEARCH {table} " in plan and "id=?" in plan for plan in plans), plans
+    assert not any("SCAN " in plan or "TEMP B-TREE" in plan for plan in plans), plans
+
+
 @pytest.mark.parametrize("kind", ["server", "network", "overloaded", "stalled"])
 def test_provider_failure_parks_after_three_successors_without_losing_sender_run(managers, kind):
     manager, _, engine, _, _ = managers
@@ -412,6 +440,7 @@ def test_provider_failure_parks_after_three_successors_without_losing_sender_run
             assert store.can_start_carried_batch(conn, "ses_fsm", [carried]) == (attempt < 3)
             if attempt < 3:
                 turn_id = _start_next(conn)
+        assert not store.run_waits_for_outage_recovery(conn, "run-report"), "generic parking needs fresh input"
         # New work starts first and releases the parked report into the next Turn;
         # a parked report never wakes the Session itself.
         assert store.claimable_fifo_head(conn, "ses_fsm") is None
