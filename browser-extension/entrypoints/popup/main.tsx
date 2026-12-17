@@ -57,9 +57,10 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
   const Icon = personal ? UserRound : Building2;
   const status = {
     available: '', connected: t('connected'), unavailable: t('unavailable'), 'identity-failed': t('identityFailed'),
+    'key-changed': t('instanceKeyChanged'),
   }[row.status];
   return <div className="group flex items-center gap-3 px-3 py-2.5">
-    {toggle && <Checkbox checked={toggle.value} disabled={row.status === 'unavailable'} label={row.name} onCheckedChange={toggle.change} />}
+    {toggle && <Checkbox checked={toggle.value} disabled={row.status === 'unavailable' || row.status === 'key-changed'} label={row.name} onCheckedChange={toggle.change} />}
     <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><Icon className="size-4" /></div>
     <div className="min-w-0 flex-1">
       <div className="flex items-center gap-1.5"><span className="truncate text-sm font-medium">{row.name}</span>
@@ -80,6 +81,7 @@ function Popup() {
   const [windowId, setWindowId] = useState<number>();
   const [busy, setBusy] = useState(false);
   const [disconnecting, setDisconnecting] = useState<string>();
+  const [keyReview, setKeyReview] = useState<string>();
   const [switching, setSwitching] = useState(false);
   const [connectionResult, setConnectionResult] = useState(false);
   const [failure, setFailure] = useState(false);
@@ -123,7 +125,8 @@ function Popup() {
   }
 
   const rows = state?.instances ?? [];
-  const selected = rows.filter((row) => row.status !== 'unavailable' && !excluded.has(row.id))
+  const selectable = (row: InstanceRow) => row.status !== 'unavailable' && row.status !== 'key-changed' && !excluded.has(row.id);
+  const selected = rows.filter(selectable)
     .map(({ id, origin, pin }) => ({ id, origin, pin }));
   const live = state?.active;
   const offers = state?.offers ?? [];
@@ -134,6 +137,9 @@ function Popup() {
   const connected = rows.filter((row) => row.status === 'connected').length;
   const failed = rows.filter((row) => row.status === 'identity-failed').length;
   const action = (row: InstanceRow) => {
+    if (row.status === 'key-changed' && row.confirmation && keyReview !== row.confirmation) {
+      return <Button size="compact" variant="outline" disabled={busy} onClick={() => setKeyReview(row.confirmation)}>{t('reviewInstanceKey')}</Button>;
+    }
     if (row.status === 'connected') {
       if (live?.instanceId === row.id && disconnecting === row.id) return null;
       return <Button size="compact" variant="ghost" disabled={busy} onClick={() => {
@@ -227,14 +233,27 @@ function Popup() {
         {rows.length > 0 ? <div className="flex flex-col gap-2">
           {!setup && <Label>{t('instances')}</Label>}
           <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface">
-            {rows.map((row) => <Row key={row.id} row={row} toggle={setup ? {
-              value: row.status !== 'unavailable' && !excluded.has(row.id),
+            {rows.map((row) => <div key={row.id}><Row row={row} toggle={setup ? {
+              value: selectable(row),
               change: () => setExcluded((previous) => {
                 const next = new Set(previous);
                 if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
                 return next;
               }),
-            } : undefined} action={setup ? undefined : action(row)} />)}
+            } : undefined} action={!setup || row.status === 'key-changed' ? action(row) : undefined} />
+              {row.status === 'key-changed' && row.confirmation && keyReview === row.confirmation &&
+                <div className="flex flex-col gap-2.5 px-3 pb-3">
+                  <Note>{t('instanceKeyChangeHelp')}</Note>
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="brand" disabled={busy} onClick={() =>
+                      void act({ type: 'confirm-key', instanceId: row.id, confirmation: keyReview })}>{t('confirmInstanceKey')}</Button>
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
+                      setKeyReview(undefined);
+                      void act({ type: 'decline-key', instanceId: row.id, confirmation: keyReview });
+                    }}>{t('notNow')}</Button>
+                  </div>
+                </div>}
+            </div>)}
           </div>
         </div> : <p className="text-xs text-muted">{t('noDirectory')}</p>}
         {showResult && <Button onClick={() => window.close()}>{t('done')}</Button>}

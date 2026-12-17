@@ -15,7 +15,8 @@ export interface Instance {
 
 export interface InstanceRow extends Instance {
   pin?: InstancePin;
-  status: 'available' | 'unavailable' | 'connected' | 'identity-failed';
+  confirmation?: string;
+  status: 'available' | 'unavailable' | 'connected' | 'identity-failed' | 'key-changed';
 }
 
 export interface Offer {
@@ -50,6 +51,7 @@ export type PopupCommand =
   | { type: 'snapshot'; windowId: number }
   | { type: 'sign-in' | 'sign-out' | 'not-now' | 'done' }
   | { type: 'connect'; confirmed: Pick<InstanceRow, 'id' | 'origin' | 'pin'>[] }
+  | { type: 'confirm-key' | 'decline-key'; instanceId: string; confirmation: string }
   | { type: 'disconnect'; instanceId: string }
   | { type: 'decide'; offer: Offer; windowId: number; tab?: Tab }
   | { type: 'take-back'; holdId: string };

@@ -116,19 +116,23 @@ export async function verifyManifest(compact: string, authority: ManifestAuthori
 
 export interface KnownPin {
   pin: InstancePin;
+  // Preserve the latest verified observation across worker restarts, including changes awaiting approval.
   issued: number;
   retired: string[];
+  pending?: InstancePin;
 }
 
 export function updateKnownPin(previous: KnownPin | undefined, pin: InstancePin, issued: number): KnownPin {
   if (!previous) return { pin, issued, retired: [] };
-  const { pin: current, retired } = previous;
+  const { retired } = previous;
+  const current = previous.pending ?? previous.pin;
   if (issued < previous.issued || retired.includes(pin.bindingId)) throw new Error('Stale instance binding');
   if (pin.bindingId !== current.bindingId) {
     if (issued === previous.issued) throw new Error('Ambiguous instance binding');
-    return { pin, issued, retired: [...retired, current.bindingId] };
+    return { pin: previous.pin, pending: pin, issued, retired: [...retired, current.bindingId] };
   }
   if (pin.origin !== current.origin || pin.keyVersion < current.keyVersion ||
       (pin.keyVersion === current.keyVersion && pin.publicKey !== current.publicKey)) throw new Error('Invalid instance key change');
+  if (previous.pending || pin.publicKey !== current.publicKey) return { pin: previous.pin, pending: pin, issued, retired };
   return { pin, issued, retired };
 }

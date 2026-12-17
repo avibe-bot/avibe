@@ -1,0 +1,155 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { InstancePin, KnownPin } from '../lib/manifest-trust';
+import type { PopupCommand, Snapshot } from '../lib/popup-state';
+
+const account = vi.hoisted(() => ({ directory: vi.fn(), manifest: vi.fn(), assertion: vi.fn() }));
+const channel = vi.hoisted(() => ({ beginRestore: vi.fn(), finishRestore: vi.fn(), existing: vi.fn(), adopt: vi.fn(), open: vi.fn() }));
+vi.mock('../lib/account', () => ({ AccountClient: class { constructor() { return account; } }, ExpiredAccountError: class extends Error {} }));
+vi.mock('../lib/channel', () => ({ BrowserChannel: channel }));
+vi.mock('../lib/browser-group', () => ({ BrowserGroup: class {
+  listen() {}
+  async exists() { return true; }
+  async list() { return []; }
+  async activeTab() { return undefined; }
+} }));
+
+import { LinkController } from '../lib/link-controller';
+
+const id = 'fixture-instance';
+const origin = 'https://instance.fixture.test';
+const original: InstancePin = { id, origin, bindingId: 'binding-a', keyVersion: 1, publicKey: 'old-key' };
+const rotated = { ...original, keyVersion: 2, publicKey: 'new-key' };
+const rebound = { ...rotated, bindingId: 'binding-b', keyVersion: 1 };
+const session = { account: { id: 'account', email: 'owner@example.test' }, token: 'fixture', expiresAt: Number.MAX_SAFE_INTEGER };
+const offer = { instanceId: id, instanceName: 'Fixture', origin, requestId: 'request', target: 'target', expiresAt: Date.now() / 1_000 + 60 };
+
+function mockChannel(name: string) {
+  return { id: name, close: vi.fn(), listen: vi.fn(), send: vi.fn(), exchange: vi.fn(async (_message, expected) =>
+    expected === 'link_challenge' ? { challenge: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' } : {}) };
+}
+
+function fixture() {
+  vi.resetAllMocks();
+  account.assertion.mockResolvedValue('fixture-assertion');
+  const old = mockChannel('old');
+  const next = mockChannel('new');
+  channel.existing.mockResolvedValue([{ pin: original, channelId: old.id }]);
+  channel.adopt.mockReturnValue(old);
+  channel.open.mockResolvedValue(next);
+  const storage = {
+    account: { session, links: { [id]: { bindingId: original.bindingId, credential: 'old-credential' } } as Record<string, unknown>,
+      pins: { [id]: { pin: original, issued: 100, retired: [] } } as Record<string, KnownPin>, confirmed: true },
+    hold: { active: { ...offer, holdId: 'old-hold', startedAt: 0 }, groupId: 4, tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' },
+      waiting: false, channelId: old.id } as unknown,
+  };
+  const serve = (pin: InstancePin, issued: number) => {
+    account.directory.mockResolvedValue([{ id, origin, available: true, linkable: true, relationship: 'owner', name: offer.instanceName }]);
+    account.manifest.mockResolvedValue({ instances: new Map([[id, pin]]), issued });
+  };
+  serve(original, 100);
+  const boot = () => {
+    const onMessage = vi.fn();
+    const onAlarm = vi.fn();
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: { setAccessLevel: vi.fn(), get: async () => ({ avibeBrowserAccount: structuredClone(storage.account) }),
+          set: async ({ avibeBrowserAccount }: { avibeBrowserAccount: typeof storage.account }) => { storage.account = structuredClone(avibeBrowserAccount); } },
+        session: { get: async () => ({ encryptedHandover: structuredClone(storage.hold) }),
+          set: async ({ encryptedHandover }: { encryptedHandover: unknown }) => { storage.hold = structuredClone(encryptedHandover); },
+          remove: async () => { storage.hold = undefined; } },
+      },
+      runtime: { id: 'fixture', getURL: (path: string) => `chrome-extension://fixture/${path}`,
+        onMessage: { addListener: onMessage }, sendMessage: vi.fn().mockResolvedValue(undefined) },
+      action: { setBadgeText: vi.fn().mockResolvedValue(undefined) },
+      alarms: { create: vi.fn(), onAlarm: { addListener: onAlarm } },
+    });
+    const config = { origin, clientId: 'fixture', keyId: 'fixture', root: 'fixture', roots: { fixture: 'fixture' } };
+    new LinkController(config, 'https://page.fixture.test').start();
+    const send = (message: PopupCommand) => new Promise<unknown>((respond) => {
+      onMessage.mock.calls[0]![0](message, { id: 'fixture', url: 'chrome-extension://fixture/popup.html' }, respond);
+    });
+    const snapshot = async () => await send({ type: 'snapshot', windowId: 1 }) as Snapshot;
+    const refresh = () => { onAlarm.mock.calls[0]![0]({ name: 'avibe-browser-directory' }); return snapshot(); };
+    const confirm = (confirmation: string) => send({ type: 'confirm-key', instanceId: id, confirmation });
+    return { send, snapshot, refresh, confirm };
+  };
+  return { serve, boot, old, next, storage };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('instance identity confirmation through the background worker', () => {
+  it('keeps a same-key channel and its existing handover during a routine manifest refresh', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    f.serve(original, 101);
+    const view = await worker.refresh();
+    expect(view.instances[0]).toMatchObject({ status: 'connected' });
+    expect(view.active?.holdId).toBe('old-hold');
+    expect(f.old.close).not.toHaveBeenCalled();
+    expect(channel.open).not.toHaveBeenCalled();
+  });
+
+  it.each([rotated, rebound])('retires the old channel and hold until the displayed identity is confirmed', async (pin) => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    f.serve(pin, 101);
+    const view = await worker.refresh();
+    expect(view.instances[0]?.status).toBe('key-changed');
+    expect(view.active).toBeUndefined();
+    expect(f.storage.hold).toBeUndefined();
+    expect(f.storage.account.pins[id]?.pin).toEqual(original);
+    expect(f.storage.account.links).not.toHaveProperty(id);
+    expect(f.old.close).toHaveBeenCalledOnce();
+    expect(f.old.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'hold.take_back', hold_id: 'old-hold' }));
+
+    const receive = f.old.listen.mock.calls[0]![0];
+    receive({ type: 'handover.offer', request_id: 'late', target: 'target', instance_name: 'Fixture', expires_at: Math.floor(offer.expiresAt) });
+    expect((await worker.snapshot()).offers).toEqual([]);
+    await worker.send({ type: 'connect', confirmed: [{ id, origin, pin }] });
+    expect(channel.open).not.toHaveBeenCalled();
+
+    await worker.confirm(view.instances[0]!.confirmation!);
+    expect(f.storage.account.pins[id]?.pin).toEqual(pin);
+    expect(f.storage.account.pins[id]?.pending).toBeUndefined();
+    expect(channel.open).toHaveBeenCalledExactlyOnceWith(pin);
+    expect(f.next.exchange).toHaveBeenCalledWith({ type: 'link_challenge' }, 'link_challenge');
+    expect((await worker.snapshot()).active).toBeUndefined();
+  });
+
+  it('rejects declined, superseded and pre-restart confirmations and refuses rollback', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    f.serve(rotated, 101);
+    const first = (await worker.refresh()).instances[0]!.confirmation!;
+    await worker.send({ type: 'decline-key', instanceId: id, confirmation: first });
+    await worker.confirm(first);
+    const second = (await worker.snapshot()).instances[0]!.confirmation!;
+    f.serve(rebound, 102);
+    await worker.confirm(second);
+    const third = (await worker.snapshot()).instances[0]!.confirmation!;
+    const afterRestart = f.boot();
+    await afterRestart.confirm(third);
+    const restored = (await afterRestart.snapshot()).instances[0]!.confirmation!;
+    expect(restored).not.toBe(third);
+    f.serve(original, 103);
+    await afterRestart.confirm(restored);
+    expect((await afterRestart.snapshot()).instances[0]?.status).toBe('identity-failed');
+    expect(channel.open).not.toHaveBeenCalled();
+    expect(f.storage.account.pins[id]?.pending).toEqual(rebound);
+  });
+
+  it.each(['revoked', 'invalid signature'])('invalidates an open confirmation when the evidence is %s', async (reason) => {
+    const f = fixture();
+    const worker = f.boot();
+    f.serve(rotated, 101);
+    const view = await worker.refresh();
+    if (reason === 'revoked') account.directory.mockResolvedValue([]);
+    else account.manifest.mockRejectedValue(new Error('Invalid manifest signature'));
+    await worker.confirm(view.instances[0]!.confirmation!);
+    expect(channel.open).not.toHaveBeenCalled();
+    expect(f.storage.account.pins[id]?.pin).toEqual(original);
+  });
+});
