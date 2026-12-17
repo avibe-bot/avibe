@@ -37,7 +37,7 @@ from core.handlers import browser_account_channel, browser_channel, devices
 from core.internal_server import _bounded_json_object
 from core.mobile_health_contract import MobileError
 from storage import browser_handover, device_channel_registry as registry, message_deliveries
-from storage import projects_service, workbench_sessions_service
+from storage import device_registry, projects_service, workbench_sessions_service
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_sessions, browser_account_links
 from storage.device_channel_registry import settings_writer
@@ -91,6 +91,7 @@ def paired_config(monkeypatch, tmp_path, request, synthetic_custody):
     cloud.jwks_uri = "https://backend.test/oauth/jwks.json"
     cloud.public_url = "https://instance.test"
     config.save()
+    ensure_sqlite_state()
     return config
 
 
@@ -127,15 +128,19 @@ def test_registration_publishes_only_the_stable_public_key(paired_config, monkey
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
-    old_secret = paired_config.remote_access.vibe_cloud.instance_secret
+    old_config = deepcopy(paired_config)
     paired_config.remote_access.vibe_cloud.instance_secret = "new-pairing-secret"
+    paired_config.remote_access.vibe_cloud.session_secret = "new-pairing-session"
     paired_config.save()
+    with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
+        identity.register_browser_identity()
+    assert len(calls) == 2
+    device_registry.retire_binding(remote_access.device_binding(old_config), epoch=identity.pairing_epoch(old_config), now=1)
     identity.register_browser_identity()
     assert calls[-1]["public_key"] != expected_public
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
         registrations[0]._respond(b"x" * 48)
-    paired_config.remote_access.vibe_cloud.instance_secret = old_secret
-    paired_config.save()
+    old_config.save()
     with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
         identity.register_browser_identity()
     assert len(calls) == 3
@@ -258,7 +263,7 @@ async def test_late_handoff_has_no_effect_after_stream_invalidation(paired_confi
     if invalidate == "abort":
         transport.abort()
     else:
-        identity._mark_retired("epoch", identity.pairing_epoch(paired_config))
+        device_registry.retire_binding(remote_access.device_binding(paired_config), now=1)
     finish.set()
     from vibe.browser_noise import InvalidBrowserTransport
 
@@ -283,7 +288,7 @@ async def test_two_listeners_discard_queued_ciphertext_when_the_pairing_retires(
         assert peer.read_handshake(await transport.downlink.receive()) == b""
         await transport.protected.send({"type": "pong", "seq": 1})
     listeners[1].mark_ready()
-    identity._mark_retired("epoch", identity.pairing_epoch(paired_config))
+    device_registry.retire_binding(remote_access.device_binding(paired_config), now=1)
     for transport in listeners:
         assert [packet async for packet in account_channel._DownlinkResponse(transport, {}, "fixture", {}).frames()] == []
         assert transport.aborted and transport.noise._send is transport.noise._receive is None
@@ -1201,7 +1206,7 @@ def test_retirement_ends_a_ready_stream_and_withholds_a_late_snapshot(account_so
         connection, = state.service._by_device.values()
         pending = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
         read = client.receive()
-        identity._mark_retired("epoch", connection.admission.owner.pairing_epoch)
+        device_registry.retire_binding(connection.admission.owner.binding, now=1)
         # A late controller result is denied even before a disconnected GET is reaped.
         state.client.portal.call(state.request, "snapshot-result", {
             "connection_id": connection.id, "frame": _snapshot_reply(read, "ok", snapshot="late data"),

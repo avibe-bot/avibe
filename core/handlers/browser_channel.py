@@ -687,7 +687,7 @@ def _link_change(db, admission, config, now, *, allow_expired_account=False):
     if grant := admission.account:
         from vibe.browser_channel_identity import registration_allows
 
-        if not registration_allows(config, grant.binding_id, grant.receipt_id):
+        if not registration_allows(config, grant.binding_id, grant.receipt_id, db=db):
             return "account_changed"
     try:
         scope = devices._scope(config)

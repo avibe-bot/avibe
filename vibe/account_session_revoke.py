@@ -25,9 +25,18 @@ def pairing_epoch(config, *, instance_id=None):
     if config is None:
         return None
     cloud = config.remote_access.vibe_cloud
-    if not cloud.instance_secret or not cloud.instance_id:
+    if not cloud.instance_id:
         return None
-    identity = [cloud.backend_url.rstrip('/'), cloud.instance_id if instance_id is None else instance_id, cloud.instance_secret]
+    return pairing_epoch_for_identity(
+        cloud.backend_url, cloud.instance_id if instance_id is None else instance_id, cloud.instance_secret,
+    )
+
+
+def pairing_epoch_for_identity(backend_url, instance_id, instance_secret):
+    """Use the same epoch for a persisted config and a sealed pairing receipt."""
+    if not instance_id or not instance_secret:
+        return None
+    identity = [backend_url.rstrip('/'), instance_id, instance_secret]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 

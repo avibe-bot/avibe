@@ -224,24 +224,23 @@ def test_direct_pairing_fences_source_before_config_publication(pairing_host, mo
     original = V2Config.load()
     epoch = identity.pairing_epoch(original)
     assert not identity._key_path().exists()
-    actual_write = identity.write_atomic
+    from storage import device_registry
 
-    def write(path, value):
-        if break_fence and path == identity._retired_path("epoch", epoch):
-            raise OSError("fixture retirement write failure")
-        actual_write(path, value)
-
-    monkeypatch.setattr(identity, "write_atomic", write)
     if break_fence:
-        assert remote_access.pair("key_B", "https://backend.test")["error"] == "pairing_save_failed_after_redeem"
+        with monkeypatch.context() as patch:
+            def refuse(*args, **kwargs):
+                raise OSError("fixture retirement transaction unavailable")
+
+            patch.setattr(device_registry, "retire_binding", refuse)
+            assert remote_access.pair("key_B", "https://backend.test")["error"] == "pairing_save_failed_after_redeem"
         assert identity.pairing_epoch(V2Config.load()) == epoch
-        monkeypatch.setattr(identity, "write_atomic", actual_write)
+        assert not identity._pairing_retired(epoch=epoch, binding=remote_access.device_binding(original))
         assert remote_access.pair("", "")["ok"]
     else:
         _fail_config_publication_once(monkeypatch)
         assert remote_access.pair("key_B", "https://backend.test")["error"] == "pairing_save_failed_after_redeem"
         assert identity.pairing_epoch(V2Config.load()) == epoch
-        assert identity._epoch_retired(original, epoch)
+        assert identity._pairing_retired(epoch=epoch)
         assert remote_access.pair("", "")["ok"]
     assert identity.pairing_epoch(V2Config.load()) != epoch
     assert not identity._key_path().exists()

@@ -64,7 +64,7 @@ def main():
         nonce = bytes(12)
         receive = AESGCM(_decode(result["receive_key"]))
         send = AESGCM(_decode(result["send_key"]))
-        payload = "浏览器设备 🧪".encode()
+        payload = "Browser device café 🧪".encode()
         assert receive.decrypt(nonce, initiator.encrypt(payload), b"") == payload
         assert initiator.decrypt(send.encrypt(nonce, payload, b"")) == payload
         replay = call("respond", request)

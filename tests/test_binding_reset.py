@@ -4,6 +4,7 @@ import json
 import pytest
 
 from config.v2_config import V2Config, config_file_lock
+from storage import device_registry
 from tests.test_pairing_recovery import pairing_host as pairing_host
 from vibe import binding_admission as gate, binding_reset as reset, desktop_local_instance as local, remote_access as remote
 from vibe.personal_claim_client import ClaimError
@@ -80,8 +81,8 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     with gate.admitted("reset"), config_file_lock():
         reset._seal(config)
     assert reset.resume() == {"state": "unpaired"}
-    assert identity._read_key() == {"active": None}
-    assert identity._epoch_retired(config, epoch)
+    assert not path.exists()
+    assert identity._pairing_retired(epoch=epoch)
 
 
 @pytest.mark.parametrize("slot", ["missing", "damaged", "old_journal"])
@@ -98,16 +99,15 @@ def test_reset_preserves_a_retirement_fence_independently_of_the_key_slot(paired
         record = reset._seal(config)
         if slot == "old_journal":
             # Older resets could publish the cleared configuration with no browser record.
+            device_registry.retire_binding(record['registry'], now=1)
             cleared = V2Config.load()
             cleared.remote_access.vibe_cloud = reset._blank(cleared.remote_access.vibe_cloud)
             cleared.save()
             reset._save({**record, "phase": "artifacts"})
     assert reset.resume() == {"state": "unpaired"}
-    assert identity._epoch_retired(config, original_epoch)
-    config.remote_access.vibe_cloud.enabled = True
-    assert identity._epoch_retired(config, original_epoch)
-    if slot == "damaged":
-        assert path.read_bytes() == b"damaged synthetic file"
+    assert identity._pairing_retired(epoch=original_epoch, binding=remote.device_binding(config))
+    assert identity._pairing_retired(epoch=original_epoch) is (slot != "old_journal")
+    assert not path.exists()
 
 
 @pytest.mark.parametrize('phase', reset._PHASES[:-1])
