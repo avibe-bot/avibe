@@ -1,4 +1,4 @@
-"""Explicit reset is distinct from deleting the last item (AUTH-SETUP-167).
+"""Explicit reset (AUTH-SETUP-950) is distinct from deleting the last item (AUTH-SETUP-167).
 
 Setup tests stop at a still-enrolled empty vault. They miss disabled-only history,
 corrupt roots, orphaned conversions, and stale authorizations crossing a reset.
@@ -25,6 +25,7 @@ from storage.models import (
 )
 from storage.vault_crypto import Sealed
 from tests.ui_server_test_helpers import csrf_headers
+from tests.vault_record_helpers import insert_legacy_record, vault_member_request
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api, ui_server
 from vibe.authorization import AuthorizationContext
@@ -50,7 +51,7 @@ def http(monkeypatch):
     headers = csrf_headers(client)
 
     def request(method, path, **kwargs):
-        response = client.request(method, path, headers=headers, **kwargs)
+        response = client.request(method, path, headers={**headers, **kwargs.pop("headers", {})}, **kwargs)
         if path in (RESET, "/api/vault/settings"):
             assert response.headers["Cache-Control"] == "no-store"
         return response
@@ -83,7 +84,8 @@ def enroll(http, label=b"first"):
 def snapshot():
     with api._vault_engine().connect() as conn:
         return {
-            table: [dict(row) for row in conn.execute(select(table)).mappings()]
+            table: [dict(row) for row in conn.execute(select(table)).mappings()
+                    if table is not state_meta or row["key"].startswith("vault")]
             for table in (state_meta, vault_secrets, vault_requests, vault_grants, vault_auth_factors, challenges, staged, vault_audit)
         }
 
@@ -168,6 +170,13 @@ def test_legacy_or_corrupt_setup_can_be_replaced_only_after_reset(http, history)
                 value = "{" if history == "bad-json" else '{"v":1,"source":"setup","wrap_meta":"{}"}'
             conn.execute(state_meta.update().where(row).values(value_json=value))
     assert status(http) == {**READY, "legacy": True}
+    if history != "legacy-record":
+        before = snapshot()
+        response = http("POST", "/api/vault/secrets", json={
+            "name": "NO_ROOT", "protection": "protected", "sealed": protected_record(WebAuthnTestCredential().wrap_meta()),
+        })
+        assert response.status_code == 409 and response.get_json()["code"] == "vault_policy_factor_unavailable"
+        assert snapshot() == before
     if history == "disabled-only":
         _, attempt = candidate(http, b"blocked")
         blocked = http("POST", SETUP, json=attempt)
@@ -181,7 +190,7 @@ def test_legacy_or_corrupt_setup_can_be_replaced_only_after_reset(http, history)
 @pytest.mark.parametrize("kind", ["static", "keypair"])
 def test_every_protected_item_blocks_even_without_setup_or_factor(http, kind):
     with api._vault_engine().begin() as conn:
-        vs.create_secret(conn, name="KEEP", protection="protected", kind=kind, sealed=Sealed("opaque", "nonce", "wrap"))
+        insert_legacy_record(conn, name="KEEP", kind=kind, sealed=Sealed("opaque", "nonce", "wrap"))
     assert status(http) == {
         **EMPTY, "configured": True, "legacy": True, "protected_count": 1, "reset_blocked_reason": "protected_items_exist",
     }
@@ -271,7 +280,43 @@ def test_only_empty_payload_is_accepted(http):
     for payload in ({"force": True}, [], False, ""):
         refused(http, "invalid_request", status_code=400, json=payload)
     refused(http, "invalid_request", status_code=400, content=b"not json")
+    refused(http, "invalid_request", status_code=400, content=b"null", headers={"Content-Type": "application/json"})
     assert api.reset_vault_passkey(None)["reset"]
+
+
+def protected_record(root):
+    return {"ciphertext": "opaque", "nonce": "nonce", "wrap_meta": {**root, "wrapped_dek": "record", "dek_nonce": "n"}}
+
+
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_stale_create_cannot_resurrect_or_plant_root_after_reset(http, tmp_path, monkeypatch, role):
+    send = vault_member_request(monkeypatch, tmp_path) if role == "member" else http
+    _, old = enroll(http)
+    assert http("POST", RESET).status_code == 200
+    payload = {"name": "STALE", "protection": "protected", "sealed": protected_record(old)}
+    before = snapshot()
+    response = send("POST", "/api/vault/secrets", json=payload)
+    assert response.status_code == 409 and response.get_json()["code"] == "protected_authz_setup_required"
+    assert snapshot() == before and not http("GET", "/api/vault/vmk").get_json()["exists"]
+    _, new = enroll(http, b"replacement")
+    payload["sealed"] = protected_record(new)
+    assert send("POST", "/api/vault/secrets", json=payload).status_code == 200
+
+
+@pytest.mark.parametrize("stale", ["default", "field", "keypair"])
+def test_replacement_root_must_match_every_protected_record(http, stale):
+    _, old = enroll(http)
+    assert http("POST", RESET).status_code == 200
+    _, new = enroll(http, b"replacement")
+    payload = {"name": "STALE", "protection": "protected", "establishing_vmk": False, "sealed": protected_record(old)}
+    if stale == "field":
+        payload.update(sealed=protected_record(new), fields=[{"name": "extra", "record": "STALE.extra", "sealed": protected_record(old)}])
+    elif stale == "keypair":
+        payload.update(kind="keypair", signer_kind="local")
+    before = snapshot()
+    response = http("POST", "/api/vault/secrets", json=payload)
+    assert response.status_code == 409 and response.get_json()["code"] == "vault_already_initialized"
+    assert snapshot() == before
 
 
 def test_service_refuses_member_and_unbound_owner_cannot_reset_over_http(http, monkeypatch):

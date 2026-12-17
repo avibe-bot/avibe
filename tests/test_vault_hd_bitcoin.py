@@ -24,6 +24,7 @@ from config import paths
 from storage import resource_access_service, vault_hd, vault_service
 from storage.db import get_cached_sqlite_engine
 from storage.models import vault_audit, vault_requests, vault_secrets
+from tests.vault_record_helpers import create_fixture_secret
 from tests._fast_sqlite_fixture import memoize_migration_policy
 from tests.test_vault_hd import BLIND_BOX, CREATE, DIGEST, FIXTURE, create, custody, meta, rows  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -596,7 +597,7 @@ def test_protected_ordinary_packaged_capabilities_offer_all_forms_without_probin
     probe = Mock(side_effect=AssertionError("protected projection must not probe custody"))
     monkeypatch.setattr(api, "_hd_bitcoin_types_available", probe)
     with api._vault_engine().begin() as conn:
-        secret = vault_service.create_secret(conn, name="PROTECTED_BTC", kind="keypair", protection="protected",
+        secret = create_fixture_secret(conn, name="PROTECTED_BTC", kind="keypair", protection="protected",
             sealed=Sealed("opaque", "opaque", "opaque"), public_meta={
                 "signing_public_key": {"curve": "secp256k1", "public_key": table()[0]["bitcoin"]}})
     assert api.vault_public_capabilities(secret)["bitcoin_address_types"] == TYPES

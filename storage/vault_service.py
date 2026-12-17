@@ -3971,8 +3971,8 @@ def _parse_vault_setup(raw: str) -> dict[str, Any]:
         raise SigningPolicyError("factor_unavailable", "Stored shared Vault setup is not usable") from exc
 
 
-def _require_protected_hd_current_root(conn: Connection, wrap_meta: str) -> None:
-    """Bind the new HD branch to the current root without enrolling/promoting it.
+def _require_protected_current_root(conn: Connection, wrap_meta: str, fields: list[dict[str, Any]]) -> None:
+    """Bind every record to the reserved root, without enrolling or promoting it.
 
     Legacy factorless custody remains usable. The policy proof codec is not the
     root codec: HD permits finite extension numbers and deeper bounded JSON.
@@ -3989,13 +3989,19 @@ def _require_protected_hd_current_root(conn: Connection, wrap_meta: str) -> None
             current = _legacy_protected_vmk_wrap_meta(conn)
             if current is not None:
                 vault_protected_hd.root_meta(current)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise SigningPolicyError("factor_unavailable", "Stored shared Vault root is not usable") from exc
     if current is None:
         if _has_any_webauthn_factor(conn):
             raise SigningPolicyError("factor_unavailable", "The existing authorization factor has no shared Vault root")
-        raise ProtectedAuthzSetupRequiredError("protected HD creation requires the existing shared Vault root")
-    if not vault_protected_hd.same_root(current, wrap_meta):
+        raise ProtectedAuthzSetupRequiredError("protected creation requires the existing shared Vault root")
+    try:
+        matches = vault_protected_hd.same_root(current, wrap_meta) and all(
+            vault_protected_hd.same_root(current, field["wrap_meta"]) for field in fields
+        )
+    except (ValueError, TypeError, RecursionError):
+        matches = False
+    if not matches:
         raise VaultAlreadyInitializedError("a different shared Vault root is already established")
 
 
@@ -7521,12 +7527,11 @@ def create_secret(
     registration or root from a failed first create.
     """
     temporary = provision_request_id is not None and is_temporary_provision(conn, provision_request_id)
-    establishing = establishing_vmk and protection == "protected" and not temporary
-    protected_hd = signer_kind == vault_hd.SIGNER_KIND and protection == "protected" and not temporary
-    atomic = establishing or protected_hd or provision_request_id is not None
+    protected = protection == "protected" and not temporary
+    atomic = protected or provision_request_id is not None
     if atomic:
         require_secret_create_access(user_context=user_context)
-        if establishing:
+        if protected:
             _reserve_vault_setup(conn)
         else:
             conn.execute(vault_secrets.update().where(vault_secrets.c.name == name).values(use_count=vault_secrets.c.use_count))
@@ -7616,15 +7621,12 @@ def _create_secret(
     establishing_protected_vault = establishing_vmk and protection == "protected"
     if establishing_protected_vault:
         require_instance_owner_access(user_context=user_context)
-        _reserve_vault_setup(conn)
         try:
             authz_context = vault_webauthn.rp_context_from_origin(authz_factor_origin or "")
         except vault_webauthn.WebAuthnVerificationError as exc:
             raise InvalidProtectedAuthzError(str(exc)) from exc
         _establish_vault_setup(conn, sealed.wrap_meta, authz_factor_registration,
                                rp_id=authz_context.rp_id, origin=authz_context.origin)
-    elif protected_hd:
-        _require_protected_hd_current_root(conn, sealed.wrap_meta)
 
     provision_row, _existing_secret = _preflight_secret_create_name(conn, name=name, provision_request_id=provision_request_id)
     temporary_minutes = (
@@ -7711,6 +7713,10 @@ def _create_secret(
             "created_at": now,
             "updated_at": now,
         })
+    # The setup reservation spans validation and INSERT. A stale browser may
+    # have sealed the default record or any extra field before a reset.
+    if protection == "protected":
+        _require_protected_current_root(conn, sealed.wrap_meta, stored_fields)
     if normalized_default_field == "value":
         public_meta.pop("default_field", None)
     else:

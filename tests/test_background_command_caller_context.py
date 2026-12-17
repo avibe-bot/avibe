@@ -6,6 +6,7 @@ isolated database with dummy sealed envelopes, never a real credential or grant.
 
 from __future__ import annotations
 
+from tests.vault_record_helpers import create_fixture_secret
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
@@ -113,7 +114,7 @@ def test_hfr_486_watch_child_vault_callback_uses_only_current_binding(
     schema.create_all(engine)
     try:
         with engine.begin() as conn:
-            vault_service.create_secret(
+            create_fixture_secret(
                 conn, name="TEST_APPROVAL",
                 sealed=Sealed(ciphertext="dummy", nonce="dummy", wrap_meta="dummy"),
                 protection="protected",

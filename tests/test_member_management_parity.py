@@ -19,6 +19,7 @@ from config import paths
 from config.v2_config import V2Config
 from config.v2_settings import BindCode, ChannelSettings, GuildSettings, SettingsStore, UserSettings
 from storage.importer import ensure_sqlite_state
+from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_peer, remote_session_cookie
 from vibe import api, internal_client, remote_access, ui_server
 from vibe.authorization import (
@@ -1175,7 +1176,7 @@ def test_remote_member_vault_metadata_and_protected_use_boundary(management_http
     engine = api._vault_engine()
     try:
         with engine.begin() as conn:
-            vault_service.create_secret(
+            create_fixture_secret(
                 conn,
                 name="MANAGED_TEST",
                 protection="protected",

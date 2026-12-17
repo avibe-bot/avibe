@@ -6585,8 +6585,8 @@ async def vault_passkey_reset_post(starlette_request: FastAPIRequest):
         if session_binding is None:
             return _vault_owner_only_response()
         try:
-            # The request adapter also reports None for an unparsed non-JSON body.
-            if request.has_body and not is_json_content_type(request.headers.get("content-type", "")):
+            # Empty body is allowed; JSON null and unparsed bodies are not.
+            if request.has_body and request.json is None:
                 raise api.VaultApiError("Expected JSON", code="invalid_request", message_key="vault.policy.invalid_request")
             return jsonify(await asyncio.to_thread(api.reset_vault_passkey, request.json, user_context=context))
         except ValueError as exc:
