@@ -727,7 +727,10 @@ def list_queued(
     else:
         query = query.where(c.state == "queued")
     result = []
-    for row in conn.execute(query.order_by(c.priority != "p1", c.submitted_at, c.id)).mappings():
+    # A live steer is not yet queued for the next Turn. Only give the
+    # priority slot to a queued P1, keeping other projections chronological.
+    first = and_(c.state == "queued", c.priority == "p1").desc()
+    for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
