@@ -235,6 +235,7 @@ HEAD_TABLES = (
         "browser_handover_requests",
         "vault_standard_upgrade_staged",
         "browser_account_links",
+        "browser_handover_grants",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {

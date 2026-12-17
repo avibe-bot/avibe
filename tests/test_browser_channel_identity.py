@@ -1730,3 +1730,202 @@ def test_real_refresh_timeout_detaches_hold_and_keeps_link(account_socket, monke
             finish_response.set()
             server.shutdown()
             worker.join()
+
+
+# The recovery proof belongs to the browser peer. The agent only sees the hold ID.
+_RECOVERY_NONCE = _encoded(bytes(range(32, 64)))
+
+
+def _recovery_offer(state, peer):
+    caller = replace(_account_caller(state), run_id="fixture-recovery-run")
+    with settings_writer() as db:
+        _create_session(db, caller.session_id)
+    state.client.portal.call(_start_snapshot_turn, state, caller)
+    requested = _request_handover(state, caller)
+    frame = peer.receive()
+    assert frame["request_id"] == requested["request_id"]
+    return caller, frame
+
+
+def _accept_for_recovery(peer, offer):
+    peer.send({
+        "type": "handover.click", "request_id": offer["request_id"], "target": offer["target"],
+        "decision": "accept", "consent_nonce": _RECOVERY_NONCE,
+    })
+
+
+def _recover(peer, **identifier):
+    peer.send({"type": "hold.recover", "state": "present", "consent_nonce": _RECOVERY_NONCE, **identifier})
+    return peer.receive()
+
+
+def test_transient_authority_failure_pauses_work_on_the_live_stream(account_socket, monkeypatch):
+    state = account_socket
+    monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", browser_channel.ACCOUNT_ACTIVE_MAX_AGE)
+    monkeypatch.setattr(browser_channel, "ACCOUNT_RETRY_DELAY", 0.01)
+    first = threading.Event()
+    second = threading.Event()
+    checked = threading.Event()
+    refresh = browser_account_channel.refresh_browser_account
+    checks = 0
+
+    def controlled_refresh(*args):
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            assert first.wait(5)
+            raise MobileError("authorization_unavailable", 503)
+        if checks == 2:
+            checked.set()
+            assert second.wait(5)
+            monkeypatch.setattr(browser_channel, "ACCOUNT_RECHECK_LEAD", 0)
+        return refresh(*args)
+
+    monkeypatch.setattr(browser_account_channel, "refresh_browser_account", controlled_refresh)
+    credential = _encoded(bytes(range(32)))
+    try:
+        with _connect_http(state) as stream:
+            peer = _NoiseClient(stream, state.key)
+            _link(peer, state, credential)
+            peer.send({"type": "authenticate", "credential": credential})
+            assert peer.receive() == {"type": "ready"}
+            caller, offer = _recovery_offer(state, peer)
+            _accept_for_recovery(peer, offer)
+            hold_id = peer.receive()["hold_id"]
+            assert _recover(peer, hold_id=hold_id)["code"] == "attached"
+            pending = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            frame = peer.receive()
+            assert frame["type"] == "browser.read"
+            first.set()
+            assert peer.receive() == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+            assert checked.wait(2)
+            with pytest.raises(MobileError, match="connection_interrupted"):
+                pending.result(timeout=2)
+            peer.send({"type": "ping", "seq": 1})
+            assert peer.receive() == {"type": "pong", "seq": 1}
+            peer.send(_snapshot_reply(frame, "ok", snapshot="Late fixture"))
+            with pytest.raises(MobileError, match="authorization_unavailable"):
+                _request_handover(state, caller)
+            second.set()
+            assert peer.receive() == {
+                "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
+            }
+            new_read = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            fresh = peer.receive()
+            assert fresh["operation_id"] != frame["operation_id"]
+            peer.send(_snapshot_reply(fresh, "ok", snapshot="Fresh fixture"))
+            assert new_read.result(timeout=2)["snapshot"] == "Fresh fixture"
+    finally:
+        first.set()
+        second.set()
+
+
+@pytest.mark.parametrize("lose_reply", [False, True], ids=["confirmed", "lost-acceptance"])
+def test_account_handover_recovers_once_on_same_link_replacement(account_socket, lose_reply):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as first:
+        old = _NoiseClient(first, state.key)
+        _link(old, state, credential)
+        old.send({"type": "authenticate", "credential": credential})
+        assert old.receive() == {"type": "ready"}
+        caller, offer = _recovery_offer(state, old)
+        _accept_for_recovery(old, offer)
+        accepted = old.receive()
+        assert accepted["code"] == "accepted"
+        hold_id = accepted["hold_id"]
+        if not lose_reply:
+            assert _recover(old, hold_id=hold_id)["code"] == "attached"
+        with _connect_http(state) as second:
+            peer = _NoiseClient(second, state.key)
+            peer.send({"type": "authenticate", "credential": credential})
+            assert peer.receive() == {"type": "ready"}
+            proof = {"request_id": offer["request_id"]} if lose_reply else {"hold_id": hold_id}
+            assert _recover(peer, **proof) == {
+                "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
+            }
+            state.client.portal.call(first.disconnected.set)
+            status = state.client.portal.call(state.service.status, caller, offer["request_id"])
+            assert status["hold_id"] == hold_id
+            peer.send({"type": "ping", "seq": 1})
+            assert peer.receive() == {"type": "pong", "seq": 1}
+
+
+@pytest.mark.parametrize("proof", ["missing", "wrong", "unknown-request"])
+def test_recovery_requires_positive_proof_of_original_consent(account_socket, proof):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        _link(peer, state, credential)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        _, offer = _recovery_offer(state, peer)
+        _accept_for_recovery(peer, offer)
+        accepted = peer.receive()
+        assert accepted["code"] == "accepted"
+        recovery = {"type": "hold.recover", "state": "present", "hold_id": accepted["hold_id"]}
+        if proof != "missing":
+            recovery["consent_nonce"] = _encoded(bytes(32)) if proof == "wrong" else _RECOVERY_NONCE
+        if proof == "unknown-request":
+            del recovery["hold_id"]
+            recovery["request_id"] = "bhreq_" + "0" * 32
+        peer.send(recovery)
+        expected = {"type": "error", "code": "invalid_frame"} if proof == "missing" else {
+            "type": "hold.recovery", "code": "ended",
+        }
+        assert peer.receive() == expected
+        assert _recover(peer, hold_id=accepted["hold_id"])["code"] == "attached"
+
+
+@pytest.mark.parametrize("dispatch", ["before", "after", "timeout"])
+def test_snapshot_interrupt_or_wait_does_not_replay_a_dispatched_read(account_socket, monkeypatch, dispatch):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        _link(peer, state, credential)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        caller, offer = _recovery_offer(state, peer)
+        _accept_for_recovery(peer, offer)
+        hold_id = peer.receive()["hold_id"]
+        assert _recover(peer, hold_id=hold_id)["code"] == "attached"
+
+        async def read():
+            return await _snapshot_call(state, caller, hold_id)
+
+        if dispatch == "after":
+            old_read = state.client.portal.start_task_soon(read)
+            old_frame = peer.receive()
+            assert old_frame["type"] == "browser.read"
+    if dispatch == "timeout":
+        monkeypatch.setattr(browser_channel, "SNAPSHOT_RECONNECT_WAIT", 0.01)
+    if dispatch == "after":
+        with pytest.raises(MobileError, match="connection_interrupted"):
+            old_read.result(timeout=2)
+    else:
+        pending = state.client.portal.start_task_soon(read)
+    if dispatch == "timeout":
+        with pytest.raises(MobileError, match="browser_offline"):
+            pending.result(timeout=2)
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+        state.client.portal.call(state.service.finish_turn, caller)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "attached", "hold_id": hold_id,
+            "waiting_for_user": dispatch == "timeout",
+        }
+        if dispatch == "before":
+            frame = peer.receive()
+            assert frame["type"] == "browser.read" and frame["hold_id"] == hold_id
+            peer.send(_snapshot_reply(frame, "ok", snapshot="Synthetic recovery fixture"))
+            assert pending.result(timeout=2)["snapshot"] == "Synthetic recovery fixture"
+        else:
+            if dispatch == "after":
+                peer.send(_snapshot_reply(old_frame, "ok", snapshot="stale"))
+            peer.send({"type": "ping", "seq": 1})
+            assert peer.receive() == {"type": "pong", "seq": 1}
