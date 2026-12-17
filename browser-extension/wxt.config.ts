@@ -32,7 +32,7 @@ export default defineConfig({
     minimum_chrome_version: '120',
     incognito: 'not_allowed',
     content_security_policy: { extension_pages: encryptedFixture
-      ? "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' https://127.0.0.1:* https://instance.fixture.test:*"
+      ? "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' http://127.0.0.1:* https://127.0.0.1:* https://instance.fixture.test:*"
       : "script-src 'self'; object-src 'self'; connect-src 'none'" },
     ...(encryptedFixture && {
       permissions: ['identity', 'storage', 'tabs', 'tabGroups', 'offscreen', 'scripting', 'alarms'],

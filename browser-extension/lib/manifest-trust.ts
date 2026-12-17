@@ -6,6 +6,16 @@ export interface InstancePin {
   bindingId: string;
   keyVersion: number;
   publicKey: string;
+  localCandidate?: { port: number; expires: number };
+}
+
+export function loopbackOrigin(port: number): string {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid loopback port');
+  return `http://127.0.0.1:${port}`;
+}
+
+export function currentLocalCandidate(pin: InstancePin, now = Date.now() / 1000) {
+  return pin.localCandidate && pin.localCandidate.expires > now ? pin.localCandidate : undefined;
 }
 
 export function matchesPin(pin: InstancePin, instance: InstancePin): boolean {
@@ -77,6 +87,16 @@ export async function verifyManifest(compact: string, authority: ManifestAuthori
       keyVersion: asInteger(entry.key_version),
       publicKey: asString(entry.public_key),
     };
+    if (entry.local_candidate !== undefined) {
+      const candidate = asObject(entry.local_candidate);
+      const port = asInteger(candidate.port);
+      const expiresAt = asInteger(candidate.exp);
+      loopbackOrigin(port);
+      if (Object.keys(candidate).length !== 2 || expiresAt <= issued || expiresAt > expires) {
+        throw new Error('Invalid loopback candidate');
+      }
+      if (expiresAt > now) pin.localCandidate = { port, expires: expiresAt };
+    }
     if (decodeBase64url(pin.publicKey).length !== 32 || instances.has(pin.id) || origins.has(pin.origin)) {
       throw new Error('Ambiguous or invalid instance entry');
     }

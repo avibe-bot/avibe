@@ -45,7 +45,7 @@ from tests.browser_noise_peer import NoiseInitiator
 from tests.device_channel_fixture import accept_instance_account
 from tests.ui_server_test_helpers import _save_config
 from vibe import browser_channel_identity as identity, remote_access
-from vibe import cli, cli_device_channel, internal_client, ui_server
+from vibe import browser_loopback, cli, cli_device_channel, internal_client, ui_server
 from vibe.browser_account_authority import check_browser_account
 from vibe.browser_noise import SUBPROTOCOL
 from vibe import ui_browser_account_channel as account_channel
@@ -486,6 +486,34 @@ def test_v2_preflight_exposes_only_protocol_headers(account_socket):
     assert response.headers["Access-Control-Allow-Headers"] == "Content-Type, X-Avibe-Stream"
     assert response.headers["Access-Control-Allow-Methods"] == "GET, POST"
     assert "Access-Control-Allow-Credentials" not in response.headers
+
+
+def test_loopback_listener_advertises_its_bound_port_and_serves_only_the_channel(account_socket, monkeypatch):
+    advertised = []
+    ready = threading.Event()
+
+    def register(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        advertised.append(body)
+        ready.set()
+        return {"binding_id": account_socket.claims["binding_id"], "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", register)
+    with browser_loopback.serving_browser_loopback():
+        assert ready.wait(5)
+        [registration] = advertised
+        port = registration["loopback_port"]
+        assert registration == {"public_key": _encoded(account_socket.key), "key_version": 1, "loopback_port": port}
+        assert 1024 <= port <= 65535
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=3, trust_env=False) as http:
+            assert http.get("/api/session").status_code == 404
+            assert http.get(_PATH, headers={"Host": "other.example", "Origin": _ORIGIN}).status_code == 403
+            assert http.get(_PATH, headers={"Origin": _ORIGIN, "Cookie": "fixture=only"}).status_code == 403
+            response = http.options(_PATH, headers={"Origin": _ORIGIN, "Access-Control-Request-Method": "POST"})
+            assert response.status_code == 204
+            assert response.headers["Access-Control-Allow-Origin"] == _ORIGIN
+    with socket.socket() as probe:
+        assert probe.connect_ex(("127.0.0.1", port)) != 0
 
 
 def test_v2_downlink_headers_flush_before_the_first_post(account_socket):

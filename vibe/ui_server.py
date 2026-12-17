@@ -20105,8 +20105,9 @@ def run_ui_server(host: str, port: int) -> None:
                     name="remote-access-reconcile-on-start",
                 ).start()
                 from storage.web_push_cutover import serving_listener
+                from vibe.browser_loopback import serving_browser_loopback
 
-                with serving_listener(), serving_device_listener():
+                with serving_listener(), serving_device_listener(), serving_browser_loopback():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):

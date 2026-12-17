@@ -31,7 +31,7 @@ from tests.test_browser_channel_identity import (
     paired_config,
 )
 from vibe import browser_channel_identity, ui_server
-from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV
+from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_loopback_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/api/browser-extension"
@@ -60,6 +60,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     stream_gets = 0
     requests = []
     posts = 0
+    local_gets = 0
     stalled_stream = None
     live_stream = None
     silence_started = None
@@ -78,9 +79,11 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     with settings_writer() as db:
         _create_session(db, caller.session_id, title="Read the sample page")
 
-    with socket.socket() as listener:
+    with socket.socket() as listener, socket.socket() as loopback_listener:
         listener.bind(("127.0.0.1", 0))
+        loopback_listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
+        loopback_port = loopback_listener.getsockname()[1]
         account_origin = f"https://127.0.0.1:{port}"
         instance_origin = f"https://instance.fixture.test:{port}"
         page_origin = f"https://page.fixture.test:{port}"
@@ -130,8 +133,12 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 if action.get("disconnect"):
                     conn, = state.service._by_device.values()
                     await state.service.detach(conn)
+                if action.get("stop_loopback"):
+                    local_server.should_exit = True
+                    await asyncio.wrap_future(local_task)
                 return JSONResponse({
-                    "connections": len(state.service._by_device), "gets": stream_gets, "posts": posts,
+                    "connections": len(state.service._by_device), "gets": stream_gets, "local_gets": local_gets,
+                    "posts": posts, "loopback_port": loopback_port,
                     "active": [connection.hold.id for connection in state.service._by_device.values() if connection.hold],
                     "ended": [event.reason for event in state.service.holds._ended.values()],
                     "requests": requests, "manifest_waiting": manifest_waiting,
@@ -186,7 +193,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 fields = {"v": 1, "iss": account_origin, "aud": CID, "sub": ACCOUNT["id"], "iat": now, "exp": now + 300,
                           "instances": [{"instance_id": claims["instance_id"], "origin": instance_origin,
                                          "binding_id": claims["binding_id"], "key_version": claims["key_version"],
-                                         "public_key": encode(state.key)}]}
+                                         "public_key": encode(state.key),
+                                         "local_candidate": {"port": loopback_port, "exp": now + 180}}]}
                 head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": CID}
                 signed = ".".join(encode(json.dumps(part).encode()) for part in (head, fields))
                 return JSONResponse({"manifest": signed + "." + encode(manifest_signer.sign(signed.encode()))})
@@ -200,15 +208,18 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 return JSONResponse({"assertion": state.make_token(new_claims), "expires_in": 60})
             return Response(status_code=404)
 
-        async def application(scope, receive, send):
-            nonlocal stream_gets, posts, live_stream, silence_ended
+        async def application(scope, receive, send, *, loopback=False):
+            nonlocal stream_gets, local_gets, posts, live_stream, silence_ended
             if scope["path"] != CONNECTION_PATH:
+                if loopback:
+                    return await local_app(scope, receive, send)
                 result = await fixture(Request(scope, receive))
                 return await result(scope, receive, send)
             method = scope["method"]
             headers = dict(scope["headers"])
             trace = {"method": method, "cookie": b"cookie" in headers, "authorization": b"authorization" in headers,
-                     "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"])}
+                     "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"]),
+                     "loopback": loopback}
             requests.append(trace)
             if method == "POST" and stalled_stream is not None and headers.get(b"x-avibe-stream") == stalled_stream:
                 # Simulate a lost uplink after TLS. The browser still receives HTTP acknowledgments.
@@ -219,26 +230,37 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             stream_id = None
 
             async def observe(message):
-                nonlocal stream_gets, posts, live_stream, stream_id
+                nonlocal stream_gets, local_gets, posts, live_stream, stream_id
                 if message["type"] == "http.response.start":
                     status = message["status"]
                     trace["status"] = status
                     if method == "GET" and status == 200:
-                        stream_gets += 1
+                        if loopback:
+                            local_gets += 1
+                        else:
+                            stream_gets += 1
                         live_stream = stream_id = dict(message["headers"])[b"x-avibe-stream"]
                     posts += method == "POST" and status == 204
                 await send(message)
 
             try:
-                await ui_server.app(scope, receive, observe)
+                await (local_app if loopback else ui_server.app)(scope, receive, observe)
             finally:
                 if stream_id is not None and stream_id == stalled_stream and silence_ended is None:
                     silence_ended = time.monotonic()
 
         server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None, access_log=False,
                                               ssl_keyfile=str(key), ssl_certfile=str(cert)))
+        local_app = create_loopback_browser_app(loopback_port)
+
+        async def local_application(scope, receive, send):
+            await application(scope, receive, send, loopback=True)
+
+        local_server = uvicorn.Server(uvicorn.Config(local_application, lifespan="off", log_config=None,
+            access_log=False, proxy_headers=False, timeout_graceful_shutdown=0))
         portal = state.client.portal
         task = portal.start_task_soon(server.serve, [listener])
+        local_task = portal.start_task_soon(local_server.serve, [loopback_listener])
         try:
             with httpx.Client(verify=ssl.create_default_context(cafile=cert), trust_env=False) as client:
                 for _ in range(200):
@@ -264,4 +286,6 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             subprocess.run(["node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=120)
         finally:
             server.should_exit = True
+            local_server.should_exit = True
             task.result(timeout=10)
+            local_task.result(timeout=10)

@@ -58,6 +58,12 @@ checkout containing the instance snapshot changes. The snapshot test calls
 password, card and CVV markers, exercises `user_turn`, and checks that a returned
 hold stays unavailable across reconnection.
 
+The loopback fixture advertises a signed local candidate and verifies that
+Chromium connects over HTTP with Noise before opening the HTTPS route. Closing
+the loopback listener ends its active hold. Chromium then reconnects to the
+fixture HTTPS endpoint and needs a new explicit handover. The test checks
+exact Origin and credential rejection on both listeners.
+
 For the separate tunnel check, point the fixture account manifest at an
 isolated TLS tunnel origin and register the unpacked extension's exact origin
 on the temporary instance. With the popup and DevTools closed, verify that

@@ -3,6 +3,7 @@ import wasmUrl from '../../noise/generated/noise_bg.wasm?url';
 import type { ChannelCommand, ChannelEvent } from '../../lib/channel-messages';
 import { decodeBase64url, decodeUtf8, utf8 } from '../../lib/encoding';
 import { HttpStream } from '../../lib/http-stream';
+import { loopbackBudgetMs, selectBrowserRoute } from '../../lib/select-browser-route';
 import { parseFrame, type Frame } from '../../lib/secure-frame';
 
 let stream: HttpStream | undefined;
@@ -16,6 +17,8 @@ let pong = 0;
 const outgoing: Frame[] = [];
 let sending = false;
 const emit = (event: ChannelEvent) => self.postMessage(event);
+
+class IdentityFailed extends Error {}
 
 function close(code: string) {
   if (stopped) return;
@@ -51,23 +54,36 @@ async function send(frame: Frame) {
 async function open({ pin }: Extract<ChannelCommand, { type: 'open' }>) {
   if (started) { close('invalid_channel'); return; }
   started = true;
-  deadline = setTimeout(() => close('handshake_timeout'), 8_000);
+  deadline = setTimeout(() => close('handshake_timeout'), 8_000 + (pin.localCandidate ? loopbackBudgetMs : 0));
   try {
     await init({ module_or_path: wasmUrl });
-    const opened = await HttpStream.open(pin.origin);
-    if (stopped) { opened.close(); return; }
-    stream = opened;
-    const handshake = Handshake.initiator(decodeBase64url(pin.publicKey));
-    try {
-      await stream.post(handshake.write());
-      const reply = await stream.read();
-      try { handshake.read(reply); noise = handshake.finish(); }
-      catch { close('identity_failed'); return; }
-    } finally { handshake.free(); }
+    const selected = await selectBrowserRoute(pin.localCandidate, async (port, signal) => {
+      const opened = port === undefined
+        ? await HttpStream.open(pin.origin)
+        : await HttpStream.openLoopback(port, signal!);
+      stream = opened;
+      let handshake: Handshake | undefined;
+      try {
+        if (stopped) throw new Error('Connection stopped');
+        handshake = Handshake.initiator(decodeBase64url(pin.publicKey));
+        await opened.post(handshake.write(), fetch, signal);
+        const reply = await opened.read();
+        try {
+          handshake.read(reply);
+          return handshake.finish();
+        } catch { throw new IdentityFailed(); }
+      } catch (error) {
+        opened.close();
+        stream = undefined;
+        throw error;
+      } finally { handshake?.free(); }
+    }, () => stopped);
+    if (stopped) { selected.free(); stream?.close(); return; }
+    noise = selected;
     clearTimeout(deadline);
     emit({ type: 'open' });
     while (!stopped) {
-      const packet = await stream.read();
+      const packet = await stream!.read();
       if (stopped) return;
       const frame = parseFrame(decodeUtf8.decode(noise.open(packet)));
       if (frame.type === 'ready' && !heartbeat) {
@@ -78,7 +94,7 @@ async function open({ pin }: Extract<ChannelCommand, { type: 'open' }>) {
         if (frame.seq === pong + 1 && pong < ping) { pong++; expectPong(); }
       } else emit({ type: 'frame', frame });
     }
-  } catch { close('connection_closed'); }
+  } catch (error) { close(error instanceof IdentityFailed ? 'identity_failed' : 'connection_closed'); }
 }
 
 self.onmessage = ({ data }: MessageEvent<ChannelCommand>) => {
