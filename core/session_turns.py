@@ -6982,7 +6982,7 @@ class SessionTurnManager:
                         bool(row.cancel_requested) or normalize_run_status(row.status) not in {"queued", "running"}
                         for row in conn.execute(
                             select(agent_runs.c.status, agent_runs.c.cancel_requested).where(agent_runs.c.id.in_(run_ids))
-                        )
+                        ).all()
                     )
                 return latest, fresh_deliveries, session_status != "active", run_terminal, invalid, denials
 
