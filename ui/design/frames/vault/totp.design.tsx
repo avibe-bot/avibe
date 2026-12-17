@@ -8,6 +8,7 @@ import { VaultSecretDialog } from '@/components/ui/vault-secret-dialog';
 import { VaultTotpRevealDialogView } from '@/components/ui/vault-totp-reveal-dialog';
 import { VaultsPage } from '@/components/workbench/VaultsPage';
 import type { VaultRequest } from '@/context/ApiContext';
+import { VAULT_SANDBOX_MANIFEST_PATH } from '@/lib/vaultSandboxManifest';
 
 import { frames } from '../../frame';
 import { TotpRevealProtectedSandbox } from '../../kit/vault-totp';
@@ -32,6 +33,19 @@ const awsRootLogin = secret('AWS_ROOT_LOGIN', {
   default_field: 'password',
   fields: ['username', 'password', 'totp'],
   field_types: { totp: 'totp' },
+});
+
+const github2fa = secret('GITHUB_2FA', {
+  protection: 'protected',
+  description: '团队 GitHub 管理员两步验证',
+  tags: ['prod'],
+  field_types: { value: 'totp' },
+});
+
+const npm2fa = secret('NPM_2FA', {
+  description: '发包账号 2FA 动态码',
+  tags: ['dev'],
+  field_types: { value: 'totp' },
 });
 
 const totpCreateRequest: VaultRequest = {
@@ -114,6 +128,19 @@ const quietFixtures = vaultFixtures({
 const totpListFixtures = vaultFixtures(
   vaultApi({ secrets: [githubLogin, awsRootLogin], grants: [], requests: [], capabilities: totpCapabilities }),
 );
+const revealEnvelope = { ciphertext: 'c', nonce: 'n', wrap_meta: 'w' };
+const protectedTotpListFixtures = vaultFixtures({
+  ...vaultApi({
+    secrets: [awsRootLogin, github2fa, npm2fa],
+    grants: [],
+    requests: [],
+    capabilities: totpCapabilities,
+  }),
+  '/api/vault/secrets/AWS_ROOT_LOGIN/reveal-context': { ok: true, context: {}, envelope: revealEnvelope },
+  '/api/vault/secrets/GITHUB_2FA/reveal-context': { ok: true, context: {}, envelope: revealEnvelope },
+  // Opening a Protected row menu warms the sandbox client; fixture its manifest read so shots report zero unfixtured calls.
+  [VAULT_SANDBOX_MANIFEST_PATH]: {},
+});
 const overPhone = (dialog: React.ReactNode) => phoneShell('/vaults', <><VaultsPage />{dialog}</>);
 
 const shippedCreateDialog = (
@@ -188,6 +215,54 @@ const designFrames = frames([
     fixtures: totpListFixtures,
     click: ['li:has-text("GITHUB_LOGIN") >> role=button[name="{t:vaults.rowActions}"]'],
     render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'protected-row-desktop',
+    title: 'TOTP · 保护档行（多字段 totp › + 单值 2FA › 标识，混合行菜单含「查看密钥」与「查看 2FA 动态码」）',
+    width: 1192,
+    height: 680,
+    status: 'shipped',
+    themes: ['light', 'dark'],
+    route: '/vaults',
+    fixtures: protectedTotpListFixtures,
+    click: ['li:has-text("AWS_ROOT_LOGIN") >> role=button[name="{t:vaults.rowActions}"]'],
+    render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'protected-row-single-menu-desktop',
+    title: 'TOTP · 保护档单值 2FA 行菜单（仅「查看 2FA 动态码」，无冗余「查看密钥」）',
+    width: 1192,
+    height: 680,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: protectedTotpListFixtures,
+    click: ['li:has-text("GITHUB_2FA") >> role=button[name="{t:vaults.rowActions}"]'],
+    render: consolePage(<VaultsPage />),
+  },
+  {
+    name: 'protected-row-phone',
+    title: 'TOTP · 保护档行与菜单 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light', 'dark'],
+    route: '/vaults',
+    fixtures: protectedTotpListFixtures,
+    click: ['li:has-text("AWS_ROOT_LOGIN") >> role=button[name="{t:vaults.rowActions}"]'],
+    render: phoneShell('/vaults', <VaultsPage />),
+  },
+  {
+    name: 'protected-row-single-menu-phone',
+    title: 'TOTP · 保护档单值 2FA 行菜单 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    themes: ['light'],
+    route: '/vaults',
+    fixtures: protectedTotpListFixtures,
+    click: ['li:has-text("GITHUB_2FA") >> role=button[name="{t:vaults.rowActions}"]'],
+    render: phoneShell('/vaults', <VaultsPage />),
   },
   {
     name: 'reveal-standard',
