@@ -826,10 +826,7 @@ def bundled_provider_overlay() -> Mapping[str, tuple[ProviderModelOverlay, ...]]
 
 
 def provider_executor_models(vendor: str) -> tuple[str, ...]:
-    """The vendor's lightweight models that run proxied search calls, preferred first (vibey-hosted-tools.md §6).
-
-    A Source runs the first of them it lists that runs the tool; each names its dated snapshots too.
-    """
+    """Preferred hints for proxied search, including dated snapshots (vibey-hosted-tools.md §6)."""
 
     entry = bundled_provider_vendors().get(vendor.strip().lower())
     return entry.executor_models if entry is not None else ()
@@ -888,11 +885,116 @@ def provider_overlay_entry(vendor: str, model_id: str) -> ProviderModelOverlay |
     return None
 
 
-def hosted_tool_spec(vendor: str, protocol: str, model_id: str, tool: str) -> HostedToolSpec | None:
-    """Return the matching family's declaration, price and include for one tool, on a Source of ``vendor``."""
+# Older Gemini models refuse built-ins alongside functions (vibey-gemini-native.md §4).
+# Keep the legacy Grok and o-series exclusions bounded: neither grok-10 nor o10 is a legacy ID.
+_LEGACY_SEARCH = re.compile(r"(?:gemini-[12]|grok-[123]|o[1-4])(?:[.\-]|$)")
+_NON_CHAT = re.compile(
+    r"(?:^|[^a-z0-9])(?:images?|imagen|imagine|video|audio|voice|tts|stt|speech|transcribe|transcription|"
+    r"live|realtime|embed|embeddings?|moderation|rerank|sora|dall-e|whisper|search-api|search-preview)(?:[^a-z0-9]|$)", re.I,
+)
 
-    prior = prior_vendor(vendor, protocol, model_id)
-    entry = provider_overlay_entry(prior, model_id) if prior is not None else None
+
+@dataclass(frozen=True)
+class SearchModelInfo:
+    """Only exact models.dev metadata. A matching row never supplies a wire declaration."""
+
+    eligible: bool
+    chat_evidence: bool
+    cost: object
+    release_date: str
+
+
+_SearchRows = Mapping[str, Mapping[str, SearchModelInfo]]
+_search_snapshot: tuple[tuple[str, int, int] | None, _SearchRows] = (None, {})
+_search_refresh_lock = threading.Lock()
+
+
+def _search_rows() -> _SearchRows:
+    """Index first-party rows once per cache revision. Never fetch or infer a sibling's capabilities."""
+    from vibe.models_dev_catalog import cached_models_dev_catalog
+
+    rows: dict[str, dict[str, SearchModelInfo]] = {}
+    catalog = cached_models_dev_catalog()
+    for vendor in bundled_provider_vendors():
+        provider = "google" if vendor == "gemini" else vendor
+        entry = catalog.get(provider)
+        models = entry.get("models") if isinstance(entry, dict) else None
+        if not isinstance(models, dict):
+            continue
+        for key, row in models.items():
+            if not isinstance(row, dict):
+                continue
+            modalities = row.get("modalities")
+            outputs = modalities.get("output") if isinstance(modalities, dict) else None
+            released = row.get("release_date")
+            cost = row.get("cost")
+            info = SearchModelInfo(
+                eligible=row.get("tool_call") is not False and (not outputs or outputs == ["text"]),
+                chat_evidence=outputs == ["text"] or row.get("tool_call") is True or (
+                    isinstance(cost, dict) and "input" in cost and "output" in cost
+                ),
+                cost=cost,
+                release_date=released if isinstance(released, str) and _OVERLAY_DATE.fullmatch(released) else "",
+            )
+            for name in (key, row.get("id")):
+                if not isinstance(name, str) or not name:
+                    continue
+                bare = name.removeprefix(provider + "/")
+                rows.setdefault(bare, {})[vendor] = info
+                rows.setdefault(f"{provider}/{bare}", {})[vendor] = info
+    return rows
+
+
+def search_model_rows() -> _SearchRows:
+    """Workers publish a complete index; synchronous gateway checks on the loop only read it."""
+    global _search_snapshot
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        # Native pre-write and commit checks cannot wait for a refresh or even stat the cache.
+        return _search_snapshot[1]
+
+    from vibe.models_dev_catalog import cached_models_dev_stamp
+
+    with _search_refresh_lock:
+        stamp = cached_models_dev_stamp()
+        if stamp != _search_snapshot[0]:
+            try:
+                _search_snapshot = (stamp, _search_rows() if stamp else {})
+            except (OSError, ValueError, TypeError, RecursionError):
+                _search_snapshot = (stamp, {})
+        return _search_snapshot[1]
+
+
+def hosted_tool_spec(vendor: str, protocol: str, model_id: str, tool: str) -> HostedToolSpec | None:
+    """Return an eligible chat family's declaration, price and include on this Source's protocol."""
+
+    model = model_id.strip().removeprefix("models/")
+    leaf = model.rsplit("/", 1)[-1]
+    if _LEGACY_SEARCH.match(leaf) or _NON_CHAT.search(leaf) or image_model_family(leaf):
+        return None
+    rows = search_model_rows().get(model, {})
+    # Future o-series IDs share the GPT Responses declaration, not an unrestricted "o" prefix.
+    family = "gpt-" if re.match(r"o[0-9]+(?:[.-]|$)", model) else model
+    prior = prior_vendor(vendor, protocol, family)
+    if prior is None and len(rows) == 1:
+        owner = next(iter(rows))
+        if owner in prior_vendors(vendor, protocol):
+            prior = owner
+    if prior is None:
+        return None
+    row = rows.get(prior)
+    if row is not None and not row.eligible:
+        return None
+    entry = provider_overlay_entry(prior, family)
+    if entry is None and row is not None and row.chat_evidence:
+        # An exact vendor listing can introduce a new naming scheme. Reuse only an unambiguous
+        # vendor-wide prior; the wire declaration and price never come from discovery.
+        families = bundled_provider_overlay().get(prior, ())
+        if len(families) == 1:
+            entry = families[0]
     if entry is None:
         return None
     return entry.hosted_tools.get(protocol, {}).get(tool)
@@ -973,10 +1075,9 @@ def executor_wire_protocol(vendor: str, protocol: str, kind: str, model_id: str)
     from core.handlers.model_hub.identifiers import normalized_model_id
 
     bare = normalized_model_id(model_id).removeprefix("models/")
-    if not any(
-        bare == entry or (bare.startswith(entry) and re.fullmatch(r"-\d{8}", bare[len(entry):]))
-        for entry in provider_executor_models("gemini")
-    ):
+    # Antigravity publishes its search-only model in the inventory, not the ordinary
+    # agent models. Never route a general-purpose fallback through the Google bridge.
+    if not (bare.startswith("gemini-") and re.search(r"-flash-lite(?:-|$)", bare)):
         return protocol
     return "google" if hosted_tool_spec("gemini", "google", model_id, "web_search") is not None else protocol
 

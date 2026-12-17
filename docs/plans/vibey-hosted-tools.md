@@ -645,12 +645,16 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   and closed admission); only the per-turn executor binding goes. Stopping the turn cancels the call, and it is
   still metered. A candidate whose identity changed since the chain was built is not used.
 - **The chain, built at call time.**
-  1. Candidates are the Sources whose vendor offers the tool natively (§3.1) and that list one of the vendor's
-     `executor_models`: the first one the Source lists that runs the tool, exactly or as a dated snapshot, never a
-     retired one (a custom relay may list several vendors' executor models, §3.1). `runs_on`
-     must hold for it, with no current negative `call` evidence for that pair. A Source that lists none is excluded
-     when the chain is built, not found by a 404: an API-key Source admits unlisted models on a turn's hop, but a
-     call nobody asked for must not guess.
+  1. **Inventory-based selection (2026-12-17).** A fixed list loses search when the last pinned model retires.
+     Match the vendor's chat family without an upper generation bound, on its verified protocol only. Exclude
+     incompatible legacy families and non-chat outputs. A new name outside those families needs an exact
+     first-party models.dev row, not a relay's guess. Real refusals still override assumptions.
+     Use listed `executor_models` as hints (exact, then newest dated snapshot), then discovered light families
+     by tier and descending natural version. With no light model, prefer the lowest cached first-party sum of
+     standard input and output rates, then newest eligible model. Never fetch for resolution or invent a model.
+     Antigravity's search-only Google wire stays limited to discovered Gemini Flash-Lite; the agent keeps Chat.
+     Check both native declarations and frozen slots with future generations, shuffled inventory, retired rows,
+     mixed modalities, and a renamed, priced model (MH-HOSTED-001/005).
   2. Order: the turn's frozen effective order, which is the user's `executor_order` when set, then the remaining
      candidates in Vibey's Source order, as they stood at the turn's first resolution. A Source added mid-turn joins
      from the next turn. A model executor the user turned off for web search (`executors`, §3.3) is placed as if on and
@@ -1102,8 +1106,7 @@ and no real credentials.
 3. **A refusal stays until cleared.** A relay that later starts supporting a tool or an effort keeps getting the
    proxy function, or keeps being skipped at that effort, until the user clears the refusal, or its config or the
    engine or Avibe release changes (owner decision: no time limit).
-4. **The executor's lightweight model is a catalog choice.** A Source that does not serve it moves the chain on; the
-   user cannot pick a different executor model in v2.
+4. **The executor model follows the Source's inventory (§6).** The user orders Sources, not individual models.
 5. **A decrypt refusal drops a whole identity's opaque payloads for the turn**, reasoning included, because xAI's
    refusal does not say which ciphertext failed (§3.5). The turn continues with portable history for that Source.
 6. **An rc-era image opt-out is not carried over.** v1's tool was `image_generation`; v2's is `image_generate`, and the

@@ -854,7 +854,10 @@ async def test_a_refused_listed_executor_model_is_listed_again_and_leaves_once_u
         await service.stop()
     assert [model.id for model in _openai(service).models] == (["gpt-6-chat", model_id] if listed_again else ["gpt-6-chat"])
     chain = service.freeze_turn_hosted_tools(service.store.config).executors["web_search"]
-    assert [slot.source_id for slot in chain] == ([source_id, XAI] if listed_again else [XAI])
+    # Losing the old executor no longer loses its Source: the next turn uses the discovered replacement.
+    assert [(slot.source_id, slot.model_id) for slot in chain] == [
+        (source_id, model_id if listed_again else "gpt-6-chat"), (XAI, "grok-4.6"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1136,6 +1139,23 @@ async def test_a_call_whose_executors_refused_the_tool_names_them_instead_of_ask
                  "Clear the refusal in Models › Tools to try again.",
     }}
     assert service.adapter.invocations == []
+
+
+@pytest.mark.asyncio
+async def test_refused_frozen_slot_is_not_a_missing_key_when_another_model_is_available(tmp_path):
+    """MH-HOSTED-GATEWAY-005: a different model can only become executor on the next turn."""
+    service = _vibey_service(tmp_path, _sources())
+    _bind(service, "x_search", (XAI, "grok-4.6"))
+    xai = next(item for item in service.store.config.sources if item.id == XAI)
+    xai.models.append(ModelHubModelConfig(id="grok-5-fast", provenance="discovered"))
+    turn = service.freeze_turn_hosted_tools(service.store.config)
+    await service.record_hosted_refusals(
+        xai, [("grok-4.6", EvidenceFeature.hosted("x_search", "call"), "400 invalid_request_error")],
+    )
+    answer = await service.run_hosted_tool("x_search", {"arguments": {"query": "q"}}, turn=turn)
+    assert "xAI key refused X search" in answer["record"]["error"]
+    assert service.adapter.invocations == []
+    assert service.freeze_turn_hosted_tools(service.store.config).executors["x_search"][0].model_id == "grok-5-fast"
 
 
 @pytest.mark.asyncio

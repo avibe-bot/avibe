@@ -115,6 +115,20 @@ def test_a_gemini_subscription_model_keeps_the_function_and_runs_google_search_a
     assert request["contents"] == [{"role": "user", "parts": [{"text": "今天的 BTC 价格"}]}]
 
 
+@pytest.mark.parametrize("model_id", ["gemini-4-flash-lite", "gemini-5-flash-lite", "gemini-10-flash-lite"])
+def test_antigravity_only_uses_the_discovered_search_model(tmp_path, model_id):
+    """MH-HOSTED-001: the next search-only ID must win without switching the agent to Google's wire."""
+    source = _source(ANTIGRAVITY, kind="subscription", vendor="gemini", protocol="openai_chat",
+                     models=("gemini-5-nova", "gemini-11-flash-lite-image", model_id))
+    turn = freeze_turn_tools(_config_with([source]), evidence=_evidence(tmp_path), spec_for=hosted_tool_spec,
+                             primary_source_id=source.id, primary_model_id="gemini-5-nova")
+    slot = turn.executors["web_search"][0]
+    assert (slot.source_id, slot.model_id, slot.preferred) == (ANTIGRAVITY, model_id, True)
+    assert executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) == "google"
+    source.models[-1].retired = True
+    assert listed_executor_model(source, "web_search", spec_for=hosted_tool_spec) is None
+
+
 def test_hosted_executor_antigravity_web_search_request_matches_engine_baseline():
     """The exact payload hosted_executor builds for web_search must match the baseline the engine
     conversion test reads; changing the executor shape turns this red instead of silently skipping conversion."""
