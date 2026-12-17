@@ -30,7 +30,7 @@ from tests.test_browser_channel_identity import (
     link_assertion,
     paired_config,
 )
-from vibe import browser_channel_identity, ui_server
+from vibe import browser_channel_identity, ui_browser_account_channel, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_loopback_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +70,22 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     evidence_path = os.environ.get("AVIBE_LINK_FIXTURE_EVIDENCE")
     control = secrets.token_urlsafe(32)
     state = account_socket
+    drop_replies = []
+    dropped_replies = []
+    dispatched_reads = []
+    send_frame = ui_browser_account_channel._ProtectedStream.send
+
+    async def send_with_fixture_cut(stream, frame):
+        kind = frame["type"]
+        if drop_replies and (kind, frame.get("code")) == drop_replies[0]:
+            dropped_replies.append({"type": kind, "hold_id": frame.get("hold_id")})
+            drop_replies.pop(0)
+            raise ui_browser_account_channel.InvalidBrowserTransport
+        if kind == "browser.read":
+            dispatched_reads.append((frame["hold_id"], frame["operation_id"]))
+        await send_frame(stream, frame)
+
+    monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
     assert browser_channel_identity.load_registered_browser_identity().private_key.public_key().public_bytes_raw() == state.key
     caller = _account_caller(state, "ses_extension_chromium_fixture")
     if os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1":
@@ -121,13 +137,6 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 if action.get("create"):
                     device_id, = state.service._by_device
                     return JSONResponse(await state.service.create(caller, device_id))
-                if action.get("snapshot"):
-                    try:
-                        return JSONResponse(await state.request("agent", {
-                            "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
-                        }))
-                    except MobileError as error:
-                        return JSONResponse({"code": error.code})
                 if action.get("silence"):
                     assert live_stream is not None
                     stalled_stream = live_stream
@@ -136,8 +145,20 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     conn, = state.service._by_device.values()
                     await state.service.detach(conn)
                 if action.get("stop_loopback"):
+                    predecessor, = state.service._by_device.values()
                     local_server.should_exit = True
                     await asyncio.wrap_future(local_task)
+                    await asyncio.wait_for(predecessor.closed.wait(), 3)
+                if action.get("drop_acceptance_receipts"):
+                    assert not drop_replies
+                    drop_replies.extend((("handover.result", "accepted"), ("hold.recovery", "attached")))
+                if action.get("snapshot"):
+                    try:
+                        return JSONResponse(await state.request("agent", {
+                            "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
+                        }))
+                    except MobileError as error:
+                        return JSONResponse({"code": error.code})
                 with settings_writer() as db:
                     from sqlalchemy import select
                     from storage.browser_handover_grants import grants
@@ -151,6 +172,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                                  if connection.recovered_hold_id is not None],
                     "ended": [row["ended_reason"] for row in rows if row["ended_reason"] is not None],
                     "requests": requests, "manifest_waiting": manifest_waiting,
+                    "dropped_replies": dropped_replies, "dispatched_reads": dispatched_reads,
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })
             if path == "/fixture/seed":

@@ -177,8 +177,16 @@ try {
   }
   const localHold = await accept();
   const endsBeforeFallback = (await control()).ended;
+  const readsBeforeFallback = (await control()).dispatched_reads.length;
   const localDisconnect = Date.now();
-  await control({ stop_loopback: true });
+  const acrossCut = await control({ stop_loopback: true, ...(snapshotMode === '1' ? { snapshot: localHold } : {}) });
+  if (snapshotMode === '1') {
+    assert.equal(acrossCut.code, 'ok');
+    assert.match(acrossCut.snapshot, /Example invoice café/);
+    const reads = (await control()).dispatched_reads.slice(readsBeforeFallback);
+    assert.equal(reads.length, 1, 'The undispatched read must go out exactly once after recovery');
+    assert.equal(reads[0][0], localHold);
+  }
   await expect.poll(async () => {
     const state = await control();
     return state.gets === 1 && state.connections === 1 && state.attached[0] === localHold;
@@ -227,6 +235,16 @@ try {
   assert.deepEqual((await control()).active, [sleepingHold]);
   assert.deepEqual((await control()).ended, beforeSleep);
   await takeBack();
+  const beforeLost = await control();
+  await control({ drop_acceptance_receipts: true });
+  const recovered = await accept();
+  const afterLost = await control();
+  assert.deepEqual(afterLost.dropped_replies, [
+    { type: 'handover.result', hold_id: recovered }, { type: 'hold.recovery', hold_id: recovered },
+  ]);
+  assert.deepEqual(afterLost.active, [recovered]);
+  assert.deepEqual(afterLost.ended, beforeLost.ended);
+  await takeBack();
   const final = await control();
   assert.equal(final.active.length, 0);
   assert.ok(final.silence_ms >= 27_000 && final.silence_ms <= 32_000, `Silence ended at ${final.silence_ms} ms`);
@@ -239,7 +257,7 @@ try {
   assert.ok(admitted.filter(({ method }) => method === 'GET').every(({ preamble }) => preamble));
   const result = { reconnectMs, localFallbackMs, localStreamGets: final.local_gets, streamGets: final.gets,
     admittedPosts: final.posts, silenceMs: final.silence_ms,
-    resumedAfterSilence: true, activeHolds: final.active.length, deniedOriginAndCredentials: true,
+    resumedAfterSilence: true, lostAcceptanceAndRecoveryReceipts: final.dropped_replies.length, activeHolds: final.active.length, deniedOriginAndCredentials: true,
     offerAndEndedSurvivedBackgroundRestore: true,
     localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };

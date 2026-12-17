@@ -42,7 +42,8 @@ function fixture() {
     credentialDigest: createHash('sha256').update(Buffer.from(credential, 'base64url')).digest('base64url') };
   const storage = {
     account: { session, links: { [id]: { bindingId: original.bindingId, credential } } as Record<string, unknown>,
-      pins: { [id]: { pin: original, issued: 100, retired: [] } } as Record<string, KnownPin>, confirmed: true },
+      pins: { [id]: { pin: original, issued: 100, retired: [] } } as Record<string, KnownPin>,
+      confirmed: true, expectsConsent: true },
     hold: { handover: { scope, nonce: Buffer.alloc(32, 14).toString('base64url'),
       active: { ...offer, holdId: 'old-hold', startedAt: 0 }, groupId: 4,
       tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' }, waiting: false } } as unknown,
@@ -55,6 +56,7 @@ function fixture() {
   const boot = () => {
     const onMessage = vi.fn();
     const onAlarm = vi.fn();
+    const onInstalled = vi.fn();
     vi.stubGlobal('chrome', {
       storage: {
         local: { setAccessLevel: vi.fn(), get: async () => ({ avibeBrowserAccount: structuredClone(storage.account) }),
@@ -64,7 +66,7 @@ function fixture() {
           remove: async () => { storage.hold = undefined; } },
       },
       runtime: { id: 'fixture', getURL: (path: string) => `chrome-extension://fixture/${path}`,
-        onInstalled: { addListener: vi.fn() }, getManifest: () => ({ version: '1.0.0' }),
+        onInstalled: { addListener: onInstalled }, getManifest: () => ({ version: '1.0.0' }),
         onMessage: { addListener: onMessage }, sendMessage: vi.fn().mockResolvedValue(undefined) },
       action: { setBadgeText: vi.fn().mockResolvedValue(undefined) },
       alarms: { create: vi.fn(), onAlarm: { addListener: onAlarm } },
@@ -77,7 +79,11 @@ function fixture() {
     const snapshot = async () => await send({ type: 'snapshot', windowId: 1 }) as Snapshot;
     const refresh = () => { onAlarm.mock.calls[0]![0]({ name: 'avibe-browser-directory' }); return snapshot(); };
     const confirm = (confirmation: string) => send({ type: 'confirm-key', instanceId: id, confirmation });
-    return { send, snapshot, refresh, confirm };
+    const updated = () => {
+      onInstalled.mock.calls[0]![0]({ reason: 'update', previousVersion: '0.9.0' });
+      return snapshot();
+    };
+    return { send, snapshot, refresh, confirm, updated };
   };
   return { serve, boot, old, next, storage };
 }
@@ -85,6 +91,18 @@ function fixture() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('instance identity confirmation through the background worker', () => {
+  it.each([false, true])('requires fresh consent after browser-session evidence is lost (update %s)', async (updated) => {
+    const f = fixture();
+    f.storage.hold = undefined;
+    const worker = f.boot();
+    const view = await (updated ? worker.updated() : worker.snapshot());
+    expect(view.active).toBeUndefined();
+    expect(view.staged).toBeUndefined();
+    expect(view.issue).toBe(updated ? 'extension-updated' : 'consent-lost');
+    expect(f.old.send).toHaveBeenCalledWith({ type: 'hold.recover', state: 'none' });
+    expect(f.old.send).not.toHaveBeenCalledWith(expect.objectContaining({ state: 'present' }));
+  });
+
   it('keeps a same-key channel and its existing handover during a routine manifest refresh', async () => {
     const f = fixture();
     const worker = f.boot();

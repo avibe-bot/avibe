@@ -1911,6 +1911,85 @@ def test_handover_transfers_only_to_the_registered_harness_occurrence(account_so
         assert settled["owner_turn_id"] == caller.turn_id and settled["ended_reason"] == "round_finished"
 
 
+@pytest.mark.parametrize("kind", ["watch", "task"])
+def test_registered_handover_follows_the_harness_produced_run(account_socket, kind):
+    from core.scheduled_tasks import ScheduledTaskService
+    from core.scheduled_tasks_store import ScheduledTaskStore
+    from core.task_execution_store import TaskExecutionStore
+    from core.watches import ManagedWatchService, ManagedWatchStore
+    from storage.models import agent_runs
+
+    state = account_socket
+    requests = TaskExecutionStore()
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        connection, = state.service._by_device.values()
+        owner = connection.admission.account.authority
+        if kind == "watch":
+            watches = ManagedWatchStore()
+            definition = watches.add_watch(
+                name="Synthetic handover continuation", session_key="", session_id=caller.session_id,
+                command=["true"], shell_command=None, prefix=None, cwd=None, mode="once",
+                timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=1,
+                post_to=None, deliver_key=None, message="Resume the synthetic test", user_context=owner,
+            )
+            assert watches.mark_cycle_start(definition.id)
+        else:
+            tasks = ScheduledTaskStore()
+            definition = tasks.add_task(
+                session_key="", session_id=caller.session_id, session_policy="existing",
+                prompt="Resume the synthetic test", schedule_type="at",
+                run_at="2030-01-01T09:00:00+00:00", timezone_name="UTC", user_context=owner,
+            )
+        async def register():
+            return await state.request("agent", {
+                "verb": "continue-with", "target": hold_id, "occurrence_id": definition.id, "caller_env": caller.to_env(),
+            })
+
+        assert state.client.portal.call(register)["code"] == "continuation_registered"
+    with settings_writer() as db:
+        assert message_deliveries.terminalize_turn(
+            db, caller.turn_id, outcome="completed", settled_by=None, evidence_kind="native_terminal",
+        )["changed"]
+    state.client.portal.call(state.service.finish_turn, caller)
+    if kind == "watch":
+        service = ManagedWatchService(SimpleNamespace(), store=watches, request_store=requests)
+        assert service._commit_cycle_result(
+            watches.get_watch(definition.id), exit_code=0, error=None, event_detected=True, disable=True,
+            hook_outcome="event", prompt="Synthetic event",
+        )
+    else:
+        service = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}), store=tasks, request_store=requests)
+        service._job_ids[definition.id] = "test-at-job"
+        state.client.portal.call(
+            service._run_task, definition.id, definition.run_at, definition.timezone, definition.updated_at, "test-at-job",
+        )
+    run, = [item for item in requests.list_pending() if item.task_id == definition.id]
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+    assert requests.claim(run.id) is not None
+    claimant = replace(caller, turn_id="actual-harness-claimant", run_id=run.id)
+    state.client.portal.call(_start_snapshot_turn, state, claimant)
+    receipt = _accept_reply(claimant, claimant.turn_id, source="harness")
+    with settings_writer() as db:
+        db.execute(agent_runs.update().where(agent_runs.c.id == run.id).values(delivery_id=receipt))
+
+    async def resume():
+        await state.service.resume_reply(caller.session_id, claimant.turn_id, role="steer", delivery_ids=(receipt,))
+
+    state.client.portal.call(resume)
+    row = browser_channel._read_grant(hold_id=hold_id)
+    assert row["owner_turn_id"] == claimant.turn_id and row["ended_reason"] is None
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
+        }
+
+
 @pytest.mark.parametrize(
     ("outcome", "settled_by", "evidence_kind", "control_mode", "will_park"),
     [
