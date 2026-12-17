@@ -207,9 +207,14 @@ async def _account_admission(service, envelopes, operation, data):
     else:
         fields |= {"recipient", "sealed_credential"}
     object_fields(data, fields)
+    if type(data["key_version"]) is not int:
+        raise MobileError("invalid_link", 403)
     registration = await asyncio.to_thread(load_registered_browser_identity)
     if (data["binding_id"] != registration.binding_id or data["receipt_id"] != registration.receipt_id
-            or type(data["key_version"]) is not int or data["key_version"] != registration.key_version):
+            or data["key_version"] != registration.key_version):
+        if operation == "account-ticket":
+            # The stream's registration changed before this credential could be checked.
+            raise MobileError("authorization_unavailable", 503)
         raise MobileError("invalid_link", 403)
     if operation == "account-install":
         await asyncio.to_thread(

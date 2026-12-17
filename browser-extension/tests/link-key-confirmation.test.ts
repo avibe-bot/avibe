@@ -152,6 +152,53 @@ describe('instance identity confirmation through the background worker', () => {
     expect(channel.open).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['authorization_unavailable', 'invalid_link'])(
+    'handles %s on ordinary reconnect with a handover waiting for the user', async (code) => {
+      vi.useFakeTimers();
+      try {
+        const f = fixture();
+        const worker = f.boot();
+        const link = structuredClone(f.storage.account.links[id]);
+        expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+        f.old.listen.mock.lastCall![0]({ type: 'hold.waiting_for_user', hold_id: 'old-hold' });
+        expect((await worker.snapshot()).waiting).toBe(true);
+        f.next.exchange.mockRejectedValueOnce(new ChannelError(code));
+        f.old.close();
+        await worker.snapshot();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(channel.open).toHaveBeenCalledExactlyOnceWith(original);
+
+        const duringFailure = await worker.snapshot();
+        if (code === 'invalid_link') {
+          expect(duringFailure.active).toBeUndefined();
+          expect(f.storage.account.links).not.toHaveProperty(id);
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(channel.open).toHaveBeenCalledTimes(1);
+          return;
+        }
+
+        expect(duringFailure).toMatchObject({ active: { holdId: 'old-hold' }, waiting: true, paused: true });
+        expect(f.storage.account.links[id]).toEqual(link);
+        const upgraded = { ...original, keyVersion: 2 };
+        f.serve(upgraded, 101);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await worker.snapshot();
+        expect(channel.open).toHaveBeenNthCalledWith(2, upgraded);
+        expect(f.next.exchange.mock.calls).toEqual([
+          [{ type: 'authenticate', credential: Buffer.alloc(32, 81).toString('base64url') }, 'ready'],
+          [{ type: 'authenticate', credential: Buffer.alloc(32, 81).toString('base64url') }, 'ready'],
+        ]);
+        expect(f.next.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'hold.recover', state: 'present', hold_id: 'old-hold',
+        }));
+        f.next.listen.mock.lastCall![0]({ type: 'hold.recovery', code: 'attached', hold_id: 'old-hold', waiting_for_user: true });
+        expect(await worker.snapshot()).toMatchObject({ active: { holdId: 'old-hold' }, waiting: true, paused: false });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('recovers a new handover on the same channel after taking back a pending recovery', async () => {
     const f = fixture();
     const worker = f.boot();

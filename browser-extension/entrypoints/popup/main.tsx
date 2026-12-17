@@ -86,7 +86,8 @@ function Popup() {
   const [keyReview, setKeyReview] = useState<string>();
   const [switching, setSwitching] = useState(false);
   const [connectionResult, setConnectionResult] = useState(false);
-  const [failure, setFailure] = useState(false);
+  const [actionFailure, setActionFailure] = useState(false);
+  const [snapshotFailure, setSnapshotFailure] = useState(false);
 
   async function send(message: PopupCommand) {
     const result: unknown = await chrome.runtime.sendMessage(message);
@@ -105,8 +106,8 @@ function Popup() {
         normalId ??= (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id;
         if (normalId === undefined) throw new Error('Missing browser window');
         const next = await send({ type: 'snapshot', windowId: normalId }) as Snapshot;
-        if (!closed && serial === tick) { setWindowId(normalId); setState(next); setFailure(false); }
-      } catch { if (!closed && serial === tick) setFailure(true); }
+        if (!closed && serial === tick) { setWindowId(normalId); setState(next); setSnapshotFailure(false); }
+      } catch { if (!closed && serial === tick) setSnapshotFailure(true); }
     }
     function changed(message: { type?: string }, sender: chrome.runtime.MessageSender) {
       if (sender.id === chrome.runtime.id && message.type === 'browser-changed') void update();
@@ -119,10 +120,16 @@ function Popup() {
   async function act(message: PopupCommand) {
     if (busy) return;
     setBusy(true);
+    setActionFailure(false);
     try {
       await send(message);
-      if (windowId !== undefined) setState(await send({ type: 'snapshot', windowId }) as Snapshot);
-    } catch { setFailure(true); }
+      if (windowId !== undefined) {
+        try {
+          setState(await send({ type: 'snapshot', windowId }) as Snapshot);
+          setSnapshotFailure(false);
+        } catch { setSnapshotFailure(true); }
+      }
+    } catch { setActionFailure(true); }
     finally { setBusy(false); }
   }
 
@@ -172,7 +179,7 @@ function Popup() {
       </PopoverContent></Popover>}
     </header>
     <main className="flex flex-1 flex-col gap-4 px-4 py-4">
-      {failure && <Note>{t('actionFailed')}</Note>}
+      {(actionFailure || snapshotFailure) && <Note>{t('actionFailed')}</Note>}
       {state?.issue && <Note>{issueText[state.issue]}</Note>}
       {!state?.account && <>
         <Title sub={t('intro')}>{t('title')}</Title>
