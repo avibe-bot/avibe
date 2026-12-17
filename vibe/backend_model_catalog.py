@@ -904,8 +904,12 @@ class SearchModelInfo:
     release_date: str
 
 
-@functools.lru_cache(maxsize=1)
-def _search_rows(stamp: tuple[str, int, int]) -> dict[str, dict[str, SearchModelInfo]]:
+_SearchRows = Mapping[str, Mapping[str, SearchModelInfo]]
+_search_snapshot: tuple[tuple[str, int, int] | None, _SearchRows] = (None, {})
+_search_refresh_lock = threading.Lock()
+
+
+def _search_rows() -> _SearchRows:
     """Index first-party rows once per cache revision. Never fetch or infer a sibling's capabilities."""
     from vibe.models_dev_catalog import cached_models_dev_catalog
 
@@ -941,15 +945,27 @@ def _search_rows(stamp: tuple[str, int, int]) -> dict[str, dict[str, SearchModel
     return rows
 
 
-def search_model_rows() -> Mapping[str, Mapping[str, SearchModelInfo]]:
-    """Cached rows by listed name and overlay vendor, empty on a cold or unreadable cache."""
+def search_model_rows() -> _SearchRows:
+    """Workers publish a complete index; synchronous gateway checks on the loop only read it."""
+    global _search_snapshot
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        # Native pre-write and commit checks cannot wait for a refresh or even stat the cache.
+        return _search_snapshot[1]
+
     from vibe.models_dev_catalog import cached_models_dev_stamp
 
-    stamp = cached_models_dev_stamp()
-    try:
-        return _search_rows(stamp) if stamp else {}
-    except (OSError, ValueError, TypeError, RecursionError):
-        return {}
+    with _search_refresh_lock:
+        stamp = cached_models_dev_stamp()
+        if stamp != _search_snapshot[0]:
+            try:
+                _search_snapshot = (stamp, _search_rows() if stamp else {})
+            except (OSError, ValueError, TypeError, RecursionError):
+                _search_snapshot = (stamp, {})
+        return _search_snapshot[1]
 
 
 def hosted_tool_spec(vendor: str, protocol: str, model_id: str, tool: str) -> HostedToolSpec | None:

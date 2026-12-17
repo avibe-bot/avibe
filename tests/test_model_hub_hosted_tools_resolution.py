@@ -292,6 +292,37 @@ def test_future_native_and_proxy_models(tmp_path, monkeypatch, vendor, protocol,
         source.models.reverse()
 
 
+@pytest.mark.asyncio
+async def test_search_admission_uses_worker_snapshot_during_catalog_refresh(tmp_path, monkeypatch):
+    """MH-HOSTED-001: native final admission must not reload a changed catalog on the controller loop."""
+    import asyncio
+    from vibe import models_dev_catalog
+
+    monkeypatch.undo()
+    source = _source("src_next0001", "openai", "openai_responses", "gpt-10-mini")
+    evidence = _evidence(tmp_path)
+    stamp = 1
+    reads = []
+
+    def read_catalog():
+        reads.append(stamp)
+        return {"openai": {"models": {"gpt-10-mini": {"tool_call": stamp == 1}}}}
+
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_stamp", lambda: (str(tmp_path), stamp, 1))
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", read_catalog)
+    turn = await asyncio.to_thread(freeze_turn_tools, _config(sources=[source]), evidence=evidence, spec_for=hosted_tool_spec)
+    assert 1 in reads
+    reads.clear()
+    stamp = 2
+    facts = hop_hosted_tools(turn, source, "gpt-10-mini", evidence=evidence, spec_for=hosted_tool_spec)
+    assert reads == []
+    assert facts["web_search"]["native"] == "assumed"
+    await asyncio.to_thread(freeze_turn_tools, _config(sources=[source]), evidence=evidence, spec_for=hosted_tool_spec)
+    assert 2 in reads
+    facts = hop_hosted_tools(turn, source, "gpt-10-mini", evidence=evidence, spec_for=hosted_tool_spec)
+    assert facts["web_search"]["native"] == "unsupported"
+
+
 def test_renamed_search_models_use_first_party_prices_and_output_capabilities(tmp_path, monkeypatch):
     """MH-HOSTED-005: a new family needs a vendor claim. A cheaper non-text or tool-less row cannot win."""
     from vibe import models_dev_catalog
