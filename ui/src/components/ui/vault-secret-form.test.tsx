@@ -1001,13 +1001,71 @@ describe('2FA auto-detection', () => {
     expect(api.createVaultSecret.mock.calls[0][0]).not.toHaveProperty('field_types');
   });
 
-  it('carries the 2FA mark into the default row when Add field turns the value into rows', async () => {
+  it('keeps an automatic name-derived 2FA mark automatic after Add field, unmarking on row rename and marking a totp row', async () => {
     render(form(<VaultSecretForm fixedName="GITHUB_TOTP" onCancel={vi.fn()} onCreated={vi.fn()} />));
     await waitFor(() => expect(marked()).toBe(true));
     fireEvent.change(valueBox(), { target: { value: seed } });
     fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
     expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
     expect(rowMark('Field 2 name').getAttribute('aria-pressed')).toBe('false');
+    change('Field 1 name', 'username');
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+    change('Field 2 name', 'totp');
+    expect(rowMark('Field 2 name').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('turns off the carried value row automatic 2FA mark when the secret name is edited away from a 2FA name', async () => {
+    render(form(<VaultSecretForm onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    fireEvent.change(nameBox(), { target: { value: 'GITHUB_TOTP' } });
+    expect(marked()).toBe(true);
+    fireEvent.change(valueBox(), { target: { value: seed } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.change(nameBox(), { target: { value: 'GITHUB_LOGIN' } });
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('does not stick an automatic secret-name 2FA mark onto the carried password row of Login + 2FA', async () => {
+    render(form(<VaultSecretForm fixedName="GITHUB_TOTP" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(marked()).toBe(true));
+    fireEvent.change(valueBox(), { target: { value: 'my-secret-pw' } });
+    applyTemplate('Login + 2FA');
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+    expect(rowMark('Field 2 name').getAttribute('aria-pressed')).toBe('false');
+    expect(rowMark('Field 3 name').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('keeps an automatic otpauth URI 2FA mark automatic after Add field and unmarks when replaced with plain text', async () => {
+    render(form(<VaultSecretForm fixedName="GITHUB_LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    fireEvent.change(valueBox(), { target: { value: uri } });
+    expect(marked()).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    change('Value for value', 'plain-token');
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('preserves a manual 2FA choice (on or off) across Add field and row renames', async () => {
+    const first = render(form(<VaultSecretForm fixedName="GITHUB_LOGIN" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(mark()).toBeTruthy());
+    fireEvent.click(mark());
+    expect(marked()).toBe(true);
+    fireEvent.change(valueBox(), { target: { value: seed } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    change('Field 1 name', 'username');
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('true');
+    first.unmount();
+
+    render(form(<VaultSecretForm fixedName="GITHUB_TOTP" onCancel={vi.fn()} onCreated={vi.fn()} />));
+    await waitFor(() => expect(marked()).toBe(true));
+    fireEvent.click(mark());
+    expect(marked()).toBe(false);
+    fireEvent.change(valueBox(), { target: { value: 'plain' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    expect(rowMark('Field 1 name').getAttribute('aria-pressed')).toBe('false');
   });
 
   it('auto-detects per row by name and by pasted URI, undoes by editing it away, and leaves a tapped row alone', async () => {
