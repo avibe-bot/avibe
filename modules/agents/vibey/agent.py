@@ -98,8 +98,8 @@ from core.services.agent_steering import (
 )
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
-from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
-from core.im_reply import recorded_send
+from storage.agent_session_rows import is_bot_session, reserve_write_lock
+from core.im_reply import has_bound_room, recorded_send
 from modules.agents.vibey.reply import ReplyTool, receipt_result
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
@@ -439,7 +439,8 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        self._start_agent(turn, cwd, environment, bot=await asyncio.to_thread(self._bot_session, session_id))
+        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, environment, offer_reply=offer_reply)
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
         )).state
@@ -1344,24 +1345,19 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
-
-    def _bot_session(self, session_id: str) -> bool:
-        with self._engine.connect() as conn:
-            return visible_bot_session_agent_id(conn, session_id) is not None
-
     def _start_agent(
         self,
         turn: _Run,
         cwd: str,
         environment: Mapping[str, str],
         *,
-        bot: bool = False,
+        offer_reply: bool,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, bot=bot,
+            source_filter_hooks=hooks, offer_reply=offer_reply,
         )
         turn.cwd = cwd
 
@@ -1373,7 +1369,7 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        bot: bool = False,
+        offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
@@ -1414,7 +1410,7 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
-        if bot:
+        if offer_reply:
             def live() -> bool:
                 run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
                 return run is not None and run.request is request and not run.stop_requested and not run.settled
@@ -1544,7 +1540,8 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, environment, bot=await asyncio.to_thread(self._bot_session, session_id),
+            request, session_id, router, cwd, environment,
+            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         prepared = await self._prepare_prompt(
             agent, request, router, sections, files, environment, builtin_agent=builtin_agent, persist=False,

@@ -7,19 +7,22 @@ from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+from sqlalchemy import event, select
 
 from core.agent_core.ai.provider import Done
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
 from core.agent_core.tools.base import CallInstance, ToolContext
 from core.bots import BotService
+from core.handlers.im_delivery import reserve_bot_input
 from core.im_input import admit_bot_im_input
-from core.im_reply import Refused, destination, parse_room
+from core.im_reply import Refused, destination, has_bound_room, parse_room
+from modules.agents.vibey.prompt import BOT_REPLY_RULE, FINAL_REPLY_RULE
 from modules.agents.vibey.reply import ReplyTool
 from modules.im import MessageContext
 from modules.im.base import RoomNotBound, SendRejected
 from storage import message_deliveries
-from storage.models import agents, scope_settings
+from storage.models import agent_events, agents, scope_settings
 from storage.settings_service import upsert_scope
 from tests.agent_core.fakes import assistant
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _turn, continuation_policy, engine, published, session  # noqa: F401
@@ -365,9 +368,98 @@ async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, c
         assert not message_deliveries.turn_last_reply(conn, _turn(request.context))
 
 
-async def test_ordinary_session_has_no_room_tool(engine, session, published, tmp_path):
+def test_reply_offer_checks_the_live_bot_and_only_its_enabled_settings(engine, bot):
+    research, store = bot
+    sid = research.session_id
+    bind(engine, "slack::channel::C", handle="other")
+    bind(engine, "telegram::thread::G/2", enabled=False)
+    bind(engine, "discord::channel::C", handle=None)
+    bind(engine, "slack::user::A", chat="D")
+    with engine.begin() as conn:
+        # Even a stale Bot handle on an Agent route cannot enable reply.
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "slack::user::A").values(agent_name="pm"))
+    assert not has_bound_room(engine, sid)
+    bind(engine, "wechat::user::B", chat=None)
+    BotService(store).update_bot("research", display_name="Renamed")
+    assert has_bound_room(engine, sid)
+    with engine.begin() as conn:
+        conn.execute(agents.update().where(agents.c.id == research.agent.id).values(archived_at="today"))
+    assert not has_bound_room(engine, sid)
+
+
+def test_reply_offer_searches_settings_by_room_key(engine, bot):
+    statements = []
+
+    def capture(conn, cursor, sql, params, context, many):
+        if "scope_settings" in sql:
+            statements.append((sql, params))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert not has_bound_room(engine, bot[0].session_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    [(sql, params)] = statements
+    with engine.connect() as conn:
+        plan = [r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert any("SEARCH scope_settings" in step and "scope_id" in step for step in plan), plan
+    assert not any("SCAN scope_settings" in step for step in plan), plan
+
+
+async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, tmp_path, published):
+    research, store = bot
+    sid = research.session_id
+    room = "slack::channel::C"
+
+    async def bind_during_turn(request, cancel):
+        bind(engine, room)
+        yield Done(assistant("", calls=(ToolCallBlock("call1", "echo", {}),)))
+
+    h = _Harness(engine, tmp_path, "avibe", [bind_during_turn, *[[Done(assistant("ok"))] for _ in range(6)]],
+                 session_id=sid)
+    h.controller.vibe_agent_store = store
+
+    async def run(*, queued_id=None):
+        request = _as_agent(h.request("hello", queued_id=queued_id), research.agent)
+        request.working_path = str(research.directory)
+        await h.agent.handle_message(request)
+        return h.agent.prompt_snapshots.load(sid).snapshot.prefix.revision
+
+    off = await run()
+    assert len(h.provider.requests) == 2  # Both requests keep the tools from Turn start.
+    # Real IM admission needs no adapter or tool, even when the last prefix had none.
+    row = reserve_bot_input(MessageContext("A", "C", "slack", None, "M"), "research", "hello", "Pat", [])
+    assert row and row["session_id"] == sid
+    with engine.begin() as conn:
+        assert message_deliveries.cas_delivery(conn, row["id"], expected_version=row["version"],
+                                               expected_states={"reserved"}, values={"state": "queued"})
+    on = await run(queued_id=row["id"])
+    assert on != off
+    bind(engine, "telegram::thread::G/7")
+    assert await run() == on
+    with engine.begin() as conn:
+        conn.execute(scope_settings.delete().where(scope_settings.c.scope_id == room))
+    assert await run() == on
+    with engine.begin() as conn:
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "telegram::thread::G/7").values(enabled=False))
+    assert await run() == off
+    assert await run() == off
+    for sent, enabled in zip(h.provider.requests, (False, False, True, True, True, False, False), strict=True):
+        assert ("reply" in {tool.name for tool in sent.tools}) == enabled
+        rule = BOT_REPLY_RULE if enabled else FINAL_REPLY_RULE
+        assert f"- {rule}" in sent.system.splitlines()
+    with engine.connect() as conn:
+        events = conn.scalars(select(agent_events.c.content_json).where(
+            agent_events.c.session_id == sid, agent_events.c.event_type == "prompt.applied",
+        ))
+        assert sorted(json.loads(body)["reason"] for body in events) == ["session_start", "tier1", "tier1"]
+
+
+async def test_ordinary_session_has_no_room_tool(engine, session, bot, published, tmp_path):
+    bind(engine, "slack::channel::C")
     h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]])
-    await h.agent.handle_message(h.request("question"))
+    delegated = _as_agent(h.request("question"), bot[0].agent)
+    await h.agent.handle_message(delegated)
     [request] = h.provider.requests
     assert "reply" not in {tool.name for tool in request.tools}
 
