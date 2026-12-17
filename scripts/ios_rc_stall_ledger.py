@@ -524,7 +524,7 @@ def collect_distinct_candidates(
     workflow_runs_path = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, safe='')}/runs"
     limit = max(1, min(limit, MAX_LEDGER_CANDIDATES))
     runs = []
-    truncated = {}
+    gaps: list[tuple[tuple[str, int, int], str]] = []
     try:
         for event in ("workflow_dispatch", "push"):
             rows = _paged(
@@ -533,7 +533,7 @@ def collect_distinct_candidates(
                 page_size=100, max_items=MAX_RUNS_SCANNED + 1,
             )
             if len(rows) > MAX_RUNS_SCANNED:
-                truncated[event] = _run_order(rows[MAX_RUNS_SCANNED])
+                gaps.append((_run_order(rows[MAX_RUNS_SCANNED]), f"{event} history truncated at the run scan limit"))
             runs.extend(rows[:MAX_RUNS_SCANNED])
     except Exception as exc:
         return [], f"failed to query {IOS_GATE_WORKFLOW} run history: {exc}"
@@ -612,7 +612,6 @@ def collect_distinct_candidates(
     current_entry = None
     entries: list[dict[str, Any]] = []
     yielded = 0
-    history_error = None
     for sha_runs in grouped.values():
         sha_runs.sort(key=_run_order)
 
@@ -663,7 +662,7 @@ def collect_distinct_candidates(
         if yielded >= MAX_YIELDED_PUSHES and not is_current_sha and all(r["event"] == "push" for r in sha_runs):
             # The remaining successes could be real. Keep reading the separate
             # dispatch history, but never call an uninspected gap clean.
-            history_error = "push history truncated at the prepare-only yield probe limit"
+            gaps.append((newest(source_sha), "push history truncated at the prepare-only yield probe limit"))
             continue
         all_proofs: list[tuple[int, int, dict[str, Any]]] = []
         all_errors: list[str] = list(fetch_errors)
@@ -762,12 +761,13 @@ def collect_distinct_candidates(
             entries.sort(key=entry_order)
             entries = entries[-limit:]
 
-    # A full dispatch window alone cannot prove continuity if the push scan
-    # stopped at a newer run (and vice versa).
-    for event, omitted in truncated.items():
-        if len(entries) < limit or omitted >= entry_order(entries[0]):
-            history_error = f"{event} history truncated within the requested candidate window"
-            break
+    # Only a gap at or after the latest distinct predecessor can hide a
+    # consecutive retry. Check before merging the current SHA's prior runs.
+    history_error = None
+    if gaps:
+        newest_gap, reason = max(gaps)
+        if not entries or newest_gap >= entry_order(entries[-1]):
+            history_error = reason
     if current_entry is not None:
         entries.append(current_entry)
         entries.sort(key=entry_order)

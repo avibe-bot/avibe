@@ -111,15 +111,20 @@ def _run(run_id: int, sha: str, *, attempt: int = 1, conclusion: str = "success"
     }
 
 
-@pytest.mark.parametrize("yielded", [False, True])
-def test_push_burst_preserves_dispatch_and_bounds_yield_inspection(yielded: bool) -> None:
-    sha = "a" * 40
+@pytest.mark.parametrize(("yielded", "count"), [(False, 250), (True, 17), (True, 250)])
+@pytest.mark.parametrize("predecessor", ["before-gap", "after-gap", "missing"])
+def test_push_burst_only_breaks_recurrence_if_gap_can_hide_predecessor(yielded, count, predecessor) -> None:
+    sha, current = "a" * 40, "b" * 40
     burst = [
         {**_run(i, f"{i:040x}", conclusion="success" if yielded else "cancelled"), "event": "push"}
-        for i in range(350, 100, -1)
+        for i in range(100 + count, 100, -1)
     ]
+    runs = list(burst)
+    if predecessor != "missing":
+        day = "04" if predecessor == "after-gap" else "02"
+        runs.append(_run(100, sha, at=f"2026-12-{day}T08:00:00Z"))
     api = FakeLedgerApi(
-        runs=[*burst, _run(100, sha, at="2026-12-02T08:00:00Z")],
+        runs=runs,
         artifacts={100: [{"id": 500, "name": "ios-gate-rc-proof-1"}]},
         zips={500: _proof_zip(sha, 100, 1, METHOD_A)},
         jobs={(run["id"], 1): [
@@ -127,13 +132,23 @@ def test_push_burst_preserves_dispatch_and_bounds_yield_inspection(yielded: bool
             for name in ("prepare", "gate-build", "gate-shard", "ios-gate-verdict")
         ] for run in burst if yielded},
     )
-    candidates, err = ledger.collect_distinct_candidates(api, limit=1)
-    assert [c["source_sha"] for c in candidates] == [sha]
-    assert candidates[0]["retried_methods"] == [METHOD_A]
-    assert err and "push" in err and "truncated" in err
-    assert len([p for p in api.calls if p.startswith("actions/runs/")]) <= (33 if yielded else 1)
-    assert ledger.evaluate_recurrence(candidates, current_sha="b" * 40, current_retried_method=METHOD_B,
-                                      history_error=err)["recurrence_status"] == "unknown_prior_history_missing"
+    candidates, err = ledger.collect_distinct_candidates(api, current_source_sha=current, limit=10)
+    assert [c["source_sha"] for c in candidates] == ([] if predecessor == "missing" else [sha])
+    probes = [p for p in api.calls if p.startswith("actions/runs/")]
+    assert len(probes) == (32 if yielded else 0) + int(predecessor != "missing")
+    for method in (METHOD_A, METHOD_B):
+        result = ledger.evaluate_recurrence(candidates, current_sha=current, current_retried_method=method,
+                                            history_error=err)
+        if predecessor == "after-gap":
+            assert err is None
+            assert result["previous_candidate_sha"] == sha
+            assert result["flagged"] is (method == METHOD_A)
+            assert result["recurrence_status"] == (
+                "consecutive_recurrence_flagged" if method == METHOD_A else "no_consecutive_recurrence"
+            )
+        else:
+            assert err and "push" in err and "truncated" in err
+            assert not result["flagged"] and result["recurrence_status"] == "unknown_prior_history_missing"
 
 
 def test_ledger_stops_at_latest_distinct_candidates_but_retains_current_sha_and_all_their_retries() -> None:
