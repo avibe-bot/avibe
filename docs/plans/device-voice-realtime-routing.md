@@ -33,6 +33,9 @@ update after `turn_done`; this runs alongside playback and never generates speec
 A context-update error closes only that socket, preserving the obtained answer.
 Consultation provider/refusal and synthesis failures retain the sentence pipeline's
 terminal close behavior, including late tools; they do not re-run the failed answer.
+Only the realtime exchange has the short 10-second attempt limit. A consultation
+uses the listener's remaining 40-second processing budget. Expiry cancels its IPC
+and closes playback without retranscribing or starting another answer.
 
 ## Boundaries
 
@@ -108,3 +111,11 @@ the response until a first segment has actually been received by the device
 simulator. Failures drop queued unsent segments, retain the already started
 segment, and run fallback once. A partial prefix followed by farewell, empty ASR
 or short-audio refusal still records playback truthfully.
+
+The first review of `d894e2a726` identified one timeout-ownership defect: an
+additional 15-second host timer also covered consultation. Removing that timer
+keeps the realtime 10-second limit and the listener's remaining processing
+budget. Two new end-to-end regressions passed: a 15.2-second model tail finishes
+without another answer, while processing-budget expiry closes and joins the
+request with zero fallback transcription. The remaining 148 realtime/host voice
+checks also passed after this correction.

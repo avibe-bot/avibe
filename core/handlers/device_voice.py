@@ -360,8 +360,11 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             elif action == "history":
                 payload = {"transcript": await run_sync(lambda: chat.history(args["conversation_id"]))}
             elif action == "voice_turn":
-                payload = await asyncio.wait_for(chat.voice_turn(
-                    args["conversation_id"], args["request_id"], args["audio"], emit), 15)
+                # RealtimeSession bounds the Cloud exchange. The listener owns
+                # the remaining processing budget and cancels this IPC request
+                # on expiry; a slow consultation must not start another answer.
+                payload = await chat.voice_turn(
+                    args["conversation_id"], args["request_id"], args["audio"], emit)
             elif action == "playback":
                 await chat.playback(args["conversation_id"], args["request_id"], args["segment_ids"])
                 payload = {}

@@ -535,6 +535,69 @@ async def test_context_update_failure_preserves_answer_and_next_turn_reconnects(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "deadline"])
+async def test_consultation_uses_remaining_processing_budget_without_restarting_the_answer(
+        plugin, controller, monkeypatch, tmp_path, outcome):  # noqa: F811
+    replay = Replay("handoff")
+    replay.release_input.set()
+    # The successful answer takes longer than the former 15-second combined
+    # limit while remaining inside the listener's unchanged 40-second budget.
+    replay.model_tail = 15.2 if outcome == "complete" else 1.2
+    if outcome == "deadline":
+        monkeypatch.setattr("avibe_device.server.PROCESS_SECONDS", 0.8)
+    model_calls, transcriptions = [], []
+    original_model = replay.model
+
+    async def model(request):
+        model_calls.append(True)
+        return await original_model(request)
+
+    async def transcribe(_):
+        transcriptions.append(True)
+        return web.json_response({"text": "Do not restart this consultation."})
+
+    replay.model, replay.transcribe = model, transcribe
+    async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                conversation_id = controller.device_chat.active.id
+                packets = 0
+                while True:
+                    message = await ws.receive(timeout=20)
+                    assert not transcriptions
+                    if message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}:
+                        assert outcome == "deadline"
+                        break
+                    if message.type == aiohttp.WSMsgType.TEXT:
+                        assert outcome == "complete"
+                        assert json.loads(message.data) == {**start, "state": "stop"}
+                        await ws.send_json({**start, "type": "playback", "state": "drained",
+                                            "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                        assert (await ws.receive_json(timeout=5))["type"] == "listen"
+                        break
+                    assert message.type == aiohttp.WSMsgType.BINARY
+                    packets += 1
+                assert len(model_calls) == 1 and not transcriptions
+                record = controller.device_chat.history(conversation_id)["turns"][0]
+                assert record["handoff"] and not record["fallback"]
+                if outcome == "complete":
+                    assert packets == 6
+                    assert record["status"] == "completed" and record["playback_status"] == "drained"
+                    assert record["spoken_transcript"] == "A complete reply." + FIRST + SECOND
+                else:
+                    assert packets == 4
+                    assert record["status"] == "incomplete" and record["playback_status"] == "interrupted"
+                    assert controller.device_chat.active is None
+                    turn = next(fields for action, fields in runtime.records if action == "turn")
+                    assert turn["outcome"] == "deadline" and not turn.get("realtime_fallback")
+            finally:
+                await ws.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["tool", "model", "second_tts", "invalid_wav"])
 async def test_consultation_failure_keeps_terminal_sentence_behavior(
         plugin, controller, monkeypatch, tmp_path, fault):  # noqa: F811

@@ -256,7 +256,7 @@ utterance a fresh UUID. The plugin performs bounded energy endpoint detection,
 sends `listen/stop`, and waits for the board to acknowledge capture is closed.
 Realtime, fallback recognition, isolated Bot text generation, and TTS share a
 40-second processing budget inside the firmware watchdog. The realtime transport
-has a 10-second deadline; consultation completion has a 15-second host deadline.
+has a 10-second deadline; consultation uses the remaining processing budget.
 Playback has its existing separate 40-second limit. A missing cloud capability closes
 only that conversation; pairing and ordinary Avibe chat remain available.
 The next wake can retry after the dependency returns, without restarting Avibe.
