@@ -1,3 +1,4 @@
+import UserNotifications
 import WebKit
 import XCTest
 @testable import Avibe
@@ -368,6 +369,10 @@ private final class RecordingNotificationCenter: PushNotificationCentering {
 
     init(entries: NotificationFixture) {
         fixture = entries
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
     }
 
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {

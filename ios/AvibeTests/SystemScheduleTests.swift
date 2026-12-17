@@ -2,6 +2,7 @@ import EventKit
 import Foundation
 import SwiftUI
 import UIKit
+import UserNotifications
 import XCTest
 @testable import Avibe
 
@@ -4173,6 +4174,7 @@ private final class BoundaryListingFileManager: FileManager, @unchecked Sendable
 }
 
 private final class SystemScheduleRaceNotificationCenter: PushNotificationCentering {
+    func authorizationStatus() async -> UNAuthorizationStatus { .notDetermined }
     func deliveredNotifications() async -> [PushNotificationCenterEntry] { [] }
     func pendingNotificationRequests() async -> [PushNotificationCenterEntry] { [] }
     func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {}

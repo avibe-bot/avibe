@@ -10050,8 +10050,6 @@ final class DirectPathAppTests: XCTestCase {
         pushKeychain: InMemoryPushKeychainStore? = nil,
         pushInstallationMarker: InMemoryPushInstallationMarkerStore? = nil,
         pushNotificationCenter: PushNotificationCentering? = nil,
-        pushRegisterForRemoteNotifications: NativePushCoordinator.RemoteRegistration? = nil,
-        pushNotificationAuthorizationStatus: NativePushCoordinator.NotificationAuthorizationStatus? = nil,
         runtimeOpenTiming: RuntimeOpenTiming? = nil,
         runtimeOpenHealthProbe: (any RuntimeOpenHealthProbing)? = nil,
         runtimeOpenNotificationCenter: NotificationCenter = .default,
@@ -10191,12 +10189,6 @@ final class DirectPathAppTests: XCTestCase {
                     pushInstallationMarker: notifications?.marker
                         ?? pushInstallationMarker ?? InMemoryPushInstallationMarkerStore(),
                     pushNotificationCenter: pushNotificationCenter ?? SilentPushNotificationCenter(),
-                    pushRegisterForRemoteNotifications: pushRegisterForRemoteNotifications ?? {
-                        XCTFail("DirectPathAppTests fixture must not register with real APNs")
-                    },
-                    pushNotificationAuthorizationStatus: pushNotificationAuthorizationStatus ?? {
-                        .notDetermined
-                    },
                     systemSchedulePlatform: systemSchedulePlatform,
                     systemScheduleStore: scheduleStore,
                     systemScheduleNow: systemScheduleNow,
@@ -10222,12 +10214,6 @@ final class DirectPathAppTests: XCTestCase {
                 pushInstallationMarker: notifications?.marker
                     ?? pushInstallationMarker ?? InMemoryPushInstallationMarkerStore(),
                 pushNotificationCenter: pushNotificationCenter ?? SilentPushNotificationCenter(),
-                pushRegisterForRemoteNotifications: pushRegisterForRemoteNotifications ?? {
-                    XCTFail("DirectPathAppTests fixture must not register with real APNs")
-                },
-                pushNotificationAuthorizationStatus: pushNotificationAuthorizationStatus ?? {
-                    .notDetermined
-                },
                 systemSchedulePlatform: systemSchedulePlatform,
                 systemScheduleStore: scheduleStore,
                 systemScheduleNow: systemScheduleNow,
@@ -11770,6 +11756,8 @@ private final class HeldCleanupNotificationCenter: PushNotificationCentering {
     let cleanupStarted = XCTestExpectation(description: "native push notification cleanup suspended")
     private var continuation: CheckedContinuation<Void, Never>?
 
+    func authorizationStatus() async -> UNAuthorizationStatus { .notDetermined }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
@@ -11790,6 +11778,10 @@ private final class HeldCleanupNotificationCenter: PushNotificationCentering {
 
 @MainActor
 private final class SilentPushNotificationCenter: PushNotificationCentering {
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
+    }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         []
     }
@@ -11818,8 +11810,8 @@ private final class SilentBadgeCenter: AppBadgeCentering {
 /// `registerForRemoteNotifications` (the App delegate hands it to the push
 /// coordinator's `didRegister`). The App's own push coordinator then sends
 /// the provider update, which `providerPatches` holds in flight. `makeApp`
-/// injects `.notDetermined` for notification authorization and fails closed
-/// on APNs registration, so `refreshAPNsRegistration` neither queries
+/// injects `SilentPushNotificationCenter`, whose `authorizationStatus()`
+/// returns `.notDetermined`, so `refreshAPNsRegistration` neither queries
 /// `UNUserNotificationCenter` nor registers with APNs itself.
 @MainActor
 private final class NotificationsOn {

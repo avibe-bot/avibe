@@ -1,5 +1,6 @@
 import AuthenticationServices
 import CryptoKit
+import UserNotifications
 import WebKit
 import XCTest
 @testable import Avibe
@@ -8266,6 +8267,10 @@ private extension Result where Success == NativeBridgeRequest, Failure == Native
 
 @MainActor
 private final class QuietPushNotificationCenter: PushNotificationCentering {
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
+    }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         []
     }
