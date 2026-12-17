@@ -63,6 +63,8 @@ jobs:
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
       source_sha: ${{ steps.verify.outputs.source_sha }}
+      ios_gate_proof_mode: ${{ steps.verify.outputs.ios_gate_proof_mode }}
+      ios_gate_proof_sha: ${{ steps.verify.outputs.ios_gate_proof_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
       run_attempt: ${{ steps.verify.outputs.run_attempt }}
       unverified_line: ${{ steps.verify.outputs.unverified_line }}
@@ -113,8 +115,7 @@ jobs:
       - name: Checkout release gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          # A dispatch branch can move while queued. Rehearse its original commit.
-          ref: ${{ inputs.dry_run_sha && github.sha || github.ref }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Validate release notes inputs
         env:
@@ -134,9 +135,9 @@ jobs:
           RELEASE_UNVERIFIED_GO: ${{ github.event.inputs.unverified_go }}
         run: |
           if [[ -n "$DRY_RUN_SHA" ]]; then
-            python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --source-sha "$DRY_RUN_SHA" --unpublished-tag "$RELEASE_TAG"
+            python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --source-sha "$DRY_RUN_SHA" --unpublished-tag "$RELEASE_TAG" --allow-ancestor
           else
-            python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+            python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --allow-ancestor
           fi
       - name: Probe release notes provider (no publish)
         if: inputs.dry_run_sha != ''
@@ -931,12 +932,34 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout the workflow's release gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-gate
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            ios/scripts
+
+      - name: Reverify release proof before draft or notes update
+        working-directory: release-gate
+        env: &publish-gate-env
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-backstop.outputs.tag }}
+          SOURCE_SHA: ${{ needs.release-backstop.outputs.source_sha }}
+          RELEASE_UNVERIFIED_JOB: ${{ github.event.inputs.unverified_job }}
+          RELEASE_UNVERIFIED_REASON: ${{ github.event.inputs.unverified_reason }}
+          RELEASE_UNVERIFIED_GO: ${{ github.event.inputs.unverified_go }}
+        run: &publish-gate-run >-
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          --tag "$RELEASE_TAG" --allow-ancestor --expected-source-sha "$SOURCE_SHA"
+
       - name: Create GitHub-only Release
         if: startsWith(steps.tag.outputs.tag, 'gh-v')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
-          PRERELEASE: ${{ steps.release_type.outputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
@@ -988,6 +1011,19 @@ jobs:
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${package_to_upload[@]}"
           fi
 
+      - name: Reverify release proof after RC uploads
+        if: startsWith(steps.tag.outputs.tag, 'gh-v')
+        working-directory: release-gate
+        env: *publish-gate-env
+        run: *publish-gate-run
+
+      - name: Publish GitHub-only Release
+        if: startsWith(steps.tag.outputs.tag, 'gh-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          PRERELEASE: ${{ steps.release_type.outputs.prerelease }}
+        run: |
           python scripts/github_release.py finalize \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \

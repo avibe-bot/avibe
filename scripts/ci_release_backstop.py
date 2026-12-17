@@ -40,6 +40,7 @@ RC_CANDIDATE_REJECTED_PREFIX = "lint rc-candidate-rejected "
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 # The canonical GitHub-only pre-release tag, as scripts/desktop_release.py reads it.
 RC_TAG_RE = re.compile(r"gh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)rc(0|[1-9][0-9]*)")
+PYPI_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?")
 PASSING_CHECK_CONCLUSIONS = frozenset({"success", "skipped"})
 
 
@@ -423,12 +424,12 @@ def _prove_ios_for_commit(
         raise ReleaseBackstopError(str(exc)) from None
 
 
-def prove_backstop(api: GitHubApi, *, tag: str) -> BackstopProof:
-    return prove_backstop_sha(api, source_sha=resolve_tag_sha(api, tag))
+def prove_backstop(api: GitHubApi, *, tag: str, allow_ancestor: bool = False) -> BackstopProof:
+    return prove_backstop_sha(api, source_sha=resolve_tag_sha(api, tag), allow_ancestor=allow_ancestor)
 
 
 def prove_backstop_sha(api: GitHubApi, *, source_sha: str, allow_ancestor: bool = False) -> BackstopProof:
-    """Prove the exact master backstop. Only a trusted rehearsal may opt into iOS ancestor reuse."""
+    """Prove the exact master backstop. Only trusted release callers may opt into iOS ancestor reuse."""
     source_sha = _sha(source_sha, context="source")
     proof, _state, _run_id, run_jobs = _backstop(api, source_sha)
     if proof is None:
@@ -599,7 +600,7 @@ def prove_rc_pull_request(api: GitHubApi, *, tag: str) -> PullRequestProof:
 
 def prove_release(
     api: GitHubApi, *, tag: str, rc_pull_request_gate: bool = False, unverified: UnverifiedJob | None = None,
-    source_sha: str | None = None,
+    source_sha: str | None = None, allow_ancestor: bool = False,
 ) -> BackstopProof | PullRequestProof | UnverifiedProof:
     if unverified is not None:
         if not RC_TAG_RE.fullmatch(tag):
@@ -612,7 +613,7 @@ def prove_release(
             )
         # Existing manual no-runner override covers only one non-iOS full-backstop job;
         # it never replaces the trusted iOS RC candidate proof.
-        ios_gate = _prove_ios_for_commit(api, source_sha, require_legacy_simulator=False)
+        ios_gate = _prove_ios_for_commit(api, source_sha, require_legacy_simulator=False, allow_ancestor=allow_ancestor)
         proof, state, run_id, _jobs_list = _backstop(api, source_sha)
         # The attestation replaces the verdict, green or not; the report keeps the observed state.
         if proof is not None:
@@ -626,7 +627,7 @@ def prove_release(
         )
     if rc_pull_request_gate and RC_TAG_RE.fullmatch(tag):
         return prove_rc_pull_request(api, tag=tag)
-    return prove_backstop(api, tag=tag)
+    return prove_backstop(api, tag=tag, allow_ancestor=allow_ancestor)
 
 
 _EXCEPTION_FIELD_LIMITS = {"job": 200, "reason": 300, "go": 500}
@@ -692,8 +693,9 @@ def _parser() -> argparse.ArgumentParser:
     source.add_argument("--source-sha", help="Check the source commit before creating a tag")
     parser.add_argument(
         "--allow-ancestor", action="store_true",
-        help="trusted --source-sha rehearsal only: allow a verified iOS RC ancestor when no exact RC run exists",
+        help="trusted release checks only: allow a verified iOS RC ancestor when no exact RC run exists",
     )
+    parser.add_argument("--expected-source-sha", help="At publication, require the tag to still name the preflight SHA")
     parser.add_argument("--unpublished-tag", help="With --source-sha, require an unused tag ref and no published release")
     parser.add_argument("--token", default=os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
     parser.add_argument(
@@ -718,9 +720,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Never infer this opt-in from environment, tag, release notes or dispatch inputs.
         if args.allow_ancestor and (
-            args.tag is not None or (args.unpublished_tag is not None and not RC_TAG_RE.fullmatch(args.unpublished_tag))
+            args.rc_pull_request_gate
+            or (args.tag is not None and not (RC_TAG_RE.fullmatch(args.tag) or PYPI_TAG_RE.fullmatch(args.tag)))
+            or (args.unpublished_tag is not None and not RC_TAG_RE.fullmatch(args.unpublished_tag))
         ):
-            raise ReleaseBackstopError("--allow-ancestor is only permitted for --source-sha checks and unpublished RC dry runs")
+            raise ReleaseBackstopError("--allow-ancestor requires a wheel/Desktop release tag, source SHA or unpublished RC dry run")
         api = GitHubApi(args.repository, args.token)
         unverified = _unverified_from(args.unverified_job, args.unverified_reason, args.unverified_go)
         if args.unpublished_tag is not None:
@@ -736,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
             if unverified is not None or args.tag is None:
                 raise ReleaseBackstopError("--unverified-from-notes takes a tag and no override inputs")
             try:
-                proof = prove_release(api, tag=args.tag)
+                proof = prove_release(api, tag=args.tag, allow_ancestor=args.allow_ancestor)
             except ReleaseBackstopError:
                 # Only a red RC consults its notes; a green or stable tag never reads them.
                 if not RC_TAG_RE.fullmatch(args.tag):
@@ -746,15 +750,26 @@ def main(argv: list[str] | None = None) -> int:
                 unverified = unverified_from_notes(api, args.tag, source_sha)
                 if unverified is None:
                     raise
-                proof = prove_release(api, tag=args.tag, unverified=unverified, source_sha=source_sha)
+                proof = prove_release(
+                    api, tag=args.tag, unverified=unverified, source_sha=source_sha, allow_ancestor=args.allow_ancestor,
+                )
         elif args.source_sha is not None:
             if unverified is not None:
                 raise ReleaseBackstopError("An unverified-job exception is checked against a tag, not a bare SHA")
             proof = prove_backstop_sha(api, source_sha=args.source_sha, allow_ancestor=args.allow_ancestor)
         else:
             proof = prove_release(
-                api, tag=args.tag, rc_pull_request_gate=args.rc_pull_request_gate, unverified=unverified
+                api, tag=args.tag, rc_pull_request_gate=args.rc_pull_request_gate, unverified=unverified,
+                allow_ancestor=args.allow_ancestor,
             )
+        if args.expected_source_sha is not None:
+            if args.tag is None:
+                raise ReleaseBackstopError("--expected-source-sha requires --tag")
+            # Re-read after the evidence downloads: both the proof and the live tag
+            # must still name the source that supplied the build.
+            expected = _sha(args.expected_source_sha, context="expected source")
+            if proof.source_sha != expected or resolve_tag_sha(api, args.tag) != expected:
+                raise ReleaseBackstopError(f"Release tag {args.tag} changed since preflight at {expected}")
     except ReleaseBackstopError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
@@ -839,8 +854,10 @@ def main(argv: list[str] | None = None) -> int:
                         f"- `compared_commits_count`: `{ios_gate.compared_commits_count}`\n"
                         f"- `trigger_list_sha256`: `{ios_gate.trigger_list_sha256}`\n"
                         "- **Rollout shadow validation**: For the first two candidates tagged on an ancestor proof, "
-                        "dispatch a non-blocking exact-SHA `ios-gate` beside the candidate; any disagreement escalates "
-                        "to Product and turns ancestor mode off until explained.\n"
+                        "manually dispatch the non-blocking exact-SHA `ios-gate` **only after** Stage 1, PyPI "
+                        "(`publish.yml`) and Stage 2 (`desktop-release.yml`, including `announce-stable`) have all "
+                        "finished for this tag. Track the count manually. Any disagreement escalates to Product "
+                        "and turns ancestor mode off until explained.\n"
                     )
         retry_notice = ios_gate.retry_notice()
         if is_rc_tag and retry_notice is not None:

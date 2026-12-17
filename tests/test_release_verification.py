@@ -360,8 +360,9 @@ elif args[:2] == ["release", "download"]:
         path = binaries / name
         path.write_text(fake)
         path.chmod(0o755)
-    command = _step(_job("release_ai.yml", "release"), "Create GitHub-only Release")["run"]
-    result = subprocess.run(["bash", "-c", command], cwd=tmp_path,
+    job = _job("release_ai.yml", "release")
+    command = _step(job, "Create GitHub-only Release")["run"] + "\n" + _step(job, "Publish GitHub-only Release")["run"]
+    result = subprocess.run(["bash", "-ec", command], cwd=tmp_path,
                             env={**os.environ, "PATH": f"{binaries}:{os.environ['PATH']}",
                                  "GITHUB_REPOSITORY": "fixture/repo", "SOURCE_SHA": "0" * 40,
                                  "TAG": "gh-v1.0.0rc1", "PRERELEASE": "true"},
@@ -1137,7 +1138,7 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
     assert dispatch["needs"] == ["stage-desktop", "announce-stable"]
     # Even a failed announcement must dispatch the verified (still silent) asset set.
     assert dispatch["if"] == "${{ !cancelled() && needs.stage-desktop.result == 'success' }}"
-    assert announce["permissions"] == job["permissions"] == {"contents": "write"}
+    assert announce["permissions"] == job["permissions"] == {"actions": "read", "contents": "write"}
     assert dispatch["permissions"] == {"actions": "write"}
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert step["shell"] == "bash"
@@ -1349,8 +1350,7 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
         if uses.startswith("actions/setup-python@"):
             assert "cache" not in step["with"]
     gate = jobs["release-backstop"]["steps"]
-    assert _workflow_value(gate[1]["with"]["ref"], {**inputs, "github.sha": "a" * 40, "github.ref": "master"}) == (
-        "a" * 40 if dry else "master")
+    assert gate[1]["with"]["ref"] == "${{ github.workflow_sha }}"
     proof = _step(jobs["release-backstop"], "Require the full master backstop at the tag's exact SHA")
     assert gate[1]["with"]["persist-credentials"] is False
     assert (
@@ -1360,7 +1360,8 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
     assert proof["env"]["DRY_RUN_SHA"] == "${{ inputs.dry_run_sha }}"
     args = subprocess.check_output(["bash", "-ec", 'python() { printf "%s\\n" "$@"; }\n' + proof["run"]],
                                    env={"DRY_RUN_SHA": sha, "GITHUB_REPOSITORY": "o/r", "RELEASE_TAG": "gh-v4.2.0rc1"}, text=True)
-    assert args.splitlines()[3:] == (["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]) + ["gh-v4.2.0rc1"]
+    expected = ["--source-sha", sha, "--unpublished-tag"] if dry else ["--tag"]
+    assert args.splitlines()[3:] == expected + ["gh-v4.2.0rc1", "--allow-ancestor"]
     notes_tooling = _step(jobs["release"], "Checkout release notes tooling for older tags")["with"]
     assert notes_tooling["sparse-checkout"].split() == [
         "scripts/release_notes.py",

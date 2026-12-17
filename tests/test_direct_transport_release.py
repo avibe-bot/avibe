@@ -405,8 +405,13 @@ def test_real_prepare_packet_is_stable_across_successful_backstop_rerun(packet, 
     proof = {"run_id": 1234, "run_attempt": 1}
     monkeypatch.setattr(release.subprocess, "check_output", lambda *args, **kwargs: SOURCE + "\n")
     monkeypatch.setattr(release.backstop, "_require_on_master", lambda *args: None)
-    monkeypatch.setattr(release.backstop, "prove_backstop_sha", lambda *args, **kwargs:
-                        release.backstop.BackstopProof(source_sha=SOURCE, event="push", **proof))
+    monkeypatch.setenv("ALLOW_ANCESTOR", "true")
+
+    def exact_backstop(api, *, source_sha, allow_ancestor=False):
+        assert source_sha == SOURCE and allow_ancestor is False
+        return release.backstop.BackstopProof(source_sha=SOURCE, event="push", **proof)
+
+    monkeypatch.setattr(release.backstop, "prove_backstop_sha", exact_backstop)
     monkeypatch.setattr(release, "qualified_run", lambda *args: {"run_started_at": "2026-11-13T00:00:00Z"})
     monkeypatch.setattr(release.artifacts, "successful_job", lambda *args, **kwargs: {"id": 42})
     monkeypatch.setattr(release.artifacts, "artifact_for_job", lambda repo, run, sha, name, job:

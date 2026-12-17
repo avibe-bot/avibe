@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       source_sha: ${{ steps.verify.outputs.source_sha }}
+      ios_gate_proof_mode: ${{ steps.verify.outputs.ios_gate_proof_mode }}
+      ios_gate_proof_sha: ${{ steps.verify.outputs.ios_gate_proof_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
       inner_signing: ${{ steps.policy.outputs.inner_signing }}
     permissions:
@@ -52,6 +54,7 @@ jobs:
           # dispatch/tag input through the API and never trusts a workflow
           # context SHA as the release source.
           ref: ${{ github.workflow_sha }}
+          persist-credentials: false
       - name: Select Windows policy from this workflow revision
         id: policy
         env:
@@ -65,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         # Honours only the one override line Stage 1 published in this tag's notes.
-        run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --unverified-from-notes
+        run: python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --unverified-from-notes --allow-ancestor
       - name: Confirm Stage 1 source when supplied
         if: inputs.source_sha != ''
         env:
@@ -813,6 +816,7 @@ jobs:
               needs.windows-updater-finalize.result == 'skipped')))) }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -849,6 +853,27 @@ jobs:
         with:
           python-version: '3.12'
 
+      - &checkout-release-gate
+        name: Checkout the workflow's release gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-gate
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            ios/scripts
+      - &reverify-release
+        name: Reverify release proof before publication
+        working-directory: release-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: >-
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          --tag "$RELEASE_TAG" --unverified-from-notes --allow-ancestor --expected-source-sha "$SOURCE_SHA"
+
       - name: Attach verified desktop assets to the same release
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -877,6 +902,7 @@ jobs:
     if: ${{ !cancelled() && needs.stage-desktop.result == 'success' && needs.resolve-desktop-release.outputs.deferred_announcement == 'true' }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -885,6 +911,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
 
+      - *checkout-release-gate
+      - *reverify-release
       - name: Announce stable after desktop readback
         env:
           GH_TOKEN: ${{ github.token }}

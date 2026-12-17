@@ -227,10 +227,11 @@ class FakeApi:
                 if ("head_sha" not in q or r["head_sha"] == q["head_sha"])
                 and ("branch" not in q or r["head_branch"] == q["branch"])
             ]
-            return {"workflow_runs": rows if q.get("page", 1) == 1 else []}
+            return {"total_count": len(rows), "workflow_runs": rows if q.get("page", 1) == 1 else []}
         if path.startswith("actions/runs/") and path.endswith("/artifacts"):
             run_id = int(path.split("/")[2])
-            return {"artifacts": self.ios_artifacts.get(run_id, []) if (query or {}).get("page", 1) == 1 else []}
+            rows = self.ios_artifacts.get(run_id, [])
+            return {"total_count": len(rows), "artifacts": rows if (query or {}).get("page", 1) == 1 else []}
         if path == f"contents/{gate.IOS_SHELL_WORKFLOW}":
             assert query is not None and query["ref"] == SHA
             if isinstance(self.workflow, Exception):
@@ -240,7 +241,8 @@ class FakeApi:
             assert query is not None
             parts = path.split("/")
             key = (int(parts[2]), int(parts[4]))
-            return {"jobs": self.attempt_jobs.get(key, []) if query["page"] == 1 else []}
+            rows = self.attempt_jobs.get(key, [])
+            return {"total_count": len(rows), "jobs": rows if query["page"] == 1 else []}
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
             assert query is not None
             return {"jobs": self.jobs.get(int(path.split("/")[2]), []) if query["page"] == 1 else []}
@@ -482,6 +484,10 @@ def test_main_writes_the_proven_sha_for_the_build_job_and_fails_closed(tmp_path,
 
 
 def test_testflight_source_gate_enforces_exact_sha_only_never_ancestor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALLOW_ANCESTOR", "true")
+    with pytest.raises(SystemExit) as rejected:
+        gate.main(["--source-sha", SHA, "--allow-ancestor"])
+    assert rejected.value.code == 2
     seen_kwargs: list[dict[str, Any]] = []
     real_prove = ios_proof.prove_ios_candidate
 
