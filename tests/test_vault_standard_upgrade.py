@@ -35,6 +35,7 @@ from sqlalchemy import select
 from storage import resource_access_service, vault_hd, vault_service, vault_setup, vault_standard_upgrade
 from storage.models import state_meta, vault_audit, vault_auth_factors, vault_grants, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import insert_legacy_record
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api, cli
 from vibe.authorization import AuthorizationContext
@@ -1358,15 +1359,13 @@ def test_rejects_unreconciled_legacy_record_setup_preserved_after_member_create_
         vault_service.create_secret(
             conn, name="TARGET_STD", kind="static", protection="standard", sealed=_std_sealed("TARGET_STD")
         )
-        # Member creates and deletes a Protected secret, which invokes _preserve_legacy_vault_setup
+        # Deleting a Member's pre-setup record invokes _preserve_legacy_vault_setup
         # with source="legacy-record" and factor_id=None.
-        vault_service.create_secret(
+        insert_legacy_record(
             conn,
             name="MEMBER_TEMP_PROT",
             kind="static",
-            protection="protected",
             sealed=_protected_sealed(member_cred, "MEMBER_TEMP_PROT", "m1"),
-            user_context=member_ctx,
         )
         vault_service.delete_secret(conn, "MEMBER_TEMP_PROT", user_context=member_ctx)
         preserved = vault_service._read_vault_setup(conn)
@@ -1500,8 +1499,8 @@ def test_legacy_record_root_attests_on_commit_only_and_is_rollback_compatible(tm
     owner_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"owner-legacy-shape1")
     with api._vault_engine().begin() as conn:
         factor_id = _seed_legacy_factor(conn, owner_cred)
-        vault_service.create_secret(
-            conn, name="OLD_PROT_KEEP", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="OLD_PROT_KEEP", kind="static",
             sealed=_protected_sealed(owner_cred, "OLD_PROT_KEEP", "keep1"),
         )
         vault_service.create_secret(
@@ -1575,7 +1574,7 @@ def test_legacy_record_root_attests_on_commit_only_and_is_rollback_compatible(tm
         assert promoted["registration_sha256"] is None
         # Rollback compatibility: 3.2.12/rc12/rc13 readers & ordinary Protected create accept source="legacy-attested".
         assert vault_service.latest_protected_vmk_wrap_meta(conn) == promoted["wrap_meta"]
-        vault_service._require_protected_hd_current_root(conn, sealed_first.wrap_meta)
+        vault_service._require_protected_current_root(conn, sealed_first.wrap_meta, [])
         vault_service.create_secret(
             conn, name="NEW_PROT_AFTER", kind="static", protection="protected",
             sealed=_protected_sealed(owner_cred, "NEW_PROT_AFTER", "p2"),
@@ -1602,8 +1601,8 @@ def test_legacy_secret_without_setup_row_attests_on_commit_only(tmp_path, monkey
     owner_cred = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"owner-legacy-shape2")
     with api._vault_engine().begin() as conn:
         factor_id = _seed_legacy_factor(conn, owner_cred)
-        vault_service.create_secret(
-            conn, name="EXISTING_PROT", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="EXISTING_PROT", kind="static",
             sealed=_protected_sealed(owner_cred, "EXISTING_PROT", "e1"),
         )
         vault_service.create_secret(
@@ -1660,8 +1659,8 @@ def test_legacy_ineligible_shapes_3_to_6_and_factor_disable_before_commit_fail_c
 
     # Shape 3a: factorless legacy Vault (no vault_auth_factors, Protected record present, no vault.setup.v1)
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
-            conn, name="OLD_PROT_NOFACTOR", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="OLD_PROT_NOFACTOR", kind="static",
             sealed=_protected_sealed(cred_a, "OLD_PROT_NOFACTOR", "nf1"),
         )
         vault_service.create_secret(
@@ -1682,12 +1681,12 @@ def test_legacy_ineligible_shapes_3_to_6_and_factor_disable_before_commit_fail_c
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
         factor_a = _seed_legacy_factor(conn, cred_a)
-        vault_service.create_secret(
-            conn, name="PROT_ROOT_A", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="PROT_ROOT_A", kind="static",
             sealed=_protected_sealed(cred_a, "PROT_ROOT_A", "ra"),
         )
-        vault_service.create_secret(
-            conn, name="PROT_ROOT_B", kind="static", protection="protected",
+        insert_legacy_record(
+            conn, name="PROT_ROOT_B", kind="static",
             sealed=_protected_sealed(cred_b, "PROT_ROOT_B", "rb"),
         )
     with pytest.raises(api.VaultApiError) as err6:
@@ -1786,7 +1785,7 @@ def test_legacy_root_binding_concurrent_promotion_and_malformed_provenance(tmp_p
     # Root drift via rotate_secret (same credential_id, different prf_salt/wrapped) between challenge->rebox and rebox->commit MUST fail with root_mismatch!
     with api._vault_engine().begin() as conn:
         root_a = _protected_sealed(owner_cred, "OWNER_PROT_A", "a1")
-        vault_service.create_secret(conn, name="OWNER_PROT_A", kind="static", protection="protected", sealed=root_a)
+        insert_legacy_record(conn, name="OWNER_PROT_A", kind="static", sealed=root_a)
 
     # Change root A -> B between challenge and rebox
     ch_drift1 = api.create_vault_standard_upgrade_challenge("STD_R2", {"recipient_public_key": SANDBOX_PUBKEY}, origin=ORIGIN)
@@ -1982,13 +1981,11 @@ def test_legacy_remote_owner_local_owner_parity_and_strict_field_factor_checks(t
             conn, name="STD_PARITY", kind="static", protection="standard", sealed=_std_sealed("STD_PARITY"),
         )
         owner_root = _protected_sealed(owner_cred, "REMOTE_OWNER_PROT", "p1")
-        vault_service.create_secret(
+        insert_legacy_record(
             conn,
             name="REMOTE_OWNER_PROT",
             kind="static",
-            protection="protected",
             sealed=owner_root,
-            user_context=remote_owner,
         )
 
     # Shape 2 works identically for both remote-signed-in Owner and local Owner
@@ -2018,8 +2015,8 @@ def test_legacy_remote_owner_local_owner_parity_and_strict_field_factor_checks(t
     # Malformed extra field (missing timestamps) on a Protected row fails closed via strict _extra_field_rows
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
-        vault_service.create_secret(
-            conn, name="OWNER_FIELDS_PROT", kind="static", protection="protected", sealed=owner_root,
+        insert_legacy_record(
+            conn, name="OWNER_FIELDS_PROT", kind="static", sealed=owner_root,
         )
         bad_fields = json.dumps([
             {

@@ -240,8 +240,7 @@ def test_request_projection_depends_on_linked_accounts_chat_access(browser, read
             assert store.read(db, offer["request_id"])["chat_title"] == (TITLE if readable else None)
 
 
-def test_waiting_turn_end_keeps_hold_until_deadline(browser, monkeypatch):
-    monkeypatch.setattr(browser_channel, "USER_REPLY_TTL", 0.05)
+def test_waiting_turn_end_keeps_hold_until_take_back(browser):
     with _connect(browser) as ws:
         ws.receive_json()
         hold_id = _click(ws, _offer(browser, ws))["hold_id"]
@@ -249,7 +248,8 @@ def test_waiting_turn_end_keeps_hold_until_deadline(browser, monkeypatch):
         portal.call(browser.service.wait_for_user, CALLER, hold_id)
         assert ws.receive_json() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
         portal.call(browser.service.finish_turn, CALLER)
-        assert ws.receive_json() == {"type": "hold.ended", "hold_id": hold_id, "reason": "user_reply_timeout"}
+        portal.call(browser.service.take_back, next(iter(browser.service._connections)), hold_id, "taken_back")
+        assert ws.receive_json() == {"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
 
 
 def test_current_link_rotation_replaces_an_open_connection(browser):

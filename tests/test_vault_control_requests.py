@@ -22,6 +22,7 @@ import pytest
 
 from core import control_ipc
 from core.control_requests import ControlRequest, result
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import cli, internal_client
 
 
@@ -142,7 +143,7 @@ async def _pending_fetch():
 
     engine = cli._open_vault_engine()
     with engine.begin() as conn:
-        vault_service.create_secret(conn, name="WAIT_KEY", protection="protected",
+        create_fixture_secret(conn, name="WAIT_KEY", protection="protected",
                                     sealed=Sealed(ciphertext="test", nonce="n", wrap_meta="w"),
                                     policy={"allowed_hosts": ["api.example.com"]})
     request = new_request("vault.fetch", {"auth": "WAIT_KEY", "url": "https://api.example.com", "caller_pid": 123,

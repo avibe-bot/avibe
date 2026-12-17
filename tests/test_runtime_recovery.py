@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 
 from core.runtime_recovery import (
     FallbackRequestRecoveryHandler,
@@ -64,9 +65,11 @@ def _delivery(
     session_id: str,
     *,
     state: str = "queued",
+    now: str | None = None,
 ) -> None:
     delivery_store.insert_delivery(
         conn,
+        now=now,
         delivery_id=delivery_id,
         session_id=session_id,
         priority="p3",
@@ -84,31 +87,29 @@ def _delivery(
     )
 
 
-def _linked_waiting_successor(conn, session_id: str) -> tuple[str, str, str]:
-    predecessor_id = f"turn-predecessor-{session_id}"
-    predecessor_delivery_id = f"delivery-predecessor-{session_id}"
-    successor_id = f"turn-successor-{session_id}"
-    successor_delivery_id = f"delivery-successor-{session_id}"
-    _delivery(conn, predecessor_delivery_id, session_id)
+def _claimed_turn(conn, session_id: str, turn_id: str, delivery_id: str, state: str = "active") -> None:
+    _delivery(conn, delivery_id, session_id)
     delivery_store.insert_turn(
         conn,
-        turn_id=predecessor_id,
+        turn_id=turn_id,
         session_id=session_id,
-        initial_delivery_id=predecessor_delivery_id,
-        state="active",
+        initial_delivery_id=delivery_id,
+        state=state,
         backend="codex",
         dispatch_text="predecessor",
     )
     conn.execute(
         update(delivery_store.message_deliveries)
-        .where(delivery_store.message_deliveries.c.id == predecessor_delivery_id)
-        .values(
-            state="claimed",
-            turn_id=predecessor_id,
-            turn_role="initial",
-            turn_position=0,
-        )
+        .where(delivery_store.message_deliveries.c.id == delivery_id)
+        .values(state="claimed", turn_id=turn_id, turn_role="initial", turn_position=0)
     )
+
+
+def _linked_waiting_successor(conn, session_id: str) -> tuple[str, str, str]:
+    predecessor_id = f"turn-predecessor-{session_id}"
+    successor_id = f"turn-successor-{session_id}"
+    successor_delivery_id = f"delivery-successor-{session_id}"
+    _claimed_turn(conn, session_id, predecessor_id, f"delivery-predecessor-{session_id}")
     _delivery(conn, successor_delivery_id, session_id)
     delivery_store.insert_turn(
         conn,
@@ -258,6 +259,247 @@ def test_hfr_149_periodic_session_scan_finds_every_unresolved_owner(
     assert by_session["ses-fence"].kind == "delivery_fence"
     assert by_session["ses-starting"].turn_state == "starting"
     assert by_session["ses-waiting"].turn_state == "waiting"
+    engine.dispose()
+
+
+def _recovery_statements(engine, **page):
+    """Capture SQL and bindings before the three candidate lists get merged by session."""
+    manager = SessionTurnManager(SimpleNamespace())
+    manager._engine = engine
+    statements = {}
+
+    def capture(_conn, _cursor, sql, params, *_):
+        if params and params[0] in ("open_head", "turn_owner", "delivery_fence"):
+            statements[params[0]] = (sql, params)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        manager.scan_runtime_delivery_recovery(**page)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    return statements
+
+
+def _seed_recovery_page(conn):
+    _session(conn, "linked")
+    _linked_waiting_successor(conn, "linked")
+    _session(conn, "queued")
+    _delivery(conn, "head", "queued")
+
+
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("cursor,occupied", [(None, frozenset()), ("a", frozenset({"b", "c"}))])
+def test_hfr_149_recovery_seeks_only_queued_and_open_owners(tmp_path, populated, cursor, occupied):
+    """Explain the actual bound statements: literalizing them in the test hides index misses."""
+    engine = _engine(tmp_path)
+    if populated:
+        with engine.begin() as conn:
+            _seed_recovery_page(conn)
+            for i in range(24):
+                _session(conn, f"idle-{i}")
+                tid = f"past-{i}"
+                _claimed_turn(conn, "queued", tid, f"initial-{tid}")
+                delivery_store.terminalize_turn(conn, tid, outcome="completed", settled_by="test", evidence_kind="test")
+            conn.exec_driver_sql("ANALYZE")
+    statements = _recovery_statements(engine, limit=5, occupied=occupied, cursor=cursor)
+    with engine.connect() as conn:
+        plans = {
+            kind: "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
+            for kind, (sql, params) in statements.items()
+        }
+    engine.dispose()
+
+    assert delivery_store.TURN_OWNER_STATES == ("starting", "active")
+    heads, turns = plans["open_head"], plans["turn_owner"]
+    queued_keys = "state=? AND session_id>?" if cursor else "state=?"
+    assert f"ix_message_deliveries_recovery_owner ({queued_keys})" in heads, heads
+    assert "sqlite_autoindex_agent_sessions_1 (id=?)" in heads, heads
+    assert "ix_message_deliveries_session_state (session_id=? AND state=?)" in heads, heads
+    assert "uq_session_turns_live_session (session_id=?)" in heads, heads
+    assert "uq_session_turns_live_session (session_id>?)" in turns, turns
+    assert "uq_session_turns_waiting_successor (session_id>?)" in turns, turns
+    assert "sqlite_autoindex_session_turns_1 (id=?)" in turns, turns
+    assert "ix_session_turns_control_successor" in turns, turns
+    fences = plans["delivery_fence"]
+    assert "ix_message_deliveries_session_order (session_id>?)" in fences, fences
+    assert "TEMP B-TREE" not in fences, fences
+    for plan in plans.values():
+        for forbidden in (
+            "SCAN session_turns",
+            "ix_turns_session_started",
+            "ix_session_turns_session_created",
+            "ix_session_turns_recovery_owner",
+        ):
+            assert forbidden not in plan, plan
+
+
+def test_hfr_151_recovery_pages_filter_heads_and_turn_owners(tmp_path):
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        for session in ("archived", "busy", "controlled", "head", "occupied", "waiting"):
+            _session(conn, session)
+            _delivery(conn, f"queued-{session}", session, now=NOW)
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == "archived").values(status="archived"))
+        for session in ("busy", "controlled", "head"):
+            _claimed_turn(conn, session, f"turn-{session}", f"initial-{session}")
+        conn.execute(update(session_turns).where(session_turns.c.id == "turn-controlled").values(control_state="pending"))
+        delivery_store.terminalize_turn(conn, "turn-head", outcome="completed", settled_by="test", evidence_kind="test")
+        # Earlier than queued-head, tied on timestamp and inserted out of id order.
+        for key in ("z2", "z1"):
+            _delivery(conn, key, "head", now="2026-08-02T00:00:00+00:00")
+        predecessor, successor, _ = _linked_waiting_successor(conn, "waiting")
+
+    manager = SessionTurnManager(SimpleNamespace())
+    manager._engine = engine
+    first, more = manager.scan_runtime_delivery_recovery(limit=1, occupied=frozenset())
+    assert more
+    assert [(o.session_id, o.kind) for o in first] == [("controlled", "turn_owner")]
+    rest, more = manager.scan_runtime_delivery_recovery(limit=5, cursor="controlled", occupied=frozenset({"occupied"}))
+    assert not more
+    assert [(o.kind, o.delivery_id) for o in rest] == [
+        ("open_head", "z1"),
+        ("turn_owner", "delivery-successor-waiting"),
+    ]
+    assert (rest[1].turn_id, rest[1].predecessor_turn_id) == (successor, predecessor)
+    last, more = manager.scan_runtime_delivery_recovery(limit=5, cursor="head", occupied=frozenset({"waiting"}))
+    assert not more
+    assert [o.session_id for o in last] == ["occupied"]
+    engine.dispose()
+
+
+def _legacy_candidates(kind, *, limit, occupied, cursor):
+    """Pre-optimization SQL, independent of the production projections and predicates."""
+    delivery = """d.id AS delivery_id, d.state AS delivery_state, d.version AS delivery_version,
+        d.current_attempt_id AS delivery_attempt_id, d.current_target_turn_id AS delivery_target_turn_id,
+        d.current_expected_native_turn_id AS delivery_expected_native_turn_id"""
+    if kind == "open_head":
+        sid, order = "s.id", "d.submitted_at, d.id"
+        sql = f"""SELECT s.id AS session_id, 'open_head' AS kind, {delivery}, d.delivery_history_json,
+            NULL AS turn_id, NULL AS turn_state, NULL AS turn_version, NULL AS start_attempt_id, NULL AS native_turn_id
+            FROM agent_sessions s JOIN message_deliveries d ON d.id = (
+                SELECT id FROM message_deliveries WHERE session_id = s.id AND state = 'queued'
+                ORDER BY submitted_at, id LIMIT 1)
+            WHERE s.status = 'active' AND NOT EXISTS (
+                SELECT id FROM session_turns WHERE session_id = s.id AND state IN (?, ?))"""
+        params = ["starting", "active"]
+    elif kind == "delivery_fence":
+        sid, order = "d.session_id", "d.submitted_at, d.id"
+        sql = f"""SELECT d.session_id, 'delivery_fence' AS kind, {delivery}, t.id AS turn_id, t.state AS turn_state,
+            t.version AS turn_version, t.start_attempt_id, t.native_turn_id, d.submitted_at AS sort_at, 1 AS sort_kind
+            FROM message_deliveries d LEFT JOIN session_turns t ON t.id = d.current_target_turn_id
+            WHERE d.state IN (?, ?, ?, ?)"""
+        params = ["reserved", "pending_steer", "steering", "reconciling_steer"]
+    else:
+        sid, order = "t.session_id", "t.created_at, t.id"
+        sql = f"""SELECT t.session_id, 'turn_owner' AS kind, {delivery}, t.id AS turn_id, t.state AS turn_state,
+            t.version AS turn_version, t.start_attempt_id, t.native_turn_id, p.id AS predecessor_turn_id,
+            p.state AS predecessor_state, p.version AS predecessor_version, p.control_state AS predecessor_control_state,
+            p.control_mode AS predecessor_control_mode, p.control_attempt_id AS predecessor_control_attempt_id,
+            p.control_expected_native_turn_id AS predecessor_control_expected_native_turn_id,
+            p.control_receipt_outcome AS predecessor_control_receipt_outcome,
+            p.control_successor_delivery_id AS predecessor_successor_delivery_id,
+            p.control_successor_turn_id AS predecessor_successor_turn_id,
+            p.terminal_outcome AS predecessor_terminal_outcome, p.settled_by AS predecessor_settled_by,
+            p.terminal_evidence_kind AS predecessor_terminal_evidence_kind,
+            p.terminal_evidence_json AS predecessor_terminal_evidence_json, p.terminal_at AS predecessor_terminal_at,
+            t.created_at AS sort_at, 0 AS sort_kind
+            FROM session_turns t JOIN message_deliveries d ON d.id = t.initial_delivery_id
+            LEFT JOIN session_turns p ON p.session_id = t.session_id AND p.control_successor_turn_id = t.id
+                AND p.control_successor_delivery_id = d.id
+            WHERE (t.state IN (?, ?) OR (t.state = ? AND t.control_state IN (?, ?, ?, ?)))"""
+        params = ["waiting", "starting", "active", "pending", "interrupting", "waiting_terminal", "reconciling"]
+    if cursor:
+        sql += f" AND {sid} > ?"
+        params.append(cursor)
+    if occupied:
+        sql += f" AND {sid} NOT IN ({','.join('?' for _ in occupied)})"
+        params.extend(occupied)
+    return f"{sql} ORDER BY {sid}, {order} LIMIT ?", (*params, max(1, limit) + 1)
+
+
+def test_hfr_149_151_recovery_matches_legacy_candidate_rows(tmp_path):
+    """Compare raw pages, including duplicates and the lookahead row hidden by the final merge."""
+    rng = random.Random(149151)
+    engine = _engine(tmp_path)
+    sessions = [""] + [f"ses-{i:02}" for i in range(35)]
+    controls = [None, "pending", "interrupting", "waiting_terminal", "reconciling", "refused", "settled"]
+    with engine.begin() as conn:
+        for i, sid in enumerate(sessions):
+            _session(conn, sid)
+            status = rng.choice(["active", "active", "archived", "stopped"])
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid).values(status=status))
+            for j in range(rng.randint(2, 4)):
+                tid = f"past-{sid}-{j}"
+                _claimed_turn(conn, sid, tid, f"initial-{tid}")
+                delivery_store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+                delivery_store.terminalize_turn(conn, tid, outcome="completed", settled_by="test", evidence_kind="test")
+                _delivery(conn, f"retired-{tid}", sid, state="retired")
+            for j in range(rng.randrange(5)):
+                _delivery(conn, f"queued-{sid}-{j}", sid, now=rng.choice([NOW, "2026-08-02T00:00:00+00:00"]))
+            if i % 4 == 1:
+                _linked_waiting_successor(conn, sid)
+            elif i % 4 == 3:
+                _delivery(conn, f"reserved-{sid}", sid, state="reserved")
+            else:
+                state = "starting" if i % 4 == 0 else "active"
+                tid = f"live-{sid}"
+                _claimed_turn(conn, sid, tid, f"initial-{tid}", state)
+                conn.execute(
+                    update(session_turns).where(session_turns.c.id == tid).values(control_state=controls[i % len(controls)])
+                )
+                if state == "active":
+                    fence = ("pending_steer", "steering", "reconciling_steer")[i % 3]
+                    _delivery(conn, f"fence-{sid}", sid)
+                    deliveries = delivery_store.message_deliveries
+                    conn.execute(update(deliveries).where(deliveries.c.id == f"fence-{sid}").values(
+                        state=fence, current_target_turn_id=tid, current_attempt_id=f"attempt-{sid}",
+                        current_attempt_kind="steer",
+                        current_expected_native_turn_id=None if fence == "pending_steer" else f"native-{sid}",
+                        current_receipt_outcome="unknown" if fence == "reconciling_steer" else None,
+                    ))
+
+    def compare(limit, cursor=None, occupied=frozenset()):
+        page = dict(limit=limit, cursor=cursor, occupied=occupied)
+        statements = _recovery_statements(engine, **page)
+        with engine.connect() as conn:
+            for kind in ("open_head", "turn_owner", "delivery_fence"):
+                old = conn.exec_driver_sql(*_legacy_candidates(kind, **page))
+                new = conn.exec_driver_sql(*statements[kind])
+                assert list(new.keys()) == list(old.keys()), (kind, page)
+                assert new.all() == old.all(), (kind, page)
+
+    compare(100)
+    for _ in range(32):
+        compare(
+            rng.choice([0, 1, 2, 5, 10]),
+            rng.choice([None, *sessions]),
+            frozenset(rng.sample(sessions, rng.randrange(9))),
+        )
+    # The current schema requires initial_delivery_id. Simulate a legacy NULL
+    # in a connection-local copy: its live turn still blocks a queued head.
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TEMP TABLE session_turns AS SELECT * FROM main.session_turns")
+        conn.exec_driver_sql("UPDATE temp.session_turns SET initial_delivery_id = NULL WHERE state = 'starting'")
+    compare(100)
+    engine.dispose()
+
+
+def test_hfr_149_recovery_without_optional_indexes(tmp_path):
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        _seed_recovery_page(conn)
+        _session(conn, "fenced")
+        _delivery(conn, "reserved", "fenced", state="reserved")
+    manager = SessionTurnManager(SimpleNamespace())
+    manager._engine = engine
+    expected = manager.scan_runtime_delivery_recovery(limit=5, occupied=frozenset())
+    assert [row.kind for row in expected[0]] == ["delivery_fence", "turn_owner", "open_head"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX uq_session_turns_live_session")
+        conn.exec_driver_sql("DROP INDEX uq_session_turns_waiting_successor")
+        conn.exec_driver_sql("DROP INDEX ix_message_deliveries_recovery_owner")
+        conn.exec_driver_sql("DROP INDEX ix_message_deliveries_session_order")
+    assert manager.scan_runtime_delivery_recovery(limit=5, occupied=frozenset()) == expected
     engine.dispose()
 
 

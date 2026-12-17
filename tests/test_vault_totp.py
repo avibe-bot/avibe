@@ -11,6 +11,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import metadata
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, cli
 
 
@@ -179,7 +180,7 @@ def test_generate_vault_totp_code_api_standard_only_and_value_free_audit(vault_e
             fields=[{"name": "totp", "sealed": _sealed("seed")}],
             field_types={"totp": "totp"},
         )
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="AWS_ROOT",
             sealed=_sealed("p"),
@@ -234,7 +235,7 @@ def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, mo
             fields=[{"name": "totp", "sealed": _sealed("seed")}],
             field_types={"totp": "totp"},
         )
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="AWS_ROOT",
             sealed=_sealed("p"),
@@ -303,7 +304,7 @@ def test_cli_vault_totp_standard_and_protected_one_time_default(vault_engine, mo
 
 def test_update_secret_metadata_preserves_totp_type_and_field_types_change_expires_grants(vault_engine):
     with vault_engine.begin() as conn:
-        meta = vs.create_secret(
+        meta = create_fixture_secret(
             conn,
             name="TOTP_DEFAULT",
             sealed=_sealed("seed"),
@@ -465,7 +466,7 @@ def test_avault_totp_version_and_resident_agent_binary_gates(monkeypatch):
 
 def test_protected_totp_grant_scopes_unlock_material_and_bindings_to_totp_record_only(vault_engine, monkeypatch):
     with vault_engine.begin() as conn:
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="AWS_MULTI",
             sealed=_sealed("pass"),
@@ -580,7 +581,7 @@ def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires
 
     # CLI cmd_vault_totp expires stale resident-agent grant when avault reports grant missing.
     with vault_engine.begin() as conn:
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="PROT_TOTP",
             sealed=_sealed("seed"),
@@ -621,7 +622,7 @@ def test_temporary_provision_preserves_field_types_and_cli_missing_grant_expires
 def test_totp_grant_lookup_matches_requested_field_and_delivery_revalidates_field_type(vault_engine):
     with vault_engine.begin() as conn:
         # 1. Multi-TOTP secret: a grant approved for LOGIN.primary must NOT be selected for LOGIN.backup.
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="DUAL_TOTP",
             sealed=_sealed("pass"),

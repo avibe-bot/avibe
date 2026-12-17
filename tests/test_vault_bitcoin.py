@@ -12,6 +12,7 @@ from sqlalchemy import select
 from storage import vault_bitcoin, vault_service
 from storage.models import vault_requests
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api
 
 FIXTURES = Path(__file__).parent / "fixtures" / "vault_bitcoin"
@@ -38,7 +39,7 @@ def _context(case: dict, *, network: str = "signet") -> dict:
 
 def _create_protected_key(public_key: str, *, protection: str = "protected") -> None:
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="BTC_KEY",
             kind="keypair",
