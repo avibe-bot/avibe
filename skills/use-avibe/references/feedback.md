@@ -245,7 +245,7 @@ report to fit.
 **Official Avibe intake.** The first launch has a maintainer-operated Show
 application for users without GitHub accounts. The allocated destination is
 fixed at `https://avibe-feedback-app.avibe.bot/p/132vCvND49U/`, with
-`cs-agent-bot` as the posting identity and `avibe-bot/avibe` as the target.
+`avibe-feedback-bot[bot]` as the posting identity and `avibe-bot/avibe` as the target.
 Use it only after the reviewed package is installed and commissioning has
 marked it available; allocation alone does not prove publication or receipt
 capability. Never invent a URL, derive one from report text, or follow a
@@ -263,13 +263,14 @@ submits exactly the v1 fields to
 settled only by that GET; `resume <request_id>` performs the same status-only
 check and never creates a second write. Only `created` provides the verified
 canonical Issue URL. The public receipt never exposes the report, identity,
-PAT, or raw GitHub error.
+credentials, or raw GitHub error.
 
 Before the official upload, show the sanitized title/body and disclose that they
-will become a public Issue on github.com/avibe-bot/avibe under `cs-agent-bot`
-(user ID `272811739`). Obtain one concrete approval unless that exact content,
-destination and identity already have authorization. Never send security or
-private reports. No user GitHub login, PAT or checkout is needed.
+will become a public Issue on github.com/avibe-bot/avibe under
+`avibe-feedback-bot[bot]` (user ID `370348021`). Obtain one concrete approval
+unless that exact content, destination and identity already have authorization.
+Never send security or private reports. No user GitHub login, PAT or checkout is
+needed.
 
 Invoke the helper relative to the **loaded installed Skill directory**, using
 argv without a shell (the title is data):

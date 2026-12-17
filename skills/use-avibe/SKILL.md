@@ -2,7 +2,7 @@
 name: use-avibe
 slug: use-avibe
 description: Safely inspect and modify local Avibe configuration, routing, runtime settings, watches, scheduled tasks, Avibe Cloud remote access, and operational state. Also use it to report an Avibe bug, send product feedback, or file a feature request from the current conversation.
-version: 0.9.10
+version: 0.9.11
 ---
 
 # Use Avibe
@@ -117,7 +117,7 @@ available. Its packaged `scripts/feedback_intake.py` helper is distributed
 inside this existing Skill by the normal wheel `skills/` inclusion and
 built-in snapshot publication path. A development checkout or a deployed
 receiver alone does not update a client's installed Skill. The helper is bound
-to the operator's HTTPS Show share and `cs-agent-bot` posting identity; it
+to the operator's HTTPS Show share and `avibe-feedback-bot[bot]` posting identity; it
 creates one UUIDv4, persists the exact payload in its local outbox, and reads
 the separate public receipt before claiming an Issue URL. `resume <request_id>`
 only reads receipts; explicit delivery recovery requires saved POST429 evidence

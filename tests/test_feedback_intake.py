@@ -463,6 +463,16 @@ def test_helper_uncertainty_resume_and_exact_payload_dedup(tmp_path, github, sta
         again = subprocess.run(command, input=b"body # $ &\nsecond line", capture_output=True, env=env, timeout=10)
         resumed = subprocess.run([sys.executable,str(HELPER),"resume",request_id], capture_output=True, env=env, timeout=10)
         assert json.loads(again.stdout)["request_id"] == json.loads(resumed.stdout)["request_id"] == request_id
+        expected_disclosure = (
+            "Public destination: avibe-bot/avibe; "
+            "posting identity: avibe-feedback-bot[bot] (user ID 370348021); "
+            f"attempt: {request_id}"
+        )
+        for run in (first, again, resumed):
+            stderr = run.stderr.decode()
+            assert expected_disclosure in stderr
+            assert "cs-agent-bot" not in stderr
+            assert "272811739" not in stderr
         assert len(Handler.posts) == 1 and Handler.ids == [request_id]*3
         assert "attacker" not in first.stdout.decode()
         with sqlite3.connect(tmp_path / "outbox/outbox.sqlite") as db:
@@ -724,3 +734,21 @@ def test_expired_pending_reservation_is_durable_no_write(github):
     child = subprocess.run([sys.executable,str(WORKER),"execute",payload["request_id"],token], capture_output=True)
     assert child.returncode == 1 and not github.calls
     assert worker.reserve(payload) is None
+
+
+def test_use_avibe_feedback_disclosure_contract():
+    skill_dir = ROOT / "skills/use-avibe"
+    skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    feedback_md = (skill_dir / "references/feedback.md").read_text(encoding="utf-8")
+    client = load_client()
+
+    assert client.OFFICIAL_SHARE_BASE_URL == "https://avibe-feedback-app.avibe.bot/p/132vCvND49U"
+    assert client.OFFICIAL_POSTING_ACTOR == "avibe-feedback-bot[bot]"
+    assert client.OFFICIAL_POSTING_ACTOR_ID == 370348021
+    assert "`avibe-feedback-bot[bot]`" in skill_md
+    assert "https://avibe-feedback-app.avibe.bot/p/132vCvND49U/" in feedback_md
+    assert "`avibe-feedback-bot[bot]`" in feedback_md
+    assert "(user ID `370348021`)" in feedback_md
+    for text in (skill_md, feedback_md):
+        assert "cs-agent-bot" not in text
+        assert "272811739" not in text
