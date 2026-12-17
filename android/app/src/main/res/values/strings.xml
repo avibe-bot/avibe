@@ -17,5 +17,8 @@
     <string name="account">Account</string>
     <string name="switch_instance">Switch instance</string>
     <string name="account_webview_required">Update Android System WebView to sign in to Avibe.</string>
+    <string name="webview_support_notice_title">Your system WebView is out of date</string>
+    <string name="webview_support_notice_message">Some screens may not display correctly. Sign-in and chat still work.</string>
+    <string name="webview_support_notice_acknowledge">Got it</string>
     <string name="loading_workbench">Loading Workbench</string>
 </resources>
