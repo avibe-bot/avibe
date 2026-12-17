@@ -841,17 +841,33 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
         spec = {target: {'BlueprintName': target, 'TestHostPath': '__TESTROOT__/' + host,
                          'TestBundlePath': f'__TESTHOST__/PlugIns/{target}.xctest'}}
         (products / (target + '.xctestrun')).write_bytes(plistlib.dumps(spec))
+    apps = products / 'Debug-iphonesimulator'
+    build_only = ('libIrohLib.a', 'Avibe.swiftmodule/arm64.swiftmodule', 'Avibe.swiftdoc', 'Avibe.swiftsourceinfo')
+    runtime = (
+        'AvibeLiveActivity.appex/AvibeLiveActivity', 'NotificationService.appex/NotificationService',
+        'Avibe.app/PlugIns/AvibeLiveActivity.appex/AvibeLiveActivity',
+        'Avibe.app/PlugIns/NotificationService.appex/NotificationService',
+        'Avibe.app/Avibe.debug.dylib', 'Avibe.app/MobileApp/example.swiftmodule',
+    )
+    for name in (*build_only, *runtime):
+        (apps / name).parent.mkdir(parents=True, exist_ok=True)
+        (apps / name).write_text(name)
     (products / 'tiny-binary').write_bytes(b'same build for app and fixture')
     (products / 'tiny-binary').chmod(0o755)
     output = producer / 'output'
     monkeypatch.setenv('GITHUB_OUTPUT', str(output))
     monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
     original_run = subprocess.run
+    verified = []
 
     def no_apple_process(cmd, **kwargs):
         if cmd[0] in ('git', 'tar'):
             return original_run(cmd, **kwargs)
-        if cmd[0] == 'diff' or cmd[0] in ('ios/scripts/verify_mobile_bundle.sh', 'ios/scripts/verify_iroh_app_product.sh'):
+        if cmd[0] == 'ios/scripts/verify_iroh_app_product.sh':
+            assert kwargs['check'] and not (producer / 'gate-input/products.tgz').exists()
+            verified.append(cmd[1:])
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[0] in ('diff', 'ios/scripts/verify_mobile_bundle.sh'):
             return subprocess.CompletedProcess(cmd, 0)
         assert cmd == ['xcrun', 'simctl', 'bootstatus', 'toy-device', '-b']
         return subprocess.CompletedProcess(cmd, 0)
@@ -860,6 +876,7 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
     monkeypatch.setattr(gate, 'toolchain', lambda: {'xcode': 'toy'})
     monkeypatch.setattr(gate.native, 'enumerate_tests', lambda common, target, temp: (set(BASE[target]), set()))
     gate.prepare(producer)
+    assert verified == [['ios/Avibe/IrohLib', apps / 'Avibe.app/Avibe', apps / 'Avibe.app/Avibe.debug.dylib', 'YES']]
     outs = dict(line.split('=', 1) for line in output.read_text().splitlines())
     assert outs['plan'] == sha(producer / 'gate-input/plan.json')
     assert outs['needs_node'] == 'false'
@@ -890,6 +907,11 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
             assert gate.transport.runfile(root, t) == row['runfile']
             assert (root / 'tiny-binary').read_bytes() == b'same build for app and fixture'
             assert (root / 'tiny-binary').stat().st_mode & 0o111
+            restored = root / 'Debug-iphonesimulator'
+            for name in build_only:
+                assert not (restored / name).exists()
+            for name in runtime:
+                assert (restored / name).read_text() == name
             result.mkdir()
             write(result / 'simulated-tree', report)
             # Shard 0: a passing test's note behind the marker, run into by

@@ -1,4 +1,4 @@
-"""Query-plan, parity, and additive no-copy migration proofs for hot SQLite indexes (0108)."""
+"""Query-plan, parity, and additive no-copy migration proofs for hot SQLite indexes."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sqlite3
 
 from alembic import command
 import pytest
-from sqlalchemy import case, func, literal, or_, select
+from sqlalchemy import case, event, func, literal, or_, select
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 
 from core.handlers.cache_metrics import report as cache_report
@@ -22,10 +22,11 @@ from storage import (
     vault_service,
     workbench_sessions_service,
 )
+from storage.background import SQLiteBackgroundTaskStore
 from storage.cache_metrics import CACHE_VIEWS, cache_observation, upload_receipts
 from storage.db import create_sqlite_engine, dispose_cached_sqlite_engines
 from storage.migration_policy import classify_migration
-from storage.models import agent_events, agent_runs, session_turns, vault_requests
+from storage.models import agent_events, agent_runs, metadata, session_turns, vault_requests
 from storage.read_only_query import run_read_only_query
 from vibe.authorization import instance_owner_context
 
@@ -246,6 +247,82 @@ def _seed_parity_fixture(db_path: Path) -> None:
                 ("run-rt-new", "watch_runtime", "running", "2026-10-01T00:03:00Z", "2026-10-01T00:03:00Z"),
             ],
         )
+
+
+_JOB_INDEX = "ix_run_definitions_unreleased_job_watch"
+_INSERT_WATCH = (
+    "INSERT INTO run_definitions (id, definition_type, enabled, created_at, updated_at, metadata_json) "
+    "VALUES (?, 'watch', 0, '2026-12-17', '2026-12-17', ?)"
+)
+
+
+def test_unreleased_job_watch_plans_and_malformed_writes(tmp_path: Path) -> None:
+    path = tmp_path / "watch.sqlite"
+    migrations.run_migrations(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(_INSERT_WATCH, [
+            ("b", '{"watch_target":{"kind":"job","job_id":"two"}}'),
+            ("a", '{"watch_target":{"kind":"job","job_id":"one","released_at":null}}'),
+            ("released", '{"watch_target":{"kind":"job","job_id":"old","released_at":"yesterday"}}'),
+            ("plain", '{}'),
+            ("broken", '{bad'),
+            ("changed", '{"watch_target":{"kind":"job","job_id":"gone"}}'),
+        ])
+        db.execute("UPDATE run_definitions SET metadata_json = 'broken' WHERE id = 'changed'")
+        db.execute("UPDATE run_definitions SET deleted_at = 'today' WHERE id = 'a'")
+
+    plans = []
+
+    def explain(conn, cursor, statement, parameters, context, executemany):
+        # Keep the actual binds: compiling with literal_binds could hide a broken index match.
+        if "FROM run_definitions" in statement:
+            plans.append([row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)])
+
+    with closing(SQLiteBackgroundTaskStore(path)) as store:
+        event.listen(store.engine, "before_cursor_execute", explain)
+        try:
+            assert [row["id"] for row in store.list_job_watch_targets()] == ["a", "b"]
+            assert store.unsettled_job_watches(["one", "old", "gone"]) == {"one"}
+        finally:
+            event.remove(store.engine, "before_cursor_execute", explain)
+        assert store.find_job_watch("old") == "released"
+    assert len(plans) == 2
+    for plan in plans:
+        assert any(_JOB_INDEX in step for step in plan), plan
+    assert not any("TEMP B-TREE" in step for step in plans[0]), plans[0]
+
+
+def test_job_watch_index_matches_fresh_schema_and_round_trips(tmp_path: Path) -> None:
+    parent, revision = "20261216_0120", "20261217_0121"
+    ddl = "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?"
+    engine = create_sqlite_engine(tmp_path / "fresh.sqlite")
+    try:
+        metadata.create_all(engine)
+        with engine.connect() as conn:
+            fresh = conn.exec_driver_sql(ddl, (_JOB_INDEX,)).scalar_one()
+    finally:
+        engine.dispose()
+
+    path = tmp_path / "upgrade.sqlite"
+    migrations.run_migrations(path, revision=parent)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(_INSERT_WATCH, ("legacy", "{bad"))
+        db.execute(_INSERT_WATCH, ("owned", '{"watch_target":{"kind":"job","job_id":"live"}}'))
+    assert migrations.preflight_database(path, revision=revision).backup_omitted
+    cfg = migrations.alembic_config(path)
+    for target in (revision, parent, revision):
+        if target == parent:
+            command.downgrade(cfg, target)
+        else:
+            command.upgrade(cfg, target)
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute(ddl, (_JOB_INDEX,)).fetchone() == (None if target == parent else (fresh,))
+            assert db.execute("SELECT metadata_json FROM run_definitions WHERE id = 'legacy'").fetchone() == ("{bad",)
+        if target == parent:
+            # A read-only caller cannot install the index on a pre-upgrade database.
+            with closing(SQLiteBackgroundTaskStore(path, read_only=True)) as store:
+                assert [row["id"] for row in store.list_job_watch_targets()] == ["owned"]
+                assert store.unsettled_job_watches(["live"]) == {"live"}
 
 
 def test_migration_is_mechanically_additive_and_no_copy_on_epoch_four(tmp_path: Path) -> None:

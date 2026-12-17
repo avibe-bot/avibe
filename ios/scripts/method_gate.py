@@ -238,9 +238,20 @@ def prepare(temp):
     out = temp / 'gate-input'
     out.mkdir()
     archive = out / 'products.tgz'
-    # BSD tar otherwise inserts AppleDouble ._*.xctestrun sidecars; a safe
-    # portable extractor faithfully restores them as bogus extra test specs.
-    subprocess.run(['tar', '-czf', archive, '-C', products, '.'], env={**os.environ, 'COPYFILE_DISABLE': '1'}, check=True)
+
+    # Trim only direct build outputs, never bundle contents. Xcode lists libIrohLib.a
+    # only for coverage, but both top-level .appex paths are DependentProductPaths.
+    def runtime_product(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        path = Path(member.name)
+        if path.parent == Path(apps.name) and (
+            path.name == 'libIrohLib.a' or path.suffix in {'.swiftmodule', '.swiftdoc', '.swiftsourceinfo'}
+        ):
+            return None
+        return member
+
+    # tarfile also avoids BSD tar's synthetic AppleDouble ._*.xctestrun sidecars.
+    with tarfile.open(archive, 'w:gz', compresslevel=1) as packed:
+        packed.add(products, arcname='.', filter=runtime_product)
     plan = dict(
         version=2,
         identity=identity,
