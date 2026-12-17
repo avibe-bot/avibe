@@ -137,6 +137,10 @@ const SecretRow: React.FC<{
   onRevealStandard: (secret: VaultSecret) => void;
   /** Opens the Standard-tier live 2FA code viewer for a TOTP field. */
   onViewTotp: (secret: VaultSecret, field: string) => void;
+  /** Warms the sandbox client and single-field reveal context before a Protected 2FA chip click. */
+  onPrepareTotpChip: (secret: VaultSecret, field: string) => void;
+  /** Stops refreshing a chip's prepared reveal context once interaction leaves the chip. */
+  onCancelTotpChipPrepare: (secretName: string, field: string) => void;
   /** Opens the Standard -> Protected conversion confirmation dialog (Owner only). */
   onUpgradeStandard: (secret: VaultSecret) => void;
   totpStandardSupported: boolean;
@@ -152,7 +156,7 @@ const SecretRow: React.FC<{
   revealPreparing: boolean;
   /** Bumps when an in-app passkey step falls back to the browser hand-off so entryIssue recomputes. */
   passkeyHandoff: unknown;
-}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onRevealStandard, onViewTotp, onUpgradeStandard, totpStandardSupported, totpProtectedSupported, isInstanceOwner, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
+}> = memo(function SecretRow({ secret: s, terms, now, selected, onToggleTag, onEdit, onDelete, onReveal, onRevealStandard, onViewTotp, onPrepareTotpChip, onCancelTotpChipPrepare, onUpgradeStandard, totpStandardSupported, totpProtectedSupported, isInstanceOwner, canManage, canUse, onOpenWallet, menuOpen, onMenuOpenChange, revealPreparing, passkeyHandoff: _passkeyHandoff }) {
   const { t } = useTranslation();
   const setMenuOpen = useCallback((open: boolean) => onMenuOpenChange(s.name, open), [onMenuOpenChange, s.name]);
   const isKeypair = s.kind === 'keypair';
@@ -200,6 +204,19 @@ const SecretRow: React.FC<{
   const revealInBrowser = entryIssue === 'desktop';
   const revealBlocked = !!entryIssue && !revealInBrowser;
   const hasMenu = canManage || canReveal || canRevealStandard || canViewStandardTotp || showUpgradeEntry;
+  const canPrepareProtectedTotpChip = canReveal && !revealInBrowser && !revealBlocked;
+  const prepareTotpChipProps = (field: string) =>
+    canPrepareProtectedTotpChip
+      ? {
+          onPointerEnter: () => onPrepareTotpChip(s, field),
+          onFocus: () => onPrepareTotpChip(s, field),
+          onPointerDown: () => onPrepareTotpChip(s, field),
+          onPointerLeave: (event: React.PointerEvent<HTMLButtonElement>) => {
+            if (document.activeElement !== event.currentTarget) onCancelTotpChipPrepare(s.name, field);
+          },
+          onBlur: () => onCancelTotpChipPrepare(s.name, field),
+        }
+      : undefined;
   const handleTotpChip = (field: string) => {
     if (isProtected) {
       if (revealInBrowser) {
@@ -292,6 +309,7 @@ const SecretRow: React.FC<{
                   <button
                     key={field}
                     type="button"
+                    {...prepareTotpChipProps(field)}
                     onClick={() => handleTotpChip(field)}
                     aria-label={t(isProtected ? 'vaults.totp.chipAriaProtected' : 'vaults.totp.chipAria', { name: s.name, field })}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -314,6 +332,7 @@ const SecretRow: React.FC<{
             {canUse ? (
               <button
                 type="button"
+                {...prepareTotpChipProps(totpFields[0])}
                 onClick={() => handleTotpChip(totpFields[0])}
                 aria-label={t(isProtected ? 'vaults.totp.chipAriaProtectedSingle' : 'vaults.totp.chipAriaSingle', { name: s.name })}
                 className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-cyan/50 bg-cyan-soft px-2.5 py-0.5 font-mono text-2xs font-semibold text-cyan-ink transition-colors hover:border-cyan hover:bg-cyan/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -398,18 +417,20 @@ const SecretRow: React.FC<{
             ) : null}
             {canViewProtectedTotp ? (
               revealInBrowser ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
-                  }}
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
-                >
-                  <ExternalLink className="size-4 text-muted" />
-                  {t('vaults.totp.menuViewInBrowser')}
-                </button>
+                !showProtectedViewValue ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      openVaultsInBrowser({ kind: 'reveal', secretName: s.name });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-wash"
+                  >
+                    <ExternalLink className="size-4 text-muted" />
+                    {t('vaults.totp.menuViewInBrowser')}
+                  </button>
+                ) : null
               ) : (
                 <button
                   type="button"
@@ -1189,20 +1210,29 @@ export const VaultsPage: React.FC = () => {
     : null;
   const onDelete = setDeleteTarget;
   const onEdit = setEditTarget;
+  const [chipRevealTarget, setChipRevealTarget] = useState<{ name: string; field: string } | null>(null);
   const onViewTotp = useCallback((secret: VaultSecret, field: string) => setTotpTarget({ secretName: secret.name, field }), []);
+  const onPrepareTotpChip = useCallback((secret: VaultSecret, field: string) => {
+    setChipRevealTarget((prev) =>
+      prev && prev.name === secret.name && prev.field === field ? prev : { name: secret.name, field },
+    );
+  }, []);
+  const onCancelTotpChipPrepare = useCallback((secretName: string, field: string) => {
+    setChipRevealTarget((prev) => (prev && prev.name === secretName && prev.field === field ? null : prev));
+  }, []);
   const onOpenWallet = useCallback((secret: VaultSecret) => setWalletName(secret.name), []);
-  const onMenuOpenChange = useCallback(
-    (secretName: string, open: boolean) => setMenuSecret((prev) => (open ? secretName : prev === secretName ? null : prev)),
-    [],
-  );
+  const onMenuOpenChange = useCallback((secretName: string, open: boolean) => {
+    if (open) setChipRevealTarget(null);
+    setMenuSecret((prev) => (open ? secretName : prev === secretName ? null : prev));
+  }, []);
 
   // Reveal a protected static value inside the sandbox frame (protocol v2 §7.4): fetch a signed
   // reveal context + the sealed envelope, then let the sandbox open + display it. Plaintext never
   // returns to Avibe; the sandbox confirms in its top-level authorization window (and passkey when
   // locked/Strict), which this click opens before any await. Nothing that window needs may wait on
-  // the daemon after the click (`usePreparedRequest`), so the open row menu keeps the context and the
-  // sandbox client ready, and the click claims them.
-  // One signed context per field (the existing endpoint): the window shows the whole secret.
+  // the daemon after the click (`usePreparedRequest`), so an open row menu or an interacted
+  // Protected 2FA chip keeps the context and the sandbox client ready, and the click claims them.
+  // One signed context per field (the existing endpoint): the window shows all or targeted fields.
   const requestRevealContext = useCallback(
     async ({ name, fields }: RevealKey): Promise<RevealContexts> => {
       const replies = await Promise.all(fields.map((field) => api.createVaultRevealContext(name, { session_label: t('vaults.title'), field })));
@@ -1217,6 +1247,15 @@ export const VaultsPage: React.FC = () => {
     if (!secret || isTemporaryVaultSecret(secret) || secret.protection !== 'protected' || secret.kind === 'keypair') return null;
     return { name: secret.name, fields: vaultFieldNames(secret), version: vaultFieldFingerprint(secret) };
   }, [canUseVaultSecrets, secretsByName, menuSecret, passkeyHandoff]);
+  const chipRevealKey = useMemo(() => {
+    if (menuRevealKey !== null || !chipRevealTarget || !canUseVaultSecrets || vaultEntryIssue()) return null;
+    const secret = secretsByName.get(chipRevealTarget.name);
+    if (!secret || isTemporaryVaultSecret(secret) || secret.protection !== 'protected' || secret.kind === 'keypair') return null;
+    if (!vaultFieldNames(secret).includes(chipRevealTarget.field)) return null;
+    return { name: secret.name, fields: [chipRevealTarget.field], version: vaultFieldFingerprint(secret) };
+  }, [menuRevealKey, chipRevealTarget, canUseVaultSecrets, secretsByName, passkeyHandoff]);
+  const activeRevealKey = menuRevealKey ?? chipRevealKey;
+  const activeRevealKeyRef = useLatestRef(activeRevealKey);
   const menuStandardRevealName = useMemo(() => {
     if (!canManageVaultSecrets || vaultEntryIssue()) return null;
     const secret = menuSecret ? secretsByName.get(menuSecret) : undefined;
@@ -1224,7 +1263,7 @@ export const VaultsPage: React.FC = () => {
     const hasNonTotp = vaultFieldNames(secret).some((field) => !isVaultTotpField(secret, field));
     return hasNonTotp ? secret.name : null;
   }, [canManageVaultSecrets, secretsByName, menuSecret, passkeyHandoff]);
-  const revealContext = usePreparedRequest(menuRevealKey, requestRevealContext, revealContextsIssued, PREPARED_REVEAL);
+  const revealContext = usePreparedRequest(activeRevealKey, requestRevealContext, revealContextsIssued, PREPARED_REVEAL);
   const revealContextRef = useLatestRef(revealContext);
   const vaultRef = useLatestRef(vault);
   const [standardUpgrade, setStandardUpgrade] = useState<{
@@ -1237,7 +1276,7 @@ export const VaultsPage: React.FC = () => {
     desktopHandoff?: boolean;
   } | null>(null);
   const revealSandboxReady = useVaultSandboxWarm(
-    menuRevealKey !== null ||
+    activeRevealKey !== null ||
       menuStandardRevealName !== null ||
       (standardUpgrade !== null && !standardUpgrade.staged && !standardUpgrade.walCleanupPending),
   );
@@ -1553,22 +1592,37 @@ export const VaultsPage: React.FC = () => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
         authorizationWindow = openVaultAuthorizationWindow();
-        const fields = targetFields && targetFields.length > 0 ? targetFields : vaultFieldNames(secret);
+        const requestedFields = targetFields && targetFields.length > 0 ? targetFields : vaultFieldNames(secret);
         const defaultField = vaultDefaultField(secret);
-        const res = await revealContextRef.current.claim({ name: secret.name, fields, version: vaultFieldFingerprint(secret) });
+        const version = vaultFieldFingerprint(secret);
+        const prepared = activeRevealKeyRef.current;
+        const reusePrepared =
+          prepared !== null &&
+          prepared.name === secret.name &&
+          prepared.version === version &&
+          requestedFields.every((field) => prepared.fields.includes(field));
+        const claimKey: RevealKey = reusePrepared ? prepared : { name: secret.name, fields: requestedFields, version };
+        setChipRevealTarget(null);
+        const res = await revealContextRef.current.claim(claimKey);
         if (!res.ok) {
           const failed = res.failed;
           const message = vaultErrorMessage(t, failed, t('vaults.reveal.errors.contextFailed'));
           const code = typeof failed === 'object' && failed !== null && 'code' in failed && typeof failed.code === 'string' ? failed.code : null;
           throw Object.assign(new Error(message), code ? { code } : {});
         }
-        const items = res.replies.map((reply, index) => {
+        const replyByField = new Map<string, VaultRevealContextResult>();
+        claimKey.fields.forEach((field, index) => {
+          const reply = res.replies[index];
+          if (reply) replyByField.set(field, reply);
+        });
+        const items = requestedFields.map((field) => {
+          const reply = replyByField.get(field);
           // The sandbox needs each sealed record to open it. The daemon returns it alongside the signed
           // reveal context; if it's absent, surface a clear message rather than a cryptic sandbox error.
           if (!reply?.context || !reply.envelope) throw new Error(t('vaults.reveal.errors.unavailable'));
           const wrapMeta = typeof reply.envelope.wrap_meta === 'string' ? reply.envelope.wrap_meta : JSON.stringify(reply.envelope.wrap_meta);
           return {
-            material: { name: vaultRecordName(secret.name, fields[index], defaultField), kind: 'static' as const, envelope: { ciphertext: reply.envelope.ciphertext, nonce: reply.envelope.nonce, wrap_meta: wrapMeta } },
+            material: { name: vaultRecordName(secret.name, field, defaultField), kind: 'static' as const, envelope: { ciphertext: reply.envelope.ciphertext, nonce: reply.envelope.nonce, wrap_meta: wrapMeta } },
             context: reply.context,
             ...(reply.field_type === 'totp' ? { fieldType: 'totp' as const } : {}),
           };
@@ -1583,7 +1637,7 @@ export const VaultsPage: React.FC = () => {
         authorizationWindow?.close();
       }
     },
-    [revealContextRef, vaultRef, showToast, t],
+    [activeRevealKeyRef, revealContextRef, vaultRef, showToast, t],
   );
   const confirmDelete = async () => {
     const secret = activeDeleteTarget;
@@ -1796,6 +1850,8 @@ export const VaultsPage: React.FC = () => {
                 onReveal={revealSecret}
                 onRevealStandard={revealStandard}
                 onViewTotp={onViewTotp}
+                onPrepareTotpChip={onPrepareTotpChip}
+                onCancelTotpChipPrepare={onCancelTotpChipPrepare}
                 onUpgradeStandard={onUpgradeStandard}
                 totpStandardSupported={Boolean(vaultCapabilities.totp_standard)}
                 totpProtectedSupported={Boolean(vaultCapabilities.totp_protected)}

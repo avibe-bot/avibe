@@ -1684,28 +1684,80 @@ describe('VaultsPage 2FA chips and Protected TOTP reveal', () => {
     ).toEqual(['AWS_ROOT_LOGIN', 'AWS_ROOT_LOGIN.username', 'AWS_ROOT_LOGIN.totp']);
     await waitFor(() => expect(popupAll.close).toHaveBeenCalledOnce());
 
-    // Reopen menu and click View 2FA code -> reveals ONLY totp.
+    // Reopen menu and click View 2FA code -> reuses the menu's prepared contexts (ZERO extra daemon calls)
+    // and reveals ONLY totp.
     api.createVaultRevealContext.mockClear();
     revealProtectedSecret.mockClear();
     await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
     const menu2 = await screen.findByRole('menu');
     const viewTotpItem2 = within(menu2).getByRole('menuitem', { name: en.vaults.totp.menuView }) as HTMLButtonElement;
     await waitFor(() => expect(viewTotpItem2.disabled).toBe(false));
+    expect(api.createVaultRevealContext).toHaveBeenCalledTimes(3);
 
     api.createVaultRevealContext.mockClear();
     const popupTotp = stubBlankPopup();
     fireEvent.click(viewTotpItem2);
     await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
-    expect(api.createVaultRevealContext).toHaveBeenCalledExactlyOnceWith('AWS_ROOT_LOGIN', {
-      session_label: 'Vaults',
-      field: 'totp',
-    });
+    expect(api.createVaultRevealContext).not.toHaveBeenCalled();
     expect(
       revealProtectedSecret.mock.calls[0][0].map((item: { material: { name: string } }) => item.material.name),
     ).toEqual(['AWS_ROOT_LOGIN.totp']);
     expect(revealProtectedSecret.mock.calls[0][0][0].fieldType).toBe('totp');
     await waitFor(() => expect(popupTotp.close).toHaveBeenCalledOnce());
   });
+
+  it.each(['pointerEnter', 'focus', 'pointerDown'] as const)(
+    'does not warm sandbox on idle load, warms Protected 2FA chip on %s, and reuses the prepared context on click',
+    async (trigger) => {
+      api.listVaultSecrets.mockResolvedValue({
+        secrets: [
+          makeSecret('AWS_ROOT_LOGIN', {
+            protection: 'protected',
+            default_field: 'password',
+            fields: ['username', 'password', 'totp'],
+            field_types: { totp: 'totp' },
+          }),
+        ],
+        capabilities: { totp_standard: true, totp_protected: true },
+      });
+      api.createVaultRevealContext.mockResolvedValue({
+        ok: true,
+        context: { field: 'totp', prepared: true },
+        envelope,
+        field_type: 'totp',
+      });
+      useVaultSandboxWarm.mockClear();
+
+      renderPage(remoteOwner);
+      const chip = await screen.findByRole('button', { name: 'Open secure reveal for AWS_ROOT_LOGIN (totp)' });
+
+      // Idle page load never warms the sandbox or fetches reveal contexts.
+      expect(useVaultSandboxWarm).not.toHaveBeenCalledWith(true);
+      expect(api.createVaultRevealContext).not.toHaveBeenCalled();
+
+      // Interacting with the Protected 2FA chip warms sandbox + single-field reveal context.
+      fireEvent[trigger](chip);
+      await waitFor(() => expect(useVaultSandboxWarm).toHaveBeenCalledWith(true));
+      await waitFor(() =>
+        expect(api.createVaultRevealContext).toHaveBeenCalledExactlyOnceWith('AWS_ROOT_LOGIN', {
+          session_label: 'Vaults',
+          field: 'totp',
+        }),
+      );
+
+      // Clicking the warmed chip reuses the prepared context with zero additional daemon calls.
+      api.createVaultRevealContext.mockClear();
+      const popup = stubBlankPopup();
+      fireEvent.click(chip);
+      await waitFor(() => expect(revealProtectedSecret).toHaveBeenCalledOnce());
+      expect(api.createVaultRevealContext).not.toHaveBeenCalled();
+      expect(revealProtectedSecret.mock.calls[0][0]).toHaveLength(1);
+      expect(revealProtectedSecret.mock.calls[0][0][0].material.name).toBe('AWS_ROOT_LOGIN.totp');
+      expect(revealProtectedSecret.mock.calls[0][0][0].context).toEqual({ field: 'totp', prepared: true });
+      expect(revealProtectedSecret.mock.calls[0][0][0].fieldType).toBe('totp');
+      await waitFor(() => expect(popup.close).toHaveBeenCalledOnce());
+    },
+  );
 
   it('shows a non-clickable 2FA badge for a non-usable Viewer', async () => {
     api.listVaultSecrets.mockResolvedValue({
@@ -1788,5 +1840,36 @@ describe('VaultsPage 2FA chips and Protected TOTP reveal', () => {
     expect(menuUrl.searchParams.get('reveal')).toBe('GITHUB_2FA');
     expect(menuUrl.searchParams.get('from')).toBe('desktop');
     expect(revealProtectedSecret).not.toHaveBeenCalled();
+  });
+
+  it('shows only one View in browser menu entry for a mixed Protected row on Desktop handoff', async () => {
+    const user = userEvent.setup();
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    api.listVaultSecrets.mockResolvedValue({
+      secrets: [
+        makeSecret('AWS_ROOT_LOGIN', {
+          protection: 'protected',
+          default_field: 'password',
+          fields: ['username', 'password', 'totp'],
+          field_types: { totp: 'totp' },
+        }),
+      ],
+      capabilities: { totp_standard: true, totp_protected: true },
+    });
+    renderPage(remoteOwner);
+
+    const row = (await screen.findByText('AWS_ROOT_LOGIN')).closest('li')!;
+    await user.click(within(row).getByRole('button', { name: en.vaults.rowActions }));
+    const menu = await screen.findByRole('menu');
+    const viewInBrowser = within(menu).getByRole('menuitem', { name: en.vaults.reveal.viewInBrowser });
+    expect(within(menu).queryByRole('menuitem', { name: en.vaults.totp.menuViewInBrowser })).toBeNull();
+
+    fireEvent.click(viewInBrowser);
+    expect(open).toHaveBeenCalledOnce();
+    const url = new URL(String(open.mock.calls[0][0]));
+    expect(url.pathname).toBe('/vaults');
+    expect(url.searchParams.get('reveal')).toBe('AWS_ROOT_LOGIN');
+    expect(url.searchParams.get('from')).toBe('desktop');
   });
 });
