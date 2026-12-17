@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 import json
 import logging
 import os
@@ -368,6 +369,9 @@ async def _unused_renderer(*_args) -> ToolResult:
 
 
 class _Harness:
+    # SQLite rows outlive their harness, so a recycled object address is not a key.
+    _serials = itertools.count(1)
+
     def __init__(
         self, engine, tmp_path: Path, platform: str, scripts, *, tools=None, suite=None, language="en", session_id=SESSION,
         providers=None, gateway_client=None,
@@ -389,6 +393,7 @@ class _Harness:
             find_job=lambda call: None,
         )
         self.agent = self.new_agent()
+        self.serial = next(self._serials)
         self._turns = 0
 
     def new_agent(self) -> VibeyAgent:
@@ -417,7 +422,7 @@ class _Harness:
     ) -> AgentRequest:
         """An input admitted through the real Delivery path, claimed for a new Turn."""
         self._turns += 1
-        turn_id = f"turn_{self._turns}_{id(self)}"
+        turn_id = f"turn_{self._turns}_{self.serial}"
         delivery_id = queued_id or f"dlv_{turn_id}"
         with self.engine.begin() as conn:
             # The Turn owner settles the previous Turn before it claims the next one.
@@ -6856,7 +6861,7 @@ async def _remote_turn_with_open_call(
     from core.vibe_agents import VibeAgentStore
 
     VibeAgentStore().ensure_builtin_default_agent(backend="vibey")
-    turn_id, delivery_id = f"turn_remote_{id(harness)}", f"dlv_remote_{id(harness)}"
+    turn_id, delivery_id = f"turn_remote_{harness.serial}", f"dlv_remote_{harness.serial}"
     metadata = {"resource_user_context": dict(snapshot)} if snapshot is not None else {}
     with harness.engine.begin() as conn:
         delivery = message_deliveries.insert_delivery(
@@ -7056,8 +7061,11 @@ async def test_legacy_hit_settles_once_before_shared_scan_ends_and_miss_waits_fo
         for session_id in (missing, legacy):
             _insert_session(conn, session_id, _SCOPES["avibe"])
     jobs = {}
+    serials = set()
     for session_id in (SESSION, missing, legacy):
         harness = _Harness(engine, tmp_path, "avibe", [], suite=suite, session_id=session_id)
+        assert harness.serial not in serials
+        serials.add(harness.serial)
         request = harness.request("run it")
         harness.controller._native_start(request.context)
         await harness.agent.store.consume_input(
