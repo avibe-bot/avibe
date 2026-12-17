@@ -8,7 +8,7 @@ import { appHoldStartMs, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { isDesktopShell } from '../../lib/desktopShell';
 import {
-  ANDROID_COMPAT_BRIDGE_READY,
+  watchNativeCompatibilityReady,
   hasNativeVoiceCapture,
   hasNativeVoiceHold,
   isAndroidCompatibility,
@@ -461,13 +461,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const prepare = () => {
       if (hasNativeVoiceCapture()) void nativeVoiceCapturePrepare();
     };
-    if (!isAndroidCompatibility()) {
-      prepare();
-      return;
-    }
-    window.addEventListener(ANDROID_COMPAT_BRIDGE_READY, prepare);
-    prepare();
-    return () => window.removeEventListener(ANDROID_COMPAT_BRIDGE_READY, prepare);
+    return watchNativeCompatibilityReady(prepare);
   }, []);
 
   const [phase, setPhase] = useState<HoldPhase>('idle');

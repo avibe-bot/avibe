@@ -25,6 +25,7 @@ const storedCookie = (name, value, age = 3600) => `${name}=${value}; HttpOnly; S
 const failAfterCallback = process.argv.includes('--fail-first-discovery');
 const compatibilityChat = process.argv.includes('--compat-chat');
 const compatibilityVoice = process.argv.includes('--compat-voice');
+const localNotifications = process.argv.includes('--local-notifications');
 const compatibilityVisual = process.argv.includes('--compat-visual');
 const changeRouteDuringLoad = process.argv.includes('--route-during-load');
 const factorAccounts = new Set(['mfa', 'totp', 'recovery', 'lost-proof', 'passkey', 'enroll']);
@@ -33,6 +34,8 @@ const failSecondFactor = new Set(['totp', 'recovery']);
 const observations = { grants: 0, callbacks: 0, discoveryFailures: 0, reads: 0, factorPosts: 0, sends: 0, signOuts: 0 };
 const compatibilityObservations = { failedSignOutsWithSession: 0, signedOutReads: 0 };
 const sentCodes = new Set();
+const notificationListeners = new Set();
+let unreadBySession = {};
 let nextSession = 0;
 async function readJson(req) {
   let text = '';
@@ -59,6 +62,15 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && path === '/__fixture/observations') {
     if (compatibilityChat) return finish(200, { ...observations, ...compatibilityObservations });
     if (failAfterCallback) return finish(200, observations);
+  }
+  if (localNotifications && req.method === 'POST' && path === '/__fixture/unread') {
+    if (!Number.isInteger(body.count) || body.count < 0 || body.count > 9) return finish(400, {});
+    unreadBySession = body.count ? { ses_main: body.count } : {};
+    const event = { type: 'inbox.unread.changed', data: { unread_by_session: unreadBySession } };
+    for (const listener of notificationListeners) {
+      listener.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    }
+    return finish(200, { listeners: notificationListeners.size });
   }
   if (req.method === 'GET' && ['/privacy', '/account/delete'].includes(path)) {
     console.log(`GET ${path} 200`);
@@ -222,8 +234,15 @@ if (process.argv.includes('--workbench')) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.write(': fixture\n\n');
         person.listeners.add(res);
-        res.on('close', () => person.listeners.delete(res));
+        if (localNotifications) notificationListeners.add(res);
+        res.on('close', () => {
+          person.listeners.delete(res);
+          notificationListeners.delete(res);
+        });
         return;
+      }
+      if (localNotifications && path === '/api/inbox' && req.method === 'GET') {
+        return json({ sessions: [], next_cursor: null, unread_by_session: unreadBySession });
       }
       if (path === '/api/sessions/ses_main/messages' && req.method === 'POST') {
         let body;

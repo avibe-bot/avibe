@@ -148,6 +148,13 @@ vi.mock('../../lib/native', async (importOriginal) => ({
   nativeVoicePermission: native.permission,
   isAndroidNativeShell: native.android,
   isAndroidCompatibility: native.compatibility,
+  watchNativeCompatibilityReady: (probe: () => void) => {
+    probe();
+    if (!native.compatibility()) return;
+    const event = 'avibe:android-compat-bridge-ready';
+    window.addEventListener(event, probe);
+    return () => window.removeEventListener(event, probe);
+  },
   hasNativeVoiceCapture: native.capture,
   nativeVoiceCapturePrepare: native.prepare,
   nativeVoiceCaptureKeepAwake: native.keepAwake,

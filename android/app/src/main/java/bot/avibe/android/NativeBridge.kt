@@ -22,14 +22,16 @@ internal class NativeBridge(
     private val isForegroundInstance: () -> Boolean,
     private val voice: VoiceCapture,
     private val setUnreadCount: (Int) -> Unit,
+    private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
     private val instanceName: String? = null,
     private val compatibility: Boolean = false,
 ) {
     private val capabilities = JSONObject().apply {
+        put("haptics", 1).put("localNotifications", 1)
         if (!compatibility) {
-            put("app", 1).put("haptics", 1).put("badge", 1)
+            put("app", 1).put("badge", 1)
             if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
         }
         if (voice.isSupported()) put("voice", 1).put("voiceCapture", 1)
@@ -200,6 +202,15 @@ internal class NativeBridge(
                 else -> { setUnreadCount(count); success() }
             }
         }
+        "notifications.unread" -> {
+            val counts = params.optJSONObject("counts")?.let(::parseUnreadSessions)
+            if (params.length() != 1 || counts == null) {
+                error("invalid_argument", "Expected unread counts by conversation.")
+            } else {
+                setUnreadSessions(counts)
+                success()
+            }
+        }
         "haptics.impact", "haptics.notify", "haptics.selection" -> haptic(method, params)
         "voice.permission", "voice.capturePrepare", "voice.captureStop" -> when {
             !capabilities.has("voice") -> unsupported()
@@ -254,6 +265,9 @@ internal class NativeBridge(
     private companion object {
         const val PORT = "avibeNativePort"
         val TAKE_ID = Regex("[A-Za-z0-9_-]{1,64}")
-        val compatibilityMethods = setOf("voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop")
+        val compatibilityMethods = setOf(
+            "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
+            "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
+        )
     }
 }

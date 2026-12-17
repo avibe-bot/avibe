@@ -48,7 +48,7 @@ open class MainActivity : Activity() {
     private val isolatedProcess get() = this is CompatibilityActivity
     private var activeOrigin: WebOrigin? = null
     private var isForeground = false
-    private var sawInstanceBadge = false
+    private var notificationPermissionNeeded = false
     private var permissionResult: ((Boolean) -> Unit)? = null
     private var accountPageResult: (() -> Unit)? = null
     private val documents = DocumentActions(this)
@@ -60,6 +60,13 @@ open class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         root = FrameLayout(this)
+        if (isolatedProcess && savedInstanceState == null && intent.action == UnreadNotifications.OPEN_REPLY) {
+            // The notification refers to a live Workbench in this process. If
+            // Android recreated it, let the launcher restore the account normally.
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            finish()
+            return
+        }
         statusBarBackdrop = View(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
         val windowContent = FrameLayout(this).apply {
             addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -160,24 +167,44 @@ open class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) maybeRequestNotificationPermission()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val route = unreadNotifications.consumeRoute(intent) ?: return
+        val browser = runtime ?: return
+        closeOnboarding()
+        runtimeContainer?.visibility = View.VISIBLE
+        setStatusBarBackdrop(browser.statusBarColor ?: initialPageColor)
+        browser.openNotificationRoute(route)
+    }
+
     private fun setUnreadCount(count: Int) {
-        sawInstanceBadge = true
-        unreadNotifications.set(count, isForeground)
+        notificationPermissionNeeded = unreadNotifications.set(count, isForeground) || notificationPermissionNeeded
+        maybeRequestNotificationPermission()
+    }
+
+    private fun setUnreadSessions(counts: Map<String, Int>) {
+        notificationPermissionNeeded = unreadNotifications.setSessions(counts, isForeground) || notificationPermissionNeeded
         maybeRequestNotificationPermission()
     }
 
     private fun maybeRequestNotificationPermission() {
-        if (Build.VERSION.SDK_INT < 33 || !isForeground || !sawInstanceBadge || permissionResult != null ||
+        if (Build.VERSION.SDK_INT < 33 || !isForeground || !hasWindowFocus() ||
+            !notificationPermissionNeeded || permissionResult != null ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
             preferences.getBoolean(NOTIFICATION_PERMISSION_ASKED, false)
         ) return
-        // The first authoritative Workbench badge arrives after instance entry.
+        // If the first new reply arrived in the background, ask on return.
         preferences.edit().putBoolean(NOTIFICATION_PERMISSION_ASKED, true).apply()
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
     }
 
     private fun resetUnreadCount() {
-        sawInstanceBadge = false
+        notificationPermissionNeeded = false
         unreadNotifications.reset()
     }
 
@@ -407,6 +434,7 @@ open class MainActivity : Activity() {
             requestRecordingPermission = ::requestRecordingPermission,
             documents = documents,
             setUnreadCount = ::setUnreadCount,
+            setUnreadSessions = ::setUnreadSessions,
             resetUnreadCount = ::resetUnreadCount,
             profileName = account?.instanceProfileName(),
             showAccount = if (account != null) ::showAccountFromRuntime else null,
